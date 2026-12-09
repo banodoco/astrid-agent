@@ -70,7 +70,7 @@ def _render(root: Path, timeline: dict, name: str) -> tuple[Path, float, dict]:
     output = root / name
     started = time.monotonic()
     with _execution_env():
-        RenderService().render(request, out_path=output)
+        RenderService().render(request, selector="rendering.threejs", out_path=output)
     seconds = time.monotonic() - started
     provenance = json.loads(Path(str(output) + ".provenance.json").read_text())
     return output, seconds, provenance
@@ -88,10 +88,14 @@ def _frame_pixels(path: Path, frame: int) -> np.ndarray:
 
 @pytest.mark.integration
 @pytest.mark.timeout(600)
-def test_text_only_change_rerenders_no_element_window(pack, tmp_path, remotion_runtime_environment):
+def test_text_only_change_rerenders_no_element_window(pack, tmp_path, remotion_runtime_environment, monkeypatch):
     from astrid.core.element.catalog import _element_revision
     from astrid.core.element.registry import load_default_registry
     from astrid.packs.rendering.rendering.renderers.ffmpeg import elements
+
+    # Cold must mean cold: a shared frame cache could already hold these
+    # windows from another test or a previous run in the same environment.
+    monkeypatch.setenv("ASTRID_TIMELINE_FRAME_CACHE", str(tmp_path / "frame-cache"))
 
     _load(pack)
     definition = load_default_registry().get("effect", "py-square", pack_id="py_fixture")
@@ -112,10 +116,13 @@ def test_text_only_change_rerenders_no_element_window(pack, tmp_path, remotion_r
     cold_windows = _windows(cold_provenance)
     cached_windows = _windows(cached_provenance)
     clipped = {tuple(row["clip_ids"]): row for row in cold_windows}
+    cached_clipped = {tuple(row["clip_ids"]): row for row in cached_windows}
     assert set(clipped) == {("square-1",), ("world-1",)}, cold_windows
-    assert [row["cache_hit"] for row in cold_windows] == [False, False]
-    assert [row["cache_hit"] for row in cached_windows] == [True, True]
-    assert [row["cache_key"] for row in cached_windows] == [row["cache_key"] for row in cold_windows]
+    assert set(cached_clipped) == set(clipped), cached_windows
+    assert [clipped[key]["cache_hit"] for key in sorted(clipped)] == [False, False]
+    assert [cached_clipped[key]["cache_hit"] for key in sorted(cached_clipped)] == [True, True]
+    assert ({key: cached_clipped[key]["cache_key"] for key in sorted(cached_clipped)}
+            == {key: clipped[key]["cache_key"] for key in sorted(clipped)})
 
     cold_frame = _frame_pixels(cold_output, 15)
     cached_frame = _frame_pixels(cached_output, 15)
@@ -161,8 +168,8 @@ def test_cr9_evidence_record_matches_pins():
     assert evidence["cache_bytes"] > 0
     assert evidence["cache_files"] >= 2
     assert evidence["fixture"]["clips"] == ["world-1", "square-1", "title-1"]
-    assert [row["cache_hit"] for row in evidence["cold_windows"]] == [False, False]
-    assert [row["cache_hit"] for row in evidence["cached_windows"]] == [True, True]
+    assert sorted(row["cache_hit"] for row in evidence["cold_windows"]) == [False, False]
+    assert sorted(row["cache_hit"] for row in evidence["cached_windows"]) == [True, True]
     assert {tuple(row["clip_ids"]) for row in evidence["cold_windows"]} == {
         ("square-1",), ("world-1",)}
     assert sys.executable  # the record was produced by a real interpreter run
