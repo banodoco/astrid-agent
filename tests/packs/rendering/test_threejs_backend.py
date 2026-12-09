@@ -135,7 +135,9 @@ def test_threejs_manifest_registers_static_raw_command_backend() -> None:
     assert manifest.operations == ("support", "render")
     assert manifest.required_permissions == ("project_files", "subprocess")
     assert manifest.required_binaries == ("node", "npx", "ffprobe")
-    assert manifest.timeout_seconds == 600
+    # No wall-clock cap: renders scale with the work; health is stall-based.
+    assert manifest.timeout_seconds is None
+    assert manifest.stall_timeout_seconds is None
     capabilities = manifest.capabilities
     assert capabilities["clip_types"] == ["text", "media", "haus.astrid.liveScene"]
     assert capabilities["track_types"] == ["visual", "audio"]

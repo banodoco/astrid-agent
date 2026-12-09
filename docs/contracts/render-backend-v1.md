@@ -108,7 +108,8 @@ The three manifest schemas are `renderer-manifest.json`,
 | `capabilities` | Coarse static discovery hints. Missing hints mean unknown/unsupported; a support probe is authoritative. |
 | `required_permissions` | Unique subset of `project_files`, `network`, `subprocess`, `environment`, `accelerator`, and `external_services`. |
 | `required_binaries` | Unique binary names checked before invocation. |
-| `timeout_seconds` | Optional positive default timeout. Host policy may impose a stricter limit. |
+| `timeout_seconds` | Optional positive hard wall-clock cap. Omit it for renderers whose runtime scales with the work. Host policy may impose a stricter limit. |
+| `stall_timeout_seconds` | Optional positive stall window (default 900). The command fails only after this long with no liveness: no progress-file change and no stdout/stderr growth. |
 | `metadata` | String-to-string descriptive metadata. |
 
 Renderer capability hints cover clip and track types, boolean/string features,
