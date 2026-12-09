@@ -58,7 +58,9 @@ def check_import_manifest(manifest: Mapping[str, Any], *, elements: Any = None) 
     if not isinstance(manifest, Mapping):
         _fail("timeline archive manifest must be a JSON object")
     if manifest.get("format") not in SUPPORTED_FORMATS:
-        _fail("This timeline was made with a newer Astrid; update Astrid to open it.")
+        found = manifest.get("format")
+        _fail(f"This timeline was made with a newer Astrid (archive format {found!r}; this Astrid reads "
+              f"{' and '.join(SUPPORTED_FORMATS)}); update Astrid to open it.")
     declared = manifest.get("elements", [])
     if not isinstance(declared, list):
         _fail("timeline manifest elements must be an array")
