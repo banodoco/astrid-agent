@@ -714,6 +714,10 @@ def test_forced_update_restages_damaged_agent_and_tools_from_fresh_candidate(
                        "--manifest", str(manifest_path), "--uv", str(uv)])
 
     candidates = [path for name, path in materialized if name == "agent"]
+    if not candidates:  # diagnostic only
+        print("DIAG stdout:", capsys.readouterr().out[-1500:])
+        log = tmp_path / "install.log"
+        print("DIAG log:", log.read_text(errors="replace")[-2500:] if log.exists() else "no log")
     assert len(candidates) == 1
     fresh_root = candidates[0].parent
     assert fresh_root != old_root
