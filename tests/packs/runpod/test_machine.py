@@ -2321,7 +2321,16 @@ def test_two_jobs_retain_verified_managed_launch_refresh(machine_case, monkeypat
         payload = {'task_id': job['task_identity'], 'attempt_id': job['attempt_identity'],
                    'evidence': {'producer': {'attempt': {'record': {'managed_engine_preparation': report}}}}}
         path = root + '/out/manifest.json'
-        c.pod.files[path] = json.dumps({'managed_generation_result': payload}).encode()
+        # Keep the fake run's outputs; production embeds the payload as a manifest extra.
+        from astrid.core._shared.result_manifest import build_manifest
+        generated = json.loads(c.pod.files[path])
+        c.pod.files[path] = json.dumps(build_manifest(
+            kind='runpod.machine.warm-launch',
+            inputs={},
+            outputs=generated['outputs'],
+            created='2026-01-01T00:00:00Z',
+            managed_generation_result=payload,
+        )).encode()
         manifest_path = root + '/out/' + rm.MANIFEST_NAME
         manifest = json.loads(c.pod.files[manifest_path])
         manifest['files']['manifest.json'] = {'sha256': hashlib.sha256(c.pod.files[path]).hexdigest(),
