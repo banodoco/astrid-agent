@@ -200,7 +200,7 @@ def independent_pinned_cpu_install(tmp_path, comfy_source, *, canonical_sources,
 @contextlib.contextmanager
 def owned_cpu_peer(provider, pinned_install, monkeypatch, *, extra_files=()):
     """Serve the slot schemas through the real pinned engine supervisor on CPU."""
-    client_engine, _payload, recipe, root, _started, _bootstrap = pinned_install
+    client_engine, _payload, recipe, root, started, _bootstrap = pinned_install
     from astrid.core.generation import entries
     from astrid.core.generation.engine_local_endpoint import record_engine_root
     from astrid.core.generation.engine_recipe import load_recipe_model_lock
@@ -241,11 +241,14 @@ def observed_object_info():
  pending.write_text(json.dumps(value));pending.replace(Path({str(records)!r})/'object-info.json')
  return value
 peer.object_info=observed_object_info
-port={recipe.start.port!r}; Path(sys.argv[3]).write_text(str(os.getpid())+'\\n')
+port={recipe.start.port!r}
+with Path({str(started)!r}).open('a') as out: out.write(str(os.getpid())+'\\n')
 with attached_comfy(peer,port): threading.Event().wait()
 '''
-    (root / "tiny_http.py").write_text(program)
+    # H3's outer install launches cpu-fixture/http-server.py, not tiny_http.py.
+    # Replace the actual fixture launcher after stopping its current owner.
     client_engine.stop_owned(deadline=__import__("time").monotonic() + 15)
+    Path(recipe.start.argv[1]).write_text(program)
     try:
         yield records
     finally:
