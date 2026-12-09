@@ -176,3 +176,47 @@ def test_unchanged_selected_known_params_use_only_consumed_retained_schema(
                                  schema_inputs=[(verified, {})])
     validate_final_candidate(value, baseline=baseline, **{
         key: options[key] for key in ("realm_id", "schema_inputs")})
+
+
+_INSTALLED_REF = {"packId": "installed-pack", "id": "installed-fx", "kind": "effect", "revision": "rev-1"}
+
+
+def _installed_descriptor(**overrides):
+    return {**_INSTALLED_REF, "schema": {
+        "type": "object", "properties": {"seed": {"type": "integer", "maximum": 10}}}, **overrides}
+
+
+def _installed_pair(monkeypatch, rows):
+    import astrid.core.element.catalog as catalog
+
+    monkeypatch.setattr(catalog, "list_element_descriptors", lambda *a, **k: tuple(rows))
+    value = candidate()
+    clip = value["parent"]["clips"][0]
+    clip.update(clipType=_INSTALLED_REF["id"], elementRef=dict(_INSTALLED_REF), params={"seed": 1})
+    value["parent"]["config"]["clips"] = copy.deepcopy(value["parent"]["clips"])
+    baseline = copy.deepcopy(value)
+    return value, clip, baseline
+
+
+def test_installed_catalog_element_ref_params_validate_without_project_admission(monkeypatch):
+    value, clip, baseline = _installed_pair(monkeypatch, [_installed_descriptor()])
+    clip["params"]["seed"] = 7
+    value["parent"]["config"]["clips"] = copy.deepcopy(value["parent"]["clips"])
+    validate_final_candidate(value, baseline=baseline)
+    clip["params"]["seed"] = 99  # violates the installed schema's maximum
+    value["parent"]["config"]["clips"] = copy.deepcopy(value["parent"]["clips"])
+    with pytest.raises(AuthoringBundleError, match="99"):
+        validate_final_candidate(value, baseline=baseline)
+
+
+@pytest.mark.parametrize("rows", [
+    [],
+    [_installed_descriptor(revision="other")],
+    [_installed_descriptor(), _installed_descriptor()],
+])
+def test_installed_catalog_element_ref_still_refused_without_unique_exact_match(monkeypatch, rows):
+    value, clip, baseline = _installed_pair(monkeypatch, rows)
+    clip["params"]["seed"] = 7
+    value["parent"]["config"]["clips"] = copy.deepcopy(value["parent"]["clips"])
+    with pytest.raises(AuthoringBundleError, match="no unique retained schema"):
+        validate_final_candidate(value, baseline=baseline)
