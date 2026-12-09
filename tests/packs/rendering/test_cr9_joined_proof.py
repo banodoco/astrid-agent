@@ -1,8 +1,9 @@
 """CR-9 joined proof: text-only reuse, timings and cache-size evidence.
 
 The world and Python windows are rendered by their real renderers. A
-text-only edit must reuse every element window (provenance ``cache_hit``)
-while the published film changes only where the text is drawn.
+text-only edit must reuse every element window (provenance ``cache_hit``
+and byte-identical cache files). Outside the title, decoded final-film
+pixels may differ only within the stated H.264 encoding tolerance.
 """
 
 from __future__ import annotations
@@ -37,6 +38,8 @@ PINS = {
     "astrid-runtime": "b4dd6a6ebbd84aecdee01087ab60f798c67de0e7",
 }
 WIDTH, HEIGHT = 320, 180
+TOP_MAX_ABS_RGB = (10, 10, 10)
+TOP_MEAN_ABS_RGB = (0.1, 0.1, 0.1)
 
 
 def _timeline(package, *, title, element_ref):
@@ -203,6 +206,8 @@ def test_text_only_change_rerenders_no_element_window(tmp_path, remotion_runtime
     diagnostics = {
         "frame": 15,
         "channel_order": "RGB",
+        "cold_render_seconds": round(cold_seconds, 3),
+        "cached_render_seconds": round(cached_seconds, 3),
         "top_rows_0_40": _pixel_difference(cold_frame[:40], cached_frame[:40]),
         "title_rows_90_150": _pixel_difference(cold_frame[90:150], cached_frame[90:150]),
         "cold_cache": cold_cache,
@@ -222,9 +227,22 @@ def test_text_only_change_rerenders_no_element_window(tmp_path, remotion_runtime
     diagnostic_json = json.dumps(diagnostics, indent=2, sort_keys=True)
     (tmp_path / "cr9-pixel-diagnostics.json").write_text(diagnostic_json + "\n")
     print(f"CR9_PIXEL_DIAGNOSTICS_BEGIN\n{diagnostic_json}\nCR9_PIXEL_DIAGNOSTICS_END", flush=True)
-    # Rows above the centred 48px title carry only the cached world and
-    # Python windows, so they stay pixel-identical; the title rows change.
-    assert np.array_equal(cold_frame[:40], cached_frame[:40])
+    # Lanes 48375912039 / job 148560460778 measured byte-identical MOVs,
+    # but separate H.264 CRF 20 encodes differed by max RGB (6, 1, 8),
+    # mean (0.049, 0.003, 0.073), above the title. Ten levels per channel
+    # gives two levels of headroom over the observed maximum, under 4%
+    # of the title region's 255-level change. The 0.1 mean bound also
+    # rejects a widespread shift. Neither bound permits a re-render:
+    # cache hits/keys above and exact SHA-256/size/mtime snapshots below
+    # must still agree. The title change and corner keep exact assertions.
+    assert cold_cache == cached_cache, diagnostics
+    assert all(bounds["top_rows_0_40_bbox"] is None
+               for bounds in diagnostics["title_alpha_bounds"].values()), diagnostics
+    top_difference = diagnostics["top_rows_0_40"]
+    assert all(value <= limit for value, limit in
+               zip(top_difference["max_abs_rgb"], TOP_MAX_ABS_RGB, strict=True)), top_difference
+    assert all(value <= limit for value, limit in
+               zip(top_difference["mean_abs_rgb"], TOP_MEAN_ABS_RGB, strict=True)), top_difference
     assert not np.array_equal(cold_frame[90:150], cached_frame[90:150])
     assert tuple(cold_frame[170, 10]) == tuple(cached_frame[170, 10])
 
@@ -247,6 +265,11 @@ def test_text_only_change_rerenders_no_element_window(tmp_path, remotion_runtime
         "cache_files": len(cache_files),
         "cold_windows": [{**row, "cache_key": row["cache_key"][:12]} for row in cold_windows],
         "cached_windows": [{**row, "cache_key": row["cache_key"][:12]} for row in cached_windows],
+        "classification": "fixture_lossy_final_encode",
+        "pixel_comparison": {"max_abs_rgb": TOP_MAX_ABS_RGB,
+                             "mean_abs_rgb": TOP_MEAN_ABS_RGB,
+                             "cache_snapshots": "exact"},
+        "pixel_diagnostics": diagnostics,
     }
     target = Path(os.environ.get("CR9_EVIDENCE_JSON") or EVIDENCE)
     target.parent.mkdir(parents=True, exist_ok=True)

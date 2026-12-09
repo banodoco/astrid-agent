@@ -1,0 +1,166 @@
+{
+  "cache_bytes": 399331,
+  "cache_files": 2,
+  "cache_size_basis": "Sum of the two measured element-window MOV files.",
+  "cached_windows": [
+    {
+      "bytes": 334603,
+      "cache_hit": true,
+      "clip_ids": [
+        "world-1"
+      ],
+      "mtime_ns": 1796846993519683056,
+      "sha256": "6c4beaa6b10b4942f60f27184bb866cccadfef66a16efe05d7634c03b7b6bcc2"
+    },
+    {
+      "bytes": 64728,
+      "cache_hit": true,
+      "clip_ids": [
+        "square-1"
+      ],
+      "mtime_ns": 1796846970908954308,
+      "sha256": "06e1e4b83b7e9cdbc20a8f854b3ee376112964f2a4f574b12f7b894bd038e3bb"
+    }
+  ],
+  "claims_left": [
+    "cold_render_seconds and cached_render_seconds: the hosted test failed before emitting its timing evidence; neither value was supplied in the measured report.",
+    "The four pinned command groups and the editor and clip tests run hosted on the updated tip.",
+    "The orchestrator files the measured cold/cached timings and cache size in the plan evidence folder after the timings are available."
+  ],
+  "classification": "fixture_lossy_final_encode",
+  "classification_basis": [
+    "Both cache files have identical SHA-256, byte size and mtime before and after the text edit; cache-hit and cache-key assertions passed.",
+    "Neither title alpha footprint intersects rows 0:40.",
+    "The final H.264 CRF 20 encodes differ by at most 8 channel levels outside the title, compared with 255 in the changed title rows."
+  ],
+  "cold_windows": [
+    {
+      "bytes": 334603,
+      "cache_hit": false,
+      "clip_ids": [
+        "world-1"
+      ],
+      "mtime_ns": 1796846993519683056,
+      "sha256": "6c4beaa6b10b4942f60f27184bb866cccadfef66a16efe05d7634c03b7b6bcc2"
+    },
+    {
+      "bytes": 64728,
+      "cache_hit": false,
+      "clip_ids": [
+        "square-1"
+      ],
+      "mtime_ns": 1796846970908954308,
+      "sha256": "06e1e4b83b7e9cdbc20a8f854b3ee376112964f2a4f574b12f7b894bd038e3bb"
+    }
+  ],
+  "fixture": {
+    "clips": [
+      "world-1",
+      "square-1",
+      "title-1"
+    ],
+    "fps": 30,
+    "frames": 30,
+    "height": 180,
+    "width": 320
+  },
+  "measurement_source": {
+    "branch": "task/128/CR-9",
+    "commit": "88943a61f518ad4adb0522f0950e83a952005ab1",
+    "job_id": 148560460778,
+    "job_name": "integration shard 3 / 4",
+    "report": "https://github.com/banodoco/astrid-dev/issues/3345#issuecomment-7564996083",
+    "repository": "banodoco/astrid-agent",
+    "run_id": 48375912039,
+    "workflow": "Lanes"
+  },
+  "pins": {
+    "astrid-agent": "a13720cebd5dff6aa61fa6b80e45b8add0aced2c",
+    "astrid-app": "b2d3bebf81ea4a6fff7993fa0f871c51ac55e27f",
+    "astrid-runtime": "b4dd6a6ebbd84aecdee01087ab60f798c67de0e7"
+  },
+  "pixel_comparison": {
+    "cache_snapshots": "exact",
+    "max_abs_rgb": [
+      10,
+      10,
+      10
+    ],
+    "mean_abs_rgb": [
+      0.1,
+      0.1,
+      0.1
+    ]
+  },
+  "pixel_diagnostics": {
+    "cache_bytes_identical": {
+      "square-1": true,
+      "world-1": true
+    },
+    "cache_snapshots_identical": true,
+    "channel_order": "RGB",
+    "corner_rgb": {
+      "cached": [
+        254,
+        0,
+        0
+      ],
+      "cold": [
+        254,
+        0,
+        0
+      ]
+    },
+    "frame": 15,
+    "title_alpha_bounds": {
+      "cached": {
+        "bbox": [
+          0,
+          70,
+          320,
+          116
+        ],
+        "top_rows_0_40_bbox": null
+      },
+      "cold": {
+        "bbox": [
+          0,
+          70,
+          320,
+          116
+        ],
+        "top_rows_0_40_bbox": null
+      }
+    },
+    "title_rows_90_150": {
+      "changed_pixels": 7203,
+      "max_abs_rgb": [
+        255,
+        255,
+        255
+      ],
+      "mean_abs_rgb": [
+        8.07,
+        29.56,
+        33.28
+      ],
+      "pixels": 19200
+    },
+    "top_rows_0_40": {
+      "changed_pixels": 470,
+      "max_abs_rgb": [
+        6,
+        1,
+        8
+      ],
+      "mean_abs_rgb": [
+        0.049,
+        0.003,
+        0.073
+      ],
+      "pixels": 12800
+    }
+  },
+  "record_status": "partial",
+  "schema": 1
+}
