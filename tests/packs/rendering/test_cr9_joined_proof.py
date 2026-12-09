@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import time
@@ -19,11 +20,13 @@ import numpy as np
 import pytest
 
 from astrid.core.rendering.contracts import SCHEMA_VERSION, RenderRequest
+from astrid.core.rendering.errors import RendererUnsupportedError
 from astrid.core.rendering.service import RenderService
+from tests.fixtures.renderer_packs.renderer_example_journey import environment, stage_source
 from tests.packs.rendering._helpers import _execution_env
 from tests.packs.rendering.test_live_scene_boundary import _package
 from tests.packs.rendering.test_live_scene_composition import _rgb_frame, _three_html
-from tests.packs.rendering.test_python_element_adapter import _clip, _load, pack  # noqa: F401
+from tests.packs.rendering.test_python_element_adapter import _clip, _load, _write_pack
 
 ROOT = Path(__file__).resolve().parents[3]
 EVIDENCE = ROOT / "tests/fixtures/renderer_packs/cr9-evidence.json"
@@ -70,7 +73,11 @@ def _render(root: Path, timeline: dict, name: str) -> tuple[Path, float, dict]:
     output = root / name
     started = time.monotonic()
     with _execution_env():
-        RenderService().render(request, selector="rendering.threejs", out_path=output)
+        try:
+            RenderService().render(request, selector="rendering.threejs", out_path=output)
+        except RendererUnsupportedError as exc:
+            exc.add_note("Complete refusal reasons:\n" + json.dumps(exc.details.get("reasons", []), indent=2))
+            raise
     seconds = time.monotonic() - started
     provenance = json.loads(Path(str(output) + ".provenance.json").read_text())
     return output, seconds, provenance
@@ -88,15 +95,41 @@ def _frame_pixels(path: Path, frame: int) -> np.ndarray:
 
 @pytest.mark.integration
 @pytest.mark.timeout(600)
-def test_text_only_change_rerenders_no_element_window(pack, tmp_path, remotion_runtime_environment, monkeypatch):
+def test_text_only_change_rerenders_no_element_window(tmp_path, remotion_runtime_environment):
     from astrid.core.element.catalog import _element_revision
     from astrid.core.element.registry import load_default_registry
     from astrid.packs.rendering.rendering.renderers.ffmpeg import elements
 
-    # Cold must mean cold: a shared frame cache could already hold these
-    # windows from another test or a previous run in the same environment.
-    monkeypatch.setenv("ASTRID_TIMELINE_FRAME_CACHE", str(tmp_path / "frame-cache"))
+    if os.environ.get("CR9_SOURCE_ROOT") != str(ROOT):
+        # A parent-only scanner patch cannot install an element in the real
+        # renderer child. Reuse the example journey's ordinary source install.
+        source = stage_source(tmp_path / "source")
+        _write_pack(source / "astrid/packs")
+        # Launch validation requires the CLI to resolve inside its project.
+        # Keep a private dependency tree instead of the journey's borrowed link.
+        modules = source / "remotion/node_modules"
+        modules.unlink()
+        shutil.copytree(ROOT / "remotion/node_modules", modules, symlinks=True)
+        env = environment(source, tmp_path)
+        env["CR9_SOURCE_ROOT"] = str(source)
+        env["CR9_EVIDENCE_JSON"] = os.environ.get("CR9_EVIDENCE_JSON") or str(EVIDENCE)
+        # TMPDIR survives the renderer transport. Both this fresh interpreter
+        # and its renderer children therefore use the same empty frame cache.
+        child_tmp = tmp_path / "renderer-tmp"
+        child_tmp.mkdir()
+        env["TMPDIR"] = str(child_tmp)
+        env.pop("ASTRID_TIMELINE_FRAME_CACHE", None)
+        completed = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-rA", "-m", "integration",
+             "tests/packs/rendering/test_cr9_joined_proof.py::test_text_only_change_rerenders_no_element_window"],
+            cwd=source, env=env, capture_output=True, text=True,
+        )
+        print(completed.stdout, end="")
+        print(completed.stderr, end="", file=sys.stderr)
+        completed.check_returncode()
+        return
 
+    pack = ROOT / "astrid/packs/py_fixture"
     _load(pack)
     definition = load_default_registry().get("effect", "py-square", pack_id="py_fixture")
     element_ref = {
