@@ -1,0 +1,89 @@
+name: 09 R1.2 Agent-only five-target capacity observations
+run-name: R1.2 Agent capacity observations ${{ github.sha }}
+
+# Authorized by core-orchestrator #2687/7536554678. Non-landing proof only.
+# Exactly one non-forced push from Agent 1a21d6bd5a3f6d425ccafb3aa780007ce930a024.
+on:
+  push:
+    branches: [proof/09/R1.2-capacity]
+    paths: [.github/workflows/09-r1-2-capacity-proof.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: r12-capacity-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    if: ${{ github.event_name == 'push' && github.repository == 'banodoco/astrid-agent' && github.ref == 'refs/heads/proof/09/R1.2-capacity' && github.run_attempt == 1 && github.event.before == '1a21d6bd5a3f6d425ccafb3aa780007ce930a024' && github.event.after == github.sha && !github.event.forced }}
+    name: R1.2 observe ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            runner: ubuntu-24.04
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+          - target: macos-arm64
+            runner: macos-15
+          - target: macos-x64
+            runner: macos-15-intel
+          - target: windows-x64
+            runner: windows-2025
+    env:
+      B1_APPROVED_TARGET: ${{ matrix.target }}
+      B1_LEAD_MAPPING: https://github.com/banodoco/astrid-dev/issues/2686#issuecomment-7446960211
+      R12_RULING: https://github.com/banodoco/astrid-dev/issues/2687#issuecomment-7536554678
+      B1_APPROVED_PROOF_SHA: ${{ github.sha }}
+      GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
+    steps:
+      - name: Keep checkout bytes identical on all runners
+        shell: bash
+        run: git config --global core.autocrlf false
+      - name: Check out exact Agent-only proof commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          path: proof
+          persist-credentials: false
+      - name: Check out exact App bootstrap and manifest producer (read-only)
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-app
+          ref: 0c3a366b369febf4481b0adcff518d76bdf5f1d7
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20.19.4'
+      - name: Validate and compile isolated collector
+        env:
+          B1_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: bash
+        run: |
+          test "$B1_RUNNER_ENVIRONMENT" = github-hosted
+          python -m py_compile proof/tests/proof/09-r1.2-capacity/capacity-collector.py
+      - name: Observe cold install, retained-version update and generated-workspace backup
+        env:
+          B1_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: bash
+        run: |
+          python proof/tests/proof/09-r1.2-capacity/capacity-collector.py --target "$B1_APPROVED_TARGET" --proof-source proof --candidate candidate --artifact "$RUNNER_TEMP/r12-capacity-artifact"
+      - name: Retain raw samples, observation and console evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          retention-days: 30
+          name: r12-capacity-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/r12-capacity-artifact/
+          if-no-files-found: warn
+          compression-level: 0
