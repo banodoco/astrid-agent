@@ -143,7 +143,7 @@ def _launcher_command() -> list[str]:
 
 def _launcher_timeout() -> float:
     """Allow the runtime's admission budget plus launcher/process overhead."""
-    raw = _configured("ASTRID_RUNTIME_ADMISSION_TIMEOUT_SECONDS") or "120"
+    raw = _configured("ASTRID_RUNTIME_ADMISSION_TIMEOUT_SECONDS") or "600"
     try:
         admission = float(raw)
     except ValueError as exc:
