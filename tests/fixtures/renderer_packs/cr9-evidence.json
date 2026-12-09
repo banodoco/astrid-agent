@@ -2,6 +2,7 @@
   "cache_bytes": 399331,
   "cache_files": 2,
   "cache_size_basis": "Sum of the two measured element-window MOV files.",
+  "cached_render_seconds": 7.728,
   "cached_windows": [
     {
       "bytes": 334603,
@@ -23,9 +24,8 @@
     }
   ],
   "claims_left": [
-    "cold_render_seconds and cached_render_seconds: the hosted test failed before emitting its timing evidence; neither value was supplied in the measured report.",
-    "The four pinned command groups and the editor and clip tests run hosted on the updated tip.",
-    "The orchestrator files the measured cold/cached timings and cache size in the plan evidence folder after the timings are available."
+    "The first command group, the joined editor journey, must pass hosted; workflow dispatch awaits the Lead's resolution of BLOCKED 7568842025.",
+    "The orchestrator files the supplied cold/cached timings and cache size in the plan evidence folder."
   ],
   "classification": "fixture_lossy_final_encode",
   "classification_basis": [
@@ -33,6 +33,7 @@
     "Neither title alpha footprint intersects rows 0:40.",
     "The final H.264 CRF 20 encodes differ by at most 8 channel levels outside the title, compared with 255 in the changed title rows."
   ],
+  "cold_render_seconds": 34.006,
   "cold_windows": [
     {
       "bytes": 334603,
@@ -161,6 +162,18 @@
       "pixels": 12800
     }
   },
-  "record_status": "partial",
-  "schema": 1
+  "record_status": "joined_editor_proof_pending",
+  "schema": 1,
+  "timing_measurement_source": {
+    "branch": "task/128/CR-9",
+    "commit": "998173e99203e11ecf3b01be1ec716cf43ed7ca4",
+    "job_id": 148665062058,
+    "job_name": "integration shard 3 / 4",
+    "report": "https://github.com/banodoco/astrid-dev/issues/3345#issuecomment-7568849879",
+    "repository": "banodoco/astrid-agent",
+    "run_id": 48405096599,
+    "selector": "tests/packs/rendering/test_cr9_joined_proof.py::test_text_only_change_rerenders_no_element_window",
+    "selector_result": "passed",
+    "workflow": "Lanes"
+  }
 }
