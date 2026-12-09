@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from astrid.core._shared.run_logs import LogDecl, declare
 from astrid.packs.runpod import machine
 
@@ -88,3 +90,61 @@ def test_generation_script_finishes_logs_once_on_early_and_generation_failures()
     assert command.count("|| { finish_logs; exit 3; }") == 3
     frame_writer = machine.Path(machine.__file__).with_name("failure_diagnostics.py").read_text(encoding="utf-8")
     assert command.index("finish_logs\n", command.index("rc=$?")) < command.index(shlex.quote(frame_writer))
+
+
+@pytest.mark.parametrize("declarations", ["valid", "malformed"])
+def test_finish_uses_one_python_process_with_identical_files_and_digests(tmp_path, declarations):
+    """Execute the pinned five-process finalizer and CT-8 on the same log bytes."""
+    from astrid.core._shared import run_logs
+
+    reference = Path(__file__).with_name("fixtures") / "ct8_finish_command_942cef2.py.txt"
+    namespace = dict(vars(machine))
+    exec(compile(reference.read_text(), str(reference), "exec"), namespace)
+    remote = tmp_path / "run with spaces ' quoted"
+    out = remote / "out"
+    out.mkdir(parents=True)
+    job = tmp_path / "job"
+    job.mkdir()
+    (job / "stdout").write_bytes(b"job output\n")
+    (job / "stderr").write_bytes(b"job error\n")
+    (remote / "result.json").write_bytes(b'{"ok":false}\n')
+    engine = tmp_path / "engine.log"
+    engine.write_bytes(b"previous job\nthis job\n")
+    run_logs.declare(out, LogDecl("engine", "engine", str(engine), start=len(b"previous job\n")))
+    run_logs.declare(out, LogDecl("absent", "run", "absent.json"))
+    if declarations == "malformed":
+        (out / "logs.json").write_text('{"schema":"invalid"}\n')
+    initial_declarations = (out / "logs.json").read_bytes()
+    counter = tmp_path / "process-count"
+    python = tmp_path / "counted python"
+    python.write_text(
+        "#!/bin/bash\n"
+        f"printf 'started\\n' >> {shlex.quote(str(counter))}\n"
+        f"exec {shlex.quote(sys.executable)} -I \"$@\"\n"
+    )
+    python.chmod(0o755)
+    script = job / "command.sh"
+
+    def run(finalizer):
+        counter.write_text("")
+        script.write_text("#!/bin/bash\n" + finalizer(str(remote), python=str(python)) + "\n")
+        done = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0
+        files = {str(path.relative_to(out)): path.read_bytes() for path in out.rglob("*") if path.is_file()}
+        return done.stdout, files, len(counter.read_text().splitlines())
+
+    baseline_stdout, baseline_files, baseline_count = run(namespace["finish_command"])
+    shutil.rmtree(out / "logs")
+    (out / "logs.json").write_bytes(initial_declarations)
+    stdout, files, count = run(machine.finish_command)
+    assert baseline_count == 5
+    assert count == 1
+    assert stdout == baseline_stdout
+    assert files == baseline_files
+    manifest = json.loads(files["logs/wrapper-manifest.json"])
+    for relative, row in manifest["files"].items():
+        data = files["logs/" + relative]
+        assert row == {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+    expected_mark = "LOGS_MANIFEST_SHA256=" + hashlib.sha256(files["logs/wrapper-manifest.json"]).hexdigest()
+    assert stdout.strip() == expected_mark
+    print(f"log_python_processes: base={baseline_count}, candidate={count}; log files and digests identical")
