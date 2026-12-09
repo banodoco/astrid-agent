@@ -1,4 +1,4 @@
-"""Bounded source trim of literal parent media, without refreshing media."""
+"""Bounded source trim of literal parent media or world clips, without refreshing media."""
 from __future__ import annotations
 
 import copy
@@ -9,7 +9,7 @@ from astrid.sdk import timeline_intent as intent
 from ._command_state import CommandError
 from ._common import TimelineEditError
 from .capture import CLIP_FIELDS, RELATIONS, number
-from .units import trim_source_interval
+from .units import LIVE_SCENE, live_scene_duration, trim_source_interval
 
 
 def clip_trim(ctx, command):
@@ -43,11 +43,12 @@ def clip_trim(ctx, command):
                 number(value, 'for', positive=True)
             elif value is not None:
                 raise CommandError(f'clip.trim v1 does not support {key}', kind='unsupported_timing', ref=ref)
-    if clip['clipType'] not in (None, 'media') or clip['clip_type'] not in (None, 'media'):
+    world = LIVE_SCENE in (clip['clipType'], clip['clip_type'])
+    if not world and (clip['clipType'] not in (None, 'media') or clip['clip_type'] not in (None, 'media')):
         raise CommandError('clip.trim applies to media clips', ref=ref)
     asset = clip['asset']
-    if not isinstance(asset, str) or not asset or any(clip[key] is not None for key in
-            ('asset_id', 'media_id', 'object_id')):
+    if not world and (not isinstance(asset, str) or not asset or any(clip[key] is not None for key in
+            ('asset_id', 'media_id', 'object_id'))):
         raise CommandError('clip.trim requires the current registry asset identity', ref=ref)
     start = number(clip['at'], 'clip.at')
     if start < 0:
@@ -56,16 +57,23 @@ def clip_trim(ctx, command):
         number(clip['hold'], 'clip.hold', positive=True)
     speed = 1 if clip['speed'] is None else clip['speed']
     number(speed, 'clip.speed', positive=True)
-    source = {key: ctx.read('parent/registry', ['assets', asset, key]) for key in
-              ('media_id', 'object_id', 'digest', 'content_digest', 'type', 'duration',
-               'duration_ms', 'duration_seconds', 'source', 'source_window', 'time_map', 'timeMap')}
-    if source['type'] == 'image':
-        raise CommandError('cannot source-trim an image: images have no source window',
-                           kind='unsupported_media', ref=ref)
-    if any(source[key] is not None for key in ('source', 'source_window', 'time_map', 'timeMap')):
-        raise CommandError('clip.trim v1 does not support a mapped media source', kind='unsupported_map', ref=ref)
-    limit = source['duration']
-    number(limit, 'registry source duration', positive=True)
+    if world:
+        # A world's source window is bounded by its own scene package, not a registry asset.
+        limit = live_scene_duration(app)
+        if limit is None:
+            raise CommandError('clip.trim requires the scene manifest duration', ref=ref)
+        source = None
+    else:
+        source = {key: ctx.read('parent/registry', ['assets', asset, key]) for key in
+                  ('media_id', 'object_id', 'digest', 'content_digest', 'type', 'duration',
+                   'duration_ms', 'duration_seconds', 'source', 'source_window', 'time_map', 'timeMap')}
+        if source['type'] == 'image':
+            raise CommandError('cannot source-trim an image: images have no source window',
+                               kind='unsupported_media', ref=ref)
+        if any(source[key] is not None for key in ('source', 'source_window', 'time_map', 'timeMap')):
+            raise CommandError('clip.trim v1 does not support a mapped media source', kind='unsupported_map', ref=ref)
+        limit = source['duration']
+        number(limit, 'registry source duration', positive=True)
     endpoints = []
     for key, arg, default in (('from', 'in_s', 0), ('to', 'out_s', limit)):
         current = default if clip[key] is None else clip[key]
@@ -80,8 +88,11 @@ def clip_trim(ctx, command):
         source_in, source_out, hold = trim_source_interval(source_in, source_out, limit)
     except TimelineEditError as exc:
         raise CommandError(str(exc), ref=ref) from exc
-    ctx.dependency('trim.source', 'entity', {'asset': asset, 'source': source})
-    ctx.bind('trim.target', ref, dependencies=['trim.source'])
+    if world:
+        ctx.bind('trim.target', ref)
+    else:
+        ctx.dependency('trim.source', 'entity', {'asset': asset, 'source': source})
+        ctx.bind('trim.target', ref, dependencies=['trim.source'])
     for key, value in (('from', source_in), ('to', source_out), ('hold', hold)):
         ctx.write(ref, [key], value)
     # Main's clear helpers also tidy empty/null containers and handle legacy

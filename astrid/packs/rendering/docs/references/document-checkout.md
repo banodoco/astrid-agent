@@ -1,5 +1,7 @@
 # Timeline document inspection and held checkout reference
 
+> Not the default route: this detached JSON/checkout reference is not how to author timelines. Use `Timeline` (see the [timeline skill](../../../timeline/docs/SKILL.md)).
+
 Use this page for the complete closure's read/validation shape, media
 inventory, and migration notes. A checkout is a detached snapshot, not a lock.
 The write path is `tl.commit` from the [timeline skill](../../../timeline/docs/SKILL.md), a guarded
