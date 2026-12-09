@@ -7,6 +7,7 @@ while the published film changes only where the text is drawn.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
@@ -93,6 +94,43 @@ def _frame_pixels(path: Path, frame: int) -> np.ndarray:
     return np.frombuffer(raw, dtype=np.uint8).reshape(HEIGHT, WIDTH, 3)
 
 
+def _pixel_difference(before: np.ndarray, after: np.ndarray) -> dict:
+    difference = np.abs(before.astype(np.int16) - after.astype(np.int16))
+    return {
+        "max_abs_rgb": difference.max(axis=(0, 1)).tolist(),
+        "mean_abs_rgb": difference.mean(axis=(0, 1)).tolist(),
+        "changed_pixels": int(np.count_nonzero(np.any(difference, axis=2))),
+        "pixels": int(difference.shape[0] * difference.shape[1]),
+    }
+
+
+def _window_cache_snapshot(root: Path, windows: list[dict]) -> dict:
+    snapshot = {}
+    for window in windows:
+        path = root / f"{window['cache_key']}.mov"
+        stat = path.stat()
+        snapshot[window["cache_key"]] = {
+            "clip_ids": window["clip_ids"],
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "bytes": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+        }
+    return snapshot
+
+
+def _title_alpha_bounds(timeline: dict, output: Path) -> dict:
+    from PIL import Image
+
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.text import rasterize_text_clip
+
+    title = next(clip for clip in timeline["clips"] if clip["id"] == "title-1")
+    rasterize_text_clip(title, WIDTH, HEIGHT, output)
+    with Image.open(output) as image:
+        alpha = image.getchannel("A")
+        return {"bbox": alpha.getbbox(),
+                "top_rows_0_40_bbox": alpha.crop((0, 0, WIDTH, 40)).getbbox()}
+
+
 @pytest.mark.integration
 @pytest.mark.timeout(600)
 def test_text_only_change_rerenders_no_element_window(tmp_path, remotion_runtime_environment):
@@ -141,13 +179,16 @@ def test_text_only_change_rerenders_no_element_window(tmp_path, remotion_runtime
     edited_timeline = _timeline(package, title="TextOnlyAfter", element_ref=element_ref)
 
     cold_output, cold_seconds, cold_provenance = _render(tmp_path / "cold", cold_timeline, "cold.mp4")
+    cold_windows = _windows(cold_provenance)
+    # Snapshot before the edited render, so a rewrite cannot erase its evidence.
+    cold_cache = _window_cache_snapshot(Path(elements.cache_root()), cold_windows)
     cached_output, cached_seconds, cached_provenance = _render(
         tmp_path / "cached", edited_timeline, "cached.mp4")
+    cached_windows = _windows(cached_provenance)
+    cached_cache = _window_cache_snapshot(Path(elements.cache_root()), cached_windows)
 
     assert cold_provenance["routing"]["resolved_backend"] == "rendering.ffmpeg"
     assert cached_provenance["routing"]["resolved_backend"] == "rendering.ffmpeg"
-    cold_windows = _windows(cold_provenance)
-    cached_windows = _windows(cached_provenance)
     clipped = {tuple(row["clip_ids"]): row for row in cold_windows}
     cached_clipped = {tuple(row["clip_ids"]): row for row in cached_windows}
     assert set(clipped) == {("square-1",), ("world-1",)}, cold_windows
@@ -159,6 +200,28 @@ def test_text_only_change_rerenders_no_element_window(tmp_path, remotion_runtime
 
     cold_frame = _frame_pixels(cold_output, 15)
     cached_frame = _frame_pixels(cached_output, 15)
+    diagnostics = {
+        "frame": 15,
+        "channel_order": "RGB",
+        "top_rows_0_40": _pixel_difference(cold_frame[:40], cached_frame[:40]),
+        "title_rows_90_150": _pixel_difference(cold_frame[90:150], cached_frame[90:150]),
+        "cold_cache": cold_cache,
+        "cached_cache": cached_cache,
+        "cache_bytes_identical": {
+            key: cold_cache[key]["sha256"] == cached_cache[key]["sha256"]
+            for key in cold_cache
+        },
+        "cache_snapshots_identical": cold_cache == cached_cache,
+        "title_alpha_bounds": {
+            "cold": _title_alpha_bounds(cold_timeline, tmp_path / "cold-title.png"),
+            "cached": _title_alpha_bounds(edited_timeline, tmp_path / "cached-title.png"),
+        },
+        "corner_rgb": {"cold": cold_frame[170, 10].tolist(),
+                       "cached": cached_frame[170, 10].tolist()},
+    }
+    diagnostic_json = json.dumps(diagnostics, indent=2, sort_keys=True)
+    (tmp_path / "cr9-pixel-diagnostics.json").write_text(diagnostic_json + "\n")
+    print(f"CR9_PIXEL_DIAGNOSTICS_BEGIN\n{diagnostic_json}\nCR9_PIXEL_DIAGNOSTICS_END", flush=True)
     # Rows above the centred 48px title carry only the cached world and
     # Python windows, so they stay pixel-identical; the title rows change.
     assert np.array_equal(cold_frame[:40], cached_frame[:40])
