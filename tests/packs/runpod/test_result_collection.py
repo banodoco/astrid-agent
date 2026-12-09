@@ -57,7 +57,7 @@ def collection_case(machine_case, tmp_path, monkeypatch):
         c.artifacts = {"artifacts/cpu.png": b"png-bytes", **{
             f"artifacts/take-{i}.bin": f"take-{i}".encode() for i in range(1, c.count)}}
         c.extras = {"staging/intermediate.bin": b"unlisted staging bytes",
-                    "duplicate/cpu.png": b"png-bytes", "logs/unlisted.log": b"unlisted log"}
+                    "duplicate/cpu.png": b"png-bytes", "staging/unlisted.log": b"unlisted log"}
         for name, data in {**c.artifacts, **c.extras}.items():
             c.pod.files[c.out + "/" + name] = data
         c.receipt = {"outputs": [{"path": name, "name": "take", "role": "result",
@@ -219,7 +219,7 @@ def test_result_collection_refuses_unsafe_or_unrecorded_entries(collection_case,
 
 
 def test_host_keeps_not_fetched_rows_in_machine_terminal(tmp_path, monkeypatch):
-    """The card's terminal requirement; the needed host edit awaits scope approval."""
+    """CT-2's omitted-file rows reach the host's terminal machine record."""
     from astrid.core.execution import generic_host, machine_run
 
     rows = [{"path": "staging/unused.bin", "status": "not_fetched", **_entry(b"unused")}]

@@ -107,8 +107,8 @@ def test_completed_job_log_fetch_budget(completed_case, fault):
     assert fetched["returncode"] == 0 and fetched["result"]["status"] == "succeeded"
     assert (destination / "artifacts/cpu.png").read_bytes() == b"png-bytes"
     assert "manifest.json" in fetched["files"]
-    # Budget: one authenticated manifest, two outputs, two log attempts; no retry/failure fallback.
-    assert c.output_reads == [rm.MANIFEST_NAME, "artifacts/cpu.png", "manifest.json",
+    # Budget: authenticated inventory, result manifest, one archive, two log attempts; no retry/failure fallback.
+    assert c.output_reads == [rm.MANIFEST_NAME, "manifest.json", "result.tar",
                               "logs/engine.log", "logs/stdout.log"]
     assert (destination / "logs/stdout.log").read_bytes() == b"verified log\n"
     if fault:
@@ -116,9 +116,13 @@ def test_completed_job_log_fetch_budget(completed_case, fault):
         assert fetched["logs_unavailable"] == {"logs/engine.log": reason}
         assert "logs/engine.log" not in fetched["files"]
         assert not (destination / "logs/engine.log").exists()
+        assert fetched["not_fetched"] == [{"path": "logs/engine.log", "status": "not_fetched",
+                                           "sha256": hashlib.sha256(b"verified log\n").hexdigest(),
+                                           "size": len(b"verified log\n") + (fault == "size")}]
     else:
         assert not fetched.get("logs_unavailable")
         assert Path(fetched["files"]["logs/engine.log"]).read_bytes() == b"verified log\n"
+        assert fetched["not_fetched"] == []
     assert c.read()["lease"]["state"] == "idle"
     c.host.release()
 

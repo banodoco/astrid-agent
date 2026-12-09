@@ -16,7 +16,8 @@ Money rules (pinned by ``tests/packs/runpod/test_machine.py``):
   starts, so a crashed host's job is cancelled by ``recover()``.
 * the pod keeps one long-lived Runtime (T5f): after the digest-verified fetch a
   detached reset (``pod_reset``) restores the empty-realm template in place,
-  before the lease settles warm; a failed reset releases the pod. The next job's
+  after host terminal publication and before the lease settles warm; a failed
+  reset releases the pod. The next job's
   command opens the prepared connection: no ``up`` and no ``connect`` per job.
 
 Warm reuse is keyed on one machine-custody digest of the account, the observed
@@ -538,6 +539,8 @@ class MachineLease:
     custody: Mapping[str, Any]
     warm: bool
     released: bool = False
+    #: The host owns the finalizer; the lease stays active until its reset completes.
+    cleanup_pending: bool = False
     #: The job's run directory and detached job directory, removed by the reset.
     run_dir: str | None = None
     job_dir: str | None = None
@@ -651,11 +654,21 @@ class RunPodMachine:
         self.adapter = adapter
         self._begin, self._done = begin, done
         self._observe_mounts = observe_mounts
+        self._register_cleanup: Callable[[Callable[[bool], None]], None] | None = None
 
     def for_host(self, adapter: Any, *, begin: Callable[[Any], None], done: Callable[[Any], None],
                  observe_mounts: Callable[[str, str], Mapping[str, Any]] | None = None) -> "RunPodMachine":
         return type(self)(adapter, begin=begin, done=done,
                           observe_mounts=observe_mounts or getattr(adapter, "observe_mounts", None))
+
+    def defer_cleanup(self, register: Callable[[Callable[[bool], None]], None]) -> None:
+        """Let the host run verified cleanup after its terminal publication.
+
+        The finalizer receives whether publication was confirmed. An unknown
+        outcome releases the exact pod instead of resetting it for warm reuse.
+        Direct machine callers keep the synchronous release contract.
+        """
+        self._register_cleanup = register
 
     def failure_recorder(self, job: Any, machine_of: Callable[[], Mapping[str, Any] | None],
                          timing: Any) -> Callable[[Mapping[str, Any]], None]:
@@ -896,15 +909,16 @@ class RunPodMachine:
 
     def _start(self, lease: MachineLease, job: Any, *, cancelled: Callable[[], bool] | None,
                check_cancelled: Callable[[], None]) -> MachineRun:
+        import tarfile
+
         adapter = self._require()
         placement, state, ops = adapter.placement, lease.state, lease.claim.ops
         run_id = uuid.uuid4().hex
         remote_root = f"{RUNS_ROOT}/{run_id}"
-        placement._exec_ok(state, f"mkdir -p {shlex.quote(remote_root + '/in')} {shlex.quote(remote_root + '/out')}",
-                           "job directory")
         check_cancelled()
         staging = Path(job.scratch) / "machine"
         staging.mkdir(parents=True, exist_ok=True)
+        members: list[tuple[str, Path]] = []
         shipped: dict[str, Any] = {}
         for name, value in sorted(job.inputs.items()):
             check_cancelled()
@@ -915,8 +929,7 @@ class RunPodMachine:
                 if local.is_symlink() or not local.is_file():
                     raise MachineError(f"job input {name!r} is not a regular file")
                 remote = f"{remote_root}/in/{name}{''.join(local.suffixes)[-16:]}"
-                placement._put_checked(state, local, remote)
-                check_cancelled()
+                members.append((remote.removeprefix(remote_root + "/"), local))
                 shipped[name] = remote
             else:
                 shipped[name] = value
@@ -926,8 +939,7 @@ class RunPodMachine:
             def ship(local):
                 check_cancelled()
                 remote = f"{remote_root}/in/entry-{local.name}"
-                placement._put_checked(state, local, remote)
-                check_cancelled()
+                members.append((f"in/entry-{local.name}", local))
                 return remote
             public_inputs = read_archive(Path(str(job.inputs["entry_inputs"])), staging / "entry-inputs", map_file=ship)
         bindings = json.loads(shipped.pop("workflow_inputs", "{}") or "{}")
@@ -951,21 +963,48 @@ class RunPodMachine:
         local_job.write_text(json.dumps(body, sort_keys=True, indent=2) + "\n", encoding="utf-8")
         from .failure_diagnostics import graph_facts
         lease.node_ids, lease.node_names = graph_facts(job.inputs.get("source"))
-        check_cancelled()
-        placement._put_checked(state, local_job, f"{remote_root}/{JOB_NAME}")
+        members.append((JOB_NAME, local_job))
         check_cancelled()
         # The active pack selection and the user entry ship with the job; the
         # pod-side run resolves its entry from them only.
         archive, selection = build_selection(job.entry, staging)
-        check_cancelled()
-        placement._put_checked(state, archive, f"{remote_root}/{SELECTION_NAME}")
-        check_cancelled()
-        archive.unlink(missing_ok=True)
+        members.append((SELECTION_NAME, archive))
+        handoff = staging / "job-inputs.tar"
+        remote_handoff = f"{remote_root}/{handoff.name}"
+        try:
+            # Media is already compressed. Stream one tar, retaining the same
+            # paths and job envelope; its directories replace the mkdir request.
+            with tarfile.open(handoff, "w", dereference=True) as payload:
+                for directory in ("in", "out"):
+                    info = tarfile.TarInfo(directory)
+                    info.type, info.mode = tarfile.DIRTYPE, 0o755
+                    payload.addfile(info)
+                for name, local in members:
+                    check_cancelled()
+                    if Path(name).is_absolute() or ".." in Path(name).parts:
+                        raise MachineError(f"unsafe job input path {name!r}")
+                    if local.is_symlink() or not local.is_file():
+                        raise MachineError(f"job input {name!r} is not a regular file")
+                    with local.open("rb") as stream:
+                        info = payload.gettarinfo(fileobj=stream, arcname=name)
+                        info.uid = info.gid = 0
+                        info.uname = info.gname = "root"
+                        info.mode = 0o600
+                        payload.addfile(info, stream)
+            check_cancelled()
+            # put creates its parent directory and waits for pod-side digest verification.
+            placement._put_checked(state, handoff, remote_handoff)
+            check_cancelled()
+        finally:
+            handoff.unlink(missing_ok=True)
+            archive.unlink(missing_ok=True)
         lease.state.note("selection", "shipped", packs=[row["pack_id"] for row in selection["packs"]],
                          entries=[row["id"] for row in selection["entries"]])
-        # The entry check runs inside the job's one command, on the prepared connection.
-        command = generation_command(job.entry, remote_root, mode=job.mode, active_job={
-            "run_id": run_id, "task": job.task_id, "attempt": job.attempt_id})
+        # Extract inside the existing detached start, before the entry check/run.
+        command = (f"tar -xf {shlex.quote(remote_handoff)} -C {shlex.quote(remote_root)} || exit 3\n"
+                   f"rm -f {shlex.quote(remote_handoff)} || exit 3\n"
+                   + generation_command(job.entry, remote_root, mode=job.mode, active_job={
+                       "run_id": run_id, "task": job.task_id, "attempt": job.attempt_id}))
         lease.run_dir = remote_root
         job_id = uuid.uuid4().hex
         check_cancelled()
@@ -1231,9 +1270,10 @@ class RunPodMachine:
         A completed result supplies ``not_fetched``: authenticate its receipt
         first, then fetch only its concrete entries in one pod-built archive.
         The authenticated inventory supplies digest rows for everything omitted.
-        Failure-log folders keep their existing bounded per-file collection.
-        Passing ``logs_unavailable`` on the folder path keeps optional log
-        failures separate; only verified files are installed in the destination.
+        Optional logs follow the result archive on their existing bounded
+        per-file path. Failure-log folders keep that same collection path.
+        Passing ``logs_unavailable`` keeps optional log failures separate;
+        only verified files are installed in the destination.
         """
         manifest_local = scratch / MANIFEST_NAME
         try:
@@ -1403,12 +1443,10 @@ with tarfile.open(target, "w") as archive:
                     for installed in files.values():
                         discard(Path(installed))
                     raise
-            not_fetched.extend({"path": name, "status": "not_fetched",
-                                "sha256": recorded[name]["sha256"], "size": recorded[name]["size"]}
-                               for name in sorted(set(recorded) - set(files)))
-            return files
-
         ordered = sorted(recorded)
+        if not_fetched is not None:
+            # Only optional logs remain after the receipt-selected result archive.
+            ordered = [name for name in ordered if name not in files and name.split("/", 1)[0] == "logs"]
         if logs_unavailable is not None:
             ordered.sort(key=lambda relative: relative.split("/", 1)[0] == "logs")
         for relative in ordered:
@@ -1432,6 +1470,10 @@ with tarfile.open(target, "w") as archive:
                         discard(Path(installed))
                     discard(destination / relative)
                     raise
+        if not_fetched is not None:
+            not_fetched.extend({"path": name, "status": "not_fetched",
+                                "sha256": recorded[name]["sha256"], "size": recorded[name]["size"]}
+                               for name in sorted(set(recorded) - set(files)))
         return files
 
     @staticmethod
@@ -1576,6 +1618,8 @@ with tarfile.open(target, "w") as archive:
 
     def release(self, lease: MachineLease, warm: bool, *, reason: str = "task_failed",
                 failure: BaseException | None = None, stage: str = "execution") -> None:
+        if lease.cleanup_pending:
+            return
         owner = self._require().lease_owner
         _stamp(getattr(lease, "timing", None), "release_started_at", first=True)
         observer_key = abort_event = None
@@ -1585,13 +1629,41 @@ with tarfile.open(target, "w") as archive:
             except Exception:  # noqa: BLE001 - custody: observation setup failure must not prevent exact release
                 _logger.debug("Could not begin failure observation; continuing release", exc_info=True)
                 pass  # _release_impl still fences unsafe custody and reconciles exact release.
-        try:
-            self._release_impl(lease, warm, reason=reason, failure=failure, stage=stage,
-                               abort_event=abort_event, observer_key=observer_key)
-        finally:
+        def ended() -> None:
             _stamp(getattr(lease, "timing", None), "released_at")
             if observer_key is not None:
                 owner.end_failure_observation(observer_key)
+
+        deferred = False
+        try:
+            pending = self._release_impl(lease, warm, reason=reason, failure=failure, stage=stage,
+                                         abort_event=abort_event, observer_key=observer_key)
+            if pending is not None:
+                lease.cleanup_pending = True
+
+                def finalize(terminal_confirmed: bool) -> None:
+                    nonlocal pending
+                    with owner.lock:
+                        cleanup, pending = pending, None
+                    if cleanup is None:
+                        return
+                    try:
+                        cleanup(terminal_confirmed)
+                    finally:
+                        lease.cleanup_pending = False
+                        ended()
+
+                deferred = True
+                try:
+                    assert self._register_cleanup is not None
+                    self._register_cleanup(finalize)
+                except BaseException:
+                    # A failed handoff must not strand the active lease.
+                    finalize(False)
+                    raise
+        finally:
+            if not deferred:
+                ended()
 
     def settle_interrupted_job(self, invocation) -> None:
         """Reconnect the original invocation for failed-job verification and reset."""
@@ -1614,8 +1686,8 @@ with tarfile.open(target, "w") as archive:
 
     def _release_impl(self, lease: MachineLease, warm: bool, *, reason: str,
                       failure: BaseException | None, stage: str,
-                      abort_event: Any = None, observer_key: Any = None) -> None:
-        """Reset a verified job's Runtime, then settle idle; release unsafe custody."""
+                      abort_event: Any = None, observer_key: Any = None) -> Callable[[bool], None] | None:
+        """Verify before publication; only reset and lease cleanup may be deferred."""
         from .worker_preparation import AcquisitionUnresolvedError
 
         adapter = self._require()
@@ -1767,17 +1839,6 @@ with tarfile.open(target, "w") as archive:
             warm, reason = False, rejection
         elif failure is not None:
             warm = True
-        if warm and job is not None and reason != "verification_timeout":
-            try:
-                self._reset(lease, verify_deadline=verify_deadline, paid_expiry=paid_expiry)
-                if (verify_deadline is not None and time.monotonic() >= verify_deadline) or owner.clock() >= paid_expiry:
-                    raise MachineError("failure reset exceeded the original paid limit")
-            except Exception as exc:  # noqa: BLE001 - custody: any failed reset must release the exact pod
-                _logger.debug("Remote reset failed; releasing the exact pod", exc_info=True)
-                lease.state.note("reset", "failed", error=type(exc).__name__)
-                warm, reason = False, "reset_failed"
-        if warm and stale:
-            self._save_installation(owner, lease, preparation, {"state": "stale_after_failure"})
         unreaped = getattr(lease.claim.ops, "unreaped_child", None)
         if unreaped is not None:
             owner.fence_unreaped_observer(lease.lease, lease.claim.pod_id, unreaped)
@@ -1796,49 +1857,76 @@ with tarfile.open(target, "w") as archive:
                 progress_phase=lease.failure_progress_phase)
         outcome = ("cancelled" if isinstance(failure, MachineRunCancelled) else
                    "failed" if failure else "success")
-        if not warm and summary is not None:
+
+        def complete(terminal_confirmed: bool) -> None:
+            nonlocal warm, reason
+            if not terminal_confirmed:
+                warm, reason = False, "settlement_unverified"
+            if warm and job is not None and reason != "verification_timeout":
+                try:
+                    self._reset(lease, verify_deadline=verify_deadline, paid_expiry=paid_expiry)
+                    if (verify_deadline is not None and time.monotonic() >= verify_deadline) or owner.clock() >= paid_expiry:
+                        raise MachineError("failure reset exceeded the original paid limit")
+                except Exception as exc:  # noqa: BLE001 - custody: any failed reset must release the exact pod
+                    _logger.debug("Remote reset failed; releasing the exact pod", exc_info=True)
+                    lease.state.note("reset", "failed", error=type(exc).__name__)
+                    warm, reason = False, "reset_failed"
+            if warm and stale:
+                self._save_installation(owner, lease, preparation, {"state": "stale_after_failure"})
+            unreaped = getattr(lease.claim.ops, "unreaped_child", None)
+            if unreaped is not None:
+                owner.fence_unreaped_observer(lease.lease, lease.claim.pod_id, unreaped)
+                lease.claim.ops = original_ops
+                raise AcquisitionUnresolvedError("bounded pod observer remains alive; exact custody is pending")
+            if not warm and summary is not None:
+                try:
+                    owner.note_failed_job(lease.lease, summary, outcome=outcome, node_ids=lease.node_ids,
+                                          node_names=lease.node_names)
+                except Exception:  # noqa: BLE001 - custody: diagnostic failure must not prevent unsafe release
+                    _logger.debug("Could not record the failed job before release", exc_info=True)
+                    pass  # Unsafe release still has priority over a diagnostic read/write.
+            self._finish(lease.lease)
+            if warm:
+                try:
+                    owner.settle(lease.lease, outcome=outcome, failure=summary, node_ids=lease.node_ids,
+                                 node_names=lease.node_names)
+                except Exception:  # noqa: BLE001 - custody: any settlement failure must still release the exact pod
+                    _logger.debug("Job settlement failed; releasing the exact pod", exc_info=True)
+                    if observer_key is not None:
+                        owner.end_failure_observation(observer_key)
+                    owner.release(reason="settlement_unverified", _expected_operation=lease.lease.operation_id,
+                                  expected_machine_id=lease.claim.pod_id)
+                    raise
+                lease.released = True
+                lease.kept, lease.release_reason = True, reason if reason == "verification_timeout" else None
+                record = owner._read()
+                info = record["lease"]
+                lease.expires_at = info.get("idle_expires_at")
+                lease.cost_usd = record.get("estimated_cost_usd", 0) + max(0, owner.clock() - info.get("accounted_at", info["started_at"])) * info.get("hourly_usd", 0) / 3600
+                lease.preparation_state = (info.get("preparation") or {}).get("state")
+                return
             try:
-                owner.note_failed_job(lease.lease, summary, outcome=outcome, node_ids=lease.node_ids,
-                                      node_names=lease.node_names)
-            except Exception:  # noqa: BLE001 - custody: diagnostic failure must not prevent unsafe release
-                _logger.debug("Could not record the failed job before release", exc_info=True)
-                pass  # Unsafe release still has priority over a diagnostic read/write.
-        self._finish(lease.lease)
-        if warm:
-            try:
-                owner.settle(lease.lease, outcome=outcome, failure=summary, node_ids=lease.node_ids,
-                             node_names=lease.node_names)
-            except Exception:  # noqa: BLE001 - custody: any settlement failure must still release the exact pod
-                _logger.debug("Job settlement failed; releasing the exact pod", exc_info=True)
                 if observer_key is not None:
                     owner.end_failure_observation(observer_key)
-                owner.release(reason="settlement_unverified", _expected_operation=lease.lease.operation_id,
+                lease.kept, lease.release_reason = False, reason
+                owner.release(reason=reason, _expected_operation=lease.lease.operation_id,
                               expected_machine_id=lease.claim.pod_id)
-                raise
+            except AcquisitionUnresolvedError:
+                # A deadline or explicit release may already own the one terminal
+                # transition while it waits for this exact drain.
+                with owner.lock:
+                    record = owner._read()
+                    if not (owner._release_inflight and record is not None
+                            and record.get("operation_id") == lease.lease.operation_id
+                            and record.get("lease", {}).get("state") == "releasing"):
+                        raise
             lease.released = True
-            lease.kept, lease.release_reason = True, reason if reason == "verification_timeout" else None
-            record = owner._read()
-            info = record["lease"]
-            lease.expires_at = info.get("idle_expires_at")
-            lease.cost_usd = record.get("estimated_cost_usd", 0) + max(0, owner.clock() - info.get("accounted_at", info["started_at"])) * info.get("hourly_usd", 0) / 3600
-            lease.preparation_state = (info.get("preparation") or {}).get("state")
-            return
-        try:
-            if observer_key is not None:
-                owner.end_failure_observation(observer_key)
-            lease.kept, lease.release_reason = False, reason
-            owner.release(reason=reason, _expected_operation=lease.lease.operation_id,
-                          expected_machine_id=lease.claim.pod_id)
-        except AcquisitionUnresolvedError:
-            # A deadline or explicit release may already own the one terminal
-            # transition while it waits for this exact drain.
-            with owner.lock:
-                record = owner._read()
-                if not (owner._release_inflight and record is not None
-                        and record.get("operation_id") == lease.lease.operation_id
-                        and record.get("lease", {}).get("state") == "releasing"):
-                    raise
-        lease.released = True
+
+        if (self._register_cleanup is not None and warm and job is not None
+                and reason != "verification_timeout"):
+            return complete
+        complete(True)
+        return None
 
     def _reset(self, lease: MachineLease, *, verify_deadline: float | None = None,
                paid_expiry: float | None = None) -> dict[str, Any]:
