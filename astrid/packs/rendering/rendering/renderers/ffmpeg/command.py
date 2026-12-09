@@ -463,6 +463,15 @@ def _asset_input_argv(inputs: RenderCommandInputs) -> list[str]:
             is_still = asset_path.suffix.lower() in {
                 ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"
             }
+        if not is_still and asset_path.suffix.lower() in {".webm", ".mkv"}:
+            # The native VP9 decoder drops the alpha plane (the same reason
+            # the ffmpeg-compositor finalizer forces libvpx-vp9), so a probed
+            # VP9 input is decoded with libvpx or its transparency is lost
+            # before the layered graph's format=rgba can composite it.
+            from astrid.core.media import ffprobe_metadata
+
+            if ffprobe_metadata(asset_path).video_codec == "vp9":
+                argv.extend(["-c:v", "libvpx-vp9"])
         if is_still:
             # Image files are one-frame sources.  Loop only typed stills and
             # bound the input to the latest authored clip end; media clips
