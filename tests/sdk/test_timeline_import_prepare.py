@@ -330,7 +330,9 @@ def test_inventory_to_prepare_reports_unknown_unpinned_transition_from_source_pa
 
 def test_check_import_manifest_refuses_unknown_format_and_unsatisfied_pin():
     with pytest.raises(TimelineEditError, match="newer Astrid"):
-        check_import_manifest({"format": "astrid.timeline/2", "elements": []}, elements=[])
+        check_import_manifest({"format": "astrid.timeline/3", "elements": []}, elements=[])
+    for supported in ("astrid.timeline/1", "astrid.timeline/2"):
+        check_import_manifest({"format": supported, "elements": []}, elements=[])
     manifest = {"format": "astrid.timeline/1", "elements": [
         {"packId": "astrid_motion", "kind": "effect", "id": "pinned", "revision": "sha256:old", "pinned": True},
     ]}

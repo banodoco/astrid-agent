@@ -14,9 +14,9 @@ from astrid.core.timeline.asset_dimensions import canonicalize_asset_dimensions
 from astrid.core.timeline.authoring_bundle import compile_authoring_candidate
 from astrid.sdk.timeline._common import TimelineEditError
 from astrid.sdk.timeline_duplicate import _copy_source, copy_content, id_map
+from astrid.sdk.timeline_format import SUPPORTED_FORMATS
 from astrid.sdk.timeline_restructure import STRUCTURE_KEY
 
-FORMAT = "astrid.timeline/1"
 TRANSCRIPT_SCHEMA = "media.transcript/v1"
 TRANSCRIPT_REFERENCES_SCHEMA = "media.transcript.references/v1"
 TEXT_BINDING_SCHEMA = "workspace.shot.text_binding.identity/v1"
@@ -57,7 +57,7 @@ def check_import_manifest(manifest: Mapping[str, Any], *, elements: Any = None) 
     """Check a manifest against this installation before any archive bytes are uploaded."""
     if not isinstance(manifest, Mapping):
         _fail("timeline archive manifest must be a JSON object")
-    if manifest.get("format") != FORMAT:
+    if manifest.get("format") not in SUPPORTED_FORMATS:
         _fail("This timeline was made with a newer Astrid; update Astrid to open it.")
     declared = manifest.get("elements", [])
     if not isinstance(declared, list):

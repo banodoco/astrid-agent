@@ -13,11 +13,14 @@ from typing import Any
 from urllib.parse import quote
 
 from astrid.sdk.pagination import paged_rows
+from astrid.sdk.timeline_format import (
+    DOCUMENT_ENTRY, FORMAT_V1, SAFE_NAME_CHARS, is_exportable_document, referenced_media,
+)
 from astrid.sdk.timeline_import_prepare import check_import_manifest, prepare_import
 
 _HEX = re.compile(r"^[0-9a-f]{64}$")
 _TRANSCRIPT = re.compile(r"^transcripts/([0-9a-f]{64})\.([A-Za-z0-9_.%~-]+)\.json$")
-_SAFE_SOURCE = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-"
+_SAFE_SOURCE = SAFE_NAME_CHARS
 _MAX_METADATA_BYTES = 64 * 1024 * 1024
 _INLINE_COMMIT_LIMIT = 768 * 1024
 _CHUNK_SIZE = 1024 * 1024
@@ -60,7 +63,7 @@ def _read_json(archive: zipfile.ZipFile, name: str, max_bytes: int) -> Any:
         raise ValueError(f"timeline archive entry {name!r} is not valid UTF-8 JSON") from exc
 
 
-def _validate_media_archive(archive: zipfile.ZipFile, manifest: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+def _validate_media_archive(archive: zipfile.ZipFile, manifest: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str], list[str]]:
     infos = archive.infolist()
     names = [info.filename for info in infos]
     if len(names) != len(set(names)):
@@ -81,6 +84,10 @@ def _validate_media_archive(archive: zipfile.ZipFile, manifest: Mapping[str, Any
     transcript_rows = manifest.get("transcripts")
     if not isinstance(media_rows, list) or not isinstance(transcript_rows, list):
         raise ValueError("timeline manifest media and transcripts must be arrays")
+    # Documents arrived with astrid.timeline/2; a /1 archive can't carry any.
+    document_rows = manifest.get("documents", [])
+    if not isinstance(document_rows, list) or (manifest.get("format") == FORMAT_V1 and document_rows):
+        raise ValueError("timeline manifest documents must be an array (and need astrid.timeline/2)")
     media: list[dict[str, Any]] = []
     expected_media: set[str] = set()
     seen_digests: set[str] = set()
@@ -129,12 +136,22 @@ def _validate_media_archive(archive: zipfile.ZipFile, manifest: Mapping[str, Any
             raise ValueError(f"timeline archive is missing transcript entry {name!r}")
         transcripts.append(name)
 
-    expected = {"manifest.json", "timeline.json", *expected_media, *transcripts}
+    documents: list[str] = []
+    for index, name in enumerate(document_rows):
+        if not isinstance(name, str) or not DOCUMENT_ENTRY.fullmatch(name):
+            raise ValueError(f"timeline manifest document entry {index} has an unsafe archive name")
+        if name in documents:
+            raise ValueError(f"timeline manifest repeats document entry {name!r}")
+        if name not in names:
+            raise ValueError(f"timeline archive is missing document entry {name!r}")
+        documents.append(name)
+
+    expected = {"manifest.json", "timeline.json", *expected_media, *transcripts, *documents}
     extras = sorted(set(names) - expected)
     missing = sorted(expected - set(names))
     if extras or missing:
         raise ValueError(f"timeline archive entries do not match its manifest (extra={extras}, missing={missing})")
-    return media, transcripts
+    return media, transcripts, documents
 
 
 def _transport(client: Any) -> Any:
@@ -230,6 +247,54 @@ def _source_document_rows(archive: zipfile.ZipFile, names: list[str]) -> list[di
     return output
 
 
+def _source_documents(archive: zipfile.ZipFile, names: list[str]) -> list[dict[str, Any]]:
+    """Read and validate carried project documents (budgeted like transcripts)."""
+    output: list[dict[str, Any]] = []
+    used = 0
+    seen: set[str] = set()
+    for name in names:
+        used += archive.getinfo(name).file_size
+        if used > _MAX_METADATA_BYTES:
+            raise ValueError("timeline documents exceed the 64 MiB metadata limit")
+        row = _read_json(archive, name, _MAX_METADATA_BYTES)
+        if not isinstance(row, Mapping):
+            raise ValueError(f"document archive entry {name!r} must contain a JSON object")
+        document_id, kind, content = row.get("document_id"), row.get("kind"), row.get("content", None)
+        if (not isinstance(document_id, str) or not isinstance(kind, str) or "content" not in row
+                or name != "documents/" + quote(document_id, safe=_SAFE_SOURCE) + ".json"):
+            raise ValueError(f"document archive entry {name!r} does not match its document identity")
+        if not is_exportable_document(document_id, kind):
+            raise ValueError(f"document archive entry {name!r} has a kind or identity that cannot be imported")
+        if row.get("format") != ("markdown" if isinstance(content, str) else "json") or document_id in seen:
+            raise ValueError(f"document archive entry {name!r} has an inconsistent format")
+        seen.add(document_id)
+        output.append({"document_id": document_id, "kind": kind, "content": content, "version": row.get("version")})
+    return output
+
+
+def _target_document_id(project_id: str, source_id: str) -> str:
+    """Deterministic target id, so a repeated import recreates nothing new."""
+    return "document:" + str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(["astrid.timeline-import", project_id, source_id])))
+
+
+def _create_documents(client: Any, project_id: str, documents: list[dict[str, Any]]) -> dict[str, Any]:
+    """Recreate carried documents; the timeline is already committed, so report failures."""
+    created: list[dict[str, str]] = []
+    failed: list[dict[str, str]] = []
+    for document in documents:
+        target_id = _target_document_id(project_id, document["document_id"])
+        try:
+            key = hashlib.sha256(json.dumps([target_id, document["kind"], document["content"]], sort_keys=True,
+                                            ensure_ascii=False).encode("utf-8")).hexdigest()
+            result = client.documents.create(project=project_id, kind=document["kind"], content=document["content"],
+                                             document_id=target_id, idempotency_key=key)
+            _result_data(result, f"creating document {document['document_id']}")
+            created.append({"source_document_id": document["document_id"], "document_id": target_id, "kind": document["kind"]})
+        except Exception as exc:  # noqa: BLE001 - the commit landed; list what did not copy
+            failed.append({"source_document_id": document["document_id"], "kind": document["kind"], "error": str(exc)})
+    return {"created": created, "failed": failed}
+
+
 def import_timeline(client: Any, path: str | Path, project: str | None = None, name: str | None = None) -> dict[str, Any]:
     """Import an archive after full preflight, streaming each missing object once."""
     archive_path = Path(path)
@@ -248,8 +313,8 @@ def import_timeline(client: Any, path: str | Path, project: str | None = None, n
             raise ValueError("timeline archive manifest must be a JSON object")
         # Unknown formats fail immediately with the supported recovery message.
         check_import_manifest(manifest)
-        media_rows, transcript_names = _validate_media_archive(archive, manifest)
-        metadata_names = ("manifest.json", "timeline.json", *transcript_names)
+        media_rows, transcript_names, document_names = _validate_media_archive(archive, manifest)
+        metadata_names = ("manifest.json", "timeline.json", *transcript_names, *document_names)
         if "timeline.json" not in names:
             raise ValueError("timeline archive is missing timeline.json")
         metadata_bytes = sum(archive.getinfo(entry).file_size for entry in metadata_names)
@@ -259,6 +324,7 @@ def import_timeline(client: Any, path: str | Path, project: str | None = None, n
         if not isinstance(timeline, Mapping):
             raise ValueError("timeline archive timeline.json must contain an object")
         transcripts = _source_document_rows(archive, transcript_names)
+        documents = _source_documents(archive, document_names)
 
         # Compatibility and all pure copy/compiler checks happen before uploads.
         differences = check_import_manifest(manifest)
@@ -268,9 +334,12 @@ def import_timeline(client: Any, path: str | Path, project: str | None = None, n
                     for row in prepared["publication"].get("dependency_manifest", {}).get("media", [])
                     if isinstance(row, Mapping)}
         declared = {row["sha256"] for row in media_rows}
-        if required != declared:
+        # astrid.timeline/2 also embeds media the document only references (shot
+        # plans ...): extras are fine when the timeline really refers to them.
+        allowed_extra = set() if manifest.get("format") == FORMAT_V1 else set(referenced_media(timeline))
+        if not required <= declared or not declared <= required | allowed_extra:
             missing = sorted(required - declared)
-            extra = sorted(declared - required)
+            extra = sorted(declared - required - allowed_extra)
             details = []
             if missing:
                 details.append("missing " + ", ".join(missing))
@@ -326,6 +395,8 @@ def import_timeline(client: Any, path: str | Path, project: str | None = None, n
         if not isinstance(media_receipt, Mapping):
             media_receipt = {"count": len(media_rows), "bytes": sum(item["size"] for item in media_rows)}
         result["media"] = {**dict(media_receipt), "uploaded": uploaded_count, "uploaded_bytes": uploaded_bytes}
+        if document_names:
+            result["documents"] = _create_documents(client, project_id, documents)
         result.setdefault("missing_effects", differences["missing_effects"])
         result.setdefault("different_effects", differences["different_effects"])
         return result
