@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from astrid.installer import tools
+from tests.installer_capacity_fixtures import with_capacity
 
 TARGET = "windows-x64" if sys.platform == "win32" else "linux-x64"
 EXE_SUFFIX = ".exe" if sys.platform == "win32" else ""
@@ -307,6 +308,7 @@ def test_update_stages_recorded_git_from_restricted_service_environment(tmp_path
     pins = manifest()
     pins.update({"agent": {"sha": "a" * 40}, "runtime": {"sha": "b" * 40}})
     pins["tools"].update({"uv": {"version": "1.0.0"}, "python": {"version": "3.11.9"}})
+    pins = with_capacity(pins, monkeypatch, tmp_path)
     with pytest.raises(Staged):
         installer.stage(pins, installer.root, tmp_path / "data")
     assert captured["ASTRID_GIT_EXECUTABLE"] == str(git)
