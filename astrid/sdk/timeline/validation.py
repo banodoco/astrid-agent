@@ -604,6 +604,27 @@ def _timing_parent_view(bundle: Mapping[str, Any]) -> Mapping[str, Any]:
             "config": {**timing_config, "clips": clips}}}
 
 
+def _installed_catalog_schema(reference: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The params schema of the one installed-catalog element matching ``reference`` exactly.
+
+    Reads the same installed catalog projection the SDK uses elsewhere
+    (``list_element_descriptors``).  Returns None unless exactly one descriptor
+    matches packId, id, kind and revision.
+    """
+    from astrid.core.element.catalog import list_element_descriptors
+
+    try:
+        descriptors = list_element_descriptors(
+            pack_id=reference.get("packId"), include_shadowed=True)
+    except Exception:  # noqa: BLE001 - an unreadable catalog authorizes nothing
+        return None
+    exact = [row for row in descriptors if isinstance(row, Mapping) and all(
+        row.get(key) == reference.get(key) for key in ("packId", "id", "kind", "revision"))]
+    if len(exact) != 1 or not isinstance(exact[0].get("schema"), Mapping):
+        return None
+    return cast(Mapping[str, Any], exact[0]["schema"])
+
+
 def _schema_for_selected(
     clip: Mapping[str, Any], *, schema_inputs: Sequence[Any], realm_id: str | None, project: str,
     required: bool = True, identity_only: bool = False,
@@ -636,6 +657,12 @@ def _schema_for_selected(
         if len(exact) == 1:
             matches.append((verified, objects, exact[0]))
     if not matches:
+        # No project-pack admission names this element.  A clip placed from the
+        # installed pack catalog carries an exact {packId, id, kind, revision}
+        # identity; validate against that installed element's own schema.
+        installed = _installed_catalog_schema(reference)
+        if installed is not None:
+            return installed
         if not required:
             return None
         _fail("elementRef", "selected project element has no unique retained schema")
