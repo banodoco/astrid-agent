@@ -898,6 +898,8 @@ class RunPodMachine:
                check_cancelled: Callable[[], None]) -> MachineRun:
         import tarfile
 
+        from .remote_placement import input_cache_command
+
         adapter = self._require()
         placement, state, ops = adapter.placement, lease.state, lease.claim.ops
         run_id = uuid.uuid4().hex
@@ -929,6 +931,25 @@ class RunPodMachine:
                 members.append((f"in/entry-{local.name}", local))
                 return remote
             public_inputs = read_archive(Path(str(job.inputs["entry_inputs"])), staging / "entry-inputs", map_file=ship)
+        # Keep the job's existing input paths. Only immutable content identities
+        # cross jobs, scoped to this paid claim and verified on the pod before
+        # a member is omitted from CT-4's single upload archive.
+        input_rows = []
+        for name, local in members:
+            check_cancelled()
+            if Path(name).is_absolute() or ".." in Path(name).parts:
+                raise MachineError(f"unsafe job input path {name!r}")
+            if local.is_symlink() or not local.is_file():
+                raise MachineError(f"job input {name!r} is not a regular file")
+            input_rows.append({"path": name, "sha256": sha256_file(local), "size": local.stat().st_size})
+        cache_root = f"{RUNS_ROOT}/.inputs/{lease.lease.operation_id}"
+        lease.run_dir = remote_root  # A failed/cancelled probe must also be swept.
+        ready = any(step.get("step") == "pod_ready" and step.get("status") == "ready"
+                    for step in state.steps)
+        reused = (placement.reuse_inputs(state, remote_root, cache_root, input_rows)
+                  if input_rows and lease.warm and ready else set())
+        members = [(name, local) for name, local in members if name not in reused]
+        check_cancelled()
         bindings = json.loads(shipped.pop("workflow_inputs", "{}") or "{}")
         if not isinstance(bindings, dict):
             raise MachineError("job entry bindings must be an object")
@@ -990,9 +1011,10 @@ class RunPodMachine:
         # Extract inside the existing detached start, before the entry check/run.
         command = (f"tar -xf {shlex.quote(remote_handoff)} -C {shlex.quote(remote_root)} || exit 3\n"
                    f"rm -f {shlex.quote(remote_handoff)} || exit 3\n"
+                   + (input_cache_command("store", remote_root, cache_root, input_rows) + " || exit 3\n"
+                      if input_rows else "")
                    + generation_command(job.entry, remote_root, mode=job.mode, active_job={
                        "run_id": run_id, "task": job.task_id, "attempt": job.attempt_id}))
-        lease.run_dir = remote_root
         job_id = uuid.uuid4().hex
         check_cancelled()
         # The exact detached identity is durable before launch; a lost ACK never
