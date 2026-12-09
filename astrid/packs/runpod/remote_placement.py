@@ -489,6 +489,72 @@ def manifest_command(out_dir: str, python: str = f"{POD_VENV}/bin/python") -> st
     return f"echo {encoded} | base64 -d | {python} - {shlex.quote(out_dir)}"
 
 
+# Runs with the pod's existing Python; no pod-agent change or source re-pin.
+# Cached blobs belong to one paid claim on container disk. A job always gets
+# its own verified copy, so neither its writes nor its reset mutate the cache.
+_INPUT_CACHE_SCRIPT = r'''
+import hashlib, json, os, re, stat, sys, tempfile
+from pathlib import Path
+
+request = json.loads(sys.argv[1])
+root, cache = Path(request["root"]), Path(request["cache"])
+if request["mode"] not in ("reuse", "store") or root.is_symlink() or cache.is_symlink():
+    raise ValueError("invalid input cache request")
+
+def copy_checked(source, destination, row):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(source, flags), "rb") as source_file:
+        info = os.fstat(source_file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size != row["size"]:
+            raise ValueError("input digest or size mismatch")
+        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if destination.parent.is_symlink():
+            raise ValueError("input cache parent is not a directory")
+        fd, temporary = tempfile.mkstemp(prefix=".input-", dir=destination.parent)
+        try:
+            digest, size = hashlib.sha256(), 0
+            with os.fdopen(fd, "wb") as target:
+                for block in iter(lambda: source_file.read(1024 * 1024), b""):
+                    digest.update(block)
+                    size += len(block)
+                    target.write(block)
+            if size != row["size"] or digest.hexdigest() != row["sha256"]:
+                raise ValueError("input digest or size mismatch")
+            os.replace(temporary, destination)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+
+reused = []
+for row in request["inputs"]:
+    relative = Path(row["path"])
+    if (relative.is_absolute() or ".." in relative.parts or relative.parts[:1] != ("in",)
+            or not re.fullmatch(r"[0-9a-f]{64}", row["sha256"])
+            or type(row["size"]) is not int or row["size"] < 0):
+        raise ValueError("invalid cached input identity")
+    local, blob = root / relative, cache / row["sha256"]
+    if request["mode"] == "reuse":
+        try:
+            copy_checked(blob, local, row)
+        except (OSError, ValueError):
+            continue  # Missing, nonregular or changed bytes take the upload path.
+        reused.append(row["path"])
+    else:
+        copy_checked(local, blob, row)
+if request["mode"] == "reuse":
+    print(json.dumps(reused))
+'''
+
+
+def input_cache_command(mode: str, remote_root: str, cache_root: str,
+                        inputs: Sequence[Mapping[str, Any]]) -> str:
+    """One batched copy/verification command; content bytes never ride in it."""
+    request = {"schema": "astrid.runpod.input-cache.v1", "mode": mode,
+               "root": remote_root, "cache": cache_root, "inputs": list(inputs)}
+    encoded = base64.b64encode(_INPUT_CACHE_SCRIPT.encode()).decode()
+    script = f"import base64;exec(base64.b64decode({encoded!r}))"
+    return f"python3 -c {shlex.quote(script)} {shlex.quote(json.dumps(request))}"
+
+
 @dataclass
 class RemoteRun:
     """Mutable bookkeeping for one wrapper run."""
@@ -1186,6 +1252,24 @@ class RemotePlacement:
         return True
 
     # -- step 4 ------------------------------------------------------------
+
+    def reuse_inputs(self, state: RemoteRun, remote_root: str, cache_root: str,
+                     inputs: Sequence[Mapping[str, Any]]) -> set[str]:
+        """Stage only digest-verified hits at this job's private input paths."""
+        code, stdout, _ = self._exec(
+            state, input_cache_command("reuse", remote_root, cache_root, inputs), timeout=60)
+        if code != 0:
+            raise RemotePlacementError("input cache probe failed")
+        try:
+            reused = json.loads(stdout)
+        except ValueError as exc:
+            raise RemotePlacementError("invalid input cache response") from exc
+        expected = {row["path"] for row in inputs}
+        if (not isinstance(reused, list) or any(not isinstance(name, str) or name not in expected
+                                               for name in reused)
+                or len(set(reused)) != len(reused)):
+            raise RemotePlacementError("invalid input cache response")
+        return set(reused)
 
     def _put_checked(self, state: RemoteRun, local: Path, remote: str) -> None:
         """The pod agent verifies the upload digest before publishing the file."""
