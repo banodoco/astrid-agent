@@ -1,0 +1,128 @@
+{
+  "template": {
+    "namespace": "h3",
+    "name": "speech-continue",
+    "purpose": "Keep the first two seconds of existing audiovisual performance exactly and generate a continuation with a line and reaction. Use a source-origin two-second prefix with 48 kHz audio; voice reference and suffix timing are soft. This is native placement, not the captured continuation mode.",
+    "holes": [
+      {
+        "name": "source",
+        "type": "string",
+        "help": "Managed source audiovisual clip.",
+        "source": {
+          "shot": "inputs[use=source].media"
+        }
+      },
+      {
+        "name": "source_range",
+        "type": "array",
+        "help": "Selected source interval in source seconds.",
+        "source": {
+          "shot": "inputs[use=source].range"
+        }
+      },
+      {
+        "name": "voice",
+        "type": "string",
+        "help": "Managed voice reference, not fixed soundtrack.",
+        "source": {
+          "shot": "inputs[use=voice].media"
+        }
+      },
+      {
+        "name": "voice_range",
+        "type": "array",
+        "help": "Bounded voice-reference slice in source seconds (2–15 s).",
+        "source": {
+          "shot": "inputs[use=voice].range"
+        }
+      },
+      {
+        "name": "opening",
+        "type": "string",
+        "help": "Describe the first two seconds: listening silently, no spoken words.",
+        "source": {
+          "set": "opening"
+        }
+      },
+      {
+        "name": "speech",
+        "type": "string",
+        "help": "Describe the spoken line at 2–4 seconds; use <Audio 1> as the speaker's voice, not literal words to say.",
+        "source": {
+          "set": "speech"
+        }
+      },
+      {
+        "name": "reaction",
+        "type": "string",
+        "help": "Describe the reaction at 4–6 seconds without further speech.",
+        "source": {
+          "set": "reaction"
+        }
+      }
+    ]
+  },
+  "request": {
+    "version": 2,
+    "duration": 6,
+    "prompt": [
+      {
+        "during": [
+          0,
+          2
+        ],
+        "text": {
+          "$hole": "opening"
+        }
+      },
+      {
+        "during": [
+          2,
+          4
+        ],
+        "text": {
+          "$hole": "speech"
+        }
+      },
+      {
+        "during": [
+          4,
+          6
+        ],
+        "text": {
+          "$hole": "reaction"
+        }
+      }
+    ],
+    "media": [
+      {
+        "asset": {
+          "$hole": "source"
+        },
+        "role": "timeline",
+        "modality": "video",
+        "at": {
+          "frame": 0
+        },
+        "range": {
+          "$hole": "source_range"
+        }
+      },
+      {
+        "id": "speaker",
+        "asset": {
+          "$hole": "voice"
+        },
+        "role": "reference",
+        "modality": "audio",
+        "range": {
+          "$hole": "voice_range"
+        },
+        "for": "speaker"
+      }
+    ],
+    "settings": {
+      "seed": 42
+    }
+  }
+}

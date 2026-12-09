@@ -367,21 +367,21 @@ def describe_intent_index(snapshot: Any) -> list[dict[str, Any]]:
     """
     native = {
         'place': ('Keep part of the shot', 'Keep existing picture or sound.',
-                  'Exact placements constrain what can be generated.', ['h3:continuation']),
+                  'Exact placements constrain what can be generated.', ['h3:continuation', 'h3:speech-continue', 'h3:speech-on-still']),
         'edit': ('Change part of the shot', 'Open time or a region for generation.',
-                 'Generated content still needs creative inspection.', ['h3:temporal-edit', 'h3:regional-mask']),
+                 'Generated content still needs creative inspection.', ['h3:temporal-edit', 'h3:regional-mask', 'h3:speech-redub']),
         'reference': ('Steer appearance, motion or sound', 'Influence a newly generated shot.',
-                      'References do not promise exact copies.', ['h3:references']),
+                      'References do not promise exact copies.', ['h3:references', 'h3:two-speakers', 'h3:speech-on-still']),
         'guide': ('Steer appearance, motion or sound', 'Select references for an edit.',
                   'Soft timed guides are not available.', ['h3:mouth-mask-speaker']),
         'prompt': ('Describe the shot', 'Describe the desired shot and spoken words.',
-                   'Prompted details are not exact delivery claims.', ['h3:source-free']),
+                   'Prompted details are not exact delivery claims.', ['h3:source-free', 'h3:speech-on-still', 'h3:speech-redub', 'h3:speech-continue', 'h3:two-speakers']),
         'LoRA': ('Change appearance with an adapter', 'Use the supported Character Swap adapter.',
-                 'The adapter has model and arrangement limits.', ['h3:character-swap']),
+                 'The adapter has model and arrangement limits.', ['h3:character-swap', 'h3:late-lora']),
         'settings': ('Choose generation settings', 'Choose seed, steps and turbo settings.',
                      'Changing settings can change cost and results.', ['h3:source-free']),
         'control': ('Steer with a control', 'Inspect current availability before authoring a control.',
-                    'Control contributions are unavailable in the native table.', []),
+                    'Control contributions are unavailable in the native table.', ['h3:control-motion']),
     }
     groups: dict[str, list[dict[str, Any]]] = {}
     document = snapshot.as_dict()

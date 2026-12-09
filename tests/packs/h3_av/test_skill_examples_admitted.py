@@ -775,3 +775,181 @@ def test_timed_guide_recipes_fill_dry_run_and_compile(name, frames, tmp_path, mo
         assert guides[1][1]["positive"][0] == guides[0][0]
         assert guides[1][1]["latent"] == guides[0][1]["latent"]
     assert entries.describe_entry("h3")["capabilities"]["guide"]["params"]["role"]["status"] == "compiles"
+
+
+# CS-8: proof of the authored recipes via public admission and the real CPU graph.
+@pytest.fixture
+def cs8_inputs(tmp_path):
+    source = tmp_path / "source.mkv"
+    _ffmpeg("-f", "lavfi", "-i", "color=c=blue:s=1024x576:r=24:d=6",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "pcm_s16le", "-t", "6", source)
+    start, replacement, mask = [tmp_path / name for name in ("start.png", "replacement.png", "mask.png")]
+    Image.new("RGB", (1024, 576), "yellow").save(start)
+    Image.new("RGB", (1024, 576), "red").save(replacement)
+    mouth = Image.new("L", (1024, 576))
+    mouth.paste(255, (448, 320, 576, 384))
+    mouth.save(mask)
+    left, right, cue = [tmp_path / name for name in ("left.wav", "right.wav", "curve.wav")]
+    for path, freq, rate in ((left, 660, 48000), (right, 880, 48000), (cue, 220, 32000)):
+        _ffmpeg("-f", "lavfi", "-i", f"sine=frequency={freq}:sample_rate={rate}:duration=3",
+                "-c:a", "pcm_s16le", path)
+    return {name: str(path) for name, path in (
+        ("source", source), ("start", start), ("replacement", replacement), ("mask", mask),
+        ("left", left), ("right", right), ("cue", cue))}
+
+
+def _cs8_fill(name, inputs, values):
+    from astrid.core.generation.templates import fill, find
+    template = find(name)
+    assignments = [hole["name"] + "=" + json.dumps(values[hole["name"]])
+                   for hole in template["template"]["holes"] if "set" in hole["source"]]
+    return fill(template, assignments, shot={"shot_id": "cs8", "shot": {"inputs": inputs}})
+
+
+def _cs8_observe(monkeypatch):
+    observed = {}
+    real_build = entries.build_entry
+
+    def capture(*args, **kwargs):
+        built = real_build(*args, **kwargs)
+        observed["graph"] = built["workflow"].compile("api", run_inputs=built["bindings"])
+        observed["view"] = built["plan"]["resolved_job_view"]
+        return built
+
+    monkeypatch.setattr(entries, "build_entry", capture)
+    return observed
+
+
+@pytest.mark.parametrize("name", ["speech-on-still", "speech-redub", "speech-continue",
+                                  "two-speakers", "late-lora"])
+def test_cs8_native_recipes_fill_dry_run_and_compile(name, cs8_inputs, tmp_path, monkeypatch):
+    from astrid.core.generation.templates import fill, find
+    from astrid.packs.h3_av.shared.generation import describe_capabilities
+
+    inputs = [{"use": "start", "media": "start"},
+              {"use": "voice", "media": "left", "range": [0, 3], "for": "speaker"},
+              {"use": "source", "media": "source", "range": [0, 2 if name == "speech-continue" else 6]},
+              {"use": "mask", "media": "mask"}]
+    values = {"opening": "A woman listens silently.", "speech": 'The woman uses <Audio 1> as her voice and says "I saved you a seat."',
+              "reaction": "She watches silently."}
+    if name == "two-speakers":
+        inputs = [{"use": "voice", "media": "right", "range": [0, 3], "for": "right"},
+                  {"use": "voice", "media": "left", "range": [0, 3], "for": "left"}]
+        values = {"left_line": "The left person speaks in <Audio 1>; the right listens.",
+                  "right_line": "The right person replies in <Audio 2>; the left listens."}
+    if name == "late-lora":
+        inputs = [{"use": "character", "media": "source", "range": [1, 3], "for": "performance"},
+                  {"use": "character", "media": "replacement", "for": "replacement"}]
+        values = {"duration": 1, "prompt": "Replace the person in <Video 1> with <Picture 1>."}
+        assert describe_capabilities()["LoRA"]["shared_fields"]["phase"]["status"] == "compiles"
+    if name == "speech-on-still":
+        # Deterministic refusal/recovery witness, not a model cold read.
+        with pytest.raises(ValueError, match=r"tag 'voice'.*missing tagged input"):
+            _cs8_fill("h3:" + name, [row for row in inputs if row["use"] != "voice"], values)
+    request = _cs8_fill("h3:" + name, inputs, values)
+    if name == "speech-on-still":
+        standalone = fill(find("h3:" + name), [
+            key + "=" + json.dumps(value) for key, value in {
+                **values, "start": "start", "voice": "left", "voice_range": [0, 3],
+            }.items()])
+        assert standalone == request
+    observed = _cs8_observe(monkeypatch)
+    result = generate.video(entry="h3", placement="runpod", dry_run=True,
+                            request=_request_file(tmp_path, request), asset_map=cs8_inputs)
+    assert result["status"] == "ready" and result["issues"] == [] and result["fixes"] == [], result
+    view = observed["view"]
+    classes = {row["class_type"] for row in observed["graph"].values()}
+    assert "SamplerCustomAdvanced" in classes
+    if name.startswith("speech-"):
+        assert view["prompt_timing"]["status"] == "soft"
+        assert [row["interval"] for row in view["prompt_timing"]["segments"]] == [[0, 48], [48, 96], [96, 144]]
+        assert any(row["tag"] == "<Audio 1>" and row["for"] == "speaker"
+                   and not row["soundtrack"] for row in view["tag_bindings"])
+        if name == "speech-on-still":
+            assert [row["requested_frame"] for row in view["stills"]] == [0]
+            assert view["delivered_ownership"]["video_frames"]["protected"][0][0] == 0
+        elif name == "speech-continue":
+            assert "MiniMaxH3ExistingVideoMaskedContext" in classes
+            assert view["delivered_ownership"]["audio_samples"]["protected"] == [[0, 96000]]
+        else:
+            assert "H3V2VGranularFractionalDenoise" in classes
+    elif name == "two-speakers":
+        assert view["prompt_timing"]["status"] == "soft"
+        assert [(row["tag"], row["for"], row["soundtrack"]) for row in view["tag_bindings"]] == [
+            ("<Audio 1>", "left", False), ("<Audio 2>", "right", False)]
+    else:
+        assert {"CreateHookLoraModelOnly", "ConditioningSetProperties"} <= classes
+
+
+def test_cs8_control_motion_names_requirement_and_refuses_unqualified(cs8_inputs, tmp_path):
+    from astrid.core.generation.templates import find
+    from astrid.packs.h3_av.shared.generation import describe_capabilities
+
+    document = find("h3:control-motion")
+    assert "minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors" in document["template"]["purpose"]
+    capability = describe_capabilities()["control"]
+    assert capability["status"] == "unavailable", "If qualified, add the compiled-path proof for this recipe."
+    request = _cs8_fill("h3:control-motion",
+                        [{"use": "motion", "media": "source", "range": [0, 3]}],
+                        {"duration": 3, "prompt": "A dancer turns.", "control_type": "pose"})
+    with pytest.raises(GenerationReadinessError, match="role control is unavailable") as refused:
+        generate.video(entry="h3", placement="runpod", dry_run=True,
+                       request=_request_file(tmp_path, request), asset_map=cs8_inputs)
+    assert "supported control types: none" in str(refused.value)
+    assert capability["reason"] in str(refused.value)
+
+
+def test_cs8_intent_index_lists_native_recipes():
+    from astrid.packs.h3_av.shared.contributions import assemble_snapshot
+    from astrid.packs.h3_av.shared.generation import LIMITS, describe_intent_index
+    from astrid.core.generation.templates import find
+
+    groups = describe_intent_index(assemble_snapshot(LIMITS))
+    names = {name for group in groups for row in group["contributions"] for name in row["templates"]}
+    for name in ("speech-on-still", "speech-redub", "speech-continue", "two-speakers", "control-motion", "late-lora"):
+        assert "h3:" + name in names
+        assert find("h3:" + name)["template"]["name"] == name
+
+
+def test_cs8_optional_curve_recipe_discovery_and_compile(cs8_inputs, tmp_path, monkeypatch):
+    import shutil
+    from astrid.core.generation.templates import find, installed
+
+    # Stage the exact reviewed provider's recipe bytes on the existing offline
+    # package fixture. This is discovery, not a real installation or node run.
+    root = Path(__file__).resolve().parents[3]
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.delenv("ASTRID_PACKS_PATH", raising=False)
+    monkeypatch.setenv("ASTRID_SOURCE_STATE", str(tmp_path / "source-state.json"))
+    name = "h3_nkd_steering:curve-guided-action"
+    assert "h3:speech-on-still" in {row[0] for row in installed()}
+    assert name not in {row[0] for row in installed()}
+    with pytest.raises(ValueError, match="unknown template"):
+        find(name)
+
+    pack = home / "Astrid" / "packs" / "h3_nkd_steering"
+    shutil.copytree(root / "tests/fixtures/h3_nkd_package/h3_nkd_steering", pack)
+    recipes = pack / "docs" / "recipes"
+    recipes.mkdir()
+    # Exact bytes from poms_packs@2bcb211e69f23c0081cb969de92b1ef6a49eb340.
+    shutil.copyfile(Path(__file__).parent / "fixtures/cs8/curve-guided-action.json",
+                    recipes / "curve-guided-action.json")
+    assert name in {row[0] for row in installed()}
+    assert "h3:speech-on-still" in {row[0] for row in installed()}
+    purpose = find(name)["template"]["purpose"]
+    assert "h3_nkd_steering.media_curve" in purpose and "NKDEventCurveAudio" in purpose
+    request = _cs8_fill(name, [{"use": "layout", "media": "cue", "at": 0}],
+                        {"duration": 3, "prompt": "A cyclist accelerates and slows."})
+    observed = _cs8_observe(monkeypatch)
+    result = generate.video(entry="h3", placement="runpod", dry_run=True,
+                            request=_request_file(tmp_path, request), asset_map=cs8_inputs)
+    assert result["status"] == "ready" and result["issues"] == [] and result["fixes"] == [], result
+    guides = observed["view"]["guides"]
+    assert len(guides) == 1 and guides[0]["resolved_frame"] == 0 and guides[0]["phase"] == [0, 0.2]
+    classes = {row["class_type"] for row in observed["graph"].values()}
+    assert {"LoadAudio", "ConditioningSetTimestepRange", "MiniMaxH3AddGuide"} <= classes
+    assert not ({"NKDEventCurveAudio", "NKDMiniMaxGuides"} & classes)

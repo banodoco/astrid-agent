@@ -1,0 +1,92 @@
+{
+  "template": {
+    "namespace": "h3",
+    "name": "late-lora",
+    "purpose": "Use the supported Character Swap adapter only during the late denoising phase, from 0.6 to 1, to test how appearance changes after earlier structure formation. Graph compilation is qualified; native execution, actual per-step influence and appearance are not.",
+    "holes": [
+      {
+        "name": "duration",
+        "type": "number",
+        "help": "Total output duration in seconds on the 24 fps grid.",
+        "source": {
+          "set": "duration"
+        }
+      },
+      {
+        "name": "prompt",
+        "type": "string",
+        "help": "Describe the desired action and sound.",
+        "source": {
+          "set": "prompt"
+        }
+      },
+      {
+        "name": "performance",
+        "type": "string",
+        "help": "Video reference for the original performance.",
+        "source": {
+          "shot": "inputs[use=character,for=performance].media"
+        }
+      },
+      {
+        "name": "performance_range",
+        "type": "array",
+        "help": "Bounded original video reference interval (2–15 s).",
+        "source": {
+          "shot": "inputs[use=character,for=performance].range"
+        }
+      },
+      {
+        "name": "replacement",
+        "type": "string",
+        "help": "Image reference for the intended replacement character.",
+        "source": {
+          "shot": "inputs[use=character,for=replacement].media"
+        }
+      }
+    ]
+  },
+  "request": {
+    "version": 2,
+    "duration": {
+      "$hole": "duration"
+    },
+    "prompt": {
+      "$hole": "prompt"
+    },
+    "media": [
+      {
+        "id": "performance",
+        "asset": {
+          "$hole": "performance"
+        },
+        "role": "reference",
+        "modality": "video",
+        "range": {
+          "$hole": "performance_range"
+        },
+        "audio": false,
+        "for": "performance"
+      },
+      {
+        "id": "replacement",
+        "asset": {
+          "$hole": "replacement"
+        },
+        "role": "reference",
+        "modality": "image",
+        "for": "replacement"
+      }
+    ],
+    "settings": {
+      "adapter": {
+        "id": "character_swap_v1",
+        "strength": 0.7,
+        "phase": [
+          0.6,
+          1
+        ]
+      }
+    }
+  }
+}

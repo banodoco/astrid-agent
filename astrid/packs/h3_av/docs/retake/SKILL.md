@@ -145,6 +145,33 @@ revision or media; later changes reopen any affected gate.
 | Re-say one line in a close-up, own voice, matching lips | [Re-say a line](takes/SKILL.md#re-say-a-line-in-a-close-up) |
 | Lock picture, finish sound, deliver and close | [Finish](finish/SKILL.md) |
 
+
+## Steer the performance before spending
+
+Use the [H3 shot guide](../SKILL.md#time-regions-and-kinds) to turn the approved
+beats into a request. Separate the two clocks: the viewer's clip time places
+stills, lines and reactions; denoising phase decides when a supported guide or
+adapter acts during generation. A phase of 0–0.2 is not the first fifth of the
+shot. Exact placement and fixed replacement have delivery checks; timed
+prompts, reference labels and guides only steer. A line planned for seconds
+2–4 can still start early or late.
+
+Start with speech-on-still when the approved first frame must stay, speech-redub
+when only the line should change, or speech-continue when the first two seconds
+of the existing performance must remain. Keep the shot's input tags and voice
+ranges explicit. With two speakers, read tag_bindings in the dry run: confirm
+the tag, occurrence, modality, soundtrack flag and intended character label
+match the approved line. The report proves binding, not that the model assigns
+speech to that character. Listen to the take before approving.
+
+If the model gets the action but misses its rhythm, use an ordinary timed audio
+curve guide; inspect the installed provider's intent and requirements if you
+need help creating one. Do not silently install a provider. Compare the dry-run
+resolved time spans, phase, ownership and compilation before spending. A soft
+cue can combine with an exact start and reference voice; it does not replace
+the approved words or force sync. For an exact cut or required sound use
+placed material, not more prompt emphasis.
+
 ## Look, report, get feedback
 
 Follow the timeline skill's [Look and report](../../../timeline/docs/SKILL.md#look-and-report), which builds the editor link. Use its localhost link only when the person is on the same machine. Look at and listen to the changed range first. Report what changed, what you checked or could not check and why, the revision and time range, and the link. For checklist creation, give the current revision and full range. A reference, voice slice or take not yet on the timeline goes in a review cut or a preview tied to its media ID. Render when asked, or when the person cannot or would rather not use the App, using the [finish delivery route](finish/SKILL.md#s9--final-review-and-delivery), and say which revision the render shows.

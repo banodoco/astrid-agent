@@ -1,0 +1,161 @@
+{
+  "template": {
+    "namespace": "h3",
+    "name": "speech-redub",
+    "purpose": "Re-say a line in an existing six-second shot; release only the mouth region and audio during seconds 2–4. A voice reference guides generated speech, not fixed replacement samples; preserve the rest and inspect lip sync.",
+    "holes": [
+      {
+        "name": "source",
+        "type": "string",
+        "help": "Managed source audiovisual clip.",
+        "source": {
+          "shot": "inputs[use=source].media"
+        }
+      },
+      {
+        "name": "source_range",
+        "type": "array",
+        "help": "Selected source interval in source seconds.",
+        "source": {
+          "shot": "inputs[use=source].range"
+        }
+      },
+      {
+        "name": "mask",
+        "type": "string",
+        "help": "Managed mouth-region mask: white permits change, black protects.",
+        "source": {
+          "shot": "inputs[use=mask].media"
+        }
+      },
+      {
+        "name": "voice",
+        "type": "string",
+        "help": "Managed voice reference, not fixed soundtrack.",
+        "source": {
+          "shot": "inputs[use=voice].media"
+        }
+      },
+      {
+        "name": "voice_range",
+        "type": "array",
+        "help": "Bounded voice-reference slice in source seconds (2–15 s).",
+        "source": {
+          "shot": "inputs[use=voice].range"
+        }
+      },
+      {
+        "name": "opening",
+        "type": "string",
+        "help": "Describe the first two seconds: listening silently, no spoken words.",
+        "source": {
+          "set": "opening"
+        }
+      },
+      {
+        "name": "speech",
+        "type": "string",
+        "help": "Describe the spoken line at 2–4 seconds; use <Audio 1> as the speaker's voice, not literal words to say.",
+        "source": {
+          "set": "speech"
+        }
+      },
+      {
+        "name": "reaction",
+        "type": "string",
+        "help": "Describe the reaction at 4–6 seconds without further speech.",
+        "source": {
+          "set": "reaction"
+        }
+      }
+    ]
+  },
+  "request": {
+    "version": 2,
+    "duration": 6,
+    "prompt": [
+      {
+        "during": [
+          0,
+          2
+        ],
+        "text": {
+          "$hole": "opening"
+        }
+      },
+      {
+        "during": [
+          2,
+          4
+        ],
+        "text": {
+          "$hole": "speech"
+        }
+      },
+      {
+        "during": [
+          4,
+          6
+        ],
+        "text": {
+          "$hole": "reaction"
+        }
+      }
+    ],
+    "media": [
+      {
+        "asset": {
+          "$hole": "source"
+        },
+        "role": "timeline",
+        "modality": "video",
+        "at": {
+          "frame": 0
+        },
+        "range": {
+          "$hole": "source_range"
+        },
+        "edit": [
+          {
+            "stream": "video",
+            "during": [
+              2,
+              4
+            ],
+            "mask": {
+              "asset": {
+                "$hole": "mask"
+              }
+            },
+            "guides": [
+              "speaker"
+            ]
+          },
+          {
+            "stream": "audio",
+            "during": [
+              2,
+              4
+            ],
+            "action": "generate"
+          }
+        ]
+      },
+      {
+        "id": "speaker",
+        "asset": {
+          "$hole": "voice"
+        },
+        "role": "reference",
+        "modality": "audio",
+        "range": {
+          "$hole": "voice_range"
+        },
+        "for": "speaker"
+      }
+    ],
+    "settings": {
+      "seed": 42
+    }
+  }
+}

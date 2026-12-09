@@ -1,0 +1,81 @@
+{
+  "template": {
+    "namespace": "h3",
+    "name": "control-motion",
+    "purpose": "Optional motion control: requires a qualified H3 Ref2VA Fun ControlNet model patch (minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors, Comfy-Org/MiniMax-H3), pinned in the effective recipe and CPU-qualified against the selected Ref2VA model. Currently unavailable; dry-run refuses until describe reports a supported control type. Never install or fetch automatically.",
+    "holes": [
+      {
+        "name": "duration",
+        "type": "number",
+        "help": "Total output duration in seconds on the 24 fps grid.",
+        "source": {
+          "set": "duration"
+        }
+      },
+      {
+        "name": "prompt",
+        "type": "string",
+        "help": "Describe the desired action and sound.",
+        "source": {
+          "set": "prompt"
+        }
+      },
+      {
+        "name": "motion",
+        "type": "string",
+        "help": "Control video conformed to 24 fps and canvas, covering the whole output.",
+        "source": {
+          "shot": "inputs[use=motion].media"
+        }
+      },
+      {
+        "name": "motion_range",
+        "type": "array",
+        "help": "Source trim covering the full output duration.",
+        "source": {
+          "shot": "inputs[use=motion].range"
+        }
+      },
+      {
+        "name": "control_type",
+        "type": "string",
+        "help": "Use an admitted type from describe --entry h3; if none is listed, stop or choose a supported ordinary reference/guide.",
+        "source": {
+          "set": "control_type"
+        }
+      }
+    ]
+  },
+  "request": {
+    "version": 2,
+    "duration": {
+      "$hole": "duration"
+    },
+    "prompt": {
+      "$hole": "prompt"
+    },
+    "media": [
+      {
+        "id": "motion",
+        "asset": {
+          "$hole": "motion"
+        },
+        "role": "control",
+        "modality": "video",
+        "range": {
+          "$hole": "motion_range"
+        },
+        "strength": 0.8,
+        "phase": [
+          0,
+          0.6
+        ],
+        "params": {
+          "type": {
+            "$hole": "control_type"
+          }
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,110 @@
+{
+  "template": {
+    "namespace": "h3",
+    "name": "two-speakers",
+    "purpose": "Stage a six-second exchange, left speaker in the first three seconds and right speaker in the last three. Two separately labelled voice references are soft conditioning, not per-character audio routing.",
+    "holes": [
+      {
+        "name": "left_voice",
+        "type": "string",
+        "help": "Managed voice reference for the left character.",
+        "source": {
+          "shot": "inputs[use=voice,for=left].media"
+        }
+      },
+      {
+        "name": "left_range",
+        "type": "array",
+        "help": "Selected left voice slice (2–15 s).",
+        "source": {
+          "shot": "inputs[use=voice,for=left].range"
+        }
+      },
+      {
+        "name": "right_voice",
+        "type": "string",
+        "help": "Managed voice reference for the right character.",
+        "source": {
+          "shot": "inputs[use=voice,for=right].media"
+        }
+      },
+      {
+        "name": "right_range",
+        "type": "array",
+        "help": "Selected right voice slice (2–15 s).",
+        "source": {
+          "shot": "inputs[use=voice,for=right].range"
+        }
+      },
+      {
+        "name": "left_line",
+        "type": "string",
+        "help": "Describe both characters and give the left character's line using <Audio 1>; the right character listens.",
+        "source": {
+          "set": "left_line"
+        }
+      },
+      {
+        "name": "right_line",
+        "type": "string",
+        "help": "Give the right character's response using <Audio 2>; the left character listens.",
+        "source": {
+          "set": "right_line"
+        }
+      }
+    ]
+  },
+  "request": {
+    "version": 2,
+    "duration": 6,
+    "prompt": [
+      {
+        "during": [
+          0,
+          3
+        ],
+        "text": {
+          "$hole": "left_line"
+        }
+      },
+      {
+        "during": [
+          3,
+          6
+        ],
+        "text": {
+          "$hole": "right_line"
+        }
+      }
+    ],
+    "media": [
+      {
+        "id": "left-voice",
+        "asset": {
+          "$hole": "left_voice"
+        },
+        "role": "reference",
+        "modality": "audio",
+        "range": {
+          "$hole": "left_range"
+        },
+        "for": "left"
+      },
+      {
+        "id": "right-voice",
+        "asset": {
+          "$hole": "right_voice"
+        },
+        "role": "reference",
+        "modality": "audio",
+        "range": {
+          "$hole": "right_range"
+        },
+        "for": "right"
+      }
+    ],
+    "settings": {
+      "seed": 42
+    }
+  }
+}

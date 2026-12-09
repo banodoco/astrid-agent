@@ -1,0 +1,118 @@
+{
+  "template": {
+    "namespace": "h3",
+    "name": "speech-on-still",
+    "purpose": "Animate an exact opening still into a six-second performance: silent 0–2 s, speaking 2–4 s, reacting 4–6 s. The voice reference and timed prompt steer, not guarantee, speech and timing.",
+    "holes": [
+      {
+        "name": "start",
+        "type": "string",
+        "help": "Exact opening still; use a still matching the output canvas.",
+        "source": {
+          "shot": "inputs[use=start].media"
+        }
+      },
+      {
+        "name": "voice",
+        "type": "string",
+        "help": "Managed voice reference, not fixed soundtrack.",
+        "source": {
+          "shot": "inputs[use=voice].media"
+        }
+      },
+      {
+        "name": "voice_range",
+        "type": "array",
+        "help": "Bounded voice-reference slice in source seconds (2–15 s).",
+        "source": {
+          "shot": "inputs[use=voice].range"
+        }
+      },
+      {
+        "name": "opening",
+        "type": "string",
+        "help": "Describe the first two seconds: listening silently, no spoken words.",
+        "source": {
+          "set": "opening"
+        }
+      },
+      {
+        "name": "speech",
+        "type": "string",
+        "help": "Describe the spoken line at 2–4 seconds; use <Audio 1> as the speaker's voice, not literal words to say.",
+        "source": {
+          "set": "speech"
+        }
+      },
+      {
+        "name": "reaction",
+        "type": "string",
+        "help": "Describe the reaction at 4–6 seconds without further speech.",
+        "source": {
+          "set": "reaction"
+        }
+      }
+    ]
+  },
+  "request": {
+    "version": 2,
+    "duration": 6,
+    "prompt": [
+      {
+        "during": [
+          0,
+          2
+        ],
+        "text": {
+          "$hole": "opening"
+        }
+      },
+      {
+        "during": [
+          2,
+          4
+        ],
+        "text": {
+          "$hole": "speech"
+        }
+      },
+      {
+        "during": [
+          4,
+          6
+        ],
+        "text": {
+          "$hole": "reaction"
+        }
+      }
+    ],
+    "media": [
+      {
+        "asset": {
+          "$hole": "start"
+        },
+        "role": "timeline",
+        "modality": "image",
+        "at": {
+          "frame": 0
+        },
+        "hold": "chunk"
+      },
+      {
+        "id": "speaker",
+        "asset": {
+          "$hole": "voice"
+        },
+        "role": "reference",
+        "modality": "audio",
+        "range": {
+          "$hole": "voice_range"
+        },
+        "for": "speaker"
+      }
+    ],
+    "settings": {
+      "seed": 42
+    }
+  }
+}
