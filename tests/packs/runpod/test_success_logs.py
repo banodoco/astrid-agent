@@ -57,6 +57,25 @@ def completed_case(machine_case, monkeypatch):
         return result
 
     def get(remote, local):
+        if "/out-result-" in remote and remote.endswith(".tar"):
+            # Keep the output-transfer fault on its bytes after batching.
+            c.output_reads.append("result.tar")
+            if c.output_fault == "timeout":
+                Path(local).write_bytes(b"unverified partial transfer")
+                raise TimeoutError("simulated transfer timeout")
+            if c.output_fault == "digest":
+                import io
+                import tarfile
+
+                altered = io.BytesIO()
+                with tarfile.open(fileobj=io.BytesIO(c.pod.files[remote]), mode="r:") as source, tarfile.open(fileobj=altered, mode="w") as target:
+                    for member in source:
+                        data = source.extractfile(member).read()
+                        if member.name == "artifacts/cpu.png":
+                            data = b"x" * len(data)
+                        target.addfile(member, io.BytesIO(data))
+                Path(local).write_bytes(altered.getvalue())
+                return
         if "/out/" in remote:
             relative = remote.split("/out/", 1)[1]
             c.output_reads.append(relative)

@@ -1051,7 +1051,7 @@ class RunPodMachine:
     # -- fetch ---------------------------------------------------------------
 
     def fetch(self, run: MachineRun, destination: Path) -> dict[str, Any]:
-        """Copy the job's ``out`` directory back, every file against the pod's digest manifest."""
+        """Collect receipt-declared outputs against the pod's digest inventory."""
         try:
             return self._fetch(run, destination)
         except Exception as failure:  # noqa: BLE001 - every host refusal keeps its evidence
@@ -1127,14 +1127,16 @@ class RunPodMachine:
             raise MachineError("remote result is not JSON") from None
         placement._check_deadline("fetch")
         logs_unavailable: dict[str, str] = {}
+        not_fetched: list[dict[str, Any]] = []
         files = self._fetch_verified(ops, f"{run.remote_root}/out", destination, run.scratch,
                                      manifest_line[len(MANIFEST_MARK):].strip(),
-                                     logs_unavailable=logs_unavailable)
+                                     logs_unavailable=logs_unavailable, not_fetched=not_fetched)
         self._checkpoint_installed(run, files)
         state.note("fetch", "done", files=len(files))
         _stamp(timing, "collection_ended_at")
         pid = str(record.get("pid") or "").strip()
         return {"files": files, "result": result if isinstance(result, Mapping) else {},
+                "not_fetched": not_fetched,
                 **({"logs_unavailable": logs_unavailable} if logs_unavailable else {}),
                 **({"policy_notice": run.lease.policy_notice} if run.lease.policy_notice is not None else {}),
                 "manifest_sha256": manifest_line[len(MANIFEST_MARK):].strip(),
@@ -1222,16 +1224,16 @@ class RunPodMachine:
     @staticmethod
     def _fetch_verified(ops: Any, remote_dir: str, destination: Path, scratch: Path,
                         manifest_digest: str, *,
-                        logs_unavailable: dict[str, str] | None = None) -> dict[str, str]:
-        """Copy one pod folder back, every file against its digest manifest.
+                        logs_unavailable: dict[str, str] | None = None,
+                        not_fetched: list[dict[str, Any]] | None = None) -> dict[str, str]:
+        """Authenticate the pod inventory and return ``{relative path: local path}``.
 
-        The manifest is downloaded and checked against the digest the pod
-        printed, then each file is downloaded over the same pod-agent transport,
-        rejecting unsafe paths and any digest or size mismatch. Returns
-        ``{relative path: local path}``. Shared by the output fetch and any
-        later folder fetch (the failure folder). On success, passing
-        ``logs_unavailable`` verifies all non-log outputs first, then attempts
-        each log once; only verified log bytes are installed in the destination.
+        A completed result supplies ``not_fetched``: authenticate its receipt
+        first, then fetch only its concrete entries in one pod-built archive.
+        The authenticated inventory supplies digest rows for everything omitted.
+        Failure-log folders keep their existing bounded per-file collection.
+        Passing ``logs_unavailable`` on the folder path keeps optional log
+        failures separate; only verified files are installed in the destination.
         """
         manifest_local = scratch / MANIFEST_NAME
         try:
@@ -1283,6 +1285,129 @@ class RunPodMachine:
             return local
 
         files: dict[str, str] = {}
+        if not_fetched is not None:
+            import shutil
+            import tarfile
+
+            from astrid.core._shared.result_manifest import RESULT_MANIFEST_NAME
+
+            def relative_path(value: Any) -> str:
+                if (not isinstance(value, str) or not Path(value).parts
+                        or Path(value).is_absolute() or ".." in Path(value).parts
+                        or value != Path(value).as_posix()):
+                    raise DigestMismatch(f"pod manifest names an unsafe path: {value!r}")
+                return value
+
+            # Validate the whole signed inventory, including rows not downloaded.
+            for name, entry in recorded.items():
+                relative_path(name)
+                if (not isinstance(entry, Mapping)
+                        or not isinstance(entry.get("sha256"), str)
+                        or re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]) is None
+                        or type(entry.get("size")) is not int or entry["size"] < 0):
+                    raise DigestMismatch(f"pod manifest has invalid metadata: {name!r}")
+            if RESULT_MANIFEST_NAME not in recorded:
+                raise MachineError("remote job reported no result manifest")
+
+            with TemporaryDirectory(dir=scratch) as temporary:
+                staging = Path(temporary) / "files"
+                staging.mkdir()
+                receipt = fetch_file(RESULT_MANIFEST_NAME, staging)
+                payload = json.loads(receipt.read_text(encoding="utf-8"))
+                outputs = payload.get("outputs") if isinstance(payload, Mapping) else None
+                if not isinstance(outputs, list):
+                    raise MachineError("result manifest outputs must be a list")
+                selected: set[str] = set()
+                for output in outputs:
+                    if not isinstance(output, Mapping):
+                        raise MachineError("result manifest output must be an object")
+                    parent = relative_path(output.get("path"))
+                    children = output.get("entries")
+                    if children is None:
+                        names = [parent]
+                    else:
+                        if not isinstance(children, list):
+                            raise MachineError("result manifest directory entries must be a list")
+                        names = []
+                        for child in children:
+                            if not isinstance(child, Mapping):
+                                raise MachineError("result manifest directory entry must be an object")
+                            names.append(parent + "/" + relative_path(child.get("path")))
+                    for name in names:
+                        if name not in recorded:
+                            raise DigestMismatch(f"result manifest names an unrecorded file: {name!r}")
+                        selected.add(name)
+                selected.discard(RESULT_MANIFEST_NAME)  # already authenticated above
+
+                if selected:
+                    # The archive lives beside out/, so it cannot become another
+                    # result. The existing per-job reset removes it with the run.
+                    remote_archive = f"{remote_dir}-result-{uuid.uuid4().hex}.tar"
+                    script = '''# astrid-result-archive
+import json, os, stat, sys, tarfile
+from pathlib import Path
+root, target = Path(sys.argv[1]).resolve(), sys.argv[2]
+with tarfile.open(target, "w") as archive:
+    for relative in json.loads(sys.argv[3]):
+        path = root / relative
+        if path.resolve(strict=True) != path or path.is_symlink():
+            raise ValueError("result path is not a contained regular file")
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            observed = os.fstat(stream.fileno())
+            if not stat.S_ISREG(observed.st_mode):
+                raise ValueError("result is not a regular file")
+            member = tarfile.TarInfo(relative)
+            member.size, member.mode = observed.st_size, 0o600
+            archive.addfile(member, stream)
+'''
+                    command = (f"{POD_VENV}/bin/python -c {shlex.quote(script)} "
+                               f"{shlex.quote(remote_dir)} {shlex.quote(remote_archive)} "
+                               f"{shlex.quote(json.dumps(sorted(selected)))}")
+                    code, _stdout, _stderr = ops.exec(command, 300)
+                    if code != 0:
+                        raise MachineError("pod could not build the result archive")
+                    archive_path = Path(temporary) / "result.tar"
+                    ops.get(remote_archive, archive_path)
+                    seen: set[str] = set()
+                    try:
+                        with tarfile.open(archive_path, "r:") as archive:
+                            for member in archive:
+                                name = member.name
+                                if (name not in selected or name in seen or not member.isfile()
+                                        or member.size != recorded[name]["size"]):
+                                    raise DigestMismatch("result archive does not match the selected files")
+                                local = staging / name
+                                local.parent.mkdir(parents=True, exist_ok=True)
+                                with archive.extractfile(member) as source, local.open("wb") as target:
+                                    shutil.copyfileobj(source, target, 1 << 20)
+                                if (sha256_file(local) != recorded[name]["sha256"]
+                                        or local.stat().st_size != recorded[name]["size"]):
+                                    raise DigestMismatch(f"downloaded {name} does not match the pod manifest")
+                                seen.add(name)
+                    except (tarfile.TarError, EOFError) as exc:
+                        raise DigestMismatch("result archive is incomplete or invalid") from exc
+                    if seen != selected:
+                        raise DigestMismatch("result archive is missing selected files")
+
+                # Publish only after every requested byte has verified. CT-1's
+                # cleanup applies to a partial archive or a failed installation.
+                try:
+                    for name in sorted(selected | {RESULT_MANIFEST_NAME}):
+                        local = destination / name
+                        local.parent.mkdir(parents=True, exist_ok=True)
+                        if not local.resolve().is_relative_to(destination.resolve()):
+                            raise DigestMismatch(f"destination escapes output root: {name!r}")
+                        (staging / name).replace(local)
+                        files[name] = str(local)
+                except BaseException:
+                    for installed in files.values():
+                        discard(Path(installed))
+                    raise
+            not_fetched.extend({"path": name, "status": "not_fetched",
+                                "sha256": recorded[name]["sha256"], "size": recorded[name]["size"]}
+                               for name in sorted(set(recorded) - set(files)))
+            return files
+
         ordered = sorted(recorded)
         if logs_unavailable is not None:
             ordered.sort(key=lambda relative: relative.split("/", 1)[0] == "logs")

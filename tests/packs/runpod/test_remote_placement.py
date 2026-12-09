@@ -49,6 +49,26 @@ class FakePod:
     # --- agent surface
     def exec(self, command, timeout=600):
         self.exec_log.append(command)
+        if "# astrid-result-archive" in command:
+            import shlex
+            from tempfile import TemporaryDirectory
+
+            script, root, target, selection = shlex.split(command)[2:]
+            with TemporaryDirectory() as temporary:
+                local_root = Path(temporary) / "out"
+                local_root.mkdir()
+                for name, data in self.files.items():
+                    if name.startswith(root + "/"):
+                        local = local_root / name[len(root) + 1:]
+                        local.parent.mkdir(parents=True, exist_ok=True)
+                        local.write_bytes(data)
+                archive = Path(temporary) / "result.tar"
+                completed = subprocess.run(
+                    [sys.executable, "-c", script, str(local_root), str(archive), selection],
+                    capture_output=True, text=True, timeout=10)
+                if completed.returncode == 0:
+                    self.files[target] = archive.read_bytes()
+                return completed.returncode, completed.stdout, completed.stderr
         if "from astrid.core._shared.log_redaction import redact_log" in command:
             import shlex
 
@@ -105,6 +125,20 @@ class FakePod:
         data = self.files[remote]
         if self.corrupt_get and remote.endswith(self.corrupt_get):
             data = data + b"tampered"
+        elif self.corrupt_get and remote.endswith(".tar"):
+            # The same downloaded-file corruption now travels inside the archive.
+            import io
+            import tarfile
+
+            altered = io.BytesIO()
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as source, tarfile.open(fileobj=altered, mode="w") as target:
+                for member in source:
+                    content = source.extractfile(member).read()
+                    if member.name.endswith(self.corrupt_get):
+                        content += b"tampered"
+                    member.size = len(content)
+                    target.addfile(member, io.BytesIO(content))
+            data = altered.getvalue()
         Path(local).write_bytes(data)
 
     def job_start(self, command):
@@ -224,7 +258,10 @@ def _fake_generate(pod: "FakePod", command: str) -> str:
     root = argv[argv.index("--job") + 1].rsplit("/", 1)[0]
     out = f"{root}/out"
     pod.files[f"{root}/progress.json"] = b'{"phase": "fetch"}'
-    tree = {f"{out}/artifacts/cpu.png": b"png-bytes", f"{out}/manifest.json": b'{"outputs": []}'}
+    receipt = {"outputs": [{"path": "artifacts/cpu.png", "name": "take", "role": "result",
+                            "is_primary": True, "content_hash": "sha256:" + _sha(b"png-bytes"),
+                            "bytes": len(b"png-bytes")} ]}
+    tree = {f"{out}/artifacts/cpu.png": b"png-bytes", f"{out}/manifest.json": json.dumps(receipt).encode()}
     pod.files.update(tree)
     files = {path[len(out) + 1:]: {"sha256": _sha(data), "size": len(data)} for path, data in tree.items()}
     body = json.dumps({"schema_version": 1, "files": files}, sort_keys=True, indent=2) + "\n"
