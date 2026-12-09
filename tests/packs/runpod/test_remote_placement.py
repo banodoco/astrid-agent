@@ -136,6 +136,8 @@ class FakePod:
                 if completed.returncode == 0:
                     self.files[target] = archive.read_bytes()
                 return completed.returncode, completed.stdout, completed.stderr
+        if "astrid.runpod.input-cache.v1" in command:
+            return self._input_cache(command)
         if "from astrid.core._shared.log_redaction import redact_log" in command:
             import shlex
 
@@ -212,6 +214,30 @@ class FakePod:
             data = altered.getvalue()
         Path(local).write_bytes(data)
 
+    def _input_cache(self, command):
+        """Run the shipped copy/check code against the fake pod's actual bytes."""
+        import shlex
+        import tempfile
+
+        argv = shlex.split(command)
+        request = json.loads(argv[-1])
+        with tempfile.TemporaryDirectory() as temporary:
+            roots = {key: (request[key], Path(temporary) / key) for key in ("root", "cache")}
+            for key, (remote, local) in roots.items():
+                request[key] = str(local)
+                for path, data in self.files.items():
+                    if path.startswith(remote + "/"):
+                        target = local / path[len(remote) + 1:]
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(data)
+            argv[-1] = json.dumps(request)
+            result = subprocess.run(argv, capture_output=True, text=True)
+            for remote, local in roots.values():
+                for path in local.rglob("*"):
+                    if path.is_file():
+                        self.files[f"{remote}/{path.relative_to(local).as_posix()}"] = path.read_bytes()
+        return result.returncode, result.stdout, result.stderr
+
     def job_start(self, command):
         self.job_log.append(command)
         job_id = f"{len(self.job_log):032x}"
@@ -276,6 +302,11 @@ class FakePod:
                     if member.isfile():
                         self.files[f"{root}/{member.name}"] = archive.extractfile(member).read()
             self.files.pop(source)
+        cache = next((line for line in command.splitlines() if "astrid.runpod.input-cache.v1" in line), None)
+        if cache is not None:
+            code, _stdout, stderr = self._input_cache(cache.removesuffix(" || exit 3"))
+            if code != 0:
+                return 3, stderr
         if self.pod_state != "ready" or self.active_job is not None:
             return 75, "the pod is not ready: a reset is pending"
         active = next(row for row in command.splitlines()
