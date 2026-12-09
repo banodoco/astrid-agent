@@ -418,6 +418,25 @@ def test_unresolved_pinned_element_is_reported_not_passed_off_as_remotion(pack, 
     assert not any("Remotion is unavailable here" in reason for reason in report.reasons), report.reasons
 
 
+def test_legacy_element_registry_error_is_reported_not_guessed_as_remotion(pack, workspace, monkeypatch) -> None:
+    clip = _clip("broken-legacy", 0, track="video")
+    assert "elementRef" not in clip
+
+    def broken_lookup(self, clip):
+        raise OSError("registry read failed")
+
+    monkeypatch.setattr(elements._ElementLookup, "find", broken_lookup)
+    monkeypatch.setattr(ffmpeg_run, "_element_runtime_problem",
+                        lambda: pytest.fail("unresolved clip was passed off as Remotion"))
+    request = _request(workspace, _element_only_timeline(clip), assets={"assets": {}})
+    report = ffmpeg_run.support(request, workspace=workspace)
+    assert not report.supported
+    assert any("'broken-legacy'" in reason and "OSError: registry read failed" in reason
+               for reason in report.reasons), report.reasons
+    with pytest.raises(ValueError, match="OSError: registry read failed"):
+        elements.clip_adapter(clip)
+
+
 def test_window_mov_has_alpha_and_exact_frame_count(pack, workspace) -> None:
     timeline = _timeline(_clip("a", 2, hold=1.5))
     resolved_request, records = _resolve(workspace, timeline)

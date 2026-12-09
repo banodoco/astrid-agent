@@ -636,7 +636,8 @@ def structural_reasons(
                             if adapter != other_adapter:
                                 reasons.append(
                                     f"Visual overlap on track {track_id!r}: clip {other.get('id')!r} "
-                                    f"({other_adapter}) and {clip.get('id')!r} ({adapter}) use different renderers"
+                                    f"({other_adapter}) and {clip.get('id')!r} ({adapter}) use different renderers; "
+                                    "move one clip to another track"
                                 )
                     except Exception as exc:  # noqa: BLE001 - support returns refusal evidence
                         reasons.append(f"Clip {clip.get('id')!r}: {exc}")

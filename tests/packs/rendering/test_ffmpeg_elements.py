@@ -147,7 +147,7 @@ def test_cache_key_ignores_media_clips_and_window_position() -> None:
 
 
 @pytest.fixture
-def element_env(tmp_path, monkeypatch):
+def element_env(tmp_path, monkeypatch, registered_chapter_card):
     monkeypatch.setattr(elements, "cache_root", lambda: tmp_path / "cache")
     monkeypatch.setattr(elements, "_element_digests", lambda clips, theme_path, registry=None: {"chapter-card": "src"})
     monkeypatch.setattr(elements, "renderer_digest", lambda project_dir, composition_id: "remotion")
@@ -321,7 +321,7 @@ def test_without_remotion_ffmpeg_refuses_naming_the_element_clips(tmp_path, monk
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg unavailable")
-def test_ffmpeg_backend_composes_element_intermediate(tmp_path, monkeypatch) -> None:
+def test_ffmpeg_backend_composes_element_intermediate(tmp_path, monkeypatch, registered_chapter_card) -> None:
     def ffmpeg(*args):
         subprocess.run(["ffmpeg", "-v", "error", "-y", *args], check=True, capture_output=True)
 
@@ -408,6 +408,43 @@ def test_generic_host_gives_hybrid_renders_the_remotion_runtime(tmp_path, regist
 
 from tests.packs.rendering import test_python_element_adapter as fixture_pack
 from tests.packs.rendering.test_python_element_adapter import pack, workspace
+
+
+def test_python_remotion_overlap_refused_before_render(pack, workspace, monkeypatch, registered_chapter_card) -> None:
+    timeline = fixture_pack._element_only_timeline(
+        _card("chapter", 1, hold=2), fixture_pack._clip("square", 2),
+    )
+    timeline["tracks"] = [{"id": "titles", "kind": "visual", "label": "Titles"}]
+    monkeypatch.setattr(ffmpeg_run, "_element_runtime_problem", lambda: None)
+    request = fixture_pack._request(workspace, timeline, assets={"assets": {}})
+    report = ffmpeg_run.support(request, workspace=workspace)
+    assert not report.supported
+    assert any("different renderers" in reason and "'chapter'" in reason and "'square'" in reason
+               and "another track" in reason for reason in report.reasons), report.reasons
+    with pytest.raises(ValueError, match="another track"):
+        elements.element_windows(timeline, elements.clip_adapter)
+    selector, reason = choose_renderer(timeline, remotion_ok=True)
+    assert selector == "rendering.ffmpeg"
+    assert reason and "different renderers" in reason and "another track" in reason
+
+    timeline["tracks"].insert(0, {"id": "overlay", "kind": "visual", "label": "Overlay"})
+    timeline["clips"][1]["track"] = "overlay"
+    request = fixture_pack._request(workspace, timeline, assets={"assets": {}})
+    report = ffmpeg_run.support(request, workspace=workspace)
+    assert report.supported, report.reasons
+    assert choose_renderer(timeline, remotion_ok=True) == ("rendering.ffmpeg", None)
+
+
+def test_routing_keeps_ffmpeg_for_python_and_media_entrance(pack, workspace) -> None:
+    timeline = fixture_pack._timeline(fixture_pack._clip("square", 2))
+    timeline["clips"][0]["entrance"] = {"type": "fade", "duration": 0.3}
+    for remotion_ok in (True, False):
+        selector, reason = choose_renderer(timeline, remotion_ok=remotion_ok)
+        assert selector == "rendering.ffmpeg"
+        assert reason and "entrance" in reason
+    report = ffmpeg_run.support(fixture_pack._request(workspace, timeline), workspace=workspace)
+    assert not report.supported
+    assert any("'base'" in reason and "entrance" in reason for reason in report.reasons), report.reasons
 
 
 def test_cr2_duplicate_renderer_claim(tmp_path) -> None:

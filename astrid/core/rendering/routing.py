@@ -47,23 +47,29 @@ def element_pass_reasons(config: Mapping[str, Any]) -> list[str]:
 
 
 def choose_renderer(config: Mapping[str, Any], *, remotion_ok: bool) -> tuple[str, str | None]:
-    """Return ``(selector, reason)``; ``reason`` is why Remotion was chosen, else None.
+    """Return ``(selector, reason)``; the reason explains a fallback or Python refusal.
 
-    When FFmpeg refuses the timeline but this host cannot run Remotion, FFmpeg
-    is still returned so the backend fails with its own reasons (for element
-    clips, naming each clip that needs Remotion).
+    FFmpeg is still selected if it refuses a Python timeline: whole-film
+    Remotion cannot draw Python elements. The backend reports its own refusal.
     """
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import structural_reasons
     from astrid.packs.rendering.rendering.renderers.remotion import run as remotion
     from astrid.packs.rendering.rendering.renderers.threejs import element as threejs
 
-    reasons = element_pass_reasons(config)
     with _element_lookup(config) as lookup:
         claims = _clip_claims(config, lookup)
+        # Use the same resolved claims (including staged project definitions)
+        # for the structural overlap check and the fallback decision.
+        adapters = {id(clip): claim.id for clip, claim in claims}
+        reasons = structural_reasons(config, allow_audio_reactive=False, allow_elements=True,
+                                     element_adapter=lambda clip: adapters[id(clip)])
         world_reasons = threejs.support_reasons(config)
         if world_reasons:
             raise _unsupported(config, world_reasons)
         if not reasons:
             return FFMPEG_RENDERER_ID, None
+        if any(claim.id == "python" for _, claim in claims):
+            return FFMPEG_RENDERER_ID, "; ".join(reasons)
         for clip, claim in claims:
             if claim.runner != "remotion":
                 raise _unsupported(config, [*reasons,

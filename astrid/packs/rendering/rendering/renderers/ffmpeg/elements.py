@@ -93,7 +93,8 @@ def element_windows(
                 if other_adapter != adapter:
                     raise ValueError(
                         f"Visual overlap on track {track.get('id')!r}: clip {other_clip.get('id')!r} "
-                        f"({other_adapter}) and {span[3].get('id')!r} ({adapter}) use different renderers"
+                        f"({other_adapter}) and {span[3].get('id')!r} ({adapter}) use different renderers; "
+                        "move one clip to another track"
                     )
             active.append((span[1], adapter, span[3]))
             by_adapter.setdefault(adapter, []).append(span)
@@ -357,29 +358,30 @@ def renderer_for(clip: Mapping[str, Any], *, theme_path: Path | None = None,
 
 def clip_adapter(clip: Mapping[str, Any], *, theme_path: Path | None = None,
                  lookup: _ElementLookup | None = None) -> str:
-    """Compatibility spelling for consumers needing just the runtime id."""
-    return renderer_for(clip, theme_path=theme_path, lookup=lookup).id
+    """Resolve the runtime id, refusing a clip whose definition cannot be read."""
+    lookup = lookup or _ElementLookup(theme_path)
+    problem = clip_resolution_problem(clip, lookup=lookup)
+    if problem:
+        raise ValueError(problem)
+    return renderer_for(clip, lookup=lookup).id
 
 
 def clip_resolution_problem(clip: Mapping[str, Any], *, lookup: _ElementLookup) -> str | None:
-    """Why a clip's pinned ``elementRef`` does not resolve in the render registry.
+    """Why an element clip cannot be resolved; native world clips need no definition."""
+    from astrid.packs.rendering.rendering.renderers.threejs.element import CLIP_TYPE
 
-    ``clip_adapter`` treats an unresolved clip as Remotion so that the Remotion
-    path reports unregistered legacy elements as before; that silent fallback
-    hid a real failure for pinned references (the element absent from the
-    registry the render worker loads).  Only clips carrying a pinned reference
-    report a problem here; ``None`` means it resolves or has no reference.
-    """
-
-    ref = clip.get("elementRef")
-    if not (isinstance(ref, Mapping) and ref.get("packId")):
+    if clip.get("clipType") == CLIP_TYPE:
         return None
+    ref = clip.get("elementRef")
     try:
         lookup.find(clip)
-    except Exception as exc:  # noqa: BLE001
-        return (f"element {ref.get('id')!r} of pack {ref.get('packId')!r} at revision "
-                f"{ref.get('revision')!r} is not in the render registry ({type(exc).__name__}: {exc}); "
-                f"the registry holds {_registry_candidates(lookup, str(ref.get('id')))}")
+    except Exception as exc:  # noqa: BLE001 - report the actual registry failure
+        if isinstance(ref, Mapping) and ref.get("packId"):
+            return (f"element {ref.get('id')!r} of pack {ref.get('packId')!r} at revision "
+                    f"{ref.get('revision')!r} is not in the render registry ({type(exc).__name__}: {exc}); "
+                    f"the registry holds {_registry_candidates(lookup, str(ref.get('id')))}")
+        return (f"element {clip.get('clipType')!r} could not be resolved in the render registry "
+                f"({type(exc).__name__}: {exc})")
     return None
 
 
