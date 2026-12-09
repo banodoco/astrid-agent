@@ -110,9 +110,13 @@ def test_completed_job_output_failure_still_fails(completed_case, fault):
     c.output_fault = fault
     job = c.job()
     error = TimeoutError if fault == "timeout" else rm.DigestMismatch
+    destination = job.scratch / "outputs"
     with pytest.raises(error):
-        run_on_machine(c.machine, job, destination=job.scratch / "outputs",
+        run_on_machine(c.machine, job, destination=destination,
                        cancelled=lambda: False, sleep=lambda _: None)
+    # A failed output fetch leaves nothing at the destination.
+    assert not (destination / "artifacts/cpu.png").exists()
+    assert not [path for path in destination.rglob("*") if path.is_file()]
     assert "logs/engine.log" not in c.output_reads
     c.host.release()
 
