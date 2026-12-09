@@ -295,6 +295,12 @@ def test_run_executor_verifies_checkout_readiness_pair_and_selects_profile(
     # The verified pair no longer selects the checkout route for a local run: the engine run is local_server.
     assert managed_run.call_args.kwargs["profile_id"] == "local_server"
     assert managed_run.call_args.kwargs["hc03_profile"] is None
+    assert [path for path in output_root.rglob("*")
+            if path.is_file() and path.read_bytes() == b"image"] == [
+        output_root / "outputs" / "image.png",
+    ]
+    manifest = json.loads((output_root / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["outputs"][0]["content_hash"] == "sha256:" + hashlib.sha256(b"image").hexdigest()
     with pytest.raises(ValueError, match="must be supplied together"):
         run._run_and_settle(
             workflow,
@@ -327,7 +333,7 @@ def test_run_executor_rejects_outputs_outside_private_custody(
         managed_generation_result=payload,
     )
 
-    # Exercise the real envelope validator, before any host-owned output is copied.
+    # Exercise the real envelope validator, before any host-owned output is staged.
     with pytest.raises(
         AstridValueError,
         match="managed-generation result failed validation:.*escapes the assigned staging directory",
@@ -419,6 +425,122 @@ def test_managed_result_is_rebased_and_keeps_producer_identity(
     assert receipt["media_type"] == "application/json"
     assert (tmp_path / "host-spool" / "outputs" / "final.mp4").read_bytes() == b"managed-video"
     assert (tmp_path / "host-spool" / "outputs" / "managed-generation-result.json").is_file()
+
+
+@pytest.mark.parametrize("already_managed", [False, True])
+def test_managed_result_leaves_one_output_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, already_managed: bool,
+) -> None:
+    monkeypatch.setenv("ASTRID_INTERNAL_INVOCATION", "1")
+    run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
+    out = tmp_path / "out"
+    envelope, payload = _managed_result_fixture(out)
+    source = envelope.parent / payload["outputs"][0]["path"]
+    original_bytes = source.read_bytes()
+    original_stat = source.stat()
+    output_root = envelope.parent if already_managed else out
+    production = production_engine.ProductionRunResult(
+        outputs=(source,), managed_generation_result_path=envelope,
+        managed_generation_result=payload,
+    )
+
+    manifest = run._materialize_managed_generation_result(
+        output_root, production, task_identity="task-1", attempt_identity="attempt-1",
+        workflow_path=tmp_path / "workflow.py",
+    )
+
+    destination = output_root / "outputs" / "final.mp4"
+    assert [path for path in out.rglob("*")
+            if path.is_file() and path.read_bytes() == original_bytes] == [destination]
+    assert (destination.stat().st_dev, destination.stat().st_ino) == (
+        original_stat.st_dev, original_stat.st_ino,
+    )
+    assert destination.stat().st_nlink == 1
+    assert not destination.is_symlink()
+    rebased = manifest["managed_generation_result"]["outputs"]
+    assert rebased == [{**payload["outputs"][0], "output_port": "vibecomfy_run"}]
+    published = [row for row in manifest["outputs"] if row["role"] == "result"]
+    assert published == [{
+        "path": "outputs/final.mp4", "name": "vibecomfy_run",
+        "output_port": "vibecomfy_run", "ordinal": 0, "role": "result", "is_primary": True,
+        "content_hash": f"sha256:{payload['outputs'][0]['sha256']}",
+        "bytes": len(original_bytes), "media_type": "video/mp4", "type": "file",
+        "producer": {
+            "output_port": "video", "producer_output_id": "vibecomfy:video:0",
+            "media_type": "video/mp4", "producer_run_id": "producer-1",
+        },
+        "provenance": {
+            "managed_generation_result": "managed-generation/managed-generation-result.json",
+            "evidence_namespaces": ["producer", "transport"],
+        },
+    }]
+    stored_manifest = json.loads((output_root / "manifest.json").read_text(encoding="utf-8"))
+    assert stored_manifest["outputs"] == manifest["outputs"]
+
+
+@pytest.mark.parametrize(("kind", "message"), [
+    ("symlink", "not a regular file"),
+    ("directory", "is a directory"),
+    ("outside", "must be a contained relative path"),
+])
+def test_managed_result_refuses_invalid_output_before_moving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, message: str,
+) -> None:
+    monkeypatch.setenv("ASTRID_INTERNAL_INVOCATION", "1")
+    run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
+    envelope, payload = _managed_result_fixture(tmp_path)
+    source = envelope.parent / payload["outputs"][0]["path"]
+    if kind == "symlink":
+        target = source.with_name("regular.mp4")
+        source.rename(target)
+        source.symlink_to(target)
+    elif kind == "directory":
+        source.unlink()
+        source.mkdir()
+    else:
+        source.rename(tmp_path / "outside.mp4")
+        payload["outputs"][0]["path"] = "../outside.mp4"
+    envelope.write_text(json.dumps(payload), encoding="utf-8")
+    production = production_engine.ProductionRunResult(
+        outputs=(source,), managed_generation_result_path=envelope,
+        managed_generation_result=payload,
+    )
+
+    with pytest.raises(ValueError, match=message):
+        run._materialize_managed_generation_result(
+            tmp_path / "out", production, task_identity="task-1", attempt_identity="attempt-1",
+            workflow_path=tmp_path / "workflow.py",
+        )
+    assert not (tmp_path / "out" / "manifest.json").exists()
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_managed_result_refuses_destination_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, symlink: bool,
+) -> None:
+    monkeypatch.setenv("ASTRID_INTERNAL_INVOCATION", "1")
+    run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
+    envelope, payload = _managed_result_fixture(tmp_path)
+    source = envelope.parent / payload["outputs"][0]["path"]
+    destination = tmp_path / "out" / "outputs" / source.name
+    destination.parent.mkdir(parents=True)
+    if symlink:
+        destination.symlink_to(source)
+    else:
+        destination.write_bytes(b"existing output")
+    original_stat = destination.lstat()
+    production = production_engine.ProductionRunResult(
+        outputs=(source,), managed_generation_result_path=envelope,
+        managed_generation_result=payload,
+    )
+
+    with pytest.raises(ValueError, match="managed output destination collides"):
+        run._materialize_managed_generation_result(
+            tmp_path / "out", production, task_identity="task-1", attempt_identity="attempt-1",
+            workflow_path=tmp_path / "workflow.py",
+        )
+    assert destination.lstat() == original_stat
+    assert source.read_bytes() == b"managed-video"
 
 
 def test_managed_result_from_previous_attempt_fails_closed(
