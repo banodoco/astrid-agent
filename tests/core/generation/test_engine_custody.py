@@ -1300,7 +1300,7 @@ def test_two_full_h3_runtime_runs_reuse_owned_native_service(cpu_h3_install, tmp
     from PIL import Image
     from contextlib import contextmanager
     from astrid.core import action_cli
-    from astrid.core.media import ffprobe_metadata_strict
+    from tests.core.test_action_cli_clip_rehearsal import _last_json_document, _probe
     from tests.helpers.h3_native_engine import observe_requests
 
     client, payload, recipe, root, started, bootstrap = cpu_h3_install
@@ -2578,19 +2578,6 @@ except DeadlineExceeded:
         server.shutdown()
         server.server_close()
         thread.join(timeout=3)
-
-
-
-def _last_json_document(stdout):
-    """The last JSON document the CLI printed (its final summary line)."""
-    start = stdout.rfind("\n{")
-    return json.loads(stdout[start + 1:] if start >= 0 else stdout)
-
-
-def _probe(path):
-    """The final media's first video stream as ffprobe reports it (raw stream fields)."""
-    streams = ffprobe_metadata_strict(path)._raw.get("streams", [])
-    return next(stream for stream in streams if stream.get("codec_type") == "video")
 
 
 @pytest.mark.parametrize("system, expected", [
