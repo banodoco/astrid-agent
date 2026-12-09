@@ -7319,6 +7319,10 @@ class GenericPackHost:
         machine = resolve_machine(policy["kind"]).for_host(
             provider, begin=lambda lease: target_context.begin(lease, cancel_signal),
             done=target_context.done)
+        defer_cleanup = getattr(machine, "defer_cleanup", None)
+        if callable(defer_cleanup):
+            # Internal attempt state only: the finalizer never enters the result.
+            defer_cleanup(lambda finalize: terminal.update(machine_finalizer=finalize))
         timing = phase_timing.PhaseTiming() if is_runpod else None
         job = MachineJob(
             entry=entry, mode=metadata.get("mode"), policy=policy,
@@ -7340,7 +7344,7 @@ class GenericPackHost:
                                      poll_seconds=float(filesystem.environ.get("ASTRID_MACHINE_POLL_SECONDS") or 5.0),
                                      on_claim=claimed, on_failure=failed)
         finally:
-            # Success and failure both carry the one timing block (release is done by now).
+            # Deferred cleanup may still hold the lease active at publication.
             phase_timing.attach(terminal.get("machine"), timing)
         terminal["machine"] = {**terminal.get("machine", {}), "manifest_sha256": fetched.get("manifest_sha256"),
                                "files": sorted(fetched.get("files", {})), "process_id": fetched.get("process_id")}
@@ -13874,13 +13878,23 @@ class GenericPackHost:
                     _terminal["reporting_error"] = reporting_error
             # Publish terminal evidence before any release/cleanup can stall.
             try:
-                self._write_task_result(_terminal)
-            except BaseException as receipt_error:
-                _terminal.update(minimal=True, write_attempted=False)
-                self._write_task_result(_terminal)
-            if _terminal.get("recorded"):
-                pump_stop.set()
-                pump_thread.join(timeout=2)
+                try:
+                    self._write_task_result(_terminal)
+                except BaseException as receipt_error:
+                    _terminal.update(minimal=True, write_attempted=False)
+                    self._write_task_result(_terminal)
+            finally:
+                if _terminal.get("recorded"):
+                    pump_stop.set()
+                    pump_thread.join(timeout=2)
+                finalize_machine = _terminal.pop("machine_finalizer", None)
+                if finalize_machine is not None:
+                    try:
+                        # The provider releases instead of reusing the machine
+                        # when terminal publication is still unconfirmed.
+                        finalize_machine(bool(_terminal.get("recorded")))
+                    except Exception as exc:
+                        cleanup_errors.append(f"machine cleanup: {type(exc).__name__}")
             if child_bridge is not None:
                 child_bridge.revoke()
                 with self._process_lock:
