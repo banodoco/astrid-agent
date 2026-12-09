@@ -428,6 +428,11 @@ def generation_command(entry: str | None, remote_root: str, *, mode: str | None,
     active = json.dumps({**dict(active_job or {"run_id": remote_root.rsplit("/", 1)[-1]}), "run_dir": remote_root},
                         sort_keys=True)
     check_entry = entry if entry is not None and entry != WORKFLOW_FILE_ENTRY else ""
+    from .attestation import JOB_ENV
+
+    attestation = f"{POD_VENV}/bin/python -m astrid.packs.runpod.attestation"
+    job_file = shlex.quote(f"{remote_root}/{JOB_NAME}")
+    selection_file = shlex.quote(f"{remote_root}/selection/{SELECTION_MANIFEST}")
     finish = finish_command(remote_root)
     return (
         "set -u\n"
@@ -445,10 +450,14 @@ def generation_command(entry: str | None, remote_root: str, *, mode: str | None,
         f"export ASTRID_PROGRESS_PATH={shlex.quote(f'{remote_root}/{PROGRESS_NAME}')}\n"
         f"export {selection_env(remote_root)}\n"
         f"{extract_selection_command(remote_root)} || {{ finish_logs; exit 3; }}\n"
+        f"export {JOB_ENV}={job_file}\n"
+        f"if ! {attestation} entry {job_file} {selection_file}; then\n"
         f"{POD_VENV}/bin/astrid generate list --json > {listing} || {{ finish_logs; exit 3; }}\n"
         f"{POD_VENV}/bin/python -c {shlex.quote(_ENTRY_CHECK)} {listing} {shlex.quote(check_entry)} {shlex.quote(mode or '')} || {{ finish_logs; exit 3; }}\n"
+        "fi\n"
         f"{line} > {result}\n"
         "rc=$?\n"
+        f"{attestation} timing {job_file}\n"
         "finish_logs\n"
         f"if [ $rc -ne 0 ]; then {POD_VENV}/bin/python -c "
         f"{shlex.quote(Path(__file__).with_name('failure_diagnostics.py').read_text(encoding='utf-8'))} "
@@ -502,6 +511,16 @@ def _last_marked(text: str, mark: str) -> str | None:
 def _stamp(timing: Any, name: str, **kw: Any) -> None:
     from astrid.core.execution.phase_timing import stamp
     stamp(timing, name, **kw)
+
+
+def _attestation_timing(timing: Any, decision: str, reason: str) -> None:
+    from .attestation import REASONS
+
+    if timing is not None and decision in {"check", "full"} and reason in REASONS:
+        try:
+            timing.pod_phase(f"attestation:{decision}:{reason}")
+        except Exception:  # noqa: BLE001 - optional telemetry cannot change the job outcome
+            pass
 
 
 # ----------------------------------------------------------------------------
@@ -777,6 +796,9 @@ class RunPodMachine:
                     **({"cancelled": cancelled} if cancelled is not None else {}),
                 )
                 _stamp(timing, "preparation_ended_at")
+                for step in prepared.state.steps:
+                    if step.get("step") == "attestation":
+                        _attestation_timing(timing, step["status"], step.get("reason", "unavailable"))
                 if timing is not None:
                     try:
                         timing.paid_started_at = float(prepared.lease.claim["lease"]["started_at"])
@@ -1087,6 +1109,14 @@ class RunPodMachine:
             raise MachineError(f"remote generation failed (exit {safe_exit}; "
                                f"category={diagnostic['category']}; code={diagnostic['code']})")
         lines = stdout.splitlines()
+        from .attestation import MARK
+        for line in lines:
+            if line.startswith(MARK) and len(line) <= 512:
+                try:
+                    observed = json.loads(line[len(MARK):])
+                    _attestation_timing(timing, observed["decision"], observed["reason"])
+                except (ValueError, KeyError, TypeError):
+                    pass
         result_line = next((line for line in lines if line.startswith(RESULT_MARK)), None)
         manifest_line = next((line for line in lines if line.startswith(MANIFEST_MARK)), None)
         if result_line is None or manifest_line is None:
@@ -1317,8 +1347,14 @@ class RunPodMachine:
                 deadline = min(deadline, transport_deadline)
             run.lease.claim.ops = bounded(deadline, abort_event=abort_event)
             try:
-                verified = placement._canonical_installed(
-                    state, verification_seconds=max(0, deadline - time.monotonic()))
+                comparison_start = len(state.steps)
+                verified = (placement._attested_installed(
+                    state, previous, verification_seconds=max(0, deadline - time.monotonic()))
+                    or placement._canonical_installed(
+                        state, verification_seconds=max(0, deadline - time.monotonic())))
+                for step in state.steps[comparison_start:]:
+                    if step.get("step") == "attestation":
+                        _attestation_timing(run.lease.timing, step["status"], step.get("reason", "unavailable"))
                 # Release verifies again; keep this observation on this attempt
                 # before that later read can replace install_unverified.
                 run.lease.failure_verification = verification_observation(
