@@ -578,6 +578,10 @@ def _configure_export(subparser: argparse.ArgumentParser) -> None:
     _add_project_arg(subparser, required=False)
     subparser.add_argument("ref", help="Saved timeline UUID, ULID, or slug.")
     subparser.add_argument("--out", required=True, type=Path, help="Destination .astrid archive.")
+    subparser.add_argument(
+        "--with-documents", action="store_true",
+        help="Also carry the project's documents (notes, checklists; not preferences, transcripts or packs).",
+    )
     _add_json_flag(subparser)
     subparser.set_defaults(handler=_cmd_export)
 
@@ -1531,7 +1535,7 @@ _FAMILY = "timelines"
 COMMANDS: tuple[CommandSpec, ...] = (
     CommandSpec("import-scene", help="Import a prepared live scene into a timeline.", configure=_configure_import_scene),
     CommandSpec("import", help="Import a validated .astrid timeline archive into a project.", configure=_configure_import),
-    CommandSpec("export", help="Export the saved head and its media into a .astrid archive.", configure=_configure_export),
+    CommandSpec("export", help="Export the saved head and all media it references into a .astrid archive.", configure=_configure_export),
     CommandSpec("checkout", help="Create or open a detached editable working copy.", configure=_configure_checkout),
     CommandSpec("commit", help="Commit a detached timeline document through Runtime.", configure=_configure_commit),
     CommandSpec("appearance", help="Inspect or guard-edit clip and track appearance.", configure=_configure_appearance),

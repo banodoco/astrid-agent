@@ -24,3 +24,12 @@ python3 -m astrid timelines apply <timeline> cut.sheet --project <project> --ide
 
 Undo a landed CLI edit by its receipt:
 `python3 -m astrid timelines undo <timeline> --project <project> --commit <receipt-id> --idempotency-key undo-1`.
+
+## Move a timeline between machines (`.astrid`)
+
+```bash
+python3 -m astrid timelines export <timeline> --project <project> --out cut.astrid [--with-documents]
+python3 -m astrid timelines import cut.astrid --project <project> [--name <name>]
+```
+
+The archive holds the saved head, the project media it needs (clips, text bindings and shot-plan references) and, with `--with-documents`, project documents. Element clips are pinned to their pack: install the same packs (`packs add`) on the target first. An archive with `"format": "astrid.timeline/2"` needs an Astrid that includes this change (`release/17/astrid-export-plan-media`, pending merge into `release/17/main` and then `main`). An older Astrid refuses it with "made with a newer Astrid"; update it, or re-export with the older Astrid for `/1`.

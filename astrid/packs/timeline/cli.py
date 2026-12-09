@@ -156,7 +156,8 @@ def _cmd_export(parsed: argparse.Namespace) -> int:
     from astrid.sdk.timeline_transfer import export_timeline
 
     try:
-        receipt = export_timeline(parsed.client, parsed.project, parsed.ref, parsed.out)
+        receipt = export_timeline(parsed.client, parsed.project, parsed.ref, parsed.out,
+                                  with_documents=bool(getattr(parsed, "with_documents", False)))
         return print_result(DomainResult.success(receipt), as_json=parsed.json)
     except _TRANSFER_ERRORS as exc:
         return print_result(DomainResult.failure(ErrorObject(

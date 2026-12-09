@@ -16,6 +16,7 @@ from astrid.core.timeline.authoring_bundle import compile_authoring_candidate
 from astrid.core.timeline.banodoco_schema import BUILTIN_CLIP_TYPES
 from astrid.sdk.client import SCHEMA_DIGEST
 from astrid.sdk.pagination import paged_rows
+from astrid.sdk.timeline_format import FORMAT, SAFE_NAME_CHARS, is_exportable_document, referenced_media
 from astrid.version import ASTRID_VERSION
 
 __all__ = ["export_plan", "export_timeline", "inventory_elements"]
@@ -288,8 +289,39 @@ def _transport(client: Any) -> Any:
     return transport
 
 
-def export_plan(client: Any, project: str | None, timeline: str) -> dict[str, Any]:
-    """Build metadata and exact media closure for the saved current head."""
+def _project_document_entries(client: Any, project_id: str) -> dict[str, dict[str, Any]]:
+    """Project documents that can travel, keyed by their archive entry name."""
+    rows = paged_rows(_transport(client).list_documents, project_id, limit=100)
+    if rows is None:
+        raise ValueError("cannot list project documents: Runtime returned malformed pagination")
+    entries: dict[str, dict[str, Any]] = {}
+    for raw in rows:
+        row = _plain(raw)
+        if not isinstance(row, Mapping):
+            continue
+        document_id = str(row.get("document_id") or row.get("id") or "")
+        kind = str(row.get("kind") or "")
+        if not is_exportable_document(document_id, kind) or "content" not in row:
+            continue
+        content = row["content"]
+        version = row.get("version")
+        entry = "documents/" + quote(document_id, safe=SAFE_NAME_CHARS) + ".json"
+        entries[entry] = {
+            "document_id": document_id, "kind": kind,
+            "format": "markdown" if isinstance(content, str) else "json",
+            "version": version if isinstance(version, int) and not isinstance(version, bool) else None,
+            "content": content,
+        }
+    return entries
+
+
+def export_plan(client: Any, project: str | None, timeline: str, *, with_documents: bool = False) -> dict[str, Any]:
+    """Build metadata and exact media closure for the saved current head.
+
+    The closure is every project media object the timeline document references,
+    in clips, shot plans, text bindings or anywhere else. With
+    ``with_documents`` the project's portable documents travel too.
+    """
     opened = _data(client.timelines.open_bundle(project, timeline), "saved timeline bundle")
     bundle = opened.get("bundle")
     export_project_id = opened.get("project_id")
@@ -304,7 +336,7 @@ def export_plan(client: Any, project: str | None, timeline: str) -> dict[str, An
     custom = [item for item in elements if item["packId"].startswith("project_")]
     if custom:
         raise ValueError("This timeline uses custom effect " + ", ".join(item["id"] for item in custom) + " from a project pack; custom effects can't travel yet.")
-    media_rows = list(compilation.publication["dependency_manifest"]["media"])
+    media_rows: list[dict[str, Any]] = list(compilation.publication["dependency_manifest"]["media"])
     # Runtime publication dependencies cover playable media, while immutable
     # shot text bindings are separate project-owned objects required at commit.
     known_media = {str(row.get("media_id") or row.get("content_digest") or "")
@@ -312,24 +344,46 @@ def export_plan(client: Any, project: str | None, timeline: str) -> dict[str, An
     known_media |= {item if item.startswith("sha256:") else "sha256:" + item for item in list(known_media)}
     for media_id in sorted(_text_binding_media(bundle) - known_media):
         media_rows.append({"media_id": media_id})
+        known_media.add(media_id)
+        known_media.add(media_id.removeprefix("sha256:"))
+    # Everything else the document references (shot plan inputs, takes, steps,
+    # characters ...) also has to travel, or those references dangle after
+    # import. These are candidates: only ones that are project media objects
+    # are embedded. A plan reference that is not one is reported, not fatal.
+    for digest, in_plan in sorted(referenced_media(bundle).items()):
+        if digest not in known_media and "sha256:" + digest not in known_media:
+            media_rows.append({"media_id": "sha256:" + digest, "_optional": True, "_plan": in_plan})
+            known_media.add(digest)
     media: list[dict[str, Any]] = []
+    unresolved_plan_media: list[str] = []
     transport = _transport(client)
     for row in media_rows:
         digest = str(row.get("media_id") or row.get("content_digest") or "").removeprefix("sha256:")
         if not _HEX.fullmatch(digest):
             raise ValueError(f"compiler returned invalid media identity {digest!r}")
         object_id = "sha256:" + digest
+        optional = bool(row.get("_optional"))
         try:
             metadata_result = transport.get_project_object_location(export_project_id, object_id)
             metadata = _data(metadata_result, f"metadata for {object_id}")
         except Exception as exc:
+            if optional:
+                if row.get("_plan"):
+                    unresolved_plan_media.append(object_id)
+                continue
             raise ValueError(f"Runtime could not resolve project media metadata for {object_id}: {exc}") from exc
         returned_id = str(metadata.get("object_id") or "").removeprefix("sha256:")
         returned_digest = str(metadata.get("digest") or "").removeprefix("sha256:")
-        if metadata.get("verified") is not True or returned_id != digest or returned_digest != digest:
-            raise ValueError(f"Runtime returned unverified or mismatched metadata for {object_id}")
         size = metadata.get("size")
-        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        valid_size = isinstance(size, int) and not isinstance(size, bool) and size >= 0
+        verified = metadata.get("verified") is True and returned_id == digest and returned_digest == digest
+        if optional and not (verified and valid_size):
+            if row.get("_plan"):
+                unresolved_plan_media.append(object_id)
+            continue
+        if not verified:
+            raise ValueError(f"Runtime returned unverified or mismatched metadata for {object_id}")
+        if not valid_size:
             raise ValueError(f"Runtime did not return valid object metadata for media {object_id}")
         media_type = metadata.get("media_type") or metadata.get("mime_type") or "application/octet-stream"
         original_name = str(metadata.get("filename") or metadata.get("original_name") or metadata.get("name") or digest)
@@ -362,9 +416,13 @@ def export_plan(client: Any, project: str | None, timeline: str) -> dict[str, An
     if missing_refs:
         raise ValueError("timeline references transcript document(s) that could not be exported: " + ", ".join(sorted(missing_refs)))
 
+    document_entries: dict[str, dict[str, Any]] = {}
+    if with_documents:
+        document_entries = _project_document_entries(client, project_id)
+
     clean_bundle = _strip_machine_paths(bundle)
     manifest = {
-        "format": "astrid.timeline/1",
+        "format": FORMAT,
         "name": name,
         "exported_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "astrid": {"version": ASTRID_VERSION, "runtime_schema_digest": SCHEMA_DIGEST},
@@ -372,8 +430,10 @@ def export_plan(client: Any, project: str | None, timeline: str) -> dict[str, An
         "media": media,
         "elements": elements,
         "transcripts": sorted(transcript_docs),
+        "documents": sorted(document_entries),
     }
-    return {"manifest": manifest, "timeline": clean_bundle, "transcripts": transcript_docs, "media": media}
+    return {"manifest": manifest, "timeline": clean_bundle, "transcripts": transcript_docs, "media": media,
+            "documents": document_entries, "unresolved_plan_media": sorted(set(unresolved_plan_media))}
 
 
 def _write_object_stream(client: Any, object_id: str, output: Any, expected_size: int, expected_digest: str) -> None:
@@ -403,9 +463,11 @@ def _write_object_stream(client: Any, object_id: str, output: Any, expected_size
         raise ValueError(f"media object {object_id} digest mismatch: expected {expected_digest}, received {actual}")
 
 
-def export_timeline(client: Any, project: str, timeline: str, out_path: str | os.PathLike[str]) -> dict[str, Any]:
+def export_timeline(client: Any, project: str, timeline: str, out_path: str | os.PathLike[str], *,
+                    with_documents: bool = False) -> dict[str, Any]:
     """Write stored ZIP64 entries using bounded response chunks and atomic replace."""
-    plan = export_plan(client, project, timeline)
+    plan = export_plan(client, project, timeline, with_documents=with_documents) if with_documents \
+        else export_plan(client, project, timeline)
     destination = Path(out_path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent)
@@ -418,6 +480,9 @@ def export_timeline(client: Any, project: str, timeline: str, out_path: str | os
                 archive.writestr(name, body, compress_type=ZIP_STORED)
             for name, value in sorted(plan["transcripts"].items()):
                 body = json.dumps(value["content"], ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                archive.writestr(name, body, compress_type=ZIP_STORED)
+            for name, value in sorted((plan.get("documents") or {}).items()):
+                body = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
                 archive.writestr(name, body, compress_type=ZIP_STORED)
             for item in plan["media"]:
                 digest = item["sha256"]
@@ -440,4 +505,6 @@ def export_timeline(client: Any, project: str, timeline: str, out_path: str | os
             pass
         raise
     return {"path": str(destination), "name": plan["manifest"]["name"], "media_count": len(plan["media"]),
-            "media_bytes": total_bytes, "archive_bytes": destination.stat().st_size}
+            "media_bytes": total_bytes, "archive_bytes": destination.stat().st_size,
+            "document_count": len(plan.get("documents") or {}),
+            "unresolved_plan_media": list(plan.get("unresolved_plan_media") or [])}
