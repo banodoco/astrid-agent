@@ -266,36 +266,113 @@ def sha256_file(path: Path) -> str:
 _SOURCE_DIGEST_MEMO: dict[Path, tuple[str, str]] = {}
 
 
+def _walk_source_dir(source_root: Path, directory: str) -> list[tuple[bytes, Path, int, int, int]]:
+    base = source_root / directory
+    if base.is_symlink() or not base.is_dir():
+        raise RemotePlacementError(f"bootstrap source dir is missing: {directory}")
+    files: list[tuple[bytes, Path, int, int, int]] = []
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__")]
+        if any((Path(dirpath) / name).is_symlink() for name in (*dirnames, *filenames)):
+            raise RemotePlacementError("bootstrap source closure contains a symlink")
+        for name in filenames:
+            if name.endswith(".pyc"):
+                continue
+            full = Path(dirpath) / name
+            stat = full.stat()
+            files.append((full.relative_to(source_root).as_posix().encode(), full,
+                          stat.st_size, stat.st_mtime_ns, stat.st_ino))
+    return files
+
+
+def _source_closure(source_root: Path) -> list[tuple[bytes, Path, int, int, int]]:
+    files: list[tuple[bytes, Path, int, int, int]] = []
+    for directory in SOURCE_DIRS:
+        files.extend(_walk_source_dir(source_root, directory))
+    files.sort(key=lambda item: item[0])
+    return files
+
+
+def _git_fingerprint(base: Path) -> list[Any] | None:
+    """Memo key from one checkout's git metadata, or None when git cannot attest it.
+
+    HEAD plus porcelain status (tracked changes, untracked and ignored paths)
+    plus the stat of every path status names: an edited, added or removed file
+    changes the key without statting every tracked file. A tracked symlink
+    refuses, exactly as the walk does.
+    """
+    def run(*args: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(["git", "-C", str(base), *args], capture_output=True, check=False)
+
+    head = run("rev-parse", "HEAD")
+    if head.returncode != 0:
+        return None
+    listing = run("ls-files", "-s", "-z")
+    if listing.returncode != 0:
+        return None
+    if any(entry.split(b" ", 1)[0] == b"120000" for entry in listing.stdout.split(b"\0") if entry):
+        raise RemotePlacementError("bootstrap source closure contains a symlink")
+    status = run("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching")
+    if status.returncode != 0:
+        return None
+    raw = status.stdout
+    paths: list[bytes] = []
+    tokens = raw.split(b"\0")
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if len(token) < 4:
+            continue
+        paths.append(token[3:])
+        if token[:1] in (b"R", b"C") or token[1:2] in (b"R", b"C"):
+            # Porcelain -z prints a rename/copy source as the following token.
+            if index < len(tokens):
+                paths.append(tokens[index])
+                index += 1
+    stats: list[Any] = []
+    for raw_path in paths:
+        relative = os.fsdecode(raw_path)
+        if "__pycache__" in Path(relative).parts or relative.endswith(".pyc"):
+            continue
+        full = base / relative
+        if full.is_symlink():
+            raise RemotePlacementError("bootstrap source closure contains a symlink")
+        try:
+            stat = full.stat()
+            stats.append([relative, stat.st_size, stat.st_mtime_ns, stat.st_ino])
+        except OSError:
+            stats.append([relative, None])
+    return ["git", head.stdout.decode().strip(), hashlib.sha256(raw).hexdigest(), stats]
+
+
 def source_digest(source_root: Path) -> str:
     """Same digest the pack's bootstrap payload computes over the four source dirs.
 
-    A memo skips content hashing while every file's (relative path, size, mtime_ns,
-    inode) is unchanged. Like model verification records, it trusts same-user file
-    metadata: an edit that preserves all four would reuse the old digest, so the pod
-    could skip a bootstrap whose archive differs. The archive itself is always built
-    from the current files.
+    A memo keyed on the checkout's own metadata skips content hashing on a second
+    admit: git checkouts key on HEAD plus status (tracked changes, untracked and
+    ignored paths, with the stat of every path status names), other trees on every
+    file's (relative path, size, mtime_ns, inode). Like model verification records,
+    this trusts same-user metadata: an edit invisible to that key would reuse the
+    old digest, so the pod could skip a bootstrap whose archive differs. The
+    archive itself is always built from the current files.
     """
     source_root = Path(source_root).resolve()
-    files: list[tuple[bytes, Path, int, int, int]] = []
+    components: list[Any] = []
     for directory in SOURCE_DIRS:
         base = source_root / directory
         if base.is_symlink() or not base.is_dir():
             raise RemotePlacementError(f"bootstrap source dir is missing: {directory}")
-        for dirpath, dirnames, filenames in os.walk(base):
-            dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__")]
-            if any((Path(dirpath) / name).is_symlink() for name in (*dirnames, *filenames)):
-                raise RemotePlacementError("bootstrap source closure contains a symlink")
-            for name in filenames:
-                if name.endswith(".pyc"):
-                    continue
-                full = Path(dirpath) / name
-                stat = full.stat()
-                files.append((full.relative_to(source_root).as_posix().encode(), full,
-                              stat.st_size, stat.st_mtime_ns, stat.st_ino))
-    files.sort(key=lambda item: item[0])
+        component = _git_fingerprint(base) if (base / ".git").exists() else None
+        if component is not None:
+            components.append(component)
+            continue
+        walked = _walk_source_dir(source_root, directory)
+        components.append(["walk", [[os.fsdecode(rel), size, mtime, ino]
+                                     for rel, _, size, mtime, ino in
+                                     sorted(walked, key=lambda item: item[0])]])
     fingerprint = hashlib.sha256(json.dumps(
-        [(os.fsdecode(rel), size, mtime, ino) for rel, _, size, mtime, ino in files],
-        ensure_ascii=True, separators=(",", ":"),
+        components, ensure_ascii=True, separators=(",", ":"),
     ).encode()).hexdigest()
     cache_path = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "astrid" / "source-digest-memo.json"
     memo = _SOURCE_DIGEST_MEMO.get(source_root)
@@ -312,6 +389,7 @@ def source_digest(source_root: Path) -> str:
     if memo is not None and memo[0] == fingerprint:
         _SOURCE_DIGEST_MEMO[source_root] = memo
         return memo[1]
+    files = _source_closure(source_root)
     listing = "".join(f"{sha256_file(full)}  {rel.decode()}\n" for rel, full, *_ in files)
     digest = hashlib.sha256(listing.encode()).hexdigest()[:16]
     _SOURCE_DIGEST_MEMO[source_root] = (fingerprint, digest)
@@ -499,6 +577,16 @@ class RemotePlacement:
         """
         if not math.isfinite(deadline_seconds) or deadline_seconds <= 0:
             raise RemotePlacementError("prepared claim has no remaining paid lifetime")
+        handle = getattr(claim, "handle", None)
+        if self.provider is not None and not (isinstance(handle, Mapping) and handle.get("operation_id")):
+            # One liveness call per job on a provider-claimed pod: the provider
+            # GET is the only REST call preparation makes, and a dead pod
+            # refuses here, before the watchdog or any bootstrap work is sent
+            # to it. Journal-attested claims (handle custody from
+            # connect_claimed_for_preparation) already carry their attested
+            # identity from acquisition, so they make no provider call here.
+            if getattr(claim, "pod_id", None) is None or not self.provider.pod_exists(claim.pod_id):
+                raise RemotePlacementError("claimed pod is not live at the provider")
         self._deadline_at = self._clock() + deadline_seconds
         self._preparation_seconds = deadline_seconds
         self._execution_seconds = None

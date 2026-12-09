@@ -304,6 +304,7 @@ def _provider(sources, volume=None):
 
 def test_bootstrap_archive_and_actual_extract_command_agree_on_source_layout(tmp_path, sources):
     provider = _provider(sources)
+    provider.existing.add("pod-1")
     pod = FakePod({}, provider.marker)
     _wrapper(provider, sources).prepare_claimed(Claim("pod-1", pod, {}), out=tmp_path / "out", deadline_seconds=120)
     archive = next(data for path, data in pod.files.items() if path.endswith("sources.tar.gz"))
@@ -354,6 +355,27 @@ def test_prepare_claimed_install_is_model_free(tmp_path, sources):
     assert "--model-cache" not in install
     assert not any("fetch" in c or "download" in c for c in claim.ops.job_log)
     assert [step["step"] for step in state.steps] == ["bootstrap", "install"]
+
+
+def test_prepare_claimed_makes_one_liveness_call_per_admit(tmp_path, sources):
+    provider = _provider(sources)
+    claim = provider.claim(rp.ClaimSpec())
+    seen = []
+    original = provider.pod_exists
+    provider.pod_exists = lambda pod_id: (seen.append(pod_id), original(pod_id))[1]
+    _wrapper(provider, sources).prepare_claimed(claim, out=tmp_path / "one", deadline_seconds=120)
+    _wrapper(provider, sources).prepare_claimed(claim, out=tmp_path / "two", deadline_seconds=120)
+    assert seen == [claim.pod_id, claim.pod_id]
+    assert provider.claims == 1
+
+
+def test_prepare_claimed_refuses_dead_pod_before_any_pod_work(tmp_path, sources):
+    provider = _provider(sources)
+    claim = provider.claim(rp.ClaimSpec())
+    provider.existing.discard(claim.pod_id)
+    with pytest.raises(RemotePlacementError, match="not live"):
+        _wrapper(provider, sources).prepare_claimed(claim, out=tmp_path / "out", deadline_seconds=120)
+    assert claim.ops.exec_log == [] and claim.ops.job_log == [] and claim.ops.put_log == []
 
 
 @pytest.mark.parametrize("config_present", [True, False], ids=["all-artifacts", "missing-config"])
