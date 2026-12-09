@@ -169,6 +169,14 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
             inputs[name] = str(path)
+    if h3:
+        # CaptureClient stands in for admission, so reproduce the host's
+        # retained execution context from the live controller's authority.
+        from astrid.core.execution.build_commitment import _prepare_build_execution, retain_context
+
+        retained = retain_context(call['idempotency_context'], task_id='task', attempt_id='attempt')
+        assert retained is not None
+        inputs = _prepare_build_execution(retained, inputs)
     transport, owner = FileTransport(), LeaseOwner()
     def job_start(command, *, job_id):
         return {'id': job_id, 'dir': str(tmp_path / 'pod-agent' / job_id)}
@@ -191,6 +199,8 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
     media_bindings = {}
     if h3:
         assert 'managed_assets' in shipped['execution']
+        assert shipped['execution']['build_execution_context'] == retained.for_role('vibecomfy_run:0')
+        assert 'build_execution_context' not in shipped['inputs']
     if 'managed_assets' in shipped['execution']:
         from astrid.packs.vibecomfy.asset_manifest import read_archive
         archive = read_archive(shipped['execution']['managed_assets'])
