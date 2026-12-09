@@ -167,6 +167,8 @@ def test_twelve_job_inputs_ship_once_with_identical_bytes_and_bindings(
 
     def upload(local, remote):
         put(local, remote)
+        if not remote.startswith(rm.RUNS_ROOT + "/"):
+            return  # Bootstrap uploads stay on the in-memory pod.
         # Materialize the verified upload so the exact extraction command can
         # also run on a real filesystem, independently of the in-memory pod.
         target = Path(remote)
@@ -275,9 +277,9 @@ def test_a_job_runs_ships_fetches_and_settles_warm(machine_case, tmp_path):
     assert not [path for path in c.pod.files if path.startswith(reset["dirs"][0] + "/")]
     assert c.creates == 1 and c.deletes == []
     assert [kind for kind, _ in c.active] == ["begin", "done"]
-    # Inputs shipped inside the job directory, each digest-checked after upload.
-    shipped = [path for path in c.pod.put_log if "/in/" in path]
-    assert len(shipped) == 3 and any(path.endswith("job.json") for path in c.pod.put_log)
+    # Inputs and the job envelope ship as one digest-checked archive.
+    shipped = [path for path in c.pod.put_log if path.startswith(reset["dirs"][0] + "/")]
+    assert shipped == [reset["dirs"][0] + "/job-inputs.tar"]
     # A second job on the warm machine fetches and installs nothing again.
     jobs = len(c.pod.job_log)
     second = c.job(2)
