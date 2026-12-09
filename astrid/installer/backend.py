@@ -1605,6 +1605,39 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
             "packs": (packs, packs.parent),
         }
         require_capacity(peaks, destinations)
+        backup = getattr(self, "_stage_workspace_backup", None)
+        if backup is not None and self.service.system != "darwin":
+            # The direct update cannot know whether it needs a full backup
+            # until the candidate is inspected. Reserve its existing backup
+            # floor before acquisition, without credit for staging cleanup.
+            from .capacity import _existing_directory
+
+            data, realm = backup
+            size = self._backup_size(absolute(realm["realm_root"])) + self._backup_size(data, support=True)
+            needed = size + max(256 * 1024 * 1024, size // 10)
+            backup_path, device = _existing_directory(self.root / "backups")
+            shared = {backup_path}
+            for kind, choices in destinations.items():
+                ancestors = set()
+                for choice in choices:
+                    ancestor, selected_device = _existing_directory(choice)
+                    if selected_device == device:
+                        ancestors.add(ancestor)
+                if ancestors:
+                    # As in require_capacity, charge each class once on this
+                    # volume and use its least permissive free-space report.
+                    needed += peaks[kind]
+                    shared.update(ancestors)
+            path, available = min(
+                ((path, shutil.disk_usage(path).free) for path in sorted(shared)),
+                key=lambda pair: pair[1],
+            )
+            if available < needed:
+                raise BackupSpaceError(
+                    f"There is not enough free disk space to stage the next version and back up your workspace "
+                    f"on {path}: {needed} bytes required, {available} bytes available. "
+                    "Free space on that volume and retry."
+                )
         return {
             "UV_CACHE_DIR": str(uv_cache), "UV_PYTHON_INSTALL_DIR": str(uv_python),
             "npm_config_cache": str(npm_cache), "NPM_CONFIG_CACHE": str(npm_cache),

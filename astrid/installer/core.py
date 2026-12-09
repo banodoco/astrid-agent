@@ -822,7 +822,14 @@ class Installer:
                 if prepared_candidate is not None:
                     return prepared_candidate
                 with self._phase(f"Downloading {new}"):
-                    candidate = self.backend.stage(manifest, self.root, self.data)
+                    # Scope the selected workspace to staging; other stage
+                    # callers do not necessarily take an in-place backup.
+                    previous = getattr(self.backend, "_stage_workspace_backup", None)
+                    self.backend._stage_workspace_backup = (self.data, realm)
+                    try:
+                        candidate = self.backend.stage(manifest, self.root, self.data)
+                    finally:
+                        self.backend._stage_workspace_backup = previous
                 with self._phase("Checking it"):
                     self.backend.validate_candidate(candidate, self.data, realm)
                     same_schema = schema_unchanged(self.backend, old, candidate, realm)

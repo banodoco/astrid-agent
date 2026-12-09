@@ -542,6 +542,57 @@ def test_stage_refuses_short_selected_volume_before_downloads(capacity_staging, 
     _assert_capacity_refusal(capacity_staging)
 
 
+@pytest.mark.parametrize("enough", [False, True])
+def test_update_reserves_workspace_backup_before_downloads(capacity_staging, monkeypatch, enough):
+    from astrid.installer import backend as implementation, capacity
+
+    backend, data, old, journal, manifest = capacity_staging
+    backend.service.system = "linux"
+    realm = data / "runtime/realms/selected"
+    realm.mkdir(parents=True)
+    (realm / "media").write_bytes(b"x" * 4096)
+    (data / "runtime/realms/other").mkdir()
+    (data / "runtime/realms/other/excluded").write_bytes(b"y" * 8192)
+    (data / "logs").mkdir()
+    (data / "logs/excluded").write_bytes(b"z" * 8192)
+    backend.workspace = Mock(return_value={"realm_id": "selected", "realm_root": str(realm)})
+    backend.backup = Mock(side_effect=AssertionError("backup started"))
+    backend.stop = Mock(side_effect=AssertionError("old owner stopped"))
+    write_json(journal, {"step": "complete"})
+    before = journal.read_bytes()
+
+    existing = capacity._existing_directory
+    monkeypatch.setattr(capacity, "_existing_directory", lambda path: (existing(path)[0], 1))
+    stage_peak = sum(capacity.capacity_peaks(manifest, "linux-x64").values())
+    backup_size = 4096 + len(b"untouched workspace")
+    needed = stage_peak + backup_size + 256 * 1024 * 1024
+    available = needed if enough else needed - 1
+    assert available >= stage_peak + 256 * 1024 * 1024
+    monkeypatch.setattr(capacity.shutil, "disk_usage", lambda _path: SimpleNamespace(free=available))
+
+    installer = Installer(backend.root, data, backend, say=lambda _line: None)
+    if enough:
+        # The exact boundary admits staging, but the fixture forbids any
+        # actual acquisition. No update transaction has started yet.
+        with pytest.raises(AssertionError, match="candidate download started"):
+            installer.run("update", manifest)
+        backend._stage.assert_called_once()
+    else:
+        with pytest.raises(BackupSpaceError, match="stage the next version and back up your workspace") as failure:
+            installer.run("update", manifest)
+        assert f"{needed} bytes required, {available} bytes available" in str(failure.value)
+        backend._stage.assert_not_called()
+    implementation.source.assert_not_called()
+    backend.backup.assert_not_called()
+    backend.stop.assert_not_called()
+    assert backend._stage_workspace_backup is None
+    assert current(backend.root) == old
+    assert list((backend.root / "versions").iterdir()) == [old.root]
+    assert journal.read_bytes() == before
+    assert (data / "work").read_bytes() == b"untouched workspace"
+    assert (realm / "media").read_bytes() == b"x" * 4096
+
+
 def test_capacity_sums_shared_volume_and_counts_split_class_on_each_volume(tmp_path, monkeypatch):
     from astrid.installer import capacity
 
