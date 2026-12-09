@@ -409,6 +409,15 @@ def _render_in_discovery_scope(
                 details={"error_type": type(exc).__name__},
             )
         declared_profile = request.profile or probed_profile
+        if (
+            request.profile is not None
+            and request.profile.time_base is not None
+            and probed_profile.time_base is not None
+            and tuple(request.profile.time_base) != tuple(probed_profile.time_base)
+        ):
+            # Support accepted an alias time base (1/90000); the MP4 timescale
+            # is a muxer detail, so report what was actually written.
+            declared_profile = replace(declared_profile, time_base=probed_profile.time_base)
         duration_frames = _duration_frames(probe, declared_profile)
         backend_provenance = remotion_backend._render_provenance_payload(
             project_dir=CHECKOUT_ROOT / "remotion",

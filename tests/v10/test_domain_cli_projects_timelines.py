@@ -2810,3 +2810,14 @@ def test_timelines_visualize_forwards_scan_options(capsys) -> None:
     assert inputs['columns'] == 4 and inputs['range'] == '10..20'
     assert inputs['revision_id'] == 'head-1'
     capsys.readouterr()
+
+
+def test_timelines_list_without_project_names_the_current_project(capsys) -> None:
+    client = _FakeClient()
+
+    assert _run("timelines", ["list"], client=client) == 0
+
+    assert ("timelines.list", {"project": None}) in client.calls
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "TIMELINE  NAME  PROJECT"
+    assert lines[1] == "main  Main  demo"

@@ -20,7 +20,7 @@ function pickDeps() {
 
 export const DEPS = pickDeps();
 if (!existsSync(join(DEPS, 'three/package.json')) || !existsSync(join(DEPS, 'esbuild/package.json'))) {
-  throw new Error(`three and esbuild not found in ${DEPS}; set LANTERN_VALLEY_DEPS or run npm install in ${ROOT}`);
+  throw new Error(`three and esbuild not found in ${DEPS}; run npm ci in ${join(REPO, 'remotion')} (worlds share the Remotion packages) or set LANTERN_VALLEY_DEPS`);
 }
 
 export const requireDeps = createRequire(join(DEPS, 'package.json'));
