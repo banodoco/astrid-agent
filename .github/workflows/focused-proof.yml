@@ -3,7 +3,7 @@
 # Separate simple selectors with spaces, or give one node id per line (its
 # parameter id may then hold any characters); no commands, options, or shell syntax.
 # Dispatch: choose the workflow ref, optionally supply ref (refs/heads/...),
-# selectors and deselect; nonempty selectors override the selected commit's trailer.
+# selectors, deselect and marker; nonempty selectors override the selected commit's trailer.
 # Inputs reach the script only through env, never through a shell string.
 # Each selector runs separately; a missing match or zero executed cases fails.
 name: Focused proof
@@ -22,6 +22,10 @@ on:
         type: string
       deselect:
         description: "Node ids to pass to pytest as --deselect, one per line"
+        required: false
+        type: string
+      marker:
+        description: "Optional single pytest marker name (e.g. integration); empty preserves defaults"
         required: false
         type: string
 permissions:
@@ -179,6 +183,7 @@ jobs:
         env:
           PROOF_SELECTORS: ${{ inputs.selectors }}
           PROOF_DESELECT: ${{ inputs.deselect }}
+          PROOF_MARKER: ${{ inputs.marker }}
           REPORT_DIR: ${{ runner.temp }}/focused-proof
         run: python3 .github/focused-proof.py
       - name: Upload per-test reports

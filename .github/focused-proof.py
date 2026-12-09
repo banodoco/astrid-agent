@@ -13,7 +13,7 @@ H3_ENGINE_TEST = 'tests/packs/h3_av/test_pack_testkit.py'
 H3_ENGINE_LANE = ['bash', 'scripts/worker-env/h3-engine-deps.sh']
 
 if KIND == "python":
-    SIMPLE = r"tests/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.py(?:::[A-Za-z0-9_][A-Za-z0-9_]*(?:\[[A-Za-z0-9_.-]+\])?)*"
+    SIMPLE = r"tests/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.py(?:::[A-Za-z0-9_][A-Za-z0-9_]*(?:\[[A-Za-z0-9_./-]+\])?)*"
     # A whole line may be one pytest node id whose final parameter id holds any characters.
     NODE_ID = r"tests/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.py(?:::[A-Za-z0-9_][A-Za-z0-9_]*)*::[A-Za-z0-9_][A-Za-z0-9_]*\[.+\]"
 else:
@@ -53,9 +53,16 @@ def deselections(value):
         raise ValueError("deselect is only supported for pytest")
     return chosen
 
-def pytest_command(selector, report, deselect=()):
+def marker_args(marker):
+    if marker is None:
+        return []
+    if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', marker) is None:
+        raise ValueError(f"invalid pytest marker: {marker!r}")
+    return ['-m', marker]
+
+def pytest_command(selector, report, deselect=(), marker=None):
     pytest = [*H3_ENGINE_LANE, 'run'] if uses_h3_engine(selector) else [sys.executable, '-m', 'pytest']
-    return [*pytest, '-q', '-rA', selector, *(arg for node in deselect for arg in ('--deselect', node)), f'--junitxml={report}']
+    return [*pytest, '-q', '-rA', selector, *marker_args(marker), *(arg for node in deselect for arg in ('--deselect', node)), f'--junitxml={report}']
 
 def trailer(message):
     # git's trailer parser excludes lookalikes in the body and handles the final block.
@@ -73,6 +80,9 @@ def run():
     message = subprocess.check_output(['git', 'show', '-s', '--format=%B', 'HEAD'], text=True)
     chosen = selectors(explicit if explicit.strip() else trailer(message))
     deselect = deselections(os.environ.get('PROOF_DESELECT', ''))
+    # GitHub Actions supplies an empty string for an omitted optional input.
+    marker = os.environ.get('PROOF_MARKER') or None
+    marker_args(marker)  # Reject invalid input before any test setup.
     reports = Path(os.environ['REPORT_DIR'])
     reports.mkdir(parents=True, exist_ok=True)
     if any(uses_h3_engine(selector) for selector in chosen):
@@ -81,7 +91,7 @@ def run():
     for index, selector in enumerate(chosen):
         report = reports / f'proof-{index + 1}.xml'
         if KIND == 'python':
-            command = pytest_command(selector, report, deselect)
+            command = pytest_command(selector, report, deselect, marker)
             env = os.environ.copy()
         else:
             env = dict(os.environ, FOCUSED_PROOF_FILE=selector)
@@ -131,6 +141,33 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(command[:3], [sys.executable, '-m', 'pytest'])
         for value in ('-k x', 'tests/test_a.py\n--deselect=x', 'scripts/test_a.py::t[x]'):
             with self.subTest(value=value), self.assertRaises(ValueError): deselections(value)
+    def test_slash_parameter_id(self):
+        node = 'tests/integrations/test_runpod_dry_live_seam.py::test_runpod_dry_live_shipped_t2i[video/h3]'
+        self.assertEqual(selectors(node), [node])
+        self.assertEqual(selectors(f'{node} tests/a/b.py'), [node, 'tests/a/b.py'])
+        self.assertEqual(selectors('tests/a/b.py'), ['tests/a/b.py'])
+        for value in ('tests/a/../b.py::t[x]', 'tests/x.py::t[a/b',
+                      'tests/x.py::t/a[x]', 'tests/x.py::t[x]/y'):
+            with self.subTest(value=value), self.assertRaises(ValueError): selectors(value)
+    def test_marker_forwarding_and_default_command(self):
+        node = 'tests/integrations/test_runpod_dry_live_seam.py::test_runpod_dry_live_shipped_t2i[video/h3]'
+        drop = ('tests/a/b.py::test_x',)
+        default = [sys.executable, '-m', 'pytest', '-q', '-rA', node,
+                   '--deselect', drop[0], '--junitxml=r.xml']
+        self.assertEqual(pytest_command(node, 'r.xml', drop), default)
+        self.assertEqual(pytest_command(node, 'r.xml', drop, marker=None), default)
+        self.assertNotIn('-m', default[3:])  # The interpreter's -m pytest is not a marker.
+        self.assertEqual(pytest_command(node, 'r.xml', drop, marker='integration'),
+                         [*default[:6], '-m', 'integration', *default[6:]])
+        self.assertEqual(pytest_command(H3_ENGINE_TEST, 'r.xml', marker='integration'),
+                         [*H3_ENGINE_LANE, 'run', '-q', '-rA', H3_ENGINE_TEST,
+                          '-m', 'integration', '--junitxml=r.xml'])
+    def test_invalid_marker(self):
+        for value in ('integration -k x', 'integration;id', '', 'not integration',
+                      'integration\n', ' integration', '1integration', 'integration-or'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                pytest_command('tests/a/b.py', 'r.xml', marker=value)
+        self.assertEqual(marker_args('_marker123'), ['-m', '_marker123'])
     def test_trailer(self):
         self.assertEqual(trailer('Subject\n\nProof: one two\n'), 'one two')
         for message in ('Subject\n\nbody Proof: nope\n', 'Subject\n\nProof: a\nProof: b\n'):
