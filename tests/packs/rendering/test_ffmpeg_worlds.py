@@ -343,6 +343,7 @@ def test_assembled_world_pixel_cut_and_audio_parity(tmp_path, monkeypatch, remot
 
     import numpy as np
 
+    from astrid.core.rendering.errors import RendererUnsupportedError
     from astrid.core.rendering.service import RenderService
     from tests.packs.rendering._helpers import _execution_env, _probe
     from tests.packs.rendering.test_live_scene_composition import _pulse, _rgb_frame, _three_html
@@ -375,7 +376,11 @@ def test_assembled_world_pixel_cut_and_audio_parity(tmp_path, monkeypatch, remot
         assert legacy.backend_fragments[threejs.BACKEND_ID]["renderer"] == "threejs"
         selected, reason = choose_renderer(timeline, remotion_ok=True)
         assert (selected, reason) == ("rendering.ffmpeg", None)
-        RenderService().render(request, selector="rendering.threejs", out_path=assembled)
+        try:
+            RenderService().render(request, selector="rendering.threejs", out_path=assembled)
+        except RendererUnsupportedError as exc:
+            exc.add_note("Complete refusal reasons:\n" + json.dumps(exc.details.get("reasons", []), indent=2))
+            raise
     for path in (reference, assembled):
         video = next(row for row in _probe(path)["streams"] if row["codec_type"] == "video")
         assert int(video["nb_read_frames"]) == 90
