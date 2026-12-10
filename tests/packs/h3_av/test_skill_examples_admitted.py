@@ -636,7 +636,7 @@ def test_skill_guards_reject_bad_prose():
         with pytest.raises(AssertionError):
             _guard_skill_recipes_and_requests(text + bad, names)
     for bad in (' Set settings.imaginary to 1.', ' Set settings.turbo.imaginary to 1.', ' Set `imaginary_field` to 1.',
-                ' Use `role: imaginary`.'):
+                ' Use `imaginary_role`.'):
         with pytest.raises(AssertionError):
             _guard_skill_prose_fields(text + bad, schema)
 
