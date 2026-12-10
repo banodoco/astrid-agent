@@ -310,121 +310,6 @@ def _conform_identity(conform: Mapping[str, Any] | None) -> dict[str, Any] | Non
             "audio": conform.get("audio"), "timing": conform.get("timing")}
 
 
-def _captured_continuation_request(value: Mapping[str, Any]) -> bool:
-    """Retain the explicit compatibility request within its captured envelope.
-
-    Native-only canvas, conditioning and controls keep their native lowering.
-    The selected pass is sealed below; compilers never reread this request flag.
-    """
-    if not value.get("continuation"):
-        return False
-    canvas = value.get("canvas", {"width": DEFAULT_SIZE[0], "height": DEFAULT_SIZE[1]})
-    if (canvas["width"], canvas["height"]) != DEFAULT_SIZE or value.get("settings", {}).get("adapter"):
-        return False
-    media = value.get("media", ())
-    if any(row.get("role") == "guide" for row in media):
-        return False
-    references = [row for row in media if row.get("role") == "reference"]
-    if (len(references) > LIMITS["place"]["limits"]["continuation_references"]["value"]["image"]
-            or any(row.get("modality") != "image" for row in references)):
-        return False
-    timelines = [row for row in media if row.get("role") == "timeline"]
-    if len(timelines) != 1 or timelines[0].get("modality") != "video":
-        return False
-    source = timelines[0]
-    selected = source.get("resolved_range")
-    return (isinstance(selected, list) and len(selected) == 2
-            and source.get("resolved_at", {}).get("value") == 0
-            and selected[1] - selected[0] < Fraction(value["duration"]) * 24
-            and not any(edit.get("stream") == "video" and edit.get("action") == "generate"
-                        for edit in source.get("edit", ())))
-
-
-def _select_captured_continuation(
-    value: Mapping[str, Any], assets: list[dict[str, Any]],
-    measurements: Mapping[str, Any], source_conform: Any,
-) -> bool:
-    """Keep the old envelope only for positively evidenced retained cases."""
-    if not _captured_continuation_request(value):
-        return False
-    source = next(item for item in value["media"] if item["role"] == "timeline")
-    asset = next((row for row in assets if row["asset"] == source["asset"]
-                  and row.get("status") == "resolved"), None)
-    digest = asset.get("sha256") if asset is not None else None
-    measured = measurements.get(digest) if digest else None
-    if not isinstance(measured, Mapping) or measured.get("sha256") != digest:
-        return False
-    tracks = measured.get("tracks", [])
-    streams = source.get("resolved_streams", {})
-
-    def measured_range(kind: str, clock: int) -> list[int] | None:
-        selected = streams.get(kind)
-        if not isinstance(selected, Mapping) or selected.get("clock") != clock:
-            return None
-        bounds = selected.get("range")
-        if (not isinstance(bounds, list) or len(bounds) != 2
-                or any(type(point) is not int for point in bounds)
-                or not 0 <= bounds[0] < bounds[1]):
-            return None
-        index = selected.get("track")
-        if type(index) is not int:
-            return None
-        track = next((row for row in tracks if row.get("stream") == kind
-                      and row.get("index") == index), None)
-        if track is None or type(track.get("count")) is not int or track["count"] <= 0:
-            return None
-        try:
-            if Fraction(track["duration"]) <= 0:
-                return None
-        except (KeyError, TypeError, ValueError, ZeroDivisionError):
-            return None
-        return bounds
-
-    picture = measured_range("video", 24)
-    if picture is None or picture != source.get("resolved_range"):
-        return False
-    audio = measured_range("audio", 48000)
-
-    probe = measured.get("_probe")
-    census = probe.get("streams", []) if isinstance(probe, Mapping) else []
-    probe_has_audio = any(row.get("codec_type") == "audio" for row in census)
-    probe_has_picture = any(row.get("codec_type") == "video"
-                            and row.get("index") == streams["video"]["track"]
-                            for row in census)
-    conform_silent = (
-        isinstance(source_conform, Mapping)
-        and source_conform.get("source", {}).get("sha256") == digest
-        and "audio" in source_conform and source_conform["audio"] is None
-        and source_conform.get("decoded_av", {}).get("has_audio") is False
-    )
-    silent = ("audio" not in streams
-              and not any(row.get("stream") == "audio" for row in tracks)
-              and not probe_has_audio and (probe_has_picture or conform_silent))
-    offset = picture[0] > 0 or (audio is not None and audio[0] > 0)
-    whole_audio = any(
-        edit.get("stream") == "audio" and edit.get("action") == "generate"
-        and edit.get("strength", 1) > 0 and edit.get("channels", "all") == "all"
-        and not edit.get("guides") and edit.get("resolved", {}).get("unit") == "samples"
-        and edit["resolved"].get("range") == [0, int(Fraction(value["duration"]) * 48000)]
-        for edit in source.get("edit", ())
-    )
-    # The original measured track clock survives the frozen-source handoff.
-    # Neither the 48000 missing/invalid fallback nor the 24 zero fallback
-    # is positive evidence of a non-48000 sample rate.
-    audio_rate = next(
-        (row.get("clock") for row in tracks
-         if audio is not None and row.get("stream") == "audio"
-         and row.get("index") == streams["audio"]["track"]),
-        None,
-    )
-    non_48000_audio = (
-        picture[0] == 0 and audio is not None and audio[0] == 0
-        and type(audio_rate) in (int, Fraction)
-        and audio_rate > 0 and Fraction(audio_rate).denominator == 1
-        and audio_rate not in (24, 48000)
-    )
-    return silent or offset or whole_audio or non_48000_audio
-
 def _native_model_pins(job: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Read existing host/native bundle data before the one snapshot is sealed."""
     from copy import deepcopy
@@ -443,24 +328,13 @@ def _native_model_pins(job: Mapping[str, Any]) -> list[dict[str, Any]]:
         digest = character_swap_asset_sha256()
         adapters[0].update(sha256=digest, size_bytes=character_swap_asset_size_bytes(digest))
     _, _, conditions = job_snapshot_facts(job)
-    captured = {}
-    if 'captured_continuation' in conditions:
-        from vibecomfy.security.provenance import Provenance
-        from vibecomfy.workflow_bundle import load_bundle
-
-        root = Path(__file__).resolve().parents[1]
-        folder = 'native_h3_continuation_refs' if job['conditioning'] else 'native_h3_continuation'
-        workflow = load_bundle(root / 'workflows' / folder / 'workflow.py',
-                               trust=Provenance.USER_CONFIRMED).workflow
-        captured = {'captured_models': workflow.metadata['model_assets'],
-                    'captured_turbo_name': workflow.nodes['935'].inputs['lora_name']}
-    _, rows = select_native_model_pins(_h3_locked_urls(), selected, **captured,
+    _, rows = select_native_model_pins(_h3_locked_urls(), selected,
                                        continuation='continuation' in conditions)
     return list(rows.values())
 
 
 def _native_host_lock_identity(models: list[Mapping[str, Any]]) -> dict[str, Any]:
-    """Selected host provenance; captured graph assets retain their own identity."""
+    """Selected host model provenance."""
     from .engine_facts import facts
     locks = facts().locked_models()
     result = {}
@@ -473,13 +347,9 @@ def _native_host_lock_identity(models: list[Mapping[str, Any]]) -> dict[str, Any
 
 
 def _native_workflow_sources(job: Mapping[str, Any]) -> dict[str, Any]:
-    """Identity of the maintained native builder and selected captured sources."""
-    from .contributions import job_snapshot_facts
+    """Identity of the maintained native builder and compiler."""
     root = Path(__file__).resolve().parents[1]
     names = ['shared/generation.py', 'shared/compile.py']
-    if 'captured_continuation' in job_snapshot_facts(job)[2]:
-        folder = 'native_h3_continuation_refs' if job['conditioning'] else 'native_h3_continuation'
-        names.extend(f'workflows/{folder}/{name}' for name in ('workflow.py', 'workflow.vibe.json', 'source.json'))
     result = {}
     for name in names:
         try:
@@ -883,8 +753,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
         placed=tuple(placed), grants=tuple(grants), conditioning=tuple(conditioning), prompt=prompt,
         model={"base": settings.get("model"), "adapters": [settings["adapter"]] if settings.get("adapter") else []},
         sampling={**{key: val for key, val in settings.items() if key not in {"model", "adapter"}}, "seed": pass_seed},
-        passes=({"id": "captured-continuation" if _select_captured_continuation(
-            value, assets, measurements, source_conform) else "pass-1"},),
+        passes=({"id": "pass-1"},),
         branches=({"id": "omni", "encoder": "Omni"},)))
     # Keep historical no-guide jobs byte-compatible.
     job.pop("guides", None)
@@ -2254,9 +2123,7 @@ def prepare_request(
             for item in request.value["media"] if item.get("role") == "timeline"
             for edit in item.get("edit", [])
         )
-        if (not _select_captured_continuation(
-                resolved_original.value, original_assets, measurements, source_conform)
-                and isinstance(audio_schedule, Mapping)
+        if (isinstance(audio_schedule, Mapping)
                 and audio_schedule.get("protected_intervals")
                 and (audio_schedule.get("generated_intervals") or active_audio_edits)):
             from .compose import CompositionError, _decode_exact_pcm, _probe

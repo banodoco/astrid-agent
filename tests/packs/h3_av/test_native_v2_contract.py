@@ -1992,14 +1992,9 @@ def test_cc8_join_short_still_compile_refuses_model_minimum(tmp_path, frames, ho
 @pytest.mark.ffmpeg
 @pytest.mark.parametrize("case", ["silent", "whole-audio", "source-offset"])
 @pytest.mark.parametrize("references", [0, 2])
-def test_cc7d_option2_retained_captured_routes(tmp_path, case, references):
-    """The three retained envelopes must still compile, with sealed requirements.
-
-    Exercise both captured bundles through public preparation and compilation.
-    This is CPU graph/binding evidence, not execution of an H3 model.
-    """
+def test_cc7d_retired_envelopes_refuse_on_ported_path(tmp_path, case, references):
+    """The six former captured requests now meet the ported path's exact refusals."""
     from copy import deepcopy
-    from vibecomfy.cli_loader import load_workflow_any
 
     source = tmp_path / "source.mkv"
     if case == "silent":
@@ -2034,8 +2029,7 @@ def test_cc7d_option2_retained_captured_routes(tmp_path, case, references):
     job = prepared["job"]
     frozen = deepcopy(job)
     snapshot = job["contribution_snapshot"]
-    assert job["passes"] == [{"id": "captured-continuation"}]
-    assert "captured_continuation" in snapshot["document"]["requirement_conditions"]
+    _cc7d_assert_route(prepared, captured=False)
     picture = next(owner for owner in job["placed"] if owner["stream"] == "video")
     assert picture["interval"] == [0, 48]
     assert picture["source_offset"] == (24 if case == "source-offset" else 0)
@@ -2054,25 +2048,19 @@ def test_cc7d_option2_retained_captured_routes(tmp_path, case, references):
         assert prepared["mask_schedule"]["audio"]["protected_intervals"] == []
         assert prepared["mask_schedule"]["audio"]["generated_intervals"] == [[0.0, 3.0]]
 
-    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
-    inputs = compiled["workflow_inputs"]
-    graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile(
-        "api", run_inputs=inputs)
+    destination = tmp_path / "compiled"
+    expected = {
+        "silent": "prefix: prefix continuation requires source audio covering the complete prefix",
+        "source-offset": "prefix: source trim must start at the prefix origin; use an explicit timeline placement",
+        "whole-audio": "prefix.edit[0]: cannot modify continuation prefix prefix; edit it first, "
+                       "then continue that result in a second job (two jobs)",
+    }
+    with pytest.raises(CompilationError) as error:
+        compile_preparation(prepared, out_dir=destination)
+    assert str(error.value) == expected[case]
+    assert not list(destination.rglob("*"))
     assert document == before and job == frozen
-    assert compiled["contribution_snapshot_digest"] == snapshot["digest"]
-    assert compiled["provider_requirements"]["models"] == snapshot["document"]["model_requirements"]
-    assert compiled["provider_requirements"]["nodes"] == snapshot["document"]["node_requirements"]
-    assert graph["935"]["class_type"] == "LoraLoaderModelOnly"
-    assert inputs["source_start"] == (1.0 if case == "source-offset" else 0.0)
-    assert inputs["source_frames"] == 48
-    assert inputs["duration"] == 73 / 24
-    assert compiled["continuation_timing"]["requested_output_frames"] == 72
-    assert compiled["capabilities"]["output_contract"] == "muxed_av_full_timeline"
-    assert compiled["capabilities"]["references"] == references
-    assert {key for key in inputs if key.startswith("reference_")} == {
-        f"reference_{index}" for index in range(references)}
-    # This proves captured admission and compilation, without claiming a
-    # generated soundtrack, native inference or silent-PCM manufacture.
+    assert job["contribution_snapshot"] == snapshot
 
 
 @pytest.mark.ffmpeg
@@ -2309,11 +2297,7 @@ def test_cc7d_classifier_native_measured_prefix(tmp_path, monkeypatch, case):
     "whole", "partial", "split", "preserve", "zero-strength", "channel-specific", "guided",
 ])
 def test_cc7d_classifier_requires_one_active_whole_audio_grant(tmp_path, case):
-    """Only one actual active all-channel whole-timeline grant is A.
-
-    A union of partial grants is not A. Existing control/refusal semantics
-    are exercised separately; classification is not a new admission rule.
-    """
+    """Retain the individual authored grants; any active prefix edit refuses."""
     source = tmp_path / "source.mkv"
     _av(source, frames=48, color="blue", frequency=440)
     edit = {"stream": "audio", "action": "generate", "during": [0, 3]}
@@ -2352,8 +2336,8 @@ def test_cc7d_classifier_requires_one_active_whole_audio_grant(tmp_path, case):
         assert grant["strength"] == authored.get("strength", 1)
         assert grant.get("channels", "all") == authored.get("channels", "all")
         assert [row["id"] for row in grant["references"]] == authored.get("guides", [])
-    _cc7d_assert_route(prepared, captured=case == "whole")
-    if case in {"partial", "split", "channel-specific", "guided"}:
+    _cc7d_assert_route(prepared, captured=False)
+    if case in {"whole", "partial", "split", "channel-specific", "guided"}:
         destination = tmp_path / "refused"
         with pytest.raises(CompilationError, match=r"prefix.edit\[0\].*continuation prefix.*second job"):
             compile_preparation(prepared, out_dir=destination)
@@ -2485,13 +2469,18 @@ def test_cc7d_classifier_independent_measured_audio_origin(tmp_path, monkeypatch
     track = next(row for row in measured if row["stream"] == "audio")
     assert track["index"] == binding["tracks"]["audio"]["track"]
     assert track["count"] >= 144000
-    _cc7d_assert_route(prepared, captured=True)
+    _cc7d_assert_route(prepared, captured=False)
+    destination = tmp_path / "refused"
+    with pytest.raises(CompilationError) as error:
+        compile_preparation(prepared, out_dir=destination)
+    assert str(error.value) == "prefix: prefix continuation requires source audio covering the complete prefix"
+    assert not list(destination.rglob("*"))
 
 
 @pytest.mark.ffmpeg
 @pytest.mark.parametrize("case", ["ordinary", "source-offset", "silent"])
 def test_cc7d_classifier_conform_uses_original_source_facts(tmp_path, monkeypatch, case):
-    """Conform resets local offsets; both selector seams use original facts."""
+    """Conform resets local offsets but cannot erase original ownership or the ported refusal."""
     import inspect
     from fractions import Fraction
     from astrid.packs.h3_av.shared import compose
@@ -2530,16 +2519,21 @@ def test_cc7d_classifier_conform_uses_original_source_facts(tmp_path, monkeypatc
     else:
         assert binding["tracks"]["audio"]["range"] == [start * 48000, (start + 2) * 48000]
         assert binding["prepared_offsets"]["audio"] == 0
-    captured = case != "ordinary"
-    _cc7d_assert_route(prepared, captured=captured)
-    assert len(observed) == (0 if captured else 1)
-    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
-    graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile(
-        "api", run_inputs=compiled["workflow_inputs"])
-    if captured:
-        assert graph["935"]["class_type"] == "LoraLoaderModelOnly"
-        assert compiled["workflow_inputs"]["source_start"] == 0.0
-        assert compiled["workflow_inputs"]["source_frames"] == 48
+    _cc7d_assert_route(prepared, captured=False)
+    assert len(observed) == (0 if case == "silent" else 1)
+    destination = tmp_path / "compiled"
+    if case != "ordinary":
+        expected = {
+            "silent": "prefix: prefix continuation requires source audio covering the complete prefix",
+            "source-offset": "prefix: source trim must start at the prefix origin; use an explicit timeline placement",
+        }
+        with pytest.raises(CompilationError) as error:
+            compile_preparation(prepared, out_dir=destination)
+        assert str(error.value) == expected[case]
+        assert not list(destination.rglob("*"))
     else:
+        compiled = compile_preparation(prepared, out_dir=destination)
+        graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile(
+            "api", run_inputs=compiled["workflow_inputs"])
         assert graph["prefix_context"]["class_type"] == "MiniMaxH3ExistingVideoMaskedContext"
-    assert compiled["contribution_snapshot_digest"] == prepared["job"]["contribution_snapshot"]["digest"]
+        assert compiled["contribution_snapshot_digest"] == prepared["job"]["contribution_snapshot"]["digest"]
