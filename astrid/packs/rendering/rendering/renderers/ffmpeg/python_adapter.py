@@ -89,11 +89,12 @@ def renderer_digest() -> str:
 
 
 def python_source_digest(element: ElementDefinition) -> str:
-    """Digest of everything that can change a Python element's frames.
+    """Digest of the admitted source and runtime inputs for a Python element.
 
-    The element's own directory (its ``assets:``), every ``.py`` file of its
-    pack (the entry and anything it imports) and the ``sourceClosureSha256``
-    its manifest declares.
+    The verified pack-tree-v1 identity covers all digest-covered regular
+    files, including non-asset ``.py``, ``.mjs``, ``.js`` and ``.json`` code.
+    Retain the element-directory and Python-source hashes, declared closure
+    string and runtime block as well; the closure string is not verification.
     """
 
     import hashlib
@@ -281,13 +282,36 @@ def _stop_owned(proc: subprocess.Popen[bytes]) -> None:
     verify_tree_absent(proc)
 
 
+def _fixed_child_environment(ffmpeg: str) -> dict[str, str]:
+    """Tool locations and fixed locale, with no ambient renderer configuration.
+
+    The child imports captured pack code and installed Python dependencies.
+    Keep ffprobe and renderer tool subprocesses available,
+    without inheriting the caller's PATH, home, secrets or task settings.
+    """
+    paths = [str(Path(sys.executable).absolute().parent), str(Path(ffmpeg).absolute().parent)]
+    paths.extend(part for part in os.defpath.split(os.pathsep) if Path(part).is_absolute())
+    environment = {
+        "PATH": os.pathsep.join(dict.fromkeys(paths)),
+        "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "TZ": "UTC",
+    }
+    # Required OS launch context is captured and keyed too. Process-custody
+    # registration remains owned by popen_owned_process, not by the renderer.
+    required = (("SYSTEMROOT", "SystemRoot") if sys.platform == "win32" else
+                ("__CF_USER_TEXT_ENCODING",) if sys.platform == "darwin" else ())
+    environment.update({key: os.environ[key] for key in required if key in os.environ})
+    return environment
+
+
 def _communicate_owned(
     argv: list[str], *, cwd: str, payload: bytes, timeout: float,
-    stdout: Any, stderr: Any, progress: Callable[[], None] | None = None,
+    stdout: Any, stderr: Any, environment: Mapping[str, str],
+    progress: Callable[[], None] | None = None,
 ) -> tuple[int, bytes | None, bytes | None]:
     """A bounded launch, including cleanup of descendants on every exit path."""
     proc = _owned_process(
         argv, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr, cwd=cwd,
+        env=dict(environment),
     )
     deadline = time.monotonic() + timeout
     first = True
@@ -311,14 +335,16 @@ def _communicate_owned(
         _stop_owned(proc)
 
 
-def _preflight(job: Mapping[str, Any], *, timeout: float, who: str) -> str | None:
+def _preflight(
+    job: Mapping[str, Any], *, timeout: float, who: str, environment: Mapping[str, str],
+) -> str | None:
     """Run optional check() in the same child protocol, before any render."""
     try:
         code, stdout, stderr = _communicate_owned(
             [sys.executable, "-I", str(_CHILD)],
             payload=json.dumps({**job, "operation": "check"}).encode("utf-8"),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=job["scratch"],
-            timeout=timeout,
+            timeout=timeout, environment=environment,
         )
     except subprocess.TimeoutExpired as exc:
         raise PythonAdapterError(f"{who} check timed out after {timeout:g}s") from exc
@@ -349,11 +375,15 @@ class PreparedWindow:
     fps: int
     ffmpeg: str
     versions: list[str | None]
+    environment: dict[str, str]
 
     @property
-    def identity(self) -> list[tuple[str, str | None]]:
-        return [(source.source_digest, version)
-                for source, version in zip(self.sources, self.versions)]
+    def identity(self) -> dict[str, Any]:
+        return {
+            "sources": [(source.source_digest, version)
+                        for source, version in zip(self.sources, self.versions)],
+            "environment": dict(self.environment),
+        }
 
     def verify(self, index: int | None = None) -> None:
         for i in range(len(self.jobs)) if index is None else (index,):
@@ -397,6 +427,7 @@ def prepare_window(
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         raise PythonAdapterError("ffmpeg is required to encode Python element windows")
+    environment = _fixed_child_environment(ffmpeg)
 
     sources: list[RendererSource] = []
     jobs: list[dict[str, Any]] = []
@@ -450,10 +481,12 @@ def prepare_window(
             except (OSError, ValueError) as exc:
                 raise PythonAdapterError(f"{labels[index]}: {exc}") from exc
         prepared = PreparedWindow(private, jobs, sources, limits, labels, spans,
-                                  width, height, fps, ffmpeg, [])
+                                  width, height, fps, ffmpeg, [], environment)
         for index, job in enumerate(jobs):
             prepared.verify(index)
-            prepared.versions.append(_preflight(job, timeout=limits[index], who=labels[index]))
+            prepared.versions.append(_preflight(
+                job, timeout=limits[index], who=labels[index], environment=prepared.environment,
+            ))
         prepared.verify()
         yield prepared
 
@@ -536,7 +569,7 @@ def _render_prepared(prepared: PreparedWindow, workspace: Path) -> Path:
                     [sys.executable, "-I", str(_CHILD)],
                     payload=json.dumps({**job, "operation": "render"}).encode("utf-8"),
                     stdout=stream, stderr=stderr, cwd=job["scratch"],
-                    timeout=limit, progress=progress,
+                    timeout=limit, environment=prepared.environment, progress=progress,
                 )
         except subprocess.TimeoutExpired as exc:
             raise PythonAdapterError(_failure(who, True, limit, None, _tail(log), "timed out")) from exc
@@ -557,7 +590,7 @@ def _render_prepared(prepared: PreparedWindow, workspace: Path) -> Path:
             [prepared.ffmpeg, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba",
              "-s", f"{width}x{height}", "-r", f"{fps:g}", "-i", "pipe:0", "-an",
              "-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le", str(output)],
-            stdin=subprocess.PIPE, stderr=encoder_stderr,
+            stdin=subprocess.PIPE, stderr=encoder_stderr, env=dict(prepared.environment),
         )
         try:
             assert encoder.stdin is not None
@@ -581,7 +614,7 @@ def _render_prepared(prepared: PreparedWindow, workspace: Path) -> Path:
             if code != 0 or not output.is_file():
                 raise PythonAdapterError(
                     f"ffmpeg failed to encode the Python element window for "
-                    f"{', '.join(prepared.labels)}: {_tail(encoder_log)}"
+                    f"{', '.join(prepared.labels)} (exit code {code}): {_tail(encoder_log)}"
                 )
         except BaseException:
             output.unlink(missing_ok=True)
