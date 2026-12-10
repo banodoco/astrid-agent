@@ -12,10 +12,16 @@ from pathlib import Path
 
 import pytest
 
+from astrid.core.execution.build_commitment import retain_context
 from astrid.core.generation import entries
 from astrid.core.generation import engine_facts  # noqa: F401  (the facts the engine hands the hooks)
 
 REQUEST = Path(__file__).resolve().parents[2] / "fixtures" / "h3_cpu" / "request.v2.json"
+
+
+def _admitted_context(proposal):
+    retained = retain_context({"build_commitment": proposal}, task_id="task-1", attempt_id="attempt-1")
+    return retained.for_role("vibecomfy_run:0")
 
 
 def _video(path, *, seconds=3, size="1024x576", frames=None):
@@ -84,7 +90,8 @@ def test_h3_contribution_build_and_after_outputs_end_to_end(tmp_path):
 
     import astrid.packs.vibecomfy.extensions  # noqa: F401
     job = {**entries.entry_job(entry, inputs, job_dir, hooks=hooks),
-           "manifest": {"models": [], "extra": {"nodes": []}}}
+           "manifest": {"models": [], "extra": {"nodes": []}},
+           "execution_context": _admitted_context(built["transport"].build_commitment)}
     original_commands = engine.commands
     engine.commands = NoCommands()
     try:
@@ -116,7 +123,8 @@ def test_the_run_actions_after_outputs_spec_composes_the_candidate(tmp_path):
     job_dir = tmp_path / "job"
     built = entries.build_entry(entry, inputs, job_dir)
     job = entries.entry_job(entry, inputs, job_dir, hooks={})
-    spec = json.dumps({"entry": "h3", "job_dir": str(job_dir), "inputs": job["inputs"], "files": job["files"]})
+    spec = json.dumps({"entry": "h3", "job_dir": str(job_dir), "inputs": job["inputs"], "files": job["files"],
+                       "execution_context": _admitted_context(built["transport"].build_commitment)})
     run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
     after_outputs = run._after_outputs(spec)
     generated = _video(tmp_path / "generated.mp4", seconds=4.5)
@@ -139,7 +147,8 @@ def test_settled_hook_refuses_same_digest_resolved_view_corruption(tmp_path):
     inputs = {"request": str(REQUEST),
               "asset_map": {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}}
     job_dir = tmp_path / "job"
-    entries.build_entry(entry, inputs, job_dir)
+    built = entries.build_entry(entry, inputs, job_dir)
+    context = _admitted_context(built["transport"].build_commitment)
     state_path = job_dir / "h3" / "build-state.json"
     state = json.loads(state_path.read_text())
     # Preserve every digest label and alter one view field the prior hook trusted.
@@ -147,10 +156,10 @@ def test_settled_hook_refuses_same_digest_resolved_view_corruption(tmp_path):
     state_path.write_text(json.dumps(state))
     job = entries.entry_job(entry, inputs, job_dir, hooks={})
     spec = json.dumps({"entry": "h3", "job_dir": str(job_dir),
-                       "inputs": job["inputs"], "files": job["files"]})
+                       "inputs": job["inputs"], "files": job["files"], "execution_context": context})
     run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
     generated = _video(tmp_path / "generated.mp4", seconds=4.5)
-    with pytest.raises(ValueError, match="authenticated preparation and compilation"):
+    with pytest.raises(ValueError, match="admitted build commitment"):
         run._after_outputs(spec)([generated])
 
 
@@ -159,28 +168,14 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
     import hashlib
     import importlib
     import shutil
+    from types import SimpleNamespace
 
-    # Load the actual private pack module used by the public build hook.
-    # Only the test fixture supplies hypothetical identity-matched label data;
-    # normal compilation has no receipt intake and remains untested.
     entry = entries.find_entry("h3")
-    build = entries.entry_hooks(entry)["build"]
-    generation = build.__globals__["_shared"]("generation")
-    original_labels = generation.contribution_receipt_labels
-    original_assembly = generation.prepare_socket_assembly
-    if receipt_case in {"verified", "unverified"}:
-        from tests.packs.h3_av.test_socket_receipt_labels import fixture_receipt_for_native_snapshot
+    hooks = entries.entry_hooks(entry)
+    if receipt_case == "absent-labels":
+        generation = hooks["build"].__globals__["_shared"]("generation")
+        original_assembly = generation.prepare_socket_assembly
 
-        def fixture_labels(snapshot):
-            receipt, expected = fixture_receipt_for_native_snapshot(snapshot)
-            if receipt_case == "unverified":
-                with pytest.raises(ValueError, match="independent expected proof identity"):
-                    original_labels(snapshot, receipt)
-                return original_labels(snapshot)
-            return original_labels(snapshot, receipt, expected=expected)
-
-        monkeypatch.setattr(generation, "contribution_receipt_labels", fixture_labels)
-    elif receipt_case == "absent-labels":
         def assembly_without_labels(*args, **kwargs):
             result = original_assembly(*args, **kwargs)
             del result["receipt_labels"]
@@ -192,7 +187,6 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
     from tests.test_producer_evidence_f06 import _managed_payload, _write_production
 
     prompt = "A kite with <Image 1>; reference https://example.com/a?q=1"
-    entry = entries.find_entry("h3")
     source = _video(tmp_path / "source.mp4", frames=57)
     request = json.loads(REQUEST.read_text())
     request["prompt"] = prompt
@@ -208,9 +202,29 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
               "asset_map": {request["media"][0]["asset"]["id"]: str(source), "source": str(source),
                             "reference": str(image)}}
     job_dir = tmp_path / "job"
-    built = entries.build_entry(entry, inputs, job_dir)
+    engine = entries.engine_table()["comfyui"]
+    with monkeypatch.context() as host:
+        if receipt_case in {"verified", "unverified"}:
+            from astrid.packs.h3_av.shared.contributions import snapshot_from_job
+            from tests.packs.h3_av.test_socket_receipt_labels import fixture_receipt_for_native_snapshot
+
+            baseline = engine.dry_run(entries.entry_job(entry, inputs, tmp_path / "baseline", hooks=hooks))
+            snapshot = snapshot_from_job(baseline["plan"]["resolved_job_view"]["job"])
+            receipt, expected = fixture_receipt_for_native_snapshot(snapshot)
+            proof = {"receipt": receipt}
+            if receipt_case == "verified":
+                proof["expected"] = expected
+            facts = SimpleNamespace(**{**vars(engine_facts.comfyui_facts()), "extension_facts": {
+                "h3_av.testkit_proofs": {snapshot.digest: proof},
+            }})
+            host.setattr(engine_facts, "comfyui_facts", lambda: facts)
+        built = engine.dry_run(entries.entry_job(entry, inputs, job_dir, hooks=hooks))
     compilation = json.loads((job_dir / "h3/retained-compilation/compilation.json").read_text())
     dry_view = built["plan"]["resolved_job_view"]
+    assert dry_view["canvas"] == {"width": 1024, "height": 576}
+    assert dry_view["delivered_frame_count"] == 96
+    assert "observed_delivery" not in dry_view
+    assert "observed_delivery" not in built["plan"]
     labels = dry_view["contribution_receipt_labels"]
     if receipt_case == "absent-labels":
         assert "receipt_labels" not in compilation["socket_assembly"]
@@ -229,9 +243,23 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
         assert labels["testkit"] is None
     assert dry_view["job"]["contribution_snapshot"]["document"]["combination_status"] == "untested"
 
+    stages = hooks["build"].__globals__["_shared"]("stages")
+    # The submitted after_outputs hook must reconstruct the same serialized
+    # view from authenticated build state; no alternative view writer.
+    serialized = []
+    original_serializer = stages._sealed_plan
+
+    def observe_serializer(*args, **kwargs):
+        plan = original_serializer(*args, **kwargs)
+        serialized.append(plan["resolved_job_view"])
+        return plan
+
+    monkeypatch.setattr(stages, "_sealed_plan", observe_serializer)
+    proposed = stages.build_commitment_proposal(stages.load_build_state(job_dir / "h3"))
+    context = _admitted_context(proposed)
     job = entries.entry_job(entry, inputs, job_dir, hooks={})
     spec = json.dumps({"entry": "h3", "job_dir": str(job_dir),
-                       "inputs": job["inputs"], "files": job["files"]})
+                       "inputs": job["inputs"], "files": job["files"], "execution_context": context})
     run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
     after_outputs = run._after_outputs(spec)
     generated = _video(tmp_path / "generated.mp4", seconds=4.5)
@@ -276,6 +304,15 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
                               kernel_task_id="task-1", kernel_attempt_id="attempt-1", raw_result=raw)
     reconstructed = _reconstruct_generation_result(result)
     evidence = reconstructed.manifest["_producer_hook_evidence"]
+    assert serialized == [dry_view]
+    assert evidence["value"]["observed_delivery"] == {
+        "video": {"width": 1024, "height": 576, "frames": 96},
+        "basis": "verified_candidate",
+    }
+    assert evidence["authority"] == {
+        "task_id": "task-1", "attempt_id": "attempt-1",
+        "primary_output_sha256": primary_output["sha256"],
+    }
     view = evidence["value"]["view"]
     assert view["contribution_receipt_labels"] == labels
     assert view["prompt"] == prompt

@@ -9,7 +9,7 @@ LABELS_HELP = (
     "With --at, draw each visible layer's address and box on the verification page."
 )
 VISUALIZE_LABELS_HELP = (
-    "With --view motion or --view contact, include the labels overlay without changing the selected view."
+    "On motion and overview pages, include the labels overlay."
 )
 
 

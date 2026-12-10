@@ -1,0 +1,832 @@
+{
+  "attempt_count": 0,
+  "entry": null,
+  "fixes": [
+    {
+      "details": {},
+      "id": "requirements-1",
+      "instruction": {
+        "step": "Resolve the reported model_destination_unknown (unknown) for this workflow and target, then recheck. Preview cannot repair it or authorize apply.",
+        "then_argv": [
+          "astrid",
+          "generate",
+          "requirements",
+          "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/sam.api.json",
+          "--placement",
+          "managed",
+          "--add",
+          "https://github.com/ethanfel/ComfyUI-SAM-Audio.git@3cfbd03da3019c7252ba13efd5694b1b2ff487e5",
+          "--json"
+        ]
+      },
+      "scope": "read_only",
+      "who": "human"
+    },
+    {
+      "details": {},
+      "id": "requirements-2",
+      "instruction": {
+        "step": "Resolve the reported model_hash_unknown (unknown) for this workflow and target, then recheck. Preview cannot repair it or authorize apply.",
+        "then_argv": [
+          "astrid",
+          "generate",
+          "requirements",
+          "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/sam.api.json",
+          "--placement",
+          "managed",
+          "--add",
+          "https://github.com/ethanfel/ComfyUI-SAM-Audio.git@3cfbd03da3019c7252ba13efd5694b1b2ff487e5",
+          "--json"
+        ]
+      },
+      "scope": "read_only",
+      "who": "agent"
+    },
+    {
+      "details": {},
+      "id": "requirements-3",
+      "instruction": {
+        "step": "Resolve the reported model_observation_unknown (unknown) for this workflow and target, then recheck. Preview cannot repair it or authorize apply.",
+        "then_argv": [
+          "astrid",
+          "generate",
+          "requirements",
+          "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/sam.api.json",
+          "--placement",
+          "managed",
+          "--add",
+          "https://github.com/ethanfel/ComfyUI-SAM-Audio.git@3cfbd03da3019c7252ba13efd5694b1b2ff487e5",
+          "--json"
+        ]
+      },
+      "scope": "read_only",
+      "who": "agent"
+    },
+    {
+      "details": {},
+      "id": "requirements-4",
+      "instruction": {
+        "step": "Resolve the reported model_size_unknown (unknown) for this workflow and target, then recheck. Preview cannot repair it or authorize apply.",
+        "then_argv": [
+          "astrid",
+          "generate",
+          "requirements",
+          "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/sam.api.json",
+          "--placement",
+          "managed",
+          "--add",
+          "https://github.com/ethanfel/ComfyUI-SAM-Audio.git@3cfbd03da3019c7252ba13efd5694b1b2ff487e5",
+          "--json"
+        ]
+      },
+      "scope": "read_only",
+      "who": "agent"
+    },
+    {
+      "details": {},
+      "id": "requirements-5",
+      "instruction": {
+        "step": "Resolve the reported model_source_unknown (unknown) for this workflow and target, then recheck. Preview cannot repair it or authorize apply.",
+        "then_argv": [
+          "astrid",
+          "generate",
+          "requirements",
+          "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/sam.api.json",
+          "--placement",
+          "managed",
+          "--add",
+          "https://github.com/ethanfel/ComfyUI-SAM-Audio.git@3cfbd03da3019c7252ba13efd5694b1b2ff487e5",
+          "--json"
+        ]
+      },
+      "scope": "read_only",
+      "who": "human"
+    },
+    {
+      "details": {},
+      "id": "requirements-6",
+      "instruction": {
+        "step": "Show the person https://github.com/ethanfel/ComfyUI-SAM-Audio.git@3cfbd03da3019c7252ba13efd5694b1b2ff487e5 and recipe 80091985392dba37d3d0cba262d4fbc5b5ec7f003fc51307d4fa7be569787616 on the local target. Third-party code can access that target's files, credentials and network. Dependencies are resolved at install time; install.py is never run. Preview runs no code. Only after informed approval, recheck with code=11d957e8c71d; this is not a saved approval or Runtime grant.",
+        "then_argv": [
+          "astrid",
+          "generate",
+          "requirements",
+          "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/sam.api.json",
+          "--placement",
+          "managed",
+          "--add",
+          "https://github.com/ethanfel/ComfyUI-SAM-Audio.git@3cfbd03da3019c7252ba13efd5694b1b2ff487e5",
+          "--json",
+          "--consent",
+          "code=11d957e8c71d"
+        ]
+      },
+      "scope": "read_only",
+      "who": "human"
+    },
+    {
+      "details": {},
+      "id": "requirements-7",
+      "instruction": {
+        "step": "Resolve the reported package_observation_unknown (unknown) for this workflow and target, then recheck. Preview cannot repair it or authorize apply.",
+        "then_argv": [
+          "astrid",
+          "generate",
+          "requirements",
+          "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/sam.api.json",
+          "--placement",
+          "managed",
+          "--add",
+          "https://github.com/ethanfel/ComfyUI-SAM-Audio.git@3cfbd03da3019c7252ba13efd5694b1b2ff487e5",
+          "--json"
+        ]
+      },
+      "scope": "read_only",
+      "who": "agent"
+    },
+    {
+      "details": {},
+      "id": "requirements-8",
+      "instruction": {
+        "step": "Resolve the reported package_resolution_unknown (unknown) for this workflow and target, then recheck. Preview cannot repair it or authorize apply.",
+        "then_argv": [
+          "astrid",
+          "generate",
+          "requirements",
+          "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/sam.api.json",
+          "--placement",
+          "managed",
+          "--add",
+          "https://github.com/ethanfel/ComfyUI-SAM-Audio.git@3cfbd03da3019c7252ba13efd5694b1b2ff487e5",
+          "--json"
+        ]
+      },
+      "scope": "read_only",
+      "who": "agent"
+    },
+    {
+      "details": {},
+      "id": "requirements-9",
+      "instruction": {
+        "step": "Obtain actual selected destination capacity and the transfer owner's measured disk budget; unknown is not zero. Recheck the plan.",
+        "then_argv": [
+          "astrid",
+          "generate",
+          "requirements",
+          "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/sam.api.json",
+          "--placement",
+          "managed",
+          "--add",
+          "https://github.com/ethanfel/ComfyUI-SAM-Audio.git@3cfbd03da3019c7252ba13efd5694b1b2ff487e5",
+          "--json"
+        ]
+      },
+      "scope": "read_only",
+      "who": "agent"
+    },
+    {
+      "details": {},
+      "id": "requirements-10",
+      "instruction": {
+        "step": "Obtain actual selected destination capacity and the transfer owner's measured disk budget; unknown is not zero. Recheck the plan.",
+        "then_argv": [
+          "astrid",
+          "generate",
+          "requirements",
+          "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/sam.api.json",
+          "--placement",
+          "managed",
+          "--add",
+          "https://github.com/ethanfel/ComfyUI-SAM-Audio.git@3cfbd03da3019c7252ba13efd5694b1b2ff487e5",
+          "--json"
+        ]
+      },
+      "scope": "read_only",
+      "who": "agent"
+    }
+  ],
+  "issues": [
+    {
+      "code": "unknown_input",
+      "details": {
+        "gap": {
+          "code": "model_destination_unknown",
+          "requirement": "model:6a91e7b8f88cd1f67a97",
+          "state": "unknown",
+          "who": "human"
+        },
+        "state": "unknown"
+      },
+      "fix_ids": [
+        "requirements-1"
+      ],
+      "message": "model_destination_unknown: unknown",
+      "severity": "error"
+    },
+    {
+      "code": "unknown_input",
+      "details": {
+        "gap": {
+          "code": "model_hash_unknown",
+          "requirement": "model:6a91e7b8f88cd1f67a97",
+          "state": "unknown",
+          "who": "agent"
+        },
+        "state": "unknown"
+      },
+      "fix_ids": [
+        "requirements-2"
+      ],
+      "message": "model_hash_unknown: unknown",
+      "severity": "error"
+    },
+    {
+      "code": "unknown_input",
+      "details": {
+        "gap": {
+          "code": "model_observation_unknown",
+          "requirement": "model:6a91e7b8f88cd1f67a97",
+          "state": "unknown",
+          "who": "agent"
+        },
+        "state": "unknown"
+      },
+      "fix_ids": [
+        "requirements-3"
+      ],
+      "message": "model_observation_unknown: unknown",
+      "severity": "error"
+    },
+    {
+      "code": "unknown_input",
+      "details": {
+        "gap": {
+          "code": "model_size_unknown",
+          "requirement": "model:6a91e7b8f88cd1f67a97",
+          "state": "unknown",
+          "who": "agent"
+        },
+        "state": "unknown"
+      },
+      "fix_ids": [
+        "requirements-4"
+      ],
+      "message": "model_size_unknown: unknown",
+      "severity": "error"
+    },
+    {
+      "code": "unknown_input",
+      "details": {
+        "gap": {
+          "code": "model_source_unknown",
+          "requirement": "model:6a91e7b8f88cd1f67a97",
+          "state": "unknown",
+          "who": "human"
+        },
+        "state": "unknown"
+      },
+      "fix_ids": [
+        "requirements-5"
+      ],
+      "message": "model_source_unknown: unknown",
+      "severity": "error"
+    },
+    {
+      "code": "needs_consent",
+      "details": {
+        "gap": {
+          "code": "node_code_unapproved",
+          "detail": {
+            "consent": "code=11d957e8c71d"
+          },
+          "requirement": "node:ComfyUI-SAM-Audio",
+          "state": "unapproved",
+          "who": "human"
+        },
+        "state": "unapproved"
+      },
+      "fix_ids": [
+        "requirements-6"
+      ],
+      "message": "node_code_unapproved: unapproved",
+      "severity": "error"
+    },
+    {
+      "code": "unknown_input",
+      "details": {
+        "gap": {
+          "code": "package_observation_unknown",
+          "requirement": "node:ComfyUI-SAM-Audio",
+          "state": "unknown",
+          "who": "agent"
+        },
+        "state": "unknown"
+      },
+      "fix_ids": [
+        "requirements-7"
+      ],
+      "message": "package_observation_unknown: unknown",
+      "severity": "error"
+    },
+    {
+      "code": "unknown_input",
+      "details": {
+        "gap": {
+          "code": "package_resolution_unknown",
+          "requirement": "node:ComfyUI-SAM-Audio",
+          "state": "unknown",
+          "who": "agent"
+        },
+        "state": "unknown"
+      },
+      "fix_ids": [
+        "requirements-8"
+      ],
+      "message": "package_resolution_unknown: unknown",
+      "severity": "error"
+    },
+    {
+      "code": "unknown_input",
+      "details": {
+        "gap": {
+          "code": "required_disk_unknown",
+          "requirement": null,
+          "state": "unknown",
+          "who": "agent"
+        },
+        "state": "unknown"
+      },
+      "fix_ids": [
+        "requirements-9"
+      ],
+      "message": "required_disk_unknown: unknown",
+      "severity": "error"
+    },
+    {
+      "code": "unknown_input",
+      "details": {
+        "gap": {
+          "code": "target_capacity_unknown",
+          "requirement": null,
+          "state": "unknown",
+          "who": "agent"
+        },
+        "state": "unknown"
+      },
+      "fix_ids": [
+        "requirements-10"
+      ],
+      "message": "target_capacity_unknown: unknown",
+      "severity": "error"
+    }
+  ],
+  "plan": {
+    "actions": [
+      {
+        "destination": null,
+        "kind": "manual",
+        "requirement": "model:6a91e7b8f88cd1f67a97",
+        "who": "human"
+      },
+      {
+        "destination": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed/runtime/ComfyUI/custom_nodes/ComfyUI-SAM-Audio",
+        "install_py": "never",
+        "kind": "restore_node",
+        "python": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed/runtime/venv/bin/python",
+        "requirement": "node:ComfyUI-SAM-Audio",
+        "who": "agent"
+      }
+    ],
+    "bytes": {
+      "additional_disk": null,
+      "capacity": null,
+      "download": null,
+      "known_download": 0,
+      "unknown": [
+        "model:6a91e7b8f88cd1f67a97",
+        "node:ComfyUI-SAM-Audio"
+      ]
+    },
+    "digest": "956a7bd910a4f3038b0f8a97cb59280e9c17982475bc176a258af2e528b1b402",
+    "gaps": [
+      {
+        "code": "model_destination_unknown",
+        "requirement": "model:6a91e7b8f88cd1f67a97",
+        "state": "unknown",
+        "who": "human"
+      },
+      {
+        "code": "model_hash_unknown",
+        "requirement": "model:6a91e7b8f88cd1f67a97",
+        "state": "unknown",
+        "who": "agent"
+      },
+      {
+        "code": "model_observation_unknown",
+        "requirement": "model:6a91e7b8f88cd1f67a97",
+        "state": "unknown",
+        "who": "agent"
+      },
+      {
+        "code": "model_size_unknown",
+        "requirement": "model:6a91e7b8f88cd1f67a97",
+        "state": "unknown",
+        "who": "agent"
+      },
+      {
+        "code": "model_source_unknown",
+        "requirement": "model:6a91e7b8f88cd1f67a97",
+        "state": "unknown",
+        "who": "human"
+      },
+      {
+        "code": "node_code_unapproved",
+        "detail": {
+          "consent": "code=11d957e8c71d"
+        },
+        "requirement": "node:ComfyUI-SAM-Audio",
+        "state": "unapproved",
+        "who": "human"
+      },
+      {
+        "code": "package_observation_unknown",
+        "requirement": "node:ComfyUI-SAM-Audio",
+        "state": "unknown",
+        "who": "agent"
+      },
+      {
+        "code": "package_resolution_unknown",
+        "requirement": "node:ComfyUI-SAM-Audio",
+        "state": "unknown",
+        "who": "agent"
+      },
+      {
+        "code": "required_disk_unknown",
+        "requirement": null,
+        "state": "unknown",
+        "who": "agent"
+      },
+      {
+        "code": "target_capacity_unknown",
+        "requirement": null,
+        "state": "unknown",
+        "who": "agent"
+      }
+    ],
+    "inputs": {
+      "add": [
+        "https://github.com/ethanfel/ComfyUI-SAM-Audio.git@main"
+      ],
+      "add_models": [],
+      "added_node_refs": [],
+      "approvals": []
+    },
+    "requirements": [
+      {
+        "action": {
+          "destination": null,
+          "kind": "manual",
+          "requirement": "model:6a91e7b8f88cd1f67a97",
+          "who": "human"
+        },
+        "approval": {
+          "runtime_grant": "not_observed",
+          "state": "not_required"
+        },
+        "destination": null,
+        "id": "model:6a91e7b8f88cd1f67a97",
+        "kind": "model",
+        "model": {
+          "name": "facebook/sam-audio-large",
+          "reference": {
+            "class_type": "SAMAudioPipelineLoader",
+            "field": "model_name",
+            "node_id": "1",
+            "unresolved": true,
+            "value": "facebook/sam-audio-large"
+          },
+          "sha256": null,
+          "size_bytes": null,
+          "subdir": null,
+          "url": null
+        },
+        "observed": {
+          "reason": "destination_unknown",
+          "sha256": null,
+          "size_bytes": null,
+          "state": "unknown"
+        },
+        "size_bytes": null,
+        "source": {
+          "revision": null,
+          "sha256": null,
+          "url": null
+        }
+      },
+      {
+        "action": {
+          "destination": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed/runtime/ComfyUI/custom_nodes/ComfyUI-SAM-Audio",
+          "install_py": "never",
+          "kind": "restore_node",
+          "python": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed/runtime/venv/bin/python",
+          "requirement": "node:ComfyUI-SAM-Audio",
+          "who": "agent"
+        },
+        "approval": {
+          "consent_code": "11d957e8c71d",
+          "record": {
+            "approval_sha256": "11d957e8c71d949b4c775d82cd728f5375a56f1239f48f4f11d81db7833a21ad",
+            "identity": {
+              "commit": "3cfbd03da3019c7252ba13efd5694b1b2ff487e5",
+              "repo": "https://github.com/ethanfel/ComfyUI-SAM-Audio.git"
+            },
+            "placement_class": "local",
+            "recipe_sha256": "80091985392dba37d3d0cba262d4fbc5b5ec7f003fc51307d4fa7be569787616"
+          },
+          "runtime_grant": "not_observed",
+          "state": "needs_approval"
+        },
+        "checkout_bytes": 154189,
+        "destination": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed/runtime/ComfyUI/custom_nodes/ComfyUI-SAM-Audio",
+        "id": "node:ComfyUI-SAM-Audio",
+        "kind": "node",
+        "node": {
+          "commit": "3cfbd03da3019c7252ba13efd5694b1b2ff487e5",
+          "pip_no_deps": [],
+          "repo": "https://github.com/ethanfel/ComfyUI-SAM-Audio.git",
+          "requirements_txt": "requirements.txt"
+        },
+        "observed": {
+          "commit": null,
+          "dirty": null,
+          "repo": null,
+          "sentinel": {
+            "sha256": null,
+            "size_bytes": null,
+            "state": "absent"
+          },
+          "state": "missing"
+        },
+        "packages": [
+          {
+            "commit": null,
+            "immutable": false,
+            "observed": "unknown",
+            "origin": "requirements",
+            "requirement": "einops",
+            "sha256": null,
+            "size_bytes": null
+          },
+          {
+            "commit": null,
+            "immutable": false,
+            "observed": "unknown",
+            "origin": "requirements",
+            "requirement": "ftfy",
+            "sha256": null,
+            "size_bytes": null
+          },
+          {
+            "commit": null,
+            "immutable": false,
+            "observed": "unknown",
+            "origin": "requirements",
+            "requirement": "huggingface-hub",
+            "sha256": null,
+            "size_bytes": null
+          },
+          {
+            "commit": null,
+            "immutable": false,
+            "observed": "unknown",
+            "origin": "requirements",
+            "requirement": "regex",
+            "sha256": null,
+            "size_bytes": null
+          },
+          {
+            "commit": null,
+            "immutable": false,
+            "observed": "unknown",
+            "origin": "requirements",
+            "requirement": "safetensors",
+            "sha256": null,
+            "size_bytes": null
+          },
+          {
+            "commit": null,
+            "immutable": false,
+            "observed": "unknown",
+            "origin": "requirements",
+            "requirement": "timm",
+            "sha256": null,
+            "size_bytes": null
+          },
+          {
+            "commit": null,
+            "immutable": false,
+            "observed": "unknown",
+            "origin": "requirements",
+            "requirement": "torchdiffeq",
+            "sha256": null,
+            "size_bytes": null
+          },
+          {
+            "commit": null,
+            "immutable": false,
+            "observed": "unknown",
+            "origin": "requirements",
+            "requirement": "tqdm",
+            "sha256": null,
+            "size_bytes": null
+          },
+          {
+            "commit": null,
+            "immutable": false,
+            "observed": "unknown",
+            "origin": "requirements",
+            "requirement": "transformers>=4.54.0",
+            "sha256": null,
+            "size_bytes": null
+          }
+        ],
+        "recipe": {
+          "pip_no_deps": [],
+          "requirements_txt": "requirements.txt"
+        },
+        "recipe_sha256": "80091985392dba37d3d0cba262d4fbc5b5ec7f003fc51307d4fa7be569787616",
+        "restore_entry": null,
+        "size_bytes": null,
+        "source": {
+          "commit": "3cfbd03da3019c7252ba13efd5694b1b2ff487e5",
+          "repo": "https://github.com/ethanfel/ComfyUI-SAM-Audio.git"
+        },
+        "source_tree": {
+          "checkout_bytes": 154189,
+          "class_files": [
+            {
+              "classes": [
+                "SAMAudioPipelineLoader",
+                "SAMAudioSpanPrompt",
+                "SAMAudioSpanSeparator",
+                "SAMAudioTextSeparator",
+                "SAMAudioVideoSeparator",
+                "SAMAudioVisualSeparator"
+              ],
+              "git_blob": "a785c2c865abdade6dc0420b89f89d8f9b9c55c8",
+              "path": "nodes.py"
+            }
+          ],
+          "class_names": [
+            "SAMAudioPipelineLoader",
+            "SAMAudioSpanPrompt",
+            "SAMAudioSpanSeparator",
+            "SAMAudioTextSeparator",
+            "SAMAudioVideoSeparator",
+            "SAMAudioVisualSeparator"
+          ],
+          "commit": "3cfbd03da3019c7252ba13efd5694b1b2ff487e5",
+          "constraints": [],
+          "dynamic_dependencies": false,
+          "files": [
+            {
+              "content": "[project]\nname = \"comfyui-meta-sam-audio\"\nversion = \"0.4.0\"\ndescription = \"Native ComfyUI nodes for local Meta SAM-Audio sound separation\"\nreadme = \"README.md\"\nrequires-python = \">=3.11\"\nlicense = { file = \"LICENSE\" }\nauthors = [{ name = \"ComfyUI SAM-Audio contributors\" }]\ndependencies = [\n    \"einops\",\n    \"ftfy\",\n    \"huggingface-hub\",\n    \"regex\",\n    \"safetensors\",\n    \"timm\",\n    \"torchdiffeq\",\n    \"tqdm\",\n    \"transformers>=4.54.0\",\n]\n\n[project.urls]\nRepository = \"https://github.com/ethanfel/ComfyUI-SAM-Audio\"\nIssues = \"https://github.com/ethanfel/ComfyUI-SAM-Audio/issues\"\nUpstream = \"https://github.com/facebookresearch/sam-audio\"\n\n[project.optional-dependencies]\ntest = [\"pytest>=8\", \"ruff\"]\n\n[tool.comfy]\nPublisherId = \"ethanfel\"\nDisplayName = \"Meta SAM-Audio\"\nIcon = \"\"\n\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n\n[tool.ruff]\ntarget-version = \"py311\"\nlint.select = [\"B\", \"E\", \"F\", \"I\", \"W\"]\nlint.ignore = [\"E501\"]\n",
+              "git_blob": "fe66f641105a4d25e6a339e6020c53b3e82809cb",
+              "path": "pyproject.toml",
+              "sha256": "0e8404f386ff7a26d7c0cb4164db0e9f4fde767a5a9c17b121e8542cbd7c27b3"
+            },
+            {
+              "content": "# Runtime-only dependencies. Meta's source packages are installed with --no-deps\n# by install.py so their training stacks cannot alter ComfyUI's core packages.\neinops\nftfy\nhuggingface-hub\nregex\nsafetensors\ntimm\ntorchdiffeq\ntqdm\ntransformers>=4.54.0\n",
+              "git_blob": "5e0d28c0c870c7914c1c6891984e421eb2765ee8",
+              "path": "requirements.txt",
+              "sha256": "9fbdb9b9fc38b81c181b12d0dd098fdc385d03b1fc3a229b4539ffdf8942bd83"
+            }
+          ],
+          "incomplete_class_files": [],
+          "install_py": {
+            "git_blob": "311f36373bf12eab7fee7ec3441a6959cf8be697",
+            "present": true,
+            "run": false,
+            "sha256": "0d6bde99599072f88704abb123f67bccd12017786843bea24da2496c5241b2d9"
+          },
+          "packages": [
+            "einops",
+            "ftfy",
+            "huggingface-hub",
+            "regex",
+            "safetensors",
+            "timm",
+            "torchdiffeq",
+            "tqdm",
+            "transformers>=4.54.0"
+          ],
+          "pyproject_packages": [
+            "einops",
+            "ftfy",
+            "huggingface-hub",
+            "regex",
+            "safetensors",
+            "timm",
+            "torchdiffeq",
+            "tqdm",
+            "transformers>=4.54.0"
+          ],
+          "recipe": {
+            "pip_no_deps": [],
+            "requirements_txt": "requirements.txt"
+          },
+          "repo": "https://github.com/ethanfel/ComfyUI-SAM-Audio.git",
+          "submodules": [],
+          "tree": "49d98d76d13a010914bbe1c127ae290753b0ecd3"
+        }
+      }
+    ],
+    "schema": "vibecomfy.requirements-plan.v1",
+    "target": {
+      "capacity_bytes": null,
+      "comfyui_root": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed/runtime/ComfyUI",
+      "custom_nodes_root": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed/runtime/ComfyUI/custom_nodes",
+      "device": null,
+      "endpoint": "http://127.0.0.1:8188",
+      "location": "local",
+      "models_root": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed/runtime/ComfyUI/models",
+      "owner": "astrid",
+      "placement_class": "local",
+      "python": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed/runtime/venv/bin/python",
+      "recipe": {
+        "models_lock_sha256": "e35d5189557b8fe09b54a218b69666a74c678182ea31344245726581130595ff",
+        "receipt_sha256": "987a88d930236823baf26909c127a7a0b1cd83b11f62eec68d5aa70d8549db91",
+        "sha256": "92073b800247435e34c7261015dd8a4ab8f2a1f348ea27f486fd17573f657696"
+      },
+      "root": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed"
+    },
+    "target_observed": {
+      "python": {
+        "executable": "/opt/hostedtoolcache/Python/3.13.18/x64/bin/python3.13",
+        "sha256": "a320e4e17ce92f6f9615eb922344155f74fbfa6855ea0aca40266dbecba7a52d",
+        "size_bytes": 17856,
+        "state": "present"
+      },
+      "root": {
+        "state": "present"
+      }
+    },
+    "workflow": {
+      "kind": "file",
+      "members": [
+        {
+          "name": "workflow.json",
+          "sha256": "c230cd0f9c799d4c82f9a397d606da3c6e5b4b8f20554de87fe4cddcbf59199a",
+          "size_bytes": 1392
+        }
+      ],
+      "semantic": {
+        "node_count": 5,
+        "nodes": [
+          {
+            "index": 0,
+            "public_inputs": []
+          },
+          {
+            "index": 1,
+            "public_inputs": []
+          },
+          {
+            "index": 2,
+            "public_inputs": []
+          },
+          {
+            "index": 3,
+            "public_inputs": []
+          },
+          {
+            "index": 4,
+            "public_inputs": []
+          }
+        ],
+        "schema": "vibecomfy.public-workflow-counts.v1",
+        "source_semantic_sha256": "4aa1187a14a78b2708a34288c9877de48e06e116c60a7a7907ea4b977c176667"
+      }
+    }
+  },
+  "status": "blocked",
+  "target": {
+    "capacity_bytes": null,
+    "comfyui_root": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed/runtime/ComfyUI",
+    "custom_nodes_root": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed/runtime/ComfyUI/custom_nodes",
+    "device": null,
+    "endpoint": "http://127.0.0.1:8188",
+    "location": "local",
+    "models_root": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed/runtime/ComfyUI/models",
+    "owner": "astrid",
+    "placement_class": "local",
+    "python": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed/runtime/venv/bin/python",
+    "recipe": {
+      "models_lock_sha256": "e35d5189557b8fe09b54a218b69666a74c678182ea31344245726581130595ff",
+      "receipt_sha256": "987a88d930236823baf26909c127a7a0b1cd83b11f62eec68d5aa70d8549db91",
+      "sha256": "92073b800247435e34c7261015dd8a4ab8f2a1f348ea27f486fd17573f657696"
+    },
+    "root": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed"
+  },
+  "task_id": null
+}

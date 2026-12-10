@@ -122,11 +122,27 @@ def _render_preflight(self, capability_id, record, task_data, _task_selector):
 
 
 def _remotion_selected(record, inputs):
-    return (
-        inputs.get("selector") == "rendering.remotion"
-        if getattr(getattr(record, "adapter", None), "remotion", "never") == "selected"
-        else None
-    )
+    if getattr(getattr(record, "adapter", None), "remotion", "never") != "selected":
+        return None
+    if inputs.get("selector") == "rendering.remotion":
+        return True
+    # FFmpeg renders element clips through Remotion (its element pass), so
+    # such a timeline needs the validated Remotion runtime as well.
+    return inputs.get("selector") == "rendering.ffmpeg" and _has_element_clips(inputs.get("timeline"))
+
+
+def _has_element_clips(timeline: Any) -> bool:
+    if not isinstance(timeline, (str, filesystem.PathLike)):
+        return False
+    try:
+        config = json.loads(Path(timeline).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(config, Mapping):
+        return False
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import element_clips
+
+    return bool(element_clips(config))
 
 
 def _refresh_render_record(self, capability_id):

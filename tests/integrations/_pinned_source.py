@@ -6,6 +6,7 @@ real. The HTTP peer and model-weight I/O remain CPU test inputs.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -291,7 +292,7 @@ def managed_cpu_engine(provider, folder, monkeypatch):
             pass
 
 
-def _sparse_model_inventory(provider, installed, monkeypatch):
+def _sparse_model_inventory(provider, installed, monkeypatch, *, transcript_checkpoint=None):
     """Retain the matrix's sparse weights and model-I/O doubles.
 
     Source repositories, environment/lock checks and supervisor custody stay
@@ -311,8 +312,27 @@ def _sparse_model_inventory(provider, installed, monkeypatch):
     for entry in entries.ready_entries():
         declared += [(model.destination, model.bytes, model.sha256)
                      for model in declared_model_specs(entry.get('model_assets', []), require_complete=False)]
+    # Only the transcript case may supply a runner-local, real checkpoint.
+    # This file must never be truncated or entered in the model-I/O doubles.
+    transcript = 'stt/whisper/large-v3-turbo.pt'
+    if transcript_checkpoint is not None:
+        source = Path(transcript_checkpoint)
+        expected = {(size, sha) for destination, size, sha in declared
+                    if destination.removeprefix('models/') == transcript}
+        assert len(expected) == 1, 'inconsistent or missing transcript model declaration'
+        size, sha = expected.pop()
+        assert source.is_file() and not source.is_symlink()
+        assert source.stat().st_size == size
+        path = models_root / transcript
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, path)
+        assert path.stat().st_size == size
+        with path.open('rb') as stream:
+            assert hashlib.file_digest(stream, 'sha256').hexdigest() == sha
     sizes = {}
     for destination, size, sha in declared:
+        if transcript_checkpoint is not None and destination.removeprefix('models/') == transcript:
+            continue
         path = models_root / destination.removeprefix('models/')
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open('wb') as stream:

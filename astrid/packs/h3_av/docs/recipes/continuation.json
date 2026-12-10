@@ -2,12 +2,12 @@
   "template": {
     "namespace": "h3",
     "name": "continuation",
-    "purpose": "Continue a captured source clip.",
+    "purpose": "Keep a placed prefix and generate the following audiovisual span.",
     "holes": [
       {
         "name": "duration",
         "type": "number",
-        "help": "duration",
+        "help": "Total output duration in seconds, including the placed prefix.",
         "source": {
           "set": "duration"
         }
@@ -15,7 +15,7 @@
       {
         "name": "prompt",
         "type": "string",
-        "help": "prompt",
+        "help": "Describe the new action and sound.",
         "source": {
           "set": "prompt"
         }
@@ -23,7 +23,7 @@
       {
         "name": "source",
         "type": "string",
-        "help": "source",
+        "help": "Asset-map key for the source video.",
         "source": {
           "set": "source"
         }
@@ -31,7 +31,7 @@
       {
         "name": "source_range",
         "type": "array",
-        "help": "source range",
+        "help": "Bounded source range starting at its origin, shorter than the output. The native path requires source audio and at least 39 usable frames.",
         "source": {
           "set": "source_range"
         }
@@ -61,6 +61,7 @@
           "$hole": "source_range"
         }
       }
-    ]
+    ],
+    "settings": {}
   }
 }
