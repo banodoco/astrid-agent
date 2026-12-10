@@ -234,6 +234,10 @@ availability are handled by Plan 68 CC-12. Plan 67 CS-8 owns the skill section.
 
 ## Placed audiovisual continuations, bridges and inserts
 
+The [captured-path comparison](continuation-parity.md) records the native
+prefix port's complete difference list and CPU graph proof, including its
+overlap policy and loss of streamed decoding.
+
 The installed `continuation`, `bridge` and `insert` recipes describe timeline placements, not a new job mode. H3's arrangement
 selection uses the placed occurrences and their measured coverage. All examples
 use bounded media ranges; the uncovered time is generated. Source audio must
