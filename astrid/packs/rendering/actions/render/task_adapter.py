@@ -710,7 +710,7 @@ def _clip_ffmpeg(prepared: Any, workspace: Path, *args: str) -> None:
     code, _, stderr = python_adapter._communicate_owned(
         [prepared.ffmpeg, "-nostdin", "-y", "-v", "error", *args],
         cwd=str(workspace), payload=b"", timeout=python_adapter.timeout_seconds(),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, environment=prepared.environment,
     )
     if code:
         raise RenderExportRefused("Clip encoding failed: " + (stderr or b"").decode(errors="replace")[-2000:])
