@@ -9,8 +9,6 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 KIND = 'python'
-H3_ENGINE_TEST = 'tests/packs/h3_av/test_pack_testkit.py'
-H3_ENGINE_LANE = ['bash', 'scripts/worker-env/h3-engine-deps.sh']
 
 def selectors(value):
     words = value.split()
@@ -18,7 +16,7 @@ def selectors(value):
         raise ValueError("empty Proof selector list")
     for word in words:
         if KIND == "python":
-            pattern = r"tests/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.py(?:::[A-Za-z0-9_][A-Za-z0-9_]*(?:\[[A-Za-z0-9_.-]+\])?)*"
+            pattern = r"tests/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.py(?:::[A-Za-z0-9_][A-Za-z0-9_]*(?:\[[A-Za-z0-9_./-]+\])?)*"
         else:
             pattern = r"(?:src|config/vite|supabase/functions)/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.test\.tsx?"
         if not re.fullmatch(pattern, word) or any(part in ('.', '..') for part in word.split('/')):
@@ -33,23 +31,21 @@ def trailer(message):
         raise ValueError('expected exactly one Proof: trailer')
     return values[0]
 
-def uses_h3_engine(selector):
-    return selector.split('::', 1)[0] == H3_ENGINE_TEST
-
-def run():
+def run(*, exact_node_marker_override=True):
     explicit = os.environ.get('PROOF_SELECTORS', '')
     message = subprocess.check_output(['git', 'show', '-s', '--format=%B', 'HEAD'], text=True)
     chosen = selectors(explicit if explicit.strip() else trailer(message))
     reports = Path(os.environ['REPORT_DIR'])
     reports.mkdir(parents=True, exist_ok=True)
-    if any(uses_h3_engine(selector) for selector in chosen):
-        subprocess.run([*H3_ENGINE_LANE, 'setup'], check=True)
     failed = False
     for index, selector in enumerate(chosen):
         report = reports / f'proof-{index + 1}.xml'
         if KIND == 'python':
-            pytest = [*H3_ENGINE_LANE, 'run'] if uses_h3_engine(selector) else [sys.executable, '-m', 'pytest']
-            command = [*pytest, '-q', '-rA', selector, f'--junitxml={report}']
+            command = [sys.executable, '-m', 'pytest', '-q', '-rA']
+            # Clear default marker deselection only for this explicit node selector.
+            if exact_node_marker_override and '::' in selector:
+                command.extend(['-m', ''])
+            command.extend([selector, f'--junitxml={report}'])
             env = os.environ.copy()
         else:
             env = dict(os.environ, FOCUSED_PROOF_FILE=selector)
@@ -79,10 +75,6 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(trailer('Subject\n\nProof: one two\n'), 'one two')
         for message in ('Subject\n\nbody Proof: nope\n', 'Subject\n\nProof: a\nProof: b\n'):
             with self.assertRaises(ValueError): trailer(message)
-    def test_h3_engine_file_and_node(self):
-        self.assertTrue(uses_h3_engine(H3_ENGINE_TEST))
-        self.assertTrue(uses_h3_engine(f'{H3_ENGINE_TEST}::test_real_tiny_h3_one_euler_step_and_receipt'))
-        self.assertFalse(uses_h3_engine('tests/packs/h3_av/test_socket_receipt_labels.py'))
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['--self-test']:
