@@ -1446,7 +1446,10 @@ def test_saved_fixed_list_conflict_suggests_retry(connected, monkeypatch):
     commands = copy.deepcopy(preview["data"]["commands"])
 
     def refuse(*args, **kwargs):
-        raise conflict(generated)
+        # A concurrent publication during the send makes this a verified
+        # moved reply, not an untyped same-head conflict.
+        advance(generated, 10)
+        raise moved_conflict(generated, args[2])
 
     monkeypatch.setattr(generated, "commit_timeline", refuse)
     with pytest.raises(CommitConflict) as first:

@@ -365,17 +365,21 @@ def _uncertain_wire_failure(exc, body):
 
 
 def _terminal_function_conflict(details, body, flight):
-    # Same-head dependency failures have no trusted provider provenance.
-    # A reserved identity is terminal only after a typed refusal at the
-    # submitted head. A moved head still follows the normal conflict path.
+    """Recognize the reserved-ID conflict shape, not authority to settle a flight.
+
+    Older replies may omit a current head; the shape is still a reserved-ID
+    conflict, but the wire and exact-head checks in the caller must authorize
+    any terminal release. Same-head dependency failures are never classified
+    here as terminal; a distinct head may still permit re-evaluation.
+    """
     evaluation = flight.get("evaluation") or {}
     base = {"revision_id": body.get("base_revision_id"),
             "publication_id": body.get("base_publication_id")}
+    current = details.get("current")
     return (evaluation.get("kind") == "function" and not flight.get("pending_id")
-            and details.get("status") == "refused" and details.get("outcome") == "refused"
+            and details.get("status") in ("conflict", "refused")
             and details.get("reason") == "identity_collision"
-            and all(isinstance(value, str) and value for value in base.values())
-            and details.get("base") == base and details.get("current") == base)
+            and (current is None or current == base))
 
 
 def _reserved_id_message(details):
@@ -407,7 +411,15 @@ def _terminal_refusal(failure, *, timeline_id, project_id):
 
 def _save_pending_or_refuse(session, failure, body, flight, dry_run, idempotency_key, release_conflict):
     details = failure["details"]
-    if _terminal_function_conflict(details, body, flight):
+    # _flush has already verified the wire outcome. The structural helper
+    # alone is never authorization: require the typed refusal at this exact
+    # submitted head before dropping the unsaved function evaluation.
+    base = {"revision_id": body.get("base_revision_id"),
+            "publication_id": body.get("base_publication_id")}
+    if (details.get("status") == "refused" and details.get("outcome") == "refused"
+            and all(isinstance(value, str) and value for value in base.values())
+            and details.get("base") == base and details.get("current") == base
+            and _terminal_function_conflict(details, body, flight)):
         with session.outbox.locked():
             state = session._state()
             if state["flight"] == flight:

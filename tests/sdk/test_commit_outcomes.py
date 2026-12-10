@@ -1718,3 +1718,39 @@ def test_same_head_reserved_identity_refusal_is_typed_on_wire(real_runtime, tmp_
     assert state["flight"] is None and not state["pending"]
     assert not state.get("pending_changes") and state["base"] == base
     assert owner.head == base
+
+@pytest.mark.parametrize("current_known", [True, False], ids=["same-head", "missing-head"])
+def test_untyped_reserved_identity_collision_keeps_exact_function_flight(connected, current_known):
+    import copy
+
+    from tests.sdk.test_timeline_open_commit_v2 import opened
+
+    tl = opened(connected)
+    _, generated, path = connected
+    evaluations = []
+    base = copy.deepcopy(generated.head)
+    details = {"status": "conflict", "reason": "identity_collision",
+               "code": "identity_collision", "base": base,
+               "current": copy.deepcopy(base) if current_known else None,
+               "conflicts": [{"kind": "identity_collision", "ref": "parent/clip:a", "path": []}]}
+    generated.refusal = ApiError(409, "conflict", "created identity was already reserved", details=details)
+
+    def edit(working):
+        evaluations.append(1)
+        working.move("parent/clip:a", 5)
+
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        tl.commit(edit, idempotency_key="reserved-id-unknown")
+    state = json.loads(path.read_bytes())
+    original = generated.calls[-1]
+    assert caught.value.failure["details"] == details
+    assert state["flight"]["key"] == original[1] == "reserved-id-unknown"
+    assert state["flight"]["body"].encode() == original[0]
+    assert state["pending"] == json.loads(original[0])["commands"]
+    assert not state.get("pending_changes") and evaluations == [1]
+
+    generated.refusal = None
+    opened(connected).commit(edit, idempotency_key="reserved-id-unknown")
+    assert generated.calls[-1] == original
+    assert evaluations == [1]
+    assert json.loads(path.read_bytes())["flight"] is None
