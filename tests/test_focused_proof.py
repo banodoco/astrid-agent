@@ -1,9 +1,12 @@
 """Exercise the focused-proof wrapper against a tiny, isolated pytest project."""
 import runpy
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 
 def test_exact_node_marker_override_is_per_selector(tmp_path, monkeypatch, capfd):
@@ -62,3 +65,76 @@ def test_exact_node_marker_override_is_per_selector(tmp_path, monkeypatch, capfd
     monkeypatch.setenv("PROOF_SELECTORS", file + "::test_parameter[other]")
     assert run() == 1
     assert ET.parse(reports / "proof-1.xml").find(".//testcase/failure") is not None
+
+
+SLASH_SELECTOR = (
+    "tests/integrations/test_runpod_dry_live_seam.py"
+    "::test_runpod_dry_live_shipped_t2i[video/h3]"
+)
+
+
+def test_slash_parameter_selector():
+    wrapper = Path(__file__).resolve().parents[1] / ".github" / "focused-proof.py"
+    selectors = runpy.run_path(str(wrapper))["selectors"]
+    assert selectors(SLASH_SELECTOR) == [SLASH_SELECTOR]
+
+
+@pytest.mark.parametrize("selector", [
+    "tests/a/../b.py::t[x]",
+    "tests/x.py::t[a/b",
+    "tests/x.py::t/a",
+    "tests/x.py::t[a]/b",
+])
+def test_slash_selector_rejects_malformed(selector):
+    wrapper = Path(__file__).resolve().parents[1] / ".github" / "focused-proof.py"
+    selectors = runpy.run_path(str(wrapper))["selectors"]
+    with pytest.raises(ValueError, match="invalid selector"):
+        selectors(selector)
+
+
+def test_slash_parameter_marker_override(tmp_path, monkeypatch):
+    wrapper = Path(__file__).resolve().parents[1] / ".github" / "focused-proof.py"
+    run = runpy.run_path(str(wrapper))["run"]
+    commands = []
+
+    def record_run(command, **kwargs):
+        if command[:3] == [sys.executable, "-m", "pytest"]:
+            commands.append(command)
+        return subprocess.run(command, **kwargs)
+
+    monkeypatch.setitem(
+        run.__globals__, "subprocess",
+        SimpleNamespace(
+            run=record_run,
+            check_output=lambda *args, **kwargs: f"Subject\n\nProof: {SLASH_SELECTOR}\n",
+        ),
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PROOF_SELECTORS", raising=False)
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("REPORT_DIR", "reports")
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\naddopts = --strict-markers -m 'not integration'\n"
+        "markers = integration: synthetic integration case\n", encoding="utf-8"
+    )
+    file = tmp_path / SLASH_SELECTOR.split("::", 1)[0]
+    file.parent.mkdir(parents=True)
+    file.write_text(
+        "import pytest\n"
+        "@pytest.mark.integration\n"
+        "@pytest.mark.parametrize('case', ['video/h3', 'other'])\n"
+        "def test_runpod_dry_live_shipped_t2i(case):\n"
+        "    assert case == 'video/h3'\n",
+        encoding="utf-8",
+    )
+    assert run() == 0
+    assert commands == [[
+        sys.executable, "-m", "pytest", "-q", "-rA", "-m", "",
+        SLASH_SELECTOR, "--junitxml=reports/proof-1.xml",
+    ]]
+    print(f"pytest argv: {commands[0]!r}")
+    cases = ET.parse("reports/proof-1.xml").findall(".//testcase")
+    assert [case.attrib["name"] for case in cases] == [
+        "test_runpod_dry_live_shipped_t2i[video/h3]"
+    ]
