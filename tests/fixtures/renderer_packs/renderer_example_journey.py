@@ -221,7 +221,7 @@ def browser_credential(daemon, work: Path) -> Path:
     with urllib.request.urlopen(request, timeout=30) as response:
         assert response.status == 201
     target = work / "browser-credential.json"
-    with target.open("x", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
+    with open(target, "x", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
         json.dump({"version": 1, "scope": "astrid", "actor_id": actor, "token": token}, stream)
     return target
 
