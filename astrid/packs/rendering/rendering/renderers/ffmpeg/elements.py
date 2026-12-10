@@ -172,8 +172,9 @@ def window_cache_key(
     element_digests: Mapping[str, str],
     theme_digest: str | None,
     renderer_digest: str,
+    quality: str = "full",
 ) -> str:
-    """Content key for one intermediate; any pixel-changing input changes it."""
+    """Content key for one intermediate; preview cannot alias full quality."""
 
     identity = {
         "version": ELEMENT_PASS_VERSION,
@@ -183,6 +184,10 @@ def window_cache_key(
         "theme": theme_digest,
         "renderer": renderer_digest,
     }
+    if quality not in ("full", "preview"):
+        raise ValueError("Unknown element window quality")
+    if quality != "full":
+        identity["quality"] = quality
     payload = json.dumps(identity, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 

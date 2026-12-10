@@ -1261,12 +1261,15 @@ def _prepare_clip_render_inputs(
     _frozen: tuple[Mapping[str, Any], Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     from astrid.packs.rendering.actions.render.managed_timeline import resolve_managed_render_snapshot
-    from astrid.packs.rendering.actions.render.task_adapter import RenderExportRefused, select_clip
+    from astrid.packs.rendering.actions.render.task_adapter import CLIP_QUALITIES, RenderExportRefused, select_clip
 
     if client is None:
         raise CapabilityInvocationError("clip rendering requires a connected Runtime")
-    if set(inputs) - {"clip", "timeline_ref", "expected_version"}:
+    if set(inputs) - {"clip", "timeline_ref", "expected_version", "quality"}:
         raise CapabilityValidationError("clip rendering cannot use film export options")
+    quality = inputs.get("quality", "full")
+    if quality not in CLIP_QUALITIES:
+        raise CapabilityValidationError("clip render quality must be full or preview")
     clip_id = inputs.get("clip")
     if not isinstance(clip_id, str) or not clip_id.strip():
         raise CapabilityValidationError("clip must be a non-empty ID")
@@ -1314,7 +1317,7 @@ def _prepare_clip_render_inputs(
     if len(discovered) != 1:
         raise CapabilityValidationError(f"clip renderer owner {owner!r} is not an admitted source pack")
     return {
-        "clip": clip_id, "renderer_pack": owner,
+        "clip": clip_id, "quality": quality, "renderer_pack": owner,
         "renderer_pack_digest": pack_digest(discovered[0].pack_dir),
         "timeline_snapshot": {"config": dict(config), "registry": dict(registry)},
         "timeline_authority": authority,
@@ -1358,11 +1361,13 @@ def _verified_clip_outputs(client: Any, task: Mapping[str, Any], ports: set[str]
 
 
 def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: str,
-                     render_identity: str) -> dict[str, Any] | None:
-    """Select the newest admitted usable copy; a late completion cannot replace it."""
+                     render_identity: str, quality: str = "full") -> dict[str, Any] | None:
+    """Select the newest admitted usable copy of this quality; fence late completions."""
     from astrid.sdk.pagination import paged_rows
-    from astrid.packs.rendering.actions.render.task_adapter import CLIP_COPY_CAPABILITY
+    from astrid.packs.rendering.actions.render.task_adapter import CLIP_COPY_CAPABILITY, CLIP_QUALITIES
 
+    if quality not in CLIP_QUALITIES:
+        raise CapabilityValidationError("clip render quality must be full or preview")
     rows = paged_rows(client.tasks.list, project, limit=50)
     if rows is None:
         raise CapabilityInvocationError("cannot list Runtime clip tasks")
@@ -1374,6 +1379,8 @@ def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: st
         values = spec.get("inputs") if isinstance(spec, Mapping) else None
         authority = values.get("timeline_authority") if isinstance(values, Mapping) else None
         if not isinstance(authority, Mapping) or authority.get("timeline_id") != timeline_id or values.get("clip") != clip_id:
+            continue
+        if values.get("quality", "full") != quality:
             continue
         candidates.append((row, values, authority))
     candidates.sort(key=lambda item: (
@@ -1451,11 +1458,13 @@ def _invoke_clip_render(client: Any, *, inputs: Mapping[str, Any], project: str 
     verified = _verified_clip_outputs(client, task, {"clip_identity"}) if isinstance(task, Mapping) else None
     if verified is None:
         raise CapabilityInvocationError("clip check did not settle a verified identity")
-    identity = json.loads(verified["clip_identity"][1]).get("identity")
-    if not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity):
+    checked = json.loads(verified["clip_identity"][1])
+    identity = checked.get("identity") if isinstance(checked, Mapping) else None
+    if (not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity)
+            or checked.get("quality", "full") != frozen["quality"]):
         raise CapabilityInvocationError("invalid checked clip render identity")
     lookup = dict(project=project, timeline_id=authority["timeline_id"],
-                  clip_id=frozen["clip"], render_identity=identity)
+                  clip_id=frozen["clip"], render_identity=identity, quality=frozen["quality"])
     copy = lookup_clip_copy(client, **lookup)
     if copy is not None and (copy["current"] or _lookup_only):
         return _clip_copy_result(client, project, copy, reused=True, materialize=_materialize)
@@ -1477,7 +1486,8 @@ def _invoke_clip_render(client: Any, *, inputs: Mapping[str, Any], project: str 
 def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
                             authority: Mapping[str, Any], clip: str, submit: Any,
                             idempotency_key: str, lookup_only: bool = False,
-                            project_root: str | Path | None = None) -> dict[str, Any]:
+                            project_root: str | Path | None = None,
+                            quality: str = "full") -> dict[str, Any]:
     """Advance one browser request through the SDK's fenced clip orchestration.
 
     Runtime supplies the snapshot and the authenticated task-admission callback.
@@ -1496,7 +1506,7 @@ def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
         )
 
     result = _invoke_clip_render(
-        client, inputs={"clip": clip}, project=authority["project_id"], wait=False,
+        client, inputs={"clip": clip, "quality": quality}, project=authority["project_id"], wait=False,
         timeout_seconds=1, poll_seconds=1, idempotency_key=idempotency_key,
         project_root=project_root, _frozen=(snapshot, authority), _invoke=invoke_stage,
         _materialize=False, _check_wait=False, _lookup_only=lookup_only,

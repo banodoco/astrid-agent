@@ -1006,6 +1006,7 @@ actions:
     version: '1.0'
     inputs:
     - {name: clip, type: string, required: true, description: Exact clip ID.}
+    - {name: quality, type: string, required: false, default: full, description: "Copy quality: full (default) or preview."}
     - {name: renderer_pack, type: string, required: true, description: Declared renderer owner.}
     - {name: renderer_pack_digest, type: string, required: true, description: Admitted renderer source digest.}
     - {name: timeline_snapshot, type: json, required: false, description: Frozen resolved timeline.}
@@ -1013,7 +1014,7 @@ actions:
     - {name: timeline, type: file, required: false, description: Host materialized timeline.}
     - {name: assets_registry, type: file, required: false, description: Host materialized registry.}
     outputs:
-    - {name: clip_identity, type: file, mode: create_or_replace, path_template: '{out}/clip-identity.json', artifact_type: metadata/provenance, description: Managed clip_identity.}
+    - {name: clip_identity, type: file, mode: create_or_replace, path_template: '{out}/clip-identity.json', artifact_type: metadata/provenance, description: Managed clip identity and checked quality.}
     cache:
       mode: none
     isolation:
@@ -1032,7 +1033,7 @@ actions:
     invocation:
       kind: command
       command:
-        argv: ['{python_exec}', -m, astrid.packs.rendering.actions.render.task_adapter, --clip-mode, check, --timeline, '{timeline}', --assets, '{assets_registry}', --clip, '{clip}', --out, '{out}']
+        argv: ['{python_exec}', -m, astrid.packs.rendering.actions.render.task_adapter, --clip-mode, check, --timeline, '{timeline}', --assets, '{assets_registry}', --clip, '{clip}', --quality, '{quality}', --out, '{out}']
     resources:
     - {kind: implementation, path: actions/render/task_adapter.py}
   clip_copy:
@@ -1042,6 +1043,7 @@ actions:
     version: '1.0'
     inputs:
     - {name: clip, type: string, required: true, description: Exact clip ID.}
+    - {name: quality, type: string, required: false, default: full, description: "Copy quality: full (default) or preview."}
     - {name: renderer_pack, type: string, required: true, description: Declared renderer owner.}
     - {name: renderer_pack_digest, type: string, required: true, description: Admitted renderer source digest.}
     - {name: timeline_snapshot, type: json, required: false, description: Frozen resolved timeline.}
@@ -1070,7 +1072,7 @@ actions:
     invocation:
       kind: command
       command:
-        argv: ['{python_exec}', -m, astrid.packs.rendering.actions.render.task_adapter, --clip-mode, render, --timeline, '{timeline}', --assets, '{assets_registry}', --clip, '{clip}', --out, '{out}', --expected-identity, '{expected_identity}']
+        argv: ['{python_exec}', -m, astrid.packs.rendering.actions.render.task_adapter, --clip-mode, render, --timeline, '{timeline}', --assets, '{assets_registry}', --clip, '{clip}', --quality, '{quality}', --out, '{out}', --expected-identity, '{expected_identity}']
     resources:
     - {kind: implementation, path: actions/render/task_adapter.py}
   render:

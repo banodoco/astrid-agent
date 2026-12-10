@@ -41,8 +41,8 @@ def clip_http(pack, tmp_path, monkeypatch):
             return world.call("/api/runtime/v1/clip-renders" + ("/lookup" if lookup else ""), "POST",
                 headers={"Content-Type": "application/json", "Idempotency-Key": key}, body=json.dumps(value).encode())
 
-        def ok(key="render", *, lookup=False):
-            reply = request(key, lookup=lookup)
+        def ok(key="render", *, lookup=False, body=None):
+            reply = request(key, lookup=lookup, body=body)
             assert reply.status == 200, reply.body
             value = reply.json()
             assert value["receipt"]["command_kind"] == "task.create"
@@ -125,3 +125,30 @@ def test_http_newer_admission_fences_late_copy_after_newer_failure(clip_http):
     case.run(CLIP_CHECK_CAPABILITY)
     found = world.ok("lookup", lookup=True)
     assert found["phase"] == "complete" and found["copy"] is None
+
+
+def test_http_preview_quality_round_trip_and_full_isolation(clip_http):
+    world, case = clip_http, clip_http.case
+    body = {"project": case.project, "revision": case.revision, "clip": "clip-1", "quality": "preview"}
+    for bad in ("unknown", "", None, 1, True, []):
+        response = world.request(body={**body, "quality": bad})
+        assert response.status == 422, response.body
+    assert case.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+    checked = world.ok("preview", body=body)
+    assert checked["task"]["spec"]["spec"]["inputs"]["quality"] == "preview"
+    case.run(CLIP_CHECK_CAPABILITY)
+    queued = world.ok("preview", body=body)
+    assert queued["phase"] == "copy"
+    case.run(CLIP_COPY_CAPABILITY)
+    preview = world.ok("preview", body=body)
+    assert preview["copy"]["current"] is True
+    assert world.ok("preview", body=body)["copy"] == preview["copy"]
+    full_check = world.ok("full")
+    assert full_check["task"]["spec"]["spec"]["inputs"]["quality"] == "full"
+    case.run(CLIP_CHECK_CAPABILITY)
+    assert world.ok("full")["phase"] == "copy"
+    case.run(CLIP_COPY_CAPABILITY)
+    full = world.ok("full")
+    assert full["copy"]["current"] is True
+    assert full["copy"]["render_identity"] != preview["copy"]["render_identity"]
+    assert world.ok("preview", body=body)["copy"] == preview["copy"]

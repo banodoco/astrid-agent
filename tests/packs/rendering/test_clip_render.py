@@ -45,8 +45,9 @@ def ledger(tmp_path):
     client = SimpleNamespace(tasks=SimpleNamespace(list=tasks, list_managed_outputs=service.managed_outputs),
                              media=SimpleNamespace(read_bytes=lambda digest: service.object(digest)[1]))
 
-    def admit(key, identity, version, worker="a"):
+    def admit(key, identity, version, worker="a", quality=None):
         values = {"clip": "clip-1", "expected_identity": identity,
+                  **({"quality": quality} if quality is not None else {}),
                   "timeline_authority": {"timeline_id": "timeline-1", "config_version": version}}
         created = service.create_task({"project": project, "capability_id": CLIP_COPY_CAPABILITY,
                                        "capability_digest": capability_digest, "input_object_ids": [],
@@ -57,9 +58,9 @@ def ledger(tmp_path):
         assert attempt["task_id"] == created["task"]["id"]
         return created["task"]["id"], attempt
 
-    def lookup(identity):
+    def lookup(identity, quality="full"):
         return lookup_clip_copy(client, project=project, timeline_id="timeline-1",
-                                clip_id="clip-1", render_identity=identity)
+                                clip_id="clip-1", render_identity=identity, quality=quality)
 
     try:
         yield service, admit, lookup
@@ -395,3 +396,30 @@ def test_default_host_approves_only_explicit_clip_capabilities(tmp_path, monkeyp
     assert "clip_unapproved.execute" not in host.matrix
     with pytest.raises(HostError, match="no approved capability-matrix row"):
         host.admit("executor", "clip_unapproved.execute")
+
+
+def test_quality_domains_keep_legacy_full_and_preview_copies_independent(ledger):
+    service, admit, lookup = ledger
+    old, full = admit("manual", "a" * 64, 1)
+    preview, proxy = admit("preview", "b" * 64, 1, worker="b", quality="preview")
+    _settle(service, proxy, "preview")
+    assert lookup("b" * 64, "preview")["task"]["task_id"] == preview
+    assert lookup("a" * 64) is None
+    _settle(service, full, "manual")
+    assert lookup("a" * 64)["task"]["task_id"] == old
+    assert lookup("a" * 64)["current"] is True
+    assert lookup("b" * 64, "preview")["current"] is True
+    assert lookup("a" * 64, "preview")["current"] is False
+
+
+def test_element_window_quality_is_explicit_without_changing_film_default():
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.elements import window_cache_key
+
+    args = dict(asset_digests={}, element_digests={}, theme_digest=None, renderer_digest="renderer")
+    full = window_cache_key({}, **args)
+    assert window_cache_key({}, quality="full", **args) == full
+    preview = window_cache_key({}, quality="preview", **args)
+    assert preview != full
+    assert window_cache_key({}, quality="preview", **args) == preview
+    with pytest.raises(ValueError, match="quality"):
+        window_cache_key({}, quality="unknown", **args)

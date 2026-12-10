@@ -91,9 +91,9 @@ class ClipCase:
             "idempotency_key": key, "spec": {"inputs": inputs}}, enforce_readiness=True)
         return self.service._task_resource(value)
 
-    def request(self, key="request", *, lookup=False):
+    def request(self, key="request", *, lookup=False, quality="full"):
         return invoke_host_clip_render(self.client, snapshot=self.snapshot, authority=self.authority,
-            clip="clip-1", submit=self.submit, idempotency_key=key, lookup_only=lookup)
+            clip="clip-1", submit=self.submit, idempotency_key=key, lookup_only=lookup, quality=quality)
 
     def claim(self, capability, *, worker="worker-a"):
         claim = self.service.claim_next({"executor_id": worker, "capability_ids": [capability],
@@ -122,7 +122,7 @@ class ClipCase:
             identity = execute_clip_task(timeline=Path(prepared["timeline"]),
                 assets_registry=Path(prepared["assets_registry"]), clip_id=values["clip"], out=out,
                 mode="check" if capability == CLIP_CHECK_CAPABILITY else "render",
-                expected_identity=values.get("expected_identity"))
+                expected_identity=values.get("expected_identity"), quality=values.get("quality", "full"))
             manifest = json.loads((out / "manifest.json").read_text())
             types = {"clip_identity": "application/json", "clip_copy": "video/webm", "contact_sheet": "image/png"}
             outputs = [_output(row["name"], (out / row["path"]).read_bytes(), row["path"], types[row["name"]], i)
@@ -184,3 +184,82 @@ def test_host_lookup_checks_but_never_admits_copy_and_preserves_settlement_refus
     found = case.request(lookup=True)
     assert found["phase"] == "complete" and found["copy"] is None
     assert case.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
+
+
+def test_preview_and_full_share_trimmed_frames_and_reuse_only_matching_quality(clip_case):
+    import shutil
+    import subprocess
+    from PIL import Image
+    from tests.packs.rendering.test_python_element_adapter import W, H, FPS
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("ffmpeg/ffprobe unavailable")
+    case = clip_case
+    color = (40, 160, 80)
+    case.config["clips"][0]["params"]["color"] = [*color, 255]
+    case.publish("revision-2")
+
+    def render(quality):
+        key = quality
+        check = case.request(key, quality=quality)
+        assert check["phase"] == "check"
+        assert check["task"]["spec"]["spec"]["inputs"]["quality"] == quality
+        identity, _ = case.run(CLIP_CHECK_CAPABILITY)
+        queued = case.request(key, quality=quality)
+        assert queued["phase"] == "copy"
+        assert queued["task"]["spec"]["spec"]["inputs"]["quality"] == quality
+        actual, _ = case.run(CLIP_COPY_CAPABILITY)
+        result = case.request(key, quality=quality)
+        assert result["phase"] == "complete" and result["copy"]["current"] is True
+        assert actual == identity == result["copy"]["render_identity"]
+        return result["copy"]
+
+    preview = render("preview")
+    full = render("full")
+    assert preview["render_identity"] != full["render_identity"]
+    assert preview["outputs"]["clip_copy"]["object_id"] != full["outputs"]["clip_copy"]["object_id"]
+    assert case.request("preview", quality="preview")["copy"] == preview
+    assert case.request("preview-again", quality="preview")["phase"] == "check"
+    case.run(CLIP_CHECK_CAPABILITY)
+    assert case.request("preview-again", quality="preview")["copy"] == preview
+    assert case.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 5
+
+    def decode(copy, name, size):
+        path = case.tmp_path / (name + ".webm")
+        path.write_bytes(case.service.object(copy["outputs"]["clip_copy"]["object_id"])[1])
+        info = json.loads(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height,avg_frame_rate", "-of", "json", str(path)],
+            check=True, capture_output=True).stdout)["streams"][0]
+        assert (info["width"], info["height"]) == size
+        assert info["avg_frame_rate"] == f"{FPS}/1"
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-c:v", "libvpx-vp9", "-i", str(path),
+            "-f", "rawvideo", "-pix_fmt", "rgba", "-"], check=True, capture_output=True).stdout
+        length = size[0] * size[1] * 4
+        assert len(raw) == 4 * length
+        return [Image.frombytes("RGBA", size, raw[n*length:(n+1)*length]).resize((W, H), Image.Resampling.NEAREST)
+                for n in range(4)]
+
+    final_frames = decode(full, "full", (W, H))
+    preview_frames = decode(preview, "preview", ((W+1)//2, (H+1)//2))
+    for index, (final, proxy) in enumerate(zip(final_frames, preview_frames)):
+        # The trimmed window starts at source frame two; the square advances 4 px/frame.
+        inside = (20 + 4*index, 20)
+        for frame in (final, proxy):
+            pixel = frame.getpixel(inside)
+            assert all(abs(actual - expected) <= 8 for actual, expected in zip(pixel[:3], color))
+            assert abs(pixel[3] - 255) <= 2
+            assert frame.getpixel((4, 20))[3] <= 2
+        assert all(abs(a-b) <= 8 for a, b in zip(final.getpixel(inside)[:3], proxy.getpixel(inside)[:3]))
+        assert abs(final.getpixel(inside)[3] - proxy.getpixel(inside)[3]) <= 2
+    for frames in (final_frames, preview_frames):
+        assert frames[0].getpixel((14, 20))[3] >= 253
+        assert frames[-1].getpixel((14, 20))[3] <= 2
+
+
+@pytest.mark.parametrize("quality", ["unknown", "", None, 1, True, []])
+def test_host_refuses_unknown_quality_before_admission(clip_case, quality):
+    from astrid.sdk.exceptions import CapabilityValidationError
+
+    with pytest.raises(CapabilityValidationError, match="quality"):
+        clip_case.request(quality=quality)
+    assert clip_case.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0

@@ -627,6 +627,7 @@ __all__ = [
 
 CLIP_CHECK_CAPABILITY = "rendering.clip_check"
 CLIP_COPY_CAPABILITY = "rendering.clip_copy"
+CLIP_QUALITIES = ("full", "preview")
 CLIP_OUTPUTS = {"clip_copy": "clip.webm", "contact_sheet": "contact-sheet.png"}
 _NATIVE_CLIP_GUIDANCE = (
     "Native clips do not have a renderer-owned copy; use "
@@ -649,7 +650,7 @@ def select_clip(config: Mapping[str, Any], clip_id: str) -> Mapping[str, Any]:
 
 
 def _isolated_clip(config: Mapping[str, Any], clip: Mapping[str, Any]):
-    """Give the pack a source-frame clock; cut the timeline interval afterwards."""
+    """Keep the authored canvas and source-frame clock at every copy quality."""
     import copy
     import math
     from astrid.core.timeline.duration import clip_start_frame, clip_end_frame
@@ -678,7 +679,8 @@ def _isolated_clip(config: Mapping[str, Any], clip: Mapping[str, Any]):
     return isolated, width, height, fps, offset, speed, frames
 
 
-def _clip_identity(binding: Mapping[str, Any], clip_id: str, prepared: Any) -> str:
+def _clip_identity(binding: Mapping[str, Any], clip_id: str, prepared: Any,
+                   quality: str = "full") -> str:
     from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
 
     # The ref hashes the original, unmaterialized resolved config and registry.
@@ -692,6 +694,12 @@ def _clip_identity(binding: Mapping[str, Any], clip_id: str, prepared: Any) -> s
         "renderer": python_adapter.renderer_digest(),
         "checked_sources": prepared.identity,
     }
+    # Full is the original CR-3 identity domain; only preview adds a dimension.
+    # This preserves the identity of already-settled manual full copies.
+    if quality not in CLIP_QUALITIES:
+        raise RenderExportRefused("Unknown clip render quality")
+    if quality != "full":
+        data["quality"] = quality
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -709,16 +717,23 @@ def _clip_ffmpeg(prepared: Any, workspace: Path, *args: str) -> None:
 
 
 def _encode_clip_copy(prepared: Any, source: Path, out: Path, workspace: Path,
-                      *, fps: int, offset: int, speed: float, frames: int) -> None:
+                      *, fps: int, offset: int, speed: float, frames: int, quality: str = "full") -> None:
     from PIL import Image
 
     # Decode the intermediate's alpha and encode with libvpx; the native VP9
     # decoder does not expose the alpha plane, so use libvpx for stills too.
     video = out / CLIP_OUTPUTS["clip_copy"]
+    # Keep the adapter, authored geometry and source clock identical. Reduce
+    # only the settled copy resolution, after the exact same frame selection.
+    scale = ""
+    if quality == "preview":
+        width = max(1, (prepared.width + 1) // 2)
+        height = max(1, (prepared.height + 1) // 2)
+        scale = f",scale={width}:{height}:flags=area"
     _clip_ffmpeg(
         prepared, workspace, "-i", str(source), "-an",
         "-vf", f"trim=start_frame={offset},setpts=(PTS-STARTPTS)/{speed:g},"
-               f"fps={fps},tpad=stop_mode=clone:stop_duration=1",
+               f"fps={fps},tpad=stop_mode=clone:stop_duration=1{scale}",
         "-frames:v", str(frames), "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
         "-auto-alt-ref", "0", "-b:v", "0", "-crf", "18", str(video),
     )
@@ -742,7 +757,8 @@ def _encode_clip_copy(prepared: Any, source: Path, out: Path, workspace: Path,
 
 
 def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, out: Path,
-                      mode: str, expected_identity: str | None = None) -> str:
+                      mode: str, expected_identity: str | None = None,
+                      quality: str = "full") -> str:
     """A managed check or render, consuming only the host's verified revision."""
     from datetime import datetime, timezone
     from astrid.core.rendering.contracts import RenderRequest, SCHEMA_VERSION
@@ -751,6 +767,8 @@ def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, ou
     from astrid.pack_api import build_manifest, write_manifest
     from astrid.packs.rendering.rendering.renderers.ffmpeg import elements, python_adapter
 
+    if quality not in CLIP_QUALITIES:
+        raise RenderExportRefused("Unknown clip render quality")
     source = inherited_source(timeline, assets_registry)
     if source is None:
         raise RenderExportRefused("Clip rendering requires a Runtime-admitted frozen timeline revision")
@@ -795,9 +813,9 @@ def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, ou
         with python_adapter.prepare_window(
             isolated, elements=[definition], assets=assets, assets_dir=assets_registry.parent,
         ) as prepared:
-            identity = _clip_identity(binding, clip_id, prepared)
+            identity = _clip_identity(binding, clip_id, prepared, quality)
             if mode == "check":
-                _write_json(out / "clip-identity.json", {"identity": identity})
+                _write_json(out / "clip-identity.json", {"identity": identity, "quality": quality})
                 capability = CLIP_CHECK_CAPABILITY
                 outputs = [{"name": "clip_identity", "path": "clip-identity.json",
                             "type": "file", "artifact_type": "metadata/provenance",
@@ -814,7 +832,7 @@ def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, ou
                         elements=[definition], prepared=prepared,
                     )
                     _encode_clip_copy(prepared, intermediate, out, workspace, fps=fps,
-                                      offset=offset, speed=speed, frames=frames)
+                                      offset=offset, speed=speed, frames=frames, quality=quality)
                 prepared.verify()
                 capability = CLIP_COPY_CAPABILITY
                 outputs = [
@@ -825,7 +843,7 @@ def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, ou
                 ]
             else:
                 raise RenderExportRefused("Unknown clip task mode")
-    manifest = build_manifest(kind=capability, inputs={"clip": clip_id, "identity": identity},
+    manifest = build_manifest(kind=capability, inputs={"clip": clip_id, "identity": identity, "quality": quality},
                               outputs=outputs, created=datetime.now(timezone.utc).isoformat())
     write_manifest(out / "manifest.json", manifest)
     return identity
@@ -838,10 +856,12 @@ def _clip_task_main(argv: list[str]) -> int:
     parser.add_argument("--assets", type=Path, required=True)
     parser.add_argument("--clip", required=True)
     parser.add_argument("--expected-identity")
+    parser.add_argument("--quality", choices=CLIP_QUALITIES, default="full")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     execute_clip_task(timeline=args.timeline, assets_registry=args.assets, clip_id=args.clip,
-                      out=args.out, mode=args.clip_mode, expected_identity=args.expected_identity)
+                      out=args.out, mode=args.clip_mode, expected_identity=args.expected_identity,
+                      quality=args.quality)
     return 0
 
 
