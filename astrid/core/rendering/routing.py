@@ -122,13 +122,16 @@ def _clip_claims(config: Mapping[str, Any], lookup: Any) -> list[tuple[Any, Any]
     claims = []
     for clip in element_clips(config):
         try:
-            if clip.get("clipType") != CLIP_TYPE:
-                # renderer_for retains a legacy unresolved-type fallback; routing
-                # must verify the definition before claiming it can draw the film.
-                lookup.find(clip)
-            claims.append((clip, renderer_for(clip, lookup=lookup)))
-        except (ValueError, KeyError, RendererRegistryError) as exc:
-            raise _unsupported(config, [f"Clip {clip.get('id')!r}: {exc}"]) from exc
+            if clip.get("clipType") == CLIP_TYPE:
+                claim = renderer_for(clip, lookup=lookup)
+            else:
+                # Resolve once: renderer_for's legacy unresolved-type fallback
+                # must not turn a registry failure into a Remotion claim.
+                element, _label = lookup.find(clip)
+                claim = lookup.renderers.renderer_for(clip, element)
+            claims.append((clip, claim))
+        except (ValueError, KeyError, RendererRegistryError, OSError) as exc:
+            raise _unsupported(config, [f"Clip {clip.get('id')!r}: {type(exc).__name__}: {exc}"]) from exc
     return claims
 
 

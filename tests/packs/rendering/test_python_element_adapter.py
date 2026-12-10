@@ -439,6 +439,13 @@ def test_legacy_element_registry_error_is_reported_not_guessed_as_remotion(pack,
     with pytest.raises(ValueError, match="OSError: registry read failed"):
         elements.clip_adapter(clip)
 
+    from astrid.core.rendering.routing import choose_renderer
+
+    for remotion_ok in (True, False):
+        with pytest.raises(ValueError, match="Clip 'broken-legacy': OSError: registry read failed") as error:
+            choose_renderer(_element_only_timeline(clip), remotion_ok=remotion_ok)
+        assert isinstance(error.value.__cause__, OSError)
+
 
 def test_window_mov_has_alpha_and_exact_frame_count(pack, workspace) -> None:
     timeline = _timeline(_clip("a", 2, hold=1.5))

@@ -274,9 +274,18 @@ def test_element_transition_is_refused() -> None:
     assert any("transition" in r for r in structural_reasons(timeline, allow_elements=True))
 
 
-def test_routing_takes_the_hybrid_path_for_element_only_refusals(registered_chapter_card) -> None:
+def test_routing_takes_the_hybrid_path_for_element_only_refusals(registered_chapter_card, monkeypatch) -> None:
+    find = elements._ElementLookup.find
+    resolved = []
+
+    def record_lookup(self, clip):
+        resolved.append(clip["id"])
+        return find(self, clip)
+
+    monkeypatch.setattr(elements._ElementLookup, "find", record_lookup)
     assert choose_renderer(_timeline(), remotion_ok=True) == ("rendering.ffmpeg", None)
     assert choose_renderer(_timeline(_card("a", 1)), remotion_ok=True) == ("rendering.ffmpeg", None)
+    assert resolved == ["a"]
 
 
 def test_routing_keeps_remotion_for_other_refusals(registered_chapter_card) -> None:
