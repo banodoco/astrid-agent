@@ -19,7 +19,7 @@ from astrid.core.timeline.banodoco_composer import Timeline
 
 # The same bytes are at astrid-runtime tests/fixtures/ and astrid-app
 # tests/fixtures/timeline-status/.
-FIXTURE = Path(__file__).with_name("fixtures") / "timeline-status" / "timeline_status_declaration_parity.json"
+FIXTURE = Path(__file__).resolve().parents[2] / "fixtures" / "timeline-status" / "timeline_status_declaration_parity.json"
 FIXTURE_SHA256 = "218f05d167c623d4899936e2fc99f03591140ed933934dc4bf1e0c7648b33ab3"
 
 
