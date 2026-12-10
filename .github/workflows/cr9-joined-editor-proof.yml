@@ -1,0 +1,303 @@
+name: CR-9 joined editor proof
+
+# Plan 128 CR-9 group 1; Lead authorization: astrid-dev#2795, comment 7566815174.
+# This manual lane runs one fixed Agent selector against an explicit App checkout.
+on:
+  workflow_dispatch:
+    inputs:
+      app_ref:
+        description: Full 40-character Astrid App commit SHA for the joined editor proof
+        required: true
+        type: string
+        default: b2d3bebf81ea4a6fff7993fa0f871c51ac55e27f
+      agent_ref:
+        description: Full 40-character Astrid Agent commit SHA whose tests and dependency pins are used
+        required: true
+        type: string
+      pytest_selector:
+        description: The single authorized joined editor test (exact match required)
+        required: true
+        type: string
+        default: tests/fixtures/renderer_packs/test_renderer_example.py::test_example_saved_exported_and_rendered_from_editor
+
+# Deny remote cache access even to code from the caller-selected commits.
+cache-mode: none
+
+permissions:
+  contents: read
+
+jobs:
+  joined-editor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Checkouts and the helper's derived .env HOME/cache/tmp are unique even
+      # after env -i. This also scopes checkout-local Vite/Remotion caches.
+      ASTRID_APP_ROOT: ${{ github.workspace }}/cr9-${{ github.run_id }}-${{ github.run_attempt }}/astrid-app
+      CR6_AGENT_ROOT: ${{ github.workspace }}/cr9-${{ github.run_id }}-${{ github.run_attempt }}/astrid-agent
+      CR6_AGENT_PYTHON: ${{ github.workspace }}/cr9-${{ github.run_id }}-${{ github.run_attempt }}/astrid-agent.env/venv/bin/python
+      ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/cr9-${{ github.run_id }}-${{ github.run_attempt }}/astrid-agent.env/runtime
+      ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/cr9-${{ github.run_id }}-${{ github.run_attempt }}/astrid-agent.env/vibecomfy
+      ASTRID_TEST_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/cr9-${{ github.run_id }}-${{ github.run_attempt }}/astrid-agent.env/lifecycle
+      CR9_RESULTS: ${{ github.workspace }}/cr9-${{ github.run_id }}-${{ github.run_attempt }}/cr9-results
+      # These caches are local only; no dependency cache is restored or saved.
+      PIP_NO_CACHE_DIR: '1'
+    steps:
+      - name: Set dispatch-local cache paths
+        env:
+          NPM_CONFIG_CACHE: ${{ runner.temp }}/cr9-${{ github.run_id }}-${{ github.run_attempt }}/npm
+          XDG_CACHE_HOME: ${{ runner.temp }}/cr9-${{ github.run_id }}-${{ github.run_attempt }}/xdg
+          CR9_TMPDIR: ${{ runner.temp }}/cr9-${{ github.run_id }}-${{ github.run_attempt }}/tmp
+        run: |
+          {
+            echo "NPM_CONFIG_CACHE=$NPM_CONFIG_CACHE"
+            echo "XDG_CACHE_HOME=$XDG_CACHE_HOME"
+            echo "CR9_TMPDIR=$CR9_TMPDIR"
+          } >> "$GITHUB_ENV"
+
+      - name: Validate the exact authorized selector
+        env:
+          REQUESTED_PYTEST_SELECTOR: ${{ inputs.pytest_selector }}
+        run: |
+          if [[ "$REQUESTED_PYTEST_SELECTOR" != 'tests/fixtures/renderer_packs/test_renderer_example.py::test_example_saved_exported_and_rendered_from_editor' ]]; then
+            echo 'Refusing selector: only the CR-9 joined editor test is authorized.' >&2
+            exit 1
+          fi
+
+      - name: Validate full commit SHAs before any checkout
+        env:
+          REQUESTED_APP_REF: ${{ inputs.app_ref }}
+          REQUESTED_AGENT_REF: ${{ inputs.agent_ref }}
+        run: |
+          if [[ ! "$REQUESTED_APP_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo 'Refusing app_ref: a full 40-character commit SHA is required.' >&2
+            exit 1
+          fi
+          if [[ ! "$REQUESTED_AGENT_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo 'Refusing agent_ref: a full 40-character commit SHA is required.' >&2
+            exit 1
+          fi
+
+      - name: Prepare dispatch-local cache directories
+        run: |
+          mkdir -p "$NPM_CONFIG_CACHE" "$XDG_CACHE_HOME" "$CR9_TMPDIR"
+          echo "TMPDIR=$CR9_TMPDIR" >> "$GITHUB_ENV"
+
+      - name: Check out Agent
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-agent
+          ref: ${{ inputs.agent_ref }}
+          path: cr9-${{ github.run_id }}-${{ github.run_attempt }}/astrid-agent
+          persist-credentials: false
+
+      - name: Check out App
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-app
+          ref: ${{ inputs.app_ref }}
+          path: cr9-${{ github.run_id }}-${{ github.run_attempt }}/astrid-app
+          persist-credentials: false
+
+      # Use the same Python, uv, Node and dependency pin authorities as Lanes.
+      # Caller-selected code must never populate a default-branch cache. Disable
+      # every setup action's dependency-cache restore/save, including post steps.
+      # Runtime distributions and apt stay on the fresh hosted VM; neither is
+      # uploaded as a cache. The only upload below is the run-specific JUnit report.
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: ''
+
+      - name: Set up pinned uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.11.32'
+          enable-cache: 'false'
+          restore-cache: 'false'
+          save-cache: 'false'
+          cache-local-path: ${{ runner.temp }}/cr9-${{ github.run_id }}-${{ github.run_attempt }}/uv
+
+      - name: Set up Node.js from the Agent pin
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ${{ env.CR6_AGENT_ROOT }}/.node-version
+          cache: ''
+
+      - name: Install system media and browser dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core libnss3 libdbus-1-3 libatk1.0-0 libatk-bridge2.0-0 libgbm1 libasound2t64 libxrandr2 libxkbcommon0 libxfixes3 libxcomposite1 libxdamage1 libpango-1.0-0 libcairo2 libcups2
+
+      # agent-pytest.sh uses env -i and <Agent>.env, including its own PATH,
+      # HOME and cache. Build that layout without changing the pinned helper.
+      - name: Prepare the isolated worker environment
+        run: |
+          worker_env="${CR6_AGENT_ROOT}.env"
+          mkdir -p "$worker_env/home" "$worker_env/tmp" "$worker_env/cache" "$worker_env/basetemp" "$CR9_RESULTS"
+          python -m venv "$worker_env/venv"
+          dirname "$(command -v uv)" > "$worker_env/uv-dir"
+          for tool in node npm npx; do
+            ln -s "$(command -v "$tool")" "$worker_env/venv/bin/$tool"
+          done
+          echo "ASTRID_APP_NODE=$(command -v node)" >> "$GITHUB_ENV"
+
+      - name: Install Agent with dev extras
+        working-directory: ${{ env.CR6_AGENT_ROOT }}
+        run: '"$CR6_AGENT_PYTHON" -m pip install -e ".[dev]"'
+
+      - name: Read the pinned Runtime commit
+        id: runtime-pin
+        working-directory: ${{ env.CR6_AGENT_ROOT }}
+        run: |
+          echo "commit=$(python3 -c 'import json; print(json.load(open("runtime.lock.json"))["source_commit"])')" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the pinned Runtime
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-runtime
+          ref: ${{ steps.runtime-pin.outputs.commit }}
+          path: cr9-${{ github.run_id }}-${{ github.run_attempt }}/astrid-agent.env/runtime
+          persist-credentials: false
+
+      - name: Install the Runtime and client from the checkout
+        run: '"$CR6_AGENT_PYTHON" -m pip install --no-deps -e "$ASTRID_RUNTIME_CHECKOUT" -e "$ASTRID_RUNTIME_CHECKOUT/packages/python"'
+
+      - name: Read the pinned VibeComfy revision
+        id: vibecomfy-pin
+        working-directory: ${{ env.CR6_AGENT_ROOT }}
+        run: |
+          rev="$("$CR6_AGENT_PYTHON" scripts/vibecomfy_pin.py)"
+          if [[ ! "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'VibeComfy engine recipe must resolve to a full lowercase 40-hex revision' >&2
+            exit 1
+          fi
+          echo "revision=$rev" >> "$GITHUB_OUTPUT"
+
+      - name: Check out VibeComfy at the pinned engine revision
+        uses: actions/checkout@v4
+        with:
+          repository: peteromallet/VibeComfy
+          ref: ${{ steps.vibecomfy-pin.outputs.revision }}
+          path: cr9-${{ github.run_id }}-${{ github.run_attempt }}/astrid-agent.env/vibecomfy
+          persist-credentials: false
+
+      - name: Install VibeComfy
+        run: '"$CR6_AGENT_PYTHON" -m pip install -e "$ASTRID_VIBECOMFY_CHECKOUT"'
+
+      - name: Read the pinned RunPod lifecycle revision
+        id: lifecycle-pin
+        working-directory: ${{ env.CR6_AGENT_ROOT }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+          source = json.loads(Path("astrid/packs/runpod/pins.json").read_text())["sources"]["lifecycle"]
+          print(f"repository={source['repository'].removeprefix('https://github.com/').removesuffix('.git')}")
+          print(f"revision={source['revision']}")
+          PY
+
+      - name: Check out the pinned RunPod lifecycle
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.lifecycle-pin.outputs.repository }}
+          ref: ${{ steps.lifecycle-pin.outputs.revision }}
+          path: cr9-${{ github.run_id }}-${{ github.run_attempt }}/astrid-agent.env/lifecycle
+          persist-credentials: false
+
+      - name: Verify the dependency checkouts match their pins
+        env:
+          RUNTIME_REVISION: ${{ steps.runtime-pin.outputs.commit }}
+          VIBECOMFY_REVISION: ${{ steps.vibecomfy-pin.outputs.revision }}
+          LIFECYCLE_REVISION: ${{ steps.lifecycle-pin.outputs.revision }}
+        run: |
+          test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD)" = "$RUNTIME_REVISION"
+          test "$(git -C "$ASTRID_VIBECOMFY_CHECKOUT" rev-parse HEAD)" = "$VIBECOMFY_REVISION"
+          test "$(git -C "$ASTRID_TEST_LIFECYCLE_CHECKOUT" rev-parse HEAD)" = "$LIFECYCLE_REVISION"
+
+      - name: Install App dependencies
+        working-directory: ${{ env.ASTRID_APP_ROOT }}
+        run: npm ci
+
+      # The App harness launches Playwright Chromium, separately from Remotion.
+      # Use the same cache that agent-pytest.sh exposes after clearing the env.
+      - name: Provision the App browser in the worker cache
+        working-directory: ${{ env.ASTRID_APP_ROOT }}
+        env:
+          XDG_CACHE_HOME: ${{ env.CR6_AGENT_ROOT }}.env/cache
+        run: npx --no-install playwright install --with-deps chromium
+
+      - name: Install Remotion dependencies
+        working-directory: ${{ env.CR6_AGENT_ROOT }}
+        run: npm ci --prefix remotion
+
+      - name: Provision the Remotion browser
+        working-directory: ${{ env.CR6_AGENT_ROOT }}/remotion
+        run: npx remotion browser ensure
+
+      # The selector is a literal, never a shell interpolation of the input.
+      # The selected Python test supplies CR6_AGENT_ROOT/PYTHON and
+      # CR6_RUNTIME_ROOT to its App child after the worker helper clears env.
+      - name: Run the pinned joined editor command
+        id: proof
+        working-directory: ${{ env.CR6_AGENT_ROOT }}
+        env:
+          PYTEST_ADDOPTS: '-v -rA --junitxml="${{ env.CR9_RESULTS }}/pytest.xml"'
+        run: |
+          trap 'result=$?; echo "exit_code=$result" >> "$GITHUB_OUTPUT"' EXIT
+          bash scripts/worker-env/agent-pytest.sh -m integration tests/fixtures/renderer_packs/test_renderer_example.py::test_example_saved_exported_and_rendered_from_editor
+
+      - name: Summarize exact tips and pytest result
+        if: ${{ always() }}
+        env:
+          PROOF_OUTCOME: ${{ steps.proof.outcome }}
+          PROOF_EXIT_CODE: ${{ steps.proof.outputs.exit_code }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          run_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          lines = ["## CR-9 joined editor proof", f"- Run: {run_url} (attempt {os.environ['GITHUB_RUN_ATTEMPT']})"]
+          for label, variable in (
+              ("Agent", "CR6_AGENT_ROOT"), ("App", "ASTRID_APP_ROOT"),
+              ("Runtime", "ASTRID_RUNTIME_CHECKOUT"), ("VibeComfy", "ASTRID_VIBECOMFY_CHECKOUT"),
+              ("RunPod lifecycle", "ASTRID_TEST_LIFECYCLE_CHECKOUT"),
+          ):
+              checkout = Path(os.environ[variable])
+              sha = subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip() if (checkout / ".git").exists() else "not checked out"
+              lines.append(f"- {label}: `{sha}`")
+          outcome = os.environ.get("PROOF_OUTCOME", "skipped")
+          exit_code = os.environ.get("PROOF_EXIT_CODE") or "not run"
+          lines.append(f"- pytest step: **{outcome}**; exit code: `{exit_code}`")
+          report = Path(os.environ["CR9_RESULTS"]) / "pytest.xml"
+          executed_and_passed = False
+          if report.is_file():
+              cases = ET.parse(report).getroot().findall(".//testcase")
+              failures = sum(case.find("failure") is not None for case in cases)
+              errors = sum(case.find("error") is not None for case in cases)
+              skipped = sum(case.find("skipped") is not None for case in cases)
+              passed = len(cases) - failures - errors - skipped
+              lines.append(f"- pytest result: {passed} passed, {failures} failed, {errors} errors, {skipped} skipped ({len(cases)} total)")
+              executed_and_passed = len(cases) == passed == 1 and cases[0].get("name") == "test_example_saved_exported_and_rendered_from_editor"
+          else:
+              lines.append("- pytest result: no JUnit report; this run does not prove the editor group.")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("\n".join(lines) + "\n")
+          if outcome == "success" and (exit_code != "0" or not executed_and_passed):
+              raise SystemExit("The authorized selector must execute and pass exactly once.")
+          PY
+
+      - name: Upload pytest report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cr9-joined-editor-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.CR9_RESULTS }}/pytest.xml
+          if-no-files-found: warn

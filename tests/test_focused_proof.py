@@ -7,6 +7,34 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
+
+
+def test_proof_job_exposes_pinned_comfyui_checkout():
+    workflows = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+    proof = yaml.safe_load((workflows / "focused-proof.yml").read_text())["jobs"]["proof"]
+    lanes = yaml.safe_load((workflows / "lanes.yml").read_text())["jobs"]["integration"]
+    steps = proof["steps"]
+    run_proof = next(step for step in steps if step.get("name") == "Run focused proof")
+    environment = {**proof["env"], **run_proof.get("env", {})}
+    assert environment["ASTRID_TEST_COMFY_SOURCE"] == "${{ github.workspace }}/comfyui-checkout"
+
+    pin = next(step for step in steps if step.get("id") == "comfyui-pin")
+    lane_pin = next(step for step in lanes["steps"] if step.get("id") == "comfyui-pin")
+    assert pin["run"] == lane_pin["run"]
+    checkout = next(
+        step for step in steps if step.get("with", {}).get("path") == "comfyui-checkout"
+    )
+    assert checkout["uses"] == "actions/checkout@v4"
+    assert checkout["with"]["repository"] == "${{ steps.comfyui-pin.outputs.repository }}"
+    assert checkout["with"]["ref"] == "${{ steps.comfyui-pin.outputs.revision }}"
+    verify = next(step for step in steps if step.get("name") == "Record ComfyUI checkout")
+    lane_verify = next(
+        step for step in lanes["steps"] if step.get("name") == "Record ComfyUI checkout"
+    )
+    assert verify["env"] == lane_verify["env"]
+    assert verify["run"] == lane_verify["run"]
+    assert steps.index(pin) < steps.index(checkout) < steps.index(verify) < steps.index(run_proof)
 
 
 def test_exact_node_marker_override_is_per_selector(tmp_path, monkeypatch, capfd):
