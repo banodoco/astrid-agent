@@ -1,0 +1,22 @@
+{
+  "comment": "Plan 126 RS1.9: one output-plus-custom timeline projected by Runtime, Agent and App with the same kept clip ids or the same refusal. Byte-identical copies live in astrid-agent tests/fixtures/timeline-status/ and astrid-app tests/fixtures/timeline-status/; the tests in each repository pin the digest and read the same cases.",
+  "document": {
+    "tracks": [{"id": "main", "kind": "visual", "label": "Main"}],
+    "clips": [
+      {"id": "output-clip", "track": "main", "at": 0, "hold": 1},
+      {"id": "custom-clip", "track": "main", "at": 1, "hold": 1, "status": "x-final"}
+    ]
+  },
+  "cases": [
+    {"id": "undeclared", "declarations": null, "kept": ["output-clip"]},
+    {"id": "renders-true", "declarations": [{"id": "x-final", "label": "Final", "colour": "#123456", "renders": true, "description": "Approved for delivery."}], "kept": ["output-clip", "custom-clip"]},
+    {"id": "renders-false", "declarations": [{"id": "x-final", "label": "Final", "colour": "#123456", "renders": false, "description": "Approved for delivery."}], "kept": ["output-clip"]},
+    {"id": "id-and-renders-only", "declarations": [{"id": "x-final", "renders": true}], "refused": true},
+    {"id": "blank-label", "declarations": [{"id": "x-final", "label": " ", "colour": "#123456", "renders": true, "description": "d"}], "refused": true},
+    {"id": "missing-colour", "declarations": [{"id": "x-final", "label": "Final", "renders": true, "description": "d"}], "refused": true},
+    {"id": "renders-string", "declarations": [{"id": "x-final", "label": "Final", "colour": "#123456", "renders": "true", "description": "d"}], "refused": true},
+    {"id": "builtin-id", "declarations": [{"id": "output", "label": "Final", "colour": "#123456", "renders": true, "description": "d"}], "refused": true},
+    {"id": "not-a-record", "declarations": ["x-final"], "refused": true},
+    {"id": "duplicate", "declarations": [{"id": "x-final", "label": "Final", "colour": "#123456", "renders": true, "description": "d"}, {"id": "x-final", "label": "Final", "colour": "#654321", "renders": false, "description": "d"}], "refused": true}
+  ]
+}
