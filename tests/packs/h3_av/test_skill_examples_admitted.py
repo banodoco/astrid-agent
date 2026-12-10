@@ -920,9 +920,8 @@ def test_cs8_optional_curve_recipe_discovery_and_compile(cs8_inputs, tmp_path, m
     # Stage the exact reviewed provider's recipe bytes on the existing offline
     # package fixture. This is discovery, not a real installation or node run.
     root = Path(__file__).resolve().parents[3]
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    # The global autouse fixture already creates an isolated HOME.
+    home = Path.home()
     monkeypatch.delenv("ASTRID_PACKS_PATH", raising=False)
     monkeypatch.setenv("ASTRID_SOURCE_STATE", str(tmp_path / "source-state.json"))
     name = "h3_nkd_steering:curve-guided-action"
