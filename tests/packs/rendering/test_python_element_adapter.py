@@ -384,6 +384,8 @@ def test_element_only_timeline_renders_over_black(pack, workspace, monkeypatch) 
     monkeypatch.setattr(ffmpeg_run, "_element_runtime_problem", lambda: "Remotion is unavailable here")
     timeline = _element_only_timeline(_clip("a", 0, track="video", hold=2, color=[0, 0, 255, 128]),
                                       _clip("b", 2, track="video", hold=1, color=[0, 255, 0, 255]))
+    # Pin black explicitly: the built-in theme background is #050814.
+    timeline["theme_overrides"]["visual"]["background"] = "#000000"
     request = _request(workspace, timeline, assets={"assets": {}})
     report = ffmpeg_run.support(request, workspace=workspace)
     assert report.supported, report.reasons
