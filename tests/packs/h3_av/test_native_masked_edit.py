@@ -824,6 +824,7 @@ def test_generated_audio_rejects_truncation_beyond_40hz_rounding():
 def test_silent_character_swap_source_delivers_implicit_and_explicit_audio(tmp_path, explicit_fixed):
     import subprocess
     from PIL import Image
+    from astrid.core.execution.build_commitment import retain_context
     from astrid.packs.h3_av.shared.compose import compose_candidate, _decode_exact_pcm
     from astrid.packs.h3_av.shared.prepare import prepare_request
     from tests.packs.h3_av.test_moving_masks import _fixtures
@@ -895,7 +896,10 @@ def test_silent_character_swap_source_delivers_implicit_and_explicit_audio(tmp_p
         stride = channels * 2
         expected = expected[:24000 * stride] + fixed_pcm[:10000 * stride] + expected[34000 * stride:]
     assert delivered == expected
-    settled = hooks.after_outputs(tmp_path / "hook", {}, {}, [str(generated)], engine=comfyui_facts())
+    admitted = retain_context({"build_commitment": built["transport"].build_commitment},
+                              task_id="task", attempt_id="attempt")
+    settled = hooks.after_outputs(tmp_path / "hook", {}, {}, [str(generated)], engine=comfyui_facts(),
+                                  execution_context=admitted.for_role("vibecomfy_run:0"))
     settled_pcm, settled_channels = _decode_exact_pcm(Path(settled[0]))
     assert settled_channels == channels
     assert settled_pcm == expected
@@ -1176,8 +1180,13 @@ def test_timeline_still_uses_source_backed_generation_and_exact_first_frame(tmp_
     assert len(silence) == 48000 * source_channels * 2 and not any(silence)
     assert len(delivered) == 48000 * channels * 2
     assert delivered == soundtrack[:len(delivered)]
-    raw["media"][0]["at"] = {"frame": 1}
-    with pytest.raises(PreparationError, match="timeline image frame"):
+    for frame, held in ((1, [1, 5]), (23, [22, 24])):
+        raw["media"][0]["at"] = {"frame": frame}
+        placed = prepare_request(normalize_request(raw), asset_map={"still": str(still)})
+        assert placed["job"]["placed"][0]["interval"] == held
+        assert placed["job"]["placed"][0]["still"]["requested_frame"] == frame
+    raw["media"][0]["at"] = {"frame": 24}
+    with pytest.raises(PreparationError, match="past the measured end|delivered canvas"):
         prepare_request(normalize_request(raw), asset_map={"still": str(still)})
 
 
@@ -1273,3 +1282,458 @@ def test_silent_b_frame_subrange_passes_hook_preflight_with_exact_frames(tmp_pat
     def frames(path):
         return subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-frames:v", "24", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"], check=True, capture_output=True).stdout
     assert frames(result["assets"]["source_video"]) == frames(source)
+def _cc8_still_canvas_inputs(tmp_path, frames, positions, *, hold="chunk"):
+    """Independent preparation inputs; public off-zero admission is tested separately."""
+    import hashlib
+
+    from PIL import Image
+
+    from astrid.packs.h3_av.shared.prepare import _still_holds
+
+    value = {"duration": Fraction(frames, 24), "media": [
+        {"occurrence_id": f"occurrence-{index}", "id": f"still-{index}", "asset": f"image-{index}",
+         "role": "timeline", "modality": "image", "at": {"frame": frame},
+         "resolved_at": {"value": frame}, "hold": hold}
+        for index, frame in enumerate(positions)]}
+    stills = _still_holds(value)
+    assets, bindings, placed, pixels = [], [], [], []
+    for index, row in enumerate(stills):
+        pixel = ((211, 37, 93), (43, 107, 223))[index % 2]
+        path = tmp_path / f"still-{index}.png"
+        Image.new("RGB", (64, 64), pixel).save(path)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        asset = f"image-{index}"
+        assets.append({"asset": asset, "path": str(path), "sha256": digest, "status": "resolved"})
+        bindings.append({"occurrence": row["occurrence"], "asset": asset, "prepared_asset": asset,
+                         "prepared_sha256": digest, "prepared_local_offset": 0})
+        placed.append({"occurrence": row["occurrence"], "id": row["id"], "modality": "image",
+                       "stream": "video", "hard": False, "interval": row["delivered_hold"],
+                       "source_offset": 0, "clock": 24, "still": row})
+        pixels.append(bytes(pixel) * (64 * 64))
+    return ({"canvas": {"width": 64, "height": 64, "frames": frames}, "placed": placed,
+             "grants": [], "conditioning": [], "prompt": "Animate the gaps", "model": {}, "sampling": {}},
+            {"assets": assets, "occurrence_bindings": bindings}, pixels)
+
+
+@pytest.mark.parametrize("frames,positions,held", [
+    (124, [0], [[0, 1]]),
+    (124, [51], [[51, 52]]),
+    (124, [61], [[60, 64]]),
+    (63, [62], [[60, 63]]),
+    (63, [0, 62], [[0, 1], [60, 63]]),
+], ids=["frame-0", "singleton-51", "chunk-61", "clipped-last", "both-ends"])
+def test_cc8_full_canvas_has_each_still_and_only_standins_in_gaps(tmp_path, frames, positions, held):
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, _decoded_rgb
+    from astrid.packs.h3_av.shared.generation import still_frame_mask
+    from astrid.packs.h3_av.shared.prepare import _prepare_still_canvas
+
+    job, bindings, pixels = _cc8_still_canvas_inputs(tmp_path, frames, positions)
+    result = _prepare_still_canvas(job, bindings, tmp_path / "canvas")
+    rows = result["stills"]
+    assert [row["requested_frame"] for row in rows] == positions
+    assert [row["delivered_hold"] for row in rows] == held
+    assert all(row["source_offset"] == 0 for row in rows)
+    assert result["requested_frame_count"] == result["delivered_frame_count"] == frames
+    assert result["sampled_frame_count"] == (124 if frames == 124 else 73)
+    actual = list(_decoded_rgb(Path(result["path"]), first=0, count=result["sampled_frame_count"], width=64, height=64))
+    mask = still_frame_mask(rows, raw_frames=len(actual))
+    for frame, picture in enumerate(actual):
+        owner = next((index for index, row in enumerate(rows) if row["snapped_chunk"][0] <= frame < row["snapped_chunk"][1]), None)
+        assert picture == (bytes(64 * 64 * 3) if owner is None else pixels[owner]), frame
+        assert mask[frame] == (1.0 if owner is None else 0.0), frame
+    if frames == 63:
+        assert actual[63] == pixels[-1] and mask[63] == 0  # frozen, never delivered
+        assert mask[64:] == [1.0] * 9
+    pcm, channels = _decode_exact_pcm(Path(result["path"]))
+    assert channels == 2
+    assert pcm == bytes(len(actual) * 2000 * channels * 2)
+
+
+def test_cc8_frame_hold_never_freezes_its_other_chunk_frames(tmp_path):
+    from dataclasses import replace
+
+    from astrid.packs.h3_av.shared.compose import _decoded_rgb
+    from astrid.packs.h3_av.shared.generation import (
+        REF2VA_MODEL,
+        bind_still_guides,
+        build_generation_workflow,
+        generation_inputs_from_bindings,
+        still_frame_mask,
+    )
+    from astrid.packs.h3_av.shared.prepare import _prepare_still_canvas
+
+    job, bindings, pixels = _cc8_still_canvas_inputs(tmp_path, 63, [61], hold="frame")
+    result = _prepare_still_canvas(job, bindings, tmp_path / "canvas")
+    row, = result["stills"]
+    assert row["snapped_chunk"] == [60, 64] and row["delivered_hold"] == [61, 62]
+    assert row["frozen_chunk"] is None and "small jump" in row["warning"]
+    assert still_frame_mask([row], raw_frames=73) == [1.0] * 73
+    pictures = list(_decoded_rgb(Path(result["path"]), first=60, count=4, width=64, height=64))
+    assert pictures == [bytes(64 * 64 * 3), pixels[0], bytes(64 * 64 * 3), bytes(64 * 64 * 3)]
+    guides = bind_still_guides([row], {row["occurrence"]: "still_guide_0"})
+    inputs = generation_inputs_from_bindings(references=[], prompt="Animate", frames=73,
+        model=REF2VA_MODEL, steps=8, seed=7, canvas_size=(64, 64))
+    graph = build_generation_workflow(replace(inputs, guides=guides))
+    api = graph.compile("api")
+    guide, = [node for node in api.values() if node["class_type"] == "MiniMaxH3AddGuide"]
+    assert guide["inputs"]["frame_idx"] == 61
+    assert api[guide["inputs"]["image"][0]]["class_type"] == "LoadImage"
+    assert api[guide["inputs"]["latent"][0]]["class_type"] == "MiniMaxH3ReferenceToVideo"
+    assert not any(node["class_type"] in {"H3V2VGranularFractionalDenoise", "MiniMaxH3SetAVNoiseMask"} for node in api.values())
+
+
+def test_cc8_canvas_keeps_declared_clip_offsets_and_pcm(tmp_path):
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, _decoded_rgb
+    from astrid.packs.h3_av.shared.prepare import _prepare_still_canvas
+
+    job, bindings, _ = _cc8_still_canvas_inputs(tmp_path, 63, [62])
+    clip = tmp_path / "clip.mkv"
+    pixels = [bytes((20 + 20 * index, 41, 97)) * (64 * 64) for index in range(8)]
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                    "-s", "64x64", "-r", "24", "-i", "pipe:0", "-f", "lavfi", "-i",
+                    "sine=frequency=440:sample_rate=48000", "-frames:v", "8", "-t", str(8 / 24),
+                    "-c:v", "ffv1", "-pix_fmt", "gbrp", "-c:a", "pcm_s16le", str(clip)],
+                   input=b"".join(pixels), check=True, capture_output=True)
+    digest = hashlib.sha256(clip.read_bytes()).hexdigest()
+    bindings["assets"].append({"asset": "clip", "path": str(clip), "sha256": digest, "status": "resolved"})
+    bindings["occurrence_bindings"].append({"occurrence": "clip-occurrence", "asset": "clip",
+        "prepared_sha256": digest, "prepared_offsets": {"video": 2, "audio": 4000}})
+    job["placed"].extend([
+        {"occurrence": "clip-occurrence", "id": "trimmed-clip", "modality": "video", "hard": False,
+         "stream": "video", "interval": [10, 14], "source_offset": 2, "clock": 24},
+        {"occurrence": "clip-occurrence", "id": "trimmed-clip", "modality": "video", "hard": False,
+         "stream": "audio", "interval": [20000, 28000], "source_offset": 4000, "clock": 48000},
+    ])
+    result = _prepare_still_canvas(job, bindings, tmp_path / "canvas")
+    actual = list(_decoded_rgb(Path(result["path"]), first=10, count=4, width=64, height=64))
+    assert actual == pixels[2:6]
+    source_pcm, source_channels = _decode_exact_pcm(clip)
+    actual_pcm, channels = _decode_exact_pcm(Path(result["path"]))
+    assert channels == source_channels == 1
+    assert actual_pcm[:20000 * 2] == bytes(20000 * 2)
+    assert actual_pcm[20000 * 2:28000 * 2] == source_pcm[4000 * 2:12000 * 2]
+    assert any(actual_pcm[20000 * 2:28000 * 2])
+    assert actual_pcm[28000 * 2:] == bytes((73 * 2000 - 28000) * 2)
+
+
+@pytest.mark.parametrize("corruption", ["bytes", "hold", "overlap"])
+def test_cc8_canvas_refuses_changed_binding_or_ownership_before_writes(tmp_path, corruption):
+    import copy
+
+    from astrid.packs.h3_av.shared.prepare import _prepare_still_canvas
+
+    job, bindings, _ = _cc8_still_canvas_inputs(tmp_path, 63, [0])
+    if corruption == "bytes":
+        Path(bindings["assets"][0]["path"]).write_bytes(b"changed")
+        reason = "prepared occurrence bytes changed"
+    elif corruption == "hold":
+        job["placed"][0]["still"]["frozen_chunk"] = [0, 5]
+        reason = "metadata differs"
+    else:
+        owner = copy.deepcopy(job["placed"][0])
+        owner.update(occurrence="same-asset-again", id="second-owner", modality="video")
+        del owner["still"]
+        job["placed"].append(owner)
+        binding = dict(bindings["occurrence_bindings"][0], occurrence="same-asset-again")
+        bindings["occurrence_bindings"].append(binding)
+        reason = "still-0 and second-owner overlap"
+    destination = tmp_path / "refused"
+    with pytest.raises(PreparationError, match=reason):
+        _prepare_still_canvas(job, bindings, destination)
+    assert not destination.exists()
+
+
+def _cc8_public_media(tmp_path, sampled):
+    """Different endpoint pixels, independently marked generated RGB and stereo PCM."""
+    import struct
+    import wave
+
+    from PIL import Image
+
+    images, assets, pixels = [], {}, []
+    for index, color in enumerate(((211, 37, 93), (43, 107, 223))):
+        path = tmp_path / f"endpoint-{index}.png"
+        image = Image.new("RGB", (64, 64), color)
+        image.putpixel((index, index), (13 + index, 239 - index, 71))
+        image.save(path)
+        images.append(path)
+        assets[f"image-{index}"] = str(path)
+        pixels.append(image.tobytes())
+    frames = [bytes((17 + index % 151, 181 - index % 97, 33 + index % 103)) * (64 * 64)
+              for index in range(sampled)]
+    pcm = b"".join(struct.pack("<hh", index * 3 % 18000 - 9000, index * 7 % 22000 - 11000)
+                   for index in range(sampled * 2000))
+    sound = tmp_path / "standin.wav"
+    with wave.open(str(sound), "wb") as writer:
+        writer.setnchannels(2)
+        writer.setsampwidth(2)
+        writer.setframerate(48000)
+        writer.writeframes(pcm)
+    generated = tmp_path / "standin.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pixel_format", "rgb24",
+                    "-video_size", "64x64", "-framerate", "24", "-i", "pipe:0", "-i", str(sound),
+                    "-map", "0:v:0", "-map", "1:a:0", "-c:v", "ffv1", "-pix_fmt", "gbrp",
+                    "-c:a", "pcm_s16le", str(generated)], input=b"".join(frames), check=True, capture_output=True)
+    return assets, pixels, generated, frames, pcm
+
+
+@pytest.mark.parametrize("delivered,positions,held,mode", [
+    (124, [0], [[0, 1]], "chunk"),
+    (124, [51], [[51, 52]], "chunk"),
+    (124, [61], [[60, 64]], "chunk"),
+    (63, [-1], [[60, 63]], "chunk"),
+    (63, [0, -1], [[0, 1], [60, 63]], "chunk"),
+    (63, [61], [[61, 62]], "frame"),
+], ids=["frame-0", "singleton-51", "chunk-61", "last-delivered", "both-ends", "frame-hold"])
+def test_cc8_public_stills_deliver_every_rgb_frame_and_generated_stereo_sample(
+        tmp_path, delivered, positions, held, mode):
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, _decoded_rgb, compose_candidate
+    from astrid.packs.h3_av.shared.generation import generation_timing
+    from astrid.packs.h3_av.shared.stages import _sealed_plan, compile_stages
+    from vibecomfy.cli_loader import load_workflow_any
+
+    sampled = generation_timing(Fraction(delivered, 24))["raw_frames"]
+    assets, pixels, generated, standin, pcm = _cc8_public_media(tmp_path, sampled)
+    raw = {"version": 2, "duration": f"{delivered}/24", "prompt": "Animate the unowned gaps.",
+           "output": {"size": [64, 64]}, "settings": {}, "media": [
+               {"id": f"exact-{index}", "asset": f"image-{index}", "role": "timeline", "modality": "image",
+                "at": {"frame": position}, **({"hold": mode} if mode == "frame" else {})}
+               for index, position in enumerate(positions)]}
+    _, prepared, compiled = compile_stages(normalize_request(raw), assets, tmp_path / "public")
+    view = _sealed_plan(compiled, preparation=prepared)
+    assert compiled["status"] == "compiled" and prepared["status"] == "prepared"
+    stills = view["resolved_job_view"]["stills"]
+    assert [row["requested_frame"] for row in stills] == [delivered - 1 if x == -1 else x for x in positions]
+    assert [row["delivered_hold"] for row in stills] == held
+    assert [row["occurrence"] for row in stills] == [f"occurrence-{index + 1}" for index in range(len(positions))]
+    assert all(row["source_offset"] == 0 for row in stills)
+    assert all(row["requested_frame_count"] == row["delivered_frame_count"] == delivered for row in stills)
+    assert all(row["sampled_frame_count"] == sampled for row in stills)
+    assert all(row["stream"] == "video" for row in prepared["job"]["placed"])
+    assert prepared["mask_schedule"]["audio"]["generated_intervals"] == [[0, delivered / 24]]
+    assert prepared["mask_schedule"]["audio"]["protected_intervals"] == []
+    api = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=compiled["workflow_inputs"])
+    assert sum(row["class_type"] == "SamplerCustomAdvanced" for row in api.values()) == 1
+    assert sum(row["class_type"] == "VHS_VideoCombine" for row in api.values()) == 1
+    assert any(row["class_type"] == "MiniMaxH3SetAVNoiseMask" for row in api.values())
+    v2v = next(row for row in api.values() if row["class_type"] == "H3V2VGranularFractionalDenoise")
+    assert v2v["inputs"]["mask_temporal_reduce"] == "max"
+    if mode == "frame":
+        assert compiled["capabilities"]["video_time_mask"]["frame_values"] == [1.0] * sampled
+        guide, = [row for row in api.values() if row["class_type"] == "MiniMaxH3AddGuide"]
+        assert guide["inputs"]["frame_idx"] == 61
+        assert "guide" in prepared["job"]["contribution_snapshot"]["document"]["used_kinds"]
+        assert not prepared["job"].get("guides")  # no second authored occurrence
+        assert "small jump" in stills[0]["warning"]
+        assert any("small jump" in row["message"] for row in prepared["warnings"])
+    if positions != [0] and mode == "chunk":
+        mask = compiled["capabilities"]["video_time_mask"]["frame_values"]
+        for frame in range(sampled):
+            frozen = any(row["snapped_chunk"][0] <= frame < row["snapped_chunk"][1] for row in stills)
+            assert mask[frame] == (0 if frozen else 1), frame
+        if delivered == 63:
+            assert mask[63] == 0 and mask[64:] == [1] * 9
+    source = tmp_path / "public" / "compile" / "prepared-still-source.mkv"
+    result = compose_candidate(preparation=prepared, generated=generated, source=source, out_dir=tmp_path / "composed")
+    candidate = Path(result["candidate"]["path"])
+    actual = list(_decoded_rgb(candidate, first=0, count=delivered, width=64, height=64))
+    assert pixels[0] != pixels[1] and all(pixel not in standin for pixel in pixels)
+    for frame in range(delivered):
+        owner = next((index for index, span in enumerate(held) if span[0] <= frame < span[1]), None)
+        assert actual[frame] == (standin[frame] if owner is None else pixels[owner]), frame
+    soundtrack, channels = _decode_exact_pcm(candidate)
+    assert channels == 2
+    assert soundtrack == pcm[:delivered * 2000 * 4]
+    assert len(actual) == delivered
+    assert result["status"] == "composed"
+
+
+def test_cc8_public_still_and_declared_clip_keep_occurrence_rgb_and_pcm_offsets(tmp_path):
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, _decoded_rgb, compose_candidate
+    from astrid.packs.h3_av.shared.prepare import prepare_request
+
+    assets, pixels, generated, standin, pcm = _cc8_public_media(tmp_path, 73)
+    assets["clip"] = str(generated)
+    raw = {"version": 2, "duration": "63/24", "prompt": "Animate the gaps.",
+           "output": {"size": [64, 64]}, "media": [
+               {"id": "trimmed", "asset": "clip", "role": "timeline", "modality": "video",
+                "at": {"frame": 10}, "range": [{"frame": 7}, {"frame": 24}]},
+               {"id": "last", "asset": "image-0", "role": "timeline", "modality": "image", "at": {"frame": -1}}]}
+    prepared = prepare_request(normalize_request(raw), asset_map=assets)
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compile")
+    assert compiled["status"] == "compiled"
+    bound, = [row for row in prepared["occurrence_bindings"] if row["occurrence"] == "occurrence-1"]
+    assert bound["prepared_offsets"] == {"video": 7, "audio": 14000}
+    source = tmp_path / "compile" / "prepared-still-source.mkv"
+    assert list(_decoded_rgb(source, first=10, count=17, width=64, height=64)) == standin[7:24]
+    result = compose_candidate(preparation=prepared, generated=generated, source=source, out_dir=tmp_path / "composed")
+    actual = list(_decoded_rgb(Path(result["candidate"]["path"]), first=0, count=63, width=64, height=64))
+    for frame in range(63):
+        expected = standin[frame - 3] if 10 <= frame < 27 else pixels[0] if 60 <= frame < 63 else standin[frame]
+        assert actual[frame] == expected, frame
+    actual_pcm, channels = _decode_exact_pcm(Path(result["candidate"]["path"]))
+    assert channels == 2
+    expected_pcm = bytearray(pcm[:63 * 2000 * 4])
+    expected_pcm[20000 * 4:54000 * 4] = pcm[14000 * 4:48000 * 4]
+    assert actual_pcm == expected_pcm
+
+
+def _vhs_aac_mux(tmp_path, name, frames, audio_32k, *, pad_audio=True):
+    """Mux like the H3 workflow's VHS_VideoCombine: AAC model audio, ``-shortest``.
+
+    Pictures are lossless RGB so every stand-in frame stays exact; the audio
+    pass repeats the node's arguments (32 kHz f32le stdin, AAC, apad, -shortest).
+    """
+    video = tmp_path / f"{name}-pictures.mp4"
+    muxed = tmp_path / f"{name}.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pixel_format", "rgb24",
+                    "-video_size", "64x64", "-framerate", "24", "-i", "pipe:0", "-c:v", "libx264rgb",
+                    "-qp", "0", "-pix_fmt", "rgb24", str(video)], input=b"".join(frames), check=True, capture_output=True)
+    apad = ["-af", f"apad=whole_dur={len(frames) / 24 + 1}"] if pad_audio else []
+    subprocess.run(["ffmpeg", "-v", "error", "-n", "-i", str(video), "-ar", "32000", "-ac", "2", "-f", "f32le",
+                    "-i", "-", "-c:v", "copy", "-c:a", "aac", "-movflags", "use_metadata_tags", *apad,
+                    "-shortest", str(muxed)], input=audio_32k, check=True, capture_output=True)
+    return muxed
+
+
+@pytest.mark.ffmpeg
+def test_cc8_end_stills_at_124_frames_compose_the_picture_bounded_aac_generated_audio(tmp_path):
+    """Live failure: 124 frames (31/6 s), chunk stills at frame 0 and -1.
+
+    124 frames is on the native 17k+5 grid, so nothing is trimmed: the model
+    decodes 207 ticks (165600 samples at 32 kHz, 248400 at 48 kHz) but the
+    -shortest AAC mux keeps 161 whole 1024-sample frames, 247296 of the
+    248000 delivered samples.
+    """
+    import struct
+
+    from astrid.packs.h3_av.shared.compose import (
+        CompositionError, _decode_exact_pcm, _decoded_rgb, _muxed_audio_tail_floor, compose_candidate)
+    from astrid.packs.h3_av.shared.generation import generation_timing
+    from astrid.packs.h3_av.shared.stages import compile_stages
+
+    delivered = 124
+    timing = generation_timing(Fraction(31, 6))
+    assert (timing["requested_frames"], timing["raw_frames"], timing["trim_tail_frames"]) == (delivered, delivered, 0)
+    assets, pixels, _, standin, _ = _cc8_public_media(tmp_path, delivered)
+    ticks = round(Fraction(delivered * 40, 24))
+    assert ticks == 207
+    audio = b"".join(struct.pack("<ff", (index % 640) / 640 - 0.5, (index % 400) / 800 - 0.25)
+                     for index in range(ticks * 800))
+    generated = _vhs_aac_mux(tmp_path, "generated", standin, audio)
+    generated_pcm, channels = _decode_exact_pcm(generated, generated=True)
+    assert channels == 2 and len(generated_pcm) == 247296 * 4 < delivered * 2000 * 4
+    assert _muxed_audio_tail_floor(generated, delivered * 2000) == 247296
+    assert _muxed_audio_tail_floor(generated, delivered * 2000 + 1) is None
+    assert _muxed_audio_tail_floor(tmp_path / "standin.mkv", delivered * 2000) is None
+
+    raw = {"version": 2, "duration": "31/6", "prompt": "Animate between exact endpoint images.",
+           "output": {"size": [64, 64]}, "settings": {"steps": 8, "seed": 42, "turbo": {"enabled": True}},
+           "media": [{"id": f"still{index}", "asset": f"image-{index}", "role": "timeline", "modality": "image",
+                      "at": {"frame": position}, "hold": "chunk"} for index, position in enumerate((0, -1))]}
+    _, prepared, compiled = compile_stages(normalize_request(raw), assets, tmp_path / "public")
+    assert compiled["status"] == "compiled" and prepared["status"] == "prepared"
+    assert [row["still"]["delivered_hold"] for row in prepared["job"]["placed"]] == [[0, 1], [120, 124]]
+    assert prepared["mask_schedule"]["audio"]["generated_intervals"] == [[0, delivered / 24]]
+    source = tmp_path / "public" / "compile" / "prepared-still-source.mkv"
+
+    result = compose_candidate(preparation=prepared, generated=generated, source=source, out_dir=tmp_path / "composed")
+    candidate = Path(result["candidate"]["path"])
+    assert result["status"] == "composed"
+    actual = list(_decoded_rgb(candidate, first=0, count=delivered, width=64, height=64))
+    assert len(actual) == delivered
+    for frame, picture in enumerate(actual):
+        assert picture == (pixels[0] if frame == 0 else pixels[1] if frame >= 120 else standin[frame]), frame
+    soundtrack, delivered_channels = _decode_exact_pcm(candidate)
+    assert delivered_channels == 2
+    assert soundtrack == generated_pcm + bytes((delivered * 2000 - 247296) * 4)
+
+    # Audio that stops before the mux's own cut was really truncated: refuse it.
+    short = _vhs_aac_mux(tmp_path, "short", standin, audio[:160 * 1024 * 8], pad_audio=False)
+    assert len(_decode_exact_pcm(short, generated=True)[0]) < 247296 * 4
+    with pytest.raises(CompositionError, match="does not cover its requested sample spans"):
+        compose_candidate(preparation=prepared, generated=short, source=source, out_dir=tmp_path / "refused")
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize("delivered, kept", [(124, 247296), (192, 384000), (140, 280000)])
+def test_source_free_generation_conforms_the_picture_bounded_aac_tail(tmp_path, delivered, kept):
+    """Native-grid lengths (no trimmed tail) lose part of one AAC frame to the mux; others do not."""
+    import struct
+    import wave
+
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, _normalize_full_replacement
+    from astrid.packs.h3_av.shared.generation import generation_timing
+
+    raw = generation_timing(Fraction(delivered, 24))["raw_frames"]
+    frames = [bytes((index % 251, 7, 9)) * (64 * 64) for index in range(raw)]
+    audio = b"".join(struct.pack("<ff", (index % 320) / 640, -(index % 160) / 640)
+                     for index in range(round(Fraction(raw * 40, 24)) * 800))
+    generated = _vhs_aac_mux(tmp_path, "generated", frames, audio)
+    generated_pcm, channels = _decode_exact_pcm(generated, generated=True)
+    destination = tmp_path / "candidate.mkv"
+    _normalize_full_replacement(generated_video=generated, generated_audio=None,
+                                destination=destination, duration=delivered / 24)
+    with wave.open(str(destination.with_suffix(".delivery.wav")), "rb") as reader:
+        pcm = reader.readframes(reader.getnframes())
+    assert channels == 2 and len(pcm) == delivered * 2000 * 4
+    assert pcm == generated_pcm[:kept * 4] + bytes((delivered * 2000 - kept) * 4)
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize("delivered,kept", [(119, 236544), (121, 241152), (130, 259584)])
+def test_cc16_prefix_continuation_records_only_the_picture_bounded_aac_tail(tmp_path, delivered, kept):
+    """The existing native prefix path keeps source PCM and every generated sample index."""
+    import struct
+
+    from astrid.packs.h3_av.shared.compose import (
+        CompositionError, _decode_exact_pcm, _decoded_rgb, _exact_audio_for_request,
+        _muxed_audio_tail_floor, compose_candidate,
+    )
+
+    prefix = 41
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    _, _, source, source_frames, source_pcm = _cc8_public_media(source_dir, prefix)
+    frames = [bytes((index % 251, 7, 9)) * (64 * 64) for index in range(delivered)]
+    audio = b"".join(struct.pack("<ff", (index % 320) / 640, -(index % 160) / 640)
+                     for index in range(round(Fraction(delivered * 32000, 24))))
+    generated = _vhs_aac_mux(tmp_path, "generated", frames, audio)
+    generated_pcm, channels = _decode_exact_pcm(generated, generated=True)
+    assert channels == 2 and len(generated_pcm) == kept * 4
+    assert _muxed_audio_tail_floor(generated, delivered * 2000) == kept
+
+    request = normalize_request({
+        "version": 2, "prompt": "Continue from the exact prefix.", "duration": f"{delivered}/24",
+        "output": {"size": [64, 64]},
+        "media": [{"id": "prefix", "asset": "source", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, f"{prefix}/24"]}],
+    })
+    prepared = prepare_request(request, asset_map={"source": str(source)})
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    assert compiled["continuation_timing"]["expected_graph_output_frames"] == delivered
+    result = compose_candidate(preparation=prepared, source=source, generated=generated,
+                               out_dir=tmp_path / "composed")
+    candidate = Path(result["candidate"]["path"])
+    assert result["status"] == "composed"
+    assert result["coverage"]["candidate"]["video"]["frames"] == delivered
+    assert list(_decoded_rgb(candidate, first=0, count=delivered, width=64, height=64)) == (
+        source_frames + frames[prefix:])
+    pcm, delivered_channels = _decode_exact_pcm(candidate)
+    assert delivered_channels == 2
+    assert pcm == source_pcm + generated_pcm[prefix * 2000 * 4:] + bytes((delivered * 2000 - kept) * 4)
+    assert result["composition"]["exact_audio"]["delivered_spans"] == [
+        {"samples": [0, prefix * 2000], "source": "source"},
+        {"samples": [prefix * 2000, delivered * 2000], "source": "generated",
+         "generated_mux_tail_silence": [kept, delivered * 2000]},
+    ]
+
+    # One fewer coded audio frame is real truncation, even for the same pictures.
+    short = _vhs_aac_mux(tmp_path, "short", frames,
+                         audio[:(kept * 2 // 3 - 1024) * 8], pad_audio=False)
+    assert len(_decode_exact_pcm(short, generated=True)[0]) < kept * 4
+    with pytest.raises(CompositionError, match="prefix continuation generated audio is short; no PCM padding is allowed"):
+        _exact_audio_for_request(prepared, source=source, generated=short,
+                                 destination=tmp_path / "refused.wav",
+                                 duration=delivered / 24, source_offset=0)
+    assert not (tmp_path / "refused.wav").exists()

@@ -43,6 +43,17 @@ MAX_COLUMNS = 16
 MAX_PAGE_HEIGHT = 2600
 
 
+def scan_layout(frame_count: int) -> tuple[int, int]:
+    """Default scan columns and shown tile width for a readable one-page grid."""
+    if frame_count <= 4:
+        return 2, 960
+    if frame_count <= 12:
+        return 4, 640
+    if frame_count <= 30:
+        return 5, 480
+    return 8, 190
+
+
 def preset_settings(name: str | None) -> dict[str, Any]:
     if not name:
         return dict(PRESETS["cut"])
