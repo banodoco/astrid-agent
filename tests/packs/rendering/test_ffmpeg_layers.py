@@ -15,8 +15,12 @@ from astrid.packs.rendering.rendering.renderers.ffmpeg.support import structural
 
 
 def _inputs(clips):
+    # These witnesses require black beneath transparent pixels, not the built-in theme background.
     timeline = {
-        'theme_overrides': {'visual': {'canvas': {'width': 160, 'height': 90, 'fps': 10}}},
+        'theme_overrides': {'visual': {
+            'background': '#000000',
+            'canvas': {'width': 160, 'height': 90, 'fps': 10},
+        }},
         'tracks': [{'id': 'top', 'kind': 'visual'}, {'id': 'bottom', 'kind': 'visual'}],
         'clips': clips,
     }
