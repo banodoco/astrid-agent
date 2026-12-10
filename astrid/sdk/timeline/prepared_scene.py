@@ -120,8 +120,11 @@ def import_prepared_scene(project, timeline, path, *, at=0, track='V1', clip_id=
             raise ValueError(f'Prepared scene placement ID collision: {chosen}')
         row = {'id': chosen, 'track': track, 'at': at, 'clipType': 'haus.astrid.liveScene',
                'hold': prepared['manifest']['duration'], 'app': {'liveScene': scene}}
+        # The provider records this exact allocated clip identity; the Runtime
+        # authenticates created claims against the submitted command.
         t.command({'schema_version': 1, 'op': 'clip.add', 'version': '1',
-                   'select': 'parent', 'args': {'row': row}}, label='Add prepared scene')
+                   'select': 'parent', 'args': {'row': row},
+                   'created': [f'parent/clip:{chosen}']}, label='Add prepared scene')
         selected['clip_id'] = chosen
     receipt = session.commit(place, label='Import prepared scene')
     return {'project_id': project_id, 'timeline_id': session.session.timeline_id, 'clip_id': selected['clip_id'],
