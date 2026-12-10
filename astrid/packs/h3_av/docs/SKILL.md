@@ -95,20 +95,26 @@ Choose by what the audience should experience; combine only admitted parts.
 - [start-still-speaker](recipes/start-still-speaker.json), [mouth-mask-speaker](recipes/mouth-mask-speaker.json), [shot-fixed-audio-redub](recipes/shot-fixed-audio-redub.json): other speaker and selected-occurrence recipes.
 
 Recipes contain a `template` and a v2 `request`; holes are whole values,
-`{"$hole": "name"}`. Use `--set NAME=JSON` with JSON values (quoted strings
-and arrays), not interpolation. Standalone tagged holes can be filled this
-way. With `--from-shot`, `--project` and `--timeline`, supply tagged shot inputs
-instead: see the [Retake tag map](retake/shots/shot-types.md#use-tags-and-request-fields).
-For example inputs[use=start].media selects the start still; inputs[use=voice].range
-selects the voice slice. Refusals name missing or ambiguous tags and the shot.
+`{"$hole": "name"}`. Use `--set NAME=JSON` with JSON values, not interpolation;
+for standalone fills, quote the entire shell argument as below.
+Pass `--from-shot SHOT --project P --timeline T` together to bind the recipe to
+the shot plan on that project and timeline; use an occurrence ID for repeated shots.
+Fill only set-sourced holes explicitly when using a shot plan; see the
+[Retake tag map](retake/shots/shot-types.md#use-tags-and-request-fields).
+inputs[use=start].media selects the start still; inputs[use=voice].range selects
+the voice slice. Refusals name missing or ambiguous tags and the shot.
 Use `astrid timelines shots plan list --project P --timeline T --assets` to
-inspect have/make, steps and warnings. Resolve clip/from links before filling
-holes that require media IDs; don't infer assets from another shot.
+inspect have/make, steps and warnings. Resolve clip/from links needing media IDs.
 
-Run `astrid generate video --entry h3 --template h3:NAME --dry-run` with
-required fills and the asset map (see `astrid generate video --entry h3 --help`).
-Use `--write FILE` to save a filled request; reopen via normal request admission
-with the same assets. Fix the specific refusal before submitting. Read the
-intent index and dry-run report, then look and listen to the actual take.
-H3 inference requires a qualified RunPod worker; see
-[compute profiles](../../../../docs/reference/compute-profiles.md).
+For a standalone CPU dry run, create assets.json mapping start.png and left.wav
+to absolute paths of a 1024×576 still and a voice clip at least 3 seconds long
+(e.g. `{"start.png":"/path/to/start.png","left.wav":"/path/to/left.wav"}`).
+Run the following (placement selects the graph, not GPU execution):
+```sh
+astrid generate video --entry h3 --template h3:speech-on-still --placement runpod --dry-run --input asset_map=assets.json \
+  --set 'start="start.png"' --set 'voice="left.wav"' --set 'voice_range=[0,3]' \
+  --set 'opening="A woman listens silently."' --set 'speech="She uses <Audio 1> as her voice and says hello."' --set 'reaction="She watches silently."' --json
+```
+Use `--write FILE` to save a filled request; reopen via normal admission with the same assets.
+Fix the specific refusal before submitting; read the intent index and dry-run report, then look and listen to the actual take.
+H3 inference requires a qualified RunPod worker; see [compute profiles](../../../../docs/reference/compute-profiles.md).
