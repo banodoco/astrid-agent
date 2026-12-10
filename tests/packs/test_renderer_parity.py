@@ -540,6 +540,63 @@ def _region_max_diff(a: bytes, b: bytes, x0: int, y0: int, x1: int, y1: int) -> 
     return worst
 
 
+def _is_element_only_venue_refusal(exc: RendererException) -> bool:
+    # The static-public parity wrapper has no managed server for audio
+    # preparation. This exact fixture limitation is not measured parity.
+    return _is_managed_chromium_denial(exc) or (
+        exc.error.kind == "protocol"
+        and exc.error.backend == "rendering.remotion"
+        and exc.error.message == "audio preparation requires the managed asset server"
+        and exc.error.details.get("error_type") == "ValueError"
+    )
+
+
+def _assert_element_only_venue_refusal(
+    exc: RendererException, output: Path, request: pytest.FixtureRequest,
+) -> None:
+    assert _is_element_only_venue_refusal(exc)
+    if _is_managed_chromium_denial(exc):
+        _assert_managed_chromium_denial(exc, output)
+    else:
+        assert not output.exists()
+        assert not Path(f"{output}.provenance.json").exists()
+        assert not list(output.parent.glob(f".{output.name}.render-service-*"))
+    request.node.user_properties.extend([
+        ("ea3c_outcome", "venue_refused"),
+        ("ea3c_refusal", exc.error.message),
+        ("ea3c_parity_measured", "false"),
+    ])
+    print(
+        f"EA-3c VENUE-REFUSED: {exc.error.message}; "
+        "frame count and pixel parity were not measured"
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "accepted"),
+    (
+        ({}, True),
+        ({"backend": "rendering.ffmpeg"}, False),
+        ({"kind": "internal"}, False),
+        ({"kind": "timeout"}, False),
+        ({"message": "audio managed source failed integrity check"}, False),
+        ({"message": "audio preparation requires the managed asset server: unexpected"}, False),
+        ({"details": {}}, False),
+        ({"details": {"error_type": "RuntimeError"}}, False),
+    ),
+)
+def test_element_only_venue_refusal_requires_exact_cause(overrides: dict, accepted: bool) -> None:
+    fields = {
+        "kind": "protocol",
+        "backend": "rendering.remotion",
+        "message": "audio preparation requires the managed asset server",
+        "details": {"error_type": "ValueError"},
+        **overrides,
+    }
+    exc = exception_from_error(make_renderer_error(**fields))
+    assert _is_element_only_venue_refusal(exc) is accepted
+
+
 @pytest.mark.ffmpeg
 def test_element_only_ffmpeg_remotion_parity(
     parity_media: Path,
@@ -547,6 +604,7 @@ def test_element_only_ffmpeg_remotion_parity(
     tmp_path: Path,
     remotion_static_assets: None,
     remotion_runtime_environment: None,
+    request: pytest.FixtureRequest,
 ) -> None:
     """Element-only witness (RS1.10): FFmpeg's element pass over black vs whole-timeline Remotion.
 
@@ -559,7 +617,8 @@ def test_element_only_ffmpeg_remotion_parity(
     explained full-frame difference is the background: transparent in the
     intermediate, hence black under FFmpeg, while Remotion paints the theme
     background.  Any other discrepancy fails here with the measured per-frame
-    RGB mean/max error in the assertion message.
+    RGB mean/max error in the assertion message. A recognized venue refusal
+    checks cleanup and records that parity was not measured.
     """
 
     root = _element_only_root(parity_media, tmp_path)
@@ -581,9 +640,9 @@ def test_element_only_ffmpeg_remotion_parity(
             },
         )
     except RendererException as exc:
-        if not _is_managed_chromium_denial(exc):
+        if not _is_element_only_venue_refusal(exc):
             raise
-        _assert_managed_chromium_denial(exc, remotion_expected)
+        _assert_element_only_venue_refusal(exc, remotion_expected, request)
         return
     ffmpeg_expected = tmp_path / "element-only-ffmpeg.mp4"
     try:
@@ -605,9 +664,9 @@ def test_element_only_ffmpeg_remotion_parity(
             },
         )
     except RendererException as exc:
-        if not _is_managed_chromium_denial(exc):
+        if not _is_element_only_venue_refusal(exc):
             raise
-        _assert_managed_chromium_denial(exc, ffmpeg_expected)
+        _assert_element_only_venue_refusal(exc, ffmpeg_expected, request)
         return
 
     assert remotion_sidecar["routing"]["resolved_backends"] == ["rendering.remotion"]
