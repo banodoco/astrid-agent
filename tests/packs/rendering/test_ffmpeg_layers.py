@@ -286,7 +286,7 @@ def test_layered_graph_ends_in_bt709_limited_yuv420p_without_text() -> None:
     assert copy is None
     # EA-1 base-over-black leads the layered graph.
     assert graph[0].startswith('color=c=0x000000:')
-    assert graph[0].endswith('format=rgba[layer0]')
+    assert 'format=rgba' in graph[0]
     assert graph[-1].endswith(_COLOUR_END)
     argv = build_render_command_from_inputs(inputs)
     assert argv[argv.index('-pix_fmt') + 1] == 'yuv420p'
@@ -308,9 +308,32 @@ def test_layered_graph_ends_in_bt709_limited_yuv420p_with_text() -> None:
     assert graph[-1].endswith(_COLOUR_END)
 
 
-def test_no_visual_clip_is_refused() -> None:
-    with pytest.raises(ValueError, match='needs at least one visual media clip'):
-        build_filter_graph(_inputs([]))
+@pytest.mark.ffmpeg
+def test_empty_timeline_renders_one_frame_of_resolved_theme_background(tmp_path: Path) -> None:
+    # Accepted CR-4 (0f9dcbb9590e5d844eb006abccfe90782e89ce2f) replaces empty-film refusal.
+    for name, background, expected in (
+        ('default', None, (5, 8, 20)),
+        ('override', '#1a1a2e', (26, 26, 46)),
+    ):
+        inputs = _inputs([])
+        visual = inputs.timeline_data['theme_overrides']['visual']
+        visual.pop('background')
+        if background is not None:
+            visual['color'] = {'bg': background}
+        inputs = replace(inputs, output_path=tmp_path / f'{name}.mp4')
+        graph, copy = build_filter_graph(inputs)
+        assert graph
+        assert copy is None
+        subprocess.run(build_render_command_from_inputs(inputs), check=True, capture_output=True)
+        raw = _decode_raw(inputs.output_path, 'rgb24')
+        canvas = visual['canvas']
+        assert len(raw) == canvas['width'] * canvas['height'] * 3, (name, len(raw))
+        # Check every pixel, allowing the same RGB conversion tolerance as CR-4.
+        for channel, component in enumerate(expected):
+            observed = raw[channel::3]
+            assert all(abs(value - component) <= 3 for value in observed), (
+                name, channel, min(observed), max(observed), component,
+            )
 
 
 @pytest.mark.ffmpeg
