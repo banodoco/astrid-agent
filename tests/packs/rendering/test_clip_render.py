@@ -423,3 +423,23 @@ def test_element_window_quality_is_explicit_without_changing_film_default():
     assert window_cache_key({}, quality="preview", **args) == preview
     with pytest.raises(ValueError, match="quality"):
         window_cache_key({}, quality="unknown", **args)
+
+
+@pytest.mark.parametrize("quality", [None, "preview", "full"])
+def test_clip_command_passes_checked_quality_to_existing_task(monkeypatch, tmp_path, quality):
+    from astrid.packs.rendering.actions.render import task_adapter
+
+    captured = {}
+    monkeypatch.setattr(task_adapter, "execute_clip_task", lambda **kwargs: captured.update(kwargs))
+    args = ["--clip-mode", "render", "--timeline", str(tmp_path / "timeline.json"),
+            "--assets", str(tmp_path / "assets.json"), "--clip", "clip-1",
+            "--expected-identity", "a" * 64, "--out", str(tmp_path / "out")]
+    if quality is not None:
+        args += ["--quality", quality]
+    assert task_adapter._clip_task_main(args) == 0
+    assert captured["quality"] == (quality or "full")
+    assert captured["expected_identity"] == "a" * 64
+    assert captured["mode"] == "render"
+    with pytest.raises(SystemExit) as exc:
+        task_adapter._clip_task_main([*args, "--quality", "unknown"])
+    assert exc.value.code == 2

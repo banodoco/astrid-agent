@@ -249,6 +249,14 @@ def test_preview_and_full_share_trimmed_frames_and_reuse_only_matching_quality(c
             assert all(abs(actual - expected) <= 8 for actual, expected in zip(pixel[:3], color))
             assert abs(pixel[3] - 255) <= 2
             assert frame.getpixel((4, 20))[3] <= 2
+            # Distinguish every exact source frame, not just the endpoints.
+            # A one-frame error moves the square by four pixels and flips
+            # one of these interior/exterior alpha samples.
+            left = 12 + 4*index
+            assert frame.getpixel((left - 2, 20))[3] <= 2
+            assert frame.getpixel((left + 2, 20))[3] >= 253
+            assert frame.getpixel((left + 17, 20))[3] >= 253
+            assert frame.getpixel((left + 21, 20))[3] <= 2
         assert all(abs(a-b) <= 8 for a, b in zip(final.getpixel(inside)[:3], proxy.getpixel(inside)[:3]))
         assert abs(final.getpixel(inside)[3] - proxy.getpixel(inside)[3]) <= 2
     for frames in (final_frames, preview_frames):

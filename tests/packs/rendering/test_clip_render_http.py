@@ -5,6 +5,7 @@ orchestrator's integration pin, so the two-tip hosted run is a joined claim.
 """
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,7 +24,10 @@ from astrid.packs.rendering.actions.render.task_adapter import CLIP_CHECK_CAPABI
 @pytest.fixture
 def clip_http(pack, tmp_path, monkeypatch):
     # Use the product's actual loopback door and scoped browser credential.
-    monkeypatch.syspath_prepend(str(Path(runtime_protocol.__file__).resolve().parents[1] / "tests"))
+    # Hosted proof installs Runtime into site-packages but checks out the
+    # same pinned source separately for fixtures. Use that explicit checkout.
+    checkout = Path(os.environ.get("ASTRID_RUNTIME_CHECKOUT", str(Path(runtime_protocol.__file__).resolve().parents[1])))
+    monkeypatch.syspath_prepend(str(checkout / "tests"))
     from door_helpers import HOSTED, DoorWorld
 
     root = tmp_path / "http-realm"
