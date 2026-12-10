@@ -285,7 +285,7 @@ def test_layered_graph_ends_in_bt709_limited_yuv420p_without_text() -> None:
     graph, copy = build_filter_graph(inputs)
     assert copy is None
     # EA-1 base-over-black leads the layered graph.
-    assert graph[0].startswith('color=c=black:')
+    assert graph[0].startswith('color=c=0x000000:')
     assert graph[0].endswith('format=rgba[layer0]')
     assert graph[-1].endswith(_COLOUR_END)
     argv = build_render_command_from_inputs(inputs)
