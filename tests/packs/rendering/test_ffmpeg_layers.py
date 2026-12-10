@@ -170,7 +170,7 @@ def _encoders() -> str:
     ).stdout
 
 
-def _make_alpha_fixture(tmp_path: Path, kind: str) -> Path | None:
+def _make_alpha_fixture(tmp_path: Path, kind: str) -> Path | subprocess.CalledProcessError | None:
     name = {
         'prores': 'element_alpha_prores.mov',
         'vp9': 'element_alpha_vp9.webm',
@@ -201,7 +201,13 @@ def _make_alpha_fixture(tmp_path: Path, kind: str) -> Path | None:
                     '-an', str(path)]
         else:
             return None
-    subprocess.run(argv, input=_alpha_raw(), check=True, capture_output=True)
+    try:
+        subprocess.run(argv, input=_alpha_raw(), check=True, capture_output=True)
+    except subprocess.CalledProcessError as exc:
+        if kind != 'hevc':
+            raise
+        # Preserve the failed encode for the test's venue-refusal assertions.
+        return exc
     return path
 
 
@@ -346,6 +352,18 @@ def test_hevc_alpha_mov_through_layered_compositor(tmp_path: Path) -> None:
         # ffmpeg has no HEVC encoder at all.
         assert 'hevc_videotoolbox' not in _encoders()
         assert 'libx265' not in _encoders()
+        print('HEVC-alpha venue refusal: no hevc_videotoolbox or libx265 encoder; '
+              'HEVC-alpha compositor assertions not executed.')
+        return
+    if isinstance(fixture, subprocess.CalledProcessError):
+        # An encode refusal produces no film to probe. Accept only the observed
+        # alpha-capability refusal; other encoder failures must still fail.
+        assert fixture.returncode != 0
+        assert fixture.cmd[fixture.cmd.index('-c:v') + 1] == 'libx265', fixture.cmd
+        stderr = fixture.stderr.decode('utf-8', errors='replace')
+        assert 'Loaded libx265 does not support alpha layer encoding' in stderr, stderr
+        print(f'HEVC-alpha venue refusal: ffmpeg libx265 exited {fixture.returncode}; '
+              'HEVC-alpha compositor assertions not executed.\n' + stderr.rstrip())
         return
     alphas = _fixture_alphas(fixture, 'hevc')
     try:
@@ -368,6 +386,8 @@ def test_hevc_alpha_mov_through_layered_compositor(tmp_path: Path) -> None:
         assert alphas['transparent'][3] > 247, alphas
         assert alphas['opaque'][3] > 247, alphas
         assert alphas['partial'][3] > 247, alphas
+        print(f'HEVC-alpha venue refusal: decoded {probe["codec_name"]}/{probe["pix_fmt"]} '
+              f'without alpha ({alphas}); HEVC-alpha compositor assertions not executed.')
         return
     over_black = _composite_pixels(_render_layered(tmp_path, fixture, lower=None))
     _assert_close(over_black['transparent'], (0, 0, 0))
