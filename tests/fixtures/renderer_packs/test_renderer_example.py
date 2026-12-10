@@ -99,7 +99,7 @@ def test_example_saved_exported_and_rendered_from_editor():
     """Closing proof: no fake discovery, source map, task or browser response."""
     from tests.helpers.runtime import runtime_checkout
 
-    configured = os.environ.get("CR6_APP_ROOT")
+    configured = os.environ.get("CR6_APP_ROOT") or os.environ.get("ASTRID_APP_ROOT")
     assert configured, "Set CR6_APP_ROOT to the App task/128/CR-6 checkout with npm dependencies"
     app = Path(configured).resolve()
     assert (app / APP_TEST).is_file(), f"App CR-6 proof is missing: {app / APP_TEST}"
