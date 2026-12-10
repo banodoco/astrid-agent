@@ -98,15 +98,3 @@ resources:
   path: workflows/lanpaint_h3_av_generalized/workflow.py
 - kind: workflow
   path: workflows/lanpaint_h3_av_generalized/workflow.vibe.json
-- kind: workflow
-  path: workflows/native_h3_continuation/source.json
-- kind: workflow
-  path: workflows/native_h3_continuation/workflow.py
-- kind: workflow
-  path: workflows/native_h3_continuation/workflow.vibe.json
-- kind: workflow
-  path: workflows/native_h3_continuation_refs/source.json
-- kind: workflow
-  path: workflows/native_h3_continuation_refs/workflow.py
-- kind: workflow
-  path: workflows/native_h3_continuation_refs/workflow.vibe.json

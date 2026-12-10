@@ -7,8 +7,9 @@ entries:
   - id: h3
     kind: video
     modes: [i2v, v2v, video-edit]
-    bundle: native_h3_continuation
-    # build picks the graph from the request, so the mode does not change the run.
+    # The contribution schema requires a retained bundle; the build hook selects
+    # the actual native graph from the request, not the bundle or mode.
+    bundle: lanpaint_h3_av_generalized
     default_mode: v2v
     # No model needs are declared here: build's graph carries its own model rows (requirements()).
     needs: []

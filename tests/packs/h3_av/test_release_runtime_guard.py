@@ -7,13 +7,13 @@ import pytest
 from astrid.core.generation.engine_contracts import IntegrityError
 from astrid.core.generation.engine_recipe import load_recipe
 from astrid.core.generation.managed_preparation import ManagedEnginePreparation
-from astrid.packs.h3_av.workflows.native_h3_continuation.workflow import READY_METADATA
+from astrid.packs.h3_av.shared.generation import native_runtime_requirements
 from vibecomfy.runtime.dependencies import compare_runtime
 
 
 @pytest.mark.parametrize('case', ['matching', 'stale_commit', 'wrong_version'])
 def test_h3_managed_guard_enforces_release_runtime(case):
-    runtime = dict(READY_METADATA['requirements']['runtime'])
+    runtime = native_runtime_requirements()
     if case == 'stale_commit':
         runtime['comfy_commit'] = '423cbd20511becb1f16122ab518e92e58bfa03d9'
     workflow = SimpleNamespace(requirements=SimpleNamespace(runtime=runtime), metadata={})
