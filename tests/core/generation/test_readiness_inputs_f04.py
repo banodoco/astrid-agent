@@ -358,7 +358,7 @@ def test_dry_run_is_the_readiness_envelope_without_source_or_config_writes(monke
              'binds': {'color': 'color'}, 'defaults': {'color': 7}, 'needs': []}
     monkeypatch.setattr(entries, 'user_entries', lambda: [entry])
     description = entries.describe_entry('f04-dry', registry=ModelRegistry([]))
-    client = SimpleNamespace(target=SimpleNamespace(url=url), http_origin=url,
+    client = SimpleNamespace(target=SimpleNamespace(url=url, kind='attached'), http_origin=url,
         generation_target=targets.TargetRecord(endpoint=url), object_info=lambda: info)
     monkeypatch.setattr(preflight, 'select_generation_target', lambda *a, **k: client)
     monkeypatch.setattr(preflight, '_module_available', lambda name: True)

@@ -144,7 +144,7 @@ remain required.
 Native models are now admitted as pins, rather than only as filenames.
 `generation.select_native_model_pins` is the single pure selection authority for
 snapshot preparation and the native builder. It receives the selected job and
-host lock values; it performs no I/O or discovery. For continuation, preparation
+host lock values; it performs no I/O or discovery. For the retained captured compatibility path, preparation
 reads the existing native bundle with the existing bundle loader and supplies its
 already-pinned inventory as data to this same helper. The selected built-in
 `h3_av.settings` contribution carries those model rows in the one snapshot, using
@@ -212,3 +212,54 @@ provider input order cannot change the refusal; the refusal names both labels
 and gives the declared reason and fix. Model-failure pairs still require their
 observed evidence. Malformed feature declarations fail closed. Native rule
 accessors, evaluation order and messages remain unchanged.
+
+## Exact placed still recipes
+
+CC-8 timeline images can be placed at any delivered frame. The default
+`hold: chunk` freezes its H3 1,4,4,4,4 latent chunk, clipping the delivered
+hold at the output end. Two stills in one latent chunk are refused; still
+images never own audio. The requested, sampled and delivered clocks stay
+distinct. The dry run exposes each occurrence, source offset, snapped chunk
+and delivered hold. Exact delivery is checked against the composed media,
+not inferred from conditioning.
+
+[exact-first-last](recipes/exact-first-last.json) holds frame 0 and the
+last delivered chunk (frames 69–71 of the three-second shot).
+[exact-mid-shot-still](recipes/exact-mid-shot-still.json) requests frame 37
+and holds frames 35–38. The other picture frames and all audio are generated.
+These are CPU admission and compilation examples, not evidence of live
+model quality. A single-frame hold (`hold: frame`) requires soft timed guide
+admission and can produce a small jump. Timed-guide recipes and their
+availability are handled by Plan 68 CC-12. Plan 67 CS-8 owns the skill section.
+
+## Placed audiovisual continuations, bridges and inserts
+
+The installed `continuation`, `bridge` and `insert` recipes describe timeline placements, not a new job mode. H3's arrangement
+selection uses the placed occurrences and their measured coverage. All examples
+use bounded media ranges; the uncovered time is generated. Source audio must
+cover the native kept video intervals on the prepared 24 fps / 48 kHz clocks.
+
+| Recipe | Native arrangement and graph boundary | Timing contract |
+| --- | --- | --- |
+| `continuation` | ExistingVideoMaskedContext at frame zero, then AssembleExtension | Prefix at zero, source trim starting at its origin, then a generated suffix; context 39 + 51k frames. |
+| `bridge` | MaskedAVBridge and AssembleBridgeAudio | Two kept owners at the output endpoints; one shared 39 + 51k frame context count and a nonempty gap; sampled length 5 + 17k. |
+| `insert` | ExistingVideoMaskedContext at a nonzero offset, then AssembleInterior | Positive interior offset on the 51-frame lattice; generated time on both sides; no implicit snapping. |
+
+For example, a 141-frame bridge can keep frames [0, 39) and [102, 141),
+generating 63 frames between them. A 141-frame insert can keep [51, 90),
+generating on both sides. The existing
+`continuation` recipe retains its explicit compatibility flag so existing
+callers can still request the three captured cases retained by the Release 17
+Lead: silent sources, whole-timeline all-channel audio regeneration without
+guides, and a nonzero source-origin offset. Native-only requests use placement
+selection; the captured flag is not a new arrangement selector.
+
+The `guided-end` and `soft-keyframe` timed-guide recipes and `role: guide`
+capability status are handled by Plan 68 CC-12. Their CPU proof covers admission
+and compilation, not live inference or provider availability.
+
+The native arrangement proofs cover CPU graph construction, clock mapping and
+exact source restoration in composition using stand-in generated media. A
+recipe dry run is evidence of admission and compilation, not live inference,
+provider availability, or picture/voice quality. The editorial skill integration
+and final trim belong to Plan 67 CS-8.

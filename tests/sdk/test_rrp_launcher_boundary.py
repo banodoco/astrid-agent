@@ -104,6 +104,22 @@ def test_acquisition_lock_is_canonical_and_cross_process_serialized(launcher_dat
     assert contender.exitcode == 0
 
 
+
+def test_acquisition_lock_timeout_says_retry_not_reinstall(monkeypatch, launcher_data_root):
+    def busy(_fd, *, blocking):
+        raise BlockingIOError
+
+    monkeypatch.setattr(autobootstrap.platform, "lock_file", busy)
+    with pytest.raises(autobootstrap.AutoBootstrapError) as timed_out:
+        with autobootstrap._acquisition_file_lock(launcher_data_root, timeout=0.1):
+            pytest.fail("acquired a busy lock")
+    error = timed_out.value
+    assert error.code == "runtime_acquisition_lock_timeout"
+    assert "another Astrid process is starting or holding the Runtime" in str(error)
+    assert "retry in a moment" in error.next_action and "astrid doctor" in error.next_action
+    assert "install line" not in str(error) and "install line" not in error.next_action
+
+
 @pytest.mark.parametrize(
     "completed, message",
     [

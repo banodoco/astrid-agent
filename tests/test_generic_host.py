@@ -1831,6 +1831,100 @@ def test_cli_writes_terminal_correlated_registration_failure_marker(
     assert '"terminal": true' in capsys.readouterr().err
 
 
+class _PendingRegistrationHost:
+    """Registers after `pending` verification refusals; records waits instead of sleeping."""
+
+    def __init__(self, failures, *, stop_after_wait=False):
+        self.failures = list(failures)
+        self.calls = 0
+        self.waits = []
+        self.stop_after_wait = stop_after_wait
+        self.stopped = False
+        outer = self
+
+        class Shutdown:
+            def is_set(self):
+                return outer.stopped
+
+            def wait(self, seconds):
+                outer.waits.append(seconds)
+                if outer.stop_after_wait:
+                    outer.stopped = True
+                return outer.stopped
+
+        self._shutdown = Shutdown()
+
+    def register(self):
+        self.calls += 1
+        if self.failures:
+            raise self.failures.pop(0)
+        return {"registration": "ok"}
+
+
+def _admission_refusal(state=None, *, code="realm_admission_failed"):
+    from astrid.core.execution.generic_host import HostRegistrationError
+
+    details = {"verification": {"state": state}} if state else {"issues": ["history"]}
+    return HostRegistrationError(
+        "verification in progress, retry in a moment", code=code, status=409, details=details
+    )
+
+
+def test_registration_waits_while_runtime_verification_pending_then_registers():
+    from astrid.core.execution import generic_host
+
+    host = _PendingRegistrationHost([_admission_refusal("pending")] * 12)
+
+    assert generic_host._register_when_runtime_ready(host) == {"registration": "ok"}
+    assert host.calls == 13
+    assert host.waits == [generic_host._REGISTRATION_PENDING_POLL_SECONDS] * 12
+
+
+def test_registration_progress_is_logged_occasionally(caplog):
+    from astrid.core.execution import generic_host
+
+    host = _PendingRegistrationHost([_admission_refusal("pending")] * 12)
+    with caplog.at_level("WARNING", logger=generic_host._LOGGER.name):
+        generic_host._register_when_runtime_ready(host)
+
+    assert len([r for r in caplog.records if "registration waiting" in r.getMessage()]) == 2
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        _admission_refusal(),  # failed verification: admission report, not pending
+        _admission_refusal("failed"),
+        _admission_refusal("pending", code="registration_unavailable"),
+        RuntimeError("boom"),
+    ],
+)
+def test_registration_does_not_retry_other_failures(failure):
+    from astrid.core.execution import generic_host
+
+    host = _PendingRegistrationHost([failure])
+
+    with pytest.raises(type(failure)) as raised:
+        generic_host._register_when_runtime_ready(host)
+
+    assert raised.value is failure
+    assert host.calls == 1
+    assert host.waits == []
+
+
+def test_registration_stops_waiting_when_host_shuts_down():
+    from astrid.core.execution import generic_host
+
+    pending = _admission_refusal("pending")
+    host = _PendingRegistrationHost([pending] * 5, stop_after_wait=True)
+
+    with pytest.raises(type(pending)):
+        generic_host._register_when_runtime_ready(host)
+
+    assert host.calls == 1
+    assert len(host.waits) == 1
+
+
 def test_runtime_protocol_client_settlement_preserves_structured_result(monkeypatch):
     class WorkerGenerated:
         def __init__(self, endpoint, token, *, timeout=30.0):

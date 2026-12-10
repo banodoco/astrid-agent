@@ -73,6 +73,23 @@ def test_trim_plan_is_exact_in_frames_and_samples() -> None:
         trim_plan(probe, 3.25, 9.0)
 
 
+
+@pytest.mark.parametrize("fps,start,end", [((24000, 1001), 88.0, 88.55), ((24, 1), 3.2, 6.5)])
+def test_off_frame_range_names_nearest_frames_that_round_trip(fps, start, end) -> None:
+    import re
+
+    from astrid.core.media import MediaProbe
+
+    probe = MediaProbe(duration_seconds=600.0, fps_rational=fps)
+    with pytest.raises(ValueError, match="frame boundary") as refused:
+        trim_plan(probe, start, end)
+    hint = re.search(r"nearest frames: (\S+)\.\.(\S+?)\)?$", str(refused.value))
+    assert hint, str(refused.value)
+    # Pasting the suggested times back is accepted and lands on the nearest frames.
+    plan = trim_plan(probe, *parse_range(f"{hint[1]},{hint[2]}"))
+    rate = fps[0] / fps[1]
+    assert plan["bounds"]["start_frame"] == round(start * rate)
+    assert plan["bounds"]["end_frame"] == round(end * rate)
 @needs_ffmpeg
 def test_trim_is_frame_exact_and_audio_matches_samples(tmp_path: Path) -> None:
     src = _source(tmp_path / "src.mkv")

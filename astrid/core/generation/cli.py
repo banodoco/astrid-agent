@@ -110,6 +110,15 @@ class _Once(argparse.Action):
         setattr(namespace, self.dest, value)
 
 
+class _NonEmptyRef(_Once):
+    """Reject an empty reference before it reaches the SDK's resolvers."""
+
+    def __call__(self, parser, namespace, value, option_string=None):
+        if not str(value).strip():
+            parser.error(f"{option_string} needs a non-empty file path or media id")
+        super().__call__(parser, namespace, value, option_string)
+
+
 class _GenerationParser(argparse.ArgumentParser):
     json_errors = False
     requirements_errors = False
@@ -134,7 +143,8 @@ class _GenerationParser(argparse.ArgumentParser):
 
 def _common_options(command):
     from .consent import consent_scope
-    command.add_argument('--input', action='append', default=[], metavar='NAME=VALUE')
+    command.add_argument('--input', action='append', default=[], metavar='NAME=VALUE',
+                         help='Set a declared input; Codex image supports prompt_mode=agent|verbatim.')
     command.add_argument('--engine', action=_Once)
     command.add_argument('--no-wait', action='store_true', help='Return the admitted task; follow it separately.')
     command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[],
@@ -296,7 +306,10 @@ def _parser(
         command.add_argument("--project", help="Project ID or slug; otherwise use the selected project.")
         command.add_argument("--out", help="Caller-local output file or directory (default: ./outputs/<task-id>/).")
         command.add_argument("--dry-run", action="store_true", help="Show the generation plan without running it.")
-        command.add_argument("--edit", "--image-ref", dest="image_ref", action=_Once, help="Reference image for an edit or image-to-video request.")
+        command.add_argument("--edit", "--image-ref", dest="image_ref", action=_NonEmptyRef, help="Reference image for an edit or image-to-video request.")
+        if modality == "image":
+            command.add_argument("--ref", action="append", default=[], metavar="DIGEST_OR_PATH",
+                                 help='Additional ordered Codex reference; optionally quote as "PATH role=TEXT".')
         if modality in {'video', 'audio'}:
             command.add_argument('--video-ref', action=_Once, metavar='FILE', help='Reference video for video generation or Foley sound effects.')
         if modality == 'audio':
@@ -346,7 +359,7 @@ def _parser(
     command.add_argument("--out")
     command.add_argument("--prompt", action=_Once)
     command.add_argument("--negative-prompt", action=_Once)
-    command.add_argument("--edit", "--image-ref", dest="image_ref", action=_Once)
+    command.add_argument("--edit", "--image-ref", dest="image_ref", action=_NonEmptyRef)
     command.add_argument("--width", action=_Once, type=int)
     command.add_argument("--height", action=_Once, type=int)
     command.add_argument("--seed", action=_Once, type=int)
@@ -454,6 +467,11 @@ def _values(parsed):
         'prompt', 'negative_prompt', 'image_ref', 'video_ref', 'audio_ref', 'width', 'height', 'seed',
         'frames', 'fps', 'steps', 'guidance_scale')}
     common = {name: value for name, value in common.items() if value is not None}
+    refs = getattr(parsed, "ref", None) or []
+    if refs:
+        if len(refs) > 4:
+            raise ValueError("at most four total image references are supported")
+        common["extra_refs"] = [_parse_codex_ref(value) for value in refs]
     named = getattr(parsed, 'named_prompt', None)
     if named is not None:
         if not named.strip():
@@ -463,6 +481,28 @@ def _values(parsed):
         common['prompt'] = named
     structured = _json_inputs(parsed.inputs_json) if getattr(parsed, 'inputs_json', None) else {}
     return merge_input_values(common, structured, assignments=parsed.input)
+
+
+def _parse_codex_ref(value):
+    """Parse --ref as PATH [role=TEXT], preserving the caller's ordering."""
+    from pathlib import Path
+    import shlex
+
+    parts = shlex.split(value)
+    if not parts:
+        raise ValueError("--ref requires a digest or path")
+    source, *annotations = parts
+    role = ""
+    if annotations:
+        if not annotations[0].startswith("role="):
+            raise ValueError("--ref optional annotation must use role=TEXT")
+        role = " ".join((annotations[0][5:], *annotations[1:])).strip()
+        if not role:
+            raise ValueError("--ref role must be non-empty text")
+    descriptor = {"digest": source, "role": role or "additional reference"}
+    if not source.startswith("sha256:") and not (len(source) == 64 and all(c in "0123456789abcdef" for c in source)):
+        descriptor = {"path": str(Path(source).expanduser()), "role": role or "additional reference"}
+    return descriptor
 
 
 def _controls(parsed):
@@ -887,6 +927,11 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         values = timed_call("input reads", _values, parsed)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
+    codex_inputs = {}
+    if parsed.modality == "image" and parsed.execution == "codex":
+        for source, destination in (("model", "codex_model"), ("reasoning", "reasoning")):
+            if source in values:
+                codex_inputs[destination] = values.pop(source)
     template_source = None
     if parsed.modality == 'video':
         if not parsed.template and (parsed.set or parsed.from_shot or parsed.timeline or parsed.write):
@@ -973,6 +1018,7 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
             parser.error(str(exc))
     elif 'prompt' not in values and not ('audio_modes' in _KIND_SPEC[parsed.modality] and values):
         parser.error("prompt is required unless declared entry inputs are supplied")
+    values.update(codex_inputs)
     from astrid.sdk.exceptions import AstridSDKError
 
     kwargs: dict[str, Any] = {

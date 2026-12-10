@@ -242,10 +242,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--view",
-        choices=StaticChoices(("filmstrip", "contact", "motion", "diff")),
-        default="filmstrip",
+        choices=StaticChoices(("contact", "motion", "diff")),
+        default="contact",
         help=(
-            "filmstrip: paired drill-down pages (default); contact: one overview page of the whole video; "
+            "contact: one overview page of the whole video; "
             "motion: one cut's motion sheet (--cut N); diff: host-admitted before/after revision composition."
         ),
     )
@@ -281,7 +281,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--columns",
         type=int,
-        help="cards per row: paired filmstrip default 5 (max 8); contact overview default 10 (max 12)",
+        help="cards per row: contact overview default 10 (max 12); motion sheet default 8 (max 16)",
     )
     parser.add_argument("--page-size", type=int)
     parser.add_argument("--resolution", metavar="WIDTHxHEIGHT")
@@ -311,7 +311,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--detail",
         action="store_true",
         default=False,
-        help="contact: show shot, word, plan, and layer annotations; filmstrip: enlarge focused panels",
+        help="show shot, word, plan, and layer annotations",
     )
     parser.add_argument(
         "--format",

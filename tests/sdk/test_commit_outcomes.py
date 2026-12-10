@@ -1674,3 +1674,47 @@ def test_internal_http_status_preserves_error_envelope_and_classification(outcom
         assert absent.value.status is None
         assert absent.value.details == details
         assert _uncertain_wire_failure(absent.value, body) == "unknown"
+
+def test_same_head_reserved_identity_refusal_is_typed_on_wire(real_runtime, tmp_path, monkeypatch):
+    import copy
+
+    from astrid.sdk.timeline.sync import CommitRefused
+    from tests.sdk.timeline_moved_fixture import moved_case
+
+    _, client, project, path, owner = moved_case(real_runtime, tmp_path)
+    owner.commit(lambda working: working.clip("a").remove(),
+                 label="Retire clip", idempotency_key="retire-clip")
+    base = copy.deepcopy(owner.head)
+    send = client.timelines.commit
+    replies, evaluations = [], []
+
+    def observe(*args, **kwargs):
+        result = send(*args, **kwargs)
+        replies.append(result)
+        return result
+
+    monkeypatch.setattr(client.timelines, "commit", observe)
+
+    def readd(working):
+        evaluations.append(1)
+        working.add_text("Retired id", at=0, hold=1, track="titles", id="a")
+
+    with pytest.raises(CommitRefused) as caught:
+        owner.commit(readd, label="Reallocate retired clip", idempotency_key="reallocate-clip")
+
+    assert evaluations == [1] and len(replies) == 1
+    reply = replies[0]
+    assert not reply.ok and reply.error._http_status == 409
+    raw = reply.error.as_dict()
+    details = raw["details"]
+    assert details["status"] == details["outcome"] == "refused"
+    assert details["reason"] == "identity_collision"
+    assert details["base"] == details["current"] == base
+    assert raw["message"] == "created identity was already reserved"
+    assert details["conflicts"][0]["ref"] == "parent/clip:a"
+    assert caught.value.failure == raw
+    assert "ids of removed clips stay reserved" in str(caught.value)
+    state = json.loads(path.read_bytes())
+    assert state["flight"] is None and not state["pending"]
+    assert not state.get("pending_changes") and state["base"] == base
+    assert owner.head == base

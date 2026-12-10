@@ -11,7 +11,11 @@ from astrid.packs.h3_av.shared.request import normalize_request
 
 @pytest.mark.parametrize('with_reference', [False, True])
 def test_v1_continuation_binds_explicit_strength_and_sampler(tmp_path: Path, with_reference: bool, valid_h3_av_source: Path):
-    assets = {'source.mp4': str(valid_h3_av_source)}
+    from tests.packs.h3_av.test_real_media_preflight import _ffmpeg
+
+    source = tmp_path / 'silent-source.mp4'
+    _ffmpeg('-i', str(valid_h3_av_source), '-map', '0:v:0', '-c:v', 'copy', '-an', str(source))
+    assets = {'source.mp4': str(source)}
     references = []
     if with_reference:
         from PIL import Image

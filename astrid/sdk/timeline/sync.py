@@ -167,6 +167,68 @@ class CommitOutcomeUnknown(TimelineEditError, WorkspaceClientError):
 
 
 
+# Runtime's JSON body limit for timeline commit requests
+# (runtime_protocol/server.py RuntimeHandler.TIMELINE_BODY_BYTES).
+TIMELINE_COMMIT_BODY_LIMIT = 1024 * 1024
+
+
+class CommitTooLarge(TimelineEditError, WorkspaceClientError):
+    """Runtime refused the request body as over its size limit.
+
+    The refusal is deterministic and happens before anything is read, so the
+    edit was not applied; the request is not kept and later commits are not
+    blocked. Shrink the edit, then queue and commit it again.
+    """
+
+    def __init__(self, *, size, limit, cause=None):
+        self.size, self.limit = size, limit
+        self.outcome = "not_applied"
+        measured = f"{size:,} bytes, over " if size else "over "
+        self.headline = (f"The commit request was refused as too large ({measured}the Runtime limit of "
+                         f"{limit:,} bytes); nothing was committed")
+        self.detail = ("The request was rejected before it was read, so the edit was not applied. "
+                       "It was not saved for retry and later commits on this timeline are not blocked.")
+        self.fix = ("Make the edit smaller. Inline data such as a world's html is carried in the commit; "
+                    "for a world, rebuild with --minify or trim the bundle.")
+        self.cause = {"code": getattr(cause, "code", "payload_too_large"),
+                      "message": str(getattr(cause, "message", cause or "")),
+                      "details": copy.deepcopy(getattr(cause, "details", {}) or {})}
+        self.presentation = {"headline": self.headline, "detail": self.detail, "fix": self.fix,
+                             "outcome": self.outcome, "cause": self.cause}
+        WorkspaceClientError.__init__(self, 413, "timeline_commit_too_large",
+                                      f"{self.headline}. {self.fix}",
+                                      {**self.presentation, "limit_bytes": limit, "size_bytes": size})
+
+
+def _body_too_large(exc):
+    """The Runtime limit named by a body-too-large refusal, else None."""
+    # Only the actual HTTP body-limit refusal (including the legacy 400)
+    # is definitive. A transport/5xx error with similar wording is not.
+    if (not isinstance(exc, WorkspaceClientError)
+            or getattr(exc, "status", None) not in (400, 413)):
+        return None
+    message = str(getattr(exc, "message", "") or "")
+    found = re.search(r"request body exceeds (\d+) byte limit", message)
+    if (getattr(exc, "status", None) == 413 or getattr(exc, "code", None) == "payload_too_large"
+            or (getattr(exc, "code", None) == "protocol_error" and found)):
+        details = getattr(exc, "details", None)
+        limit = details.get("limit_bytes") if isinstance(details, dict) else None
+        if not isinstance(limit, int) or isinstance(limit, bool):
+            limit = int(found.group(1)) if found else TIMELINE_COMMIT_BODY_LIMIT
+        return limit
+    return None
+
+
+def _release_oversize(state, flight):
+    """Drop a refused-as-too-large request and its queued commands from the outbox."""
+    del state["pending"][:flight["count"]]
+    for field in ("commit_options", "evaluation", "preview_key", "conflict", "rationale", "group_id",
+                  "media_input", "media_imports", "pending_close", "pending_close_path", "pending_how",
+                  "pending_part", "pending_identity"):
+        state.pop(field, None)
+    state["flight"] = None
+
+
 class PreviewUnanswered(CommitOutcomeUnknown):
     """A dry run got no answer. A preview cannot land, so nothing was kept."""
 
@@ -304,19 +366,57 @@ def _uncertain_wire_failure(exc, body):
 
 def _terminal_function_conflict(details, body, flight):
     # Same-head dependency failures have no trusted provider provenance.
-    return False
+    # A reserved identity is terminal only after a typed refusal at the
+    # submitted head. A moved head still follows the normal conflict path.
+    evaluation = flight.get("evaluation") or {}
+    base = {"revision_id": body.get("base_revision_id"),
+            "publication_id": body.get("base_publication_id")}
+    return (evaluation.get("kind") == "function" and not flight.get("pending_id")
+            and details.get("status") == "refused" and details.get("outcome") == "refused"
+            and details.get("reason") == "identity_collision"
+            and all(isinstance(value, str) and value for value in base.values())
+            and details.get("base") == base and details.get("current") == base)
+
+
+def _reserved_id_message(details):
+    ids = []
+    for conflict in details.get("conflicts") or []:
+        ref = conflict.get("ref") if isinstance(conflict, dict) else None
+        if isinstance(ref, str) and ref:
+            ids.append(ref.rpartition(":")[2] if "clip:" in ref else ref)
+    ids = list(dict.fromkeys(ids))
+    if not ids:
+        return ("A created id was already used on this timeline (ids of removed clips stay reserved); "
+                "choose a new id or edit the existing clip.")
+    if len(ids) == 1:
+        return (f"Clip id '{ids[0]}' was already used on this timeline (ids of removed clips stay reserved); "
+                "choose a new id or edit the existing clip.")
+    listed = ", ".join(f"'{item}'" for item in ids)
+    return (f"Clip ids {listed} were already used on this timeline (ids of removed clips stay reserved); "
+            "choose new ids or edit the existing clips.")
 
 
 def _terminal_refusal(failure, *, timeline_id, project_id):
     error = CommitRefused(failure, timeline_id=timeline_id, project_id=project_id)
-    error.detail = failure["message"]
+    # Keep the original wire failure intact; only presentation changes.
+    error.detail = _reserved_id_message(failure["details"])
     error.presentation["detail"] = error.detail
-    error.args = (failure["message"],)
+    error.args = (error.detail,)
     return error
 
 
 def _save_pending_or_refuse(session, failure, body, flight, dry_run, idempotency_key, release_conflict):
     details = failure["details"]
+    if _terminal_function_conflict(details, body, flight):
+        with session.outbox.locked():
+            state = session._state()
+            if state["flight"] == flight:
+                session._flight_body(state, flight, idempotency_key, dry_run)
+                _release_preview(state, flight, refused=True)
+                for field in ("rationale", "group_id", "media_input", "media_imports"):
+                    state.pop(field, None)
+                session.outbox.write(state)
+        raise _terminal_refusal(failure, timeline_id=session.timeline_id, project_id=session.project_id)
     return release_conflict or details.get("status") != "conflict"
 
 
@@ -1351,7 +1451,35 @@ class TimelineSession:
             ))
         except Exception as exc:
             details = getattr(exc, "details", {})
+            limit = _body_too_large(exc)
             uncertain = _uncertain_wire_failure(exc, body)
+            # The early size-limit reply is a special, definite refusal even
+            # on older Runtimes that do not emit outcome. A contradictory
+            # typed reply must still retain custody.
+            if (limit is not None and isinstance(details, dict)
+                    and ("outcome" not in details or uncertain is None)):
+                with _retry_outbox_locks(self.outbox, flight.get("pending_path")):
+                    state = self._state()
+                    if state["flight"] == flight:
+                        self._flight_body(state, flight, idempotency_key, dry_run)
+                        if flight.get("pending_id") is not None:
+                            target_path = flight.get("pending_path") or self.outbox.path
+                            owner, owner_state, saved = _lease_context(
+                                self, target_path, flight["pending_id"], state)
+                            _validate_saved_flight(self, target_path, owner_state, saved, flight)
+                            if "retry_probe" in saved:
+                                # The replacement request was never read; retain
+                                # the original saved part, not the oversize body.
+                                if dry_run:
+                                    failure = {"code": exc.code, "message": exc.message, "details": details}
+                                    _store_completed_lease(saved["retry_probe"], _refused(saved, failure, details))
+                                else:
+                                    saved.pop("retry_probe")
+                                if owner is not self.outbox:
+                                    owner.write(owner_state)
+                        _release_oversize(state, flight)
+                        self.outbox.write(state)
+                raise CommitTooLarge(size=len(request_bytes(body)), limit=limit, cause=exc) from exc
             if uncertain:
                 raise CommitOutcomeUnknown(exc, key=_display_key(flight),
                                            wire_outcome="unavailable" if uncertain == "unavailable" else None,

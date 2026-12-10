@@ -63,3 +63,24 @@ def test_codex_image_ref_dry_run_reports_managed_digest_requirement(tmp_path: Pa
                        match="caller-local paths are not available to executor workers"):
         GenerationFacade().image(model="flux-dev", mode="i2i", execution="codex", prompt="a boat",
                                  image_ref=str(image), dry_run=True)
+
+
+def test_codex_extra_refs_import_local_paths_and_preserve_roles(tmp_path: Path, monkeypatch) -> None:
+    image = tmp_path / "look.png"
+    image.write_bytes(b"reference image bytes")
+    digest = hashlib.sha256(image.read_bytes()).hexdigest()
+    captured = []
+    client = SimpleNamespace(media=SimpleNamespace(import_file=lambda **kwargs: SimpleNamespace(
+        ok=True, data={"object_id": "sha256:" + digest, "filename": image.name})))
+    monkeypatch.setattr(GenerationFacade, "_invoke", lambda self, capability, **kwargs:
+                        captured.append(kwargs) or {"ok": True})
+
+    GenerationFacade().image(model="flux-dev", mode="t2i", execution="codex", prompt="a boat",
+        prompt_mode="verbatim", extra_refs=[{"path": str(image), "role": "hull shape"}],
+        client=client, project="demo", wait=False)
+
+    assert captured[0]["inputs"]["prompt_mode"] == "verbatim"
+    reference = captured[0]["inputs"]["extra_refs"][0]
+    assert reference["role"] == "hull shape"
+    assert reference["object_id"] == "sha256:" + digest
+    assert reference["filename"] == "look.png"
