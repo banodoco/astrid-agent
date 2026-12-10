@@ -678,7 +678,15 @@ def test_child_environment_and_cache_ignore_unrelated_host_changes(pack, workspa
 
     # A hit alone cannot prove the render child's environment. Render again
     # with unchanged inputs and compare what the real child observed.
-    (elements.cache_root() / f"{first[0]['cache_key']}.mov").unlink()
+    entry = elements.cache_root() / first[0]["cache_key"]
+    video = entry / "window.mov"
+    manifest = entry / "entry.json"
+    assert video.is_file() and manifest.is_file()
+    metadata = json.loads(manifest.read_text())
+    assert metadata["key"] == first[0]["cache_key"]
+    assert metadata["bytes"] == video.stat().st_size > 0
+    video.unlink()
+    witness.unlink()
     _, uncached = _resolve(workspace, timeline)
     assert uncached[0]["cache_hit"] is False
     assert uncached[0]["cache_key"] == first[0]["cache_key"]
@@ -714,7 +722,8 @@ def test_early_encoder_failure_names_ffmpeg_and_stderr_tail(pack, workspace, mon
     assert "discarded encoder log prefix" not in message
     assert "'py-square'" in message and "'encoder-clip'" in message
     assert "produced more frames than requested" not in message
-    assert not list(elements.cache_root().glob("*.mov"))
+    assert not list(elements.cache_root().rglob("*.mov"))
+    assert not list(elements.cache_root().rglob("entry.json"))
     assert not list((workspace / "element-pass").rglob("element-window.mov"))
 
 
@@ -730,7 +739,8 @@ def test_bad_frames_and_crashes_fail_naming_clip_and_element(pack, workspace, el
     text = str(caught.value)
     assert f"'{element}'" in text and "'bad-clip'" in text, text
     assert message in text, text
-    assert not list((workspace.parent / "cache").glob("*.mov")), "a failed window must not be cached"
+    assert not list(elements.cache_root().rglob("*.mov")), "a failed window must not be cached"
+    assert not list(elements.cache_root().rglob("entry.json")), "a failed window must not be published"
 
 
 def test_timeout_kills_a_hanging_entry(pack, workspace, monkeypatch) -> None:
