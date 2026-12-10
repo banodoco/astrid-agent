@@ -354,6 +354,20 @@ def test_ffmpeg_backend_composes_element_intermediate(tmp_path, monkeypatch, reg
                             assets_registry_path=str(tmp_path / "assets.json"), output_name="out.mp4",
                             backend_config={ffmpeg_run.BACKEND_ID: {}})
 
+    resolve = elements.resolve_element_clips
+
+    def resolve_then_evict(*args, **kwargs):
+        resolved, records = resolve(*args, **kwargs)
+        key = records[0]["cache_key"]
+        # A concurrent cache user can evict after resolution, before FFmpeg
+        # opens its inputs. The existing pixel assertions must still pass.
+        with monkeypatch.context() as limits:
+            limits.setattr(elements, "WINDOW_CACHE_MAX_ENTRIES", 0)
+            assert elements._WindowCache().read(key, tmp_path / "another-consumer.mov")
+        assert not (elements.cache_root() / key).exists()
+        return resolved, records
+
+    monkeypatch.setattr(elements, "resolve_element_clips", resolve_then_evict)
     result = ffmpeg_run._protocol_render(request, workspace=tmp_path)
 
     fragment = result.backend_fragments[ffmpeg_run.BACKEND_ID]
@@ -566,6 +580,7 @@ def render(job):
     with pytest.raises(python_adapter.PythonAdapterError, match="py_fixture.short.*short-clip.*9 of 10"):
         fixture_pack._resolve(workspace, timeline, {"assets": {}})
     assert not list((workspace.parent / "cache").glob("*.mov"))
+    assert not list((workspace.parent / "cache").rglob("*.mov"))
 
 
 def test_cr2_wrong_video_source_rate_refused(pack, workspace) -> None:
@@ -581,6 +596,7 @@ def test_cr2_wrong_video_source_rate_refused(pack, workspace) -> None:
         fixture_pack._resolve(workspace, timeline, {"assets": {}})
     assert "source frame rate 20 differs from requested 10 fps" in str(caught.value)
     assert not list((workspace.parent / "cache").glob("*.mov"))
+    assert not list((workspace.parent / "cache").rglob("*.mov"))
 
 
 @pytest.mark.parametrize("mode", ["stream", "png"])
@@ -673,6 +689,7 @@ def render(job):
         assert time.monotonic() < deadline, f"renderer child {pid} is still alive: {status.stdout}"
         time.sleep(0.05)
     assert not list((workspace.parent / "cache").glob("*.mov"))
+    assert not list((workspace.parent / "cache").rglob("*.mov"))
 
 
 def test_cr2_inherited_renderer_digest_is_reverified(pack, workspace, monkeypatch, tmp_path) -> None:
