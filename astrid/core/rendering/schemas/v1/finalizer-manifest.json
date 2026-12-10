@@ -92,6 +92,14 @@
       "minimum": 1,
       "default": null
     },
+    "stall_timeout_seconds": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1,
+      "default": null
+    },
     "metadata": {
       "type": "object",
       "propertyNames": {

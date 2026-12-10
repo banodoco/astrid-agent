@@ -1161,3 +1161,135 @@ def test_explicit_output_canvas_wins_over_theme_override():
                 'theme_overrides': {'visual': {'canvas': {'width': 1920, 'height': 1080, 'fps': 30}}}}
     assert timeline_canvas(timeline) == _canvas(timeline) == (1280, 720, 24)
     assert _remotion_canvas(timeline, {}) == {'width': 1280, 'height': 720, 'fps': 24}
+
+
+# --- rendering.ffmpeg accepts Astrid's own Remotion-family output ------------
+
+_EMBEDDED_AUDIO_REASON = "requests embedded audio that rendering.ffmpeg would discard"
+
+
+@pytest.fixture(autouse=False)
+def _fresh_silence_cache():
+    cache = getattr(support_module, "_SILENCE_CACHE", {})
+    cache.clear()
+    yield
+    cache.clear()
+
+
+def _visual_clip_timeline() -> dict:
+    return {
+        "theme": "banodoco-default",
+        "theme_overrides": {"visual": {"canvas": {"width": 64, "height": 64, "fps": 30}}},
+        "tracks": [{"id": "V1", "kind": "visual", "label": "V1"}],
+        "clips": [{"id": "picture", "at": 0, "track": "V1", "clipType": "media", "asset": "pic",
+                   "from": 0, "to": 1, "speed": 1}],
+    }
+
+
+def _picture_registry() -> dict:
+    return {"assets": {"pic": {"file": "pic.mp4", "type": "video/mp4", "duration": 1.0,
+                               "resolution": "64x64", "fps": 30}}}
+
+
+def _pic_with_audio(tmp_path: Path, audio_source: str) -> Path:
+    return _lavfi(
+        tmp_path, "pic.mp4",
+        "-f", "lavfi", "-i", "color=black:s=64x64:r=30:d=1",
+        "-f", "lavfi", "-i", audio_source,
+        "-t", "1", "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+    )
+
+
+def _support_for_real_file(tmp_path: Path, **kwargs):
+    (tmp_path / "timeline.json").write_text(json.dumps(_visual_clip_timeline()), encoding="utf-8")
+    (tmp_path / "assets.json").write_text(json.dumps(_picture_registry()), encoding="utf-8")
+    return evaluate_support(_request(tmp_path), _visual_clip_timeline(), _picture_registry(), **kwargs)
+
+
+def test_visual_clip_with_silent_aac_track_is_accepted(tmp_path: Path, _fresh_silence_cache) -> None:
+    _pic_with_audio(tmp_path, "anullsrc=r=48000:cl=stereo")
+    report = _support_for_real_file(tmp_path)
+    assert report.supported, report.reasons
+
+
+def test_visual_clip_with_tone_track_is_still_refused(tmp_path: Path, _fresh_silence_cache) -> None:
+    _pic_with_audio(tmp_path, "sine=frequency=1000:sample_rate=48000")
+    report = _support_for_real_file(tmp_path)
+    assert not report.supported
+    assert any(_EMBEDDED_AUDIO_REASON in reason for reason in report.reasons)
+
+
+def test_silence_probe_failure_fails_closed(tmp_path: Path, _fresh_silence_cache) -> None:
+    _pic_with_audio(tmp_path, "anullsrc=r=48000:cl=stereo")
+
+    def broken(_path):
+        raise RuntimeError("ffmpeg exploded")
+
+    report = _support_for_real_file(tmp_path, silence_probe=broken)
+    assert any(_EMBEDDED_AUDIO_REASON in reason for reason in report.reasons)
+
+
+def test_silence_probe_is_cached_by_asset_digest(tmp_path: Path, _fresh_silence_cache) -> None:
+    _pic_with_audio(tmp_path, "anullsrc=r=48000:cl=stereo")
+    calls: list[Path] = []
+
+    def counting(path):
+        calls.append(path)
+        return True
+
+    assert _support_for_real_file(tmp_path, silence_probe=counting).supported
+    assert _support_for_real_file(tmp_path, silence_probe=counting).supported
+    assert len(calls) == 1
+
+
+def _profile_request(tmp_path: Path, time_base: tuple[int, int]) -> RenderRequest:
+    from astrid.core.rendering.contracts import RenderProfile
+
+    return dataclasses.replace(
+        _request(tmp_path),
+        profile=RenderProfile(width=64, height=64, fps_rational=(30, 1), time_base=time_base,
+                              video_codec="h264", pixel_format="yuv420p"),
+    )
+
+
+def test_profile_time_base_90000_is_accepted_and_bogus_is_refused(tmp_path: Path) -> None:
+    timeline_data = _timeline(include_audio=False)
+    timeline_data["theme_overrides"] = {"visual": {"canvas": {"width": 640, "height": 360, "fps": 30}}}
+    assets = _assets(tmp_path)
+    del assets["assets"]["audio"]
+    kwargs = dict(probes={"video.mp4": _video_probe()})
+
+    def profile(time_base):
+        from astrid.core.rendering.contracts import RenderProfile
+
+        return dataclasses.replace(
+            _request(tmp_path),
+            profile=RenderProfile(width=640, height=360, fps_rational=(30, 1), time_base=time_base,
+                                  video_codec="h264", pixel_format="yuv420p"),
+        )
+
+    for ok in ((1, 15360), (1, 90000)):
+        report = _evaluate(tmp_path, timeline_data, assets, request=profile(ok), **kwargs)
+        assert report.supported, (ok, report.reasons)
+    report = _evaluate(tmp_path, timeline_data, assets, request=profile((1, 7)), **kwargs)
+    assert not report.supported
+    assert any("time_base" in reason for reason in report.reasons)
+
+
+def test_real_render_with_90000_profile_over_silent_aac_clip_validates(
+    tmp_path: Path, _fresh_silence_cache
+) -> None:
+    """Astrid's threejs output shape (silent AAC, 1/90000 profile) renders through ffmpeg."""
+    _pic_with_audio(tmp_path, "anullsrc=r=48000:cl=stereo")
+    (tmp_path / "timeline.json").write_text(json.dumps(_visual_clip_timeline()), encoding="utf-8")
+    (tmp_path / "assets.json").write_text(json.dumps(_picture_registry()), encoding="utf-8")
+
+    result = ffmpeg._protocol_render(_profile_request(tmp_path, (1, 90000)), workspace=tmp_path)
+
+    assert result.audio_ownership is AudioOwnership.NONE
+    # The report carries the timescale actually written, not the requested alias.
+    assert tuple(result.video.profile.time_base) == (1, 15360)
+    streams = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "json",
+         str(tmp_path / result.video.path)], capture_output=True, check=True, text=True).stdout)["streams"]
+    assert [item["codec_type"] for item in streams] == ["video"]
