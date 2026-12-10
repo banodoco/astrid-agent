@@ -192,7 +192,7 @@ def test_source_owned_pcm_is_validated_before_submission(tmp_path, rate, layout)
 
 
 def test_44100hz_continuation_and_preserve_only_keep_existing_admission(tmp_path):
-    from astrid.packs.h3_av.shared.prepare import prepare_request
+    from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request
     from astrid.packs.h3_av.shared.request import normalize_request
 
     source = tmp_path / "source.mkv"
@@ -200,8 +200,12 @@ def test_44100hz_continuation_and_preserve_only_keep_existing_admission(tmp_path
             "anullsrc=r=44100:cl=stereo", "-t", "1", "-c:v", "ffv1", "-c:a", "pcm_s16le", str(source))
     timeline = {"asset": "source", "role": "timeline", "modality": "video", "at": {"frame": 0}, "range": [0, 1]}
     continuation = {"version": 2, "duration": 2, "prompt": "Continue", "continuation": True, "media": [timeline]}
-    prep = prepare_request(normalize_request(continuation), asset_map={"source": str(source)})
-    assert prep["request"]["continuation"] is True
+    with pytest.raises(PreparationError) as error:
+        prepare_request(normalize_request(continuation), asset_map={"source": str(source)})
+    assert str(error.value) == (
+        "source-owned audio rejected before submission: source.mkv: "
+        "kept and supplied audio must be 48000 Hz; prepare a 48000 Hz source"
+    )
     timeline["edit"] = [{"stream": "audio", "during": [0, 1], "action": "preserve"}]
     preserve = {"version": 2, "duration": 1, "prompt": "Keep", "media": [timeline]}
     prep = prepare_request(normalize_request(preserve), asset_map={"source": str(source)})
