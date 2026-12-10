@@ -141,17 +141,22 @@ def test_bytes_removed_during_lookup_are_recovered(cache_env, monkeypatch, remov
 
 @pytest.mark.parametrize("limit", ["bytes", "entries"])
 def test_limits_evict_least_recently_used_complete_entries(cache_env, monkeypatch, limit):
+    first, second = cache_env.resolve("first"), cache_env.resolve("second")
+    # Keep the original two-entry LRU budget, now including each manifest.
+    two_entries = sum(p.stat().st_size for p in cache_env.root.glob("*/window.mov"))
+    two_entries += sum(p.stat().st_size for p in cache_env.root.glob("*/entry.json"))
     if limit == "bytes":
-        monkeypatch.setattr(elements, "WINDOW_CACHE_MAX_BYTES", 64)
+        monkeypatch.setattr(elements, "WINDOW_CACHE_MAX_BYTES", two_entries)
     else:
         monkeypatch.setattr(elements, "WINDOW_CACHE_MAX_ENTRIES", 2)
-    first, second = cache_env.resolve("first"), cache_env.resolve("second")
     os.utime(cache_env.root / first.key, ns=(1, 1))
     os.utime(cache_env.root / second.key, ns=(2, 2))
     assert cache_env.resolve("first").hit
     third = cache_env.resolve("third")
     assert _entries(cache_env.root) == {first.key, third.key}
     assert sum(p.stat().st_size for p in cache_env.root.glob("*/window.mov")) <= 64
+    assert sum(p.stat().st_size for key in _entries(cache_env.root)
+               for p in (cache_env.root / key).iterdir()) <= two_entries
     # A resolved consumer survives after its shared cache entry is evicted.
     assert second.path.is_file() and len(second.path.read_bytes()) == 32
     regenerated = cache_env.resolve("second")
@@ -177,6 +182,69 @@ def test_missing_or_partial_entry_regenerates_without_changing_last_good(cache_e
     assert not repaired.hit and repaired.key == first.key
     assert repaired.path.read_bytes() == first.path.read_bytes() == good
     assert cache_env.resolve().hit and len(cache_env.calls) == 2
+
+
+@pytest.mark.parametrize("limit", ["bytes", "entries"])
+def test_other_keys_recover_abandoned_final_entries(cache_env, monkeypatch, limit):
+    damaged = [cache_env.resolve(label) for label in
+               ("missing-video", "short-video", "missing-manifest", "partial-manifest")]
+    good = [item.path.read_bytes() for item in damaged]
+    paths = [cache_env.root / item.key for item in damaged]
+    # Damage previously published keys, not arbitrary synthetic directories.
+    (paths[0] / "window.mov").unlink()
+    (paths[1] / "window.mov").write_bytes(good[1][:3])
+    (paths[2] / "entry.json").unlink()
+    (paths[3] / "entry.json").write_text('{"format":')
+
+    # Account for the actual bytes of one complete pair, including metadata.
+    expected = len(good[0]) + (paths[0] / "entry.json").stat().st_size
+    if limit == "bytes":
+        monkeypatch.setattr(elements, "WINDOW_CACHE_MAX_BYTES", expected)
+    else:
+        monkeypatch.setattr(elements, "WINDOW_CACHE_MAX_ENTRIES", 1)
+
+    first = cache_env.resolve("new-first")
+    assert not first.hit
+    assert all(not path.exists() for path in paths)
+    second = cache_env.resolve("new-second")
+    assert not second.hit
+    assert {path.name for path in cache_env.root.iterdir()
+            if elements._CACHE_KEY.fullmatch(path.name)} == {second.key}
+    assert _entries(cache_env.root) == {second.key}
+    assert sum(p.stat().st_size for p in (cache_env.root / second.key).iterdir()) == expected
+    assert cache_env.resolve("new-second").hit
+    assert len(cache_env.calls) == 6  # Never request the damaged keys again.
+    assert [item.path.read_bytes() for item in damaged] == good
+    assert len(first.path.read_bytes()) == len(second.path.read_bytes()) == 32
+
+
+def test_abandoned_entries_with_references_or_unknown_files_are_not_reclaimed(
+    cache_env, monkeypatch, tmp_path,
+):
+    referenced = cache_env.resolve("referenced")
+    unfamiliar = cache_env.resolve("unfamiliar")
+    reference_dir = cache_env.root / referenced.key
+    unfamiliar_dir = cache_env.root / unfamiliar.key
+    outside = tmp_path / "outstanding-reference.mov"
+    os.link(reference_dir / "window.mov", outside)
+    (reference_dir / "entry.json").unlink()
+    (unfamiliar_dir / "entry.json").unlink()
+    unknown = unfamiliar_dir / "original.mov"
+    unknown.write_bytes(b"must survive")
+
+    monkeypatch.setattr(elements, "WINDOW_CACHE_MAX_ENTRIES", 0)
+    cache_env.resolve("unrelated")
+    assert (reference_dir / "window.mov").read_bytes() == outside.read_bytes()
+    assert outside.read_bytes() == referenced.path.read_bytes()
+    assert unknown.read_bytes() == b"must survive"
+    assert (unfamiliar_dir / "window.mov").read_bytes() == unfamiliar.path.read_bytes()
+
+    outside.unlink()
+    cache_env.resolve("another-unrelated")
+    assert not reference_dir.exists()
+    assert len(referenced.path.read_bytes()) == 32
+    assert unknown.read_bytes() == b"must survive"
+    assert (unfamiliar_dir / "window.mov").read_bytes() == unfamiliar.path.read_bytes()
 
 
 @pytest.mark.parametrize("limit", ["oversized", "disabled"])

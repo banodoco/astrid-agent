@@ -269,13 +269,35 @@ class _WindowCache:
         return video, data
 
     def _prune(self) -> None:
+        """Bound retained owned entry files (logical bytes, including manifests).
+
+        The publication preflight checks video size alone; this is the actual
+        retention limit. Under the metadata lock, reap incomplete final-key
+        directories using the same ownership/refusal rules as staging cleanup.
+        Referenced entries still count but cannot be evicted until released.
+        Unfamiliar or symlinked directories, refused staging debris, directory
+        overhead and the fixed lock pool are outside this bound: it is not a
+        cap on the entire cache root's filesystem usage.
+        """
         entries = []
         for path in self.root.iterdir():
             if not _CACHE_KEY.fullmatch(path.name):
                 continue
-            entry = self._entry(path.name)
-            if entry is not None:
-                entries.append((path.stat().st_mtime_ns, path.name, entry[1]["bytes"]))
+            try:
+                directory = path.lstat()
+                if not stat.S_ISDIR(directory.st_mode):
+                    continue
+                children = [(child.name, child.lstat()) for child in path.iterdir()]
+                if any(name not in {"window.mov", "entry.json"}
+                       or not stat.S_ISREG(info.st_mode) for name, info in children):
+                    continue
+                if self._entry(path.name) is None and self._remove_entry(path):
+                    continue
+                size = sum(info.st_size for _, info in children)
+                entries.append((directory.st_mtime_ns, path.name, size))
+            except FileNotFoundError:
+                # A derived file may have been removed outside the cache.
+                continue
         total, count = sum(row[2] for row in entries), len(entries)
         for _, key, size in sorted(entries):
             if total <= WINDOW_CACHE_MAX_BYTES and count <= WINDOW_CACHE_MAX_ENTRIES:
