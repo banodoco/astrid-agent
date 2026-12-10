@@ -61,15 +61,20 @@ def _route_omitted_selector(selection: dict[str, Any], timeline: Any) -> bool:
         return True
     if not isinstance(config, Mapping):
         return True
-    from astrid.core.rendering.routing import choose_renderer, remotion_routing_reasons
+    from astrid.core.rendering.routing import choose_renderer, remotion_requirements
 
-    reasons = remotion_routing_reasons(config)
-    selector, reason = choose_renderer(config, remotion_ok=bool(selection.get("remotion_ok")))
+    # Ask the preferred renderers before availability has been refreshed.
+    # An explicit FFmpeg selection only needs its chosen window runtimes;
+    # this omitted-selector path also probes a whole-film Remotion fallback.
+    selector, reason = choose_renderer(config, remotion_ok=True)
+    needs_remotion = bool(remotion_requirements(config, selector))
+    if selector == "rendering.remotion" and not selection.get("remotion_ok"):
+        selector, reason = "rendering.ffmpeg", None
     selection["selector"] = selector
     selection["chosen_by"] = "content" if reason else "host"
     if reason:
         selection["selector_reason"] = reason
-    return bool(reasons)
+    return needs_remotion
 
 
 def _defer_readiness(self, record, attempt, deferred_readiness, local_values):
@@ -124,14 +129,12 @@ def _render_preflight(self, capability_id, record, task_data, _task_selector):
 def _remotion_selected(record, inputs):
     if getattr(getattr(record, "adapter", None), "remotion", "never") != "selected":
         return None
-    if inputs.get("selector") == "rendering.remotion":
+    if inputs.get("selector") in {"rendering.remotion", "rendering.threejs"}:
         return True
-    # FFmpeg renders element clips through Remotion (its element pass), so
-    # such a timeline needs the validated Remotion runtime as well.
-    return inputs.get("selector") == "rendering.ffmpeg" and _has_element_clips(inputs.get("timeline"))
+    return inputs.get("selector") == "rendering.ffmpeg" and _timeline_needs_remotion(inputs.get("timeline"))
 
 
-def _has_element_clips(timeline: Any) -> bool:
+def _timeline_needs_remotion(timeline: Any) -> bool:
     if not isinstance(timeline, (str, filesystem.PathLike)):
         return False
     try:
@@ -140,9 +143,9 @@ def _has_element_clips(timeline: Any) -> bool:
         return False
     if not isinstance(config, Mapping):
         return False
-    from astrid.packs.rendering.rendering.renderers.ffmpeg import element_clips
+    from astrid.core.rendering.routing import remotion_requirements
 
-    return bool(element_clips(config))
+    return bool(remotion_requirements(config, "rendering.ffmpeg"))
 
 
 def _refresh_render_record(self, capability_id):

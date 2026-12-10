@@ -31,7 +31,7 @@ from astrid.core.pack.discovery import DiscoveredPack, discover_pack_metadata
 from astrid.core.pack.manifest import load_manifest_mapping
 from astrid.core.registry import CapabilityRegistry, RegistryError
 
-from .contracts import FinalizerManifest, PlannerManifest, RendererManifest
+from .contracts import RENDERER_ALIASES, FinalizerManifest, PlannerManifest, RendererManifest
 
 
 ManifestT = TypeVar("ManifestT", RendererManifest, PlannerManifest, FinalizerManifest)
@@ -440,6 +440,77 @@ class _RenderingRegistry(CapabilityRegistry[str, RenderingCandidate[ManifestT]],
         return current, tuple(chain)
 
 
+@dataclass(frozen=True)
+class ClipRendererClaim:
+    """One runtime id, one owner, one runner family (no executable imports)."""
+
+    id: str
+    runner: str
+    root: Path | None = None
+
+
+class ClipRendererRegistry:
+    """Per-render lookup of built-in and pack clip renderer claims."""
+
+    def __init__(self) -> None:
+        self._claims: dict[str, ClipRendererClaim] = {}
+        self._roots: set[Path] = set()
+        self.claim(ClipRendererClaim("remotion", "remotion"))
+        self.claim(ClipRendererClaim("python", "pack"))
+
+    def claim(self, candidate: ClipRendererClaim) -> None:
+        previous = self._claims.get(candidate.id)
+        if previous is not None:
+            raise RendererRegistryError(
+                f"duplicate clip renderer claim {candidate.id!r}: "
+                f"{previous.root or previous.runner} and {candidate.root or candidate.runner}"
+            )
+        self._claims[candidate.id] = candidate
+
+    def resolve(self, runtime_id: str) -> ClipRendererClaim:
+        try:
+            return self._claims[runtime_id]
+        except KeyError:
+            raise RendererRegistryError(f"unknown clip renderer {runtime_id!r}") from None
+
+    def _register_pack(self, root: Path) -> None:
+        from astrid.core.pack.loader import load_pack_manifest
+        from astrid.core.pack.validate import read_clip_renderer
+
+        if root in self._roots:
+            return
+        pack = load_pack_manifest(root / "pack.yaml")
+        claims = [
+            ClipRendererClaim(read_clip_renderer(root, pack.id, name, declaration).id,
+                              "pack", root)
+            for name, declaration in pack.rendering.items()
+            if declaration.get("type") == "clip_renderer"
+        ]
+        for claim in claims:
+            self.claim(claim)
+        self._roots.add(root)
+
+    def renderer_for(self, clip: Mapping[str, Any], element: Any) -> ClipRendererClaim:
+        from astrid.core.element.schema import element_pack_root
+
+        runtime = getattr(element, "runtime", None)
+        adapter = runtime.get("adapter") if isinstance(runtime, Mapping) else None
+        adapter = adapter or "remotion"
+        if adapter in ("remotion", "python"):
+            return self.resolve(adapter)
+        if not isinstance(adapter, str) or "." not in adapter:
+            raise RendererRegistryError(f"clip {clip.get('id')!r}: unknown clip renderer {adapter!r}")
+        root = element_pack_root(Path(element.root))
+        if root is None:
+            raise RendererRegistryError(f"clip {clip.get('id')!r}: renderer has no owning pack")
+        root = root.resolve()
+        self._register_pack(root)
+        claim = self.resolve(adapter)
+        if claim.root != root:
+            raise RendererRegistryError(f"clip {clip.get('id')!r}: renderer {adapter!r} belongs to another pack")
+        return claim
+
+
 class RendererRegistry(_RenderingRegistry[RendererManifest]):
     capability_kind = "renderer"
     manifest_type = RendererManifest
@@ -517,6 +588,7 @@ def load_default_registries(
         pack_trust=pack_trust,
         registry=renderers,
         error_type=RendererRegistryError,
+        programmatic_aliases=RENDERER_ALIASES.items(),
     )
     planner_resolver, planner_inspection_resolver = _build_alias_resolvers(
         discovered,
@@ -594,6 +666,11 @@ def _load_candidates(
                 },
             ) from exc
 
+        # Retired whole-film names resolve only as aliases. The three.js
+        # capture module remains a built-in element renderer, never another
+        # film renderer that can bypass the assembler.
+        if registry.capability_kind == "renderer" and manifest.id in RENDERER_ALIASES:
+            continue
         eligibility = _candidate_eligibility(
             discovered.pack,
             manifest.required_permissions,
@@ -869,6 +946,8 @@ def _alias_target_can_participate(
 
 
 __all__ = [
+    "ClipRendererClaim",
+    "ClipRendererRegistry",
     "ExecutionEligibility",
     "FinalizerRegistry",
     "FinalizerRegistryError",

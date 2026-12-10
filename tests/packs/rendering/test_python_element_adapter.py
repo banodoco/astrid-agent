@@ -6,7 +6,9 @@ import copy
 import json
 import shutil
 import subprocess
+import sys
 import textwrap
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -133,7 +135,36 @@ def pack(tmp_path, monkeypatch) -> Path:
     packs = tmp_path / "packs"
     packs.mkdir()
     root = _write_pack(packs)
-    monkeypatch.setenv("ASTRID_PACKS_PATH", str(packs))
+    # The positive fixture models source-tree discovery, not an env-origin
+    # pack. Keep the actual bundled corpus in the scanner for Remotion tests.
+    from astrid.core.pack import loader
+    from astrid.core.pack.identity import pack_digest
+
+    monkeypatch.setenv("ASTRID_PACKS_PATH", "")
+    monkeypatch.delenv("ASTRID_SELECTED_PACK_MAP", raising=False)
+    monkeypatch.delenv("ASTRID_VERIFIED_PACK_RELOCATIONS", raising=False)
+    scan = loader.scan_packs
+    fixture_root = root
+
+    def scan_with_fixture(root=None, **kwargs):
+        result = scan(root, **kwargs)
+        if root is not None and Path(root).resolve() == loader.packs_root().resolve():
+            return replace(result, packs=(*result.packs, loader.load_pack_manifest(fixture_root / "pack.yaml")))
+        return result
+
+    monkeypatch.setattr(loader, "scan_packs", scan_with_fixture)
+    # A new request intentionally re-admits the current bytes. The cache
+    # witness edits source between requests; the negative below edits after
+    # admission and must be refused.
+    resolve = elements.resolve_element_clips
+
+    def resolve_with_admission(*args, **kwargs):
+        monkeypatch.setenv("ASTRID_SELECTED_PACK_MAP", json.dumps({
+            "py_fixture": {"root": str(root.resolve()), "source_digest": pack_digest(root)},
+        }))
+        return resolve(*args, **kwargs)
+
+    monkeypatch.setattr(elements, "resolve_element_clips", resolve_with_admission)
     monkeypatch.setattr(elements, "cache_root", lambda: tmp_path / "cache")
     clear_default_registry_cache()
     yield root
@@ -354,6 +385,8 @@ def test_element_only_timeline_renders_over_black(pack, workspace, monkeypatch) 
     monkeypatch.setattr(ffmpeg_run, "_element_runtime_problem", lambda: "Remotion is unavailable here")
     timeline = _element_only_timeline(_clip("a", 0, track="video", hold=2, color=[0, 0, 255, 128]),
                                       _clip("b", 2, track="video", hold=1, color=[0, 255, 0, 255]))
+    # Pin black explicitly: the built-in theme background is #050814.
+    timeline["theme_overrides"]["visual"]["background"] = "#000000"
     request = _request(workspace, timeline, assets={"assets": {}})
     report = ffmpeg_run.support(request, workspace=workspace)
     assert report.supported, report.reasons
@@ -386,6 +419,25 @@ def test_unresolved_pinned_element_is_reported_not_passed_off_as_remotion(pack, 
     assert any("the registry holds" in reason for reason in report.reasons), report.reasons
     # And it is not misreported as the Remotion pass being unavailable.
     assert not any("Remotion is unavailable here" in reason for reason in report.reasons), report.reasons
+
+
+def test_legacy_element_registry_error_is_reported_not_guessed_as_remotion(pack, workspace, monkeypatch) -> None:
+    clip = _clip("broken-legacy", 0, track="video")
+    assert "elementRef" not in clip
+
+    def broken_lookup(self, clip):
+        raise OSError("registry read failed")
+
+    monkeypatch.setattr(elements._ElementLookup, "find", broken_lookup)
+    monkeypatch.setattr(ffmpeg_run, "_element_runtime_problem",
+                        lambda: pytest.fail("unresolved clip was passed off as Remotion"))
+    request = _request(workspace, _element_only_timeline(clip), assets={"assets": {}})
+    report = ffmpeg_run.support(request, workspace=workspace)
+    assert not report.supported
+    assert any("'broken-legacy'" in reason and "OSError: registry read failed" in reason
+               for reason in report.reasons), report.reasons
+    with pytest.raises(ValueError, match="OSError: registry read failed"):
+        elements.clip_adapter(clip)
 
 
 def test_window_mov_has_alpha_and_exact_frame_count(pack, workspace) -> None:
@@ -523,7 +575,140 @@ def test_cache_hits_on_second_render_and_misses_on_params_or_source(pack, worksp
         first[0]["cache_key"], fourth[0]["cache_key"]}
 
 
+@pytest.mark.parametrize("suffix", [".mjs", ".js", ".json"])
+@pytest.mark.parametrize("pack_renderer", [False, True])
+def test_cache_covers_shared_non_asset_code(pack, workspace, suffix, pack_renderer) -> None:
+    if pack_renderer:
+        _declare_renderer(pack, "shared-code")
+    # Outside the element directory and its assets, including code not named
+    # by sourceClosureSha256: the admitted pack digest must cover these bytes.
+    shared = pack / "rendering/python" / f"shared{suffix}"
+
+    def code(revision):
+        value = json.dumps({"revision": revision})
+        return value + "\n" if suffix == ".json" else f"export default {value};\n"
+
+    shared.write_text(code(1))
+    clear_default_registry_cache()
+    timeline = _timeline(_clip("shared", 1))
+    _, first = _resolve(workspace, timeline)
+    _, unchanged = _resolve(workspace, timeline)
+    assert first[0]["cache_hit"] is False
+    assert unchanged[0]["cache_hit"] is True
+    assert unchanged[0]["cache_key"] == first[0]["cache_key"]
+
+    shared.write_text(code(2))
+    _, changed = _resolve(workspace, timeline)
+    _, repeated = _resolve(workspace, timeline)
+    assert changed[0]["cache_hit"] is False
+    assert changed[0]["cache_key"] != first[0]["cache_key"]
+    assert repeated[0]["cache_hit"] is True
+    assert repeated[0]["cache_key"] == changed[0]["cache_key"]
+
+
+@pytest.mark.parametrize("pack_renderer", [False, True])
+def test_child_environment_and_cache_ignore_unrelated_host_changes(pack, workspace, monkeypatch, pack_renderer) -> None:
+    source = textwrap.dedent('''
+        import hashlib
+        import json
+        import os
+        from pathlib import Path
+
+        def check():
+            return hashlib.sha256(json.dumps(dict(os.environ), sort_keys=True).encode()).hexdigest()
+
+        def record(path):
+            # Record the full environment's fingerprint, never host secrets.
+            Path(path).write_text(json.dumps({
+                "digest": check(), "noise": os.environ.get("ASTRID_EA2B_HOST_NOISE"),
+                "lang": os.environ.get("LANG"), "locale": os.environ.get("LC_ALL"),
+                "tz": os.environ.get("TZ"),
+            }))
+    ''')
+    if pack_renderer:
+        _declare_renderer(pack, "fixed-env", source=source + textwrap.dedent('''
+            def render(job):
+                record(job.params["environment_path"])
+                return (bytes(job.width * job.height * 4) for _ in range(job.frame_count))
+        '''))
+    else:
+        (pack / "rendering/python/square.py").write_text(source + textwrap.dedent('''
+            def render(params, *, width, height, fps, frames, assets, media):
+                record(params["environment_path"])
+                return (bytes(width * height * 4) for _ in range(frames))
+        '''))
+    clear_default_registry_cache()
+    witness = workspace / "child-environment.json"
+    timeline = _timeline(_clip("environment", 1, environment_path=str(witness)))
+    check_versions = []
+    preflight = python_adapter._preflight
+
+    def observe_check(*args, **kwargs):
+        version = preflight(*args, **kwargs)
+        check_versions.append(version)
+        monkeypatch.setenv("ASTRID_EA2B_HOST_NOISE", "host changed between check and render")
+        return version
+
+    monkeypatch.setattr(python_adapter, "_preflight", observe_check)
+    monkeypatch.setenv("ASTRID_EA2B_HOST_NOISE", "first host value")
+    monkeypatch.setenv("LANG", "C")
+    monkeypatch.setenv("LC_ALL", "C")
+    monkeypatch.setenv("TZ", "Pacific/Honolulu")
+    _, first = _resolve(workspace, timeline)
+    observed = json.loads(witness.read_text())
+    assert first[0]["cache_hit"] is False
+    assert observed["digest"] == check_versions[0]
+    assert observed["noise"] is None
+    assert (observed["lang"], observed["locale"], observed["tz"]) == ("C.UTF-8", "C.UTF-8", "UTC")
+
+    monkeypatch.setenv("ASTRID_EA2B_HOST_NOISE", "second host value")
+    monkeypatch.setenv("LANG", "en_US.UTF-8")
+    monkeypatch.setenv("LC_ALL", "en_US.UTF-8")
+    monkeypatch.setenv("TZ", "Europe/Berlin")
+    _, second = _resolve(workspace, timeline)
+    assert second[0]["cache_hit"] is True
+    assert second[0]["cache_key"] == first[0]["cache_key"]
+
+    # A hit alone cannot prove the render child's environment. Render again
+    # with unchanged inputs and compare what the real child observed.
+    (elements.cache_root() / f"{first[0]['cache_key']}.mov").unlink()
+    _, uncached = _resolve(workspace, timeline)
+    assert uncached[0]["cache_hit"] is False
+    assert uncached[0]["cache_key"] == first[0]["cache_key"]
+    assert json.loads(witness.read_text()) == observed
+    assert check_versions == [observed["digest"]] * 3
+
+
 # -- failures ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("pack_renderer", [False, True])
+def test_early_encoder_failure_names_ffmpeg_and_stderr_tail(pack, workspace, monkeypatch, pack_renderer) -> None:
+    if pack_renderer:
+        _declare_renderer(pack, "encoder-failure")
+        clear_default_registry_cache()
+    encoder = workspace / "failing-ffmpeg"
+    encoder.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "sys.stderr.write('discarded encoder log prefix\\n' + 'x' * 5000 + "
+        "'\\nfixture encoder cannot start\\n')\n"
+        "sys.exit(1)\n"
+    )
+    encoder.chmod(0o755)
+    which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: str(encoder) if name == "ffmpeg" else which(name, *a, **k))
+    with pytest.raises(python_adapter.PythonAdapterError) as caught:
+        _resolve(workspace, _timeline(_clip("encoder-clip", 1)))
+    message = str(caught.value)
+    assert "ffmpeg failed to encode" in message
+    assert "exit code 1" in message
+    assert "fixture encoder cannot start" in message
+    assert "discarded encoder log prefix" not in message
+    assert "'py-square'" in message and "'encoder-clip'" in message
+    assert "produced more frames than requested" not in message
+    assert not list(elements.cache_root().glob("*.mov"))
+    assert not list((workspace / "element-pass").rglob("element-window.mov"))
 
 
 @pytest.mark.parametrize("element, message", [
@@ -580,4 +765,192 @@ def test_remotion_registry_discovery_skips_python_elements(pack, monkeypatch) ->
 
 def test_python_runtime_problem_is_none_here() -> None:
     assert python_adapter.runtime_problem() is None
-    assert copy.deepcopy(python_adapter.CONTRACT_VERSION) == "1"
+    assert copy.deepcopy(python_adapter.CONTRACT_VERSION) == "2"
+
+
+# -- shared clip renderer contract (direct adapter witnesses; dispatch is CR-2) --
+
+PACK_RENDERER_ENTRY = textwrap.dedent("""
+    from pathlib import Path
+    from PIL import Image
+    import subprocess
+
+    def check():
+        return "fixture-tool 1.0"
+
+    def render(job):
+        marker = job.params.get("marker")
+        if marker:
+            Path(marker).write_text("render ran")
+        image = Image.new("RGBA", (job.width, job.height), (0, 255, 0, 255))
+        mode = job.params.get("mode", "stream")
+        if mode == "png":
+            for index in range(job.frame_count):
+                image.save(job.scratch / f"frame_{index:04d}.png")
+            return None
+        if mode == "mov":
+            result = job.scratch / "clip.mov"
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba",
+                 "-s", f"{job.width}x{job.height}", "-r", str(job.fps), "-i", "pipe:0",
+                 "-an", "-c:v", "prores_ks", "-profile:v", "4", "-pix_fmt", "yuva444p10le",
+                 "-threads", "1", str(result)],
+                input=image.tobytes() * job.frame_count, check=True,
+            )
+            return result
+        return (image.tobytes() for _ in range(job.frame_count))
+""")
+
+
+def _declare_renderer(pack: Path, name: str, *, source: str = PACK_RENDERER_ENTRY,
+                      timeout: float = 30) -> tuple[Path, Path]:
+    import yaml
+
+    folder = pack / "rendering" / "clip_renderers" / name
+    folder.mkdir(parents=True)
+    entry = folder / "render.py"
+    entry.write_text(source)
+    descriptor = folder / "renderer.yaml"
+    descriptor.write_text(json.dumps({
+        "id": f"py_fixture.{name}", "entry": entry.relative_to(pack).as_posix(),
+        "timeout_seconds": timeout,
+    }))
+    manifest = pack / "pack.yaml"
+    data = json.loads(manifest.read_text())
+    data["rendering"][name] = {
+        "type": "clip_renderer", "path": descriptor.relative_to(pack).as_posix(),
+        "resources": [{"kind": "implementation", "path": entry.relative_to(pack).as_posix()}],
+    }
+    manifest.write_text(json.dumps(data))
+    # Keep the existing element manifest and asset declarations, changing
+    # only the runtime for these new direct-contract test cases.
+    element = pack / "rendering/elements/effects/py-square/element.yaml"
+    authored = yaml.safe_load(element.read_text())
+    authored["runtime"] = {"adapter": f"py_fixture.{name}"}
+    element.write_text(yaml.safe_dump(authored))
+    # The author-facing v3 validator also expects a valid skill header.
+    (pack / "docs/SKILL.md").write_text("---\nname: fixture\ndescription: Renderer fixture\n---\n# fixture\n")
+    return entry, descriptor
+
+
+def _direct_definition(pack: Path):
+    return load_element_definition(pack / "rendering/elements/effects/py-square", kind="effects",
+                                   source="pack:py_fixture", editable=False, priority=1)
+
+
+def _direct_render(pack: Path, workspace: Path, clip: dict, *, admission=None) -> Path:
+    timeline = _element_only_timeline(clip)
+    return python_adapter.render_window(
+        _request(workspace, timeline, assets={"assets": {}}), timeline,
+        workspace=workspace / "direct", config={}, elements=[_direct_definition(pack)],
+        admissions=[admission] if admission is not None else None,
+    )
+
+
+@pytest.mark.parametrize("mode", ["stream", "png", "mov"])
+def test_pack_renderer_output_contract(pack, workspace, mode) -> None:
+    from astrid.core.element.catalog import _renderability
+    from astrid.core.pack.loader import load_pack_manifest
+    from astrid.core.pack.validate import validate_pack
+
+    _declare_renderer(pack, mode)
+    assert load_pack_manifest(pack / "pack.yaml").rendering[mode]["type"] == "clip_renderer"
+    errors, _ = validate_pack(pack)
+    assert not errors, errors
+    assert _renderability(_direct_definition(pack)) == {
+        "preview": "rendered", "browserExport": "blocked", "workerExport": "supported",
+    }
+    clip = _clip("direct", 0, track="video", mode=mode)
+    rendered = _direct_render(pack, workspace, clip)
+    stream = _probe(rendered)
+    assert (stream["width"], stream["height"], stream["nb_read_frames"]) == (W, H, "10")
+    assert stream["pix_fmt"].startswith("yuva444p")
+    raw = _decode(rendered, frame=5)
+    assert _px(raw, 80, 45)[1] > 240 and _px(raw, 80, 45)[3] == 255
+
+
+def test_pack_renderer_manifest_validation(pack) -> None:
+    from astrid.core.pack.validate import validate_pack
+
+    _, descriptor = _declare_renderer(pack, "invalid")
+    data = json.loads(descriptor.read_text())
+    descriptor.write_text(json.dumps({**data, "timeout_seconds": 0}))
+    errors, _ = validate_pack(pack)
+    assert any("timeout_seconds must be positive" in error for error in errors), errors
+    descriptor.write_text(json.dumps({**data, "entry": "../outside.py"}))
+    errors, _ = validate_pack(pack)
+    assert any("invalid pack-relative path" in error for error in errors), errors
+
+
+def test_pack_renderer_check_refuses_before_work(pack, workspace) -> None:
+    _declare_renderer(pack, "broken", source=PACK_RENDERER_ENTRY + '''
+def check():
+    raise RuntimeError("fixture tool not installed")
+''')
+    marker = workspace / "render-marker"
+    clip = _clip("blocked", 0, track="video", marker=str(marker))
+    with pytest.raises(python_adapter.PythonAdapterError, match="fixture tool not installed"):
+        _direct_render(pack, workspace, clip)
+    assert not marker.exists()
+    assert not (workspace / "direct/element-window.mov").exists()
+
+
+def test_pack_renderer_manifest_timeout_is_used(pack, workspace) -> None:
+    _declare_renderer(pack, "slow", timeout=0.25, source=PACK_RENDERER_ENTRY + '''
+def check():
+    import time
+    time.sleep(5)
+    return "late"
+''')
+    with pytest.raises(python_adapter.PythonAdapterError, match="check timed out after 0.25s"):
+        _direct_render(pack, workspace, _clip("slow", 0, track="video"))
+
+
+@pytest.mark.parametrize(("field", "value", "reason"), [
+    ("x", 20, "transforms"),
+    ("opacity", 0.5, "opacity"),
+    ("effects", [{"id": "blur"}], "effects"),
+])
+def test_pack_renderer_refuses_clip_compositing(pack, workspace, field, value, reason) -> None:
+    _declare_renderer(pack, "untransformed")
+    clip = _clip("transformed", 0, track="video")
+    clip[field] = value
+    timeline = _element_only_timeline(clip)
+    report = ffmpeg_run.support(_request(workspace, timeline, assets={"assets": {}}), workspace=workspace)
+    assert not report.supported
+    assert any("Pack-rendered clip 'transformed'" in message and reason in message
+               for message in report.reasons), report.reasons
+    with pytest.raises(python_adapter.PythonAdapterError, match=reason):
+        _direct_render(pack, workspace, clip)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_env_origin_renderer_is_refused(tmp_path, workspace, monkeypatch, legacy) -> None:
+    root = _write_pack(tmp_path / "env-packs")
+    monkeypatch.setenv("ASTRID_PACKS_PATH", str(root.parent))
+    monkeypatch.delenv("ASTRID_SELECTED_PACK_MAP", raising=False)
+    monkeypatch.delenv("ASTRID_VERIFIED_PACK_RELOCATIONS", raising=False)
+    if not legacy:
+        _declare_renderer(root, "untrusted")
+    # Even a correct selected-map digest cannot grant an env-only origin
+    # executable renderer authority.
+    from astrid.core.pack.identity import pack_digest
+
+    monkeypatch.setenv("ASTRID_SELECTED_PACK_MAP", json.dumps({
+        "py_fixture": {"root": str(root.resolve()), "source_digest": pack_digest(root)},
+    }))
+    with pytest.raises(python_adapter.PythonAdapterError, match="ineligible origin 'env'"):
+        _direct_render(root, workspace, _clip("untrusted", 0, track="video"))
+    assert not (workspace / "direct/element-window.mov").exists()
+
+
+def test_renderer_code_mutation_after_admission_is_refused(pack, workspace) -> None:
+    entry, _ = _declare_renderer(pack, "changed")
+    admitted = python_adapter.admit_renderer_source(pack)
+    entry.write_text(entry.read_text() + "\n# mutation after admission\n")
+    marker = workspace / "render-marker"
+    with pytest.raises(python_adapter.PythonAdapterError, match="admitted capability source digest changed"):
+        _direct_render(pack, workspace, _clip("changed", 0, track="video", marker=str(marker)),
+                       admission=admitted)
+    assert not marker.exists()
+    assert not (workspace / "direct/element-window.mov").exists()

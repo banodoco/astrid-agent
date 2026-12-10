@@ -7620,7 +7620,7 @@ class GenericPackHost:
         }
         return tuple(records[key] for key in sorted(records))
 
-    def _selected_pack_map(self, record: CapabilityRecord) -> dict[str, dict[str, str]]:
+    def _selected_pack_map(self, record: CapabilityRecord, *, task_data: Mapping[str, Any] | None = None) -> dict[str, dict[str, str]]:
         """M2-05 resource-selection seam: live roots for the selected dependency closure.
 
         Discovery owns inventory and compatibility. This construction reads only
@@ -7649,6 +7649,87 @@ class GenericPackHost:
                 visit(dependency, dependency_root)
 
         visit(str(record.definition.metadata.get("source_pack") or root.name), root)
+        render_task = record.id in {"rendering.render", "rendering.clip_check", "rendering.clip_copy"}
+        spec = _admitted_task_spec(task_data) if render_task and task_data is not None else {}
+        inputs = spec.get("inputs")
+        # Only the canonical film authority can add film owners. Plain file
+        # inputs and a clip-shaped request keep their ordinary selection.
+        film = (record.id == "rendering.render" and isinstance(inputs, Mapping)
+                and isinstance(inputs.get("timeline_authority"), Mapping))
+        if task_data is not None and (film or record.id in {"rendering.clip_check", "rendering.clip_copy"}):
+            # Extra owners are named by the immutable revision projection,
+            # not by a caller-supplied path or an ambient pack search.
+            from astrid.core.foundation.paths import REPO_ROOT
+            from astrid.core.pack.imports import _require_renderer_origin
+
+            label = "film" if film else "clip"
+            if not isinstance(inputs, Mapping):
+                raise HostError(f"{label} render has no admitted inputs")
+            ref = inputs.get("timeline_snapshot_ref") or spec.get("timeline_snapshot_ref")
+            if not isinstance(ref, Mapping) or ref.get("source_kind") != "revision":
+                raise HostError(f"{label} render requires a frozen revision reference")
+            digest = ref.get("digest")
+            authorized = task_data.get("input_object_ids") or task_data.get("spec", {}).get("input_object_ids", ())
+            if (not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                    or digest not in authorized):
+                raise HostError(f"{label} snapshot is not authorized by the claim")
+            data = self._client_operation("get_object")(digest[7:])
+            if not isinstance(data, (bytes, bytearray)):
+                data = getattr(data, "data", None)
+            if not isinstance(data, (bytes, bytearray)) or hashlib.sha256(data).hexdigest() != digest[7:]:
+                raise HostError(f"{label} snapshot digest mismatch")
+            try:
+                snapshot = json.loads(data)
+                clips = snapshot["config"]["clips"]
+                if not isinstance(clips, list):
+                    raise ValueError("clips must be an array")
+                if film:
+                    owners = set()
+                    for clip in clips:
+                        element = clip.get("elementRef") if isinstance(clip, Mapping) else None
+                        if element is not None:
+                            owner = element.get("packId") if isinstance(element, Mapping) else None
+                            if not isinstance(owner, str) or not owner:
+                                raise ValueError("film element has no pack owner")
+                            owners.add(owner)
+                else:
+                    matches = [clip for clip in clips if isinstance(clip, Mapping) and clip.get("id") == inputs.get("clip")]
+                    element = matches[0].get("elementRef") if len(matches) == 1 else None
+                    owner = element.get("packId") if isinstance(element, Mapping) else None
+                    if not isinstance(owner, str) or owner != inputs.get("renderer_pack"):
+                        raise HostError("clip renderer owner differs from the frozen clip")
+                    owners = {owner}
+            except (KeyError, TypeError, ValueError) as exc:
+                raise HostError(f"invalid frozen {label} snapshot") from exc
+            try:
+                discovered_sources = getattr(self, "_discovered_source_inventory", {})
+                # Use the same host-owned project context as discover(); a
+                # task-supplied path must not add another source authority.
+                project_root = self.pack_roots[0] if self.pack_roots else REPO_ROOT
+                for owner in sorted(owners):
+                    owner_root = inventory.get(owner)
+                    if owner_root is None:
+                        raise HostError(f"{label} renderer owner {owner!r} is not discovered")
+                    expected = (discovered_sources.get(str(owner_root), (None,))[0] if film
+                                else inputs.get("renderer_pack_digest"))
+                    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+                        raise HostError(f"{label} renderer requires an admitted source digest")
+                    _require_renderer_origin(owner_root.resolve(), owner, Path(project_root))
+                    visit(owner, owner_root)
+                    if selected[owner]["source_digest"] != expected:
+                        raise HostError(f"{label} renderer source digest mismatch")
+                if film:
+                    # The whole dependency closure must still be the inventory
+                    # discovery admitted, not freshly trusted edited bytes.
+                    for entry in selected.values():
+                        expected = discovered_sources.get(entry["root"], (None,))[0]
+                        if entry["source_digest"] != expected:
+                            raise HostError("film renderer closure source digest mismatch")
+                # Verify the full selected map now, and again through the
+                # existing capture/dispatch custody gates before launch.
+                validate_selected_pack_map(selected)
+            except (OSError, ValueError) as exc:
+                raise HostError(str(exc)) from exc
         try:
             return validate_selected_pack_map(selected, verify_digests=False)
         except (OSError, ValueError) as exc:
@@ -8654,6 +8735,14 @@ class GenericPackHost:
                 candidate = values.get(name)
                 if candidate is None:
                     continue
+                if name == "extra_refs":
+                    if not isinstance(candidate, list) or any(
+                        not isinstance(item, Mapping)
+                        or not isinstance(item.get("digest") or item.get("object_id"), str)
+                        for item in candidate
+                    ):
+                        raise HostError("CAS parameter 'extra_refs' must be a list of digest descriptors")
+                    continue
                 if not isinstance(candidate, Mapping) or not isinstance(candidate.get("digest"), str):
                     raise HostError(
                         f"CAS parameter {name!r} must be an object containing a digest"
@@ -8842,12 +8931,24 @@ class GenericPackHost:
             for name in declared_cas_ports
             if name not in optional_cas or values.get(name) is not None
         )
+        # Codex admits its additional image references as one ordered list
+        # port. Preserve that order while treating every member as an
+        # individually authorized CAS object.
+        cas_entries: list[tuple[str, int | None, Any]] = []
+        for name in ordered_cas_ports:
+            candidate = values.get(name)
+            if name == "extra_refs":
+                if not isinstance(candidate, list) or len(candidate) > 4:
+                    raise HostError("CAS parameter 'extra_refs' must be a list of at most four references")
+                cas_entries.extend((name, index, item) for index, item in enumerate(candidate))
+            else:
+                cas_entries.append((name, None, candidate))
         # Multi-source capabilities use the Runtime input-object sequence as
         # the role/order contract.  Do this before fetching bytes so a caller
         # cannot swap (for example) a driving video into the reference-image
         # port while both objects remain individually authorized.
-        if ordered_cas_ports:
-            if len(authorized_digests) != len(ordered_cas_ports):
+        if cas_entries:
+            if len(authorized_digests) != len(cas_entries):
                 raise HostError(
                     "ordered CAS inputs must match the capability's CAS port count"
                 )
@@ -8855,11 +8956,14 @@ class GenericPackHost:
                 str(object_id).removeprefix("sha256:")
                 for object_id in raw_authorized
             )
-            for index, name in enumerate(ordered_cas_ports):
-                candidate = values.get(name)
-                if not isinstance(candidate, Mapping) or not isinstance(candidate.get("digest"), str):
+            for index, (name, _item_index, candidate) in enumerate(cas_entries):
+                candidate_digest = (
+                    candidate.get("digest") or candidate.get("object_id")
+                    if isinstance(candidate, Mapping) else None
+                )
+                if not isinstance(candidate_digest, str):
                     raise HostError(f"ordered CAS parameter {name!r} is missing a digest")
-                normalized = require_authorized(str(candidate["digest"]), name)
+                normalized = require_authorized(candidate_digest, name)
                 if normalized != ordered_authorized[index]:
                     raise HostError(
                         f"CAS parameter {name!r} does not match ordered input_object_ids[{index}]"
@@ -8939,6 +9043,21 @@ class GenericPackHost:
             "assets",
             "hype_assets",
         }
+        if "extra_refs" in cas_names:
+            references = values.get("extra_refs")
+            if not isinstance(references, list):
+                raise HostError("CAS parameter 'extra_refs' must be a list")
+            materialized_refs = []
+            for index, reference in enumerate(references):
+                if not isinstance(reference, Mapping):
+                    raise HostError(f"CAS parameter 'extra_refs[{index}]' must be an object")
+                digest = reference.get("digest") or reference.get("object_id")
+                filename = reference.get("filename") or f"reference-{index + 1}.png"
+                if not isinstance(digest, str) or not isinstance(filename, str) or Path(filename).name != filename:
+                    raise HostError(f"CAS parameter 'extra_refs[{index}]' requires a digest and safe filename")
+                local_path = fetch_object(digest, digest, "extra_refs", filename=filename)
+                materialized_refs.append({**dict(reference), "materialized_path": str(local_path)})
+            values["extra_refs"] = materialized_refs
         for name, value in list(values.items()):
             digest = (
                 (value.get("digest") or value.get("object_id"))
@@ -10114,7 +10233,7 @@ class GenericPackHost:
                     "kind": "object", "path": str(path), "role": "log", "output_port": "logs",
                     "variant_key": name, "name": name,
                     "media_type": "application/json" if path.suffix == ".json" else "text/plain",
-                    "durability": "durable",
+                    "durability": row.get("durability", "durable"),
                 })
             return outputs
         except Exception as exc:  # noqa: BLE001 - optional log evidence must not block settlement
@@ -12390,13 +12509,15 @@ class GenericPackHost:
         execution_source_digest = None
         try:
             selected_generation = _selected_pack_generation(record)
+            clip_selected = (self._selected_pack_map(record, task_data=task_data)
+                             if record.id in {"rendering.clip_check", "rendering.clip_copy", "rendering.render"} else None)
             if self._pack_capture is _portable_pack_capture and selected_generation is not None:
                 from astrid.core.pack.identity import pack_digest
 
                 source = selected_generation[2]
                 source_roots = _admitted_source_roots(record.source_root, record.definition)
                 run_source_digest = _run_source_digest(record)
-                selected = self._selected_pack_map(record)
+                selected = clip_selected if clip_selected is not None else self._selected_pack_map(record)
                 pack_id = selected_generation[0]
                 expected = selected.get(pack_id, {}).get("source_digest") or pack_digest(source)
                 selected_generation = _terminal["pack_captures"].enter_context(
@@ -12431,6 +12552,10 @@ class GenericPackHost:
                 # original admission digest, including legacy root labels.
                 execution_source_digest = _source_digest_for_roots(
                     _admitted_source_roots(record.source_root, record.definition))
+            if clip_selected is not None and captured_pack_map is None:
+                # Linux uses the live, digest-fenced map; the renderer's own
+                # capture authenticates the exact owner bytes before execution.
+                captured_pack_map = clip_selected
             with (nullcontext() if captured_record is not None else self._pack_capture(selected_generation)):
                 if captured_record is None:
                     run_source_digest = _run_source_digest(record)
@@ -18093,6 +18218,51 @@ class _ManagedStdinShutdown:
         return result
 
 
+_REGISTRATION_PENDING_POLL_SECONDS = 3.0
+_REGISTRATION_PENDING_LOG_EVERY = 10  # polls, so about every 30 s
+
+
+def _runtime_verification_pending(error: BaseException) -> bool:
+    """True only for Runtime's structured "history verification in progress" refusal.
+
+    Runtime answers every authenticated write with ``realm_admission_failed`` and
+    ``details.verification.state == "pending"`` until its deferred startup history
+    verification finishes. A failed verification carries the admission report
+    instead, and is never pending.
+    """
+    if getattr(error, "code", None) != "realm_admission_failed":
+        return False
+    details = getattr(error, "details", None)
+    verification = details.get("verification") if isinstance(details, Mapping) else None
+    return isinstance(verification, Mapping) and verification.get("state") == "pending"
+
+
+def _register_when_runtime_ready(host: GenericPackHost) -> dict[str, Any]:
+    """Register, waiting while Runtime verifies history after a restart.
+
+    Only the pending refusal is retried, and only until the host is told to stop;
+    any other failure propagates unchanged. There is deliberately no overall cap:
+    Runtime ends the pending state itself (complete, or failed, which is not
+    retried), and exiting early would send the supervisor into its restart
+    backoff and mark the service failed.
+    """
+    polls = 0
+    while True:
+        try:
+            return host.register()
+        except Exception as exc:
+            if not _runtime_verification_pending(exc) or host._shutdown.is_set():
+                raise
+            if polls % _REGISTRATION_PENDING_LOG_EVERY == 0:
+                _LOGGER.warning(
+                    "generic host registration waiting: Runtime history verification in progress "
+                    "(polls=%d)", polls,
+                )
+            polls += 1
+            if host._shutdown.wait(_REGISTRATION_PENDING_POLL_SECONDS):
+                raise
+
+
 def _log_cli_exit_failure(error: BaseException) -> None:
     """Log only the type, plus context explicitly marked safe at a startup site."""
     error_type = type(error).__name__[:96]
@@ -18617,7 +18787,7 @@ def _cli_impl(managed_shutdowns: list[Any]) -> int:
     if args.register or not args.run_task:
         _emit_startup_phase("registration_begin")
         try:
-            registration = host.register() if args.register else {"capabilities": [record.manifest() for record in host.capabilities.values()]}
+            registration = _register_when_runtime_ready(host) if args.register else {"capabilities": [record.manifest() for record in host.capabilities.values()]}
         except Exception as exc:
             _log_cli_exit_failure(exc)
             code = str(getattr(exc, "code", "host_registration_failed"))[:128]

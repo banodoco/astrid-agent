@@ -214,6 +214,56 @@ def _v2_continue(*, settings=None, prompt="Continue the shot."):
     })
 
 
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize("control,value", [
+    ("strength", 0.5), ("strength", 1), ("seed", 0), ("seed", 17),
+])
+def test_plan_continuation_edit_refusal_has_no_internal_route(
+    tmp_path: Path, valid_h3_av_source: Path, control: str, value: object,
+) -> None:
+    from tests.packs.h3_av.test_native_v2_contract import _continuation_refusal_document
+
+    raw, _ = _continuation_refusal_document(control, value)
+    # The public planner rejects modifying edits while deriving its spec,
+    # before the sealed-job compiler can report the authored-control refusal.
+    with pytest.raises(H3RequestError) as caught:
+        plan_request(
+            normalize_request(raw), asset_map={"source": str(valid_h3_av_source)}, out_dir=tmp_path / "plan",
+        )
+    assert str(caught.value) == "Extension cannot contain source regeneration"
+    assert caught.value.code == "h3.spec.unsupported_op"
+    assert caught.value.field == "media.edit"
+    assert caught.value.fix == "Use standalone extension"
+    assert not (tmp_path / "plan" / "plan.json").exists()
+    assert all(name not in str(caught.value).lower() for name in ("native-v2", "lanpaint", "spec-min"))
+
+
+@pytest.mark.ffmpeg
+def test_plan_continuation_turbo_refusal_names_public_fields(
+    tmp_path: Path,
+) -> None:
+    from tests.packs.h3_av.test_native_v2_contract import (
+        _continuation_refusal_document, _silent_continuation_source,
+    )
+
+    source = tmp_path / "silent.mkv"
+    _silent_continuation_source(source)
+    raw, message = _continuation_refusal_document("turbo", False)
+    plan = plan_request(
+        normalize_request(raw), asset_map={"source": str(source)}, out_dir=tmp_path / "plan",
+    )
+    assert plan["runtime_submission"] == "blocked_until_compilation"
+    assert plan["compilation"]["status"] == "blocked"
+    error = plan["compilation"]["error"]
+    assert error["code"] == "h3.plan.compile_unavailable"
+    assert error["message"] == message
+    warnings = [row for row in plan["warnings"] if row["code"] == "h3.plan.compile_unavailable"]
+    assert warnings == [{"code": "h3.plan.compile_unavailable", "message": message}]
+    assert json.loads(Path(plan["plan_path"]).read_text())["compilation"] == plan["compilation"]
+    assert all(name not in json.dumps(plan["compilation"]).lower()
+               for name in ("native-v2", "lanpaint", "spec-min"))
+
+
 def _v2_source_backed(*, mask=None, prompt="Edit the source region."):
     edit_mask = mask or {"full_frame": True}
     return normalize_request({

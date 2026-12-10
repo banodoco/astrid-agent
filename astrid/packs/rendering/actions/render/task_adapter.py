@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, cast
 
 from astrid.core.env_vars import ASTRID_REMOTION_PROJECT_DIR
-from astrid.core.rendering.routing import choose_renderer, remotion_routing_reasons
+from astrid.core.rendering.routing import choose_renderer, remotion_requirements, remotion_routing_reasons
 from astrid.pack_api import load_default_registry
 from astrid.core.execution.executor.runner import ExecutorRunRequest, run_executor
 from astrid.pack_api import require_runtime_materialized_file
@@ -34,12 +34,9 @@ _LOG = logging.getLogger(__name__)
 
 PACK_ID = "rendering.render"
 FAMILY = "render_export"
-# The paired/local worker owns backend selection.  Ordinary media timelines
-# use the canonical FFmpeg renderer; timelines the FFmpeg backend's structural
-# check rejects (see ``remotion_routing_reasons``) require the server-owned
-# Remotion runtime: for element clips only (FFmpeg's element pass), else for
-# the whole timeline (``choose_renderer``).  This is fixed policy, never a
-# task/browser parameter.
+# The worker owns backend selection. FFmpeg assembles admitted clip renderers;
+# only browser-backed windows or a whole-film Remotion fallback need the
+# server-owned capture runtime. This is fixed policy, never a task parameter.
 FFMPEG_SELECTOR = "rendering.ffmpeg"
 REMOTION_SELECTOR = "rendering.remotion"
 DEFAULT_OUTPUT_NAME = "render.mp4"
@@ -333,9 +330,21 @@ class RenderExportTaskAdapter:
         context = context or RenderExportExecutionContext.bounded()
         context.report("admit", 0)
         project_slug, config, registry, params = _decode_spec(task)
+        from astrid.core.rendering.output_policy import timeline_is_alpha_stamped
+
+        if timeline_is_alpha_stamped(config):
+            raise RenderExportRefused(
+                "App export supports MP4 only; this timeline requests alpha output. "
+                "Render it with the CLI to a .mov file (ProRes 4444 with PCM), "
+                "or remove metadata.astrid_layer.alpha for an opaque MP4."
+            )
         from astrid.core.rendering.remotion_runtime import remotion_runtime_status
 
-        remotion_reasons = remotion_routing_reasons(config)
+        try:
+            selector, _selector_reason = choose_renderer(config, remotion_ok=True)
+            remotion_reasons = remotion_requirements(config, selector)
+        except ValueError as exc:
+            raise RenderExportRefused(str(exc)) from exc
         requires_remotion = bool(remotion_reasons)
         if requires_remotion:
             _LOG.info("Remotion runtime needed because: %s", remotion_reasons[0])
@@ -445,11 +454,6 @@ class RenderExportTaskAdapter:
             output_path = staging_dir / output_name
             # Element-only refusals stay on FFmpeg, which renders just those
             # clips with the Remotion runtime configured below.
-            selector = (
-                choose_renderer(config, remotion_ok=True)[0]
-                if requires_remotion
-                else FFMPEG_SELECTOR
-            )
             renderer_inputs: dict[str, Any] = {
                 "timeline": str(owned_timeline_path),
                 # The canonical executor manifest requires the immutable
@@ -620,6 +624,227 @@ __all__ = [
 ]
 
 
+
+CLIP_CHECK_CAPABILITY = "rendering.clip_check"
+CLIP_COPY_CAPABILITY = "rendering.clip_copy"
+CLIP_OUTPUTS = {"clip_copy": "clip.webm", "contact_sheet": "contact-sheet.png"}
+_NATIVE_CLIP_GUIDANCE = (
+    "Native clips do not have a renderer-owned copy; use "
+    "astrid timelines show --clip or astrid timelines render --range."
+)
+
+
+def select_clip(config: Mapping[str, Any], clip_id: str) -> Mapping[str, Any]:
+    """Select one exact occurrence, never the first of ambiguous ids."""
+    matches = [
+        clip for clip in config.get("clips", [])
+        if isinstance(clip, Mapping) and clip.get("id") == clip_id
+    ]
+    if len(matches) != 1:
+        raise RenderExportRefused(f"Expected one clip with id {clip_id!r}, found {len(matches)}")
+    clip = matches[0]
+    if clip.get("clipType") in {"media", "video", "image", "audio", "text", "shot", None}:
+        raise RenderExportRefused(_NATIVE_CLIP_GUIDANCE)
+    return clip
+
+
+def _isolated_clip(config: Mapping[str, Any], clip: Mapping[str, Any]):
+    """Give the pack a source-frame clock; cut the timeline interval afterwards."""
+    import copy
+    import math
+    from astrid.core.timeline.duration import clip_start_frame, clip_end_frame
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.support import _canvas
+
+    width, height, fps = _canvas(config)
+    frames = clip_end_frame(clip, fps) - clip_start_frame(clip, fps)
+    start = clip.get("from", 0) or 0
+    if isinstance(start, bool) or not isinstance(start, (int, float)) or not math.isfinite(start) or start < 0:
+        raise RenderExportRefused("Clip source trim must be finite and nonnegative")
+    offset = math.floor(start * fps + 0.5)
+    speed = float(clip.get("speed") or 1)
+    source_frames = offset + max(1, math.ceil(frames * speed))
+    isolated = copy.deepcopy(dict(config))
+    selected = copy.deepcopy(dict(clip))
+    selected.update(at=0, hold=source_frames / fps, speed=1)
+    selected.pop("from", None)
+    selected.pop("to", None)
+    isolated["clips"] = [selected]
+    isolated["tracks"] = [
+        track for track in isolated.get("tracks", [])
+        if isinstance(track, Mapping) and track.get("id") == clip.get("track")
+    ]
+    if len(isolated["tracks"]) != 1:
+        raise RenderExportRefused("Clip must belong to exactly one timeline track")
+    return isolated, width, height, fps, offset, speed, frames
+
+
+def _clip_identity(binding: Mapping[str, Any], clip_id: str, prepared: Any) -> str:
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
+
+    # The ref hashes the original, unmaterialized resolved config and registry.
+    # Neither machine-local paths nor an earlier film export enter this key.
+    data = {
+        "contract": "astrid.clip-copy.v1",
+        "snapshot": binding["ref"]["digest"],
+        "timeline": binding["ref"]["timeline_id"],
+        "revision": binding["ref"]["revision_id"],
+        "clip": clip_id,
+        "renderer": python_adapter.renderer_digest(),
+        "checked_sources": prepared.identity,
+    }
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _clip_ffmpeg(prepared: Any, workspace: Path, *args: str) -> None:
+    import subprocess
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
+
+    code, _, stderr = python_adapter._communicate_owned(
+        [prepared.ffmpeg, "-nostdin", "-y", "-v", "error", *args],
+        cwd=str(workspace), payload=b"", timeout=python_adapter.timeout_seconds(),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    if code:
+        raise RenderExportRefused("Clip encoding failed: " + (stderr or b"").decode(errors="replace")[-2000:])
+
+
+def _encode_clip_copy(prepared: Any, source: Path, out: Path, workspace: Path,
+                      *, fps: int, offset: int, speed: float, frames: int) -> None:
+    from PIL import Image
+
+    # Decode the intermediate's alpha and encode with libvpx; the native VP9
+    # decoder does not expose the alpha plane, so use libvpx for stills too.
+    video = out / CLIP_OUTPUTS["clip_copy"]
+    _clip_ffmpeg(
+        prepared, workspace, "-i", str(source), "-an",
+        "-vf", f"trim=start_frame={offset},setpts=(PTS-STARTPTS)/{speed:g},"
+               f"fps={fps},tpad=stop_mode=clone:stop_duration=1",
+        "-frames:v", str(frames), "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
+        "-auto-alt-ref", "0", "-b:v", "0", "-crf", "18", str(video),
+    )
+    stills = []
+    for index, frame in enumerate((0, frames // 2, frames - 1)):
+        target = workspace / f"still-{index}.png"
+        _clip_ffmpeg(
+            prepared, workspace, "-c:v", "libvpx-vp9", "-i", str(video),
+            "-vf", f"select=eq(n\\,{frame})", "-frames:v", "1",
+            "-threads", "1", str(target),
+        )
+        with Image.open(target) as still:
+            stills.append(still.convert("RGBA"))
+    width, height = stills[0].size
+    sheet = Image.new("RGBA", (width * 3, height))
+    for index, still in enumerate(stills):
+        if still.size != (width, height):
+            raise RenderExportRefused("Clip still dimensions differ")
+        sheet.paste(still, (index * width, 0))
+    sheet.save(out / CLIP_OUTPUTS["contact_sheet"])
+
+
+def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, out: Path,
+                      mode: str, expected_identity: str | None = None) -> str:
+    """A managed check or render, consuming only the host's verified revision."""
+    from datetime import datetime, timezone
+    from astrid.core.rendering.contracts import RenderRequest, SCHEMA_VERSION
+    from astrid.core.rendering.verified_source import inherited_source
+    from astrid.core.rendering.project_elements import selections, stage_project_elements
+    from astrid.pack_api import build_manifest, write_manifest
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import elements, python_adapter
+
+    source = inherited_source(timeline, assets_registry)
+    if source is None:
+        raise RenderExportRefused("Clip rendering requires a Runtime-admitted frozen timeline revision")
+    binding = source.read()
+    if binding["ref"].get("source_kind") != "revision":
+        raise RenderExportRefused("Clip rendering requires a saved timeline revision")
+    config = json.loads(timeline.read_text(encoding="utf-8"))
+    assets = json.loads(assets_registry.read_text(encoding="utf-8"))
+    clip = select_clip(config, clip_id)
+    isolated, _, _, fps, offset, speed, frames = _isolated_clip(config, clip)
+    out = out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".clip-render-", dir=out.parent) as scratch:
+        workspace = Path(scratch)
+        registry = None
+        if selections(config):
+            registry, _ = stage_project_elements(config, workspace / "project-elements")
+        lookup = elements._ElementLookup(None, registry=registry)
+        definition, _ = lookup.find(clip)
+        # Registry discovery names the original pack; a portable host capture
+        # binds execution to its verified relocated copy. Resolve the same
+        # relative element path inside that exact selected root.
+        from dataclasses import replace
+        from astrid.core.element.schema import element_pack_root
+
+        owner_root = element_pack_root(Path(definition.root))
+        selected = json.loads(os.environ.get("ASTRID_SELECTED_PACK_MAP", "{}"))
+        relocations = json.loads(os.environ.get("ASTRID_VERIFIED_PACK_RELOCATIONS", "{}"))
+        owner = clip.get("elementRef", {}).get("packId")
+        selection = selected.get(owner)
+        if owner_root is None or not isinstance(selection, Mapping):
+            raise RenderExportRefused("Clip renderer owner is not in the host-selected pack map")
+        owner_root = owner_root.resolve()
+        selected_root = Path(selection["root"]).resolve()
+        if owner_root != selected_root:
+            relocation = relocations.get(owner, {})
+            if relocation.get("original_root") != str(owner_root) or relocation.get("root") != str(selected_root):
+                raise RenderExportRefused("Clip renderer root differs from host capture")
+            definition = replace(definition, root=selected_root / Path(definition.root).resolve().relative_to(owner_root))
+        if lookup.renderers.renderer_for(clip, definition).runner != "pack":
+            raise RenderExportRefused(_NATIVE_CLIP_GUIDANCE)
+        with python_adapter.prepare_window(
+            isolated, elements=[definition], assets=assets, assets_dir=assets_registry.parent,
+        ) as prepared:
+            identity = _clip_identity(binding, clip_id, prepared)
+            if mode == "check":
+                _write_json(out / "clip-identity.json", {"identity": identity})
+                capability = CLIP_CHECK_CAPABILITY
+                outputs = [{"name": "clip_identity", "path": "clip-identity.json",
+                            "type": "file", "artifact_type": "metadata/provenance",
+                            "role": "result", "is_primary": True}]
+            elif mode == "render":
+                if identity != expected_identity:
+                    raise RenderExportRefused("Clip renderer identity changed after check; retry the request")
+                prepared.verify()
+                request = RenderRequest(SCHEMA_VERSION, str(timeline), "clip.webm",
+                                        assets_registry_path=str(assets_registry))
+                with _scoped_env("ASTRID_RENDER_INHERIT_PROCESS_GROUP", "1"):
+                    intermediate = python_adapter.render_window(
+                        request, isolated, workspace=workspace, config={},
+                        elements=[definition], prepared=prepared,
+                    )
+                    _encode_clip_copy(prepared, intermediate, out, workspace, fps=fps,
+                                      offset=offset, speed=speed, frames=frames)
+                prepared.verify()
+                capability = CLIP_COPY_CAPABILITY
+                outputs = [
+                    {"name": name, "path": filename, "type": "file",
+                     "artifact_type": "clip/visual" if name == "clip_copy" else "image",
+                     "role": "result", "is_primary": name == "clip_copy"}
+                    for name, filename in CLIP_OUTPUTS.items()
+                ]
+            else:
+                raise RenderExportRefused("Unknown clip task mode")
+    manifest = build_manifest(kind=capability, inputs={"clip": clip_id, "identity": identity},
+                              outputs=outputs, created=datetime.now(timezone.utc).isoformat())
+    write_manifest(out / "manifest.json", manifest)
+    return identity
+
+
+def _clip_task_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="astrid-clip-task")
+    parser.add_argument("--clip-mode", choices=("check", "render"), required=True)
+    parser.add_argument("--timeline", type=Path, required=True)
+    parser.add_argument("--assets", type=Path, required=True)
+    parser.add_argument("--clip", required=True)
+    parser.add_argument("--expected-identity")
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args(argv)
+    execute_clip_task(timeline=args.timeline, assets_registry=args.assets, clip_id=args.clip,
+                      out=args.out, mode=args.clip_mode, expected_identity=args.expected_identity)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Narrow child-process entrypoint used by transport workers.
 
@@ -627,6 +852,11 @@ def main(argv: list[str] | None = None) -> int:
     frozen task JSON into files under the caller-provided staging directory.
     It never accepts renderer selection or a project checkout path.
     """
+    import sys
+
+    actual = list(sys.argv[1:] if argv is None else argv)
+    if "--clip-mode" in actual:
+        return _clip_task_main(actual)
     parser = argparse.ArgumentParser(prog="astrid-render-export-child")
     parser.add_argument("--task-json", type=Path, required=True)
     parser.add_argument("--staging-dir", type=Path, required=True)

@@ -1,12 +1,9 @@
-"""Python element adapter: render a window of ``runtime.adapter: python`` element clips.
+"""Shared pack clip renderer contract and the built-in Python adapter.
 
-Contract v1 (shared with the pack's elements).  For every clip the pack's
-entry runs in its own subprocess (``python -I``, the pack root importable,
-cwd a temporary directory, a JSON job on stdin) and writes raw RGBA frames
-to stdout.  The host reads the frames, alpha-composites clips that overlap in
-time, and pipes the window into FFmpeg, which writes the same ProRes 4444
-(``yuva444p10le``) ``.mov`` the Remotion element pass produces, so the
-element-window cache and the compositor treat both identically.
+One isolated child runs a renderer for one clip. Qualified pack renderers
+implement render(job) and optional check(); the existing Python sequence/frame
+API is bridged to the same job and RGBA stream. The window compositor consumes
+that stream without knowing whether the pack streamed frames or wrote files.
 """
 
 from __future__ import annotations
@@ -19,18 +16,30 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
+import time
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Callable, Iterator
 
 from astrid.core.element.schema import ElementDefinition, element_pack_root, python_entry_path
+from astrid.core.execution.process_group import (
+    observe_tree, popen_owned_process, terminate_group, terminate_tree, verify_tree_absent,
+)
+from astrid.core.pack.identity import pack_digest
+from astrid.core.pack.imports import (
+    RendererSource, admit_renderer_source, capture_renderer_source, verify_renderer_source,
+    _require_digest_covered_path,
+)
+from astrid.core.pack.loader import load_pack_manifest
+from astrid.core.pack.validate import read_clip_renderer
 from astrid.core.rendering.contracts import RenderRequest
 from astrid.core.timeline.duration import clip_end_frame, clip_start_frame
-from astrid.packs.rendering.rendering.renderers.ffmpeg.support import _canvas
+from astrid.packs.rendering.rendering.renderers.ffmpeg.support import _canvas, pack_renderer_clip_reasons
 
 ADAPTER_ID = "python"
-CONTRACT_VERSION = "1"
+CONTRACT_VERSION = "2"
 TIMEOUT_ENV = "ASTRID_PYTHON_ADAPTER_TIMEOUT"
 DEFAULT_TIMEOUT_SECONDS = 600.0
 _HOST_PARAM_KEYS = ("__astridAssets", "__astridMedia")
@@ -60,7 +69,7 @@ def timeout_seconds() -> float:
             value = float(raw)
         except ValueError:
             raise PythonAdapterError(f"{TIMEOUT_ENV} must be a number of seconds, got {raw!r}") from None
-        if value > 0:
+        if math.isfinite(value) and value > 0:
             return value
         raise PythonAdapterError(f"{TIMEOUT_ENV} must be positive, got {raw!r}")
     return DEFAULT_TIMEOUT_SECONDS
@@ -80,11 +89,12 @@ def renderer_digest() -> str:
 
 
 def python_source_digest(element: ElementDefinition) -> str:
-    """Digest of everything that can change a Python element's frames.
+    """Digest of the admitted source and runtime inputs for a Python element.
 
-    The element's own directory (its ``assets:``), every ``.py`` file of its
-    pack (the entry and anything it imports) and the ``sourceClosureSha256``
-    its manifest declares.
+    The verified pack-tree-v1 identity covers all digest-covered regular
+    files, including non-asset ``.py``, ``.mjs``, ``.js`` and ``.json`` code.
+    Retain the element-directory and Python-source hashes, declared closure
+    string and runtime block as well; the closure string is not verification.
     """
 
     import hashlib
@@ -93,7 +103,15 @@ def python_source_digest(element: ElementDefinition) -> str:
 
     root = Path(element.root).resolve()
     pack_root = element_pack_root(root)
-    parts = [element_pass._tree_digest(root)]
+    if pack_root is None:
+        raise PythonAdapterError(f"element {element.id!r} is not inside a pack")
+    try:
+        # Even a cached Python window must not let an inspect-only pack run
+        # through the built-in adapter's identity.
+        source = admit_renderer_source(pack_root)
+    except (OSError, ValueError) as exc:
+        raise PythonAdapterError(f"Python element {element.id!r}: {exc}") from exc
+    parts = [source.source_digest, element_pass._tree_digest(root)]
     if pack_root is not None:
         parts.append(element_pass._tree_digest(pack_root.resolve(), suffixes=frozenset({".py"})))
     parts.append(_declared_closure(root) or "")
@@ -230,6 +248,267 @@ def _tail(path: Path) -> str:
     return text[-_STDERR_TAIL:]
 
 
+def _renderer_entry(element: ElementDefinition, pack_root: Path) -> tuple[str, str, str, float | None]:
+    """Resolve the authored contract from admitted bytes, without importing code."""
+    adapter = element.runtime.get("adapter")
+    if adapter == ADAPTER_ID:
+        entry = python_entry_path(element)
+        _require_digest_covered_path(entry, pack_root)
+        return (entry.relative_to(pack_root).as_posix(), str(element.runtime["function"]),
+                str(element.runtime.get("mode", "sequence")), None)
+    if not isinstance(adapter, str) or "." not in adapter:
+        raise ValueError(f"unknown clip renderer {adapter!r}")
+    owner, name = adapter.split(".", 1)
+    pack = load_pack_manifest(pack_root / "pack.yaml")
+    if owner != pack.id or name not in pack.rendering:
+        raise ValueError(f"clip renderer {adapter!r} is not declared by owning pack {pack.id!r}")
+    spec = read_clip_renderer(pack_root, owner, name, pack.rendering[name])
+    return spec.entry, "render", "job", spec.timeout_seconds
+
+
+def _owned_process(argv: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+    # The outer host's cancellation custody includes inherited render children.
+    # Direct callers own a fresh group; neither path signals the containing group.
+    return popen_owned_process(
+        argv, start_new_session=os.environ.get("ASTRID_RENDER_INHERIT_PROCESS_GROUP") != "1",
+        **kwargs,
+    )
+
+
+def _stop_owned(proc: subprocess.Popen[bytes]) -> None:
+    terminate_tree(proc, grace_seconds=0.2)
+    if hasattr(proc, "_astrid_process_group_id"):
+        terminate_group(proc, grace_seconds=0.2)
+    verify_tree_absent(proc)
+
+
+def _fixed_child_environment(ffmpeg: str) -> dict[str, str]:
+    """Tool locations and fixed locale, with no ambient renderer configuration.
+
+    The child imports captured pack code and installed Python dependencies.
+    Keep ffprobe and renderer tool subprocesses available,
+    without inheriting the caller's PATH, home, secrets or task settings.
+    """
+    paths = [str(Path(sys.executable).absolute().parent), str(Path(ffmpeg).absolute().parent)]
+    paths.extend(part for part in os.defpath.split(os.pathsep) if Path(part).is_absolute())
+    environment = {
+        "PATH": os.pathsep.join(dict.fromkeys(paths)),
+        "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "TZ": "UTC",
+    }
+    # Required OS launch context is captured and keyed too. Process-custody
+    # registration remains owned by popen_owned_process, not by the renderer.
+    required = (("SYSTEMROOT", "SystemRoot") if sys.platform == "win32" else
+                ("__CF_USER_TEXT_ENCODING",) if sys.platform == "darwin" else ())
+    environment.update({key: os.environ[key] for key in required if key in os.environ})
+    return environment
+
+
+def _communicate_owned(
+    argv: list[str], *, cwd: str, payload: bytes, timeout: float,
+    stdout: Any, stderr: Any, environment: Mapping[str, str],
+    progress: Callable[[], None] | None = None,
+) -> tuple[int, bytes | None, bytes | None]:
+    """A bounded launch, including cleanup of descendants on every exit path."""
+    proc = _owned_process(
+        argv, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr, cwd=cwd,
+        env=dict(environment),
+    )
+    deadline = time.monotonic() + timeout
+    first = True
+    try:
+        while True:
+            observe_tree(proc)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            try:
+                out, err = proc.communicate(input=payload if first else None,
+                                            timeout=min(0.1, remaining))
+                if progress is not None:
+                    progress()
+                return proc.returncode, out, err
+            except subprocess.TimeoutExpired:
+                first = False
+                if progress is not None:
+                    progress()
+    finally:
+        _stop_owned(proc)
+
+
+def _preflight(
+    job: Mapping[str, Any], *, timeout: float, who: str, environment: Mapping[str, str],
+) -> str | None:
+    """Run optional check() in the same child protocol, before any render."""
+    try:
+        code, stdout, stderr = _communicate_owned(
+            [sys.executable, "-I", str(_CHILD)],
+            payload=json.dumps({**job, "operation": "check"}).encode("utf-8"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=job["scratch"],
+            timeout=timeout, environment=environment,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise PythonAdapterError(f"{who} check timed out after {timeout:g}s") from exc
+    if code:
+        reason = (stderr or b"").decode("utf-8", errors="replace").strip()
+        raise PythonAdapterError(f"{who} check failed: {reason[-_STDERR_TAIL:]}")
+    try:
+        version = json.loads(stdout or b"")
+    except ValueError as exc:
+        raise PythonAdapterError(f"{who} check returned invalid version evidence") from exc
+    if version is not None and (not isinstance(version, str) or not version.strip()):
+        raise PythonAdapterError(f"{who} check must return a non-blank version string")
+    return version
+
+
+@dataclass
+class PreparedWindow:
+    """Captured, preflighted inputs used both for the cache identity and launch."""
+
+    private: Path
+    jobs: list[dict[str, Any]]
+    sources: list[RendererSource]
+    limits: list[float]
+    labels: list[str]
+    spans: list[tuple[int, int]]
+    width: int
+    height: int
+    fps: int
+    ffmpeg: str
+    versions: list[str | None]
+    environment: dict[str, str]
+
+    @property
+    def identity(self) -> dict[str, Any]:
+        return {
+            "sources": [(source.source_digest, version)
+                        for source, version in zip(self.sources, self.versions)],
+            "environment": dict(self.environment),
+        }
+
+    def verify(self, index: int | None = None) -> None:
+        for i in range(len(self.jobs)) if index is None else (index,):
+            try:
+                verify_renderer_source(self.sources[i])
+                if pack_digest(self.jobs[i]["pack_root"]) != self.sources[i].source_digest:
+                    raise ValueError("admitted renderer capture digest changed")
+            except (OSError, ValueError) as exc:
+                raise PythonAdapterError(f"{self.labels[i]}: {exc}") from exc
+
+
+@contextmanager
+def prepare_window(
+    sub_timeline: Mapping[str, Any],
+    *,
+    elements: Sequence[ElementDefinition],
+    assets: Mapping[str, Any] | None = None,
+    assets_dir: Path | None = None,
+    timeout: float | None = None,
+    admissions: Sequence[RendererSource] | None = None,
+) -> Iterator[PreparedWindow]:
+    """Admit and capture every clip once, then run all checks before rendering.
+
+    A cache hit still checks the exact admitted digest and external version.
+    The same captured bytes and checked versions are retained until launch.
+    """
+    clips = [clip for clip in sub_timeline.get("clips", []) if isinstance(clip, Mapping)]
+    if not clips or len(clips) != len(elements):
+        raise PythonAdapterError("Python adapter needs one resolved element per clip")
+    if admissions is not None and len(admissions) != len(elements):
+        raise PythonAdapterError("renderer needs one admitted source per clip")
+    for clip in clips:
+        problems = pack_renderer_clip_reasons(clip)
+        if problems:
+            raise PythonAdapterError("; ".join(problems))
+    width, height, fps = _canvas(sub_timeline)
+    spans = [(clip_start_frame(clip, fps), clip_end_frame(clip, fps)) for clip in clips]
+    default_limit = timeout if timeout is not None else timeout_seconds()
+    if not math.isfinite(default_limit) or default_limit <= 0:
+        raise PythonAdapterError("renderer timeout must be positive and finite")
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise PythonAdapterError("ffmpeg is required to encode Python element windows")
+    environment = _fixed_child_environment(ffmpeg)
+
+    sources: list[RendererSource] = []
+    jobs: list[dict[str, Any]] = []
+    limits: list[float] = []
+    labels = []
+    for element, clip in zip(elements, clips):
+        adapter = element.runtime.get("adapter")
+        label = "Python element" if adapter == ADAPTER_ID else f"Renderer {adapter!r} element"
+        labels.append(f"{label} {element.id!r} (clip {clip.get('id')!r})")
+    for index, element in enumerate(elements):
+        root = element_pack_root(Path(element.root))
+        if root is None:
+            raise PythonAdapterError(f"{labels[index]} is not inside a pack")
+        try:
+            root = root.resolve(strict=True)
+            source = admissions[index] if admissions is not None else admit_renderer_source(root)
+            if source.root != root:
+                raise ValueError("renderer source differs from the element owner")
+            verify_renderer_source(source)
+        except (OSError, ValueError) as exc:
+            raise PythonAdapterError(f"{labels[index]}: {exc}") from exc
+        sources.append(source)
+
+    with tempfile.TemporaryDirectory(prefix="astrid-python-element-") as cwd:
+        private = Path(cwd)
+        captures = {}
+        for index, (clip, element, (start, end), source) in enumerate(zip(clips, elements, spans, sources)):
+            try:
+                key = (source.root, source.source_digest)
+                if key not in captures:
+                    capture_dir = private / f"source-{len(captures)}"
+                    capture_dir.mkdir()
+                    captures[key] = capture_renderer_source(source, capture_dir / source.pack_id)
+                captured = captures[key]
+                definition = replace(element, root=captured / Path(element.root).resolve().relative_to(source.root))
+                entry, function, mode, declared_timeout = _renderer_entry(definition, captured)
+                scratch = private / f"clip-{index}"
+                scratch.mkdir()
+                jobs.append({
+                    "pack_root": str(captured),
+                    "entry": entry, "function": function, "mode": mode,
+                    "params": _clean_params(clip),
+                    "width": width, "height": height, "fps": fps, "frames": end - start,
+                    "assets": stage_element_assets(definition),
+                    "media": resolve_media_bindings(clip, assets, registry_dir=assets_dir),
+                    "scratch": str(scratch), "ffmpeg": ffmpeg,
+                })
+                json.dumps(jobs[-1])
+                limits.append(timeout if timeout is not None else
+                              declared_timeout if declared_timeout is not None else default_limit)
+            except (OSError, ValueError) as exc:
+                raise PythonAdapterError(f"{labels[index]}: {exc}") from exc
+        prepared = PreparedWindow(private, jobs, sources, limits, labels, spans,
+                                  width, height, fps, ffmpeg, [], environment)
+        for index, job in enumerate(jobs):
+            prepared.verify(index)
+            prepared.versions.append(_preflight(
+                job, timeout=limits[index], who=labels[index], environment=prepared.environment,
+            ))
+        prepared.verify()
+        yield prepared
+
+
+def _publish_progress(done: int, total: int) -> None:
+    raw = os.environ.get("ASTRID_PROGRESS_PATH")
+    if not raw or total <= 0:
+        return
+    path = Path(raw)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.pack-renderer.tmp")
+    try:
+        temporary.write_text(json.dumps({
+            "phase": f"rendered {done}/{total} frames",
+            "percent": 10 + 75 * done // total,
+            "current": done, "total": total,
+        }), encoding="utf-8")
+        os.replace(temporary, path)
+    except OSError:
+        # The host heartbeat consumes advisory progress, never render custody.
+        pass
+
+
 def render_window(
     request: RenderRequest,
     sub_timeline: Mapping[str, Any],
@@ -240,134 +519,113 @@ def render_window(
     assets: Mapping[str, Any] | None = None,
     assets_dir: Path | None = None,
     timeout: float | None = None,
+    admissions: Sequence[RendererSource] | None = None,
+    prepared: PreparedWindow | None = None,
 ) -> Path:
-    """Render one window's clips with their Python entries; return its ProRes 4444 file."""
-
+    """Render a same-renderer window, returning an exact ProRes 4444 intermediate."""
     del request, config
-    clips = [clip for clip in sub_timeline.get("clips", []) if isinstance(clip, Mapping)]
-    if len(clips) != len(elements):
-        raise PythonAdapterError("Python adapter needs one resolved element per clip")
-    width, height, fps = _canvas(sub_timeline)
-    frame_size = width * height * 4
-    spans = [(clip_start_frame(clip, fps), clip_end_frame(clip, fps)) for clip in clips]
-    total = max(end for _, end in spans)
-    limit = timeout if timeout is not None else timeout_seconds()
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg is None:
-        raise PythonAdapterError("ffmpeg is required to encode Python element windows")
+    if prepared is not None:
+        return _render_prepared(prepared, workspace)
+    with prepare_window(sub_timeline, elements=elements, assets=assets, assets_dir=assets_dir,
+                        timeout=timeout, admissions=admissions) as prepared:
+        return _render_prepared(prepared, workspace)
 
+
+def _render_prepared(prepared: PreparedWindow, workspace: Path) -> Path:
+    width, height, fps = prepared.width, prepared.height, prepared.fps
+    frame_size = width * height * 4
+    total_frames = sum(job["frames"] for job in prepared.jobs)
+    completed = 0
     workspace.mkdir(parents=True, exist_ok=True)
     output = workspace / "element-window.mov"
-    jobs = []
-    for clip, element, (start, end) in zip(clips, elements, spans):
-        pack_root = element_pack_root(Path(element.root))
-        if pack_root is None:
-            raise PythonAdapterError(f"element {element.id!r} (clip {clip.get('id')!r}) is not inside a pack")
-        entry = python_entry_path(element).relative_to(pack_root.resolve()).as_posix()
-        jobs.append({
-            "pack_root": str(pack_root.resolve()),
-            "entry": entry,
-            "function": str(element.runtime["function"]),
-            "mode": str(element.runtime.get("mode", "sequence")),
-            "params": _clean_params(clip),
-            "width": width, "height": height, "fps": fps, "frames": end - start,
-            "assets": stage_element_assets(element),
-            "media": resolve_media_bindings(clip, assets, registry_dir=assets_dir),
-        })
-        json.dumps(jobs[-1])  # fail early, naming nothing opaque
+    output.unlink(missing_ok=True)
+    raw_paths = []
+    _publish_progress(0, total_frames)
+    # Spool each clip independently: a slow renderer cannot consume the time
+    # allowance of another clip while its pipe is blocked by compositing.
+    # Progress is derived from bytes actually delivered or PNG files written.
+    for index, job in enumerate(prepared.jobs):
+        prepared.verify(index)
+        raw = prepared.private / f"clip-{index}.rgba"
+        raw_paths.append(raw)
+        log = workspace / f"element-{index}.stderr.txt"
+        limit = prepared.limits[index]
+        who = prepared.labels[index]
+        last = 0
 
-    procs: list[subprocess.Popen[bytes]] = []
-    stderr_files: list[Path] = []
-    state = {"timed_out": False}
-    encoder: subprocess.Popen[bytes] | None = None
+        def progress() -> None:
+            nonlocal last
+            streamed = raw.stat().st_size // frame_size
+            counted = sum(1 for path in Path(job["scratch"]).glob("frame_*.png")
+                          if path.is_file() and not path.is_symlink())
+            done = min(job["frames"], max(streamed, counted))
+            if done > last:
+                last = done
+                _publish_progress(completed + done, total_frames)
 
-    def kill_all() -> None:
-        state["timed_out"] = True
-        for proc in [*procs, *([encoder] if encoder else [])]:
-            if proc.poll() is None:
-                proc.kill()
-
-    def who(index: int) -> str:
-        return f"Python element {elements[index].id!r} (clip {clips[index].get('id')!r})"
-
-    with tempfile.TemporaryDirectory(prefix="astrid-python-element-") as cwd:
-        timer = threading.Timer(limit, kill_all)
-        timer.daemon = True
-        encoder_log = workspace / "ffmpeg.stderr.txt"
         try:
-            for index, job in enumerate(jobs):
-                log = workspace / f"element-{index}.stderr.txt"
-                stderr_files.append(log)
-                with log.open("wb") as stderr:
-                    proc = subprocess.Popen(
-                        [sys.executable, "-I", str(_CHILD)], stdin=subprocess.PIPE,
-                        stdout=subprocess.PIPE, stderr=stderr, cwd=cwd,
-                    )
-                procs.append(proc)
-                assert proc.stdin is not None
-                proc.stdin.write(json.dumps(job).encode("utf-8"))
-                proc.stdin.close()
-            with encoder_log.open("wb") as encoder_stderr:
-                encoder = subprocess.Popen(
-                    [ffmpeg, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba",
-                     "-s", f"{width}x{height}", "-r", f"{fps:g}", "-i", "pipe:0", "-an",
-                     "-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le",
-                     str(output)],
-                    stdin=subprocess.PIPE, stderr=encoder_stderr,
+            with raw.open("wb") as stream, log.open("wb") as stderr:
+                code, _, _ = _communicate_owned(
+                    [sys.executable, "-I", str(_CHILD)],
+                    payload=json.dumps({**job, "operation": "render"}).encode("utf-8"),
+                    stdout=stream, stderr=stderr, cwd=job["scratch"],
+                    timeout=limit, environment=prepared.environment, progress=progress,
                 )
-            timer.start()
+        except subprocess.TimeoutExpired as exc:
+            raise PythonAdapterError(_failure(who, True, limit, None, _tail(log), "timed out")) from exc
+        size = raw.stat().st_size
+        expected = job["frames"] * frame_size
+        if code != 0 or size != expected:
+            what = (f"produced more frames than requested" if size > expected else
+                    f"stopped after {size // frame_size} of {job['frames']} frames")
+            raise PythonAdapterError(_failure(who, False, limit, code, _tail(log), what))
+        completed += job["frames"]
+        _publish_progress(completed, total_frames)
+
+    encoder_log = workspace / "ffmpeg.stderr.txt"
+    with ExitStack() as stack:
+        streams = [stack.enter_context(raw.open("rb")) for raw in raw_paths]
+        encoder_stderr = stack.enter_context(encoder_log.open("wb"))
+        encoder = _owned_process(
+            [prepared.ffmpeg, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba",
+             "-s", f"{width}x{height}", "-r", f"{fps:g}", "-i", "pipe:0", "-an",
+             "-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le", str(output)],
+            stdin=subprocess.PIPE, stderr=encoder_stderr, env=dict(prepared.environment),
+        )
+        try:
             assert encoder.stdin is not None
             blank = bytes(frame_size)
-            for position in range(total):
-                layers: list[bytes] = []
-                for index, (start, end) in enumerate(spans):
-                    if start <= position < end:
-                        stdout = procs[index].stdout
-                        assert stdout is not None
-                        data = _read_exact(stdout, frame_size)
-                        if len(data) != frame_size:
-                            procs[index].wait()
-                            raise PythonAdapterError(_failure(
-                                who(index), state["timed_out"], limit, procs[index].returncode,
-                                _tail(stderr_files[index]),
-                                f"stopped after {position - start} of {end - start} frames",
-                            ))
-                        layers.append(data)
+            for position in range(max(end for _, end in prepared.spans)):
+                layers = [_read_exact(stream, frame_size)
+                          for stream, (start, end) in zip(streams, prepared.spans)
+                          if start <= position < end]
+                if any(len(layer) != frame_size for layer in layers):
+                    raise PythonAdapterError("verified clip frame spool ended prematurely")
                 try:
                     encoder.stdin.write(_composite(layers, width, height) if len(layers) > 1
                                         else (layers[0] if layers else blank))
                 except BrokenPipeError:
                     break
-            for index, proc in enumerate(procs):
-                assert proc.stdout is not None
-                extra = proc.stdout.read(1)
-                code = proc.wait()
-                if extra or code != 0:
-                    raise PythonAdapterError(_failure(
-                        who(index), state["timed_out"], limit, code, _tail(stderr_files[index]),
-                        "produced more frames than requested" if extra else "exited with an error",
-                    ))
-            encoder.stdin.close()
+            try:
+                encoder.stdin.close()
+            except BrokenPipeError:
+                pass
             code = encoder.wait()
-            if state["timed_out"]:
-                raise PythonAdapterError(f"Python element window timed out after {limit:g}s")
             if code != 0 or not output.is_file():
                 raise PythonAdapterError(
                     f"ffmpeg failed to encode the Python element window for "
-                    f"{', '.join(who(i) for i in range(len(clips)))}: {_tail(encoder_log)}"
+                    f"{', '.join(prepared.labels)} (exit code {code}): {_tail(encoder_log)}"
                 )
+        except BaseException:
+            output.unlink(missing_ok=True)
+            raise
         finally:
-            timer.cancel()
-            for proc in [*procs, *([encoder] if encoder else [])]:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
-                for stream in (proc.stdout, proc.stdin):
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except OSError:
-                            pass
+            _stop_owned(encoder)
+            if encoder.stdin is not None and not encoder.stdin.closed:
+                try:
+                    encoder.stdin.close()
+                except OSError:
+                    pass
     return output
 
 
@@ -390,8 +648,11 @@ def _composite(layers: Sequence[bytes], width: int, height: int) -> bytes:
 __all__ = [
     "ADAPTER_ID",
     "CONTRACT_VERSION",
+    "RendererSource",
+    "admit_renderer_source",
     "PythonAdapterError",
     "python_source_digest",
+    "prepare_window",
     "render_window",
     "renderer_digest",
     "resolve_media_bindings",

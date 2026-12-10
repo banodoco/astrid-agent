@@ -39,10 +39,19 @@ def _hooks():
     return module
 
 
-def _engine(inputs=None):
+def _engine(monkeypatch, inputs=None):
     from astrid.core.generation.engine_facts import comfyui_facts
     facts = comfyui_facts()
-    return SimpleNamespace(**vars(facts), extension_facts={'h3_av.provider': inputs or _inputs()})
+    engine = SimpleNamespace(**{**vars(facts), 'extension_facts': {}})
+    inputs = inputs or _inputs()
+    # Both direct and public hooks use the pack's private module namespace.
+    # Only the injected engine gets these inputs; a restored worker still
+    # uses the real host projection and does not inherit controller providers.
+    contributions = _hooks()._shared('contributions')
+    project = contributions.host_provider_inputs
+    monkeypatch.setattr(contributions, 'host_provider_inputs',
+                        lambda actual: inputs if actual is engine else project(actual))
+    return engine
 
 
 def _image(path):
@@ -64,7 +73,7 @@ def test_public_hooks_preserve_single_snapshot_through_compile_reload_and_view(t
     from vibecomfy.cli_loader import load_workflow_any
 
     hooks = _hooks()
-    engine = _engine()
+    engine = _engine(monkeypatch)
     contributions = hooks._shared('contributions')
     assembled = []
     real_assemble = contributions.assemble_snapshot
@@ -200,7 +209,7 @@ def test_injected_provider_refusals_precede_public_graph_compilation(tmp_path, m
     else:
         injected = replace(injected, admitted_actions=())
         expected = 'preprocessing action is absent or unadmitted'
-    engine = _engine(injected)
+    engine = _engine(monkeypatch, injected)
     monkeypatch.setattr(host_facts, 'comfyui_facts', lambda: engine)
     import astrid.packs.vibecomfy.extensions  # noqa: F401
     entry = entries.find_entry('h3')
@@ -413,7 +422,7 @@ def test_ordinary_preprocessing_action_is_host_admitted_then_bound_to_h3(tmp_pat
     _document(path)
     hooks = _hooks()
     built = hooks.build({'request': str(path), 'asset_map': {'palette.png': str(image)}}, {},
-                        tmp_path / 'h3-after-action', engine=_engine(inputs))
+                        tmp_path / 'h3-after-action', engine=_engine(monkeypatch, inputs))
     selected = next(row for row in built['plan']['providers'] if row['id'] == provider.id)
     assert selected['provenance']['source_digest'] == admission['source_digest']
     assert built['plan']['resolved_job']['conditioning'][0]['asset'] == 'palette.png'
@@ -433,5 +442,5 @@ def test_ordinary_preprocessing_action_is_host_admitted_then_bound_to_h3(tmp_pat
                         lambda *a, **k: pytest.fail('dangling real-host action reference reached compilation'))
     with pytest.raises(ValueError, match='fixture.palette and fixture.missing_action.*absent or unadmitted'):
         hooks.build({'request': str(path), 'asset_map': {'palette.png': str(image)}}, {},
-                    tmp_path / 'missing-host-action', engine=_engine(bad_inputs))
+                    tmp_path / 'missing-host-action', engine=_engine(monkeypatch, bad_inputs))
     assert not list((tmp_path / 'missing-host-action').rglob('workflow.py'))

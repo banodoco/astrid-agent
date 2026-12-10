@@ -277,14 +277,17 @@ def test_freeze_package_data_and_exact_builtin_registry_surface() -> None:
     ]
     assert not missing
 
-    # The default registries expose exactly the frozen built-in surface —
-    # no extra built-in renderers/planners/finalizers beyond the epic's set.
+    # CR-8 retires the whole-film three.js entry; its public spelling remains
+    # an alias to assembly. The private capture manifest stays packaged.
     renderers, planners, finalizers = load_default_registries()
     assert {candidate.id for candidate in renderers.list()} == {
         "rendering.remotion",
         "rendering.ffmpeg",
-        "rendering.threejs",
     }
+    assert renderers.get("rendering.threejs").id == "rendering.ffmpeg"
+    assert renderers.resolve_evidence("rendering.threejs")["alias_chain"] == [
+        "rendering.threejs", "rendering.ffmpeg",
+    ]
     assert planners.list() == ()
     assert {candidate.id for candidate in finalizers.list()} == {
         "rendering.ffmpeg-finalizer",

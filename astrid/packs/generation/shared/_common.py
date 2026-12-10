@@ -277,7 +277,7 @@ def _build_requested_params(
             continue
         if feature not in params:
             value = getattr(args, feature, None)
-            if feature_transforms and feature in feature_transforms:
+            if value is not None and feature_transforms and feature in feature_transforms:
                 value = feature_transforms[feature](value)
             params[feature] = value
 
@@ -302,7 +302,7 @@ def _request_to_argv(
         value = inputs.get(name)
         if value in (None, ""):
             continue
-        if name == "loras" and not isinstance(value, str):
+        if name in {"loras", "extra_refs"} and not isinstance(value, str):
             value = json.dumps(value)
         argv.extend([f"--{name.replace('_', '-')}", str(value)])
     out = getattr(request, "out", None)
