@@ -45,10 +45,19 @@ jobs:
       CR9_RESULTS: ${{ github.workspace }}/cr9-${{ github.run_id }}-${{ github.run_attempt }}/cr9-results
       # These caches are local only; no dependency cache is restored or saved.
       PIP_NO_CACHE_DIR: '1'
-      NPM_CONFIG_CACHE: ${{ runner.temp }}/cr9-${{ github.run_id }}-${{ github.run_attempt }}/npm
-      XDG_CACHE_HOME: ${{ runner.temp }}/cr9-${{ github.run_id }}-${{ github.run_attempt }}/xdg
-      CR9_TMPDIR: ${{ runner.temp }}/cr9-${{ github.run_id }}-${{ github.run_attempt }}/tmp
     steps:
+      - name: Set dispatch-local cache paths
+        env:
+          NPM_CONFIG_CACHE: ${{ runner.temp }}/cr9-${{ github.run_id }}-${{ github.run_attempt }}/npm
+          XDG_CACHE_HOME: ${{ runner.temp }}/cr9-${{ github.run_id }}-${{ github.run_attempt }}/xdg
+          CR9_TMPDIR: ${{ runner.temp }}/cr9-${{ github.run_id }}-${{ github.run_attempt }}/tmp
+        run: |
+          {
+            echo "NPM_CONFIG_CACHE=$NPM_CONFIG_CACHE"
+            echo "XDG_CACHE_HOME=$XDG_CACHE_HOME"
+            echo "CR9_TMPDIR=$CR9_TMPDIR"
+          } >> "$GITHUB_ENV"
+
       - name: Validate the exact authorized selector
         env:
           REQUESTED_PYTEST_SELECTOR: ${{ inputs.pytest_selector }}
