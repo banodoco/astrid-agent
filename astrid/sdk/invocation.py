@@ -752,15 +752,9 @@ def _validate_timeline_visualize_inputs(
         inspection_options(values)
     except ValueError as exc:
         raise CapabilityValidationError(str(exc)) from exc
-    # The paired rendered filmstrip is the only public timeline visualization
-    # surface.  The former structural diagram and frozen-object navigation
-    # route were removed; all review navigation is render-scoped (range,
-    # timestamp, shot, clip, asset, track, and density).
-    view = values.get("view", "filmstrip")
-    if view not in {"filmstrip", "contact", "motion"}:
-        raise CapabilityValidationError(
-            "view must be filmstrip, contact or motion; the structural timeline view was removed"
-        )
+    view = values.get("view") or "contact"
+    if view not in {"contact", "motion"}:
+        raise CapabilityValidationError("view must be contact or motion")
     removed = [
         name for name in ("all", "from_view", "focus", "refresh_root", "layout", "filmstrip", "scope")
         if values.get(name) not in (None, "", False, [])
@@ -1259,6 +1253,264 @@ def _reject_uncaptured_legacy_theme(snapshot, values):
         raise CapabilityValidationError(
             'timeline output canvas is unresolved for the supplied runtime theme; '
             'its theme_path is not part of the verified legacy canvas context')
+
+
+def _prepare_clip_render_inputs(
+    inputs: Mapping[str, Any], *, project: str | None, client: Any,
+    project_root: str | Path | None = None,
+    _frozen: tuple[Mapping[str, Any], Mapping[str, Any]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    from astrid.packs.rendering.actions.render.managed_timeline import resolve_managed_render_snapshot
+    from astrid.packs.rendering.actions.render.task_adapter import RenderExportRefused, select_clip
+
+    if client is None:
+        raise CapabilityInvocationError("clip rendering requires a connected Runtime")
+    if set(inputs) - {"clip", "timeline_ref", "expected_version"}:
+        raise CapabilityValidationError("clip rendering cannot use film export options")
+    clip_id = inputs.get("clip")
+    if not isinstance(clip_id, str) or not clip_id.strip():
+        raise CapabilityValidationError("clip must be a non-empty ID")
+    version = inputs.get("expected_version")
+    if version is not None and (type(version) is not int or version < 1):
+        raise CapabilityValidationError("expected_version must be a positive integer")
+    try:
+        if _frozen is None:
+            scope = client.timelines.resolve_scope(project, inputs.get("timeline_ref"))
+            if not scope.ok or not isinstance(scope.data, Mapping):
+                raise CapabilityPreconditionError(scope.error.message)
+            snapshot = resolve_managed_render_snapshot(
+                project_ref=scope.data["project_ref"], timeline_ref=scope.data["timeline_ref"],
+                expected_version=version, client=client,
+            )
+            config, registry, authority = snapshot.config, snapshot.registry, snapshot.authority()
+        else:
+            # Private Runtime-host entry: these are the store's frozen bytes,
+            # never fields accepted by the HTTP request or SDK action inputs.
+            snapshot_value, authority = _frozen
+            config, registry = snapshot_value.get("config"), snapshot_value.get("registry")
+            if (not isinstance(config, Mapping) or not isinstance(registry, Mapping)
+                    or authority.get("project_id") != project
+                    or not authority.get("parent_revision_id")
+                    or not authority.get("parent_content_digest")):
+                raise CapabilityValidationError("clip rendering requires a frozen Runtime revision")
+            authority = dict(authority)
+        clip = select_clip(config, clip_id)
+    except (ValueError, RenderExportRefused) as exc:
+        raise CapabilityValidationError(str(exc)) from exc
+    ref = clip.get("elementRef")
+    owner = ref.get("packId") if isinstance(ref, Mapping) else None
+    if not isinstance(owner, str) or not owner:
+        raise CapabilityValidationError(
+            "clip must name a renderer-owned element; use timelines show --clip "
+            "or timelines render --range for native clips"
+        )
+    from astrid.core.foundation.paths import REPO_ROOT
+    from astrid.core.pack.discovery import discover_pack_metadata
+    from astrid.core.pack.identity import pack_digest
+
+    root = Path(project_root).expanduser().resolve() if project_root is not None else REPO_ROOT
+    discovered = [row for row in discover_pack_metadata(project_root=root)
+                  if row.id == owner and row.source_kind in {"source", "local"}]
+    if len(discovered) != 1:
+        raise CapabilityValidationError(f"clip renderer owner {owner!r} is not an admitted source pack")
+    return {
+        "clip": clip_id, "renderer_pack": owner,
+        "renderer_pack_digest": pack_digest(discovered[0].pack_dir),
+        "timeline_snapshot": {"config": dict(config), "registry": dict(registry)},
+        "timeline_authority": authority,
+    }, authority
+
+
+def _verified_clip_outputs(client: Any, task: Mapping[str, Any], ports: set[str]):
+    """Read only successful fenced task associations, never a mutable local cache."""
+    if task.get("state") not in {"completed", "succeeded"}:
+        return None
+    task_id = str(task.get("task_id") or task.get("id") or "")
+    attempt = task.get("attempt_id")
+    if not task_id or not attempt:
+        return None
+    rows, error = _read_task_managed_outputs(client, task_id)
+    if error is not None:
+        raise CapabilityInvocationError("cannot read clip output associations")
+    found = {}
+    for row in rows or []:
+        if not isinstance(row, Mapping) or row.get("output_port") not in ports:
+            continue
+        port = row["output_port"]
+        if port in found or row.get("attempt_id") != attempt:
+            return None
+        digest = str(row.get("digest") or row.get("object_id") or "")
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            return None
+        try:
+            data = client.media.read_bytes(digest)
+        except Exception as exc:
+            if isinstance(exc, (FileNotFoundError, OSError)) or getattr(exc, "code", None) in {"not_found", "object_not_found"}:
+                return None
+            raise
+        if hashlib.sha256(data).hexdigest() != digest[7:]:
+            return None
+        size = row.get("size", row.get("size_bytes"))
+        if size is not None and len(data) != size:
+            return None
+        found[port] = (dict(row), data)
+    return found if set(found) == ports else None
+
+
+def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: str,
+                     render_identity: str) -> dict[str, Any] | None:
+    """Select the newest admitted usable copy; a late completion cannot replace it."""
+    from astrid.sdk.pagination import paged_rows
+    from astrid.packs.rendering.actions.render.task_adapter import CLIP_COPY_CAPABILITY
+
+    rows = paged_rows(client.tasks.list, project, limit=50)
+    if rows is None:
+        raise CapabilityInvocationError("cannot list Runtime clip tasks")
+    candidates = []
+    for row in rows:
+        if not isinstance(row, Mapping) or row.get("capability_id") != CLIP_COPY_CAPABILITY:
+            continue
+        spec = task_executable_spec(row)
+        values = spec.get("inputs") if isinstance(spec, Mapping) else None
+        authority = values.get("timeline_authority") if isinstance(values, Mapping) else None
+        if not isinstance(authority, Mapping) or authority.get("timeline_id") != timeline_id or values.get("clip") != clip_id:
+            continue
+        candidates.append((row, values, authority))
+    candidates.sort(key=lambda item: (
+        int(item[2].get("config_version") or 0), str(item[0].get("created_at") or ""),
+        str(item[0].get("task_id") or item[0].get("id") or ""),
+    ), reverse=True)
+    for index, (row, values, _) in enumerate(candidates):
+        identity = values.get("expected_identity")
+        # A newer admission of a different identity fences out an old result
+        # that had not yet settled; an already settled earlier copy survives failure.
+        if any(other_values.get("expected_identity") != identity
+               and str(other.get("created_at") or "") < str(row.get("updated_at") or "")
+               for other, other_values, _ in candidates[:index]):
+            continue
+        outputs = _verified_clip_outputs(client, row, {"clip_copy", "contact_sheet"})
+        if outputs is not None:
+            return {"task": row, "outputs": outputs, "current": identity == render_identity,
+                    "render_identity": identity}
+    return None
+
+
+def _clip_copy_result(client: Any, project: str, copy: Mapping[str, Any], *, reused: bool,
+                      materialize: bool = True) -> InvocationResult:
+    from astrid.sdk.media_handles import _view_root, save_media
+    from astrid.packs.rendering.actions.render.task_adapter import CLIP_COPY_CAPABILITY, CLIP_OUTPUTS
+
+    task = copy["task"]
+    outputs = {"current": copy["current"], "render_identity": copy["render_identity"], "reused": reused}
+    rows = []
+    for port, (row, _) in copy["outputs"].items():
+        digest = str(row.get("digest") or row["object_id"])
+        if materialize:
+            path = save_media(client, digest, _view_root(project) / (digest[7:] + "-" + CLIP_OUTPUTS[port]),
+                              overwrite=True, project=project)
+            outputs[port] = str(path)
+            rows.append({**row, "path": str(path)})
+        else:
+            outputs[port] = digest
+            rows.append(dict(row))
+    outputs["managed_outputs"] = rows
+    return InvocationResult(
+        capability_id=CLIP_COPY_CAPABILITY, capability_type="executor", native_kind="executor",
+        ok=True, outputs=outputs, raw_result={"state": "completed"},
+        run_id=task.get("run_id"), kernel_run_id=task.get("run_id"),
+        kernel_task_id=task.get("task_id") or task.get("id"), kernel_attempt_id=task.get("attempt_id"),
+    )
+
+
+def _invoke_clip_render(client: Any, *, inputs: Mapping[str, Any], project: str | None,
+                        wait: bool, timeout_seconds: float, poll_seconds: float,
+                        idempotency_key: str | None,
+                        project_root: str | Path | None = None,
+                        _frozen: tuple[Mapping[str, Any], Mapping[str, Any]] | None = None,
+                        _invoke: Any = None, _materialize: bool = True,
+                        _check_wait: bool = True, _lookup_only: bool = False) -> InvocationResult:
+    from astrid.packs.rendering.actions.render.task_adapter import CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY
+
+    frozen, authority = _prepare_clip_render_inputs(
+        inputs, project=project, client=client, project_root=project_root, _frozen=_frozen,
+    )
+    invoke_stage = _invoke or _invoke_internal_result
+    project = authority["project_id"]
+    options = dict(kind="executor", client=client, project=project, project_root=project_root,
+                   timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
+                   read_managed_outputs=True)
+    check = invoke_stage(CLIP_CHECK_CAPABILITY, inputs=frozen, wait=_check_wait,
+                         idempotency_key=idempotency_key + ":check" if idempotency_key else None,
+                         **options)
+    if not check.ok:
+        return check
+    result = client.tasks.show(check.kernel_task_id)
+    task = result.data if hasattr(result, "data") else result
+    if not _check_wait and isinstance(task, Mapping) and task.get("state") not in {"completed", "succeeded"}:
+        return check
+    verified = _verified_clip_outputs(client, task, {"clip_identity"}) if isinstance(task, Mapping) else None
+    if verified is None:
+        raise CapabilityInvocationError("clip check did not settle a verified identity")
+    identity = json.loads(verified["clip_identity"][1]).get("identity")
+    if not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity):
+        raise CapabilityInvocationError("invalid checked clip render identity")
+    lookup = dict(project=project, timeline_id=authority["timeline_id"],
+                  clip_id=frozen["clip"], render_identity=identity)
+    copy = lookup_clip_copy(client, **lookup)
+    if copy is not None and (copy["current"] or _lookup_only):
+        return _clip_copy_result(client, project, copy, reused=True, materialize=_materialize)
+    if _lookup_only:
+        return check
+    rendered = invoke_stage(
+        CLIP_COPY_CAPABILITY, inputs={**frozen, "expected_identity": identity},
+        wait=wait, idempotency_key=idempotency_key + ":copy" if idempotency_key else None,
+        **options,
+    )
+    if not rendered.ok or (not wait and (_materialize or rendered.raw_result.get("state") not in {"completed", "succeeded"})):
+        return rendered
+    copy = lookup_clip_copy(client, **lookup)
+    if copy is None or not copy["current"]:
+        raise CapabilityInvocationError("clip completion is no longer current or its copy is missing")
+    return _clip_copy_result(client, project, copy, reused=False, materialize=_materialize)
+
+
+def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
+                            authority: Mapping[str, Any], clip: str, submit: Any,
+                            idempotency_key: str, lookup_only: bool = False,
+                            project_root: str | Path | None = None) -> dict[str, Any]:
+    """Advance one browser request through the SDK's fenced clip orchestration.
+
+    Runtime supplies the snapshot and the authenticated task-admission callback.
+    No stage waits while its SQLite writer is held. Repeating the request uses
+    the same durable check/copy tasks, including after a disconnect or restart.
+    """
+    def invoke_stage(capability_id, *, inputs, idempotency_key, **_):
+        task = submit(capability_id, inputs, idempotency_key)
+        state = task["state"]
+        return InvocationResult(
+            capability_id=capability_id, capability_type="executor", native_kind="executor",
+            ok=state not in {"failed", "cancelled"}, raw_result=task,
+            kernel_task_id=task["task_id"], kernel_run_id=task["run_id"],
+            kernel_attempt_id=task.get("attempt_id"),
+            error=task.get("result") if state in {"failed", "cancelled"} else None,
+        )
+
+    result = _invoke_clip_render(
+        client, inputs={"clip": clip}, project=authority["project_id"], wait=False,
+        timeout_seconds=1, poll_seconds=1, idempotency_key=idempotency_key,
+        project_root=project_root, _frozen=(snapshot, authority), _invoke=invoke_stage,
+        _materialize=False, _check_wait=False, _lookup_only=lookup_only,
+    )
+    task = client.tasks.show(result.kernel_task_id)
+    outputs = result.outputs.get("managed_outputs")
+    copy = ({"task_id": result.kernel_task_id, "attempt_id": result.kernel_attempt_id,
+             "current": result.outputs["current"], "render_identity": result.outputs["render_identity"],
+             "outputs": {row["output_port"]: dict(row) for row in outputs}} if outputs else None)
+    complete = copy is not None or (lookup_only and task["state"] in {"completed", "succeeded"})
+    return {"project_id": authority["project_id"], "timeline_id": authority["timeline_id"],
+            "revision_id": authority["parent_revision_id"], "clip": clip,
+            "phase": "complete" if complete else ("check" if result.capability_id == "rendering.clip_check" else "copy"),
+            "task": task, "copy": copy}
 
 
 def _prepare_managed_render_inputs(
@@ -2789,7 +3041,7 @@ def _kernel_invoke(
                 continue
             if not isinstance(reference, Mapping):
                 raise CapabilityValidationError(f"{name} requires a managed image descriptor")
-            digest = str(reference.get("digest") or "").removeprefix("sha256:")
+            digest = str(reference.get("digest") or reference.get("object_id") or "").removeprefix("sha256:")
             if not re.fullmatch(r"[0-9a-f]{64}", digest):
                 raise CapabilityValidationError(f"{name} requires a managed SHA-256 digest")
             canonical_digest = "sha256:" + digest
@@ -2797,7 +3049,23 @@ def _kernel_invoke(
                 raise CapabilityValidationError("Codex reference roles must use distinct images")
             seen_reference_digests.add(canonical_digest)
             codex_reference_digests.append(canonical_digest)
+        extra_refs = request_inputs.get("extra_refs") or []
+        if not isinstance(extra_refs, list):
+            raise CapabilityValidationError("extra_refs must be an ordered list of managed image descriptors")
+        for index, reference in enumerate(extra_refs):
+            if not isinstance(reference, Mapping):
+                raise CapabilityValidationError(f"extra_refs[{index}] must be a managed image descriptor")
+            digest = str(reference.get("digest") or reference.get("object_id") or "").removeprefix("sha256:")
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise CapabilityValidationError(f"extra_refs[{index}] requires a managed SHA-256 digest")
+            canonical_digest = "sha256:" + digest
+            if canonical_digest in seen_reference_digests:
+                raise CapabilityValidationError("Codex reference roles must use distinct images")
+            seen_reference_digests.add(canonical_digest)
+            codex_reference_digests.append(canonical_digest)
         if codex_reference_digests:
+            if len(codex_reference_digests) > 4:
+                raise CapabilityValidationError("Codex accepts at most four ordered reference images")
             codex_reference_set = set(codex_reference_digests)
             input_manifest = [
                 digest for digest in input_manifest
@@ -4516,6 +4784,16 @@ def invoke(
     except ExecutionRequestError as exc:
         raise CapabilityValidationError(str(exc)) from exc
     _client = client
+    if capability_id == "rendering.render" and "clip" in (inputs or {}):
+        if child_mode or dry_run or _recovery is not None or rerun or any(
+            value is not None for value in (outputs, out, brief, execution_request, idempotency_context)
+        ):
+            raise CapabilityValidationError("clip rendering requires a top-level managed invocation")
+        return _invoke_clip_render(
+            client, inputs=inputs or {}, project=project, wait=wait,
+            timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
+            idempotency_key=idempotency_key, project_root=project_root,
+        )
     sdk_module = _sdk_module()
     include_elements = kind == "element"
     from .command_timing import stage as timing_stage
@@ -4778,6 +5056,7 @@ def invoke(
                 or sorted(selector["ordinal"] for selector in selectors) != list(range(request_inputs["count"]))):
             raise CapabilityValidationError("OpenAI generation_intent differs from the expanded output cardinality")
     if capability.id == "generation.generate_image_codex":
+        _validate_manifest_preview_inputs(capability, inputs=request_inputs, orchestrator_args=())
         count = request_inputs.get("count", 1)
         if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 4:
             raise CapabilityValidationError("Codex count must be an integer between 1 and 4")

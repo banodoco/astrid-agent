@@ -215,7 +215,7 @@ def _attach_input_navigation(index: dict, projection: dict, *, track_meta=None) 
             argv += ['--timeline-slug', str(provenance['timeline_id'])]
         if provenance.get('render_run_id'):
             argv += ['--render-run', str(provenance['render_run_id'])]
-        argv += ['--view', 'filmstrip', '--show', 'inputs', '--hide', 'output', '--detail']
+        argv += ['--show', 'tracks']
         if track_id:
             argv += ['--track', str(track_id)]
         if clip_id:
@@ -511,7 +511,6 @@ def _navigation_usage(snapshot: Mapping[str, object], options: Mapping[str, obje
         'python3', '-m', 'astrid', 'timelines', 'visualize',
         '--project', str(snapshot.get('project_slug') or '<project>'),
         '--timeline-slug', str(snapshot.get('timeline_id') or '<timeline>'),
-        '--view', 'filmstrip',
     ]
     metadata = snapshot.get('metadata') if isinstance(snapshot.get('metadata'), Mapping) else {}
     if metadata.get('selection') == 'composed_frame_capture':
@@ -531,7 +530,7 @@ def _navigation_usage(snapshot: Mapping[str, object], options: Mapping[str, obje
         'python3', '-m', 'astrid', 'timelines', 'visualize',
         '--project', str(snapshot.get('project_slug') or '<project>'),
         '--timeline-slug', str(snapshot.get('timeline_id') or '<timeline>'),
-        '--view', 'filmstrip', '--show', 'inputs', '--hide', 'output',
+        '--show', 'tracks',
     ]
     if metadata.get('selection') == 'composed_frame_capture':
         input_only += ['--revision-id', str(metadata.get('requested_revision_id') or '<revision-id>')]
@@ -1043,7 +1042,7 @@ def plan_filmstrip(
         # into 5s + 7.03s + 7.06s + shot beats.  A cut is a picture cut
         # (astrid.core.timeline.cuts), never a layer edge: the contact view
         # takes one settled still per cut, cut sampling the frames either side.
-        if mode == 'cuts' and options.get('view') == 'contact':
+        if mode == 'cuts' and options.get('view') == 'contact' and not options.get('explicit_sample'):
             wanted = set(options.get('cuts') or ())
             for cut in picture:
                 if wanted and cut['index'] not in wanted:
@@ -1090,7 +1089,8 @@ def plan_filmstrip(
     contact_info = None
     if options.get('view') == 'contact':
         from .contact_sheet import CONTACT_MAX_TILES, contact_reasons
-        reasons, thinned_from = contact_reasons(reasons, mode=mode, limit=CONTACT_MAX_TILES)
+        contact_mode = 'interval' if mode == 'cuts' and options.get('explicit_sample') else mode
+        reasons, thinned_from = contact_reasons(reasons, mode=contact_mode, limit=CONTACT_MAX_TILES)
         tiles = sum(1 for why in reasons.values() if set(why) != {'sequence_step'})
         contact_info = {'tiles': tiles, 'cap': CONTACT_MAX_TILES, 'sample': mode, 'thinned_from': thinned_from}
         if len(reasons) > tiles:
@@ -1446,7 +1446,7 @@ def _png_shot_label(card):
         label = clip.get('shot_name') or clip.get('shot_id')
         if label and str(label) not in labels:
             labels.append(str(label))
-    return ' · '.join(labels) if labels else 'Unlabelled shot'
+    return ' · '.join(labels)  # no shot name: say nothing rather than "Unlabelled shot"
 
 
 def _png_script_lines(draw, card, font, *, show_text=True):
@@ -1925,8 +1925,8 @@ def build_filmstrip_pack(*, out_root: Path, video_path: Path | None = None, snap
                 shot_id=options.get('shot'),
             )
     columns, page_size = int(options.get('columns') or 5), int(options.get('page_size') or 50)
-    if not 1 <= columns <= 12 or not 1 <= page_size <= 200:
-        raise ValueError('columns must be 1–12 and page_size 1–200.')
+    if not 1 <= columns <= 16 or not 1 <= page_size <= 200:
+        raise ValueError('columns must be 1–16 and page_size 1–200.')
     out_root.mkdir(parents=True, exist_ok=True)
     # Keep the complete frozen snapshot as a sidecar for provenance, while
     # the compact frame index below is the bounded agent-facing receipt.
@@ -1937,14 +1937,21 @@ def build_filmstrip_pack(*, out_root: Path, video_path: Path | None = None, snap
     # Frame acquisition is the expensive step (Remotion capture or ffmpeg
     # extraction).  Its wall-clock window is reported as timing so an agent can
     # tell a slow capture from a slow composition or a queued task.
+    capture_resolution = options.get('resolution')
+    if (options.get('view') == 'motion' and options.get('preset') == 'scan'
+            and not options.get('size_explicit') and not options.get('columns_explicit')):
+        from .motion.window import scan_layout
+        tile_width = scan_layout(len(cards))[1]
+        capture_resolution = [max(tile_width, capture_resolution[0]),
+                              max(tile_width * 9 // 16, capture_resolution[1])]
     capture_started_at = time.time()
     if frame_provider is None:
         if video_path is None:
             raise ValueError('filmstrip requires either an admitted video or a frame provider')
         from .render_clock import RenderClock
-        _extract(video_path, cards, out_root, options.get('resolution'), clock=RenderClock(snapshot))
+        _extract(video_path, cards, out_root, capture_resolution, clock=RenderClock(snapshot))
     else:
-        capture_info = frame_provider.capture(cards, out_root, options.get('resolution'))
+        capture_info = frame_provider.capture(cards, out_root, capture_resolution)
         index['frame_capture'] = capture_info
         index['provenance']['frame_capture'] = capture_info
     capture_ended_at = time.time()
@@ -2017,6 +2024,8 @@ def build_filmstrip_pack(*, out_root: Path, video_path: Path | None = None, snap
         from .motion.window import preset_settings
         settings = preset_settings(window['preset'])
         context.shared['columns'] = int(options.get('columns') or settings['columns'])
+        context.shared['columns_explicit'] = bool(options.get('columns_explicit'))
+        context.shared['size_explicit'] = bool(options.get('size_explicit'))
         # shown width: the preset's, or the asked --size (capture width) when one was given
         context.shared['tile_w'] = int((options.get('resolution') or [0])[0]) if options.get('size_explicit') else int(settings['tile_w'])
         context.shared['audio'] = _audio_envelope(snapshot, asset_files, context.window[0], context.window[1],

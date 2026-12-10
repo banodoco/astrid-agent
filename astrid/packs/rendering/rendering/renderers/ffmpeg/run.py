@@ -11,6 +11,7 @@ import argparse
 import json
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 from fractions import Fraction
 from pathlib import Path
@@ -21,6 +22,7 @@ from astrid.pack_api import load_registry
 from astrid.pack_api import write_json_atomic
 from astrid.core.media import MediaProbe, MediaProbeError, ffprobe_metadata_strict
 from astrid.core.rendering.artifacts import validate_render_result
+from astrid.core.rendering.assets import AssetMaterializer, managed_asset_digest
 from astrid.core.rendering.contracts import SCHEMA_VERSION
 from astrid.core.rendering.contracts import AudioOwnership, RenderProfile, RenderRequest, RenderResult, SupportReport, VideoArtifact
 from astrid.core.rendering.errors import (
@@ -55,6 +57,45 @@ from astrid.packs.rendering.rendering.renderers.ffmpeg.text import (
 def _input_path(raw_path: str, workspace: Path) -> Path:
     candidate = Path(raw_path).expanduser()
     return (candidate if candidate.is_absolute() else workspace / candidate).resolve()
+
+
+def _window_for_assembly(timeline_data: dict[str, Any], request: RenderRequest) -> dict[str, Any]:
+    """Apply the former three.js window algebra before assembling its clips.
+
+    The derived clip times are already local. Source-window metadata belongs
+    in provenance, not in this compositor's input (which must not apply it a
+    second time). Keep the declared duration for empty and trailing gaps.
+    """
+    from astrid.packs.rendering.rendering.renderers.threejs.run import _window_timeline
+
+    result = _window_timeline(timeline_data, request)
+    if request.window is not None:
+        result["metadata"] = {key: value for key, value in result["metadata"].items()
+                              if not key.startswith("source_window_")}
+    return result
+
+
+def _file_registry(materializer: AssetMaterializer) -> dict[str, Any]:
+    """Project verified managed objects into the assembler's local-file input.
+
+    Keep the managed identity beside the private path so an element adapter
+    can verify the same bytes. This registry is never a published source of
+    timeline authority; the original request remains the provenance input.
+    """
+    from astrid.core.timeline import _ASSET_ENTRY_ALLOWED
+
+    assets = {}
+    for key, asset in materializer.assets.items():
+        metadata = asset.metadata
+        entry = {field: value for field, value in metadata.items() if field in _ASSET_ENTRY_ALLOWED}
+        entry.update(file=str(asset.local_path),
+                     media_id=metadata.get("object_id") or metadata.get("media_id"),
+                     content_sha256=managed_asset_digest(metadata).removeprefix("sha256:"))
+        media_type = metadata.get("media_type") or metadata.get("mime_type") or metadata.get("content_type")
+        if media_type is not None:
+            entry["type"] = media_type
+        assets[key] = entry
+    return {"assets": assets}
 
 
 def _text_overlay_specs(
@@ -134,17 +175,38 @@ def _probe_identity(path: Path) -> list[Any]:
 
 
 def _support_with_probe(request: RenderRequest, *, workspace: Path, probe) -> SupportReport:
-    if request.metadata.get("review") is not None:
-        return _support_load_failure("Review overlay requires rendering.remotion or rendering.threejs")
+    if "review" in request.metadata:
+        try:
+            review = json.loads(request.metadata["review"])
+            if not isinstance(review, dict):
+                raise ValueError("review must contain a JSON object")
+            if not isinstance(review.get("shots", []), list):
+                raise ValueError("review shots must be an array")
+            speech = review.get("speech") or {}
+            if not isinstance(speech, dict) or not isinstance(speech.get("phrases", []), list):
+                raise ValueError("review speech phrases must be an array")
+            from astrid.packs.rendering.rendering.renderers.ffmpeg.command import _review_intervals
+
+            _review_intervals(review, 1, 1)
+        except (ValueError, TypeError, OverflowError) as exc:
+            return _support_load_failure(f"Invalid review overlay: {exc}")
     timeline_path = _input_path(request.timeline_path, workspace)
-    if request.assets_registry_path is None:
-        return _support_load_failure("rendering.ffmpeg requires an assets registry")
-    assets_path = _input_path(request.assets_registry_path, workspace)
+    assets_path = (_input_path(request.assets_registry_path, workspace)
+                   if request.assets_registry_path is not None else timeline_path.parent / "assets.json")
     try:
         timeline_data = json.loads(timeline_path.read_text(encoding="utf-8"))
         if not isinstance(timeline_data, dict):
             raise ValueError("timeline must contain a JSON object")
-        assets = load_registry(assets_path)
+        if request.materialized_root is not None and request.assets_registry_path is not None:
+            with AssetMaterializer(
+                assets_path, materialized_root=request.materialized_root,
+                materialized_objects=request.materialized_objects,
+                allow_derived_files=True, reuse_materialized_paths=True,
+            ) as materializer:
+                assets = _file_registry(materializer)
+        else:
+            assets = load_registry(assets_path) if request.assets_registry_path is not None else {"assets": {}}
+        timeline_data = _window_for_assembly(timeline_data, request)
     except Exception as exc:  # noqa: BLE001
         return _support_load_failure(str(exc) or type(exc).__name__)
     config = dict(request.backend_config.get(BACKEND_ID, {}))
@@ -155,7 +217,8 @@ def _support_with_probe(request: RenderRequest, *, workspace: Path, probe) -> Su
     except (TypeError, ValueError) as exc:
         return _support_load_failure(str(exc))
     config.pop("remotion", None)  # Host-supplied settings for the element pass.
-    localized = replace(request, timeline_path=str(timeline_path), assets_registry_path=str(assets_path),
+    localized = replace(request, timeline_path=str(timeline_path), assets_registry_path=str(assets_path), window=None,
+                        materialized_root=None, materialized_objects={},
                         backend_config={**request.backend_config, BACKEND_ID: config,
                                         **({remotion_backend.BACKEND_ID: remotion} if remotion else {})})
     element_adapter, element_resolution_problem = _element_adapter_of()
@@ -277,8 +340,41 @@ def _duration_frames(probe: MediaProbe, profile: RenderProfile) -> int:
 def _protocol_render(request: RenderRequest, *, workspace: Path) -> RenderResult:
     from astrid.core.pack.discovery import pack_discovery_scope
 
-    with pack_discovery_scope():
-        return _render_in_discovery_scope(request, workspace=workspace)
+    with pack_discovery_scope(), ExitStack() as lifecycle:
+        source_window = request.window
+        if source_window is not None or request.assets_registry_path is None or request.materialized_root is not None:
+            # Validate the original request before writing invocation-private
+            # inputs. A missing registry means an empty registry, never a
+            # search for mutable ambient project assets.
+            report = support(request, workspace=workspace)
+            if not report.supported:
+                raise_unsupported_error(
+                    backend=BACKEND_ID, message="FFmpeg does not support this render request",
+                    recovery_command="resolve the reported support reasons and retry",
+                    details={"reasons": report.reasons, "features": report.features},
+                )
+            private = Path(lifecycle.enter_context(TemporaryDirectory(prefix=".ffmpeg-inputs-", dir=workspace)))
+            if source_window is not None:
+                timeline = json.loads(_input_path(request.timeline_path, workspace).read_text(encoding="utf-8"))
+                write_json_atomic(private / "timeline.json", _window_for_assembly(timeline, request))
+                request = replace(request, timeline_path=str(private / "timeline.json"), window=None)
+            if request.assets_registry_path is None:
+                write_json_atomic(private / "assets.json", {"assets": {}})
+                request = replace(request, assets_registry_path=str(private / "assets.json"))
+            elif request.materialized_root is not None:
+                materializer = lifecycle.enter_context(AssetMaterializer(
+                    _input_path(request.assets_registry_path, workspace),
+                    materialized_root=request.materialized_root,
+                    materialized_objects=request.materialized_objects,
+                    allow_derived_files=True, staging_parent=private,
+                ))
+                write_json_atomic(private / "assets.json", _file_registry(materializer))
+                request = replace(request, assets_registry_path=str(private / "assets.json"),
+                                  materialized_root=str(materializer.staging_dir), materialized_objects={})
+        result = _render_in_discovery_scope(request, workspace=workspace)
+        if source_window is not None:
+            result.backend_fragments[BACKEND_ID]["source_window"] = source_window.to_dict()
+        return result
 
 
 def _render_in_discovery_scope(
@@ -369,6 +465,22 @@ def _render_in_discovery_scope(
             )
 
     outputs_dir = workspace / "outputs"
+    from astrid.packs.rendering.shared.rendering_backend import (
+        _alpha_output_name, _canonical_profile, _remotion_mux_profile, _review_output_profile,
+    )
+
+    alpha = report.features.get("alpha") is True
+    if alpha:
+        request = replace(request, output_name=_alpha_output_name(request.output_name))
+    if request.profile is None and (alpha or report.features.get("review_overlay") is True):
+        settings = element_pass.remotion_config(request.backend_config.get(BACKEND_ID, {}))
+        theme = settings.get("theme_path")
+        canonical = _canonical_profile(timeline_path, load_registry(assets_path),
+                                       _input_path(theme, workspace) if theme is not None else None)
+        profile = (_review_output_profile(canonical, alpha=alpha)[0]
+                   if report.features.get("review_overlay") is True
+                   else _remotion_mux_profile(canonical, alpha=True))
+        request = replace(request, profile=profile)
     output_path = outputs_dir / request.output_name
     outputs_dir.mkdir(parents=True, exist_ok=True)
     output_path.unlink(missing_ok=True)

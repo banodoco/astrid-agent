@@ -28,8 +28,13 @@ def test_builtin_rendering_registry_has_no_planner_reachability() -> None:
     assert {candidate.id for candidate in renderers.list()} == {
         "rendering.ffmpeg",
         "rendering.remotion",
-        "rendering.threejs",
     }
+    # Plan 128 CR-8 retains the public three.js spelling as an alias, with no
+    # independently registered whole-film renderer bypassing assembly.
+    alias = renderers.resolve_evidence("rendering.threejs")
+    assert alias["requested_id"] == "rendering.threejs"
+    assert alias["canonical_id"] == alias["resolved_id"] == "rendering.ffmpeg"
+    assert alias["alias_chain"] == ["rendering.threejs", "rendering.ffmpeg"]
     assert planners.list() == ()
     assert {candidate.id for candidate in finalizers.list()} == {
         "rendering.ffmpeg-finalizer",

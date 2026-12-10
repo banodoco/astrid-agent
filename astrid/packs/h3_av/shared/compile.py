@@ -1062,7 +1062,9 @@ def _continuation_bundle(source: Path, destination: Path, settings: Mapping[str,
     from .generation import PIKA_REF2VA_FILENAME, _h3_locked_urls
 
     if not settings["turbo"]["enabled"]:
-        raise CompilationError("native-v2 continuation cannot disable its Turbo loader")
+        raise CompilationError(
+            "continuation=true requires settings.turbo.enabled=true; enable Turbo or use a separate job."
+        )
     bundle = load_bundle(source / "workflow.py", trust=Provenance.USER_CONFIRMED)
     workflow = bundle.workflow.copy()
     turbo_node = workflow.nodes["935"]
@@ -1138,27 +1140,33 @@ def _compile_continuation_context(request: H3Request, assets: Mapping[str, Path]
     if len(references) > continuation_limits["image"]:
         raise CompilationError(f"continuation references {continuation_limits}: image-reference slots exceeded")
     if any(item.get("modality") != "image" for item in references):
-        raise CompilationError("native-v2 continuation graph reference ports accept image references only")
+        raise CompilationError(
+            "continuation=true accepts only image references; remove non-image reference media or use a separate job."
+        )
     video_timelines = [item for item in timelines if item.get("modality") == "video"]
     if len(video_timelines) != 1:
-        raise CompilationError("native-v2 continuation binding requires one timeline video asset")
+        raise CompilationError(
+            "continuation=true requires exactly one video timeline; supply one media item with role=timeline and modality=video."
+        )
     if any(item.get("modality") == "audio" for item in timelines):
-        raise CompilationError("native-v2 continuation graph has no separate audio input port")
+        raise CompilationError(
+            "continuation=true does not support a separate audio timeline; remove it or use a separate job."
+        )
     source = video_timelines[0]
     if source["resolved_at"]["value"] != 0:
         raise CompilationError(
-            "native-v2 continuation requires its timeline video at frame 0"
+            "continuation=true requires the video timeline at frame 0; set its at field to {\"frame\": 0}."
         )
 
     source_id = str(source["asset"])
     if source_id not in assets:
-        raise CompilationError(f"native-v2 asset {source_id!r} is missing from preparation")
+        raise CompilationError(f"media asset {source_id!r} is missing from preparation; supply its asset binding and prepare again.")
     bindings: dict[str, Path] = {"source_video": assets[source_id]}
     reference_ids: list[str] = []
     for item in references:
         asset_id = str(item["asset"])
         if asset_id not in assets:
-            raise CompilationError(f"native-v2 asset {asset_id!r} is missing from preparation")
+            raise CompilationError(f"media asset {asset_id!r} is missing from preparation; supply its asset binding and prepare again.")
         reference_ids.append(asset_id)
 
     for item in request.value["media"]:
@@ -1167,13 +1175,13 @@ def _compile_continuation_context(request: H3Request, assets: Mapping[str, Path]
                 mask = edit.get("mask", {})
                 if not isinstance(mask, Mapping) or mask.get("full_frame") is not True:
                     raise CompilationError(
-                        "native-v2 continuation graph has no declared spatial-mask input; only full_frame masks are supported"
+                        "continuation=true supports only full_frame video edit masks; use mask={\"full_frame\": true} or edit the region in a separate job."
                     )
 
     source_range = source.get("resolved_range")
     if not isinstance(source_range, list) or len(source_range) != 2:
         raise CompilationError(
-            "native-v2 continuation requires a bounded timeline video range"
+            "continuation=true requires a bounded video timeline range; set its range to [start, end]."
         )
     source_start = float(source["range"][0])
     source_frames = int(source_range[1]) - int(source_range[0])

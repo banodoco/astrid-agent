@@ -494,6 +494,23 @@ def test_login_keeps_auth_route(monkeypatch) -> None:
     assert calls == [["login"]]
 
 
+def test_top_level_status_routes_to_gateway_runtime_status(monkeypatch) -> None:
+    gateway_calls = []
+    monkeypatch.setattr(omp_agent, "run_auth", lambda argv: pytest.fail(f"auth route for {argv}"))
+    monkeypatch.setattr(omp_agent, "_dispatch_toolkit", lambda argv: gateway_calls.append(argv) or 17)
+    assert omp_agent.main(["status", "--json"]) == 17
+    assert omp_agent.main(["status"]) == 17
+    assert gateway_calls == [["status", "--json"], ["status"]]
+
+
+def test_auth_status_keeps_auth_route(monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(omp_agent, "run_auth", lambda argv: calls.append(argv) or 13)
+    monkeypatch.setattr(omp_agent, "_dispatch_toolkit", lambda _args: pytest.fail("gateway route"))
+    assert omp_agent.main(["auth", "status"]) == 13
+    assert calls == [["status"]]
+
+
 @pytest.mark.skipif(os.name == "nt", reason="the POSIX fake interpreter uses a shebang")
 def test_installed_launcher_dispatches_generate_json(tmp_path) -> None:
     from astrid.installer.launcher import install
