@@ -218,7 +218,7 @@ def browser_credential(daemon, work: Path) -> Path:
     with urllib.request.urlopen(request, timeout=30) as response:
         assert response.status == 201
     target = work / "browser-credential.json"
-    with target.open("x", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
+    with open(target, "x", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
         json.dump({"version": 1, "scope": "astrid", "actor_id": actor, "token": token}, stream)
     return target
 
@@ -246,6 +246,45 @@ def verify_film(client, exported, work: Path) -> dict:
             "object_id": video["object_id"]}
 
 
+def registered_film_sources(host) -> dict[str, str]:
+    """Observe the real host's registered inventory, without supplying a selected map."""
+    from astrid.core.pack.identity import pack_digest
+
+    proof = {}
+    for pack_id in ("rendering", "hello_renderer"):
+        root = (ROOT / "astrid/packs" / pack_id).resolve()
+        assert pack_id in host._admitted_pack_ids
+        assert host._pack_source_roots[pack_id] == root
+        digest = host._registered_source_inventory[str(root)][0]
+        assert digest == pack_digest(root)
+        proof[pack_id] = digest
+    return proof
+
+
+def verify_frozen_film(client, exported, project: str, revision: str, config: dict) -> dict:
+    """Read back the immutable request and its real CAS input after settlement."""
+    from astrid.core.execution.generic_host import _admitted_task_spec
+
+    task = ok(client.tasks.show(exported.kernel_task_id))
+    inputs = _admitted_task_spec(task)["inputs"]
+    authority = inputs["timeline_authority"]
+    ref = inputs["timeline_snapshot_ref"]
+    assert authority["project_id"] == ref["project_id"] == project
+    assert authority["timeline_id"] == ref["timeline_id"]
+    assert ref["source_kind"] == "revision"
+    assert authority["parent_revision_id"] == ref["revision_id"] == revision
+    assert authority["parent_content_digest"] == ref["revision_digest"]
+    digest = ref["digest"]
+    assert digest in (task.get("input_object_ids") or task["spec"]["input_object_ids"])
+    data = client.media.read_bytes(digest)
+    assert "sha256:" + hashlib.sha256(data).hexdigest() == digest
+    frozen = json.loads(data)
+    assert frozen["config"]["clips"] == config["clips"]
+    assert frozen["config"]["output"] == config["output"]
+    return {"revision": revision, "snapshot_digest": digest,
+            "clips": [clip["id"] for clip in frozen["config"]["clips"]]}
+
+
 def serve(work: Path) -> None:
     from astrid.core.execution.generic_host import GenericPackHost, RuntimeProtocolClient
     from astrid.sdk.client import AstridClient
@@ -259,13 +298,19 @@ def serve(work: Path) -> None:
                                 authoring_profile="astrid").start()
     host = None
     try:
-        host = GenericPackHost(pack_roots=[ROOT / "astrid/packs/rendering"],
+        # The guide installs hello_renderer into this disposable source tree.
+        # Name both of its existing in-tree source packs in normal host
+        # configuration, rather than discovering the example outside the host's
+        # inventory. No external/project-local root or ambient pack map is added.
+        host = GenericPackHost(pack_roots=[ROOT / "astrid/packs/rendering",
+                                          ROOT / "astrid/packs/hello_renderer"],
             client=RuntimeProtocolClient(daemon.endpoint, daemon.worker_token),
             executor_id="astrid-pack-host", attempt_root=work / "attempts")
         host.discover()
         # This is the production schema/origin/custody gate. Never replace it
         # with a fake inventory, selected map, manual claim or manual settlement.
         host.register(deliberate=True)
+        sources = registered_film_sources(host)
         client = AstridClient.open(endpoint=daemon.endpoint, credential=daemon.credential_path,
             realm_id=daemon.service.realm["id"], actor_id="owner", client_name="cr6-example",
             client_version="1", protocol_version="workspace.v1")
@@ -291,7 +336,10 @@ def serve(work: Path) -> None:
             if failure:
                 raise failure[0]
             (work / "film-export.json").write_text(json.dumps(exported.to_dict(), indent=2, default=str))
-            (work / "film-pixels.json").write_text(json.dumps(verify_film(client, exported, work)))
+            film = verify_film(client, exported, work)
+            film["frozen"] = verify_frozen_film(client, exported, project, revision, config)
+            film["registered_source_digests"] = sources
+            (work / "film-pixels.json").write_text(json.dumps(film))
             (work / "saved-timeline.json").write_text(json.dumps(config))
             print(json.dumps({"endpoint": daemon.endpoint, "credentialFile": str(credential_file),
                 "project": project, "revision": revision, "clip": CLIP_ID,

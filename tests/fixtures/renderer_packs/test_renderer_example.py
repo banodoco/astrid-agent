@@ -15,6 +15,48 @@ GUIDE = "astrid/packs/rendering/docs/references/add-a-renderer.md"
 APP_TEST = "src/tools/video-editor/compositions/RendererPack.integration.test.ts"
 
 
+@pytest.mark.posix_native
+def test_browser_credential_is_private_and_never_overwrites(tmp_path, monkeypatch):
+    """Exercise the browser credential file without starting a Runtime or host."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from tests.fixtures.renderer_packs import renderer_example_journey as journey
+
+    daemon = SimpleNamespace(endpoint="http://runtime.invalid", token="stub-owner-token")
+    registrations = []
+
+    def register_credential(request, *, timeout):
+        assert request.full_url == daemon.endpoint + "/v1/credentials"
+        assert request.get_method() == "POST"
+        assert request.get_header("Authorization") == "Bearer " + daemon.token
+        assert request.get_header("Content-type") == "application/json"
+        assert timeout == 30
+        registrations.append(json.loads(request.data))
+        return nullcontext(SimpleNamespace(status=201))
+
+    monkeypatch.setattr(journey.urllib.request, "urlopen", register_credential)
+    target = journey.browser_credential(daemon, tmp_path)
+    assert target == tmp_path / "browser-credential.json"
+    saved = target.read_bytes()
+    credential = json.loads(saved)
+    assert credential == {
+        "version": 1, "scope": "astrid", "actor_id": "cr6-browser",
+        "token": registrations[0]["credential"],
+    }
+    assert credential["token"]
+    assert registrations[0] == {
+        "actor_id": credential["actor_id"], "credential": credential["token"],
+        "scope": credential["scope"],
+    }
+    assert target.stat().st_mode & 0o777 == 0o600
+
+    with pytest.raises(FileExistsError):
+        journey.browser_credential(daemon, tmp_path)
+    assert target.read_bytes() == saved
+    assert target.stat().st_mode & 0o777 == 0o600
+
+
 def test_example_pack_validates():
     from astrid.core.pack.validate import validate_pack
 
