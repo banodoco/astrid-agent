@@ -125,7 +125,7 @@ jobs:
       - name: Set up Node.js from the Agent pin
         uses: actions/setup-node@v4
         with:
-          node-version-file: ${{ env.CR6_AGENT_ROOT }}/.node-version
+          node-version-file: cr9-${{ github.run_id }}-${{ github.run_attempt }}/astrid-agent/.node-version
           cache: ''
 
       - name: Install system media and browser dependencies
