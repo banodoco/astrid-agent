@@ -298,9 +298,12 @@ def test_missing_function_or_entry_is_refused(pack) -> None:
 def test_catalog_reports_python_final_render_supported(pack) -> None:
     from astrid.core.element.catalog import _renderability
 
-    status = _renderability(_load(pack))
-    assert status["workerExport"] == "supported"
-    assert status["preview"] != "supported" and status["browserExport"] != "supported"
+    # Exact three-field descriptor (RS1.8 / EA-2c): CR-3b moved the Python
+    # preview from stage-1 "blocked" to "rendered"; exports are unchanged.
+    # Equality rejects wrong, unknown, and proxy-as-export values alike.
+    assert _renderability(_load(pack)) == {
+        "preview": "rendered", "browserExport": "blocked", "workerExport": "supported",
+    }
 
 
 # -- grouping ----------------------------------------------------------------
