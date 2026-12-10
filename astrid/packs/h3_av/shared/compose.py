@@ -1290,8 +1290,10 @@ def _normalize_full_replacement(
 
     pcm, channels = _decode_exact_pcm(generated_audio or generated_video, generated=True)
     total = round(duration * 48000)
+    mux_floor = (_muxed_audio_tail_floor(generated_audio or generated_video, total)
+                 if len(pcm) < total * channels * 2 else None)
     pcm = _splice_exact_pcm(b"", channels=channels, total_samples=total,
-                            generated=pcm, generated_spans=[(0, total)])
+                            generated=pcm, generated_spans=[(0, total)], generated_mux_floor=mux_floor)
     audio = destination.with_suffix(".delivery.wav")
     with wave.open(str(audio), "wb") as output:
         output.setnchannels(channels)
@@ -1374,15 +1376,57 @@ def _decode_exact_pcm(path: Path, *, expected_channels: int | None = None, gener
     return pcm, channels
 
 
+# Samples per coded frame for packetized generated audio. The H3 workflow's
+# VHS_VideoCombine encodes AAC-LC (1024 samples per frame).
+_MUXED_AUDIO_FRAME_SAMPLES = {("aac", "LC"): 1024}
+
+
+def _muxed_audio_tail_floor(path: Path, needed: int) -> int | None:
+    """Return the 48 kHz sample a picture-bounded generated audio mux must reach.
+
+    The H3 workflow decodes model audio past the last picture (32 kHz, 40 Hz
+    latent ticks) and VHS_VideoCombine muxes it as AAC with ``apad`` and
+    ``-shortest``. ffmpeg then keeps only the whole AAC frames that end at or
+    before the last picture, so the decoded file can stop up to one codec frame
+    (< 1536 samples at 48 kHz) before the video end, e.g. 247296 of 248000
+    samples for 124 frames. Those samples were never deliverable from this
+    file. Returns the exact cut, or ``None`` when ``path`` is not such a mux or
+    ``needed`` extends past its pictures; a tail short of the cut is a real
+    truncation and stays refused.
+    """
+    probe = _probe(path)
+    audio, video = _streams(probe, "audio"), _streams(probe, "video")
+    if len(audio) != 1 or len(video) != 1:
+        return None
+    frame = _MUXED_AUDIO_FRAME_SAMPLES.get((audio[0].get("codec_name"), audio[0].get("profile")))
+    try:
+        rate = int(audio[0]["sample_rate"])
+        fps = Fraction(str(video[0].get("avg_frame_rate") or video[0].get("r_frame_rate")))
+        frames = int(video[0].get("nb_read_frames") or video[0]["nb_frames"])
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
+    if frame is None or rate <= 0 or fps <= 0 or frames <= 0:
+        return None
+    picture_end = Fraction(frames) / fps
+    if needed > picture_end * 48000:
+        return None
+    whole_frames = math.floor(picture_end * rate / frame)
+    return math.floor(Fraction(whole_frames * frame * 48000, rate))
+
+
 def _splice_exact_pcm(source: bytes, *, channels: int, total_samples: int,
                       source_start: int = 0, generated: bytes | None = None,
                       generated_spans: list[tuple[int, int]] | None = None,
                       fixed_spans: list[tuple[int, int, bytes, int]] | None = None,
-                      unfilled_generated_spans: list[tuple[int, int]] | None = None) -> bytes:
+                      unfilled_generated_spans: list[tuple[int, int]] | None = None,
+                      generated_mux_floor: int | None = None) -> bytes:
     """Resolve each sample owner, then copy only the owner's available PCM.
 
     Unfilled generated spans reserve ownership during pre-splice and retain
     compatible source context when available. Fixed audio wins over both.
+    ``generated_mux_floor`` is the sample the generated container's own
+    picture-bounded audio mux is guaranteed to reach (see
+    ``_muxed_audio_tail_floor``); a shorter generated tail is refused.
     """
     generated_spans = generated_spans or []
     fixed_spans = fixed_spans or []
@@ -1426,7 +1470,11 @@ def _splice_exact_pcm(source: bytes, *, channels: int, total_samples: int,
         if available < needed:
             # A 40 Hz H3 tick can be at most 600 samples short of the video end.
             nearest_tick = round(total_samples / 1200) * 1200
-            if available != nearest_tick or needed - available > 600:
+            tick_rounded = available == nearest_tick and needed - available <= 600
+            # The generated MP4 keeps only whole AAC frames that end by its
+            # last picture; the model's audio beyond that cut is not in the file.
+            mux_cut = generated_mux_floor is not None and generated_mux_floor <= available
+            if not (tick_rounded or mux_cut):
                 raise CompositionError("generated audio does not cover its requested sample spans")
             generated += bytes((needed - available) * stride)
     result = bytearray(total_samples * stride)
@@ -1588,14 +1636,30 @@ def _exact_audio_for_request(preparation: Mapping[str, Any], *, source: Path, ge
         source_start = 0
     else:
         source_start = round(source_offset * 48000)
-    if _has_continuation_video(preparation) and generated_spans and candidate_pcm is not None:
+    mux_floor = None
+    unavailable_tail = None
+    if generated_spans and candidate_pcm is not None:
         needed = max(last for _, last in generated_spans)
-        if len(candidate_pcm) < needed * channels * 2:
-            raise CompositionError("prefix continuation generated audio is short; no PCM padding is allowed")
+        available = len(candidate_pcm) // (channels * 2)
+        if available < needed:
+            # The workflow's -shortest AAC mux keeps only whole codec frames that
+            # end by the last picture, so the file can stop up to one AAC frame
+            # (< 1536 samples at 48 kHz) before the timeline end even though the
+            # model decoded every sample (MiniMaxH3AssembleExtension delivers the
+            # exact timeline). That cut is the most the file can carry; audio
+            # short of it was really truncated.
+            mux_floor = _muxed_audio_tail_floor(generated, needed)
+            if _has_continuation_video(preparation) and (mux_floor is None or available < mux_floor):
+                # A continuation's tail has no other owner, so only the mux's own
+                # sub-frame cut may be filled; anything shorter stays refused.
+                raise CompositionError("prefix continuation generated audio is short; no PCM padding is allowed")
+            if mux_floor is not None and mux_floor <= available:
+                unavailable_tail = (available, needed)
     pcm = _splice_exact_pcm(source_pcm, channels=channels, total_samples=total,
                             source_start=source_start, generated=candidate_pcm,
                             generated_spans=generated_spans, fixed_spans=decoded_fixed,
-                            unfilled_generated_spans=owned_generated_spans if pre_splice_only else [])
+                            unfilled_generated_spans=owned_generated_spans if pre_splice_only else [],
+                            generated_mux_floor=mux_floor)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(destination), "wb") as wav:
         wav.setnchannels(channels)
@@ -1608,7 +1672,12 @@ def _exact_audio_for_request(preparation: Mapping[str, Any], *, source: Path, ge
     for first, last in zip(boundaries, boundaries[1:]):
         owner = "fixed" if any(a <= first and last <= b for a, b, _, _ in decoded_fixed) else (
             "generated" if any(a <= first and last <= b for a, b in owned_generated_spans) else "source")
-        spans.append({"samples": [first, last], "source": owner})
+        span: dict[str, Any] = {"samples": [first, last], "source": owner}
+        if unavailable_tail is not None and owner == "generated" and last > unavailable_tail[0]:
+            # Record, never hide, the generated samples the AAC mux dropped and
+            # silence now stands in for. Every delivered sample keeps its index.
+            span["generated_mux_tail_silence"] = [max(first, unavailable_tail[0]), min(last, unavailable_tail[1])]
+        spans.append(span)
     return destination, pcm, channels, spans
 
 
@@ -2096,8 +2165,13 @@ def _validate_bridge_generated_coverage(preparation: Mapping[str, Any], video: P
         raise CompositionError(f"bridge assembled AV must cover {context.delivered_frames} frames at 24 fps; "
                                f"raw {context.raw_frames}-frame context is not the complete owner timeline")
     pcm, channels = _decode_exact_pcm(audio or video, generated=True)
-    if len(pcm) < context.delivered_frames * 2000 * channels * 2:
-        raise CompositionError("bridge generated audio is short; no PCM padding is allowed")
+    needed = context.delivered_frames * 2000
+    if len(pcm) < needed * channels * 2:
+        # The workflow's -shortest AAC mux stops at the last whole codec frame
+        # before the final picture; that cut is the most the file can carry.
+        floor = _muxed_audio_tail_floor(audio or video, needed)
+        if floor is None or len(pcm) < floor * channels * 2:
+            raise CompositionError("bridge generated audio is short; no PCM padding is allowed")
 
 
 def compose_candidate(
