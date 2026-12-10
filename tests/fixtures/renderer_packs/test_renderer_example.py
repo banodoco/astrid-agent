@@ -57,6 +57,57 @@ def test_browser_credential_is_private_and_never_overwrites(tmp_path, monkeypatc
     assert target.stat().st_mode & 0o777 == 0o600
 
 
+@pytest.mark.posix_native
+def test_stage_source_keeps_locked_remotion_install_inside_project(tmp_path, monkeypatch):
+    from astrid.core.rendering._remotion_package import (
+        _COMPOSITION_PACKAGE_NAME, _COMPOSITION_PACKAGE_VERSION,
+        _REQUIRED_COMPOSITION_EXPORTS, composition_package_problem,
+    )
+    from tests.fixtures.renderer_packs import renderer_example_journey as journey
+
+    checkout = tmp_path / "checkout"
+    example = checkout / "example"
+    example.mkdir(parents=True)
+    (example / "pack.yaml").write_text("id: hello_renderer\n")
+    project = checkout / "remotion"
+    modules = project / "node_modules"
+    package = modules / _COMPOSITION_PACKAGE_NAME
+    (package / "dist").mkdir(parents=True)
+    (package / "dist/index.js").write_text("export {};\n")
+    (package / "package.json").write_text(json.dumps({
+        "name": _COMPOSITION_PACKAGE_NAME,
+        "version": _COMPOSITION_PACKAGE_VERSION,
+        "exports": {name: "./dist/index.js" for name in _REQUIRED_COMPOSITION_EXPORTS},
+    }))
+    cli = modules / "@remotion/cli/remotion-cli.js"
+    cli.parent.mkdir(parents=True)
+    cli.write_text("#!/usr/bin/env node\n")
+    cli.chmod(0o755)
+    (modules / ".bin").mkdir()
+    (modules / ".bin/remotion").symlink_to("../@remotion/cli/remotion-cli.js")
+    assert composition_package_problem(project) is None
+
+    monkeypatch.setattr(journey, "ROOT", checkout)
+    monkeypatch.setattr(journey, "PACK", example)
+    staged = journey.stage_source(tmp_path / "work") / "remotion"
+    staged_modules = staged / "node_modules"
+    staged_package = staged_modules / _COMPOSITION_PACKAGE_NAME
+    staged_cli = staged_modules / "@remotion/cli/remotion-cli.js"
+
+    # Exercise the actual production Composition origin gate, not a stub.
+    assert composition_package_problem(staged) is None
+    assert not staged_modules.is_symlink()
+    assert staged_package.resolve() == staged_package
+    assert staged_cli.resolve() == staged_cli
+    assert (staged_package / "package.json").read_bytes() == (package / "package.json").read_bytes()
+    assert (staged_package / "dist/index.js").read_bytes() == (package / "dist/index.js").read_bytes()
+    assert staged_cli.read_bytes() == cli.read_bytes()
+    assert staged_cli.stat().st_mode & 0o777 == 0o755
+    assert (staged_modules / ".bin/remotion").is_symlink()
+    assert (staged_modules / ".bin/remotion").resolve() == staged_cli
+    assert (modules / ".bin/remotion").resolve() == cli
+
+
 def test_example_pack_validates():
     from astrid.core.pack.validate import validate_pack
 

@@ -37,8 +37,12 @@ def stage_source(work: Path) -> Path:
     shutil.copytree(PACK, source / "astrid/packs/hello_renderer")
     modules = ROOT / "remotion/node_modules"
     if modules.is_dir():
-        # Reuse the installed dependency tree, not a second version of the code.
-        (source / "remotion/node_modules").symlink_to(modules, target_is_directory=True)
+        # Copy the already locked installation into the staged project. A
+        # directory symlink points the Composition package and CLI outside
+        # that project, which the production runtime correctly refuses.
+        # Preserve npm's relative executable links and file modes; do not
+        # reinstall, resolve new dependencies, or modify the original tree.
+        shutil.copytree(modules, source / "remotion/node_modules", symlinks=True)
     return source
 
 
