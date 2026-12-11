@@ -1757,8 +1757,14 @@ def test_cc8_off_zero_still_retains_authored_control_refusals(tmp_path, field, v
     raw = {"version": 2, "duration": 3, "prompt": "Animate", "media": [
         {"asset": "still.png", "role": "timeline", "modality": "image", "at": {"frame": 61}}]}
     (raw if field == "continuation" else raw["media"][0])[field] = value
-    with pytest.raises((H3RequestError, PreparationError), match="latent_pin|explicit edits, anchors or continuation"):
-        prepare_request(normalize_request(raw), out_dir=tmp_path / "refused")
+    if field == "continuation":
+        with pytest.raises(H3RequestError) as error:
+            prepare_request(normalize_request(raw), out_dir=tmp_path / "refused")
+        assert type(error.value) is H3RequestError
+        assert str(error.value) == "request contains unsupported field(s): continuation"
+    else:
+        with pytest.raises((H3RequestError, PreparationError), match="latent_pin|explicit edits, anchors or continuation"):
+            prepare_request(normalize_request(raw), out_dir=tmp_path / "refused")
     assert not (tmp_path / "refused").exists()
 
 
