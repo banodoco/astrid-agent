@@ -1674,3 +1674,83 @@ def test_internal_http_status_preserves_error_envelope_and_classification(outcom
         assert absent.value.status is None
         assert absent.value.details == details
         assert _uncertain_wire_failure(absent.value, body) == "unknown"
+
+def test_same_head_reserved_identity_refusal_is_typed_on_wire(real_runtime, tmp_path, monkeypatch):
+    import copy
+
+    from astrid.sdk.timeline.sync import CommitRefused
+    from tests.sdk.timeline_moved_fixture import moved_case
+
+    _, client, project, path, owner = moved_case(real_runtime, tmp_path)
+    owner.commit(lambda working: working.clip("a").remove(),
+                 label="Retire clip", idempotency_key="retire-clip")
+    base = copy.deepcopy(owner.head)
+    send = client.timelines.commit
+    replies, evaluations = [], []
+
+    def observe(*args, **kwargs):
+        result = send(*args, **kwargs)
+        replies.append(result)
+        return result
+
+    monkeypatch.setattr(client.timelines, "commit", observe)
+
+    def readd(working):
+        evaluations.append(1)
+        working.add_text("Retired id", at=0, hold=1, track="titles", id="a")
+
+    with pytest.raises(CommitRefused) as caught:
+        owner.commit(readd, label="Reallocate retired clip", idempotency_key="reallocate-clip")
+
+    assert evaluations == [1] and len(replies) == 1
+    reply = replies[0]
+    assert not reply.ok and reply.error._http_status == 409
+    raw = reply.error.as_dict()
+    details = raw["details"]
+    assert details["status"] == details["outcome"] == "refused"
+    assert details["reason"] == "identity_collision"
+    assert details["base"] == details["current"] == base
+    assert raw["message"] == "created identity was already reserved"
+    assert details["conflicts"][0]["ref"] == "parent/clip:a"
+    assert caught.value.failure == raw
+    assert "ids of removed clips stay reserved" in str(caught.value)
+    state = json.loads(path.read_bytes())
+    assert state["flight"] is None and not state["pending"]
+    assert not state.get("pending_changes") and state["base"] == base
+    assert owner.head == base
+
+@pytest.mark.parametrize("current_known", [True, False], ids=["same-head", "missing-head"])
+def test_untyped_reserved_identity_collision_keeps_exact_function_flight(connected, current_known):
+    import copy
+
+    from tests.sdk.test_timeline_open_commit_v2 import opened
+
+    tl = opened(connected)
+    _, generated, path = connected
+    evaluations = []
+    base = copy.deepcopy(generated.head)
+    details = {"status": "conflict", "reason": "identity_collision",
+               "code": "identity_collision", "base": base,
+               "current": copy.deepcopy(base) if current_known else None,
+               "conflicts": [{"kind": "identity_collision", "ref": "parent/clip:a", "path": []}]}
+    generated.refusal = ApiError(409, "conflict", "created identity was already reserved", details=details)
+
+    def edit(working):
+        evaluations.append(1)
+        working.move("parent/clip:a", 5)
+
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        tl.commit(edit, idempotency_key="reserved-id-unknown")
+    state = json.loads(path.read_bytes())
+    original = generated.calls[-1]
+    assert caught.value.failure["details"] == details
+    assert state["flight"]["key"] == original[1] == "reserved-id-unknown"
+    assert state["flight"]["body"].encode() == original[0]
+    assert state["pending"] == json.loads(original[0])["commands"]
+    assert not state.get("pending_changes") and evaluations == [1]
+
+    generated.refusal = None
+    opened(connected).commit(edit, idempotency_key="reserved-id-unknown")
+    assert generated.calls[-1] == original
+    assert evaluations == [1]
+    assert json.loads(path.read_bytes())["flight"] is None

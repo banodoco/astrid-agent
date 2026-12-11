@@ -188,7 +188,18 @@ def test_real_import_checker_refusal(repo, root, payload):
     with pytest.raises(PackInstallError) as failure:
         install(repo, root)
     assert failure.value.code == "import_violation"
+    assert "unsafe.py:1" in str(failure.value)
     assert snapshot(root / "hello_ext") == before
+
+
+def test_shallow_clone_source_is_named_not_called_ambiguous(repo, root, tmp_path):
+    shallow = tmp_path / "shallow"
+    git(tmp_path, "clone", "-q", "--depth", "1", repo.bare.as_uri(), str(shallow))
+    with pytest.raises(PackInstallError) as failure:
+        install_pack(source=shallow, revision="main", pack_id="hello_ext", packs_root=root)
+    assert failure.value.code == "unreachable_revision"
+    assert "shallow clone" in str(failure.value)
+    assert_clean(root)
 
 
 @pytest.mark.parametrize("extra", ["surprise: true\n", "engines: {local: {recipe: ../escape.json}}\n"])

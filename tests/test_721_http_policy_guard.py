@@ -152,7 +152,7 @@ POLICY_OPENINGS = {
     ),
     ("astrid/omp_agent.py", "_run_key_command", "urllib.request.urlopen"): (
         1,
-        "65affbfda7adea1099e88456c39cede21e2f9d70341be31f562e916ebb094d05",
+        "c0b3d784edee10ad51db635941807a4ad0f4bafe45a31c01a3066604feb91083",
     ),
     (
         "astrid/packs/rendering/actions/sprite_sheet/upscale.py",
@@ -193,7 +193,7 @@ LOOPBACK_HTTP_OPENINGS = {
     ),
     ("astrid/installer/backend.py", "Backend.verify", "urllib.request.build_opener"): (
         1,
-        "8f62205e9b476c2be3b20967ff6952d46fd389d8dca14935ae5b94c997d97201",
+        "fab47c650464818e8daddb5cdec8410dd2b88e4b66e3ceb8cf6fe192be036e7e",
     ),
     ("astrid/mcp_server.py", "_comfy_workflow_import", "urllib.request.build_opener"): (
         1,

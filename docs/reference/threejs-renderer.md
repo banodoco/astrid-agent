@@ -60,7 +60,10 @@ The render runtime lives in the existing `remotion/` project:
 
 2. **Chrome Headless Shell** — `@remotion/renderer` downloads its bundled
    Chrome Headless Shell into `remotion/node_modules/.remotion/`. Do not
-   depend on system Chrome or Playwright caches.
+   depend on system Chrome or Playwright caches. Offline or in a sandbox that
+   cannot download it, point Remotion at an existing browser with
+   `ASTRID_REMOTION_BROWSER_EXECUTABLE` (see
+   [run from source](../setup/run-from-source.md)).
 
 3. **ANGLE** — `remotion/remotion.config.ts` sets
    `Config.setChromiumOpenGlRenderer('angle');`. This is a project-wide
@@ -85,8 +88,8 @@ result = sdk.invoke(
 )
 ```
 
-`sdk.invoke(..., selector="rendering.threejs")` accepts complete timelines only
-(no native frame windows) and takes **no backend_config in v1** — any
+`sdk.invoke(..., selector="rendering.threejs")` accepts complete timelines and
+native frame windows (see the matrix below) and takes **no backend_config in v1** — any
 non-empty `rendering.threejs` own-namespace config is rejected.
 
 ### Accepted (v1 support matrix)
@@ -98,6 +101,7 @@ non-empty `rendering.threejs` own-namespace config is rejected.
 | `text` fields: `content`, `fontSize`, `color`, `align`, `bold` | Accepted — exact set |
 | `params` fields: `anchor`, `offsetX`, `offsetY`, `textShadow`, `maxWidth`, `weight` | Accepted — exact set |
 | Canvas `width`/`height`/`fps` (positive integers) | Required |
+| Native frame window whose FPS equals the canvas FPS | Accepted — `source_range` and `speed` resampling are not supported; use clip from/to/speed |
 | `audio` | Must be `rendered` (output always carries a muxed AAC track) |
 
 ### Rejected
@@ -110,7 +114,7 @@ non-empty `rendering.threejs` own-namespace config is rejected.
 | `opacity` != 1 | Rejected in v1 |
 | Unknown `text` fields or unknown `params` | Rejected |
 | Unknown `rendering.threejs` backend_config keys | Rejected; any non-empty config on render | 
-| Native frame windows | Rejected — complete timelines only |
+| Native frame window with FPS different from the canvas, or with `source_range`/`speed` | Rejected |
 | `audio` other than `rendered` (e.g. passthrough) | Rejected |
 | Non-canonical profile | Rejected — 90 kHz declared timescale, always-muxed AAC, same as Remotion |
 

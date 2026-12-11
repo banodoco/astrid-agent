@@ -955,6 +955,16 @@ def _check_reservations(port, plan, current, rejected, base, memo):
                 'source_revision_id': source_revision_id,
                 'occurrence_id': identity, 'shot_id': destination})
 
+    def reserved_collision(ref):
+        error = CommandError('created identity was already reserved', kind='identity_collision', ref=ref)
+        if base is not None and current == base:
+            # This precise producer has proved a reserved identity at the
+            # original head. Runtime may emit a typed terminal refusal.
+            raise rejected(_failure(error.kind, str(error), base, current,
+                                    conflicts=[error.to_json()], path=error.path,
+                                    invalid=None, status='refused')) from error
+        raise error
+
     def scan(records, bundle, *, ordinary=False, output=None, accepted_base, requested_base,
              recorder_abi=None):
         state = State(bundle)
@@ -974,7 +984,7 @@ def _check_reservations(port, plan, current, rejected, base, memo):
             for item in items:
                 ref = item['ref']
                 if check and (ref in reserved or ref in claimed):
-                    raise CommandError('created identity was already reserved', kind='identity_collision', ref=ref)
+                    reserved_collision(ref)
                 claimed.add(ref)
             for write in record['writes']:
                 if write['ref'] == 'timeline':
@@ -1011,8 +1021,7 @@ def _check_reservations(port, plan, current, rejected, base, memo):
                 after = _reservation_refs(state)
                 collisions = (after - before) & reserved if check else set()
                 if collisions:
-                    raise CommandError('created identity was already reserved', kind='identity_collision',
-                                       ref=sorted(collisions)[0])
+                    reserved_collision(sorted(collisions)[0])
                 reserved.update(after)
             reserved.update(claimed)
             for write in record['derived_writes']:

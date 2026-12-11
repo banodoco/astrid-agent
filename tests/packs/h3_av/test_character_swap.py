@@ -505,7 +505,7 @@ def test_silent_timeline_source_does_not_claim_an_audio_baseline(monkeypatch, tm
     raw["media"][0]["edit"].append({
         "stream": "audio", "during": [0, 1], "action": "preserve",
     })
-    with pytest.raises(prepare_module.PreparationError, match="preservation requires an authoritative audio baseline"):
+    with pytest.raises(prepare_module.PreparationError, match="audio preserve edit has no source audio coverage"):
         prepare_module.prepare_request(normalize_request(raw), asset_map=asset_map)
 
 
@@ -782,10 +782,10 @@ def test_resolved_job_seals_lowering_discriminators_and_reloads(field):
         {"stream": "audio", "duration": 1, "index": 1, "channels": 2},
     ]}}
     if field == "modality":
-        raw["duration"] = "1/24"
+        raw["duration"] = "5/24"
         raw["media"] = [{"id": "clip", "asset": "clip", "role": "timeline",
                          "modality": "video", "at": {"frame": 0}}]
-        measurements["a" * 64]["tracks"] = [{"stream": "video", "duration": "1/24", "index": 0}]
+        measurements["a" * 64]["tracks"] = [{"stream": "video", "duration": "5/24", "index": 0}]
 
     changed = copy.deepcopy(raw)
     if field == "channels":
@@ -880,7 +880,7 @@ def test_resolved_job_retains_authored_continuation_strength(tmp_path):
 
     source = tmp_path / "source.mkv"
     _av(source, frames=42, color="blue", frequency=440)
-    raw = {"version": 2, "prompt": "Continue", "duration": 2, "continuation": True,
+    raw = {"version": 2, "prompt": "Continue", "duration": 2,
            "media": [{"asset": "source", "role": "timeline", "modality": "video",
                       "at": {"frame": 0}, "range": [0, 1.75],
                       "edit": [{"stream": "audio", "during": [1.75, 2]}]}]}
@@ -898,7 +898,7 @@ def test_resolved_job_retains_authored_continuation_strength(tmp_path):
     from vibecomfy.cli_loader import load_workflow_any
     graph = load_workflow_any(result["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=result["workflow_inputs"])
     context_id, context = next((key, row) for key, row in graph.items()
-                               if row["class_type"] == "MiniMaxH3StartMaskedContext")
+                               if row["class_type"] == "MiniMaxH3ExistingVideoMaskedContext")
     timing = result["continuation_timing"]
     assert context["inputs"]["context_length"] == timing["context_frames"] == 39
     assert context["inputs"]["audio_feather_ticks"] == 8

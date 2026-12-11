@@ -106,10 +106,17 @@ def admit(ctx, command):
     for value in command['args']['inputs']:
         pin = value['pin']
         matches = [row for row in ctx.verified_media if equal(row.get('pin'), pin)]
-        if (pin['media_id'] != pin['content_digest'] or not matches
-                or any(not equal(row, matches[0]) for row in matches)
-                or matches[0].get('object_id') != pin['media_id']):
-            raise CommandError('media admission requires exact Runtime input', kind='dependency_changed')
+        identity_fields = ('object_id', 'media_type', 'size', 'width', 'height', 'duration_seconds')
+        if pin['media_id'] != pin['content_digest'] or not matches:
+            raise CommandError('media admission requires exact Runtime input: no matching verified row',
+                               kind='dependency_changed')
+        differing = [key for key in identity_fields if any(
+            not equal(row.get(key), matches[0].get(key))
+            for row in matches[1:] if key in row or key in matches[0])]
+        if matches[0].get('object_id') != pin['media_id'] or differing:
+            fields = ', '.join(differing or ['object_id'])
+            raise CommandError('media admission requires exact Runtime input: verified rows differ '
+                               f'in {fields}', kind='dependency_changed')
         if not any(equal(row['pin'], pin) for row in ctx.record['dependencies']):
             ctx.dependency('media.input:' + pin['media_id'], 'media', pin)
         if 'selection' in value:
