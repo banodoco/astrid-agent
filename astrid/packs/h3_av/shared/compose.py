@@ -187,11 +187,11 @@ def _has_continuation_video(preparation: Mapping[str, Any]) -> bool:
                 and video[0].get("source_offset") == 0
                 and video[0]["interval"][0] == 0
                 and video[0]["interval"][1] < job["canvas"]["frames"])
+    from .request_v2 import has_preserved_video_prefix
+
     request = preparation.get("request", {})
     return (isinstance(request, Mapping) and request.get("version") == 2
-            and bool(request.get("continuation"))
-            and any(item.get("role") == "timeline" and item.get("modality") == "video"
-                    for item in request.get("media", [])))
+            and has_preserved_video_prefix(request.get("media", []), request.get("duration")))
 
 
 def _has_editable_timeline(preparation: Mapping[str, Any]) -> bool:

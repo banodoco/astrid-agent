@@ -409,12 +409,11 @@ def effective_settings(request: H3Request) -> dict[str, Any]:
     if "adapter" in settings:
         if not isinstance(media, list):
             raise H3RequestError("character_swap_v1 requires normalized v2 media")
-        _validate_character_swap_media(settings, media, request.value.get("continuation", False),
-                                       duration=request.value.get("duration"))
+        _validate_character_swap_media(settings, media, duration=request.value.get("duration"))
     return settings
 
 
-def _validate_character_swap_media(settings: Mapping[str, Any], media: list[dict[str, Any]], continuation: bool,
+def _validate_character_swap_media(settings: Mapping[str, Any], media: list[dict[str, Any]],
                                    *, duration: Any = None) -> None:
     if "adapter" not in settings:
         return
@@ -433,7 +432,7 @@ def _validate_character_swap_media(settings: Mapping[str, Any], media: list[dict
     # This is only the bounded two-owner geometry. Preparation subsequently
     # proves both measured AV trims and compilation validates the sealed plan.
     native_bridge = False
-    if len(timeline) == len(videos) == 2 and not continuation:
+    if len(timeline) == len(videos) == 2:
         spans = []
         for item in videos:
             first = item.get("resolved_at", {}).get("value")
@@ -465,9 +464,6 @@ def _validate_character_swap_media(settings: Mapping[str, Any], media: list[dict
         or (not native_prefix and not native_bridge and modalities.count("video") < minimum["video"])
     ):
         raise H3RequestError("character_swap_v1 references: lowering requires at least one video (<Video 1>) and one image (<Picture 1>); further references are allowed but untested")
-    if continuation and not native_prefix:
-        conflict = LIMITS["LoRA"]["conflicts"][0]
-        raise H3RequestError(f"{conflict['features'][0]} and {conflict['features'][1]}: {conflict['reason']}; {conflict['fix']}")
     if any(item.get("modality") == "audio" for item in timeline) and not any(item.get("modality") == "video" for item in timeline):
         conflict = LIMITS["LoRA"]["conflicts"][2]
         raise H3RequestError(f"{conflict['features'][0]} and {conflict['features'][1]}: {conflict['reason']}; {conflict['fix']}")
@@ -493,8 +489,39 @@ def _validate_character_swap_media(settings: Mapping[str, Any], media: list[dict
             raise H3RequestError("character_swap_v1 does not support the implicit continuation route; declare the timeline's video edit permissions")
 
 
+def prefix_video_geometry(media: list[dict[str, Any]], duration: Any, *, allow_unresolved: bool = False) -> bool:
+    """One video placed at frame zero, leaving a nonempty generated suffix."""
+    timelines = [item for item in media if item.get("role") == "timeline"]
+    if len(timelines) != 1 or duration is None:
+        return False
+    source = timelines[0]
+    if source.get("modality") != "video" and not (allow_unresolved and source.get("modality") is None):
+        return False
+    if source.get("resolved_at", {}).get("value") != 0:
+        return False
+    selected = source.get("resolved_range")
+    if selected is None and "range" in source:
+        try:
+            selected = [resolve_time(point, clock=FPS, end=None, source=True, path="prefix.range")
+                        for point in source["range"]]
+        except H3RequestError:
+            return allow_unresolved
+    if selected is None:
+        return allow_unresolved
+    return (len(selected) == 2 and 0 <= selected[0] < selected[1]
+            and selected[1] - selected[0] < Fraction(duration) * FPS)
+
+
+def has_preserved_video_prefix(media: list[dict[str, Any]], duration: Any,
+                               *, allow_unresolved: bool = False) -> bool:
+    """Derive continuation from placement and video ownership, not a request switch."""
+    return prefix_video_geometry(media, duration, allow_unresolved=allow_unresolved) and not any(
+        edit.get("stream") == "video" and edit.get("action") == "generate" and edit.get("strength", 1) > 0
+        for item in media if item.get("role") == "timeline" for edit in item.get("edit", ()))
+
+
 def continuation_prefix_conflict(media: list[dict[str, Any]], continuation: bool, duration: Any = None) -> str | None:
-    """Refuse generated video edits within an explicitly continued prefix.
+    """Refuse generated video edits within a placed prefix.
 
     Unmeasured source ranges are checked again after preparation resolves them.
     """
@@ -515,10 +542,13 @@ def continuation_prefix_conflict(media: list[dict[str, Any]], continuation: bool
         for edit_index, edit in enumerate(item.get("edit", [])):
             interval = edit.get("resolved", {}).get("range")
             if (edit.get("stream") == "video" and edit.get("action") == "generate"
+                    and edit.get("strength", 1) > 0
                     and isinstance(interval, list) and len(interval) == 2
                     and max(start, interval[0]) < min(end, interval[1])):
                 label = f"media[{index}].edit[{edit_index}]"
-                return f"{conflict['features'][0]} and {label}: {conflict['reason']}; {conflict['fix']}"
+                if item.get("id"):
+                    label = f"{item['id']}.edit[{edit_index}] ({label})"
+                return f"{label}: {conflict['reason']}; {conflict['fix']} (two jobs)"
     return None
 
 
@@ -551,7 +581,7 @@ def _identity_value(value: Mapping[str, Any]) -> dict[str, Any]:
 def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] | None = None) -> H3Request:
     if "_derived_pass_view" in raw:
         raise H3RequestError("derived pass view cannot be executed: rebuild it from the full request")
-    _unknown(raw, {"version", "prompt", "duration", "media", "settings", "continuation", "output"}, "request")
+    _unknown(raw, {"version", "prompt", "duration", "media", "settings", "output"}, "request")
     if raw.get("version") != 2: raise H3RequestError("version must be 2")
     prompt = raw.get("prompt")
     if isinstance(prompt, list) and prompt and all(isinstance(segment, Mapping) for segment in prompt):
@@ -572,14 +602,10 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
         raise H3RequestError("prompt must be a non-empty string")
     media_raw = raw.get("media")
     if not isinstance(media_raw, list): raise H3RequestError("media must be an array")
-    continuation = raw.get("continuation", False)
-    if type(continuation) is not bool: raise H3RequestError("continuation must be boolean")
     from .generation import DEFAULT_SIZE, LIMITS
     output = _object(raw.get("output", {}), "output") or {}
     _unknown(output, {"size", "lead_in"}, "output")
     lead_in = DEFAULT_LEAD_IN
-    if "output" in raw and not continuation and ("size" not in output or "lead_in" in output):
-        raise H3RequestError("output.lead_in is valid only for a continuation; generation output must declare size")
     if "lead_in" in output:
         lead_in = lead_in_mode(output["lead_in"], "output.lead_in")
     size = output.get("size", DEFAULT_SIZE)
@@ -789,38 +815,12 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
                         for i, t in enumerate(segment["during"])]
                 if span[1] <= span[0]:
                     raise H3RequestError(f"{path} must have end > start")
-    if continuation and tuple(size) != tuple(LIMITS["place"]["limits"]["continuation_canvas"]["value"]):
-        native_prefix = False
-        for item in occurrences:
-            if (item["role"] != "timeline" or item.get("modality") not in (None, "video")
-                    or duration_fraction is None):
-                continue
-            try:
-                first = resolve_time(item["at"], clock=FPS, end=end_frame, point=True,
-                                     path=f"{item.get('id', item['occurrence_id'])}.at")
-            except H3RequestError:
-                continue
-            if first != 0:
-                continue
-            selected = item.get("resolved_range")
-            if selected is None and "range" in item:
-                try:
-                    selected = [resolve_time(point, clock=FPS, end=None, source=True,
-                        path=f"{item.get('id', item['occurrence_id'])}.range[{index}]")
-                        for index, point in enumerate(item["range"])]
-                except H3RequestError:
-                    pass  # End-relative source bounds still require measurement.
-            # Refuse only geometry that rules out a prefix. Preparation owns
-            # the measured range and all native context admission checks.
-            if selected is None or 0 < selected[1] - selected[0] < end_frame:
-                native_prefix = True
-                break
-        if not native_prefix:
-            raise H3RequestError(
-                f"output.size is limited by continuation_canvas: {LIMITS['place']['limits']['continuation_canvas']['value']}"
-            )
-    _validate_character_swap_media(settings, occurrences, continuation, duration=duration)
-    prefix_conflict = continuation_prefix_conflict(occurrences, continuation, duration)
+    if ("output" in raw and not has_preserved_video_prefix(occurrences, duration, allow_unresolved=True)
+            and ("size" not in output or "lead_in" in output)):
+        raise H3RequestError("output.lead_in is valid only for a continuation; generation output must declare size")
+    _validate_character_swap_media(settings, occurrences, duration=duration)
+    prefix_conflict = continuation_prefix_conflict(
+        occurrences, prefix_video_geometry(occurrences, duration), duration)
     if prefix_conflict:
         raise H3RequestError(prefix_conflict)
     reference_counts = {
@@ -834,7 +834,7 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
             if not 1 <= int(ordinal) <= reference_counts[kind] and any(item["role"] == "timeline" for item in occurrences):
                 location = f"prompt[{index}].text: " if isinstance(prompt, list) else ""
                 raise H3RequestError(f"{location}<{kind} {ordinal}> names no reference; placed items and guides have no prompt tags")
-    value = {"version": 2, "prompt": prompt, "duration": duration, "media": occurrences, "settings": settings, "continuation": continuation, "profile": PROFILE, "output_count": 1}
+    value = {"version": 2, "prompt": prompt, "duration": duration, "media": occurrences, "settings": settings, "profile": PROFILE, "output_count": 1}
     value["canvas"] = {"width": width, "height": height}
     if lead_in != DEFAULT_LEAD_IN:
         value["output"] = {"lead_in": lead_in}
@@ -844,6 +844,8 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
 
 def read_prepared_request(raw: Mapping[str, Any], expected_digest: Any, *, require_normalized_v2: bool = False) -> H3Request:
     if not isinstance(expected_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_digest): raise H3RequestError("prepared request digest is missing or malformed")
+    if raw.get("version") == 2 and "continuation" in raw:
+        raise H3RequestError("request contains unsupported field(s): continuation")
     if raw.get("version") == 2 and raw.get("profile") == PROFILE and raw.get("output_count") == 1:
         encoded = json.dumps(json_times(raw if "model_tags" in raw else _identity_value(raw)), ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
         request = H3Request(value=_read_times(raw), digest=hashlib.sha256(encoded).hexdigest())
@@ -861,7 +863,7 @@ def timeline_image_limit_error(value: Mapping[str, Any]) -> str | None:
     for item in value["media"]:
         if item.get("role") != "timeline" or item.get("modality") != "image":
             continue
-        if item.get("edit") or item.get("hard") or item.get("latent_pin") or value.get("continuation"):
+        if item.get("edit") or item.get("hard") or item.get("latent_pin"):
             return "timeline image lowering does not support explicit edits, anchors or continuation"
         if item.get("hold", "chunk") not in ("chunk", "frame"):
             return "timeline image hold must be chunk or frame"

@@ -366,7 +366,7 @@ def test_continuation_refuses_prefix_audio_grants_before_artifacts(tmp_path, fix
 
     source = tmp_path / "source.mkv"
     _av(source, frames=42, color="blue", frequency=440)
-    raw = {"version": 2, "prompt": "Continue", "duration": 2, "continuation": True,
+    raw = {"version": 2, "prompt": "Continue", "duration": 2,
            "media": [{"id": "prefix", "asset": "source", "role": "timeline", "modality": "video",
                       "at": {"frame": 0}, "range": [0, 1.75], "edit": [{"stream": "audio", "during": [0, 1]}]}]}
     files = {"source": str(source)}
@@ -625,7 +625,7 @@ def test_native_continuation_binds_zero_one_or_two_actual_reference_slots(tmp_pa
 
 
 def test_unsupported_capabilities_fail_before_graph_submission(tmp_path: Path) -> None:
-    document = {"version": 2, "prompt": "continue", "duration": 7, "continuation": True,
+    document = {"version": 2, "prompt": "continue", "duration": 7,
                 "media": [{"id": "source", "asset": "source.mp4", "role": "timeline", "modality": "video",
                            "at": {"frame": 0}, "range": [0, 4]},
                           *[{"asset": "reference.png", "role": "reference", "modality": "image"}

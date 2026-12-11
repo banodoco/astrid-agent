@@ -316,8 +316,8 @@ def _captured_continuation_request(value: Mapping[str, Any]) -> bool:
     Native-only canvas, conditioning and controls keep their native lowering.
     The selected pass is sealed below; compilers never reread this request flag.
     """
-    if not value.get("continuation"):
-        return False
+    # The public selector is gone; captured lowering is not selectable.
+    return False
     canvas = value.get("canvas", {"width": DEFAULT_SIZE[0], "height": DEFAULT_SIZE[1]})
     if (canvas["width"], canvas["height"]) != DEFAULT_SIZE or value.get("settings", {}).get("adapter"):
         return False
@@ -718,6 +718,8 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
     from .request_v2 import (
         FPS,
         continuation_prefix_conflict,
+        has_preserved_video_prefix,
+        prefix_video_geometry,
         effective_settings,
         json_times,
         resolve_time,
@@ -743,7 +745,10 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
         # The sort is stable; each authored span (including overlap or gaps)
         # remains independently inspectable on the final delivery clock.
         prompt = sorted(segments, key=lambda row: row["interval"][0])
-    prefix_conflict = continuation_prefix_conflict(value["media"], value.get("continuation", False), value.get("duration"))
+    if "lead_in" in value.get("output", {}) and not has_preserved_video_prefix(value["media"], value.get("duration")):
+        raise PreparationError("output.lead_in is valid only for a continuation; generation output must declare size")
+    prefix_conflict = continuation_prefix_conflict(
+        value["media"], prefix_video_geometry(value["media"], value.get("duration")), value.get("duration"))
     if prefix_conflict:
         raise PreparationError(prefix_conflict)
     placed, grants, conditioning, bindings = [], [], [], []
@@ -1465,14 +1470,6 @@ def _admit_conditioning(request: H3Request, assets: list[dict[str, Any]], warnin
             raise PreparationError(f"per modality total 15 seconds: {modality} selects {float(total):.3f}s")
         if total >= limit - uncertainty:
             warnings.append({"limit": "modality_seconds", "message": f"{modality} selects {float(total):.3f}s near the modality duration limit."})
-    # Only the reference-only legacy request uses the captured continuation slots.
-    # A native prefix has a timeline item and retains the shared builder capacity.
-    if request.value.get("continuation") is True and all(
-        item.get("role") == "reference" for item in request.value["media"]
-    ):
-        allowed = LIMITS["place"]["limits"]["continuation_references"]["value"]
-        if any(counts[modality] > allowed[modality] for modality in counts):
-            raise PreparationError(f"continuation references {allowed}: supplied references exceed lowering slots")
     return measurements
 
 

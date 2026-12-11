@@ -21,7 +21,7 @@ from astrid.packs.h3_av.shared.verify import verify_candidate
 
 def _request():
     return normalize_request({
-        "version": 2, "duration": 6, "prompt": "Continue the speaker into the requested end state.", "continuation": True,
+        "version": 2, "duration": 6, "prompt": "Continue the speaker into the requested end state.",
         "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
                    "at": {"frame": 0}, "range": [0, 5]}],
         "settings": {},
