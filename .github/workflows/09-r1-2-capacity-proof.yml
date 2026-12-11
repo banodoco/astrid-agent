@@ -1,0 +1,168 @@
+name: 09 R1.2 Agent-only Windows capacity diagnostic
+run-name: R1.2 Windows capacity diagnostic ${{ github.sha }}
+
+# Non-landing Windows diagnostic approved in astrid-dev #2686/7639077952.
+on:
+  push:
+    branches: [proof/09/R1.2-windows-768-diagnostic]
+    paths: [.github/workflows/09-r1-2-capacity-proof.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: r12-capacity-windows-768-diagnostic
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    if: ${{ github.event_name == 'push' && github.repository == 'banodoco/astrid-agent' && github.ref == 'refs/heads/proof/09/R1.2-windows-768-diagnostic' && github.run_attempt == 1 && github.event.before == '02d05a0d452e3dd4b4ff20956209c976cbb7055b' && github.event.after == github.sha && !github.event.forced }}
+    name: R1.2 observe ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x64
+            runner: windows-2025
+    env:
+      B1_APPROVED_TARGET: ${{ matrix.target }}
+      B1_LEAD_MAPPING: https://github.com/banodoco/astrid-dev/issues/2686#issuecomment-7446960211
+      R12_RULING: https://github.com/banodoco/astrid-dev/issues/2686#issuecomment-7639077952
+      R12_RETRY_RULING: https://github.com/banodoco/astrid-dev/issues/2686#issuecomment-7639077952
+      B1_APPROVED_PROOF_SHA: ${{ github.sha }}
+      GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
+    steps:
+      - name: Keep checkout bytes identical on all runners
+        shell: bash
+        run: git config --global core.autocrlf false
+      - name: Check out exact Agent-only proof commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          path: proof
+          persist-credentials: false
+      - name: Check out exact App bootstrap and manifest producer (read-only)
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-app
+          ref: 0c3a366b369febf4481b0adcff518d76bdf5f1d7
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20.19.4'
+      - name: Validate and compile isolated collector
+        env:
+          B1_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: bash
+        run: |
+          test "$B1_RUNNER_ENVIRONMENT" = github-hosted
+          python -m py_compile proof/tests/proof/09-r1.2-capacity/capacity-collector.py
+      - name: Observe cold install, retained-version update and generated-workspace backup
+        env:
+          B1_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+          import types
+
+          proof = Path("proof").resolve(strict=True)
+          candidate = Path("candidate").resolve(strict=True)
+          artifact = (Path(os.environ["RUNNER_TEMP"]) / "r12-capacity-artifact").resolve()
+          artifact.mkdir(parents=True, exist_ok=True)
+          agent = "02d05a0d452e3dd4b4ff20956209c976cbb7055b"
+          workflow_path = ".github/workflows/09-r1-2-capacity-proof.yml"
+          collector_path = "tests/proof/09-r1.2-capacity/capacity-collector.py"
+          inputs_path = "tests/proof/09-r1.2-capacity/manifest-inputs.json"
+
+          def require(ok, message):
+              if not ok:
+                  raise RuntimeError(message)
+
+          def git(*args):
+              return subprocess.check_output(["git", "-C", str(proof), *args], text=True).strip()
+
+          head = git("rev-parse", "HEAD")
+          require(head == os.environ["GITHUB_SHA"] == os.environ["GITHUB_WORKFLOW_SHA"]
+                  == os.environ["B1_APPROVED_PROOF_SHA"], "wrong diagnostic workflow/checkout SHA")
+          require(os.environ["R12_RETRY_RULING"] == "https://github.com/banodoco/astrid-dev/issues/2686#issuecomment-7639077952"
+                  and os.environ["B1_APPROVED_TARGET"] == "windows-x64", "wrong diagnostic ruling/target")
+          parents = ["1a21d6bd5a3f6d425ccafb3aa780007ce930a024", "fb2dd718cbaa86a5924cfe36f56835fb0fee1273"]
+          require(git("show", "-s", "--format=%P", head) == agent
+                  and git("show", "-s", "--format=%P", agent).split() == parents,
+                  "unexpected ancestry")
+          require(set(git("diff", "--name-only", agent, head).splitlines()) == {workflow_path, collector_path, inputs_path},
+                  "unexpected product change")
+          require(git("hash-object", collector_path) == "c8876c63777ee7f55ea4032ce373b89fadca4fd1"
+                  and git("hash-object", inputs_path) == "5bd8ac12cfc259caded481411cafafd850887195",
+                  "retained collector or frozen inputs changed")
+
+          source_file = proof / collector_path
+          source = source_file.read_text(encoding="utf-8")
+          module = types.ModuleType("r12_capacity_diagnostic")
+          module.__file__ = str(source_file)
+          sys.modules[module.__name__] = module
+          exec(compile(source, str(source_file), "exec"), module.__dict__)
+          (artifact / "diagnostic-provenance.json").write_text(json.dumps({
+              "diagnostic_ruling": os.environ["R12_RETRY_RULING"],
+              "product_parents": parents,
+              "diagnostic_workflow_sha": head,
+              "agent_sha": agent,
+              "target": "windows-x64",
+              "collector_git_blob": "c8876c63777ee7f55ea4032ce373b89fadca4fd1",
+              "frozen_inputs_git_blob": "5bd8ac12cfc259caded481411cafafd850887195",
+              "effective_collector_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
+              "runtime_adaptation": "only retain cold install log after phase",
+          }, indent=2) + "\n", encoding="utf-8")
+          original_phase = module.phase
+
+          def phase_with_cold_log(name, argv, env, layout, allocation, artifact, timeout):
+              try:
+                  return original_phase(name, argv, env, layout, allocation, artifact, timeout)
+              finally:
+                  if name == "cold_direct_install":
+                      # The pinned PS bootstrap appends child stderr to install.log.
+                      # Backend.run likewise records both separate/merged command output
+                      # and the CLI's actual traceback there. Copy the exact known
+                      # disposable-root log after sampling stops, before any update.
+                      source_log = layout.log_dir / "install.log"
+                      retained_log = artifact / "cold_direct_install.install.log"
+                      details = {"source": str(source_log), "retained": False}
+                      try:
+                          shutil.copyfile(source_log, retained_log)
+                          data = retained_log.read_bytes()
+                          details.update({"retained": True, "bytes": len(data),
+                                          "sha256": hashlib.sha256(data).hexdigest()})
+                      except OSError as exc:
+                          details["error"] = str(exc)
+                      (artifact / "cold_direct_install.log-retention.json").write_text(
+                          json.dumps(details, indent=2) + "\n", encoding="utf-8")
+
+          module.phase = phase_with_cold_log
+          sys.argv = [str(source_file), "--target", "windows-x64",
+                      "--proof-source", str(proof), "--candidate", str(candidate),
+                      "--artifact", str(artifact)]
+          raise SystemExit(module.main())
+          PY
+      - name: Retain raw samples, observation, child stderr and cold install log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          retention-days: 30
+          name: r12-capacity-diagnostic-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/r12-capacity-artifact/
+          if-no-files-found: warn
+          compression-level: 0
