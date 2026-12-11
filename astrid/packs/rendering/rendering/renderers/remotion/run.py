@@ -1509,10 +1509,12 @@ def _execute_remotion_locked(
             frame_session.retain_staged_public_root(staged_public_root)
         else:
             progress_path = os.environ.get("ASTRID_PROGRESS_PATH") if os.environ.get("ASTRID_INTERNAL_INVOCATION") == "1" else None
-            if progress_path:
+            liveness_path = os.environ.get("ASTRID_RENDER_LIVENESS_PATH")
+            if progress_path or liveness_path:
                 log_path = remotion_temp_root / "frame-progress.log"
                 with log_path.open("w") as stdout_log, RemotionProgressRelay(
-                    log_path, progress_path=progress_path, notices=revision_notices
+                    log_path, progress_path=progress_path, notices=revision_notices,
+                    liveness_path=liveness_path,
                 ):
                     completed = subprocess.run(
                         remotion_args, cwd=str(project_dir),
@@ -1525,7 +1527,7 @@ def _execute_remotion_locked(
                     capture_output=True, check=False, text=True)
             if diagnostic_trace:
                 diagnostic_stdout = completed.stdout
-                if diagnostic_stdout is None and progress_path:
+                if diagnostic_stdout is None and (progress_path or liveness_path):
                     with log_path.open("rb") as log:
                         log.seek(max(0, log_path.stat().st_size - 65536))
                         diagnostic_stdout = log.read().decode("utf-8", "replace")

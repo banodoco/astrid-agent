@@ -582,6 +582,7 @@ def _readiness(value, args, source, *, consent_valid=True, node_evidence=None, m
     evidence_fixes = {}
     for index, gap in enumerate(gaps):
         code, state, who = gap["code"], gap["state"], gap["who"]
+        message = f"{code}: {state}"
         fix_id = f"requirements-{index + 1}"
         retry = _retry_argv(args, source, value, consent_valid=consent_valid)
         item = rows.get(gap["requirement"])
@@ -590,12 +591,17 @@ def _readiness(value, args, source, *, consent_valid=True, node_evidence=None, m
                 raise ValueError("unapproved node lacks its exact public P56 code")
             node = item["node"]
             consent_code = item["approval"]["consent_code"]
-            step = (f"Show the person {node['repo']}@{node['commit']} and recipe "
+            message = "No matching reviewed pin or approval is shown for this exact node pack."
+            step = ("Approval is required before installing or loading this code. "
+                    f"Show the person {node['repo']}@{node['commit']} and recipe "
                     f"{item['recipe_sha256']} on the {value['target']['placement_class']} target. "
-                    "Third-party code can access that target's files, credentials and network. "
-                    "Dependencies are resolved at install time; install.py is never run. "
-                    "Preview runs no code. Only after informed approval, recheck with "
-                    f"code={consent_code}; this is not a saved approval or Runtime grant.")
+                    "Review the declared dependencies. If installed or loaded, third-party code can "
+                    "access files, credentials and network available to the target process. "
+                    "Dependencies may be resolved at install time. Astrid will not run install.py, "
+                    "even with a matching code. Review any extra setup separately. "
+                    "Only after informed approval, recheck the preview with "
+                    f"code={consent_code}; matching the code is not proof of human approval, "
+                    "a saved approval or a Runtime grant. Otherwise stop.")
             retry.extend(["--consent", "code=" + consent_code])
             issue_code = "needs_consent"
         elif code == "stale_code_consent":
@@ -638,8 +644,48 @@ def _readiness(value, args, source, *, consent_valid=True, node_evidence=None, m
                         "replan with --add-model DEST=URL#sha256 or place the exact file manually. "
                         "Unknown, conflicting and unavailable observations are not proof of presence. "
                         "Do not carry consent across a changed declaration.")
+        if issue_code == "protected_change" or code == "node_target_conflict":
+            # Only these completed checkout observations establish a checkout.
+            # A conflict by itself may instead be a non-Git destination.
+            observed = (item or {}).get("observed")
+            observed_checkout = isinstance(observed, dict) and (
+                observed.get("state") == "present"
+                or (observed.get("state") == "conflict"
+                    and observed.get("reason") in ("repository_mismatch", "commit_mismatch", "dirty_checkout"))
+            )
+        if issue_code == "protected_change":
+            if observed_checkout and value["target"].get("owner") == "human":
+                message = "A potential change affecting the observed checkout on the user-owned target is blocked."
+                step = "Keep the observed checkout intact and leave any existing dependencies unchanged."
+            else:
+                message = "A potential change to a protected or unverified environment is blocked."
+                step = ("Verify the target and its ownership. "
+                        "Leave any existing node pack and dependencies intact.")
+            step += (" Review the change manually or choose a separate suitable target, then preview again. "
+                     "This is not permission to override protection.")
+        elif issue_code == "pin_conflict":
+            if code == "conflicting_node_refs":
+                message = "Node pack source declarations conflict or are invalid."
+                step = "Choose one compatible source pin and recipe per node pack."
+            elif code == "node_target_conflict":
+                message = "The selected target has a node pack conflict."
+                if observed_checkout:
+                    step = ("Keep the observed checkout intact. Resolve the conflict manually, "
+                            "or choose a separate suitable target.")
+                else:
+                    step = ("Leave the conflicting destination intact. Check whether it is a checkout "
+                            "before resolving the conflict manually, or choose a separate suitable target.")
+            else:
+                message = "Source or destination requirements conflict."
+                step = "Resolve the conflicting source or destination."
+                if evidence is not None:
+                    step += (" Do not replace existing files automatically. Choose the exact compatible "
+                             "model source and destination with --add-model DEST=URL#sha256.")
+            step += " Preview again; do not reuse consent after changes."
+        if code == "node_code_unapproved" or issue_code in ("pin_conflict", "protected_change"):
+            step += " This preview is read-only. Grant-dependent apply is unavailable in Release 17."
         issues.append({"code": issue_code, "severity": "error",
-                       "message": f"{code}: {state}", "details": details,
+                       "message": message, "details": details,
                        "fix_ids": [fix_id]})
         fixes.append({"id": fix_id, "who": who, "scope": "read_only",
                       "instruction": {"step": step, "then_argv": retry}, "details": fix_details})

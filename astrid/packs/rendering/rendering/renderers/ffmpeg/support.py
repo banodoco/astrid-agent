@@ -7,10 +7,13 @@ the FFmpeg renderer cannot preserve the requested semantics.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import math
+import re
 import shutil
 import struct
+import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from fractions import Fraction
@@ -979,6 +982,9 @@ def _probe_time_base_matches(
     return Fraction(*probe.time_base) == Fraction(*expected)
 
 
+ACCEPTED_ALIAS_TIME_BASE = (1, 90000)
+
+
 def _profile_support_reasons(
     request: RenderRequest, timeline_data: Mapping[str, Any]
 ) -> list[str]:
@@ -1005,7 +1011,13 @@ def _profile_support_reasons(
     for field, requested, produced in checks:
         if requested is None:
             continue
-        if field in ("fps", "time_base"):
+        if field == "time_base":
+            # 1/90000 is the Remotion/threejs pin; the mp4 timescale is a muxer
+            # detail, so accept it and report the timescale actually written.
+            equal = _rational_equal(requested, produced) or _rational_equal(
+                requested, ACCEPTED_ALIAS_TIME_BASE
+            )
+        elif field == "fps":
             equal = _rational_equal(requested, produced)
         else:
             equal = requested == produced
@@ -1129,6 +1141,59 @@ def theme_canvas_reasons_for(
     return []
 
 
+# Embedded audio on a visual clip is only refused when it is audible.  Astrid's
+# own Remotion-family renders always mux a silent AAC track
+# (--enforce-audio-track), which FFmpeg would discard without losing anything.
+SILENCE_PEAK_DB = -70.0
+SilenceProbe = Callable[[Path], bool]
+_SILENCE_CACHE: dict[str, bool] = {}
+_MAX_VOLUME = re.compile(r"max_volume:\s*(-?inf|-?[0-9.]+)\s*dB")
+
+
+def _asset_digest(entry: Mapping[str, Any], path: Path) -> str:
+    for field in ("digest", "content_sha256", "sha256", "hash"):
+        value = entry.get(field)
+        if isinstance(value, str) and value:
+            return value.removeprefix("sha256:")
+    sha = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            sha.update(chunk)
+    return sha.hexdigest()
+
+
+def probe_audio_silent(path: Path, ffmpeg: str = "ffmpeg") -> bool:
+    """True when the first audio stream's peak is at or below SILENCE_PEAK_DB.
+
+    Raises when the stream cannot be measured, so callers fail closed.
+    """
+
+    result = subprocess.run(
+        [ffmpeg, "-hide_banner", "-nostdin", "-v", "info", "-i", str(path),
+         "-map", "0:a:0", "-af", "volumedetect", "-vn", "-f", "null", "-"],
+        capture_output=True, text=True, timeout=300, check=True,
+    )
+    match = _MAX_VOLUME.search(result.stderr)
+    if match is None:
+        raise RuntimeError("volumedetect reported no max_volume")
+    return float(match.group(1)) <= SILENCE_PEAK_DB
+
+
+def _embedded_audio_is_silent(
+    entry: Mapping[str, Any],
+    path: Path,
+    silence_probe: SilenceProbe,
+) -> bool:
+    """Cached by asset digest; any failure means "not known silent"."""
+    try:
+        digest = _asset_digest(entry, path)
+        if digest not in _SILENCE_CACHE:
+            _SILENCE_CACHE[digest] = bool(silence_probe(path))
+        return _SILENCE_CACHE[digest]
+    except Exception:  # noqa: BLE001 - fail closed
+        return False
+
+
 def support(
     request: RenderRequest,
     timeline_data: Mapping[str, Any],
@@ -1140,6 +1205,7 @@ def support(
     element_adapter: Callable[[Mapping[str, Any]], str] | None = None,
     element_resolution_problem: Callable[[Mapping[str, Any]], str | None] | None = None,
     python_runtime_problem: Callable[[], str | None] | None = None,
+    silence_probe: SilenceProbe | None = None,
 ) -> SupportReport:
     """Return strict support evidence for one already-decoded request.
 
@@ -1155,6 +1221,9 @@ def support(
     reasons: list[str] = []
     probe_media = probe or ffprobe_metadata_strict
     resolve_binary = which or shutil.which
+    probe_silence = silence_probe or (
+        lambda p: probe_audio_silent(p, resolve_binary("ffmpeg") or "ffmpeg")
+    )
     binary_available: dict[str, bool] = {}
     for binary in ("ffmpeg", "ffprobe"):
         available = resolve_binary(binary) is not None
@@ -1315,7 +1384,7 @@ def support(
                 gain = effective_gain(track, clip)
             except ValueError:
                 gain = 0.0
-            if gain != 0.0:
+            if gain != 0.0 and not _embedded_audio_is_silent(entry, path, probe_silence):
                 reasons.append(
                     f"Visual clip {clip_id!r} requests embedded audio that rendering.ffmpeg would discard"
                 )

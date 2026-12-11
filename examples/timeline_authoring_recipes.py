@@ -1,7 +1,9 @@
 """Small, runnable examples for common detached authoring edits.
 
-Each function mutates the supplied working copy only. Callers should validate,
-preview, and publish the returned candidate through the canonical bundle API.
+Each function mutates the supplied working copy only. Callers should validate
+and preview the returned candidate. Publishing it through the detached bundle
+path is held and is not the default route; for new authoring, use
+``Timeline.open`` and ``tl.commit`` (see docs/timeline-authoring-capabilities.md).
 Media IDs are already-admitted Runtime identities; importing a local file stays
 at the existing ``client.media`` boundary.
 """
