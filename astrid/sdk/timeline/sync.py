@@ -188,8 +188,10 @@ class CommitTooLarge(TimelineEditError, WorkspaceClientError):
                          f"{limit:,} bytes); nothing was committed")
         self.detail = ("The request was rejected before it was read, so the edit was not applied. "
                        "It was not saved for retry and later commits on this timeline are not blocked.")
-        self.fix = ("Make the edit smaller. Inline data such as a world's html is carried in the commit; "
-                    "for a world, rebuild with --minify or trim the bundle.")
+        self.fix = ("Split the edit into several smaller commits, or make it smaller. Each command carries "
+                    "the data it read (a clip.delete carries the clip collection), so large batches "
+                    "add up; inline data such as a world's html is carried too. For a world, rebuild "
+                    "with --minify or trim the bundle.")
         self.cause = {"code": getattr(cause, "code", "payload_too_large"),
                       "message": str(getattr(cause, "message", cause or "")),
                       "details": copy.deepcopy(getattr(cause, "details", {}) or {})}
