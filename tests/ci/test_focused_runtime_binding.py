@@ -2,7 +2,8 @@
 
 The selection checks deliberately work against the original workflow too: its
 default succeeds, but it silently ignores both a peer and an invalid binding.
-Run the HostedBindingTests only in the stock hosted proof environment.
+HostedBindingTests use the focused workflow's actual environment or prepare
+a private stock binding in a fresh interpreter for the ordinary unit shard.
 """
 
 from __future__ import annotations
@@ -291,7 +292,77 @@ class InstallationProvenanceTests(unittest.TestCase):
 
 
 class HostedBindingTests(unittest.TestCase):
+    # The focused workflow has already checked and recorded its sources.
+    # A default unit shard has the same locked installation, but its process
+    # can have loaded checkout modules while collecting other tests.
+    FOCUSED_KEYS = ("FOCUSED_AGENT_SHA", "FOCUSED_RUNTIME_SHA", "FOCUSED_RUNTIME_REF")
+
+    def _run_unit_check(self, check, env):
+        locked = json.loads((ROOT / "runtime.lock.json").read_text())["source_commit"]
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "github-env"
+            output.write_text("")
+            # Use the stock import configuration, not the unit shard's
+            # checkout imports or any focused peer path overrides.
+            for key in ("PYTHONPATH", "PYTHONSAFEPATH", "ASTRID_TEST_RUNTIME_COMMIT"):
+                env.pop(key, None)
+            env.update(EXPECTED_AGENT_REF=env["GITHUB_SHA"],
+                       EXPECTED_RUNTIME_SHA=locked, LOCKED_RUNTIME_SHA=locked,
+                       BINDING_MODE="locked", RUNNER_TEMP=temporary, GITHUB_ENV=str(output))
+            result = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", step("source-binding")["run"]],
+                cwd=ROOT, env=env, text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+            self.assertEqual(values, {"FOCUSED_AGENT_SHA": env["GITHUB_SHA"],
+                                      "FOCUSED_RUNTIME_SHA": locked})
+            env.update(values)
+            # Do not import pytest/conftest (or inherit its sys.modules).
+            # Exercise the original assertions with the same interpreter,
+            # installed packages, real checkout, and freshly verified receipt.
+            result = subprocess.run(
+                [sys.executable, "-c",
+                 "import runpy, sys; "
+                 "case = runpy.run_path(sys.argv[1])['HostedBindingTests'](); "
+                 "getattr(case, sys.argv[2])()",
+                 str(Path(__file__).resolve()), check],
+                cwd=ROOT, env=env, text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            print(result.stdout, end="")
+            print(f"SW-1a ordinary unit setup: {check} passed", flush=True)
+
+    def _run_hosted_check(self, check, env=None):
+        if env is None:
+            env = os.environ.copy()
+        focused = env.get("GITHUB_WORKFLOW") == "Focused proof" or any(
+            key in env for key in self.FOCUSED_KEYS
+        )
+        if not focused:
+            self._run_unit_check(check, env)
+            return
+        # A partial focused environment is an error, never a unit fallback.
+        for key in self.FOCUSED_KEYS:
+            self.assertIn(key, env)
+        self.assertTrue((Path(env["RUNNER_TEMP"]) / "focused-proof/source-binding.json").is_file())
+        getattr(self, check)()
+        print(f"SW-1a focused setup: {check} passed", flush=True)
+        if not env["FOCUSED_RUNTIME_REF"]:
+            # The stock focused job has exactly the installation the unit job
+            # uses. Also execute the unit setup with no focused receipt or
+            # exports; its private receipt must be produced by source-binding.
+            # An explicit peer job must keep its peer installation instead.
+            for key in self.FOCUSED_KEYS:
+                env.pop(key)
+            env.pop("GITHUB_WORKFLOW", None)
+            env["GITHUB_SHA"] = os.environ["FOCUSED_AGENT_SHA"]
+            self._run_hosted_check(check, env)
+
     def test_actual_checkout_and_import_identities(self):
+        self._run_hosted_check("_check_actual_checkout_and_import_identities")
+
+    def _check_actual_checkout_and_import_identities(self):
         """The same default/peer selector reports facts from the hosted interpreter."""
         runtime = Path(os.environ["ASTRID_RUNTIME_CHECKOUT"]).resolve()
         lock_path = ROOT / "runtime.lock.json"
@@ -359,6 +430,9 @@ class HostedBindingTests(unittest.TestCase):
         print("SW-1a actual binding: " + json.dumps(record, sort_keys=True), flush=True)
 
     def test_wrong_import_origin_refuses_before_tests(self):
+        self._run_hosted_check("_check_wrong_import_origin_refuses_before_tests")
+
+    def _check_wrong_import_origin_refuses_before_tests(self):
         """Matching bytes at an unbound location must not satisfy the import guard."""
         runtime = Path(os.environ["ASTRID_RUNTIME_CHECKOUT"]).resolve()
         with tempfile.TemporaryDirectory() as temporary:
@@ -382,6 +456,7 @@ class HostedBindingTests(unittest.TestCase):
             # Keep its origin correct so the negative is specifically the client.
             self.assertIn("wrong astrid_runtime_client imported source", result.stderr)
             self.assertFalse((reports / "runtime-imports.json").exists())
+        print("SW-1a wrong-origin refusal: " + result.stderr.strip(), flush=True)
 
 
 class FixtureBindingTests(unittest.TestCase):
