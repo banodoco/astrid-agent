@@ -325,3 +325,92 @@ def test_shot_only_layer_merge_matches_chapter_render_order_and_keeps_properties
     _track_merge(config, {"tracks": shot_tracks})
     assert [track["id"] for track in config["tracks"]] == fixture["expected_order"]
     assert config["tracks"][3] == shot_tracks[2]
+
+
+# RS1.11: use the same film fixture and declaration in all three repositories.
+def _status_placement_case(renders=True):
+    cases = json.loads(FIXTURE.with_name("shot-layering-v1.json").read_text())["cases"]
+    source = next(case["input"] for case in cases if case["id"] == "film-picture-over-type")
+    child = source["shot_revisions"][0]["internal_timeline_revision"]["timeline"]
+    declaration = {"id": "x-final", "label": "Final", "colour": "#123456", "renders": renders, "description": "Final picture"}
+    child["meta"] = {"astrid": {"statuses": [declaration]}}
+    next(clip for clip in child["clips"] if clip["id"] == "vision-plate")["status"] = "x-final"
+    original = source["occurrences"][0]
+    repeated = copy.deepcopy(original)
+    repeated.update(occurrence_id="occ-repeat", at_ms=40000, ordinal=1)
+    for key in ("stable_deep_link", "output_identity"):
+        repeated[key] = repeated[key].replace("occ-vision", "occ-repeat")
+    source["occurrences"].append(repeated)
+    return source, child, declaration
+
+
+def _status_placement_projection(source, runtime):
+    if not runtime:
+        return project_shot_composition(source).config
+    from astrid.core.timeline.shot_composition_projection import project_runtime_parent_composition
+
+    return project_runtime_parent_composition(
+        {"project_id": source["project"]["project_id"],
+         "timeline_id": source["primary_timeline"]["document_id"],
+         "revision_id": source["primary_timeline"]["head"]["revision_id"],
+         "payload": {**source["parent_composition"], "occurrences": source["occurrences"]}},
+        shot_revisions=[
+            {**revision, "internal_timeline_revision_id": revision["internal_timeline_revision"]["revision_id"]}
+            for revision in source["shot_revisions"]
+        ],
+        internal_timeline_revisions=[
+            {"revision_id": revision["internal_timeline_revision"]["revision_id"],
+             "payload": revision["internal_timeline_revision"]["timeline"]}
+            for revision in source["shot_revisions"]
+        ],
+    ).config
+
+
+@pytest.mark.parametrize("runtime", [False, True], ids=["graph", "runtime-closure"])
+@pytest.mark.parametrize("renders", [True, False])
+def test_child_status_declaration_survives_repeated_placement(runtime, renders):
+    from astrid.core.timeline.banodoco_composer import _exclude_source_tracks
+
+    source, child, declaration = _status_placement_case(renders)
+    parent = source["parent_composition"]["config"]
+    parent["meta"] = {"astrid": {"retained": "parent"}, "other": {"value": 1}}
+    before = copy.deepcopy(source)
+    standalone = copy.deepcopy(child)
+    _exclude_source_tracks(standalone)
+    expected = {clip["id"] for clip in standalone["clips"]}
+    assert ("vision-plate" in expected) == renders
+    projected = _status_placement_projection(source, runtime)
+    assert projected["meta"] == {"astrid": {"retained": "parent", "statuses": [declaration]}, "other": {"value": 1}}
+    _exclude_source_tracks(projected)
+    actual = {clip["id"] for clip in projected["clips"]}
+    for occurrence in ("occ-vision", "occ-repeat"):
+        assert {clip_id.split(":", 1)[1] for clip_id in actual if clip_id.startswith(occurrence + ":")} == expected
+    assert "clip-0" in actual
+    assert source == before
+
+
+@pytest.mark.parametrize("runtime", [False, True], ids=["graph", "runtime-closure"])
+@pytest.mark.parametrize("owner", ["parent", "sibling", "undeclared-parent"])
+def test_child_status_declaration_conflicts_are_explicit(runtime, owner):
+    source, child, declaration = _status_placement_case()
+    parent = source["parent_composition"]["config"]
+    conflict = {**declaration, "renders": False}
+    message = "conflicting timeline status declaration: x-final"
+    if owner == "parent":
+        parent["meta"] = {"astrid": {"statuses": [conflict]}}
+    elif owner == "sibling":
+        sibling = copy.deepcopy(source["shot_revisions"][0])
+        sibling["revision_id"] = "vision-rev-2"
+        sibling["internal_timeline_revision"]["revision_id"] = "vision-timeline-2"
+        sibling["internal_timeline_revision"]["timeline"]["meta"]["astrid"]["statuses"] = [conflict]
+        source["shot_revisions"].append(sibling)
+        repeated = source["occurrences"][1]
+        repeated["revision_id"] = "vision-rev-2"
+        repeated["stable_deep_link"] = repeated["stable_deep_link"].replace("vision-rev-1", "vision-rev-2")
+    else:
+        parent["clips"][0]["status"] = "x-final"
+        message = "conflicting timeline status ownership: x-final"
+    before = copy.deepcopy(source)
+    with pytest.raises(ShotCompositionProjectionError, match=message):
+        _status_placement_projection(source, runtime)
+    assert source == before
