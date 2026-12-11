@@ -210,3 +210,60 @@ def test_status_never_admits_unrelated_placement_edits(publish_tiny, damage):
         checkout._commit_document(stored, "Set guide", idempotency_key=None, client=client)
     session.submit.assert_not_called()
     assert realm.head["revision_id"] == "rev-0"
+
+
+@pytest.fixture
+def installed_pack_status(tmp_path, monkeypatch):
+    """Install a real discoverable pack, not a patched status registry."""
+    from dataclasses import asdict
+
+    from astrid.core.timeline.status_vocabulary import load_status_vocabulary
+
+    row = {
+        "id": "x-pack-final", "label": "Pack final", "colour": "#123456",
+        "renders": True, "description": "Approved for delivery.",
+    }
+    root = tmp_path / "packs"
+    pack = root / "rs112status"
+    pack.mkdir(parents=True)
+    (pack / "pack.yaml").write_text(json.dumps({
+        "schema_version": 3,
+        "id": "rs112status",
+        "name": "RS1.12 status fixture",
+        "version": "1.0.0",
+        "pack_api": "2.0",
+        "documentation": {"kind": "none", "reason": "Fixture pack."},
+        "extensions": {"astrid": {"statuses": [row]}},
+    }), encoding="utf-8")
+    monkeypatch.setenv("ASTRID_PACKS_PATH", str(root))
+
+    # Prove discovery really admitted the manifest before adding the document copy.
+    assert asdict(load_status_vocabulary()["x-pack-final"]) == row
+    return row
+
+
+@pytest.mark.parametrize("status", ["output", "x-pack-final"])
+def test_installed_pack_document_status_setters(timeline, installed_pack_status, status):
+    timeline.bundle["parent"]["config"]["meta"]["astrid"]["statuses"].append(dict(installed_pack_status))
+    clip = timeline.clip("c1.rocket")
+    assert clip.tag(status=status) is clip
+    assert clip.data["status"] == status
+
+    parent = timeline.track("picture")
+    parent.set_status(status)
+    assert parent.data["status"] == status
+    timeline.set_track_status("type", status, occurrence="occ-A")
+    assert timeline.bundle["shots"]["A"]["internal_timeline"]["tracks"][0]["status"] == status
+    timeline.set_shot_status("occ-B", status)
+    assert timeline.bundle["placements"][1]["status"] == status
+
+
+@pytest.mark.parametrize("status", ["output", "x-pack-final"])
+def test_installed_pack_document_status_conflict_refuses_setter(timeline, installed_pack_status, status):
+    timeline.bundle["parent"]["config"]["meta"]["astrid"]["statuses"].append(
+        dict(installed_pack_status, renders=False)
+    )
+    before = timeline.document()
+    with pytest.raises(TimelineEditError, match=r"pack 'rs112status'.*duplicate vocabulary id 'x-pack-final'"):
+        timeline.clip("c1.rocket").tag(status=status)
+    assert timeline.document() == before

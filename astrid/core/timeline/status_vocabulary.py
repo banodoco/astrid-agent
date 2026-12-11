@@ -60,13 +60,19 @@ def load_timeline_vocabulary(
     meta: Mapping[str, Any] | None,
     packs: Iterable[PackDefinition] | None,
     project_root: str | Path,
+    allow_document_pack_match: bool = False,
 ) -> Mapping[str, Entry]:
     """Collect a single vocabulary from the project's meta and admitted packs."""
     registry = _VocabularyRegistry[Entry]()
     for entry in builtins:
         registry.register(entry, "built-ins")
 
-    def add_declarations(container: Mapping[str, Any], source: str) -> None:
+    # A document may carry a portable copy of one installed status declaration.
+    # Only an exact parsed-record match across those two sources may coalesce;
+    # all same-source duplicates and additional pack declarations still refuse.
+    unmatched_document_entries: dict[str, Entry] = {}
+
+    def add_declarations(container: Mapping[str, Any], source: str, *, document: bool = False) -> None:
         namespace = container.get("astrid", {})
         if not isinstance(namespace, Mapping):
             raise ValueError(f"{source}.astrid must be an object")
@@ -83,12 +89,18 @@ def load_timeline_vocabulary(
             entry_id = row.get("id")
             if not isinstance(entry_id, str) or not _CUSTOM_ID.fullmatch(entry_id):
                 raise ValueError(f"{location}.id {entry_id!r} must match {_CUSTOM_ID.pattern}")
-            registry.register(parse(row, location), location)
+            entry = parse(row, location)
+            if allow_document_pack_match and not document and unmatched_document_entries.get(entry_id) == entry:
+                del unmatched_document_entries[entry_id]
+                continue
+            registry.register(entry, location)
+            if allow_document_pack_match and document:
+                unmatched_document_entries[entry_id] = entry
 
     if meta is not None:
         if not isinstance(meta, Mapping):
             raise ValueError("meta must be an object")
-        add_declarations(meta, "meta")
+        add_declarations(meta, "meta", document=True)
     if packs is None:
         packs = discover_packs_ordered(project_root=project_root)
     for pack in packs:
@@ -124,7 +136,11 @@ def load_status_vocabulary(
 
     By default, use the same installed-pack discovery as the element registry.
     Callers that already hold an admitted pack inventory may supply it directly.
+    One complete, identical document and installed-pack record for a custom ID
+    is one status. Conflicting records, repeated document rows, and multiple
+    pack declarations for an ID are errors.
     """
     return load_timeline_vocabulary(
         "statuses", _BUILTINS, _status_record, meta=meta, packs=packs, project_root=project_root,
+        allow_document_pack_match=True,
     )

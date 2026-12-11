@@ -8,6 +8,7 @@ import pytest
 from astrid.sdk.timeline.commit_session import open as open_timeline
 from astrid.sdk.timeline.selection import SelectorError
 from astrid.sdk.timeline_checkout import Checkout
+from tests.sdk.test_timeline_status_setters import installed_pack_status  # noqa: F401
 from tests.sdk.test_timeline_sync import connected, open_session  # noqa: F401
 
 
@@ -102,4 +103,53 @@ def test_status_selects_exact_occurrences_and_inheritance(mode, connected):
     assert timeline.clips(status="draft") == []
     with pytest.raises(SelectorError, match="unknown status 'typo'; allowed: "):
         timeline.clips(status="typo")
+    assert timeline.bundle == before
+
+
+def test_installed_pack_document_status_selects_and_exports(installed_pack_status):
+    from astrid.core.timeline.banodoco_composer import Timeline
+
+    parent = {
+        "config": {
+            "tracks": [{"id": "main", "kind": "visual", "label": "Main"}],
+            "meta": {"astrid": {"statuses": [dict(installed_pack_status)]}},
+        },
+        "clips": [
+            {"id": "output-clip", "track": "main", "at": 0, "hold": 1},
+            {"id": "custom-clip", "track": "main", "at": 1, "hold": 1, "status": "x-pack-final"},
+            {"id": "draft-clip", "track": "main", "at": 2, "hold": 1, "status": "draft"},
+        ],
+    }
+    timeline = Checkout({
+        "project_id": "p", "timeline_id": "t", "base_parent": {"revision_id": "r0"},
+        "parent": parent, "placements": [], "shots": {},
+    })
+
+    def document():
+        parent = timeline.bundle["parent"]
+        return {**parent["config"], "clips": parent["clips"]}
+
+    def kept(payload):
+        return [clip["id"] for clip in Timeline(payload).for_render().to_json_data()["clips"]]
+
+    assert kept(document()) == ["output-clip", "custom-clip"]
+    clips = {clip.id: clip for clip in timeline.clips}
+    clips["output-clip"].tag(status="output")
+    clips["custom-clip"].tag(status="x-pack-final")
+    assert _located(timeline.clips(status="output")) == [("output-clip", 0)]
+    assert _located(timeline.clips("status=x-pack-final")) == [("custom-clip", 1)]
+    assert _located(timeline.clips(status="x-pack-final")) == [("custom-clip", 1)]
+    assert kept(document()) == ["output-clip", "custom-clip"]
+
+    # RS1.7: installed packs alone cannot grant export permission.
+    without_meta = copy.deepcopy(document())
+    without_meta.pop("meta")
+    assert kept(without_meta) == ["output-clip"]
+
+    # A genuinely conflicting declaration still refuses even a built-in selector.
+    document()["meta"]["astrid"]["statuses"][0]["renders"] = False
+    before = copy.deepcopy(timeline.bundle)
+    for status in ("output", "x-pack-final"):
+        with pytest.raises(SelectorError, match=r"pack 'rs112status'.*duplicate vocabulary id 'x-pack-final'"):
+            timeline.clips(status=status)
     assert timeline.bundle == before

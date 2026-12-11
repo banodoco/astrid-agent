@@ -69,5 +69,41 @@ def test_pack_status_loads_from_discovered_manifest(tmp_path, monkeypatch):
     assert asdict(statuses["x-project-vo"]) == project
     assert statuses["output"].renders is True
 
+    # The portable document copy and the installed pack are one status.
+    matched = load_status_vocabulary({"astrid": {"statuses": [dict(row)]}}, project_root=tmp_path)
+    assert asdict(matched["x-temp-vo"]) == row
+    assert set(matched) == set(load_status_vocabulary(packs=())) | {"x-temp-vo"}
+
+    # Retain the original duplicate-ID refusal for a genuinely conflicting record.
+    with pytest.raises(ValueError, match=r"pack 'narration'.*duplicate vocabulary id 'x-temp-vo'"):
+        load_status_vocabulary({"astrid": {"statuses": [dict(row, renders=True)]}}, project_root=tmp_path)
+
+    for conflict in (dict(row, label="Other"), dict(row, colour="#000000"),
+                     dict(row, description="Other description.")):
+        with pytest.raises(ValueError, match=r"pack 'narration'.*duplicate vocabulary id 'x-temp-vo'"):
+            load_status_vocabulary({"astrid": {"statuses": [conflict]}}, project_root=tmp_path)
+
+    # A second declaration within the installed pack is not a document copy.
+    manifest = json.loads((pack / "pack.yaml").read_text(encoding="utf-8"))
+    manifest["extensions"]["astrid"]["statuses"].append(dict(row))
+    (pack / "pack.yaml").write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(ValueError, match=r"pack 'narration'.*duplicate vocabulary id 'x-temp-vo'"):
         load_status_vocabulary({"astrid": {"statuses": [row]}}, project_root=tmp_path)
+
+    # Nor may two installed packs declare the same status, even identically.
+    manifest["extensions"]["astrid"]["statuses"].pop()
+    (pack / "pack.yaml").write_text(json.dumps(manifest), encoding="utf-8")
+    other = root / "narration2"
+    other.mkdir()
+    manifest["id"] = "narration2"
+    (other / "pack.yaml").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"pack .*duplicate vocabulary id 'x-temp-vo'"):
+        load_status_vocabulary({"astrid": {"statuses": [row]}}, project_root=tmp_path)
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_document_status_duplicates_still_refuse(conflict):
+    row = custom_status()
+    other = dict(row, renders=conflict)
+    with pytest.raises(ValueError, match=r"meta\.astrid\.statuses\[1\].*duplicate vocabulary id 'x-temp-vo'"):
+        load_status_vocabulary({"astrid": {"statuses": [row, other]}}, packs=())
