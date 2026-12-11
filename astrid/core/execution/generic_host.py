@@ -10541,6 +10541,12 @@ class GenericPackHost:
                 flags = ["-X", "utf8", *flags]
             argv = [sys.executable, *flags, "-m", "astrid.core.execution.generic_host_worker",
                     "--child-command", str(inherited_fds[0]), json.dumps(arguments)]
+        if getattr(record, "captured_from", None) is not None:
+            from astrid.sdk.storage_root import resolve_runtime_data_root
+
+            # Check the relocation against the same private capture area as
+            # the host, even for commands without action_invocation.
+            env["ASTRID_RUNTIME_DATA_ROOT"] = str(resolve_runtime_data_root())
         source_channel = _runtime_external_sources.descriptor(record) if _runtime_external_sources is not None else None
         if source_channel is not None:
             if Path(argv[0]).resolve() != Path(sys.executable).resolve():
