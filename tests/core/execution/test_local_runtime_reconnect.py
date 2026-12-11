@@ -150,12 +150,29 @@ def test_host_refreshes_only_at_idle_registration_boundary(monkeypatch, idle, ex
 
 @pytest.mark.integration
 def test_live_host_recovers_through_public_up_after_discovery_loss(
-    tmp_path, monkeypatch, owned_process_groups,
+    tmp_path, monkeypatch, owned_process_groups, request,
 ):
     import subprocess
     import sys
     import threading
     from tests.helpers.runtime import use_runtime
+
+    # Runtime f1612d52 fixes process control once per process. This witness
+    # explicitly boots in sandbox mode; isolate its real bootstrap from
+    # strict-mode daemons in the same pytest shard, without resetting or
+    # mocking the production signalling policy.
+    child_flag = "ASTRID_TEST_RECONNECT_SANDBOX_CHILD"
+    if os.environ.get(child_flag) != "1":
+        env = {**os.environ, child_flag: "1"}
+        env.pop("PYTEST_CURRENT_TEST", None)
+        child = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-m", "integration",
+             "--basetemp", str(tmp_path / "reconnect-child"), request.node.nodeid],
+            cwd=Path(__file__).resolve().parents[3], env=env,
+            capture_output=True, text=True, timeout=110,
+        )
+        assert child.returncode == 0, child.stdout + child.stderr
+        return
 
     runtime_root = use_runtime()
     from astrid_runtime import BootstrapConfig, LocalRuntimeBoundary, RuntimePaths, SourceProfile, bootstrap, configure_workspace
