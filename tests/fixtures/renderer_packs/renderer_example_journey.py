@@ -56,6 +56,9 @@ def environment(source: Path, work: Path) -> dict[str, str]:
         env.pop(key, None)
     env.update(PYTHONPATH=str(source), PYTHONDONTWRITEBYTECODE="1",
                ASTRID_RUNTIME_DATA_ROOT=str(work / "data"),
+               # stage_source deliberately omits .git. This is still a source
+               # checkout, not the SDK launcher's default installed profile.
+               ASTRID_HOST_EXECUTION_PROFILE="source",
                ASTRID_REMOTION_PROJECT_DIR=str(source / "remotion"),
                ASTRID_TIMELINE_SCHEMA_PYTHONPATH=str(
                    source / "astrid/core/timeline/schema/timeline-config.schema.json"))
@@ -295,10 +298,65 @@ def verify_frozen_film(client, exported, project: str, revision: str, config: di
             "clips": [clip["id"] for clip in frozen["config"]["clips"]]}
 
 
+def prepare_staged_render_validation(
+    source: Path, launch_env: dict[str, str], support_root: Path,
+    python_executable: str, pack_roots: tuple[Path, ...],
+) -> str:
+    """Run the SDK's source-launch validation transaction without swallowing its error."""
+    import traceback
+
+    from astrid.core.execution.generic_host import _launch_worker_probe_environments
+    from astrid.core.rendering.node_pin import node_pin
+    from astrid.core.rendering.remotion_runtime import _REF_ENV_KEYS, prepare_remotion_validation
+    from astrid.sdk.host_bootstrap import _capability_matrix_path, _execution_profile
+
+    # Same launch inputs and worker projection as _prepare_render_validation.
+    # This fixture requires rendering; an optional-renderer failure is fatal.
+    for name in _REF_ENV_KEYS:
+        launch_env.pop(name, None)
+    for name in [key for key in launch_env if key.startswith(("LD_", "DYLD_"))]:
+        del launch_env[name]
+    profile = _execution_profile()
+    diagnostic = {
+        "diagnostic": "cr9.staged_remotion_launch",
+        "source": str(source), "git_marker": (source / ".git").exists(),
+        "execution_profile": profile, "python_executable": python_executable,
+        "node_pin": node_pin(source / "remotion"),
+        "node_on_path": shutil.which("node", path=launch_env.get("PATH")),
+        "environment": {key: launch_env.get(key) for key in (
+            "ASTRID_REMOTION_PROJECT_DIR", "ASTRID_TIMELINE_SCHEMA_PYTHONPATH",
+            "ASTRID_NODE_EXECUTABLE", "ASTRID_HOST_EXECUTION_PROFILE", "PYTHONPATH",
+        )},
+    }
+    print(json.dumps(diagnostic, sort_keys=True), file=sys.stderr, flush=True)
+    assert profile == launch_env.get("ASTRID_HOST_EXECUTION_PROFILE") == "source"
+    assert launch_env.get("ASTRID_REMOTION_PROJECT_DIR"), "staged Remotion project is missing"
+    launch_id = secrets.token_hex(16)
+    try:
+        matrix = _capability_matrix_path(source)
+        workers = _launch_worker_probe_environments(
+            pack_roots, launch_env, matrix if matrix.is_file() else None,
+            remotion_only=True, dispatch_only=True,
+        )
+        reference = prepare_remotion_validation(
+            artifact_directory=support_root / "remotion-validation",
+            host_environment=launch_env, python_executable=python_executable,
+            launch_id=launch_id, contexts={"host": dict(launch_env), "worker": workers},
+        )
+    except Exception as exc:
+        # Never retry, invent a reference, or continue after a custody refusal.
+        print(f"staged Remotion launch validation: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        traceback.print_exc(file=sys.stderr)
+        raise
+    launch_env.update(reference)
+    return launch_id
+
+
 def serve(work: Path) -> None:
     from astrid.core.execution.generic_host import GenericPackHost, RuntimeProtocolClient
     from astrid.sdk.client import AstridClient
-    from astrid.sdk.host_bootstrap import _prepare_render_validation, _provision_render_runtime_env
+    from astrid.sdk.host_bootstrap import _provision_render_runtime_env
     from tests.helpers.runtime import new_runtime_daemon
 
     descriptor = discovered()
@@ -320,8 +378,8 @@ def serve(work: Path) -> None:
         launch_env = dict(os.environ)
         _provision_render_runtime_env(ROOT, launch_env)
         os.environ.update(launch_env)
-        launch = _prepare_render_validation(ROOT, launch_env, work / "support",
-                                            sys.executable, pack_roots)
+        launch = prepare_staged_render_validation(ROOT, launch_env, work / "support",
+                                                  sys.executable, pack_roots)
         assert launch is not None, "staged Remotion launch validation failed"
         os.environ.update(launch_env)
         host = GenericPackHost(pack_roots=list(pack_roots),

@@ -131,6 +131,7 @@ def test_environment_binds_staged_schema_after_journey_scrub(tmp_path, monkeypat
         monkeypatch.setenv(key, str(ROOT / SCHEMA_RELATIVE_PATH))
     else:
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("ASTRID_HOST_EXECUTION_PROFILE", "installed")
     monkeypatch.setenv("ASTRID_NODE_EXECUTABLE", str(tmp_path / "foreign-node"))
     monkeypatch.setenv("ASTRID_REMOTION_VALIDATION_PATH", str(tmp_path / "foreign-validation"))
     original = os.environ.get(key)
@@ -139,6 +140,8 @@ def test_environment_binds_staged_schema_after_journey_scrub(tmp_path, monkeypat
     env = journey.environment(source, tmp_path)
     expected = source / SCHEMA_RELATIVE_PATH
     assert env[key] == str(expected)
+    assert not (source / ".git").exists()
+    assert env["ASTRID_HOST_EXECUTION_PROFILE"] == "source"
     assert verified_schema_path(source, env[key]) == expected
     # The real host child projection retains its launch-owned schema setting;
     # the product's separate journey scrub still removes inherited overrides.
@@ -147,6 +150,71 @@ def test_environment_binds_staged_schema_after_journey_scrub(tmp_path, monkeypat
     assert "ASTRID_NODE_EXECUTABLE" not in env
     assert "ASTRID_REMOTION_VALIDATION_PATH" not in env
     assert os.environ.get(key) == original
+
+
+def test_staged_render_validation_reports_original_failure(tmp_path, monkeypatch, capsys):
+    """Diagnostic unit witness: a refused launch must keep its exception and arguments."""
+    from astrid.core.execution import generic_host
+    from astrid.core.rendering import remotion_runtime
+    from astrid.sdk import host_bootstrap
+    from tests.fixtures.renderer_packs import renderer_example_journey as journey
+
+    source = tmp_path / "agent"
+    project = source / "remotion"
+    project.mkdir(parents=True)
+    (project / "package.json").write_text(json.dumps({"engines": {"node": "=20.19.4"}}))
+    roots = (source / "astrid/packs/rendering", source / "astrid/packs/hello_renderer")
+    matrix = source / "matrix.json"
+    matrix.touch()
+    env = {
+        "ASTRID_HOST_EXECUTION_PROFILE": "source",
+        "ASTRID_REMOTION_PROJECT_DIR": str(project),
+        "ASTRID_TIMELINE_SCHEMA_PYTHONPATH": str(source / "timeline-config.schema.json"),
+        "ASTRID_NODE_EXECUTABLE": "/configured/node",
+        "ASTRID_REMOTION_VALIDATION_PATH": "/prior/validation",
+        "LD_PRELOAD": "/prior/loader",
+        "PRIVATE_SENTINEL": "do-not-log-this-value",
+    }
+    monkeypatch.setenv("ASTRID_HOST_EXECUTION_PROFILE", "source")
+    monkeypatch.setattr(host_bootstrap, "_capability_matrix_path", lambda path: matrix)
+    workers = [{"ASTRID_HOST_EXECUTION_PROFILE": "source"}]
+    projected = []
+    calls = []
+
+    def project_workers(pack_roots, launch_env, capability_matrix, **kwargs):
+        projected.append((pack_roots, dict(launch_env), capability_matrix, kwargs))
+        return workers
+
+    refusal = RuntimeError("original validation refusal")
+
+    def refuse(**kwargs):
+        calls.append(kwargs)
+        raise refusal
+
+    monkeypatch.setattr(generic_host, "_launch_worker_probe_environments", project_workers)
+    monkeypatch.setattr(remotion_runtime, "prepare_remotion_validation", refuse)
+    with pytest.raises(RuntimeError, match="original validation refusal") as exc:
+        journey.prepare_staged_render_validation(source, env, tmp_path / "support",
+                                                 sys.executable, roots)
+    assert exc.value is refusal
+    assert len(projected) == len(calls) == 1
+    assert projected[0] == (roots, env, matrix, {"remotion_only": True, "dispatch_only": True})
+    call = calls[0]
+    assert call["artifact_directory"] == tmp_path / "support/remotion-validation"
+    assert call["host_environment"] is env
+    assert call["python_executable"] == sys.executable
+    assert len(call["launch_id"]) == 32
+    assert call["contexts"] == {"host": env, "worker": workers}
+    assert "ASTRID_REMOTION_VALIDATION_PATH" not in env
+    assert "LD_PRELOAD" not in env
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert '"execution_profile": "source"' in captured.err
+    assert '"ASTRID_TIMELINE_SCHEMA_PYTHONPATH":' in captured.err
+    assert '"node_pin": "v20.19.4"' in captured.err
+    assert "RuntimeError: original validation refusal" in captured.err
+    assert "Traceback (most recent call last):" in captured.err
+    assert "do-not-log-this-value" not in captured.err
 
 
 def test_example_pack_validates():
