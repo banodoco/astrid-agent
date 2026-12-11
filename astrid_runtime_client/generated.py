@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import math
@@ -17,7 +18,7 @@ from .timeline_commit_types import CommitAcceptedMutation, CommitPreviewResponse
 
 PROTOCOL = "workspace.v1"
 _UNSET = object()
-SCHEMA_DIGEST = "sha256:5508897424ad375ef3755ee0afe488a658b5f5b10ce08fed205fe61226b63118"
+SCHEMA_DIGEST = "sha256:86801699731fb0f308b0bf575cfa09a94cec400205c77ef67beb9210cd4bbade"
 OPERATIONS = ('health', 'handshake', 'getRealm', 'doctor', 'createBackup', 'restoreBackup', 'exportRealm', 'tombstoneRealm', 'recoverRealm', 'purgeRealm', 'listProjects', 'createProject', 'getProject', 'updateProject', 'currentProject', 'selectProject', 'getPreferences', 'updatePreferences', 'getUserAppState', 'updateUserAppState', 'listDocuments', 'createDocument', 'getDocument', 'updateDocument', 'listProjectObjects', 'ingestProjectObject', 'importProjectMedia', 'getProjectMediaImport', 'listProjectTasks', 'listManagedOutputs', 'getManagedOutput', 'adoptManagedOutput', 'getProjectObjectLocation', 'exportManagedOutput', 'updateManagedOutputLifecycle', 'listProjectRuns', 'createTimeline', 'listTimelines', 'getProjectTimeline', 'renameTimeline', 'importTimeline', 'inspectTimeline', 'createTimelineView', 'commitTimeline', 'listTimelineCommits', 'getProjectMediaSelection', 'getProjectVerifiedMedia', 'getProjectVerifiedDocumentObject', 'getProjectVerifiedDocument', 'listProjectParentCompositionRevisions', 'publishParentComposition', 'replaceParentCompositionMedia', 'getProjectParentCompositionRevision', 'restoreProjectParentCompositionRevision', 'createTimelineDocument', 'getProjectShotRevision', 'getProjectTimelineRevision', 'listTimelineHistory', 'replaceTimelineClip', 'diffTimeline', 'archiveTimeline', 'recoverTimeline', 'getShot', 'createProjectShot', 'listProjectShots', 'getProjectShot', 'updateProjectShot', 'archiveProjectShot', 'recoverProjectShot', 'addShotItem', 'removeShotItem', 'promoteProjectShotCandidate', 'reorderShotItems', 'listProjectShotTextBindings', 'setProjectShotTextBinding', 'getProjectShotTextBinding', 'setProjectShotTextBindingById', 'rebindProjectShotTextBinding', 'createProjectReference', 'listProjectReferences', 'getProjectReference', 'updateProjectReference', 'archiveProjectReference', 'recoverProjectReference', 'associateReference', 'setPrimaryReference', 'linkReferences', 'getReference', 'listMediaRelations', 'createMediaRelation', 'getSourceFrameThumbnail', 'ensureSourceFrameThumbnail', 'ingestObject', 'getObject', 'headObject', 'requestClipRender', 'lookupClipRender', 'admitTask', 'claimTask', 'claimDelegatedChild', 'admitDelegatedTask', 'getTask', 'cancelTask', 'retryTask', 'recoverTaskPlacement', 'recordRemoteActivation', 'controlRemoteCredential', 'revokeRemoteActivation', 'getRun', 'cancelRun', 'retryRun', 'listRunEvents', 'listEvents', 'registerExecutor', 'getExecutor', 'getTaskSettlement', 'confirmTaskStopped', 'abandonTask', 'getLocalWorkerGeneration', 'startLocalWorker', 'relinquishLocalWorker', 'listCapabilities', 'registerCapability', 'listGenerations', 'createGeneration', 'getGeneration', 'listVariants', 'createVariant', 'markGenerationVariantsViewed', 'getVariant', 'attachVariantThumbnail', 'markVariantViewed', 'settleAttempt', 'publishRecoverableSnapshot', 'issueChildAuthority', 'prepareReboot', 'checkpointAttempt', 'publishTimelineRender', 'failAttempt', 'heartbeatAttempt', 'requestReboot', 'resumeAttempt')
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -34,10 +35,42 @@ class _LoopbackRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+class _EarlyReplyConnection(http.client.HTTPConnection):
+    """Keep a reply the server sent while the request body was still going out.
+
+    A server that refuses a request early (for example 413 on an oversized
+    body) answers and closes before reading the body, so the client's send
+    fails with EPIPE or ECONNRESET. The reply is already waiting on the socket;
+    surface it instead of the transport error. If no reply can be read, the
+    original send error is raised unchanged.
+    """
+
+    _early_reply = None
+
+    def request(self, *args: Any, **kwargs: Any) -> None:
+        self._early_reply = None
+        try:
+            super().request(*args, **kwargs)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as error:
+            try:
+                self._early_reply = super().getresponse()
+            except Exception:
+                raise error from None
+
+    def getresponse(self) -> http.client.HTTPResponse:
+        reply, self._early_reply = self._early_reply, None
+        return reply if reply is not None else super().getresponse()
+
+
+class _EarlyReplyHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_EarlyReplyConnection, req)
+
+
 def _urlopen_loopback(request: urllib.request.Request, *, timeout: float) -> Any:
     """Open `request` without any configured HTTP proxy; loopback hosts only."""
     _require_loopback(request.full_url)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _LoopbackRedirects)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _EarlyReplyHandler, _LoopbackRedirects)
     return opener.open(request, timeout=timeout)
 
 
@@ -1281,13 +1314,17 @@ class WorkspaceClient:
         status, response_headers, body = self._request("HEAD", f"/v1/objects/{_path_part(object_id)}", headers=headers, expected=(200, 206))
         return ByteResponse(body, status, response_headers)
 
-    def request_clip_render(self, *, project: str, revision: str, clip: str, idempotency_key: str) -> MutationResult:
+    def request_clip_render(self, *, project: str, revision: str, clip: str, idempotency_key: str, quality: str | None = None) -> MutationResult:
         payload = {"project": project, "revision": revision, "clip": clip}
+        if quality is not None:
+            payload["quality"] = quality
         _, _, body = self._request("POST", "/v1/clip-renders", body=json.dumps(payload).encode(), headers={"Content-Type": "application/json", "Idempotency-Key": idempotency_key})
         return self._mutation_json(body)
 
-    def lookup_clip_render(self, *, project: str, revision: str, clip: str, idempotency_key: str) -> MutationResult:
+    def lookup_clip_render(self, *, project: str, revision: str, clip: str, idempotency_key: str, quality: str | None = None) -> MutationResult:
         payload = {"project": project, "revision": revision, "clip": clip}
+        if quality is not None:
+            payload["quality"] = quality
         _, _, body = self._request("POST", "/v1/clip-renders/lookup", body=json.dumps(payload).encode(), headers={"Content-Type": "application/json", "Idempotency-Key": idempotency_key})
         return self._mutation_json(body)
 
