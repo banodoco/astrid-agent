@@ -171,12 +171,20 @@ def _cmd_import_scene(parsed: argparse.Namespace) -> int:
 
     try:
         data = import_prepared_scene(parsed.project, parsed.timeline, parsed.path, at=parsed.at,
-                                     track=parsed.track, client=parsed.client)
-        return print_result(DomainResult.success(data), as_json=parsed.json)
+                                     track=parsed.track, clip_id=parsed.clip_id, client=parsed.client,
+                                     from_=parsed.from_s, to=parsed.to_s)
     except (ValueError, OSError, WorkspaceClientError, TimelineEditError) as exc:
         return print_result(DomainResult.failure(ErrorObject(
             _transfer_error_code(exc), str(exc), {"path": str(parsed.path), "project": parsed.project}
         )), as_json=parsed.json)
+    # The clip is committed from here on: nothing below may report a failed import.
+    try:
+        return print_result(DomainResult.success(data), as_json=parsed.json)
+    except Exception as exc:  # noqa: BLE001 - the commit landed; say so whatever broke printing
+        print(f"The clip {data.get('clip_id')} WAS committed to timeline {data.get('timeline_id')} "
+              f"(project {data.get('project_id')}), but the result could not be printed: {exc}. "
+              "Do not import again; check with `astrid timelines show`.", file=sys.stderr)
+        return 0
 
 
 def _cmd_import(parsed: argparse.Namespace) -> int:

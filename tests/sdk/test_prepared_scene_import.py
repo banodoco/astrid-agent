@@ -58,6 +58,11 @@ def test_import_round_trip(monkeypatch, tmp_path):
     class Timeline:
         session = SimpleNamespace(client=client, project_id='project', timeline_id='film')
         bundle = {'parent': {'config': {'tracks': []}, 'clips': []}}
+        def _stage_command(self, command, *, label, capture=False):
+            # The importer must stage captured commands; an uncaptured raw command is
+            # rejected by the Runtime as "provider executed a different command".
+            assert capture is True
+            self.command(command, label=label)
         def command(self, command, *, label):
             row = command['args']['row']
             if command['op'] == 'track.create':
@@ -204,8 +209,206 @@ def test_import_preserves_created_parent_mirrors(runtime_create_case, connected,
     path.write_bytes(encode(prepared()))
     result = import_prepared_scene('project-slug', 'timeline-slug', path, at=29.625, client=client)
     body, response = next(iter(generated.accepted.values()))
-    assert [cmd['op'] for cmd in json.loads(body)['commands']] == ['clip.add']
+    commands = json.loads(body)['commands']
+    assert [cmd['op'] for cmd in commands] == ['clip.add']
+    assert commands[0]['created'] == [f"parent/clip:{result['clip_id']}"]
     updated = response['data']['canonical_document']['parent_revision']['payload']
     assert updated['clips'] == updated['config']['clips']
     assert [row['id'] for row in updated['clips']] == (['existing'] if with_media else []) + [result['clip_id']]
     validate_package(updated['clips'][-1]['app']['liveScene'])
+
+
+def _big_prepared(extra):
+    html = '<html>' + 'x' * extra + '</html>'
+    data = html.encode()
+    value = prepared()
+    value['html'] = html
+    value['entry'].update(size=len(data), digest='sha256:' + hashlib.sha256(data).hexdigest())
+    return value
+
+
+def test_oversize_scene_fails_before_ingest_or_commit(monkeypatch, tmp_path):
+    calls = []
+    client = SimpleNamespace(media=SimpleNamespace(
+        import_bytes=lambda **kw: calls.append(kw), read_bytes=lambda *a: calls.append(a)))
+    monkeypatch.setattr('astrid.sdk.timeline.commit_session.open',
+                        lambda *a, **kw: calls.append('open') or pytest.fail('opened'))
+    path = tmp_path / 'scene.json'
+    path.write_bytes(encode(_big_prepared(1_400_000)))
+    with pytest.raises(ValueError, match=r'too large.*1,048,576.*--minify'):
+        import_prepared_scene('project', 'film', path, client=client)
+    assert calls == []
+
+
+def test_scene_under_the_commit_limit_passes_the_precheck():
+    from astrid.sdk.timeline.prepared_scene import check_commit_size
+
+    assert check_commit_size({'html': 'x' * 900_000}) > 900_000
+    with pytest.raises(ValueError, match='too large'):
+        check_commit_size({'html': 'é' * 600_000})  # escaped to \\u00e9 in the request
+
+
+@pytest.mark.integration
+def test_oversize_commit_is_a_definite_failure_and_leaves_the_timeline_usable(real_runtime, monkeypatch, tmp_path):
+    from astrid.sdk import AstridClient
+    from astrid.sdk.timeline import commit_session
+    from astrid.sdk.timeline.sync import CommitTooLarge
+    from tests.helpers.runtime import use_runtime
+
+    use_runtime()
+    daemon = real_runtime(authoring_profile='astrid')
+    project = daemon.service.create_project({'slug': 'scene-import', 'name': 'Scene import'})['id']
+    with AstridClient.open(endpoint=daemon.endpoint, credential=daemon.credential_path,
+                           realm_id=daemon.service.realm['id'], actor_id='owner',
+                           client_name='scene-import-test', client_version='1',
+                           protocol_version='workspace.v1') as client:
+        client.timelines.create_empty(project=project, timeline_id='film', idempotency_key='create-film')
+        outbox = tmp_path / 'scene-outbox.json'
+        real_open = commit_session.open
+        monkeypatch.setattr(commit_session, 'open', lambda project, timeline, client: real_open(
+            project, timeline, client=client, outbox_path=outbox))
+        path = tmp_path / 'scene.json'
+        path.write_bytes(encode(_big_prepared(1_400_000)))
+        # Bypass the early check to exercise Runtime's own 413 and the client mapping.
+        monkeypatch.setattr('astrid.sdk.timeline.prepared_scene.check_commit_size', lambda *a, **kw: 0)
+        with pytest.raises(CommitTooLarge) as error:
+            import_prepared_scene(project, 'film', path, client=client)
+        assert error.value.limit == 1048576 and error.value.outcome == 'not_applied'
+        state = json.loads(outbox.read_bytes())
+        assert state['flight'] is None and state['pending'] == [] and outbox.stat().st_size < 10_000
+        # Nothing is left to be re-sent by the next commit on this timeline.
+        assert real_open(project, 'film', client=client, outbox_path=outbox).session.outbox.read()['flight'] is None
+
+
+def _fake_world_timeline(monkeypatch, commit):
+    objects = {}
+    class Media:
+        def import_bytes(self, *, data, filename, media_type, project):
+            digest = 'sha256:' + hashlib.sha256(data).hexdigest()
+            objects[digest] = data
+            return SimpleNamespace(ok=True, data={'object_id': digest, 'digest': digest,
+                                   'size': len(data), 'media_type': media_type})
+        def read_bytes(self, object_id):
+            return objects[object_id]
+    client = SimpleNamespace(media=Media())
+    class Timeline:
+        session = SimpleNamespace(client=client, project_id='project', timeline_id='film')
+        bundle = {'parent': {'config': {'tracks': []}, 'clips': []}}
+        def _stage_command(self, command, *, label, capture=False):
+            row = command['args']['row']
+            key = 'tracks' if command['op'] == 'track.create' else 'clips'
+            (self.bundle['parent']['config'] if key == 'tracks' else self.bundle['parent'])[key].append(row)
+        def commit(self, fn, *, label):
+            fn(self)
+            return commit()
+    monkeypatch.setattr('astrid.sdk.timeline.commit_session.open', lambda *a, **k: Timeline())
+    return client
+
+
+def _big_receipt():
+    # The real receipt repeats the inline world html several times over (> 4 MiB).
+    blob = 'x' * (700 * 1024)
+    return {'receipt_id': 'rcpt-1', 'command_kind': 'timeline.commit', 'idempotency_key': 'k1',
+            'result': {'status': 'accepted', 'accepted_revision_id': 'rev-2', 'accepted_publication_id': 'rcpt-1',
+                       'documents': [blob] * 8}, 'commands': [blob] * 2}
+
+
+def _parsed(path, client, **extra):
+    fields = dict(project='project', timeline='film', path=path, at=0, track='V1', clip_id=None,
+                  from_s=None, to_s=None, client=client, json=True)
+    fields.update(extra)
+    return SimpleNamespace(**fields)
+
+
+def test_import_returns_small_summary_not_full_receipt(monkeypatch, tmp_path):
+    client = _fake_world_timeline(monkeypatch, _big_receipt)
+    path = tmp_path / 'scene.json'
+    path.write_bytes(encode(prepared()))
+    result = import_prepared_scene('project', 'film', path, at=2, client=client)
+    assert len(json.dumps(result)) < 4096
+    assert {k: result[k] for k in ('project_id', 'timeline_id', 'clip_id', 'track', 'at', 'hold')} == {
+        'project_id': 'project', 'timeline_id': 'film', 'clip_id': 'live-scene-import',
+        'track': 'V1', 'at': 2, 'hold': 2}
+    assert result['commit']['receipt_id'] == 'rcpt-1'
+    assert result['commit']['accepted_revision_id'] == 'rev-2'
+    assert result['commit']['status'] == 'accepted'
+
+
+def test_cli_reports_committed_world_as_ok_despite_huge_receipt(monkeypatch, tmp_path, capsys):
+    from astrid.packs.timeline.cli import _cmd_import_scene
+    client = _fake_world_timeline(monkeypatch, _big_receipt)
+    path = tmp_path / 'scene.json'
+    path.write_bytes(encode(prepared()))
+    assert _cmd_import_scene(_parsed(path, client)) == 0
+    envelope = json.loads(capsys.readouterr().out)
+    assert envelope['ok'] is True
+    assert envelope['data']['clip_id'] == 'live-scene-import'
+
+
+def test_cli_says_committed_when_printing_fails_after_commit(monkeypatch, tmp_path, capsys):
+    from astrid.packs.timeline import cli
+    client = _fake_world_timeline(monkeypatch, _big_receipt)
+    path = tmp_path / 'scene.json'
+    path.write_bytes(encode(prepared()))
+    def boom(*a, **k):
+        raise ValueError('canonical JSON exceeds 4194304 bytes')
+    monkeypatch.setattr(cli, 'print_result', boom)
+    cli._cmd_import_scene(_parsed(path, client))
+    err = capsys.readouterr().err
+    assert 'live-scene-import' in err and 'WAS committed' in err
+
+
+def test_cli_reports_refused_import_as_failed(monkeypatch, tmp_path, capsys):
+    from astrid.packs.timeline.cli import _cmd_import_scene
+    def refuse():
+        raise ValueError('Prepared scene placement ID collision: x')
+    client = _fake_world_timeline(monkeypatch, refuse)
+    path = tmp_path / 'scene.json'
+    path.write_bytes(encode(prepared()))
+    assert _cmd_import_scene(_parsed(path, client)) != 0
+    envelope = json.loads(capsys.readouterr().out)
+    assert envelope['ok'] is False
+    assert envelope['error']['code'] == 'validation_error'
+
+
+def test_cli_clip_id_reaches_import_and_help_lists_it(monkeypatch, tmp_path, capsys):
+    from astrid.packs.timeline import cli as timeline_cli
+    import astrid.sdk.timeline as sdk_timeline
+
+    seen = {}
+    def fake_import(project, timeline, path, **kwargs):
+        seen.update(kwargs, project=project, timeline=timeline)
+        return {'clip_id': kwargs['clip_id']}
+    monkeypatch.setattr(sdk_timeline, 'import_prepared_scene', fake_import)
+    path = tmp_path / 'scene.json'
+    path.write_bytes(encode(prepared()))
+    parser = timeline_cli.build_parser(None)
+
+    parsed = parser.parse_args(['import-scene', '--project', 'p1', '--timeline', 'film', str(path), '--clip-id', 'hero'])
+    assert parsed.handler(parsed) == 0
+    assert seen['clip_id'] == 'hero'
+    assert (seen['project'], seen['timeline']) == ('p1', 'film')
+
+    parsed = parser.parse_args(['import-scene', '--project', 'p1', str(path)])
+    assert parsed.handler(parsed) == 0
+    assert seen['clip_id'] is None
+
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(['import-scene', '--help'])
+    assert excinfo.value.code == 0
+    assert '--clip-id' in capsys.readouterr().out
+
+
+def test_cli_reports_clip_id_collision_cleanly(monkeypatch, tmp_path, capsys):
+    from astrid.packs.timeline import cli as timeline_cli
+    import astrid.sdk.timeline as sdk_timeline
+
+    def collide(*_args, **_kwargs):
+        raise ValueError('Prepared scene placement ID collision: hero')
+    monkeypatch.setattr(sdk_timeline, 'import_prepared_scene', collide)
+    path = tmp_path / 'scene.json'
+    path.write_bytes(encode(prepared()))
+    parsed = timeline_cli.build_parser(None).parse_args(
+        ['import-scene', '--project', 'p1', str(path), '--clip-id', 'hero', '--json'])
+    assert parsed.handler(parsed) != 0
+    assert 'ID collision: hero' in capsys.readouterr().out

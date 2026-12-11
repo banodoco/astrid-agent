@@ -176,22 +176,44 @@ choice, use the ready recheck's endpoint, not the earlier discovery result,
 settings or an automatic placement.
 
 If blocked, report the stopped message and follow only the emitted action. For
-`who=person`, say its `step`, wait for the person, then use `then_argv` if present.
+`who=person`, say its `step`, wait for the person, then use `then_argv` if present,
+except for the consent-bound no-target offer below.
 For `choices`, show their labels and endpoints and ask which to use; check only
 the chosen endpoint. For `who=agent`, use the emitted `argv` through the installed
 launcher, replacing only the leading `astrid` token. If access was denied, retry
 through the normal permission request; if that is denied, report the access
 block. Do not change permission defaults.
 
-**No target in Release 16 (Linux/CPU).** Only when `ladder.stopped_at` is
+**No target: show the install offer.** Only when `ladder.stopped_at` is
 `installed`, its reason is `no_install_found`, and `next_action.who=person`,
-report the emitted step: Managed ComfyUI install is not available in Release 16.
+first ask whether the person knows an existing ComfyUI address; if so, check
+it explicitly as below before suggesting an install. Otherwise, read the emitted
+`next_action.alternative`. For an available separate-copy offer (`kind=separate_copy`,
+`available=true`, `requires_consent=install_comfyui`), show its `step` and offer:
+the real destination, download size, peak additional free disk including
+temporary files, estimated minutes, no cost, and that the previous target and
+placement are kept for restoration. Ask for explicit consent to this exact
+install and attachment. On yes, run the exact emitted `apply_argv` through the
+installed launcher, replacing only the leading `astrid` token. Keep the
+original destination and offer digest; fetch no installer or script yourself.
+Do not use `then_argv` as the install command. On no, missing offer/consent/argv,
+or a refusal, do not install; report the emitted reason and what works. Never
+bypass disk or hardware refusals, invent another install, or reuse stale consent.
+On successful installation, report the actual result and undo instructions,
+ask the person to follow the returned start instructions, and wait before
+running the read-only recheck. Do not claim the listener or compute is ready
+from installation alone.
+
+**No target in Release 16 (Linux/CPU).** This manual fallback is still emitted
+on unsupported routes. Only when `ladder.stopped_at` is `installed`, its reason
+is `no_install_found`, `next_action.who=person`, and the separate-copy
+`alternative` has `available=false`, report the emitted step and refusal, if
+any (for example, "Managed ComfyUI install is not available in Release 16.").
 First ask whether the person knows an existing ComfyUI address; if so, check
 it explicitly as below before suggesting an install. Otherwise, tell the person
 to manually install and start their own ComfyUI, in CPU mode on Linux without
-a GPU. The person does this, not the agent. The separate-copy `alternative`
-has `available=false`; do not run an installer or preview, fetch an install
-script, or promise disk, time or cost.
+a GPU. The person does this, not the agent; do not run an installer or preview,
+fetch an install script, or promise disk, time or cost.
 Wait until the person has started ComfyUI, then run the emitted read-only
 `then_argv` (`generate targets --placement auto`) through the launcher. If the
 person supplies a URL not found by discovery, check it explicitly instead:
@@ -267,13 +289,14 @@ install. Setup never installs nodes.
 step.
 
 **No local GPU or ComfyUI?** Keep a ready existing CPU endpoint. Lack of a GPU
-alone is not absence. In Release 16, for confirmed absence use the manual
-Linux/CPU route above, not the managed engine instructions in the generation skill's
+alone is not absence. For an available install offer, follow the consent-bound
+route above. If the emitted offer is unavailable, for confirmed absence use the manual Linux/CPU route where applicable,
+not the managed engine instructions in the generation skill's
 [Placement](https://github.com/banodoco/astrid-agent/blob/main/astrid/packs/generation/docs/SKILL.md#placement).
 The [RunPod machine skill](https://github.com/banodoco/astrid-agent/blob/main/astrid/packs/runpod/docs/SKILL.md#runpod-generation-machines)
-describes a separate paid route, not a Release 16 setup fallback. Never rent a
-RunPod GPU automatically. Managed ComfyUI installation is unavailable in this
-release; Desktop, Windows and paid-route qualification are Release 17 work.
+describes a separate paid route, not a Release 16 setup fallback or an automatic
+Release 17 fallback. Never rent a RunPod GPU automatically. Do not infer managed
+installation availability or physical hardware qualification from this guide.
 
 ## Run everything on this computer
 
