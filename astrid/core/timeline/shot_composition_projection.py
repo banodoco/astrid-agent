@@ -524,6 +524,50 @@ def _project_clip(
     return clip
 
 
+def _merge_placed_status_declarations(
+    config: dict[str, Any],
+    parent_rows: Sequence[Mapping[str, Any]],
+    children: Sequence[Mapping[str, Any]],
+) -> None:
+    """Carry document-owned status definitions into the detached flattened config."""
+    from .status_vocabulary import load_status_vocabulary
+
+    def records(timeline: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+        meta = timeline.get("meta")
+        if meta is None:
+            return {}
+        load_status_vocabulary(meta, packs=())
+        return {row["id"]: row for row in meta.get("astrid", {}).get("statuses", [])}
+
+    parent = records(config)
+    merged = dict(parent)
+    local_registries = [(child, records(child)) for child in children]
+    fields = ("label", "colour", "renders", "description")
+    for _, local in local_registries:
+        for status, row in local.items():
+            previous = merged.get(status)
+            if previous is not None and any(previous[field] != row[field] for field in fields):
+                raise ShotCompositionProjectionError(f"conflicting timeline status declaration: {status}")
+            merged.setdefault(status, row)
+
+    # A newly imported child-only definition must not grant output permission
+    # to an undeclared status on the parent or an unrelated child.
+    imported = {status for status, row in merged.items() if status not in parent and row["renders"]}
+
+    def check_owner(rows, local):
+        for row in rows:
+            status = row.get("status") if isinstance(row, Mapping) else None
+            if isinstance(status, str) and status in imported and status not in local:
+                raise ShotCompositionProjectionError(f"conflicting timeline status ownership: {status}")
+
+    check_owner(parent_rows, parent)
+    for child, local in local_registries:
+        check_owner([*child.get("tracks", []), *child.get("clips", [])], local)
+
+    if len(merged) != len(parent):
+        config.setdefault("meta", {}).setdefault("astrid", {})["statuses"] = copy.deepcopy(list(merged.values()))
+
+
 def project_shot_composition(
     graph: Mapping[str, Any],
     *,
@@ -539,6 +583,8 @@ def project_shot_composition(
     }
     config_clips = [copy.deepcopy(dict(item)) for item in config.get("clips", [])]
     parent_tracks = copy.deepcopy(config.get("tracks", []))
+    parent_rows = [*config_clips, *parent_tracks, *prepared["occurrences"]]
+    placed_timelines: list[Mapping[str, Any]] = []
     occurrences: list[dict[str, Any]] = []
     outputs: list[dict[str, Any]] = []
     fallback_tracks: list[dict[str, Any]] = []
@@ -552,6 +598,7 @@ def project_shot_composition(
             )
         internal = _mapping(revision["internal_timeline_revision"], f"shot_revisions[{index}].internal_timeline_revision")
         timeline = _mapping(internal.get("timeline"), f"shot_revisions[{index}].internal_timeline_revision.timeline")
+        placed_timelines.append(timeline)
         if timeline.get("compositing") not in (None, "source_over", "normal"):
             raise ShotCompositionProjectionError("unsupported compositing mode in internal timeline")
         _apply_placement_transform(occurrence, path=f"occurrences[{index}]")
@@ -593,6 +640,7 @@ def project_shot_composition(
                 config_clips.append(projected)
         _add_assets(registry, revision)
 
+    _merge_placed_status_declarations(config, parent_rows, placed_timelines)
     config["tracks"] = [*fallback_tracks, *config.get("tracks", [])]
     config["clips"] = config_clips
     app = config.setdefault("app", {})
@@ -713,6 +761,8 @@ def project_runtime_parent_composition(
     fallback_tracks: list[dict[str, Any]] = []
     seen_occurrences: set[str] = set()
     parent_tracks = copy.deepcopy(config.get("tracks", []))
+    parent_rows = [*config["clips"], *parent_tracks, *raw_occurrences]
+    placed_timelines: list[Mapping[str, Any]] = []
     for index, raw in enumerate(raw_occurrences):
         occurrence = copy.deepcopy(dict(_mapping(raw, f"occurrences[{index}]")))
         occurrence_id = occurrence.get("occurrence_id")
@@ -747,6 +797,7 @@ def project_runtime_parent_composition(
             internal.get("payload"),
             f"internal_timeline_revisions[{internal_revision_id!r}].payload",
         )
+        placed_timelines.append(timeline)
         validate_timeline_meta_locations(
             timeline,
             path=f"internal_timeline_revisions[{internal_revision_id!r}].payload",
@@ -839,6 +890,7 @@ def project_runtime_parent_composition(
             projected["track"] = track_ids.get(projected["track"], projected["track"])
             config["clips"].append(projected)
 
+    _merge_placed_status_declarations(config, parent_rows, placed_timelines)
     config["tracks"] = [*fallback_tracks, *config.get("tracks", [])]
     app = config.setdefault("app", {})
     if not isinstance(app, dict):
