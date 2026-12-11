@@ -38,7 +38,7 @@ def _case(branch: str) -> dict[str, object]:
         media = [
             {"id": "source", "asset": "source.mp4", "role": "timeline", "modality": "video", "at": {"frame": 0}, "range": [0, 5], "edit": [{"stream": "video", "during": [1, 2], "mask": {"full_frame": True}}]},
         ]
-    return {"version": 2, "prompt": f"Exercise {branch}.", "duration": 5, "continuation": branch == "extension_context", "media": media, "settings": {}}
+    return {"version": 2, "prompt": f"Exercise {branch}.", "duration": 5, "media": media, "settings": {}}
 
 
 def _av(path: Path, *, frames: int, color: str, frequency: int) -> None:
@@ -62,6 +62,7 @@ def test_native_v2_schema_profile_and_supported_branch_bindings(tmp_path: Path) 
     schema = json.loads((PACK / "schemas/request.v2.json").read_text(encoding="utf-8"))
     profile = yaml.safe_load((PACK / "profiles/native-v2.yaml").read_text(encoding="utf-8"))
     assert schema["properties"]["version"] == {"const": 2}
+    assert "continuation" not in schema["properties"]
     assert profile["fps"] == 24
     assert profile["sample_rate"] == 48000
     paths = {}
@@ -76,7 +77,7 @@ def test_native_v2_schema_profile_and_supported_branch_bindings(tmp_path: Path) 
         raw = _case(branch)
         jsonschema.validate(raw, schema)
         request = normalize_request(raw)
-        assert request.value["continuation"] is (branch == "extension_context")
+        assert "continuation" not in request.value
         assert [(item["role"], item["modality"]) for item in request.value["media"]] == [
             (item["role"], item["modality"]) for item in raw["media"]
         ]
@@ -387,7 +388,6 @@ def test_v2_source_backed_extension_preserves_prefix_through_composition(
             "version": 2,
             "prompt": "Continue the source for one second.",
             "duration": "8/3",
-            "continuation": True,
             "media": [
                 {
                     "id": "source",
@@ -484,7 +484,6 @@ def test_legacy_full_timeline_audio_standin_composes_with_independent_video_perm
             "version": 2,
             "prompt": "Regenerate the soundtrack while extending the picture.",
             "duration": "8/3",
-            "continuation": True,
             "media": [
                 {
                     "id": "source",
@@ -663,12 +662,13 @@ def test_v1_edit_continue_and_separate_av_semantics_remain_in_the_parent_contrac
                    ]}],
     })
     continuation = normalize_request({
-        "version": 2, "prompt": "Continue the source.", "duration": 8, "continuation": True,
+        "version": 2, "prompt": "Continue the source.", "duration": 8,
         "media": [{"asset": "source.mp4", "role": "timeline", "modality": "video",
                    "at": {"frame": 0}, "range": [0, 4]}],
     })
     assert [(grant["stream"], grant["during"]) for grant in edit.value["media"][0]["edit"]] == [("video", [1, 2]), ("audio", [1, 2])]
-    assert continuation.value["continuation"] is True
+    assert "continuation" not in continuation.value
+    assert [op.op for op in continuation.canonical.ops] == ["extend"]
     assert _authoritative_source_asset_id(edit) == "source.mp4"
     assert _authoritative_source_asset_id(continuation) == "source.mp4"
 
@@ -771,7 +771,6 @@ def test_continuation_compose_rejects_missing_generated_dimensions(
     # Plan 59's source guard (c518417a10) requires a valid 39-frame prefix.
     request = normalize_request({
         "version": 2, "prompt": "Continue the source.", "duration": 2,
-        "continuation": True,
         "media": [{"id": "source", "asset": "source.mkv", "role": "timeline",
                    "modality": "video", "at": {"frame": 0}, "range": [0, 1.625]}],
     })
@@ -1235,7 +1234,7 @@ def test_native_v2_captured_continuation_with_timed_guide_refuses(tmp_path):
     _av(source, frames=48, color="blue", frequency=440)
     Image.new("RGB", (32, 32), "red").save(still)
     request = normalize_request({"version": 2, "prompt": "Continue.", "duration": 5,
-                                 "continuation": True, "media": [
+                                 "media": [
         {"asset": "source", "role": "timeline", "modality": "video", "at": 0, "range": [0, 2]},
         {"id": "last-guide", "asset": "guide", "role": "guide", "modality": "image", "at": -1},
     ]})
@@ -1654,7 +1653,7 @@ def test_cc8_public_still_outside_delivery_refuses_before_artifacts(tmp_path, fr
 @pytest.mark.parametrize("flag", [None, True])
 @pytest.mark.parametrize("source_range", ["seconds", "frames", "end", "omitted"])
 def test_cc8_join_continuation_canvas_keeps_native_prefix(tmp_path, flag, source_range):
-    """The legacy flag cannot narrow a real prefix's requested canvas."""
+    """Reject the retired flag without narrowing the placement-derived canvas."""
     from copy import deepcopy
 
     from vibecomfy.cli_loader import load_workflow_any
@@ -1674,7 +1673,15 @@ def test_cc8_join_continuation_canvas_keeps_native_prefix(tmp_path, flag, source
     raw = {"version": 2, "prompt": "Continue the measured prefix.", "duration": "63/24",
            "output": {"size": [64, 32]}, "media": [placed]}
     if flag is not None:
+        from astrid.packs.h3_av.shared.request import H3RequestError
+
         raw["continuation"] = flag
+        flagged = deepcopy(raw)
+        with pytest.raises(H3RequestError) as error:
+            normalize_request(raw)
+        assert str(error.value) == "request contains unsupported field(s): continuation"
+        assert raw == flagged
+        del raw["continuation"]
     before = deepcopy(raw)
     prepared = prepare_request(normalize_request(raw), asset_map={"prefix": str(source)})
     frozen = deepcopy({key: prepared[key] for key in ("job", "job_digest", "occurrence_bindings")})
@@ -1695,7 +1702,7 @@ def test_cc8_join_continuation_canvas_keeps_native_prefix(tmp_path, flag, source
 
 @pytest.mark.parametrize("case", ["empty", "references", "whole-video", "offset-video"])
 def test_cc8_join_continuation_flag_requires_legacy_canvas_without_prefix(case):
-    """The legacy source-free flag retains its existing fixed-canvas refusal."""
+    """The retired flag is refused at either canvas; placement alone controls sizing."""
     from copy import deepcopy
 
     from astrid.packs.h3_av.shared.request import H3RequestError
@@ -1709,14 +1716,18 @@ def test_cc8_join_continuation_flag_requires_legacy_canvas_without_prefix(case):
                   "range": [0, 5 if case == "whole-video" else 1]}]
     raw = {"version": 2, "prompt": "Keep the legacy flag contract.", "duration": 5,
            "media": media, "continuation": True, "output": {"size": [1056, 576]}}
-    before = deepcopy(raw)
-    with pytest.raises(H3RequestError) as error:
-        normalize_request(raw)
-    assert str(error.value) == "output.size is limited by continuation_canvas: [1024, 576]"
-    assert raw == before
+    for flag in (True, False):
+        raw["continuation"] = flag
+        for size in ([1056, 576], [1024, 576]):
+            raw["output"]["size"] = size
+            before = deepcopy(raw)
+            with pytest.raises(H3RequestError) as error:
+                normalize_request(raw)
+            assert str(error.value) == "request contains unsupported field(s): continuation"
+            assert raw == before
+    del raw["continuation"]
     raw["output"]["size"] = [1024, 576]
     assert normalize_request(raw).value["canvas"] == {"width": 1024, "height": 576}
-    raw["continuation"] = False
     raw["output"]["size"] = [1056, 576]
     assert normalize_request(raw).value["canvas"] == {"width": 1056, "height": 576}
 
@@ -1992,14 +2003,9 @@ def test_cc8_join_short_still_compile_refuses_model_minimum(tmp_path, frames, ho
 @pytest.mark.ffmpeg
 @pytest.mark.parametrize("case", ["silent", "whole-audio", "source-offset"])
 @pytest.mark.parametrize("references", [0, 2])
-def test_cc7d_option2_retained_captured_routes(tmp_path, case, references):
-    """The three retained envelopes must still compile, with sealed requirements.
-
-    Exercise both captured bundles through public preparation and compilation.
-    This is CPU graph/binding evidence, not execution of an H3 model.
-    """
+def test_cc7d_retired_envelopes_refuse_on_ported_path(tmp_path, case, references):
+    """The six former captured requests now meet the ported path's exact refusals."""
     from copy import deepcopy
-    from vibecomfy.cli_loader import load_workflow_any
 
     source = tmp_path / "source.mkv"
     if case == "silent":
@@ -2028,14 +2034,13 @@ def test_cc7d_option2_retained_captured_routes(tmp_path, case, references):
         media.append({"id": f"look-{index}", "asset": asset,
                       "role": "reference", "modality": "image"})
     document = {"version": 2, "prompt": "Continue the source.", "duration": 3,
-                "continuation": True, "media": media, "settings": {"seed": 17}}
+                "media": media, "settings": {"seed": 17}}
     before = deepcopy(document)
     prepared = prepare_request(normalize_request(document), asset_map=files)
     job = prepared["job"]
     frozen = deepcopy(job)
     snapshot = job["contribution_snapshot"]
-    assert job["passes"] == [{"id": "captured-continuation"}]
-    assert "captured_continuation" in snapshot["document"]["requirement_conditions"]
+    _cc7d_assert_route(prepared, captured=False)
     picture = next(owner for owner in job["placed"] if owner["stream"] == "video")
     assert picture["interval"] == [0, 48]
     assert picture["source_offset"] == (24 if case == "source-offset" else 0)
@@ -2054,36 +2059,29 @@ def test_cc7d_option2_retained_captured_routes(tmp_path, case, references):
         assert prepared["mask_schedule"]["audio"]["protected_intervals"] == []
         assert prepared["mask_schedule"]["audio"]["generated_intervals"] == [[0.0, 3.0]]
 
-    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
-    inputs = compiled["workflow_inputs"]
-    graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile(
-        "api", run_inputs=inputs)
+    destination = tmp_path / "compiled"
+    expected = {
+        "silent": "prefix: prefix continuation requires source audio covering the complete prefix",
+        "source-offset": "prefix: source trim must start at the prefix origin; use an explicit timeline placement",
+        "whole-audio": "prefix.edit[0]: cannot modify continuation prefix prefix; edit it first, "
+                       "then continue that result in a second job (two jobs)",
+    }
+    with pytest.raises(CompilationError) as error:
+        compile_preparation(prepared, out_dir=destination)
+    assert str(error.value) == expected[case]
+    assert not list(destination.rglob("*"))
     assert document == before and job == frozen
-    assert compiled["contribution_snapshot_digest"] == snapshot["digest"]
-    assert compiled["provider_requirements"]["models"] == snapshot["document"]["model_requirements"]
-    assert compiled["provider_requirements"]["nodes"] == snapshot["document"]["node_requirements"]
-    assert graph["935"]["class_type"] == "LoraLoaderModelOnly"
-    assert inputs["source_start"] == (1.0 if case == "source-offset" else 0.0)
-    assert inputs["source_frames"] == 48
-    assert inputs["duration"] == 73 / 24
-    assert compiled["continuation_timing"]["requested_output_frames"] == 72
-    assert compiled["capabilities"]["output_contract"] == "muxed_av_full_timeline"
-    assert compiled["capabilities"]["references"] == references
-    assert {key for key in inputs if key.startswith("reference_")} == {
-        f"reference_{index}" for index in range(references)}
-    # This proves captured admission and compilation, without claiming a
-    # generated soundtrack, native inference or silent-PCM manufacture.
+    assert job["contribution_snapshot"] == snapshot
 
 
 @pytest.mark.ffmpeg
 @pytest.mark.parametrize("references", [0, 1, 2])
 def test_cc7d_cpu_prefix_delivery_parity(tmp_path, references):
-    """Compare authored flag forms at the real CPU compile/compose boundary.
+    """Reject the retired field, then compare repaired and clean placement requests.
 
-    The captured path historically duplicates one image and returns raw tail
-    capacity; the native path binds each image once and trims in the graph.
     Compare the admitted ownership, effective controls, raw timing and final
-    decoded delivery, not graph byte identity or model inference.
+    decoded delivery of two native builds, not model inference or acceptance
+    of the retired public field.
     """
     from copy import deepcopy
     from astrid.packs.h3_av.shared.compose import _decode_exact_pcm
@@ -2104,11 +2102,19 @@ def test_cc7d_cpu_prefix_delivery_parity(tmp_path, references):
 
     receipts = []
     for flag in (True, False):
-        name = "flagged" if flag else "placement"
+        name = "flag-removed" if flag else "placement"
         raw = {"version": 2, "prompt": "Continue the same prefix.", "duration": 3,
                "media": deepcopy(media), "settings": {"seed": 17}}
         if flag:
+            from astrid.packs.h3_av.shared.request import H3RequestError
+
             raw["continuation"] = True
+            flagged = deepcopy(raw)
+            with pytest.raises(H3RequestError) as error:
+                normalize_request(raw)
+            assert str(error.value) == "request contains unsupported field(s): continuation"
+            assert raw == flagged
+            del raw["continuation"]
         authored = deepcopy(raw)
         request = normalize_request(raw)
         preparation = prepare_request(request, asset_map=files)
@@ -2121,9 +2127,7 @@ def test_cc7d_cpu_prefix_delivery_parity(tmp_path, references):
             "api", run_inputs=inputs)
         snapshot = job["contribution_snapshot"]
         captured = "captured_continuation" in snapshot["document"]["requirement_conditions"]
-        # The unchanged explicit captured-route test is the baseline route
-        # oracle. This delivery comparison remains valid when a reviewed
-        # retirement makes the flagged route use the native graph.
+        assert not captured
         if captured:
             assert flag
             assert graph["935"]["class_type"] == "LoraLoaderModelOnly"
@@ -2246,7 +2250,7 @@ def test_cc7d_classifier_native_measured_prefix(tmp_path, monkeypatch, case):
 
     monkeypatch.setattr(compose, "_decode_exact_pcm", observe_decode)
     raw = {"version": 2, "prompt": "Continue the measured source.", "duration": 3,
-           "continuation": True, "settings": {"seed": 17},
+           "settings": {"seed": 17},
            "media": [{"id": "prefix", "asset": "source", "role": "timeline",
                       "modality": "video", "at": 0, "range": [0, 2]}]}
     files = {"source": str(source)}
@@ -2288,7 +2292,8 @@ def test_cc7d_classifier_native_measured_prefix(tmp_path, monkeypatch, case):
         "api", run_inputs=inputs)
     assert raw == before and job == frozen
     assert prepared["intent_digest"] == request.digest
-    assert prepared["request"]["continuation"] is True
+    assert "continuation" not in prepared["request"]
+    assert "continuation" not in prepared["intent"]
     assert compiled["contribution_snapshot_digest"] == job["contribution_snapshot"]["digest"]
     assert compiled["provider_requirements"]["models"] == job["contribution_snapshot"]["document"]["model_requirements"]
     assert compiled["provider_requirements"]["nodes"] == job["contribution_snapshot"]["document"]["node_requirements"]
@@ -2309,11 +2314,7 @@ def test_cc7d_classifier_native_measured_prefix(tmp_path, monkeypatch, case):
     "whole", "partial", "split", "preserve", "zero-strength", "channel-specific", "guided",
 ])
 def test_cc7d_classifier_requires_one_active_whole_audio_grant(tmp_path, case):
-    """Only one actual active all-channel whole-timeline grant is A.
-
-    A union of partial grants is not A. Existing control/refusal semantics
-    are exercised separately; classification is not a new admission rule.
-    """
+    """Retain the individual authored grants; any active prefix edit refuses."""
     source = tmp_path / "source.mkv"
     _av(source, frames=48, color="blue", frequency=440)
     edit = {"stream": "audio", "action": "generate", "during": [0, 3]}
@@ -2341,7 +2342,7 @@ def test_cc7d_classifier_requires_one_active_whole_audio_grant(tmp_path, case):
         media.append({"id": "voice", "asset": "voice", "role": "reference", "modality": "audio"})
     request = normalize_request({
         "version": 2, "prompt": "Continue with the stated audio permissions.",
-        "duration": 3, "continuation": True, "media": media,
+        "duration": 3, "media": media,
     })
     prepared = prepare_request(request, asset_map=files)
     job = prepared["job"]
@@ -2352,8 +2353,8 @@ def test_cc7d_classifier_requires_one_active_whole_audio_grant(tmp_path, case):
         assert grant["strength"] == authored.get("strength", 1)
         assert grant.get("channels", "all") == authored.get("channels", "all")
         assert [row["id"] for row in grant["references"]] == authored.get("guides", [])
-    _cc7d_assert_route(prepared, captured=case == "whole")
-    if case in {"partial", "split", "channel-specific", "guided"}:
+    _cc7d_assert_route(prepared, captured=False)
+    if case in {"whole", "partial", "split", "channel-specific", "guided"}:
         destination = tmp_path / "refused"
         with pytest.raises(CompilationError, match=r"prefix.edit\[0\].*continuation prefix.*second job"):
             compile_preparation(prepared, out_dir=destination)
@@ -2391,7 +2392,7 @@ def test_cc7d_classifier_requires_measured_selected_picture(tmp_path, monkeypatc
     if case == "whole-audio":
         item["edit"] = [{"stream": "audio", "during": [0, 3], "action": "generate"}]
     request = normalize_request({"version": 2, "prompt": "Continue the source.",
-                                 "duration": 3, "continuation": True, "media": [item]})
+                                 "duration": 3, "media": [item]})
     prepared = prepare_request(request, asset_map={"source": str(source)})
     binding = next(row for row in prepared["occurrence_bindings"] if row["asset"] == "source")
     assert binding["tracks"] == {}
@@ -2432,7 +2433,7 @@ def test_cc7d_classifier_does_not_infer_silence(tmp_path, monkeypatch, case):
 
     monkeypatch.setattr(prepare, "_measure_originals", incomplete_measurement)
     request = normalize_request({"version": 2, "prompt": "Continue.", "duration": 3,
-        "continuation": True, "media": [{"id": "prefix", "asset": "source",
+        "media": [{"id": "prefix", "asset": "source",
         "role": "timeline", "modality": "video", "at": 0, "range": [0, 2]}]})
     prepared = prepare_request(request, asset_map={"source": str(source)})
     binding = next(row for row in prepared["occurrence_bindings"] if row["asset"] == "source")
@@ -2472,7 +2473,7 @@ def test_cc7d_classifier_independent_measured_audio_origin(tmp_path, monkeypatch
 
     monkeypatch.setattr(prepare, "_resolve_v2_job_times", independent_audio)
     request = normalize_request({"version": 2, "prompt": "Continue.", "duration": 3,
-        "continuation": True, "media": [{"id": "prefix", "asset": "source",
+        "media": [{"id": "prefix", "asset": "source",
         "role": "timeline", "modality": "video", "at": 0, "range": [0, 2]}]})
     prepared = prepare_request(request, asset_map={"source": str(source)})
     binding = next(row for row in prepared["occurrence_bindings"] if row["asset"] == "source")
@@ -2485,13 +2486,18 @@ def test_cc7d_classifier_independent_measured_audio_origin(tmp_path, monkeypatch
     track = next(row for row in measured if row["stream"] == "audio")
     assert track["index"] == binding["tracks"]["audio"]["track"]
     assert track["count"] >= 144000
-    _cc7d_assert_route(prepared, captured=True)
+    _cc7d_assert_route(prepared, captured=False)
+    destination = tmp_path / "refused"
+    with pytest.raises(CompilationError) as error:
+        compile_preparation(prepared, out_dir=destination)
+    assert str(error.value) == "prefix: prefix continuation requires source audio covering the complete prefix"
+    assert not list(destination.rglob("*"))
 
 
 @pytest.mark.ffmpeg
 @pytest.mark.parametrize("case", ["ordinary", "source-offset", "silent"])
 def test_cc7d_classifier_conform_uses_original_source_facts(tmp_path, monkeypatch, case):
-    """Conform resets local offsets; both selector seams use original facts."""
+    """Conform resets local offsets but cannot erase original ownership or the ported refusal."""
     import inspect
     from fractions import Fraction
     from astrid.packs.h3_av.shared import compose
@@ -2515,7 +2521,7 @@ def test_cc7d_classifier_conform_uses_original_source_facts(tmp_path, monkeypatc
     monkeypatch.setattr(compose, "_decode_exact_pcm", observe_decode)
     start = 1 if case == "source-offset" else 0
     request = normalize_request({"version": 2, "prompt": "Continue the selected range.",
-        "duration": 3, "continuation": True, "media": [{"id": "prefix", "asset": "source",
+        "duration": 3, "media": [{"id": "prefix", "asset": "source",
         "role": "timeline", "modality": "video", "at": 0, "range": [start, start + 2]}]})
     prepared = prepare_request(request, asset_map={"source": str(source)}, out_dir=tmp_path / "prepared")
     conform = prepared["source_conform"]
@@ -2530,16 +2536,21 @@ def test_cc7d_classifier_conform_uses_original_source_facts(tmp_path, monkeypatc
     else:
         assert binding["tracks"]["audio"]["range"] == [start * 48000, (start + 2) * 48000]
         assert binding["prepared_offsets"]["audio"] == 0
-    captured = case != "ordinary"
-    _cc7d_assert_route(prepared, captured=captured)
-    assert len(observed) == (0 if captured else 1)
-    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
-    graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile(
-        "api", run_inputs=compiled["workflow_inputs"])
-    if captured:
-        assert graph["935"]["class_type"] == "LoraLoaderModelOnly"
-        assert compiled["workflow_inputs"]["source_start"] == 0.0
-        assert compiled["workflow_inputs"]["source_frames"] == 48
+    _cc7d_assert_route(prepared, captured=False)
+    assert len(observed) == (0 if case == "silent" else 1)
+    destination = tmp_path / "compiled"
+    if case != "ordinary":
+        expected = {
+            "silent": "prefix: prefix continuation requires source audio covering the complete prefix",
+            "source-offset": "prefix: source trim must start at the prefix origin; use an explicit timeline placement",
+        }
+        with pytest.raises(CompilationError) as error:
+            compile_preparation(prepared, out_dir=destination)
+        assert str(error.value) == expected[case]
+        assert not list(destination.rglob("*"))
     else:
+        compiled = compile_preparation(prepared, out_dir=destination)
+        graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile(
+            "api", run_inputs=compiled["workflow_inputs"])
         assert graph["prefix_context"]["class_type"] == "MiniMaxH3ExistingVideoMaskedContext"
-    assert compiled["contribution_snapshot_digest"] == prepared["job"]["contribution_snapshot"]["digest"]
+        assert compiled["contribution_snapshot_digest"] == prepared["job"]["contribution_snapshot"]["digest"]
