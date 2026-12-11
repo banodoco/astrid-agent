@@ -108,6 +108,47 @@ def test_stage_source_keeps_locked_remotion_install_inside_project(tmp_path, mon
     assert (modules / ".bin/remotion").resolve() == cli
 
 
+@pytest.mark.posix_native
+@pytest.mark.parametrize("inherited_schema", [False, True])
+def test_environment_binds_staged_schema_after_journey_scrub(tmp_path, monkeypatch, inherited_schema):
+    import shutil
+
+    from astrid.core.dev.journey import scrub_child_env
+    from astrid.core.rendering._local_schema import (
+        READER_INPUTS, SCHEMA_RELATIVE_PATH, verified_schema_path,
+    )
+    from astrid.core.subprocess_env import build_child_subprocess_env
+    from tests.fixtures.renderer_packs import renderer_example_journey as journey
+
+    key = "ASTRID_TIMELINE_SCHEMA_PYTHONPATH"
+    source = (tmp_path / "agent").resolve()
+    for relative in (SCHEMA_RELATIVE_PATH, Path("runtime.lock.json"), *READER_INPUTS):
+        target = source / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / relative, target)
+
+    if inherited_schema:
+        monkeypatch.setenv(key, str(ROOT / SCHEMA_RELATIVE_PATH))
+    else:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("ASTRID_NODE_EXECUTABLE", str(tmp_path / "foreign-node"))
+    monkeypatch.setenv("ASTRID_REMOTION_VALIDATION_PATH", str(tmp_path / "foreign-validation"))
+    original = os.environ.get(key)
+    assert key not in scrub_child_env(os.environ)
+
+    env = journey.environment(source, tmp_path)
+    expected = source / SCHEMA_RELATIVE_PATH
+    assert env[key] == str(expected)
+    assert verified_schema_path(source, env[key]) == expected
+    # The real host child projection retains its launch-owned schema setting;
+    # the product's separate journey scrub still removes inherited overrides.
+    assert build_child_subprocess_env(base=env, parent=env)[key] == str(expected)
+    assert key not in scrub_child_env(env)
+    assert "ASTRID_NODE_EXECUTABLE" not in env
+    assert "ASTRID_REMOTION_VALIDATION_PATH" not in env
+    assert os.environ.get(key) == original
+
+
 def test_example_pack_validates():
     from astrid.core.pack.validate import validate_pack
 

@@ -47,12 +47,18 @@ def stage_source(work: Path) -> Path:
 
 
 def environment(source: Path, work: Path) -> dict[str, str]:
-    env = dict(os.environ)
+    from astrid.core.dev.journey import scrub_child_env
+
+    # Discard inherited renderer overrides before selecting the staged source.
+    # The schema setting belongs to this fixture's host launch, not its caller.
+    env = scrub_child_env(os.environ)
     for key in ("ASTRID_PACKS_PATH", "ASTRID_SELECTED_PACK_MAP", "ASTRID_VERIFIED_PACK_RELOCATIONS"):
         env.pop(key, None)
     env.update(PYTHONPATH=str(source), PYTHONDONTWRITEBYTECODE="1",
                ASTRID_RUNTIME_DATA_ROOT=str(work / "data"),
-               ASTRID_REMOTION_PROJECT_DIR=str(source / "remotion"))
+               ASTRID_REMOTION_PROJECT_DIR=str(source / "remotion"),
+               ASTRID_TIMELINE_SCHEMA_PYTHONPATH=str(
+                   source / "astrid/core/timeline/schema/timeline-config.schema.json"))
     return env
 
 
@@ -292,6 +298,7 @@ def verify_frozen_film(client, exported, project: str, revision: str, config: di
 def serve(work: Path) -> None:
     from astrid.core.execution.generic_host import GenericPackHost, RuntimeProtocolClient
     from astrid.sdk.client import AstridClient
+    from astrid.sdk.host_bootstrap import _prepare_render_validation, _provision_render_runtime_env
     from tests.helpers.runtime import new_runtime_daemon
 
     descriptor = discovered()
@@ -306,8 +313,18 @@ def serve(work: Path) -> None:
         # Name both of its existing in-tree source packs in normal host
         # configuration, rather than discovering the example outside the host's
         # inventory. No external/project-local root or ambient pack map is added.
-        host = GenericPackHost(pack_roots=[ROOT / "astrid/packs/rendering",
-                                          ROOT / "astrid/packs/hello_renderer"],
+        pack_roots = (ROOT / "astrid/packs/rendering", ROOT / "astrid/packs/hello_renderer")
+        # A direct GenericPackHost construction does not run the SDK launcher.
+        # Use that same provisioner and owned launch validation here: merely
+        # supplying the schema does not qualify Node or the worker context.
+        launch_env = dict(os.environ)
+        _provision_render_runtime_env(ROOT, launch_env)
+        os.environ.update(launch_env)
+        launch = _prepare_render_validation(ROOT, launch_env, work / "support",
+                                            sys.executable, pack_roots)
+        assert launch is not None, "staged Remotion launch validation failed"
+        os.environ.update(launch_env)
+        host = GenericPackHost(pack_roots=list(pack_roots),
             client=RuntimeProtocolClient(daemon.endpoint, daemon.worker_token),
             executor_id="astrid-pack-host", attempt_root=work / "attempts")
         host.discover()
