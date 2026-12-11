@@ -125,7 +125,7 @@ def _scene_only_request(
     request = dict(inputs)
     request.update({
         "mode": _SCENE_ONLY_MODE,
-        "view": "filmstrip",
+        "view": "contact",
         "formats": list(_SCENE_ONLY_FORMATS),
         "composed_capture": True,
         "include_media": False,

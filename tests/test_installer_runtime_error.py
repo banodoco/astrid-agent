@@ -23,6 +23,14 @@ def test_no_logged_error_means_no_cause(tmp_path):
     assert _last_logged_error(tmp_path / "missing.log") is None
 
 
+def test_last_logged_error_ignores_bytes_before_start(tmp_path):
+    log = tmp_path / "runtime-service.log"
+    old = json.dumps({"error": "old run failed"}) + "\n"
+    log.write_text(old + json.dumps({"error": "new run failed"}) + "\n")
+    assert _last_logged_error(log, after=len(old.encode())) == "new run failed"
+    assert _last_logged_error(log, after=len(log.read_bytes())) is None
+
+
 def test_source_ownership_evidence_error_is_preserved(tmp_path):
     from astrid.installer.backend import Backend
 

@@ -13,7 +13,7 @@ from astrid.packs.h3_av.shared.prepare import prepare_request
 from astrid.packs.h3_av.shared.request import normalize_request
 
 
-def _prepared(tmp_path, case):
+def _prepared(tmp_path, case, *, silent=False):
     from tests.packs.h3_av.test_provider_snapshot_integration import _document, _image
     if case in ('source-free', 'adapter'):
         document = _document(tmp_path / 'request.json')
@@ -24,9 +24,13 @@ def _prepared(tmp_path, case):
         document = _request(source=False, adapter=True, turbo=False)
         files = {key: str(path) for key, path in _files(tmp_path).items()}
     else:
-        from tests.packs.h3_av.test_remote_prepared_source_handoff import _source
+        from tests.packs.h3_av.test_remote_prepared_source_handoff import _ffmpeg, _source
         source = tmp_path / 'source.mp4'
-        _source(source)
+        if silent:
+            _ffmpeg('-f', 'lavfi', '-i', 'testsrc2=size=640x480:rate=24000/1001:duration=3',
+                    '-map', '0:v:0', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-an', str(source))
+        else:
+            _source(source)
         files = {'baseline.mp4': str(source)}
         document = {'version': 2, 'prompt': 'Continue.', 'duration': 2, 'continuation': True,
                     'media': [{'asset': 'baseline.mp4', 'role': 'timeline', 'modality': 'video',
@@ -96,7 +100,7 @@ def test_adapter_asset_drift_refuses_before_graph(tmp_path, monkeypatch):
 @pytest.mark.parametrize('case', ['source-free', 'continuation'])
 @pytest.mark.parametrize('missing', [False, True])
 def test_workflow_source_bytes_drift_refuses_before_loading(tmp_path, monkeypatch, case, missing):
-    prepared = _prepared(tmp_path, case)
+    prepared = _prepared(tmp_path, case, silent=case == 'continuation')
     native = next(row['fields'] for row in prepared['job']['contribution_snapshot']['document']['providers']
                   if row['id'] == 'h3_av.settings')
     claimed = native['workflow_sources']
@@ -175,7 +179,7 @@ def test_continuation_host_lock_provenance_preserves_graph_and_absent_entry_admi
     if missing_base:
         del locks[destination]
         monkeypatch.setattr(engine_facts, '_FACTS', SimpleNamespace(**{**vars(host), 'locked_models': lambda: locks}))
-    prepared = _prepared(tmp_path, 'continuation')
+    prepared = _prepared(tmp_path, 'continuation', silent=True)
     document = prepared['job']['contribution_snapshot']['document']
     native = next(row['fields'] for row in document['providers'] if row['id'] == 'h3_av.settings')
     selected = {f"{row['subdir']}/{row['name']}" for row in document['model_requirements']}

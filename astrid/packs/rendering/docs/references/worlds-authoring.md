@@ -397,7 +397,11 @@ and [`shared/live_scenes/package.py`](../../shared/live_scenes/package.py).
 ## Bring a world into a project
 
 Run every command below **from the repository root**. First type-check the
-source (optional but quick), then bundle and package it with one command:
+source (optional but quick), then bundle and package it with one command.
+In an installed Astrid with no repository checkout, that root is the installed
+version's `a/` folder (`program/versions/<id>/a` in the Astrid install, where
+`<id>` is the name in `program/current`), and `three` and `esbuild` come from its
+`remotion/node_modules`; there, give `--out` an absolute path outside that folder:
 
 ```bash
 remotion/node_modules/.bin/tsc --noEmit --strict --skipLibCheck \
@@ -417,12 +421,14 @@ node astrid/packs/rendering/worlds/lantern-valley/build.mjs \
 `LANTERN_VALLEY_DEPS=/abs/path/to/node_modules`. It bundles the source, wraps the
 bundle in the HTML entry below, computes the entry's SHA-256 digest and UTF-8
 size, and writes the prepared package. Options: `--name "My World"` (the page
-title; defaults to the file name), `--duration <s>`, `--fps <n>` (default 30)
-and `--minify`. It prints the output path, duration, entry size and digest.
+title; defaults to the file name), `--duration <s>`, `--fps <n>` (default 30),
+`--minify` and `--compress`. It prints the output path, duration, entry size and digest.
+These are two different files: `build.mjs` writes the prepared `<name>.scene.json`,
+and importing that file stores a `scene.package.json` object in the project.
 `--src` and `--out` take relative or absolute paths, and `--out` creates its
 folders, so `mkdir` is optional. `output/worlds/` is just a scratch folder.
 Failures (missing dependency, duration mismatch, a missing `</body>`, an
-entry over 8 MiB) stop the build with a one-line error and write nothing.
+entry over the 8 MiB build ceiling) stop the build with a one-line error and write nothing.
 The `packageChars` it prints is the length of the whole file, which is not
 the 64 KB package-body limit described under "Package and entry contract" above.
 
@@ -435,16 +441,22 @@ The entry is `<!doctype html><html><head><meta charset="utf-8"></head><body>
 <script>…bundle…</script></body></html>`. It needs both a `<head>` and a
 `</body>` tag, because the host injects its CSP into the head and its bridge
 before `</body>`; the build checks this. The bundle stays unminified unless you
-pass `--minify`, so use that only if you are near the 8 MiB entry limit. The
-agent route edits exact text spans, and readable `EVENTS`, `SHOTS` and
+pass `--minify`. Keep the entry under about **500 KB**: a world's whole HTML is
+stored inline in the timeline, so a large world can fail to commit (the commit
+request is limited to 1 MiB, and deleting a world embeds its clip state). A
+world that bundles three.js should use `--minify --compress`. `--compress`
+(which implies `--minify`) stores the bundle gzip+base64 behind a small
+inflating bootstrap; the digest and size are recomputed, and the lantern-valley
+sample drops from about 609 KB to 218 KB. The agent route edits exact text spans, and readable `EVENTS`, `SHOTS` and
 `EXPLORE` blocks with unique names can be found and changed in one step.
 
 The prepared handoff is JSON with the exact manifest, entry
 `{digest, media_type: "text/html", size, filename}` (SHA-256 `digest` and
 UTF-8 byte `size` of the HTML), `"assets": []` and the `html` text. Do not
-add an object ID or revision; Runtime assigns both during admission. Two
+add an object ID or revision; Runtime assigns both during admission. Three
 public routes take it:
 
+- **Terminal:** `astrid timelines import-scene prepared.json --project P [--timeline T] [--at S] [--track V1] [--json]` validates and ingests the handoff, then commits one live-scene clip. Omitted timing and track default to `0` and `V1`.
 - **World Explorer → Import world…** adds the world to the project's library
   without placing it on the timeline.
 - **The `Import prepared scene` command** calls

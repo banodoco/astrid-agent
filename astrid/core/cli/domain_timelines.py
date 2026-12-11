@@ -79,6 +79,7 @@ _cmd_elements = _provided('_cmd_elements')
 _cmd_export = _provided('_cmd_export')
 _cmd_history = _provided('_cmd_history')
 _cmd_import = _provided('_cmd_import')
+_cmd_import_scene = _provided('_cmd_import_scene')
 _cmd_inspect = _provided('_cmd_inspect')
 _cmd_list = _provided('_cmd_list')
 _cmd_place_element = _provided('_cmd_place_element')
@@ -114,7 +115,7 @@ _working_cmd_transcripts_show = _provided('_working_cmd_transcripts_show')
 _working_cmd_transcripts_sync = _provided('_working_cmd_transcripts_sync')
 _working_cmd_words = _provided('_working_cmd_words')
 
-_HANDLER_NAMES = frozenset({'_as_timeline_verb', '_cmd_apply', '_cmd_archive', '_cmd_assets', '_cmd_check', '_cmd_checkout', '_cmd_commit', '_cmd_create', '_cmd_diff', '_cmd_edit', '_cmd_elements', '_cmd_export', '_cmd_history', '_cmd_import', '_cmd_inspect', '_cmd_list', '_cmd_place_element', '_cmd_recover', '_cmd_redo', '_cmd_render', '_cmd_replace_parent_media', '_cmd_script', '_cmd_show', '_cmd_status', '_cmd_undo', '_cmd_update_element', '_cmd_visualize', '_find_run_find', '_guarded', '_log_run_log', '_pending_cmd_drop', '_pending_cmd_list', '_pending_cmd_retry', '_pending_cmd_show', '_pending_run', '_with_steps', '_working_cmd_discard', '_working_cmd_duplicate', '_working_cmd_lines', '_working_cmd_lint', '_working_cmd_rename', '_working_cmd_restructure', '_working_cmd_transcripts_import', '_working_cmd_transcripts_refresh', '_working_cmd_transcripts_run', '_working_cmd_transcripts_show', '_working_cmd_transcripts_sync', '_working_cmd_words'})
+_HANDLER_NAMES = frozenset({'_as_timeline_verb', '_cmd_apply', '_cmd_archive', '_cmd_assets', '_cmd_check', '_cmd_checkout', '_cmd_commit', '_cmd_create', '_cmd_diff', '_cmd_edit', '_cmd_elements', '_cmd_export', '_cmd_history', '_cmd_import', '_cmd_import_scene', '_cmd_inspect', '_cmd_list', '_cmd_place_element', '_cmd_recover', '_cmd_redo', '_cmd_render', '_cmd_replace_parent_media', '_cmd_script', '_cmd_show', '_cmd_status', '_cmd_undo', '_cmd_update_element', '_cmd_visualize', '_find_run_find', '_guarded', '_log_run_log', '_pending_cmd_drop', '_pending_cmd_list', '_pending_cmd_retry', '_pending_cmd_show', '_pending_run', '_with_steps', '_working_cmd_discard', '_working_cmd_duplicate', '_working_cmd_lines', '_working_cmd_lint', '_working_cmd_rename', '_working_cmd_restructure', '_working_cmd_transcripts_import', '_working_cmd_transcripts_refresh', '_working_cmd_transcripts_run', '_working_cmd_transcripts_show', '_working_cmd_transcripts_sync', '_working_cmd_words'})
 
 
 def _add_idempotency_key(subparser: argparse.ArgumentParser) -> None:
@@ -455,12 +456,13 @@ def _configure_edit(subparser: argparse.ArgumentParser) -> None:
                            help="Timeline id or slug with a saved working copy (or use --file).")
     subparser.add_argument("--file", default=None, help="Edit a local checkout file instead of the working copy.")
     subparser.add_argument("--draft", default=None, help="Working copy name (default: current working copy).")
-    subparser.add_argument("--operations", metavar="JSON_FILE", help="Commit a JSON file of media add operations together; see docs/timelines/batch-operations.md.")
+    subparser.add_argument("--operations", metavar="JSON_FILE", help="Commit a JSON file of media add operations together (the batch form of --add-media); see docs/timelines/batch-operations.md.")
     subparser.add_argument("--clip", help="Clip by address (c30.cover), layer name, asset key, id or prefix, element, or on-screen text.")
     subparser.add_argument("--near", default=None, help="With --clip: the match nearest this word or time.")
     subparser.add_argument("--add-media", dest="add_media", default=None, metavar="FILE|HANDLE|KEY",
                            help="Add an audio media clip; audio tracks stay independent of picture cuts "
-                                "(needs --track and --on; --for/--until/--trim-in/--trim-out/--gain-db/--id optional).")
+                                "(needs --track and --on; --for/--until/--trim-in/--trim-out/--gain-db/--id optional). "
+                                "Adds one clip; for several use --operations.")
     subparser.add_argument("--add-layer", dest="add_layer", default=None, metavar="ELEMENT",
                            help="Add media directly through the commit door, including the first clip "
                                 "(--layer-asset FILE|HANDLE|KEY --on SECONDS --for SECONDS --track V1). "
@@ -661,6 +663,20 @@ def _configure_history_edit(subparser: argparse.ArgumentParser, handler) -> None
                            help="Local edit count, or with --commit a JSON map of receipt IDs to step-ID lists.")
     _native_configure_history_options(subparser)
     subparser.set_defaults(handler=_as_timeline_verb(_guarded(2, _with_steps(handler))))
+
+
+def _configure_import_scene(subparser: argparse.ArgumentParser) -> None:
+    _add_project_arg(subparser, required=True)
+    subparser.add_argument("path", type=Path, help="Prepared scene JSON handoff.")
+    subparser.add_argument("--timeline", default=None, help="Timeline ID or slug (default: selected timeline).")
+    subparser.add_argument("--at", type=float, default=0, help="Placement time in seconds.")
+    subparser.add_argument("--track", default="V1", help="Visual track ID (default: V1).")
+    subparser.add_argument("--clip-id", dest="clip_id", default=None,
+                           help="Clip id to give the placed world (default: generated).")
+    subparser.add_argument("--from", dest="from_s", type=float, default=None, help="Start the scene at this second of its own time (default: 0).")
+    subparser.add_argument("--to", dest="to_s", type=float, default=None, help="Stop the scene at this second of its own time (default: its end).")
+    _add_json_flag(subparser)
+    subparser.set_defaults(handler=_cmd_import_scene)
 
 
 def _configure_import(subparser: argparse.ArgumentParser) -> None:
@@ -1042,7 +1058,7 @@ def _configure_update_element(subparser: argparse.ArgumentParser) -> None:
 
 
 _verify_VISUALIZE_LABELS_HELP = (
-    "With --view motion or --view contact, include the labels overlay without changing the selected view."
+    "On motion and overview pages, include the labels overlay."
 )
 
 
@@ -1063,10 +1079,8 @@ def _visualize_add_visualize_flags(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--highlight", default=None, metavar="ADDRESS",
                            help="Outline one layer over the frames (c41.tool-16; implies --layer bounds); "
                                 "with no window, the frames are taken inside it.")
-    subparser.add_argument("--overlay", action="append", default=None, metavar="LAYER",
-                           help="Alias of --layer for frame overlays (bounds: element bounds, face box, safe areas).")
     subparser.add_argument("--size", default=None, metavar="WIDTHxHEIGHT",
-                           help="Frame size for the window presets, e.g. 960x540 (alias of --resolution).")
+                           help="Frame size for the window presets, e.g. 960x540.")
     subparser.add_argument("--plan", action="store_true",
                            help="Resolve the view, window, frame count and page layout without capturing (about a second).")
     subparser.add_argument("--list-layers", dest="list_layers", action="store_true",
@@ -1097,7 +1111,7 @@ def _visualize_add_visualize_flags(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--no-rules", dest="no_rules", action="store_true",
                            help="motion view: ignore astrid-lint.toml.")
     subparser.add_argument("--render-every", dest="render_every", type=float, default=None,
-                           help="With --view contact --render-run RUN: sample the rendered file every N seconds "
+                           help="Render review: sample the rendered file every N seconds "
                                 "(default 5). The review also prints the render's loudness (LUFS, LRA, true peak) and "
                                 "its silences (render-review.json).")
     subparser.add_argument("--edited", default=None, metavar="N[,M]",
@@ -1110,7 +1124,7 @@ def _visualize_add_visualize_flags(subparser: argparse.ArgumentParser) -> None:
                            help="diff/compare: the revision after (default: head; alias of --after-revision-id).")
 
 
-PRESET_CHOICES = ("overview", "scan", "motion", "beat", "frame", "cut", "compare")
+PRESET_CHOICES = ("overview", "scan", "motion", "beat", "frame", "cut", "compare", "diff")
 
 
 def _visualize_lenient_json_or_path(value: str) -> Any:
@@ -1181,53 +1195,19 @@ def _configure_visualize(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument(
         "--show", action="append", default=None, metavar="COMPONENT[,COMPONENT...]",
         help=(
-            "Add synchronized components: inputs, output, text, or audio "
-            "(default composed view: output with synchronized inputs, text, and audio; "
-            "use --hide inputs for output-only)."
+            "Add time-aligned information strips: audio, words, or tracks "
+            "(the page shows frames only by default)."
         ),
     )
     subparser.add_argument(
         "--hide", action="append", default=None, metavar="COMPONENT[,COMPONENT...]",
-        help="Hide components from the resolved surface.",
+        help="Hide information strips: audio, words, or tracks.",
     )
-    subparser.add_argument(
-        "--track", action="append", default=None, metavar="TRACK_ID",
-        help="Restrict input lanes; repeat for multiple tracks.",
-    )
-    subparser.add_argument(
-        "--detail", action="store_true", default=None,
-        help="Use enlarged frame, waveform, and text panels; combine with --range/--shot for a focused inspection.",
-    )
-    subparser.add_argument("--context", type=float, default=None, help="Context seconds around a focus.")
-    subparser.add_argument("--neighbors", type=int, default=None, help="Neighbor clips retained around a focus.")
     subparser.add_argument(
         "--format", dest="formats", action="append", default=None,
         metavar="FORMAT[,FORMAT...]",
         type=_visualize_format_argument,
         help="Repeatable/comma-separated png or md (default: png,md).",
-    )
-    subparser.add_argument(
-        "--mode",
-        choices=("auto", "inputs", "composed"),
-        default="auto",
-        help=(
-            "auto always composes frames from the pinned saved revision; "
-            "inputs is render-free; composed always requests composed frames."
-        ),
-    )
-    subparser.add_argument(
-        "--view",
-        choices=("filmstrip", "contact", "overview", "motion", "diff"),
-        default=None,
-        help=(
-            "Usually leave this out and use --preset (or just give a window). filmstrip: Rendered paired filmstrip "
-            "with input lanes (the only view for drill-down pages; chosen when --show/--sample/--track is used). "
-            "contact (overview): ONE overview page of the whole video, one tile per picture cut (capped at 120), "
-            "480x270. motion: one cut (--cut N) as a motion sheet you can judge as stills: frame strip, onion skins, "
-            "motion curves, word/beat/sfx sync, stillness, lip-sync and findings (<= 60 frames at 480x270). "
-            "diff: immutable revision diff, before/after tiles of only the cuts an edit changed, and the SCOPE "
-            "condition; needs --before-revision-id/--after-revision-id (or --from/--to)."
-        ),
     )
     subparser.add_argument(
         "--preset", choices=PRESET_CHOICES, default=None,
@@ -1236,17 +1216,18 @@ def _configure_visualize(subparser: argparse.ArgumentParser) -> None:
             "2 fps, 8 per row, up to 30 s); motion (<= 3 s at every 2nd frame, big 640x360 frames, 3 per row, onion "
             "skins + curves); beat (a frame at each word onset, music hit and sfx, labelled); frame (one exact "
             "frame, 1280x720, with --at or --frame); cut (a cut's motion sheet, with --cut); compare (--from REV: "
-            "before/after of what changed). Defaults: no window -> overview, --range -> scan, --at -> frame, "
+            "before/after of what changed); diff (compare two explicitly selected revisions). "
+            "Defaults: no window -> overview, --range -> scan, --at -> frame, "
             "--cut -> cut."
         ),
     )
     subparser.add_argument(
         "--before-revision-id", default=None,
-        help="Required with --view diff: exact immutable before revision; no current-head fallback.",
+        help="Required with --preset diff: exact immutable before revision; no current-head fallback.",
     )
     subparser.add_argument(
         "--after-revision-id", default=None,
-        help="Required with --view diff: exact immutable after revision; no current-head fallback.",
+        help="Required with --preset diff: exact immutable after revision; no current-head fallback.",
     )
     subparser.add_argument("--cut", default=None, help="Motion cut number, picture clip id, or @seconds.")
     subparser.add_argument(
@@ -1272,35 +1253,13 @@ def _configure_visualize(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--cuts", default=None, help="Contact-only positive cut numbers, comma-separated (max 120).")
     subparser.add_argument("--preview", action="store_true", default=None,
                            help="Motion-only GIF from the already captured frames.")
-    subparser.add_argument("--sample", choices=("interval", "clips", "cuts", "shots"), default=None,
-                           help="Filmstrip sampling: interval (default), picture clips, cut boundaries, or authored story beats.")
     sampling = subparser.add_mutually_exclusive_group()
     sampling.add_argument("--every", type=float, default=None,
                           help="Filmstrip interval in seconds (default: 0.5); rerun with --range START..END to zoom.")
     sampling.add_argument("--every-frames", type=int, default=None,
                           help="Filmstrip interval in exact rendered frames; replaces --every (rerun for finer samples).")
-    subparser.add_argument(
-        "--include-cuts", action="store_true", default=None,
-        help="With interval sampling, also capture visual cut-neighbor frames.",
-    )
-    subparser.add_argument(
-        "--render-run", default=None,
-        help=(
-            "Explicit successful render run, or latest (filmstrip default). "
-            "An explicit run may be historical/candidate; auto reuse checks the current timeline head. "
-            "Address ranged renders in timeline time."
-        ),
-    )
     subparser.add_argument("--columns", type=int, default=None,
-                           help="Filmstrip contact sheet columns (default: 5; paired pages use one row by default).")
-    subparser.add_argument("--page-size", type=int, default=None,
-                           help="Filmstrip cards per static page (default: 50 standalone; paired pages use one row, or explicitly opt into up to two rows / 10 cards).")
-    subparser.add_argument("--resolution", default=None, metavar="WIDTHxHEIGHT",
-                           help="Filmstrip frame resolution, e.g. 960x540; recorded and applied exactly by the executor.")
-    subparser.add_argument(
-        "--include-media", action="store_true", default=None,
-        help="Include a relative, digest-verified rendered video for offline filmstrip playback.",
-    )
+                           help="Frames per row of a contact sheet.")
     subparser.add_argument(
         "--out", default=None, metavar="DIR",
         help=(
@@ -1570,6 +1529,7 @@ _FAMILY = "timelines"
 
 
 COMMANDS: tuple[CommandSpec, ...] = (
+    CommandSpec("import-scene", help="Import a prepared live scene into a timeline.", configure=_configure_import_scene),
     CommandSpec("import", help="Import a validated .astrid timeline archive into a project.", configure=_configure_import),
     CommandSpec("export", help="Export the saved head and its media into a .astrid archive.", configure=_configure_export),
     CommandSpec("checkout", help="Create or open a detached editable working copy.", configure=_configure_checkout),

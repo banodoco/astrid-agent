@@ -524,6 +524,7 @@ class RemoteTimelines(_RemoteFamily, _RemoteTimelineRevisionMixin):
         timeline_id=None,
         name: str | None = None,
         config: Mapping[str, Any] | None = None,
+        fps: int | float | None = None,
         idempotency_key=None,
     ):
         """Create and initialize a timeline through Runtime's commit door."""
@@ -589,12 +590,17 @@ class RemoteTimelines(_RemoteFamily, _RemoteTimelineRevisionMixin):
             before = session._bundle(state)
             canonical_name = name if name is not None else "Main"
             slug = re.sub(r"[^a-z0-9]+", "-", canonical_name.lower()).strip("-") or "timeline"
-            default_output = {
+            bootstrap_output = {
                 "resolution": "1280x720", "fps": 30, "file": "output.mp4",
                 "background": None, "background_scale": None,
             }
+            authored_output = copy.deepcopy(bootstrap_output)
+            if fps is not None:
+                from .timeline.capture import rate
+                rate(fps)  # validate with the same positive-rational rules as timeline edits
+                authored_output["fps"] = fps
             commands = [capture_initialize(
-                before, name=canonical_name, slug=slug, output=default_output,
+                before, name=canonical_name, slug=slug, output=bootstrap_output,
             )]
             initialized = execute(before, commands).bundle
             authored_config = copy.deepcopy(dict(config)) if config is not None else {}
@@ -618,12 +624,15 @@ class RemoteTimelines(_RemoteFamily, _RemoteTimelineRevisionMixin):
             for field in ("visual", "canvas"):
                 canvas = canvas.get(field) if isinstance(canvas, Mapping) else None
             if canvas:
-                default_output = {
-                    **default_output,
+                authored_output = {
+                    **authored_output,
                     "resolution": f"{canvas.get('width', 1280)}x{canvas.get('height', 720)}",
-                    "fps": canvas.get("fps", 30),
+                    "fps": authored_output["fps"] if fps is not None else canvas.get("fps", 30),
                 }
-            authored_config.setdefault("output", default_output)
+            if "output" not in authored_config:
+                authored_config["output"] = authored_output
+            elif fps is not None and isinstance(authored_config["output"], Mapping):
+                authored_config["output"] = {**authored_config["output"], "fps": fps}
             authored_config.setdefault("clips", [])
             from astrid.core.timeline.authoring_bundle import _collect_media
 
@@ -1071,35 +1080,26 @@ class RemoteTimelines(_RemoteFamily, _RemoteTimelineRevisionMixin):
         formats=("md", "png"),
         out=None,
     ):
-        """Render-free input view or composed frames from a saved revision.
-
-        ``inputs`` never reads render history. ``auto`` and ``composed`` both
-        capture requested frames from the exact pinned canonical composition.
-        The default composed request includes synchronized input lanes so the
-        source placements remain apparent beside the output; callers can use
-        ``show``/``hide`` to choose a narrower surface.
-        An explicit render run selects its admitted rendered video for review;
-        times refer to the timeline, including for ranged renders.
-        """
+        """Capture frames from a saved revision or an admitted render."""
         selected_mode = str(mode or "auto").strip().lower()
-        if selected_mode not in {"auto", "inputs", "composed"}:
+        if selected_mode not in {"auto", "composed"}:
             return DomainResult.failure(
-                ErrorObject("validation_error", "mode must be auto, inputs, or composed", {"field": "mode"})
+                ErrorObject("validation_error", "mode must be auto or composed", {"field": "mode"})
             )
         if out not in (None, ""):
             return DomainResult.failure(
                 ErrorObject("validation_error", "native timeline views do not accept an output path", {"field": "out"})
             )
         view_options = dict(options or {})
-        requested_view = str(view_options.get("view") or "filmstrip").strip().lower()
+        requested_view = str(view_options.get("view") or "contact").strip().lower()
         if requested_view == "overview":
             requested_view = "contact"
             view_options["view"] = requested_view
-        if requested_view not in {"filmstrip", "contact", "motion", "diff"}:
+        if requested_view not in {"contact", "motion", "diff"}:
             return DomainResult.failure(
                 ErrorObject(
                     "validation_error",
-                    "view must be filmstrip, contact, motion, or diff",
+                    "view must be contact, motion, or diff",
                     {"field": "view", "value": requested_view},
                 )
             )
@@ -1132,28 +1132,12 @@ class RemoteTimelines(_RemoteFamily, _RemoteTimelineRevisionMixin):
                         {"field": "revision_id", "view": "diff"},
                     )
                 )
-            if selected_mode == "inputs":
-                return DomainResult.failure(
-                    ErrorObject(
-                        "validation_error",
-                        "render-free input mode supports only view=filmstrip; diff requires admitted immutable bundles",
-                        {"field": "mode", "view": "diff"},
-                    )
-                )
         timeline = self._resolve_timeline(project, ref)
         if not timeline.ok or not isinstance(timeline.data, Mapping):
             return timeline
         timeline_id = timeline.data["timeline_id"]
         project_ref = timeline.data.get("project_ref") or project
         timeline_ref = timeline.data.get("timeline_ref") or ref
-        if selected_mode == "inputs" and requested_view not in {"filmstrip"}:
-            return DomainResult.failure(
-                ErrorObject(
-                    "validation_error",
-                    "render-free input mode supports only view=filmstrip; composed views require output authority",
-                    {"field": "view", "mode": selected_mode},
-                )
-            )
         requested_revision = revision_id or view_options.get("revision_id")
         pinned_revision = requested_revision or timeline.data.get("head_revision_id") or timeline.data.get("parent_revision_id")
         requested_run = view_options.get("render_run")
@@ -1202,10 +1186,6 @@ class RemoteTimelines(_RemoteFamily, _RemoteTimelineRevisionMixin):
                         {
                             "project_id": project_id,
                             "timeline_id": timeline_id,
-                            "input_only_available": True,
-                            "next_actions": [
-                                {"label": "Inspect declared inputs", "command": f"astrid timelines visualize --project {project_ref} {timeline_ref} --mode inputs"},
-                            ],
                         },
                     )
                 )
@@ -1236,7 +1216,6 @@ class RemoteTimelines(_RemoteFamily, _RemoteTimelineRevisionMixin):
                 # keep that provenance distinct from a user-pinned historical
                 # or candidate render when the executor builds its receipt.
                 executor_inputs["auto_selected_render"] = True
-            executor_inputs.setdefault("show", ["output", "inputs", "text", "audio"])
             return self._invoker(
                 "rendering.timeline_visualize",
                 kind="executor",
@@ -1245,32 +1224,6 @@ class RemoteTimelines(_RemoteFamily, _RemoteTimelineRevisionMixin):
                 out=None,
                 wait=True,
             )
-
-        if view_options:
-            formats = view_options.get("formats", formats)
-            occurrence = view_options.get("occurrence", occurrence)
-            shot = view_options.get("shot", shot)
-            clip = view_options.get("clip", clip)
-            track = view_options.get("track", track)
-            asset = view_options.get("asset", asset)
-            range_value = view_options.get("range", range_value)
-            detail = view_options.get("detail", detail)
-            neighbors = view_options.get("neighbors", neighbors)
-        options = self._native_options(
-            revision_id=pinned_revision,
-            limit=limit,
-            occurrence=occurrence,
-            shot=shot,
-            clip=clip,
-            track=track,
-            asset=asset,
-            range_value=range_value,
-            detail=detail,
-            neighbors=neighbors,
-            cursor=view_options.get("cursor"),
-            formats=formats,
-        )
-        return self._typed("create_timeline_view", str(project_ref), timeline_id, options=options)
 
     @staticmethod
     def _native_projection(
