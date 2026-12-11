@@ -74,7 +74,7 @@ def test_one_root_lock_covers_all_known_runtime_paths() -> None:
     }
     bundle = json.loads(LOCK.read_text())
     # XC-4 guards the accepted Runtime Plan 121 integration pin, not main alone.
-    assert bundle["source_commit"] == "6fff34238c864885d8435bc01a39fc3b0675a141"
+    assert bundle["source_commit"] == "71385655b232fb21323b82060b234ce681028e8d"
     assert set(bundle["files"]) == expected
     # Timeline commit types are now part of the exact published producer.
     assert (ROOT / "astrid_runtime_client/timeline_commit_types.py").is_file()
