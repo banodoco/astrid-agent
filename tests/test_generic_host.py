@@ -1101,6 +1101,59 @@ def test_discovery_digest_and_truthful_preflight(tmp_path):
     host.register(deliberate=True)
 
 
+def test_unmapped_optional_package_is_unavailable_without_aborting_registration(tmp_path, monkeypatch):
+    missing_package = "_astrid_l6_unmapped_optional"
+
+    class ClosedMappingFinder:
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == missing_package:
+                raise ModuleNotFoundError("module is outside the reviewed import mapping", name=fullname)
+            return None
+
+    monkeypatch.setattr(sys, "meta_path", [ClosedMappingFinder(), *sys.meta_path])
+    with pytest.raises(ModuleNotFoundError):
+        generic_host.importlib.util.find_spec(missing_package)
+
+    matrix_rows = []
+    for capability_id, package in (("test.optional", missing_package), ("test.good", "json")):
+        _write_manifest(tmp_path / capability_id, capability_id=capability_id)
+        matrix_rows.append({
+            "id": capability_id,
+            "disposition": "optional",
+            "evidence_reason": "fixture capability row",
+            "adapter_family": "cpu",
+            "resource_keys": ["cpu"],
+            "required_binaries": [],
+            "required_packages": [package],
+        })
+    matrix_path = tmp_path / "matrix.json"
+    matrix_path.write_text(json.dumps({"schema_version": 1, "capabilities": matrix_rows}), encoding="utf-8")
+    runtime = FakeRuntime()
+    host = GenericPackHost(pack_roots=[tmp_path], capability_matrix=matrix_path, client=runtime)
+    before = {record.id: (record.capability_digest, record.source_digest) for record in host.discover()}
+
+    host.register()
+
+    assert len(runtime.registrations) == 1
+    rows = {row["capability_id"]: row for row in runtime.registrations[0][1]["capabilities"]}
+    assert rows["test.optional"]["status"] == "unavailable"
+    assert rows["test.optional"]["unavailable_reason"] == f"packages:missing={missing_package}"
+    assert host.capabilities["test.optional"].ready is False
+    assert host.capabilities["test.optional"].preflight["packages"] == {"ok": False, "missing": [missing_package]}
+    assert rows["test.good"]["status"] == "ready"
+    assert host.capabilities["test.good"].ready is True
+    assert host.capabilities["test.good"].preflight["packages"] == {"ok": True, "missing": []}
+    assert {
+        record.id: (record.capability_digest, record.source_digest)
+        for record in host.capabilities.values()
+    } == before
+    assert host.claim_once() is None
+    assert runtime.claim_payload["capability_ids"] == ["test.good"]
+    assert host.admit("executor", "test.good")[0]["id"] == "test.good"
+    with pytest.raises(ModuleNotFoundError):
+        generic_host.importlib.util.find_spec(missing_package)
+
+
 @pytest.mark.parametrize(("bad_metadata", "bad_matrix"), [
     ({"adapter_family": "unregistered-family"}, {}),
     ({"adapter_family": "cpu", "requires_remotion": "sometimes"}, {}),
