@@ -110,7 +110,6 @@ def test_template_route_refuses_reserved_features_before_build(feature, label, t
     elif feature == 'phase':
         request['settings'] = {'adapter': {'id': 'character_swap_v1', 'phase': 'late'}}
     else:
-        request['continuation'] = True
         request['media'][0]['edit'] = [{'stream': 'video', 'during': [1, 2], 'mask': {'full_frame': True}}]
     path = tmp_path / 'recipe.json'
     path.write_text(json.dumps({'template': {'name': 'reserved', 'purpose': 'refusal', 'holes': [
