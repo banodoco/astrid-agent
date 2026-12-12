@@ -19,6 +19,19 @@ from astrid.core.generation import engine_facts  # noqa: F401  (the facts the en
 REQUEST = Path(__file__).resolve().parents[2] / "fixtures" / "h3_cpu" / "request.v2.json"
 
 
+def _native_request():
+    request = json.loads(REQUEST.read_text())
+    # The timeline prefix selects continuation without the legacy public switch.
+    del request["continuation"]
+    return request
+
+
+def _write_request(tmp_path, request):
+    path = tmp_path / "request.json"
+    path.write_text(json.dumps(request))
+    return path
+
+
 def _admitted_context(proposal):
     retained = retain_context({"build_commitment": proposal}, task_id="task-1", attempt_id="attempt-1")
     return retained.for_role("vibecomfy_run:0")
@@ -53,9 +66,9 @@ def test_h3_contribution_build_and_after_outputs_end_to_end(tmp_path):
     engine = entries.engine_table()["comfyui"]
     entry = entries.find_entry("h3")
     source = _video(tmp_path / "source.mp4", frames=57)
-    request = json.loads(REQUEST.read_text())
+    request = _native_request()
     asset_map = {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}
-    inputs = {"request": str(REQUEST), "asset_map": asset_map}
+    inputs = {"request": str(_write_request(tmp_path, request)), "asset_map": asset_map}
     job_dir = tmp_path / "job"
 
     built = entries.build_entry(entry, inputs, job_dir)
@@ -118,8 +131,8 @@ def test_the_run_actions_after_outputs_spec_composes_the_candidate(tmp_path):
     import importlib
     entry = entries.find_entry("h3")
     source = _video(tmp_path / "source.mp4", frames=57)
-    request = json.loads(REQUEST.read_text())
-    inputs = {"request": str(REQUEST), "asset_map": {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}}
+    request = _native_request()
+    inputs = {"request": str(_write_request(tmp_path, request)), "asset_map": {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}}
     job_dir = tmp_path / "job"
     built = entries.build_entry(entry, inputs, job_dir)
     job = entries.entry_job(entry, inputs, job_dir, hooks={})
@@ -143,8 +156,8 @@ def test_settled_hook_refuses_same_digest_resolved_view_corruption(tmp_path):
 
     entry = entries.find_entry("h3")
     source = _video(tmp_path / "source.mp4", frames=57)
-    request = json.loads(REQUEST.read_text())
-    inputs = {"request": str(REQUEST),
+    request = _native_request()
+    inputs = {"request": str(_write_request(tmp_path, request)),
               "asset_map": {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}}
     job_dir = tmp_path / "job"
     built = entries.build_entry(entry, inputs, job_dir)
@@ -188,7 +201,7 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
 
     prompt = "A kite with <Image 1>; reference https://example.com/a?q=1"
     source = _video(tmp_path / "source.mp4", frames=57)
-    request = json.loads(REQUEST.read_text())
+    request = _native_request()
     request["prompt"] = prompt
     request["media"].append({"id": "reference", "asset": {"id": "reference", "modality": "image"},
                              "role": "reference", "modality": "image"})
@@ -196,8 +209,7 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
                     "-i", "color=c=red:s=64x64", "-frames:v", "1", str(image)],
                    check=True, timeout=120)
-    request_path = tmp_path / "request.json"
-    request_path.write_text(json.dumps(request))
+    request_path = _write_request(tmp_path, request)
     inputs = {"request": str(request_path),
               "asset_map": {request["media"][0]["asset"]["id"]: str(source), "source": str(source),
                             "reference": str(image)}}
@@ -398,9 +410,9 @@ def test_h3_builds_the_same_request_from_the_kinds_plain_inputs(tmp_path):
 def test_h3_rebuild_refuses_different_input_without_overwriting_custody(tmp_path, change):
     entry = entries.find_entry("h3")
     source = _video(tmp_path / "source.mp4", frames=57)
-    request = json.loads(REQUEST.read_text())
+    request = _native_request()
     asset_map = {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}
-    inputs = {"request": str(REQUEST), "asset_map": asset_map}
+    inputs = {"request": str(_write_request(tmp_path, request)), "asset_map": asset_map}
     job = tmp_path / "job"
     entries.build_entry(entry, inputs, job)
     state_path = job / "h3" / "build-state.json"
