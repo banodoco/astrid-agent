@@ -53,12 +53,21 @@ _COMMON = frozenset({"describe", "poll", "cancel", "fetch", "failure_recorder", 
 _RETAINED = frozenset({"claim", "start", "release", "defer_cleanup", "release_after_storage_refusal"})
 
 
-def _require(obj: Any, name: str, *args: str, keywords: tuple[str, ...] = ()) -> None:
-    """Check the actual synchronous call shape, including explicit control parameters."""
+def _require(obj: Any, name: str, *args: str, keywords: tuple[str, ...] = (),
+             forwarding: bool = False) -> None:
+    """Check the actual synchronous call shape, including explicit control parameters.
+
+    With ``forwarding``, a *args/**kwargs wrapper that binds the expected
+    call is also accepted for the positional arguments, as long as every
+    explicit positional parameter keeps its expected name and position.
+    Reversed explicit parameters still fail this check.
+    """
     method = getattr(obj, name, None)
     if (not callable(method) or inspect.iscoroutinefunction(method)
             or inspect.isgeneratorfunction(method) or inspect.isasyncgenfunction(method)):
         raise TypeError(f"requires a synchronous callable {name}()")
+    expected = f"{name}() must accept ({', '.join((*args, *keywords))})"
+    signature = None
     try:
         signature = inspect.signature(method)
         signature.bind(**{key: key for key in (*args, *keywords)})
@@ -66,16 +75,35 @@ def _require(obj: Any, name: str, *args: str, keywords: tuple[str, ...] = ()) ->
         # Binding alone accepts reversed arguments or **kwargs swallowing cancellation.
         if any(bound.arguments.get(key) != key for key in (*args, *keywords)):
             raise TypeError
+        return
     except (TypeError, ValueError):
-        raise TypeError(f"{name}() must accept ({', '.join((*args, *keywords))})") from None
+        if not forwarding:
+            raise TypeError(expected) from None
+    try:
+        if signature is None:
+            signature = inspect.signature(method)
+        signature.bind(*args, **{key: key for key in keywords})
+    except (TypeError, ValueError):
+        raise TypeError(expected) from None
+    explicit = [parameter.name for parameter in signature.parameters.values()
+                if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                                      inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    for index, key in enumerate(args):
+        if index < len(explicit) and explicit[index] != key:
+            raise TypeError(expected) from None
 
 
 def _check_driver(obj: Any, lifecycle: str | None, *, live: bool = False) -> None:
     per_call = lifecycle == "per_call"
     handle = "call_id" if per_call else "run"
+    # API 1 (no declared lifecycle) keeps its original driver shapes, including
+    # a *args/**kwargs forwarding wrapper for the six driver operations.
+    # API 2 drivers, and the API 1 host controls (describe and an explicit
+    # cancelled on claim/start), keep the strict explicit check.
+    legacy = lifecycle is None
     for method in ("poll", "cancel"):
-        _require(obj, method, handle)
-    _require(obj, "fetch", handle, "destination")
+        _require(obj, method, handle, forwarding=legacy)
+    _require(obj, "fetch", handle, "destination", forwarding=legacy)
     if lifecycle is not None or live:
         _require(obj, "describe", "call_id" if per_call else "lease")
     if per_call:
@@ -83,16 +111,28 @@ def _check_driver(obj: Any, lifecycle: str | None, *, live: bool = False) -> Non
         _require(obj, "recover", "attempt")
         return
     for name, args in (("claim", ("job",)), ("start", ("lease", "job"))):
-        if lifecycle is None and not live:
-            _require(obj, name, *args)
-            if "cancelled" not in inspect.signature(getattr(obj, name)).parameters:
-                continue
-        _require(obj, name, *args, keywords=("cancelled",))
-    _require(obj, "release", "lease", "warm")
+        if not legacy:
+            _require(obj, name, *args, keywords=("cancelled",))
+            continue
+        method = getattr(obj, name, None)
+        parameters: Mapping[str, Any] = {}
+        if callable(method):
+            try:
+                parameters = inspect.signature(method).parameters
+            except (TypeError, ValueError):
+                parameters = {}
+        if "cancelled" not in parameters:
+            if live:
+                raise TypeError(
+                    f"{name}() must accept ({', '.join((*args, 'cancelled'))})")
+            _require(obj, name, *args, forwarding=True)
+            continue
+        _require(obj, name, *args, keywords=("cancelled",), forwarding=True)
+    _require(obj, "release", "lease", "warm", forwarding=legacy)
     parameters = inspect.signature(obj.release).parameters
     if "failure" in parameters:
         details = ("failure", "stage") if "stage" in parameters else ("failure",)
-        _require(obj, "release", "lease", "warm", keywords=details)
+        _require(obj, "release", "lease", "warm", keywords=details, forwarding=legacy)
 
 
 @dataclass(frozen=True)

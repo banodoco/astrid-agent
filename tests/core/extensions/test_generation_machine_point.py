@@ -357,6 +357,56 @@ def test_api_one_is_driver_compatible_without_granting_host_capabilities(machine
     assert legacy.released == [True]
 
 
+def test_api_one_forwarding_fetch_wrapper_resolves_and_completes_a_job(machines, tmp_path):
+    class ForwardingFetchMachine(RentedDirMachine):
+        def fetch(self, *args, **kwargs):
+            return super().fetch(*args, **kwargs)
+
+    provider = ForwardingFetchMachine()
+    registry = machines(forwarding=(1, provider, ""))
+    machine = machine_run.resolve_machine("forwarding", registry)
+    destination = tmp_path / "out"
+    fetched = run_on_machine(machine, _job(tmp_path), destination=destination,
+                             cancelled=lambda: False, sleep=lambda seconds: None)
+    assert fetched["files"] == {"out.txt": str(destination / "out.txt")}
+    assert (destination / "out.txt").read_text() == "done"
+    assert provider.released == [True]
+    assert [e[0] for e in provider.events] == ["claim", "start", "poll", "poll", "fetch", "release"]
+
+
+def test_api_one_all_six_forwarding_wrappers_resolve_and_complete_a_job(machines, tmp_path):
+    inner = RentedDirMachine()
+
+    class ForwardingMachine:
+        def claim(self, *args, **kwargs):
+            return inner.claim(*args, **kwargs)
+
+        def start(self, *args, **kwargs):
+            return inner.start(*args, **kwargs)
+
+        def poll(self, *args, **kwargs):
+            return inner.poll(*args, **kwargs)
+
+        def cancel(self, *args, **kwargs):
+            return inner.cancel(*args, **kwargs)
+
+        def fetch(self, *args, **kwargs):
+            return inner.fetch(*args, **kwargs)
+
+        def release(self, *args, **kwargs):
+            return inner.release(*args, **kwargs)
+
+    registry = machines(forwarding=(1, ForwardingMachine(), ""))
+    machine = machine_run.resolve_machine("forwarding", registry)
+    destination = tmp_path / "out"
+    fetched = run_on_machine(machine, _job(tmp_path), destination=destination,
+                             cancelled=lambda: False, sleep=lambda seconds: None)
+    assert fetched["files"] == {"out.txt": str(destination / "out.txt")}
+    assert (destination / "out.txt").read_text() == "done"
+    assert inner.released == [True]
+    assert [e[0] for e in inner.events] == ["claim", "start", "poll", "poll", "fetch", "release"]
+
+
 def test_legacy_host_checks_description_and_cancellation_before_binding(machines):
     missing_description = _Retained()
     missing_description.describe = None
