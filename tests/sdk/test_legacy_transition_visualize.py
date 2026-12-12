@@ -11,6 +11,9 @@ from tests.integrations.test_c06_public_timeline_visualizer import _png
 from tests.sdk.test_legacy_transition_commit import PHASE_EFFECTS
 
 
+# 1b556972 retired the render-free visualize(inputs) consumer. The
+# canonical native inspect and open_composition reads retain the saved
+# declaration, projection and no-write witnesses without rendering.
 def _history(service, project):
     return service.list_timeline_commits(project, "main", authorize=lambda: None)
 
@@ -64,11 +67,11 @@ def test_native_visualize_reads_r13_incoming_transitions_without_writes(native_t
     before = _history(service, project)
     saved = service.get_project_parent_composition_revision(project, "main", "r13-parent")
 
-    result = client.timelines.visualize(project, "main", mode="inputs", options={"detail": True})
+    result = client.timelines.inspect(project, "main", detail=True)
 
-    assert result.ok, result.to_dict()
+    assert result.ok, result.as_dict()
     inspection = client.timelines.open_composition(project, "main")
-    assert inspection.ok, inspection.to_dict()
+    assert inspection.ok, inspection.as_dict()
     clips = inspection.data["clips"]
     incoming = next(row for row in clips if row.get("clip_id") == "incoming")
     projection = incoming["transition_projection"]
@@ -90,11 +93,11 @@ def test_native_visualize_reads_r13_phase_effects_as_saved_declarations(native_t
     before = _history(service, project)
     saved = service.get_project_parent_composition_revision(project, "main", "r13-parent")
 
-    result = client.timelines.visualize(project, "main", mode="inputs", options={"detail": True})
+    result = client.timelines.inspect(project, "main", detail=True)
 
-    assert result.ok, result.to_dict()
+    assert result.ok, result.as_dict()
     inspection = client.timelines.open_composition(project, "main")
-    assert inspection.ok, inspection.to_dict()
+    assert inspection.ok, inspection.as_dict()
     incoming = next(row for row in inspection.data["clips"] if row.get("clip_id") == "incoming")
     assert incoming["authored_fields"][slot] == phase
     assert service.get_project_parent_composition_revision(project, "main", "r13-parent") == saved
@@ -108,14 +111,17 @@ def test_native_visualize_keeps_unknown_transition_explicitly_unresolved(native_
     _seed_r13(service, project, tmp_path / "still.png", transition=authored)
     before = _history(service, project)
 
-    result = client.timelines.visualize(project, "main", mode="inputs", options={"detail": True})
+    result = client.timelines.inspect(project, "main", detail=True)
 
-    assert result.ok, result.to_dict()
+    assert result.ok, result.as_dict()
     inspection = client.timelines.open_composition(project, "main")
-    assert inspection.ok, inspection.to_dict()
+    assert inspection.ok, inspection.as_dict()
     incoming = next(row for row in inspection.data["clips"] if row.get("clip_id") == "incoming")
     assert incoming["transition_projection"]["status"] == "unresolved"
     assert incoming["transition_projection"]["transition"] == authored
+    retired = client.timelines.visualize(project, "main", mode="inputs", options={"detail": True})
+    assert not retired.ok and retired.error.code == "validation_error", retired.as_dict()
+    assert retired.error.details["field"] == "mode"
     assert _history(service, project) == before
 
 

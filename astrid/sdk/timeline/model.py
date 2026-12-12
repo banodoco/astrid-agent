@@ -37,6 +37,8 @@ from astrid.sdk.timeline.units import (
     element_units,
     formula_from_spec,
     from_canvas,
+    LIVE_SCENE,
+    live_scene_duration,
     param_unit,
     parse_formula_value,
     parse_moment_value,
@@ -485,6 +487,11 @@ class Clip(_Suggest):
                 f"slip or trim-in the source window first)")
 
     def _source_duration(self) -> int | float:
+        if self.element == LIVE_SCENE:
+            duration = live_scene_duration(self.data.get("app"))
+            if duration is None:
+                raise TimelineEditError(f"{self.address}: cannot read the scene's manifest duration to validate this edit")
+            return duration
         entry = self._tl._registry(self.shot_id).get(str(self.data.get("asset"))) or {}
         raw_duration = entry.get("duration")
         duration = (raw_duration if type(raw_duration) is int else _num(raw_duration)) or _store.media_seconds(
@@ -499,11 +506,13 @@ class Clip(_Suggest):
                                   f"with hold= (e.g. clip.hold_for(2) / add(..., hold=2))")
         if self.element == "image":
             raise still
-        if not self.is_audio and self.element != "media":
+        if self.element != LIVE_SCENE and not self.is_audio and self.element != "media":
             raise TimelineEditError(f"{self.address}: trim applies to media clips")
         try:
             limit = self._source_duration()
         except TimelineEditError:
+            if self.element == LIVE_SCENE:
+                raise
             entry = self._tl._registry(self.shot_id).get(str(self.data.get("asset"))) or {}
             if _media_kind(entry) == "image":
                 raise still from None
@@ -541,7 +550,9 @@ class Clip(_Suggest):
         limit = self._source_duration()
         original_in = _num(self.data.get("from"))
         source_in = original_in + shift
-        source_out = _num(self.data.get("to"), original_in + self.duration) + shift
+        # A world's hold is source time; for media the playback duration stands in, as before.
+        span = _num(self.data.get("hold"), self.duration) if self.element == LIVE_SCENE else self.duration
+        source_out = _num(self.data.get("to"), original_in + span) + shift
         if source_in < 0 or source_out > limit:
             raise TimelineEditError(f"{self.address}: slipping {shift:g} s gives source range {source_in:g}–{source_out:g} s; "
                                     f"the file limit is 0–{limit:g} s")

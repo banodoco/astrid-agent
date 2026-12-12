@@ -193,7 +193,7 @@ LOOPBACK_HTTP_OPENINGS = {
     ),
     ("astrid/installer/backend.py", "Backend.verify", "urllib.request.build_opener"): (
         1,
-        "321e38af6c197ed7b5df7d15565fc9d27d4f9aa994d30ba693e8af8091f1a855",
+        "fab47c650464818e8daddb5cdec8410dd2b88e4b66e3ceb8cf6fe192be036e7e",
     ),
     ("astrid/mcp_server.py", "_comfy_workflow_import", "urllib.request.build_opener"): (
         1,

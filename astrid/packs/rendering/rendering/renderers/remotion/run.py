@@ -55,7 +55,10 @@ from astrid.core.rendering.remotion_runtime import (
     RemotionRuntimeTools,
 )
 from astrid.core.rendering.storage import h264_encoder_bitrates, remotion_frame_format
-from astrid.packs.rendering.rendering.renderers.remotion.root_preparation import _prepared_remotion_root
+from astrid.packs.rendering.rendering.renderers.remotion.root_preparation import (
+    _accounted_attempt_root,
+    _prepared_remotion_root,
+)
 from astrid.packs.rendering.rendering.renderers.remotion.normal_audio import (
     prepare_normal_audio_sources as prepare_normal_audio_sources,
 )
@@ -1352,7 +1355,7 @@ def _execute_remotion_locked(
         registry_state, stage_summary, remotion_temp_root, remotion_port,
         render_hash, staged_public_root, window_argument, alpha,
         frame_output_dir, pcm_aac_mp4, cli_video,
-    ):
+    ), ExitStack() as child_lifecycle:
         stage_summary["pack_revisions"] = resolved_pack_revisions(stage_summary, editor_pack_revisions)
         stage_summary["editor_revision_status"] = (
             "supplied" if editor_pack_revisions is not None else "editor revision not supplied"
@@ -1508,11 +1511,35 @@ def _execute_remotion_locked(
             )
             frame_session.retain_staged_public_root(staged_public_root)
         else:
+            # Linux AF_UNIX paths have 107 usable bytes. Reserve room for
+            # the full Chromium singleton directory and socket suffix (up
+            # to 46 bytes for common Chrome/Chromium channel names). Give
+            # only the synchronous CLI a short name for the *same* owned
+            # directory; the persistent frame owner keeps its own custody.
+            if sys.platform == "linux" and len(os.fsencode(remotion_temp_root)) > 61:
+                attempt_root = _accounted_attempt_root(
+                    staging_parent or provenance_out_path.parent, provenance_out_path,
+                )
+                if attempt_root is not None and remotion_temp_root.parent == attempt_root:
+                    descriptor = os.open(
+                        remotion_temp_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    )
+                    child_lifecycle.callback(os.close, descriptor)
+                    # Unlike /proc/self/fd, this name is valid in the Node
+                    # and browser children without inheriting the descriptor.
+                    # No scratch or alias directory is allocated outside the
+                    # attempt; the kernel also releases the name on exit.
+                    alias = Path(f"/proc/{os.getpid()}/fd/{descriptor}")
+                    if not alias.samefile(remotion_temp_root):
+                        raise RuntimeError("Remotion temporary directory identity changed")
+                    remotion_env_additions.update(TMPDIR=str(alias), TMP=str(alias), TEMP=str(alias))
             progress_path = os.environ.get("ASTRID_PROGRESS_PATH") if os.environ.get("ASTRID_INTERNAL_INVOCATION") == "1" else None
-            if progress_path:
+            liveness_path = os.environ.get("ASTRID_RENDER_LIVENESS_PATH")
+            if progress_path or liveness_path:
                 log_path = remotion_temp_root / "frame-progress.log"
                 with log_path.open("w") as stdout_log, RemotionProgressRelay(
-                    log_path, progress_path=progress_path, notices=revision_notices
+                    log_path, progress_path=progress_path, notices=revision_notices,
+                    liveness_path=liveness_path,
                 ):
                     completed = subprocess.run(
                         remotion_args, cwd=str(project_dir),
@@ -1525,7 +1552,7 @@ def _execute_remotion_locked(
                     capture_output=True, check=False, text=True)
             if diagnostic_trace:
                 diagnostic_stdout = completed.stdout
-                if diagnostic_stdout is None and progress_path:
+                if diagnostic_stdout is None and (progress_path or liveness_path):
                     with log_path.open("rb") as log:
                         log.seek(max(0, log_path.stat().st_size - 65536))
                         diagnostic_stdout = log.read().decode("utf-8", "replace")
