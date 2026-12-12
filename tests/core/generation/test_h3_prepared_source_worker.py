@@ -133,7 +133,7 @@ def test_h3_worker_trusts_sealed_measurement_without_probing_again(
     calls = []
     source_path = Path(frozen_source["source_path"])
     expected_command = [shutil.which("ffprobe"), "-v", "error", "-select_streams", "v:0",
-                        "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x",
+                        "-show_entries", "stream=width,height", "-of", "json",
                         str(source_path)]
     expected_kwargs = {"check": True, "capture_output": True, "text": True, "timeout": 30}
 

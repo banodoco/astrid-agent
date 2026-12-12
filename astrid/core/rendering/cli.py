@@ -497,6 +497,8 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     print(f"required_binaries: {', '.join(manifest.required_binaries)}")
     print(f"required_permissions: {', '.join(manifest.required_permissions)}")
     print(f"timeout_seconds: {manifest.timeout_seconds}")
+    if manifest.stall_timeout_seconds is not None:
+        print(f"stall_timeout_seconds: {manifest.stall_timeout_seconds}")
     print(f"description: {manifest.description or ''}")
     print("capabilities:")
     for key, value in capabilities.items():
@@ -810,6 +812,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
                 result_path=result_path,
                 cwd=workspace,
                 timeout=candidate.manifest.timeout_seconds,
+                stall_timeout=candidate.manifest.stall_timeout_seconds,
                 required_binaries=candidate.manifest.required_binaries,
             )
         except RendererException as exc:

@@ -10,6 +10,7 @@ import pytest
 
 from astrid.core.generation import entries
 from astrid.core.generation import engine_facts  # noqa: F401
+from astrid.core.generation.local_job import _admit_local_build
 from astrid.packs.h3_av.shared.compose import _sample_digest
 from astrid.packs.h3_av.shared.request import normalize_request
 
@@ -93,9 +94,14 @@ def test_h3_build_binds_middle_conform_and_after_outputs_verifies_protected_av(t
     source_loader = next(row for row in api_graph.values() if row["class_type"] == "VHS_LoadVideoFFmpeg")
     assert source_loader["inputs"]["video"] == built["bindings"]["source_video"]
 
+    # fd28408f requires the original build proposal to be retained by the
+    # trusted local admission boundary before any after_outputs call.
+    context = _admit_local_build(built["transport"].build_commitment,
+                                 task="middle-conform-task", attempt="middle-conform-attempt")
     hooks = entries.entry_hooks(entry)
     job = {**entries.entry_job(entry, inputs, job_dir, hooks=hooks),
-           "manifest": {"models": [], "extra": {"nodes": []}}}
+           "manifest": {"models": [], "extra": {"nodes": []}},
+           "execution_context": context}
     generated = _clip(tmp_path / "generated.mp4", color="red", frequency=880, duration="2.5")
     engine = entries.engine_table()["comfyui"]
     # Build already ran above; finish is the same engine-owned after_outputs
