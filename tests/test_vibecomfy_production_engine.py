@@ -543,6 +543,82 @@ def test_managed_result_refuses_destination_collision(
     assert source.read_bytes() == b"managed-video"
 
 
+@pytest.mark.parametrize("failure", ["collision", "move"])
+def test_managed_result_preserves_both_outputs_on_second_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    monkeypatch.setenv("ASTRID_INTERNAL_INVOCATION", "1")
+    run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
+    envelope, payload = _managed_result_fixture(tmp_path)
+    first = envelope.parent / payload["outputs"][0]["path"]
+    second = first.with_name("preview.mp4")
+    second.write_bytes(b"preview-video")
+    payload["outputs"].append({
+        **payload["outputs"][0], "producer_output_id": "vibecomfy:video:1", "ordinal": 1,
+        "path": "outputs/preview.mp4", "bytes": second.stat().st_size,
+        "sha256": hashlib.sha256(second.read_bytes()).hexdigest(),
+    })
+    envelope.write_text(json.dumps(payload), encoding="utf-8")
+    original_envelope = envelope.read_bytes()
+    sources = (first, second)
+    identities = [path.stat() for path in sources]
+    production = production_engine.ProductionRunResult(
+        outputs=sources, managed_generation_result_path=envelope, managed_generation_result=payload,
+    )
+    spool = tmp_path / "host-spool"
+    outputs = spool / "outputs"
+    outputs.mkdir(parents=True)
+    conflict = outputs / second.name
+    if failure == "collision":
+        conflict.write_bytes(b"existing output")
+
+    def materialize():
+        return run._materialize_managed_generation_result(
+            spool, production, task_identity="task-1", attempt_identity="attempt-1",
+            workflow_path=tmp_path / "workflow.py",
+        )
+
+    replace = Path.replace
+    attempted = []
+
+    def checked_replace(source, destination):
+        if source in sources:
+            attempted.append(source)
+            if failure == "move" and source == second:
+                raise OSError("second move failed")
+        return replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", checked_replace)
+        if failure == "collision":
+            with pytest.raises(ValueError, match="managed output destination collides"):
+                materialize()
+            assert attempted == []
+            assert conflict.read_bytes() == b"existing output"
+            conflict.unlink()
+        else:
+            with pytest.raises(OSError, match="second move failed"):
+                materialize()
+            assert attempted == [first, second]
+
+    assert not any(path.is_file() for path in spool.rglob("*"))
+    assert envelope.read_bytes() == original_envelope
+    for source, original in zip(sources, identities, strict=True):
+        assert source.stat().st_ino == original.st_ino
+        assert source.stat().st_nlink == 1
+
+    # A fresh validation and transfer of the same envelope must still work.
+    manifest = materialize()
+    assert [row["path"] for row in manifest["outputs"] if row["role"] == "result"] == [
+        "outputs/final.mp4", "outputs/preview.mp4",
+    ]
+    for source, original in zip(sources, identities, strict=True):
+        assert not source.exists()
+        destination = outputs / source.name
+        assert destination.stat().st_ino == original.st_ino
+        assert destination.stat().st_nlink == 1
+
+
 def test_managed_result_from_previous_attempt_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
