@@ -946,14 +946,13 @@ def test_reference_occurrences_preserve_trims_and_uses() -> None:
 
 
 def test_pre_sr1_sealed_request_verifies_original_bytes() -> None:
-    from astrid.packs.h3_av.shared.request_v2 import read_prepared_request
+    from astrid.packs.h3_av.shared.request_v2 import verify_historical_request
     fixture = json.loads((Path(__file__).parent / "fixtures/pre_sr1_sealed.json").read_text())
-    result = read_prepared_request(fixture["request"], fixture["request_digest"])
-    assert result.digest == fixture["request_digest"]
-    assert result.value["media"][0]["model_tag"] == "<Audio 1>"
+    assert verify_historical_request(fixture["request"], fixture["request_digest"]) == fixture["request_digest"]
+    assert fixture["request"]["media"][0]["model_tag"] == "<Audio 1>"
     fixture["request"]["prompt"] = "tampered"
     with pytest.raises(H3RequestError, match="digest"):
-        read_prepared_request(fixture["request"], fixture["request_digest"])
+        verify_historical_request(fixture["request"], fixture["request_digest"])
 
 
 def test_identity_ignores_inspection_but_keeps_authored_intent() -> None:
@@ -981,12 +980,12 @@ def test_pre_sr1_settled_receipt_returns_existing_result(tmp_path: Path, monkeyp
     from astrid.sdk.invocation import _resume_receipt_invocation
     from astrid.sdk.recovery import AdmissionReceipt
     from astrid.sdk.results import _reconstruct_generation_result
-    from astrid.packs.h3_av.shared.request_v2 import read_prepared_request
+    from astrid.packs.h3_av.shared.request_v2 import verify_historical_request
     import astrid.packs.h3_av.shared.request as request_module
 
     sealed = json.loads((Path(__file__).parent / "fixtures/pre_sr1_sealed.json").read_text())
     # Verify the exact stored pre-break format before attempting result readback.
-    assert read_prepared_request(sealed["request"], sealed["request_digest"]).digest == sealed["request_digest"]
+    assert verify_historical_request(sealed["request"], sealed["request_digest"]) == sealed["request_digest"]
     saved_result = {"seed_used": 42, "model_actual": "old-h3", "manifest": {"request_digest": sealed["request_digest"], "outputs": []}}
     task = {"task_id": "old-task", "run_id": "old-run", "state": "succeeded",
             "capability_id": "h3", "result": {"payload": {"generation_result": saved_result}, "outputs": []}}
