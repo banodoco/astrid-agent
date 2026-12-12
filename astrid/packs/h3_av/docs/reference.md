@@ -17,6 +17,23 @@ references are accepted but untested. Its adapter is selected by
 `output.size` dimensions are multiples of 32 from 32 through 16384. Continuation
 uses the default 1024×576. The documented CPU examples at 512×288 and 768×448
 compile; accepted sizes and CPU admission do not establish inference quality.
+
+The v2 schema describes possible prefix shapes; it does not by itself grant
+continuation eligibility. Structurally, a request with exactly one timeline
+item that can be a timeline video may declare `output.lead_in` without
+`output.size`, and every other shape must declare `output.size` and must not
+declare `lead_in`. Resolved eligibility is stricter and depends on resolved
+placement and duration: the single timeline video must sit at frame zero,
+span less than the full duration (leaving a nonempty generated suffix), and
+carry no generated video edit inside the prefix. A full-span or shifted
+single timeline video therefore passes the structural shape yet fails
+normalization when it relies on `lead_in` or omits `size`. When inspection is
+deferred, normalization admits the unresolved shape provisionally and the
+resolved-media recheck in preparation refuses it if inspection resolves to a
+non-video modality or a full-span range. The runtime prefix check in
+normalization and preparation stays authoritative; do not treat schema
+success alone as eligibility. The retired top-level `continuation` flag and
+`output.clip_lead_in` are refused by both the schema and normalization.
 Video edits can use full-frame, rectangle or image/video asset masks subject to
 the route. White permits change. When several regions need incompatible
 references, intervals or seeds, make separate passes. Fixed replacement audio
