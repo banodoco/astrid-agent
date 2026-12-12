@@ -29,10 +29,25 @@ def validate_request(request):
     return request
 
 
-def validate_runtime_status(status, owner, expected, *, endpoint):
-    from astrid_runtime.bootstrap import _validated_matching_owner_identity
-    from astrid_runtime.paths import RuntimePaths
+def exact_owner_identity(health, *, instance_id, expected):
+    """The live owner's identity, only when it is exactly the transported source identity.
 
+    A pod runs the clean transported pair, so readiness compares the whole identity
+    (heads, dirty state and hash), not the Runtime's looser loaded-file source match.
+    """
+    from astrid_runtime.identity import normalize_startup_identity, validate_live_owner_identity
+
+    try:
+        observed = validate_live_owner_identity(health, instance_id=instance_id)
+        requested = normalize_startup_identity(expected)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Runtime owner identity is invalid") from exc
+    if observed != requested:
+        raise ValueError("Runtime owner identity differs from the transported source")
+    return observed
+
+
+def validate_runtime_status(status, owner, expected, *, endpoint):
     if not isinstance(status, dict) or not isinstance(owner, dict):
         raise ValueError("Runtime readiness evidence is invalid")
     discovery, health, support = (status.get(key) for key in ("discovery", "health", "support"))
@@ -51,8 +66,7 @@ def validate_runtime_status(status, owner, expected, *, endpoint):
             or not owner.get("realm_root") or owner["realm_root"] != discovery.get("realm_root")
             or discovery.get("identity") != expected):
         raise ValueError("Runtime owner, realm or readiness differs")
-    _validated_matching_owner_identity(
-        health, instance_id=instance, requested_identity=expected, paths=RuntimePaths.current())
+    exact_owner_identity(health, instance_id=instance, expected=expected)
     return {"runtime_instance_id": instance, "realm_id": realm, "identity": expected}
 
 

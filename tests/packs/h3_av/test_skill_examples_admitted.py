@@ -412,7 +412,7 @@ def test_blocked_joint_plan_retains_inspection_pass_count(conflict, assets, tmp_
 
 
 @pytest.mark.parametrize('name', ['source-free', 'references', 'character-swap', 'continuation', 'fixed-audio-redub',
-                                 'bridge', 'insert'])
+                                 'bridge', 'insert', 'continuation-guide'])
 def test_installed_base_recipes_compile(name, tmp_path, monkeypatch):
     from astrid.core.generation.templates import fill, find
 
@@ -436,6 +436,8 @@ def test_installed_base_recipes_compile(name, tmp_path, monkeypatch):
     # A continuation has a shorter retained prefix than its output.
     if name == 'continuation':
         values['source_range'] = [0, 2]
+    if name == 'continuation-guide':
+        values.update(duration=2.625, source_range=[0, 1.625], guide='image', guide_frame=62)
     asset_map = {'video': str(video), 'image': str(image), 'voice': str(voice)}
     if name in ('bridge', 'insert'):
         from tests.packs.h3_av.test_handle_build_compose import _bridge_media_fixture
@@ -471,6 +473,12 @@ def test_installed_base_recipes_compile(name, tmp_path, monkeypatch):
                             asset_map=asset_map)
     assert result['status'] == 'ready', result
     assert observed['graph']
+    if name == 'continuation-guide':
+        graph = observed['graph']
+        assert graph['prefix_context']['class_type'] == 'MiniMaxH3ExistingVideoMaskedContext'
+        assert graph['prefix_assemble']['class_type'] == 'MiniMaxH3AssembleExtension'
+        assert graph['timed_guide_0']['class_type'] == 'MiniMaxH3AddGuide'
+        assert graph['timed_guide_0']['inputs']['frame_idx'] == 62
 
 
 def test_installed_template_occurrence_dry_run_and_replay(tmp_path, monkeypatch, capsys):

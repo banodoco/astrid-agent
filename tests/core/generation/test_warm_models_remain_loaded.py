@@ -46,13 +46,13 @@ def test_models_stay_loaded_between_settled_jobs_on_warm_session(comfy, tmp_path
         return original_send(client, request, *args, **kwargs)
 
     monkeypatch.setattr(httpx.Client, "send", send_loopback)
-    del comfy.schema["SeedImage"]["input"]["required"]["ckpt_name"]
+    del comfy.schema["SeedImage"]["input"]["required"]["asset"]
     workflow = json.loads(comfy.workflow.read_text())
     workflow["nodes"][0]["widgets_values"].pop()
     comfy.workflow.write_text(json.dumps(workflow))
     index_path = tmp_path / "node_index.json"
     index = json.loads(index_path.read_text())
-    del index[1]["inputs"]["ckpt_name"]
+    del index[1]["inputs"]["asset"]
     index_path.write_text(json.dumps(index))
     runtime = importlib.import_module("vibecomfy.runtime.run")
     action = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")

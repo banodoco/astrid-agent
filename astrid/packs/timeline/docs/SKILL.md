@@ -57,6 +57,7 @@ clips = [("<clip-one>", 0), ("<clip-two>", 4)]; tl.commit(lambda t: [t.add(path,
 ```
 
 Add files in one commit so one undo removes them. `t.add(path)` imports or reuses media by digest; pre-importing is optional.
+Set the canvas at creation with `--canvas WxH` (default 1920x1080; vertical: `--canvas 1080x1920`); it cannot change after that yet.
 From a source checkout, run the CLI as a Python module instead of the launcher; see [running from source](https://github.com/banodoco/astrid-agent/blob/main/docs/setup/run-from-source.md).
 
 ## Look and report
