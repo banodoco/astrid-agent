@@ -6420,13 +6420,15 @@ class GenericPackHost:
         personal_collection: bool = False,
     ):
         self._pack_capture: Callable[..., Any] = _select_pack_capture() if pack_capture is None else pack_capture
-        configured_roots = [Path(root).expanduser().resolve() for root in pack_roots]
+        configured_roots = [Path(root).expanduser() for root in pack_roots]
         # ASTRID_PACKS_PATH is an explicit discovery input, never an implicit
         # directory. Keep it in the same admitted root set so env-only packs
         # receive identical discovery, digest, and child import treatment.
         for raw_root in filesystem.environ.get(ASTRID_PACKS_PATH, "").split(filesystem.pathsep):
             if raw_root:
-                configured_roots.append(Path(raw_root).expanduser().resolve())
+                configured_roots.append(Path(raw_root).expanduser())
+        self._target_link_roots = {root.resolve() for root in configured_roots if root.is_symlink()}
+        configured_roots = [root.resolve() for root in configured_roots]
         self._explicit_pack_roots = tuple(dict.fromkeys(configured_roots))
         # Under retained Runtime custody the Runtime owns the installed collection:
         # it passes the installed root in pack_roots and derives its grants, so the
@@ -6550,9 +6552,9 @@ class GenericPackHost:
         from astrid.core.execution.local_engine_idle import LocalEngineIdle
         self._local_engine_idle = LocalEngineIdle(on_change=self._publish_evidence_status,
             release_blocked=lambda: bool(getattr(self, "recovery_blocked", None)))
-        self._target_bindings = None
-        self._target_bindings_kind = None
-        self._machines_observed_at: float = float("-inf")
+        self._target_bindings = None  # legacy single-owner diagnostics only
+        self._target_owners: dict[str, Any] = {}
+        self._target_cleanup_errors: list[BaseException] = []
         self._target_bindings_lock = threading.RLock()
         # A request's lifecycle.idle_timeout_seconds, for the task in flight.
         self._requested_idle_seconds: float | None = None
@@ -7265,11 +7267,18 @@ class GenericPackHost:
                 graph.abort()
             except BaseException as exc:
                 errors.append(exc)
-        if self._handoff_accounting_owner is self and self._target_bindings is not None:
-            try:
-                self._target_bindings.close()
-            except BaseException as exc:
-                errors.append(exc)
+        if self._handoff_accounting_owner is self:
+            with self._target_bindings_lock:
+                targets = tuple(self._target_owners.values())
+            for target in targets:
+                with target.lock:
+                    if not target.closed:
+                        target.closed = True
+                        try:
+                            target.bindings.close()
+                        except BaseException as exc:
+                            self._target_cleanup_errors.append(exc)
+            errors.extend(self._target_cleanup_errors)
         with self._handoff_condition:
             self._invalidate_ready_registration()
         if errors:
@@ -7355,41 +7364,60 @@ class GenericPackHost:
                                returncode=fetched.get("returncode"))
 
     def _observe_machines(self, now: float) -> None:
-        """On host polls, ask the machine provider whether each live lease still runs (throttled)."""
+        """Throttle each retained owner independently, across all serving slots."""
         owner = self._handoff_accounting_owner
-        bindings = getattr(owner, "_target_bindings", None)
-        observe = getattr(bindings, "observe", None)
-        if not callable(observe):
-            return
+        if not hasattr(owner, "_target_owners"):  # single-owner poll callers
+            targets = ((owner, owner._target_bindings),)
+        else:
+            with owner._target_bindings_lock:
+                targets = tuple((target, target.bindings) for target in owner._target_owners.values()
+                                if target.selected.machine.lifecycle != "per_call")
         every = float(filesystem.environ.get("ASTRID_MACHINE_LIVENESS_SECONDS") or 60.0)
-        if now < getattr(owner, "_machines_observed_at", float("-inf")) + every:
-            return
-        owner._machines_observed_at = now
-        try:
-            observe()
-        except Exception as exc:  # observation never stops the claim loop; the next poll retries
-            _LOGGER.warning("machine liveness observation failed: %s", type(exc).__name__)
+        for target, bindings in targets:
+            with getattr(target, "lock", nullcontext()):
+                observe = getattr(bindings, "observe", None)
+                if (getattr(target, "closed", False) or not callable(observe)
+                        or now < getattr(target, "observed_at", float("-inf")) + every):
+                    continue
+                target.observed_at = now
+                try:
+                    observe()
+                except Exception as exc:
+                    _LOGGER.warning("machine liveness observation failed: %s", type(exc).__name__)
 
-    def _host_target_bindings(self, kind):
-        """Lazily share selected target custody across this host's claim slots."""
+    def _host_target_bindings(self, kind, *, policy=None, with_machine=False):
+        """Share only the same pinned contribution across the host's claim slots."""
+        from astrid.core.execution.target_provider import resolve_target_provider
+        from astrid.core.pack.discovery import pack_discovery_scope
+
         owner = self._handoff_accounting_owner
-        with owner._target_bindings_lock:
-            if owner._target_bindings is None:
-                from astrid.core.execution.target_provider import resolve_target_provider
-
-                module = resolve_target_provider(kind, owner.pack_roots)
-                factory = getattr(module, "TargetProviderBindings", None)
-                if not callable(factory):
-                    raise HostError("target provider has no retained host binding")
-                owner._target_bindings = factory(
-                    pack_roots=owner.pack_roots, holds=owner.warm_holds, environ=filesystem.environ,
+        with owner._target_bindings_lock, pack_discovery_scope():
+            if owner._shutdown.is_set() or self._shutdown.is_set():
+                raise HostError("host shutdown before target binding")
+            if not isinstance(kind, str):
+                raise HostError("target provider id is invalid")
+            retained = owner._target_owners.get(kind)
+            inventory = owner._registered_source_inventory or owner._discovered_source_inventory
+            selected = resolve_target_provider(
+                kind, tuple(r for r in owner.pack_roots if r not in owner._target_link_roots),
+                policy=policy, inventory=inventory if inventory or hasattr(owner, "_pack_source_roots") else None,
+                previous=retained.selected if retained else None,
+            )
+            if retained is None:
+                bindings = selected.TargetProviderBindings(
+                    holds=owner.warm_holds, environ=filesystem.environ,
                     credentials=lambda name: _resolve_credential_value(
                         owner.credential_source, name, explicit=owner._credential_source_is_explicit),
                 )
-                owner._target_bindings_kind = kind
-            elif owner._target_bindings_kind != kind:
-                raise HostError("host already retains a different target provider")
-            return owner._target_bindings
+                if any(value.bindings is bindings for value in owner._target_owners.values()):
+                    raise HostError("target provider returned another binding's owner")
+                retained = SimpleNamespace(selected=selected, bindings=bindings, closed=False,
+                                           lock=threading.RLock(), observed_at=float("-inf"))
+                owner._target_owners[kind] = retained
+                owner._target_bindings = bindings if len(owner._target_owners) == 1 else None
+            if owner._shutdown.is_set() or self._shutdown.is_set():
+                raise HostError("host shutdown during target binding")
+            return (retained.bindings, selected.machine) if with_machine else retained.bindings
 
     def boot_manifest_provenance(self) -> dict[str, str] | None:
         """Return completion provenance for the root-owned manifest stamp."""

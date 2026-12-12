@@ -517,8 +517,10 @@ class TargetProviderBindings:
 
     def __init__(self, *, pack_roots, holds, credentials, environ):
         self.pack_roots, self.holds = pack_roots, holds
-        self.credentials, self.environ = credentials, environ
+        self.credentials = credentials
+        self.environ = {key: environ[key] for key in ("ASTRID_WARM_IDLE_SECONDS",) if key in environ}
         self.lock = threading.RLock()
+        self.closed = False
         self.provider = self.signature = self.active = None
         self.constructing = None
         self.operations = 0
@@ -529,10 +531,14 @@ class TargetProviderBindings:
                            preferences=preferences, current_saved=current_saved)
 
     def get(self, *, kind, engine, preferences=None, expected_machine_id=None, fresh_claim=False, job=False):
+        if kind != "runpod":
+            raise ValueError("target provider does not match the admitted pack")
         signature = None if job else json.dumps(
             [kind, engine, preferences], sort_keys=True, separators=(",", ":"), allow_nan=False)
         while True:
             with self.lock:
+                if self.closed:
+                    raise ValueError("target provider binding is closed")
                 if self.provider is not None:
                     # Cached lookup checks the binding, not saved-policy
                     # freshness; normal dispatch uses check_reuse_policy for it.
@@ -570,8 +576,6 @@ class TargetProviderBindings:
             if not pending.wait(timeout=None if job else 30):
                 raise ValueError("target provider initialization remains unresolved")
         try:
-            if kind != "runpod":
-                raise ValueError("target provider does not match the admitted pack")
             if job:
                 preferences = _claimed_preferences()
                 signature = json.dumps([kind, engine, preferences], sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -598,6 +602,8 @@ class TargetProviderBindings:
     def begin(self, lease, cancel):
         """The machine claimed ``lease`` for one job; a release drains it first."""
         with self.lock:
+            if self.closed:
+                raise ValueError("target provider binding is closed")
             previous = self.active
             if previous is not None and not previous["done"].is_set():
                 raise ValueError("another target invocation is active")
@@ -660,6 +666,11 @@ class TargetProviderBindings:
     def operate(self, policy, operation, *, include_quote=False, cancelled=None):
         if operation not in RETAINED_OPERATION_POLICY:
             raise ValueError("unsupported retained target operation")
+        if not isinstance(policy, dict) or policy.get("kind") != "runpod":
+            raise ValueError("target provider does not match the admitted pack")
+        with self.lock:
+            if self.closed:
+                raise ValueError("target provider binding is closed")
         checked = RETAINED_OPERATION_POLICY[operation] == "checked"
         if not checked and self.provider is None:
             # A restarted host can list/release journals even when its settings
@@ -775,6 +786,7 @@ class TargetProviderBindings:
                 if not self.active["done"].is_set():
                     raise ValueError("target invocation is still active at host shutdown")
                 self.active = None
+            self.closed = True
             provider, self.provider = self.provider, None
         if provider is not None:
             try:
