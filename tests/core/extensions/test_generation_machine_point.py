@@ -407,6 +407,47 @@ def test_api_one_all_six_forwarding_wrappers_resolve_and_complete_a_job(machines
     assert [e[0] for e in inner.events] == ["claim", "start", "poll", "poll", "fetch", "release"]
 
 
+def test_api_one_forwarding_wrapper_with_keyword_only_cancellation_completes_a_job(machines, tmp_path):
+    received = []
+
+    class ForwardingCancellableMachine(RentedDirMachine):
+        def claim(self, *args, cancelled=None, **kwargs):
+            received.append(cancelled)
+            return super().claim(*args, **kwargs)
+
+        def start(self, *args, cancelled=None, **kwargs):
+            received.append(cancelled)
+            return super().start(*args, **kwargs)
+
+    provider = ForwardingCancellableMachine()
+    registry = machines(forwarding=(1, provider, ""))
+    machine = machine_run.resolve_machine("forwarding", registry)
+    destination = tmp_path / "out"
+    callback = lambda: False
+    fetched = run_on_machine(machine, _job(tmp_path), destination=destination,
+                             cancelled=callback, sleep=lambda seconds: None)
+    assert received == [callback, callback]
+    assert fetched["files"] == {"out.txt": str(destination / "out.txt")}
+    assert (destination / "out.txt").read_text() == "done"
+    assert provider.released == [True]
+    assert [e[0] for e in provider.events] == ["claim", "start", "poll", "poll", "fetch", "release"]
+
+
+@pytest.mark.parametrize(("name", "replacement"), [
+    ("claim", lambda job, *cancelled, **kwargs: None),
+    ("claim", lambda job, cancelled=None, /, **kwargs: None),
+    ("start", lambda lease, job, *cancelled, **kwargs: None),
+    ("start", lambda lease, job, cancelled=None, /, **kwargs: None),
+])
+def test_api_one_misleading_cancellation_controls_fail_the_protocol(machines, name, replacement):
+    provider = RentedDirMachine()
+    setattr(provider, name, replacement)
+    registry = machines(misleading=(1, provider, ""))
+    with pytest.raises(ExtensionUnavailable, match=name):
+        machine_run.resolve_machine("misleading", registry)
+    assert provider.events == []
+
+
 def test_legacy_host_checks_description_and_cancellation_before_binding(machines):
     missing_description = _Retained()
     missing_description.describe = None

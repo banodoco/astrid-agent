@@ -60,7 +60,9 @@ def _require(obj: Any, name: str, *args: str, keywords: tuple[str, ...] = (),
     With ``forwarding``, a *args/**kwargs wrapper that binds the expected
     call is also accepted for the positional arguments, as long as every
     explicit positional parameter keeps its expected name and position.
-    Reversed explicit parameters still fail this check.
+    Reversed explicit parameters still fail this check. Every control
+    keyword must bind directly to its named parameter, never only to
+    **kwargs through a variadic or positional-only namesake.
     """
     method = getattr(obj, name, None)
     if (not callable(method) or inspect.iscoroutinefunction(method)
@@ -82,8 +84,12 @@ def _require(obj: Any, name: str, *args: str, keywords: tuple[str, ...] = (),
     try:
         if signature is None:
             signature = inspect.signature(method)
-        signature.bind(*args, **{key: key for key in keywords})
+        bound = signature.bind(*args, **{key: key for key in keywords})
     except (TypeError, ValueError):
+        raise TypeError(expected) from None
+    # A keyword swallowed by **kwargs (a *cancelled or positional-only
+    # namesake) never reaches its named parameter, so it stays unbound here.
+    if any(bound.arguments.get(key) != key for key in keywords):
         raise TypeError(expected) from None
     explicit = [parameter.name for parameter in signature.parameters.values()
                 if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY,
