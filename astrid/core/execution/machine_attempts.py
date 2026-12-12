@@ -1,0 +1,382 @@
+"""Plan 32 R18-5. Host custody of one admitted generation attempt.
+
+Only digests, the opaque provider call ID and settlement state enter SQLite.
+The database and authority are selected by the host, never by a worker job.
+No transaction spans a provider call, a download or a filesystem publication.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import stat
+from contextlib import closing, contextmanager
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Mapping
+
+from runtime_protocol import platform
+
+from astrid.core._shared.result_manifest import RESULT_MANIFEST_NAME, validate_result_manifest
+from astrid.core.execution.machine_run import MachineAttempt, MachineJob, MachineRunCancelled, MachineRunError
+from astrid.core.foundation.hash import canonical_json_digest, sha256_file, validate_digest
+
+_NO_CALL = object()
+
+
+def admit_job(job: MachineJob, *, account_id: str, project_id: str, binding: tuple,
+              fence: int, baseline: Mapping[str, tuple[int, str]], requirements: Mapping | None) -> MachineJob:
+    """Bind the host's immutable input witness and the registered provider to the job."""
+    identity = {}
+    for name in job.files.intersection(job.inputs):
+        path = Path(job.inputs[name])
+        witness = baseline.get(str(path.resolve()))
+        if path.is_symlink() or witness is None or sha256_file(path) != witness[1]:
+            raise MachineRunError("machine input differs from its admitted digest")
+        identity[name] = witness[1]
+
+    if "python" in identity:
+        # The existing SDK freezes the canonical graph itself. Use those
+        # exact bytes, never a new lookup by model name in a mutable catalog.
+        from astrid.core.generation import entries
+        from astrid.packs.vibecomfy.shared.bundle_inputs import staged_workflow_path
+
+        members = {k: job.inputs.get(k) for k in ("python", "companion", "source")}
+        with staged_workflow_path(workflow=None, **members) as (path, _):
+            staged = {"python": path, "companion": path.with_suffix(".vibe.json"),
+                      "source": path.with_name("source.json")}
+            if any(sha256_file(member) != identity[name] for name, member in staged.items()):
+                raise MachineRunError("machine workflow changed during staging")
+            graph = entries._load_entry_workflow({"bundle": str(path)})
+            observed = entries.requirements({"workflow": graph})
+        if requirements is not None and requirements != observed:
+            raise MachineRunError("machine requirements differ from the admitted workflow")
+        requirements = observed
+    if not isinstance(requirements, Mapping):
+        raise MachineRunError("machine job lacks admitted workflow requirements")
+
+    # Exclude scratch paths (which can change across restarts). Include the
+    # actual build context, bindings, alignment and code approvals. This digest
+    # identifies an admitted request. It cannot grant spending authority.
+    approval = MachineJob.worker_digest({
+        "entry": job.entry, "mode": job.mode, "align": job.align, "policy": job.policy,
+        "requirements": requirements, "files": identity, "code_approvals": job.code_approvals,
+        "execution": {k: v for k, v in job.inputs.items() if k not in job.files},
+    })
+    attempt = MachineAttempt(account_id, project_id, canonical_json_digest(binding),
+                             job.task_id, job.attempt_id, approval, fence)
+    admitted = replace(job, attempt=attempt, requirements=requirements, input_identity=identity)
+    admitted.worker_document()  # Check the wire controls before acquisition or transport.
+    return admitted
+
+
+class SQLiteMachineAttemptJournal:
+    """A host-issued handle scoped to one owner, request and Runtime fence."""
+
+    def __init__(self, attempt: MachineAttempt, *, excluded_roots: tuple[Path, ...]):
+        from astrid.core.execution.generic_host import GenericPackHost
+        from astrid.sdk.storage_root import resolve_runtime_data_root
+
+        self._attempt = attempt
+        directory = resolve_runtime_data_root() / "machine-attempts"
+        if any(directory.resolve().is_relative_to(root.resolve()) for root in excluded_roots):
+            raise MachineRunError("machine journal must be outside project, pack and attempt roots")
+        self._directory_identity = GenericPackHost._ensure_private_attempt_directory(directory)
+        self._path = directory / "attempts.sqlite3"
+        try:
+            fd = os.open(self._path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            try:
+                platform.owner_only(fd)
+            finally:
+                os.close(fd)
+        self._file_identity = self._check_file(self._path)
+        with self._transaction(attempt) as db:
+            # Even a new handle must not silently change the owner of the
+            # same Runtime task and attempt to get another submission slot.
+            db.execute("""CREATE TABLE IF NOT EXISTS attempts (
+                identity TEXT PRIMARY KEY, runtime_attempt TEXT UNIQUE NOT NULL,
+                approval TEXT NOT NULL, fence INTEGER NOT NULL, call_id TEXT,
+                cancellation TEXT, destination TEXT, manifest TEXT, receipt TEXT
+            )""")
+
+    @staticmethod
+    def _check_file(path):
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or not platform.is_owner_only(path if os.name == "nt" else info, directory=False)):
+            raise MachineRunError("machine journal must be a private regular file")
+        return info.st_dev, info.st_ino
+
+    @contextmanager
+    def _transaction(self, attempt):
+        if attempt != self._attempt:
+            raise MachineRunError("machine journal owner, approval or fence mismatch")
+        directory = self._path.parent
+        info = directory.lstat()
+        if ((info.st_dev, info.st_ino) != self._directory_identity
+                or directory.resolve() != directory or not platform.is_owner_only(directory, directory=True)
+                or self._check_file(self._path) != self._file_identity):
+            raise MachineRunError("machine journal identity changed")
+        for suffix in ("-journal", "-wal", "-shm"):
+            try:
+                self._check_file(Path(str(self._path) + suffix))
+            except FileNotFoundError:
+                pass
+        with closing(sqlite3.connect(self._path.as_uri() + "?mode=rw", uri=True)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    @staticmethod
+    def _row(db, attempt, call_id=_NO_CALL):
+        row = db.execute("SELECT * FROM attempts WHERE identity=?", (attempt.idempotency_key,)).fetchone()
+        if (row is None or row["approval"] != attempt.approval_sha256 or row["fence"] != attempt.fence
+                or call_id is not _NO_CALL and (not call_id or row["call_id"] != call_id)):
+            raise MachineRunError("machine attempt owner, approval, fence or call ID mismatch")
+        return row
+
+    def reserve_submit(self, attempt: MachineAttempt) -> bool:
+        with self._transaction(attempt) as db:
+            result = db.execute(
+                """INSERT INTO attempts(identity,runtime_attempt,approval,fence) VALUES(?,?,?,?)
+                   ON CONFLICT DO NOTHING""",
+                (attempt.idempotency_key, canonical_json_digest([attempt.task_id, attempt.attempt_id]),
+                 attempt.approval_sha256, attempt.fence))
+            if result.rowcount:
+                return True
+            self._row(db, attempt)
+            return False
+
+    def call_id(self, attempt: MachineAttempt) -> str | None:
+        with self._transaction(attempt) as db:
+            return self._row(db, attempt)["call_id"]
+
+    def commit_call_id(self, attempt: MachineAttempt, call_id: str) -> None:
+        if not isinstance(call_id, str) or not call_id.strip():
+            raise MachineRunError("submission uncertain: missing durable call ID")
+        with self._transaction(attempt) as db:
+            row = self._row(db, attempt)
+            if row["call_id"] is None:
+                db.execute("UPDATE attempts SET call_id=? WHERE identity=?", (call_id, attempt.idempotency_key))
+            elif row["call_id"] != call_id:
+                raise MachineRunError("submission uncertain: conflicting durable call ID")
+
+    def reserve_cancel(self, attempt: MachineAttempt, call_id: str) -> None:
+        with self._transaction(attempt) as db:
+            row = self._row(db, attempt, call_id)
+            if row["manifest"] is not None:
+                raise MachineRunError("machine publication already reserved")
+            self._check_cancel(row)
+            db.execute("UPDATE attempts SET cancellation='pending' WHERE identity=?", (attempt.idempotency_key,))
+
+    def commit_cancel(self, attempt: MachineAttempt, call_id: str) -> None:
+        with self._transaction(attempt) as db:
+            if self._row(db, attempt, call_id)["cancellation"] != "pending":
+                raise MachineRunError("machine cancellation was not reserved")
+            db.execute("UPDATE attempts SET cancellation='confirmed' WHERE identity=?", (attempt.idempotency_key,))
+
+    @staticmethod
+    def _check_cancel(row):
+        if row["cancellation"] == "confirmed":
+            raise MachineRunCancelled("remote cancellation already confirmed")
+        if row["cancellation"] == "pending":
+            raise MachineRunError("remote cancellation uncertain: stop already requested")
+
+    @classmethod
+    def _publication(cls, db, attempt, call_id, destination):
+        row = cls._row(db, attempt, call_id)
+        cls._check_cancel(row)
+        if row["destination"] is not None and row["destination"] != canonical_json_digest(str(destination)):
+            raise MachineRunError("machine publication destination changed")
+        return row
+
+    def publication(self, attempt: MachineAttempt, call_id: str, destination: Path) -> str | None:
+        with self._transaction(attempt) as db:
+            return self._publication(db, attempt, call_id, destination)["manifest"]
+
+    def reserve_publication(self, attempt: MachineAttempt, call_id: str,
+                            destination: Path, manifest_sha256: str) -> bool:
+        with self._transaction(attempt) as db:
+            row = self._publication(db, attempt, call_id, destination)
+            if row["manifest"] is not None:
+                if row["manifest"] != manifest_sha256:
+                    raise MachineRunError("machine publication manifest changed")
+                return False
+            db.execute("UPDATE attempts SET destination=?,manifest=? WHERE identity=?",
+                       (canonical_json_digest(str(destination)), validate_digest(manifest_sha256),
+                        attempt.idempotency_key))
+            return True
+
+    def commit_publication(self, attempt: MachineAttempt, call_id: str, receipt_sha256: str) -> None:
+        with self._transaction(attempt) as db:
+            row = self._row(db, attempt, call_id)
+            if row["manifest"] is None or row["receipt"] not in (None, receipt_sha256):
+                raise MachineRunError("machine publication receipt conflicts with reservation")
+            if row["receipt"] is None:
+                db.execute("UPDATE attempts SET receipt=? WHERE identity=?",
+                           (validate_digest(receipt_sha256), attempt.idempotency_key))
+
+
+def _check_destination(job: MachineJob, destination: Path) -> None:
+    if (destination != job.scratch / "outputs" or destination.resolve() != destination
+            or destination.is_symlink() or destination.exists() and not destination.is_dir()):
+        raise MachineRunError("machine publication requires the exact attempt output directory")
+
+
+def _verified_files(directory: Path, manifest_sha256: str, attempt: MachineAttempt) -> dict[str, str]:
+    """The ordinary generation manifest doubles as an atomic destination receipt."""
+    manifest = directory / RESULT_MANIFEST_NAME
+    if (directory.resolve() != directory or not manifest.is_file() or manifest.is_symlink()
+            or sha256_file(manifest) != manifest_sha256):
+        raise MachineRunError("machine publication uncertain: missing or mismatched result manifest")
+    body = json.loads(manifest.read_bytes())
+    if not isinstance(body, dict):
+        raise MachineRunError("machine result manifest must be an object")
+    verified = validate_result_manifest(body, staging_root=directory)
+    receipt = body.get("managed_generation_result", body)
+    if (not isinstance(receipt, Mapping) or receipt.get("task_id") != attempt.task_id
+            or receipt.get("attempt_id") != attempt.attempt_id):
+        raise MachineRunError("machine manifest differs from the admitted attempt")
+    for source in (body, receipt):
+        fence = source.get("fence", attempt.fence)
+        if (type(fence) is not int or fence != attempt.fence
+                or source.get("idempotency_key", attempt.idempotency_key) != attempt.idempotency_key):
+            raise MachineRunError("machine result is fenced")
+    files = {RESULT_MANIFEST_NAME: str(manifest)}
+    for output in verified.outputs:
+        if output.path in files:
+            raise MachineRunError("machine manifest repeats an output")
+        files[output.path] = str(directory / output.path)
+    # No links or extra unverified bytes may ride along with the atomic rename.
+    for path in directory.rglob("*"):
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            continue
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or path.relative_to(directory).as_posix() not in files):
+            raise MachineRunError("machine result contains an unsafe or unlisted file")
+    return files
+
+
+def _fetch_verified(machine, handle, staging, attempt):
+    fetched = machine.fetch(handle, staging)
+    if fetched.get("returncode", 0) != 0:
+        raise MachineRunError("machine result has a nonzero exit code")
+    if fetched.get("files") != _verified_files(staging, fetched.get("manifest_sha256"), attempt):
+        raise MachineRunError("machine files differ from the verified result manifest")
+    return fetched
+
+
+def _install(staging, destination):
+    if destination.exists():
+        destination.rmdir()  # Never replace existing output or merge partial trees.
+    staging.rename(destination)
+
+
+def fetch_retained(machine, run, job, destination, cancelled):
+    """The API 2 retained path has the same output checks and no submit journal."""
+    _check_destination(job, destination)
+    with TemporaryDirectory(dir=destination.parent) as temp:
+        staging = Path(temp)
+        fetched = _fetch_verified(machine, run, staging, job.require_attempt())
+        if cancelled():
+            raise MachineRunCancelled("generation cancelled after the remote job exited")
+        _check_destination(job, destination)
+        _install(staging, destination)
+        return {**fetched, "files": {name: str(destination / name) for name in fetched["files"]}}
+
+
+def _reconcile(journal, attempt, call_id, destination, manifest_sha256):
+    files = _verified_files(destination, manifest_sha256, attempt)
+    receipt = canonical_json_digest([attempt.idempotency_key, call_id, str(destination), manifest_sha256])
+    journal.commit_publication(attempt, call_id, receipt)
+    return {"files": files, "manifest_sha256": manifest_sha256, "returncode": 0}
+
+
+def run_per_call(machine, job, *, journal, destination, cancelled, poll_seconds, sleep, on_claim, on_failure):
+    """Submit once or reattach, then arbitrate cancellation versus verified publication."""
+    from astrid.core.execution.machine_run import _report_failure
+
+    stage, call_id = "submit", None
+    try:
+        attempt = job.require_attempt()
+        if (not isinstance(journal, SQLiteMachineAttemptJournal)
+                or getattr(machine, "_attempt", None) != attempt):
+            raise MachineRunError("per-call execution requires the host's journal and admitted attempt")
+        _check_destination(job, destination)
+        machine.validate_policy(job.policy)
+        if journal.reserve_submit(attempt):
+            if destination.exists() and any(destination.iterdir()):
+                raise MachineRunError("machine destination is not empty")
+            call_id = machine.submit(job, cancelled=cancelled)
+            journal.commit_call_id(attempt, call_id)
+        else:
+            stage = "recover"
+            call_id = journal.call_id(attempt)
+            if call_id is None:
+                try:
+                    call_id = machine.recover(attempt)
+                except Exception as exc:
+                    raise MachineRunError("submission uncertain: no authenticated recovery") from exc
+                journal.commit_call_id(attempt, call_id)
+
+        def check_cancel():
+            nonlocal stage
+            if cancelled():
+                stage = "cancel"
+                journal.reserve_cancel(attempt, call_id)
+                machine.cancel(call_id)
+                journal.commit_cancel(attempt, call_id)
+                raise MachineRunCancelled("generation cancelled; remote cancellation confirmed")
+
+        manifest = journal.publication(attempt, call_id, destination)
+        if manifest is None:
+            check_cancel()
+        if on_claim is not None:
+            on_claim(call_id)
+        if manifest is not None:
+            stage = "reconcile"
+            return _reconcile(journal, attempt, call_id, destination, manifest)
+
+        delay = min(1.0, poll_seconds)
+        stage = "poll"
+        while True:
+            check_cancel()
+            status = machine.poll(call_id)
+            check_cancel()
+            if status.get("id", call_id) != call_id:
+                raise MachineRunError("remote status differs from the admitted call")
+            state = status.get("state")
+            manifest = journal.publication(attempt, call_id, destination)
+            if manifest is not None:
+                return _reconcile(journal, attempt, call_id, destination, manifest)
+            if state == "exited":
+                if status.get("exit_code", 0) != 0:
+                    raise MachineRunError("remote call exited unsuccessfully")
+                break
+            if state not in {"queued", "pending", "running", "starting"}:
+                raise MachineRunError(f"remote call is {state}")
+            sleep(delay)
+            delay = min(delay * 1.5, poll_seconds)
+
+        stage = "fetch"
+        with TemporaryDirectory(dir=destination.parent) as temp:
+            staging = Path(temp)
+            fetched = _fetch_verified(machine, call_id, staging, attempt)
+            if fetched.get("id", call_id) != call_id:
+                raise MachineRunError("machine result differs from the successful call")
+            manifest = fetched["manifest_sha256"]
+            stage = "publish"
+            _check_destination(job, destination)
+            check_cancel()
+            if journal.reserve_publication(attempt, call_id, destination, manifest):
+                _install(staging, destination)
+            return _reconcile(journal, attempt, call_id, destination, manifest)
+    except BaseException as exc:
+        _report_failure(on_failure, exc, stage, None, call_id)
+        raise

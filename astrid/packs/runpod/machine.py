@@ -1388,9 +1388,13 @@ class RunPodMachine:
 
     def release(self, lease: MachineLease, warm: bool, *, reason: str = "task_failed",
                 failure: BaseException | None = None, stage: str = "execution") -> None:
-        if lease.cleanup_pending:
-            return
         owner = self._require().lease_owner
+        # Reserve handoff before verification. A concurrent cancellation must
+        # not start a second observation or register a second finalizer.
+        with owner.lock:
+            if lease.cleanup_pending or lease.released:
+                return
+            lease.cleanup_pending = True
         _stamp(getattr(lease, "timing", None), "release_started_at", first=True)
         observer_key = abort_event = None
         if failure is not None and not lease.released:
@@ -1400,17 +1404,19 @@ class RunPodMachine:
                 _logger.debug("Could not begin failure observation; continuing release", exc_info=True)
                 pass  # _release_impl still fences unsafe custody and reconciles exact release.
         def ended() -> None:
-            _stamp(getattr(lease, "timing", None), "released_at")
-            if observer_key is not None:
-                owner.end_failure_observation(observer_key)
+            try:
+                _stamp(getattr(lease, "timing", None), "released_at")
+                if observer_key is not None:
+                    owner.end_failure_observation(observer_key)
+            finally:
+                with owner.lock:
+                    lease.cleanup_pending = False
 
         deferred = False
         try:
             pending = self._release_impl(lease, warm, reason=reason, failure=failure, stage=stage,
                                          abort_event=abort_event, observer_key=observer_key)
             if pending is not None:
-                lease.cleanup_pending = True
-
                 def finalize(terminal_confirmed: bool) -> None:
                     nonlocal pending
                     with owner.lock:
@@ -1420,7 +1426,6 @@ class RunPodMachine:
                     try:
                         cleanup(terminal_confirmed)
                     finally:
-                        lease.cleanup_pending = False
                         ended()
 
                 deferred = True

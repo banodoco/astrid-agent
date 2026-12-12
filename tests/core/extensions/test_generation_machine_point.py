@@ -1000,3 +1000,418 @@ def test_valid_one_lease_callbacks_are_preserved(machines):
     assert entry.for_host(object(), begin=with_default,
                           done=lambda value: None).lifecycle == "retained"
     assert sync_call.leases == [] and seen == []
+
+
+# Plan 32 R18-5. A transport process survives its controller. Every replay
+# obtains a fresh host journal handle, even when running in another thread.
+class _DurableCall(_Call):
+    def submit(self, job, *, cancelled):
+        self.job = job
+        return super().submit(job, cancelled=cancelled)
+
+    def fetch(self, call_id, destination):
+        import json
+
+        from astrid.core.foundation.hash import sha256_file
+
+        self.events.append(("fetch", call_id))
+        media = destination / "clip.mp4"
+        media.write_bytes(b"offline")
+        manifest = destination / "manifest.json"
+        manifest.write_text(json.dumps({
+            "schema_version": 2, "kind": "vibecomfy.run", "created": "now", "inputs": {}, "warnings": [],
+            "task_id": self.job.task_id, "attempt_id": self.job.attempt_id, "fence": self.job.attempt.fence,
+            "outputs": [{"path": media.name, "content_hash": "sha256:" + sha256_file(media), "bytes": 7}],
+        }))
+        return {"manifest_sha256": sha256_file(manifest), "files": {p.name: str(p) for p in (media, manifest)}}
+
+
+@pytest.fixture
+def durable_call(machines, tmp_path, monkeypatch):
+    from astrid.core.execution.machine_attempts import SQLiteMachineAttemptJournal
+
+    state = tmp_path / "host-state"
+    monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(state))
+    provider = _DurableCall()
+    entry = machine_run.resolve_machine("burst", machines(burst=(2, provider, PER_CALL)))
+    owner = _owner(entry)
+    owner.provider_account_ref = "account"
+    scratch = tmp_path / "attempt"
+    scratch.mkdir()
+    output = scratch / "outputs"
+    output.mkdir()
+    job = replace(_job(scratch), policy={"kind": "burst", "engine": "comfyui",
+                  "lifecycle": "per_call", "paid": False, "machine_ref": entry.contribution.ref,
+                  "pack_digest": "1" * 64}, attempt=_attempt(), input_identity={}, requirements={})
+
+    def journal(attempt=job.attempt):
+        return SQLiteMachineAttemptJournal(attempt, excluded_roots=(scratch, tmp_path / "cloud_tools"))
+
+    def run(*, attempt=job.attempt, cancelled=lambda: False, **kwargs):
+        return run_on_machine(entry.for_host(owner, attempt=attempt), replace(job, attempt=attempt),
+                              destination=output, cancelled=cancelled, journal=journal(attempt), **kwargs)
+
+    return SimpleNamespace(entry=entry, owner=owner, provider=provider, events=provider.events,
+                           job=job, output=output, state=state, journal=journal, run=run)
+
+
+@pytest.mark.parametrize("lost", ["before_id", "after_id", "after_rename"])
+def test_restart_two_retries_one_submission_and_publication(durable_call, lost, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from astrid.core.execution.machine_attempts import SQLiteMachineAttemptJournal
+
+    class HostLost(BaseException):
+        pass
+
+    c = durable_call
+    publications = []
+    rename = Path.rename
+
+    def publish(path, destination):
+        if destination == c.output:
+            publications.append(destination)
+        return rename(path, destination)
+
+    monkeypatch.setattr(Path, "rename", publish)
+    hook = "commit_publication" if lost == "after_rename" else "commit_call_id"
+    commit = getattr(SQLiteMachineAttemptJournal, hook)
+
+    def interrupt(self, *args):
+        if lost == "after_id":
+            commit(self, *args)
+        raise HostLost
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SQLiteMachineAttemptJournal, hook, interrupt)
+        with pytest.raises(HostLost):
+            c.run()
+    assert c.journal().call_id(c.job.attempt) == (None if lost == "before_id" else "call-1")
+
+    start = threading.Barrier(2)
+
+    def restart():
+        start.wait(timeout=10)
+        try:
+            return c.run()
+        except MachineRunError as exc:
+            # A publishing winner may still be between its intent and rename.
+            assert "publication uncertain" in str(exc)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: restart(), range(2)))
+    assert any(results)
+    assert c.journal().call_id(c.job.attempt) == "call-1"
+    assert len([e for e in c.events if e[0] == "submit"]) == 1
+    assert any(e[0] == "recover" for e in c.events) == (lost == "before_id")
+    assert publications == [c.output] and (c.output / "clip.mp4").read_bytes() == b"offline"
+    fetches = c.events.count(("fetch", "call-1"))
+    assert c.run()["files"]["clip.mp4"] == str(c.output / "clip.mp4")
+    assert c.events.count(("fetch", "call-1")) == fetches and publications == [c.output]
+    (c.output / "clip.mp4").write_bytes(b"altered")
+    from astrid.core._shared.result_manifest import ResultManifestError
+
+    with pytest.raises(ResultManifestError):
+        c.run()
+    assert publications == [c.output]
+
+
+def test_conflicting_owner_fence_and_approval_never_reach_provider(durable_call):
+    c = durable_call
+    journal = c.journal()
+    assert journal.reserve_submit(c.job.attempt)
+    for change in ({"account_id": "other"}, {"project_id": "foreign"}, {"provider_binding": "wrong"},
+                   {"fence": 2}, {"approval_sha256": "b" * 64}):
+        wrong = replace(c.job.attempt, **change)
+        with pytest.raises(MachineRunError, match="mismatch"):
+            c.run(attempt=wrong)
+        with pytest.raises(MachineRunError, match="mismatch"):
+            journal.commit_call_id(wrong, "stale")
+    with pytest.raises(MachineRunError, match="uncertain"):
+        c.run()
+    assert c.events == [("binding",), ("recover", c.job.attempt.key)]
+    assert journal.call_id(c.job.attempt) is None
+    journal.commit_call_id(c.job.attempt, "call-1")
+    with pytest.raises(MachineRunError, match="conflicting"):
+        journal.commit_call_id(c.job.attempt, "different")
+    with pytest.raises(MachineRunError, match="mismatch"):
+        journal.reserve_publication(c.job.attempt, "different", c.output, "d" * 64)
+
+
+def test_machine_journal_is_private_outside_attempt_and_pack(durable_call, monkeypatch):
+    from runtime_protocol import platform
+
+    c = durable_call
+    for root in (c.job.scratch, c.entry.contribution.path.parents[2]):
+        monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(root))
+        with pytest.raises(MachineRunError, match="outside"):
+            c.journal()
+        assert not (root / "machine-attempts").exists()
+    monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(c.state))
+    journal = c.journal()
+    assert journal.reserve_submit(c.job.attempt)
+    directory = c.state / "machine-attempts"
+    assert platform.is_owner_only(directory, directory=True)
+    for file in directory.iterdir():
+        assert platform.is_owner_only(file, directory=False)
+        assert c.job.attempt.provider_binding.encode() not in file.read_bytes()
+    database = directory / "attempts.sqlite3"
+    database.rename(directory / "replaced")
+    database.symlink_to(directory / "replaced")
+    with pytest.raises(MachineRunError, match="private regular file"):
+        c.journal()
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_per_call_cancel_wins_against_late_fetch_and_stops_once(durable_call, monkeypatch, confirmed):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    c, entered, resume = durable_call, threading.Event(), threading.Event()
+    fetch, cancel = c.provider.fetch, c.provider.cancel
+
+    def late(call_id, destination):
+        result = fetch(call_id, destination)
+        entered.set()
+        assert resume.wait(10)
+        return result
+
+    monkeypatch.setattr(c.provider, "fetch", late)
+    monkeypatch.setattr(c.provider, "cancel", lambda call_id: cancel(call_id) and confirmed)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        flight = pool.submit(c.run)
+        try:
+            assert entered.wait(10)
+            error = MachineRunCancelled if confirmed else MachineRunError
+            with pytest.raises(error, match="confirmed"):
+                c.run(cancelled=lambda: True)
+        finally:
+            resume.set()
+        with pytest.raises(error, match="confirmed|uncertain"):
+            flight.result(timeout=10)
+    with pytest.raises(error, match="confirmed|uncertain"):
+        c.run(cancelled=lambda: True)
+    assert c.events.count(("cancel", "call-1")) == 1
+    assert not list(c.output.iterdir()) and list(c.job.scratch.iterdir()) == [c.output]
+
+
+def test_per_call_cancel_before_submit_and_no_lease(durable_call):
+    c = durable_call
+    with pytest.raises(MachineRunCancelled, match="before submission"):
+        c.run(cancelled=lambda: True)
+    assert c.events == [("binding",)] and not list(c.output.iterdir())
+
+
+@pytest.mark.parametrize("defect", ["digest", "file", "path", "extra", "link", "fence"])
+def test_per_call_refuses_partial_or_changed_outputs(durable_call, monkeypatch, defect):
+    from astrid.core._shared.result_manifest import ResultManifestError
+    from astrid.core.foundation.hash import sha256_file
+
+    c = durable_call
+    fetch = c.provider.fetch
+
+    def corrupt(call_id, destination):
+        result = fetch(call_id, destination)
+        media, manifest = destination / "clip.mp4", destination / "manifest.json"
+        if defect == "digest":
+            result["manifest_sha256"] = "0" * 64
+        elif defect == "file":
+            media.write_bytes(b"corrupt")
+        elif defect == "path":
+            result["files"]["clip.mp4"] = str(c.output / "clip.mp4")
+        elif defect == "extra":
+            (destination / "extra").write_bytes(b"unlisted")
+        elif defect == "link":
+            media.rename(destination / "other")
+            media.symlink_to(destination / "other")
+        else:
+            manifest.write_text(manifest.read_text().replace('"fence": 1', '"fence": 3'))
+            result["manifest_sha256"] = sha256_file(manifest)
+        return result
+
+    monkeypatch.setattr(c.provider, "fetch", corrupt)
+    with pytest.raises((MachineRunError, ResultManifestError)):
+        c.run()
+    assert not list(c.output.iterdir()) and list(c.job.scratch.iterdir()) == [c.output]
+
+
+def test_retained_cleanup_failure_keeps_original_error_and_reports_both(tmp_path):
+    primary = RuntimeError("failed fetch")
+    cleanup = ValueError("release failed")
+    machine, facts = RentedDirMachine(), []
+
+    def fail_fetch(run, destination):
+        raise primary
+
+    def fail_release(lease, warm):
+        assert not warm
+        raise cleanup
+
+    machine.fetch, machine.release = fail_fetch, fail_release
+    with pytest.raises(RuntimeError, match="failed fetch") as caught:
+        run_on_machine(machine, _job(tmp_path), destination=tmp_path / "outputs",
+                       cancelled=lambda: False, sleep=lambda _: None, on_failure=facts.append)
+    assert caught.value is primary and caught.value.__cause__ is cleanup
+    assert len(facts) == 1 and facts[0]["failure"] is primary and facts[0]["stage"] == "fetch"
+    assert facts[0]["release_failed"] and facts[0]["release_error"] is cleanup
+
+
+def test_host_binds_admitted_job_to_owner_and_replays_without_second_lookup(durable_call, monkeypatch):
+    import json
+
+    from vibecomfy.workflow import VibeWorkflow, WorkflowSource
+    from vibecomfy.workflow_bundle import emit_bundle
+
+    from astrid.core.execution import build_commitment, generic_host
+    from astrid.core.execution.guards import ExecutionGuardPolicy
+    from astrid.core.foundation.hash import sha256_file
+
+    c = durable_call
+    monkeypatch.setattr(machine_run, "resolve_machine", lambda *_: pytest.fail("unscoped machine lookup"))
+    host = SimpleNamespace(pack_roots=(c.entry.contribution.path.parents[2],),
+                           _run_machine_job_in_scope=generic_host.GenericPackHost._run_machine_job_in_scope)
+    root = c.job.scratch
+    source = root / "inputs"
+    source.mkdir()
+    graph = VibeWorkflow("machine-proof", WorkflowSource("machine-proof"))
+    graph.add_node("SaveImage", _id="1", uid="sink", filename_prefix="proof")
+    emit_bundle(graph, source / "workflow.py", {"operation": "authored"})
+    (source / "source.json").write_text(json.dumps({"nodes": [], "links": []}))
+    baseline = ExecutionGuardPolicy().immutable_input_baseline(source)
+    proposal = {"version": 1, "namespace": "fixture.build.v1", "digest": "sha256:" + "d" * 64,
+                "output_roles": ["vibecomfy_run:0"]}
+    build = build_commitment.retain_context({"build_commitment": proposal}, task_id="t", attempt_id="a")
+    inputs = build_commitment._prepare_build_execution(build, {
+        "python": str(source / "workflow.py"), "source": str(source / "source.json"),
+        "companion": str(source / "workflow.vibe.json"), "workflow_inputs": '{"seed": 42}'})
+    metadata = {"model": "workflow", "mode": "t2i", "code_approvals": [], "align": "check"}
+    task = {"project_id": "project", "generation_intent": {"metadata": metadata}}
+
+    def execute():
+        terminal = {"machine_input_baseline": baseline}
+        generic_host.GenericPackHost._run_machine_job_in_scope(
+            host, SimpleNamespace(id="vibecomfy.run"), task, c.job.policy, (c.owner, c.entry),
+            inputs, root=root, output_root=c.output, cancelled=lambda: False, cancel_signal=None,
+            task_id="t", attempt_id="a", fence=7, terminal=terminal)
+        assert "machine_finalizer" not in terminal
+        return terminal["machine"]
+
+    result = execute()
+    job = c.provider.job
+    assert (job.attempt.account_id, job.attempt.project_id, job.attempt.fence) == ("account", "project", 7)
+    body = job.worker_document()
+    assert body["idempotency_key"] == job.attempt.idempotency_key
+    assert body["bindings"] == {"seed": 42} and body["align"] == "check"
+    assert body["execution"]["build_execution_context"] == build.for_role("vibecomfy_run:0")
+    assert body["admission"]["requirements"]["engine"] == "comfyui"
+    assert body["admission"]["input_identity"]["python"] == sha256_file(source / "workflow.py")
+    assert result["id"] == "call-1" and result["files"] == ["clip.mp4", "manifest.json"]
+    assert execute() == result
+    assert len([e for e in c.events if e[0] == "submit"]) == 1
+    assert c.events.count(("fetch", "call-1")) == 1
+    metadata["align"] = "trust"
+    with pytest.raises(MachineRunError, match="mismatch"):
+        execute()
+    metadata["align"] = "check"
+    (source / "workflow.py").write_text("changed")
+    with pytest.raises(MachineRunError, match="admitted digest"):
+        execute()
+    assert len([e for e in c.events if e[0] == "submit"]) == 1
+
+
+@pytest.mark.parametrize("refusal", ["paid", "account", "changed_account"])
+def test_host_refuses_unsupported_authority_before_transfer(durable_call, refusal, monkeypatch):
+    from astrid.core.execution import generic_host
+
+    c = durable_call
+    if refusal == "paid":
+        selected = replace(c.entry, paid=True)
+    else:
+        selected = c.entry
+        if refusal == "account":
+            del c.owner.provider_account_ref
+        else:
+            def change(**kwargs):
+                c.owner.provider_account_ref = "other"
+                return c.owner
+
+            monkeypatch.setattr(c.owner, "get", change)
+    policy = dict(c.job.policy, provider_account_ref="forged", consent=["paid"], approval="invented")
+    with pytest.raises(generic_host.HostError, match="approved paid|provider account"):
+        generic_host.GenericPackHost._run_machine_job_in_scope(
+            SimpleNamespace(), SimpleNamespace(id="vibecomfy.run"), {}, policy, (c.owner, selected), {},
+            root=c.job.scratch, output_root=c.output, cancelled=lambda: False, cancel_signal=None,
+            task_id="t", attempt_id="a", fence=7, terminal={})
+    assert c.events == [("binding",)] and not c.state.exists()
+
+
+def test_unique_intent_precedes_transport_and_blocks_competing_submission(durable_call, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    c = durable_call
+    started, finish = threading.Event(), threading.Event()
+    submit = c.provider.submit
+
+    def transport(job, *, cancelled):
+        started.set()
+        assert finish.wait(10)
+        return submit(job, cancelled=cancelled)
+
+    monkeypatch.setattr(c.provider, "submit", transport)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        winner = pool.submit(c.run)
+        try:
+            assert started.wait(10)
+            assert c.journal().call_id(c.job.attempt) is None
+            with pytest.raises(MachineRunError, match="submission uncertain"):
+                c.run()
+        finally:
+            finish.set()
+        assert winner.result(timeout=10)["files"]["clip.mp4"] == str(c.output / "clip.mp4")
+    assert len([e for e in c.events if e[0] == "submit"]) == 1
+
+
+def test_machine_destination_cannot_redirect_transfer_or_receipt(durable_call, tmp_path):
+    c = durable_call
+    c.output.rmdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    c.output.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(MachineRunError, match="exact attempt output"):
+        c.run()
+    assert c.events == [("binding",)] and not list(outside.iterdir())
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_admitted_retained_job_checks_the_same_manifest_before_warm_release(machines, tmp_path, corrupt):
+    from astrid.core._shared.result_manifest import ResultManifestError
+
+    provider = _Retained()
+    collector = _DurableCall()
+
+    def fetch(run, destination):
+        collector.job = run["job"]
+        result = collector.fetch("retained", destination)
+        if corrupt:
+            (destination / "clip.mp4").write_bytes(b"tampered")
+        return result
+
+    provider.fetch = fetch
+    machine = _bind_retained(machine_run.resolve_machine("test", machines(
+        test=(2, provider, "lifecycle: retained\npaid: false"))))
+    job = replace(_job(tmp_path), attempt=_attempt())
+    output = tmp_path / "outputs"
+
+    def run():
+        return run_on_machine(machine, job, destination=output, cancelled=lambda: False, sleep=lambda _: None)
+
+    if corrupt:
+        with pytest.raises(ResultManifestError):
+            run()
+        assert not output.exists()
+    else:
+        assert run()["files"]["clip.mp4"] == str(output / "clip.mp4")
+        assert (output / "clip.mp4").read_bytes() == b"offline"
+    assert provider.released == [not corrupt]

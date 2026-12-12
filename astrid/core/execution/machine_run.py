@@ -215,15 +215,23 @@ def resolve_machine(kind: str, registry: Any | None = None, *,
 def run_on_machine(machine: Any, job: MachineJob, *, destination: Path,
                    cancelled: Callable[[], bool], poll_seconds: float = 5.0,
                    sleep: Callable[[float], None] = time.sleep,
+                   journal: MachineAttemptJournal | None = None,
                    on_claim: Callable[[Any], None] | None = None,
                    on_failure: Callable[[Mapping[str, Any]], None] | None = None) -> Mapping[str, Any]:
-    """Claim, start, poll, fetch into ``destination``, then settle or release.
+    """Run a retained lease or a journaled per-call job and settle once.
 
     ``on_claim(lease)`` records which machine runs the job as soon as it is claimed.
     ``on_failure(facts)`` runs once after release on any failure (the claim included)
     with ``failure``, ``stage``, ``lease`` and ``run`` (None if it never existed).
     It can never change or mask the job's own error.
     """
+    if getattr(machine, "lifecycle", None) == "per_call":
+        from .machine_attempts import run_per_call
+
+        return run_per_call(machine, job, journal=journal, destination=destination,
+                            cancelled=cancelled, poll_seconds=poll_seconds, sleep=sleep,
+                            on_claim=on_claim, on_failure=on_failure)
+
     # Existing machine kinds keep their original claim contract. A machine
     # with a capacity wait can opt into the same host cancellation callback.
     claim_parameters = inspect.signature(machine.claim).parameters
@@ -265,15 +273,20 @@ def run_on_machine(machine: Any, job: MachineJob, *, destination: Path,
             sleep(delay)
             delay = min(delay * 1.5, poll_seconds)
         stage = "fetch"
-        fetched = machine.fetch(run, destination)
+        if getattr(machine, "lifecycle", None) == "retained" and job.attempt is not None:
+            from .machine_attempts import fetch_retained
+
+            fetched = fetch_retained(machine, run, job, destination, cancelled)
+        else:
+            fetched = machine.fetch(run, destination)
         success = True
         return fetched
     except BaseException as exc:
         failure = exc
         raise
     finally:
-        release_parameters = inspect.signature(machine.release).parameters
         try:
+            release_parameters = inspect.signature(machine.release).parameters
             if "failure" in release_parameters:
                 details = {"failure": failure}
                 if "stage" in release_parameters:
@@ -285,20 +298,24 @@ def run_on_machine(machine: Any, job: MachineJob, *, destination: Path,
             # A job that passed but could not be released is a release-stage failure.
             if failure is None:
                 _report_failure(on_failure, release_error, "release", lease, run)
-            else:
-                _report_failure(on_failure, failure, stage, lease, run, release_failed=True)
-            raise
+                raise
+            _report_failure(on_failure, failure, stage, lease, run, release_failed=True,
+                            release_error=release_error)
+            failure.add_note(f"machine release also failed ({type(release_error).__name__})")
+            raise failure from release_error
         if failure is not None:
             _report_failure(on_failure, failure, stage, lease, run)
 
 
 def _report_failure(on_failure: Callable[[Mapping[str, Any]], None] | None, failure: BaseException, stage: str,
-                    lease: Any, run: Any, *, release_failed: bool = False) -> None:
+                    lease: Any, run: Any, *, release_failed: bool = False,
+                    release_error: BaseException | None = None) -> None:
     if on_failure is None:
         return
     try:
         on_failure({"failure": failure, "stage": stage, "lease": lease, "run": run,
-                    "release_failed": release_failed})
+                    "release_failed": release_failed,
+                    **({"release_error": release_error} if release_error is not None else {})})
     except Exception as exc:  # noqa: BLE001 - failure reporting must not mask the job error
         import sys
         print(f"failure receipt not written ({type(exc).__name__})", file=sys.stderr)

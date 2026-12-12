@@ -7297,43 +7297,26 @@ class GenericPackHost:
 
     def _run_machine_job_in_scope(self, record, task_data, policy, target_context, inputs, *, root, output_root,
                                   cancelled, cancel_signal, task_id, attempt_id, fence, terminal):
-        """Run the admitted generation on a ``generation.machine`` and land its outputs here.
-
-        claim -> start -> poll (the remote progress file is copied into this
-        attempt's, which the heartbeat already sends) -> fetch into
-        ``outputs`` -> release, warm only on success. Harvest is unchanged.
-        """
+        """Bind the driver selected alongside its owner. Harvest remains host-owned."""
         from types import SimpleNamespace
 
         from astrid.core.execution import phase_timing
-        from astrid.core.execution.machine_run import (
-            WORKFLOW_FILE_ENTRY,
-            MachineJob,
-            resolve_machine,
-            run_on_machine,
-        )
+        from astrid.core.execution.machine_attempts import SQLiteMachineAttemptJournal, admit_job
+        from astrid.core.execution.machine_run import WORKFLOW_FILE_ENTRY, MachineJob, run_on_machine
+        from astrid.core.foundation.paths import REPO_ROOT
 
         if record.id != "vibecomfy.run":
             raise HostError("only generation runs on a rented machine")
+        owner, selected = target_context
+        if selected.paid:
+            # A manifest declaration and code approval grant no spending authority.
+            raise HostError("machine requires approved paid execution before submission")
         metadata = (_task_generation_intent(task_data) or {}).get("metadata") or {}
         entry = metadata.get("model") if isinstance(metadata.get("model"), str) and metadata.get("model") else None
         if entry == WORKFLOW_FILE_ENTRY:
-            # A workflow-file job (describe_workflow's id): no named entry, its bundle ships in the job.
             entry = None
-        # Timing, the local failure receipt and claimed-job attachment are RunPod's; other
-        # machine kinds behave as before.
-        is_runpod = policy.get("kind") == "runpod"
-        provider = target_context.get(kind=policy.get("kind"), engine=policy.get("engine"),
-                                      preferences=policy.get("preferences"), **(
-                                          {"job": True} if is_runpod else {}))
-        machine = resolve_machine(policy["kind"]).for_host(
-            provider, begin=lambda lease: target_context.begin(lease, cancel_signal),
-            done=target_context.done)
-        defer_cleanup = getattr(machine, "defer_cleanup", None)
-        if callable(defer_cleanup):
-            # Internal attempt state only: the finalizer never enters the result.
-            defer_cleanup(lambda finalize: terminal.update(machine_finalizer=finalize))
-        timing = phase_timing.PhaseTiming() if is_runpod else None
+        legacy = selected.lifecycle is None
+        timing = phase_timing.PhaseTiming() if legacy and policy.get("kind") == "runpod" else None
         job = MachineJob(
             entry=entry, mode=metadata.get("mode"), policy=policy,
             inputs={name: value for name, value in inputs.items() if value is not None},
@@ -7341,9 +7324,44 @@ class GenericPackHost:
             scratch=root, progress_path=root / ".astrid-progress.json",
             align=_machine_align_mode(task_data), timing=timing, code_approvals=metadata.get("code_approvals", []),
         )
-        def claimed(lease):
-            # Which machine runs this attempt, recorded as soon as it is claimed (failures keep it too).
-            terminal["machine"] = dict(machine.describe(lease))
+        # A provider account is an opaque reference fixed by the admitted
+        # binding, never a selector from policy, preferences or workflow data.
+        if not legacy:
+            account = getattr(owner, "provider_account_ref", None)
+            if not isinstance(account, str) or not account.strip():
+                raise HostError("machine binding has no admitted provider account")
+        provider = owner.get(kind=policy["kind"], engine=policy.get("engine"),
+                             preferences=policy.get("preferences"), job=True)
+        if not legacy and (owner.provider_account_ref != account
+                           or getattr(provider, "provider_account_ref", account) != account):
+            raise HostError("machine binding changed its admitted provider account")
+        baseline = terminal.pop("machine_input_baseline", None)
+        if not legacy or (baseline is not None and task_data.get("project_id")):
+            if legacy:
+                account = provider.lease_owner.selection.preferences.provider_account_ref
+            contribution = selected.contribution
+            binding = (str(contribution.path.parents[2]), contribution.ref, policy.get("pack_digest"))
+            job = admit_job(job, account_id=account, project_id=task_data.get("project_id"),
+                            binding=binding, fence=fence, baseline=baseline or {},
+                            requirements=metadata.get("requirements"))
+        journal = None
+        if selected.lifecycle == "per_call":
+            journal = SQLiteMachineAttemptJournal(job.require_attempt(),
+                excluded_roots=(root, REPO_ROOT, *self.pack_roots))
+            machine = selected.for_host(provider, attempt=job.attempt)
+        else:
+            machine = selected.for_host(provider, begin=lambda lease: owner.begin(lease, cancel_signal),
+                                        done=owner.done)
+            defer_cleanup = getattr(machine, "defer_cleanup", None)
+            if callable(defer_cleanup):
+                # The host publishes the terminal result before the sole reset.
+                defer_cleanup(lambda finalize: terminal.update(machine_finalizer=finalize))
+
+        def claimed(handle):
+            description = dict(machine.describe(handle))
+            if selected.lifecycle == "per_call" and description.get("id") != handle:
+                raise HostError("machine description differs from the admitted call")
+            terminal["machine"] = description
 
         # The registered machine owns its optional failure receipt.
         recorder = getattr(machine, "failure_recorder", None)
@@ -7352,7 +7370,7 @@ class GenericPackHost:
         try:
             fetched = run_on_machine(machine, job, destination=output_root, cancelled=cancelled,
                                      poll_seconds=float(filesystem.environ.get("ASTRID_MACHINE_POLL_SECONDS") or 5.0),
-                                     on_claim=claimed, on_failure=failed)
+                                     on_claim=claimed, on_failure=failed, journal=journal)
         finally:
             # Deferred cleanup may still hold the lease active at publication.
             phase_timing.attach(terminal.get("machine"), timing)
@@ -13125,8 +13143,11 @@ class GenericPackHost:
                         idle_seconds(DEFAULT_IDLE_SECONDS, requested=policy["idle_timeout_s"])
                     local_device = policy["device"]
                     target_context = None
-                else:
+                elif target_operation:
                     target_context = self._host_target_bindings(policy.get("kind"))
+                else:
+                    target_context = self._host_target_bindings(
+                        policy.get("kind"), policy=policy, with_machine=True)
                 if target_operation:
                     include_quote = inputs.get("include_quote", False)
                     if type(include_quote) is not bool:
@@ -13443,6 +13464,9 @@ class GenericPackHost:
                     if isinstance(effective_output_root, (str, Path)):
                         output_root = Path(effective_output_root).expanduser().resolve()
                 elif machine_policy is not None:
+                    if "build_execution_context" in inputs and build_context is None:
+                        raise HostError("machine build requires an admitted commitment")
+                    _terminal["machine_input_baseline"] = immutable_input_baseline
                     result = self._run_machine_job(
                         record, task_data, machine_policy, target_context, inputs, root=root,
                         output_root=output_root, cancelled=cancelled, cancel_signal=cancel_signal,

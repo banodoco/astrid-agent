@@ -55,8 +55,8 @@ def deferred_case(machine_case, host_case, tmp_path, monkeypatch):
     monkeypatch.setattr(c.pod, "_generate", generate)
     poll = c.pod.job_poll
     monkeypatch.setattr(c.pod, "job_poll", lambda job_id: {**poll(job_id), "pid": 12345})
-    monkeypatch.setattr(machine_run, "resolve_machine",
-                        lambda _kind: SimpleNamespace(for_host=lambda *a, **k: c.machine))
+    selected = SimpleNamespace(lifecycle=None, paid=None, for_host=lambda *a, **k: c.machine)
+    monkeypatch.setattr(machine_run, "resolve_machine", lambda *_: pytest.fail("second machine lookup"))
     monkeypatch.setattr(failure_receipt, "failures_root", lambda: tmp_path / "failures")
     monkeypatch.setenv("ASTRID_MACHINE_POLL_SECONDS", "0")
     context = SimpleNamespace(get=lambda **k: c.adapter, begin=lambda *a: None, done=lambda *a: None)
@@ -73,7 +73,7 @@ def deferred_case(machine_case, host_case, tmp_path, monkeypatch):
         return host.host._run_machine_job(
             SimpleNamespace(id="vibecomfy.run"),
             {"generation_intent": {"metadata": {"model": "cpu-image", "mode": "t2i"}}},
-            job.policy, context, dict(job.inputs),
+            job.policy, (context, selected), dict(job.inputs),
             root=host.root, output_root=output_root, cancelled=kwargs["cancelled"],
             cancel_signal=None, task_id="task-result", attempt_id="attempt-result", fence=3,
             terminal=attempt["state"],
@@ -341,3 +341,67 @@ def test_failed_finalizer_registration_does_not_strand_lease(machine_case):
     assert c.read()["state"] == "cleanup_complete"
     assert c.read()["lease"]["ended"] == "settlement_unverified"
     assert c.deletes == ["pod-1"] and len(c.pod.resets) == 1
+
+
+def test_release_race_reserves_verification_and_deferred_reset_once(machine_case, monkeypatch):
+    c = machine_case
+    _claim_machine(c)
+    job = c.job()
+    entered, finish = threading.Event(), threading.Event()
+    pending, leases = [], []
+    c.machine.defer_cleanup(pending.append)
+    release = c.machine._release_impl
+
+    def verifying(lease, *args, **kwargs):
+        leases.append(lease)
+        entered.set()
+        assert finish.wait(20)
+        return release(lease, *args, **kwargs)
+
+    monkeypatch.setattr(c.machine, "_release_impl", verifying)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(run_on_machine, c.machine, job,
+                              destination=job.scratch / "outputs", cancelled=lambda: False)
+        try:
+            assert entered.wait(20)
+            c.machine.release(leases[0], False, failure=rm.MachineError("late cancellation"))
+            assert len(leases) == 1 and not pending
+        finally:
+            finish.set()
+        running.result(timeout=20)
+    assert len(pending) == 1 and c.read()["lease"]["state"] == "active"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(pending[0], [True, True]))
+    assert [reset["ok"] for reset in c.pod.resets] == [True, True]
+    assert c.read()["lease"]["state"] == "idle" and c.deletes == []
+    assert [kind for kind, _ in c.active] == ["begin", "done"]
+
+
+def test_claimed_legacy_machine_carries_host_identity_before_deferred_reset(machine_case, monkeypatch):
+    from astrid.core.execution.guards import ExecutionGuardPolicy
+
+    c = machine_case
+    _claim_machine(c)
+    monkeypatch.setenv("ASTRID_MACHINE_POLL_SECONDS", "0")
+    job = c.job()
+    selected = machine_run.resolve_machine("runpod")
+    owner = SimpleNamespace(get=lambda **kwargs: c.adapter, begin=lambda *args: None, done=lambda *args: None)
+    canonical = job.scratch.parent / "canonical"
+    terminal = {"machine_input_baseline": ExecutionGuardPolicy().immutable_input_baseline(canonical)}
+    task = {"project_id": "project", "generation_intent": {"metadata": {
+        "model": job.entry, "mode": job.mode, "align": "check", "code_approvals": []}}}
+    generic_host.GenericPackHost._run_machine_job_in_scope(
+        SimpleNamespace(), SimpleNamespace(id="vibecomfy.run"), task, job.policy, (owner, selected),
+        job.inputs, root=job.scratch, output_root=job.scratch / "outputs", cancelled=lambda: False,
+        cancel_signal=None, task_id=job.task_id, attempt_id=job.attempt_id, fence=4, terminal=terminal)
+    try:
+        body = json.loads((job.scratch / "machine" / rm.JOB_NAME).read_text())
+        assert body["admission"]["fence"] == 4 and body["admission"]["placement_class"] == "runpod"
+        assert body["admission"]["requirements"]["engine"] == "comfyui"
+        assert body["align"] == "check" and body["attempt_identity"] == job.attempt_id
+        assert body["admission"]["input_identity"]["python"] == hashlib.sha256(
+            (canonical / "workflow.py").read_bytes()).hexdigest()
+        assert c.read()["lease"]["state"] == "active"
+    finally:
+        terminal["machine_finalizer"](True)
+    assert c.read()["lease"]["state"] == "idle" and c.creates == 1
