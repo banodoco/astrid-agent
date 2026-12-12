@@ -765,6 +765,8 @@ class Timeline(Checkout):
                 if kind != 'audio':
                     # track.create appends at the bottom; media added to it would hide under the shot's picture.
                     self._place_new_shot_track_on_top(shot.shot_id, lane)
+                    # The reorder edits the bundle in memory; record it so the next step's selection check still matches.
+                    self._capture_free_edits()
             verified = {**copy.deepcopy(verified), "object_id": pin["object_id"],
                         "pin": {"media_id": pin["object_id"], "content_digest": pin["object_id"]}}
             media_inputs = [*self._verified_media]
