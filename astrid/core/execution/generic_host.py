@@ -291,20 +291,18 @@ def _remotion_readiness_message(exc: BaseException) -> str:
     return message
 
 
+def _settlement_error(error: object) -> AstridError:
+    """Keep uncertainty even when a chained transport error normally suggests retrying."""
+    from .machine_attempts import SubmissionUncertain
+
+    return error if isinstance(error, SubmissionUncertain) else coerce_astrid_error(error)
+
+
 def _structured_failure_kwargs(error: object) -> dict[str, Any]:
     """Carry coded error metadata through the existing failure boundary."""
-    normalized = coerce_astrid_error(error)
-    if not (normalized.code or normalized.field or normalized.fix):
-        return {}
-    return {
-        "structured_error": {
-            "code": normalized.code,
-            "field": normalized.field,
-            "fix": normalized.fix,
-        }
-    }
-
-
+    normalized = _settlement_error(error)
+    fields = {"code": normalized.code, "field": normalized.field, "fix": normalized.fix}
+    return {"structured_error": fields} if any(fields.values()) else {}
 
 
 class HostLeaseLost(HostError):
@@ -5656,7 +5654,7 @@ class RuntimeProtocolClient:
         if isinstance(error, str):
             payload: dict[str, Any] = {"code": "executor_failed", "message": error, "retryable": bool(retryable)}
         else:
-            normalized = coerce_astrid_error(error)
+            normalized = _settlement_error(error)
             payload = {"code": "executor_failed", "message": normalized.message, "retryable": bool(retryable)}
             payload.update(_structured_failure_kwargs(normalized).get("structured_error", {}))
         if structured_error:
@@ -11304,7 +11302,7 @@ class GenericPackHost:
             error = error.execution_error or error
         if error is not None:
             try:
-                normalized = coerce_astrid_error(error)
+                normalized = _settlement_error(error)
                 error = {"code": normalized.code or "executor_failed", "message": normalized.message,
                          "field": normalized.field, "fix": normalized.fix}
             except BaseException as exc:
@@ -11648,7 +11646,7 @@ class GenericPackHost:
                     or self.client is None or not exact_attempt or exact_fence is None):
                 return
             try:
-                normalized = coerce_astrid_error(error)
+                normalized = _settlement_error(error)
                 message = normalized.message or type(error).__name__
                 structured_error = {"code": normalized.code or "executor_failed",
                                     "field": normalized.field, "fix": normalized.fix}
@@ -12769,7 +12767,7 @@ class GenericPackHost:
             """Harvest and upload verified partial outputs before terminal mutation."""
             upload_started = False
             try:
-                normalized = coerce_astrid_error(error)
+                normalized = _settlement_error(error)
                 error_value = {
                     "code": normalized.code or "executor_failed",
                     "message": normalized.message or type(error).__name__,
