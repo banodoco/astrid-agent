@@ -1,6 +1,6 @@
 """Plan 32 R18-5. Host custody of one admitted generation attempt.
 
-Only digests, the opaque provider call ID and settlement state enter SQLite.
+Only digests, the opaque provider call ID, process evidence and settlement state enter SQLite.
 The database and authority are selected by the host, never by a worker job.
 No transaction spans a provider call, a download or a filesystem publication.
 """
@@ -11,7 +11,7 @@ import os
 import sqlite3
 import stat
 from contextlib import closing, contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Mapping
@@ -71,6 +71,23 @@ def admit_job(job: MachineJob, *, account_id: str, project_id: str, binding: tup
     return admitted
 
 
+@dataclass(frozen=True)
+class _ProcessEvidence:
+    process_id: int
+    returncode: int
+
+    def __post_init__(self):
+        if (type(self.process_id) is not int or not 0 < self.process_id < 2**63
+                or type(self.returncode) is not int or self.returncode != 0):
+            raise MachineRunError("machine publication requires successful process evidence")
+
+    def receipt(self, attempt, call_id, destination_sha256, manifest_sha256):
+        return canonical_json_digest([
+            attempt.idempotency_key, attempt.approval_sha256, attempt.fence,
+            call_id, destination_sha256, manifest_sha256, self.process_id, self.returncode,
+        ])
+
+
 class SQLiteMachineAttemptJournal:
     """A host-issued handle scoped to one owner, request and Runtime fence."""
 
@@ -101,6 +118,12 @@ class SQLiteMachineAttemptJournal:
                 identity TEXT PRIMARY KEY, runtime_attempt TEXT UNIQUE NOT NULL,
                 approval TEXT NOT NULL, fence INTEGER NOT NULL, call_id TEXT,
                 cancellation TEXT, destination TEXT, manifest TEXT, receipt TEXT
+            )""")
+            # R18-6.1. Leave existing attempts intact. An old reservation has
+            # no process witness and cannot acquire one from a later fetch.
+            db.execute("""CREATE TABLE IF NOT EXISTS publication_evidence (
+                identity TEXT PRIMARY KEY, process_id INTEGER NOT NULL,
+                returncode INTEGER NOT NULL, binding TEXT NOT NULL
             )""")
 
     @staticmethod
@@ -200,22 +223,52 @@ class SQLiteMachineAttemptJournal:
             return self._publication(db, attempt, call_id, destination)["manifest"]
 
     def reserve_publication(self, attempt: MachineAttempt, call_id: str,
-                            destination: Path, manifest_sha256: str) -> bool:
+                            destination: Path, manifest_sha256: str, *,
+                            evidence: _ProcessEvidence | None = None) -> bool:
         with self._transaction(attempt) as db:
             row = self._publication(db, attempt, call_id, destination)
+            if evidence is None:
+                raise MachineRunError("machine publication lacks process evidence")
             if row["manifest"] is not None:
                 if row["manifest"] != manifest_sha256:
                     raise MachineRunError("machine publication manifest changed")
+                reserved, _ = self._evidence(db, attempt, row)
+                if reserved != evidence:
+                    raise MachineRunError("machine publication process evidence changed")
                 return False
+            destination_sha256 = canonical_json_digest(str(destination))
+            db.execute("INSERT INTO publication_evidence VALUES(?,?,?,?)",
+                       (attempt.idempotency_key, evidence.process_id, evidence.returncode,
+                        evidence.receipt(attempt, call_id, destination_sha256, manifest_sha256)))
             db.execute("UPDATE attempts SET destination=?,manifest=? WHERE identity=?",
-                       (canonical_json_digest(str(destination)), validate_digest(manifest_sha256),
-                        attempt.idempotency_key))
+                       (destination_sha256, validate_digest(manifest_sha256), attempt.idempotency_key))
             return True
+
+    @staticmethod
+    def _evidence(db, attempt, publication) -> tuple[_ProcessEvidence, str]:
+        row = db.execute("SELECT * FROM publication_evidence WHERE identity=?",
+                         (attempt.idempotency_key,)).fetchone()
+        if row is None:
+            raise MachineRunError("machine publication lacks reserved process evidence")
+        evidence = _ProcessEvidence(row["process_id"], row["returncode"])
+        digest = evidence.receipt(
+            attempt, publication["call_id"], publication["destination"], publication["manifest"])
+        if row["binding"] != digest:
+            raise MachineRunError("machine publication process evidence conflicts with reservation")
+        return evidence, digest
+
+    def process_evidence(self, attempt, call_id, destination, manifest_sha256):
+        with self._transaction(attempt) as db:
+            row = self._publication(db, attempt, call_id, destination)
+            if row["manifest"] != manifest_sha256:
+                raise MachineRunError("machine publication manifest changed")
+            return self._evidence(db, attempt, row)
 
     def commit_publication(self, attempt: MachineAttempt, call_id: str, receipt_sha256: str) -> None:
         with self._transaction(attempt) as db:
             row = self._row(db, attempt, call_id)
-            if row["manifest"] is None or row["receipt"] not in (None, receipt_sha256):
+            _, expected = self._evidence(db, attempt, row)
+            if row["manifest"] is None or expected != receipt_sha256 or row["receipt"] not in (None, receipt_sha256):
                 raise MachineRunError("machine publication receipt conflicts with reservation")
             if row["receipt"] is None:
                 db.execute("UPDATE attempts SET receipt=? WHERE identity=?",
@@ -293,9 +346,10 @@ def fetch_retained(machine, run, job, destination, cancelled):
 
 def _reconcile(journal, attempt, call_id, destination, manifest_sha256):
     files = _verified_files(destination, manifest_sha256, attempt)
-    receipt = canonical_json_digest([attempt.idempotency_key, call_id, str(destination), manifest_sha256])
+    evidence, receipt = journal.process_evidence(attempt, call_id, destination, manifest_sha256)
     journal.commit_publication(attempt, call_id, receipt)
-    return {"files": files, "manifest_sha256": manifest_sha256, "returncode": 0}
+    return {"files": files, "manifest_sha256": manifest_sha256,
+            "process_id": evidence.process_id, "returncode": evidence.returncode}
 
 
 def run_per_call(machine, job, *, journal, destination, cancelled, poll_seconds, sleep, on_claim, on_failure):
@@ -356,7 +410,8 @@ def run_per_call(machine, job, *, journal, destination, cancelled, poll_seconds,
             if manifest is not None:
                 return _reconcile(journal, attempt, call_id, destination, manifest)
             if state == "exited":
-                if status.get("exit_code", 0) != 0:
+                exit_code = status.get("exit_code", 0)
+                if type(exit_code) is not int or exit_code != 0:
                     raise MachineRunError("remote call exited unsuccessfully")
                 break
             if state not in {"queued", "pending", "running", "starting"}:
@@ -370,11 +425,12 @@ def run_per_call(machine, job, *, journal, destination, cancelled, poll_seconds,
             fetched = _fetch_verified(machine, call_id, staging, attempt)
             if fetched.get("id", call_id) != call_id:
                 raise MachineRunError("machine result differs from the successful call")
+            evidence = _ProcessEvidence(fetched.get("process_id"), fetched.get("returncode"))
             manifest = fetched["manifest_sha256"]
             stage = "publish"
             _check_destination(job, destination)
             check_cancel()
-            if journal.reserve_publication(attempt, call_id, destination, manifest):
+            if journal.reserve_publication(attempt, call_id, destination, manifest, evidence=evidence):
                 _install(staging, destination)
             return _reconcile(journal, attempt, call_id, destination, manifest)
     except BaseException as exc:
