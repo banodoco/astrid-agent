@@ -1,447 +1,573 @@
-# Default run per push (testing plan UA.1). The heavy lanes run elsewhere: darwin_native, remotion, chrome and codex_cli
-# in the darwin-native job below; integration and opt_in nightly in .github/workflows/lanes.yml. The lanes with no job
-# (workstation, omp, gpu, app_checkout) are listed by name at the end of every run (tests/lanes.py).
-name: CI
-
+name: H3 ordered Darwin timing pair
 on:
-  push:
-    branches: [main, release-1, "int/**", "release/*/main"]
-  # Plan and fix branches land in release/<N>/main by pull request; their own pushes start nothing. A pull request
-  # runs only the cheap subset: fast checks, unit shard 1 of 8 (and the unit aggregate), and boundary. The heavy jobs
-  # (windows, darwin, release wheels, shards 2-8) carry `if: github.event_name != 'pull_request'` and run on the push.
-  pull_request:
-    branches: ["release/*/main"]
   workflow_dispatch:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/int/r1' && !(startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main')) }}
-
+permissions:
+  contents: read
 env:
   PYTEST_ADDOPTS: -rA
-
 jobs:
-  windows-native-and-installer:
-    if: github.event_name != 'pull_request'
-    runs-on: windows-latest
-    timeout-minutes: 90
-    env:
-      ASTRID_CI_JOB: windows-native-and-installer
-    steps:
-      - uses: actions/checkout@v4
-      - name: Restore pip cache (C-08)
-        id: c08-agent-ci-5
-        uses: actions/cache/restore@v4
-        with:
-          path: "${{ runner.os == 'Windows' && '~/AppData/Local/pip/Cache' || runner.os == 'macOS' && '~/Library/Caches/pip' || '~/.cache/pip' }}"
-          key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('pyproject.toml', 'requirements/*.lock') }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Install package with dev extras
-        run: python -m pip install -e '.[dev]'
-      - name: Install the pinned Runtime and client
-        run: python scripts/ci_install_runtime.py
-      - name: Check native PowerShell cleanup exit codes
-        run: python -m pytest -q tests/test_installer_windows_tasks.py
-      - name: Check Windows pack-host identity and service launcher binding
-        run: python -m pytest -q tests/sdk/test_host_recovery.py tests/test_services.py -k windows
-      - name: Check Remotion admission and captured source handoff
-        run: python -m pytest -q tests/core/rendering/test_remotion_host_regressions.py
-      - name: Check native Windows process and permission behavior
-        run: >-
-          python -m pytest -q
-          tests/core/execution/test_platform_helpers.py::test_windows_scope_job_kills_descendants_after_leader_exit
-          tests/core/execution/test_platform_helpers.py::test_windows_lock_and_owner_permissions_are_native
-          tests/core/execution/test_platform_helpers.py::test_windows_scope_dies_when_owner_process_exits
-          tests/test_generic_host_child_output.py
-          tests/test_host_child_stdin.py
-          tests/test_windows_child_stdin.py -rP
-
-      - name: Save pip cache on main or int branches (C-08)
-        if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/int/') || (startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main'))) && steps.c08-agent-ci-5.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: "${{ runner.os == 'Windows' && '~/AppData/Local/pip/Cache' || runner.os == 'macOS' && '~/Library/Caches/pip' || '~/.cache/pip' }}"
-          key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('pyproject.toml', 'requirements/*.lock') }}
-
-  checks:
-    name: fast checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/astrid-runtime
-      ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
-      ASTRID_TEST_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Read the pinned Runtime commit
-        id: runtime-pin
-        run: echo "commit=$(python -c 'import json; print(json.load(open("runtime.lock.json"))["source_commit"])')" >> "$GITHUB_OUTPUT"
-
-      - name: Check out the Runtime (test fixtures)
-        uses: actions/checkout@v4
-        with:
-          repository: banodoco/astrid-runtime
-          ref: ${{ steps.runtime-pin.outputs.commit }}
-          path: astrid-runtime
-
-      - name: Read the pinned RunPod lifecycle revision
-        id: lifecycle-pin
-        run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json
-          from pathlib import Path
-          source = json.loads(Path("astrid/packs/runpod/pins.json").read_text())["sources"]["lifecycle"]
-          print(f"repository={source['repository'].removeprefix('https://github.com/').removesuffix('.git')}")
-          print(f"revision={source['revision']}")
-          PY
-
-      - name: Check out the pinned RunPod lifecycle (test fixtures)
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ steps.lifecycle-pin.outputs.repository }}
-          ref: ${{ steps.lifecycle-pin.outputs.revision }}
-          path: runpod-lifecycle-checkout
-
-      - name: Restore pip cache (C-08)
-        id: c08-agent-ci-4
-        uses: actions/cache/restore@v4
-        with:
-          path: "${{ runner.os == 'Windows' && '~/AppData/Local/pip/Cache' || runner.os == 'macOS' && '~/Library/Caches/pip' || '~/.cache/pip' }}"
-          key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('pyproject.toml', 'requirements/*.lock') }}
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Install system media tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
-
-      - name: Install package with dev extras
-        run: python -m pip install -e '.[dev]'
-
-      - name: Install the pinned Runtime and client
-        run: python scripts/ci_install_runtime.py
-
-      # The collection gate imports every test module in the same environment the shards use, so it needs the pinned
-      # VibeComfy checkout; without it every module that imports vibecomfy reports a collection error that is only this job.
-      - name: Read the pinned VibeComfy revision
-        id: vibecomfy-pin
-        run: |
-          rev="$(python3 scripts/vibecomfy_pin.py)"
-          if [[ ! "$rev" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "VibeComfy engine recipe must resolve to a full lowercase 40-hex revision" >&2
-            exit 1
-          fi
-          echo "revision=$rev" >> "$GITHUB_OUTPUT"
-
-      - name: Check out VibeComfy at the pinned engine revision
-        uses: actions/checkout@v4
-        with:
-          repository: banodoco/VibeComfy
-          ref: ${{ steps.vibecomfy-pin.outputs.revision }}
-          path: vibecomfy-checkout
-
-      - name: Install VibeComfy
-        run: python -m pip install -e ./vibecomfy-checkout
-
-      # Repo structure is gated in the default lane by a no-new-violations baseline
-      # (tests/reshape/test_compare_baselines.py; scripts/reshape/baselines/structure_astrid.json).
-
-      - name: Ruff baseline gate
-        run: make ruff
-
-      # Mypy checks the project only with the YAML stubs, and with a NumPy whose bundled stubs parse under the configured
-      # Python 3.11 target; unpinned, the latest NumPy stubs make mypy stop before it checks anything.
-      - name: Install mypy stubs and the NumPy that mypy can parse
-        if: ${{ !cancelled() }}
-        run: python -m pip install types-PyYAML 'numpy<2.4'
-
-      - name: Mypy baseline gate
-        if: ${{ !cancelled() }}
-        run: make mypy
-
-      - name: Import cycles gate
-        run: make cycles
-
-      # Root-level TLS tests are outside the PR's single unit shard. Keep the
-      # transport inventory and certificate refusal probes on every PR.
-      - name: Check Agent TLS policy and review regressions
-        if: ${{ !cancelled() }}
-        run: >-
-          python -m pytest -q -rA
-          tests/core/util/test_http_trust.py
-          tests/installer/test_tls_fallback.py
-          tests/test_721_remaining_tls_policy.py
-          tests/test_721_urllib_os_tls_policy.py
-          tests/test_721_tls_review.py
-          tests/test_721_http_policy_guard.py
-          tests/test_astrid_error_contract.py
-          --deselect=tests/test_astrid_error_contract.py::test_to_envelope_omits_code_and_source_type_when_none
-          --junitxml=tls-policy-regressions.xml
-
-      # The corrected error-envelope contract runs independently of the TLS suite.
-      # Execute it separately, even after an earlier failure, with its normal
-      # exit. Together these two steps still run every original case.
-      - name: Check independent error-envelope code-null contract
-        if: ${{ always() }}
-        run: >-
-          python -m pytest -q -rA
-          tests/test_astrid_error_contract.py::test_to_envelope_omits_code_and_source_type_when_none
-          --junitxml=tls-error-contract.xml
-
-      - name: Retain TLS policy regression results
-        if: ${{ always() && hashFiles('tls-policy-regressions.xml') != '' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: tls-policy-regressions
-          path: tls-policy-regressions.xml
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Retain independent error contract result
-        if: ${{ always() && hashFiles('tls-error-contract.xml') != '' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: tls-error-contract
-          path: tls-error-contract.xml
-          if-no-files-found: error
-          retention-days: 30
-
-      # Runs even when an earlier gate failed: a collection error stops every shard, and the ruff, mypy and cycle gates
-      # being red on this branch must not hide it.
-      - name: Collection errors gate
-        if: ${{ !cancelled() }}
-        run: make collection
-
-      - name: Save pip cache on main or int branches (C-08)
-        if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/int/') || (startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main'))) && steps.c08-agent-ci-4.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: "${{ runner.os == 'Windows' && '~/AppData/Local/pip/Cache' || runner.os == 'macOS' && '~/Library/Caches/pip' || '~/.cache/pip' }}"
-          key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('pyproject.toml', 'requirements/*.lock') }}
-
-  unit-shard:
-    name: unit shard ${{ matrix.group }} / 8 (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    # Shard 7 has a ~35-minute tail after ~15 minutes of tests; 60 minutes cancels healthy runs.
-    # Shards 1 and 6 were cancelled at 120 minutes on 05346e9f at 92%; shard 1 then took 2h03 of pytest on 1e94061c.
-    # With the 120 s per-test timeout a hang fails after 2 minutes, so 180 minutes is a wall, not an allowance.
-    timeout-minutes: 180
-    env:
-      # The test run's skip registry (tests/lanes.py) reads this: a lane this job provides fails, not skips, when its dependency is missing.
-      ASTRID_CI_JOB: unit-shard-${{ matrix.os }}
-      ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/astrid-runtime
-      ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
-      ASTRID_TEST_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-        # A pull request runs shard 1 of 8 only; the job name and --splits 8 are unchanged.
-        group: ${{ fromJSON(github.event_name == 'pull_request' && '[1]' || '[1,2,3,4,5,6,7,8]') }}
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      # These release-0 rollback and launcher tests archive a pinned historical
-      # Agent source tree; the default shallow checkout does not contain it.
-      - name: Fetch release-0 Agent archive for installer rollback tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          release0_agent=3204bb00135bec8ee2d2d3fb21eed5abfceca649
-          git fetch --no-tags --depth=1 origin "$release0_agent"
-          test "$(git rev-parse "${release0_agent}^{commit}")" = "$release0_agent"
-          git cat-file -e "${release0_agent}:astrid/installer/core.py"
-          git archive --format=tar "$release0_agent" astrid >/dev/null
-          echo "- Release-0 Agent archive: $release0_agent (tree and archive available)" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Read the pinned Runtime commit
-        id: runtime-pin
-        run: echo "commit=$(python -c 'import json; print(json.load(open("runtime.lock.json"))["source_commit"])')" >> "$GITHUB_OUTPUT"
-
-      - name: Check out the Runtime (test fixtures)
-        uses: actions/checkout@v4
-        with:
-          repository: banodoco/astrid-runtime
-          ref: ${{ steps.runtime-pin.outputs.commit }}
-          path: astrid-runtime
-
-      - name: Read the pinned RunPod lifecycle revision
-        id: lifecycle-pin
-        run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json
-          from pathlib import Path
-          source = json.loads(Path("astrid/packs/runpod/pins.json").read_text())["sources"]["lifecycle"]
-          print(f"repository={source['repository'].removeprefix('https://github.com/').removesuffix('.git')}")
-          print(f"revision={source['revision']}")
-          PY
-
-      - name: Check out the pinned RunPod lifecycle (test fixtures)
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ steps.lifecycle-pin.outputs.repository }}
-          ref: ${{ steps.lifecycle-pin.outputs.revision }}
-          path: runpod-lifecycle-checkout
-
-      - name: Record RunPod lifecycle checkout
-        shell: bash
-        env:
-          LIFECYCLE_REVISION: ${{ steps.lifecycle-pin.outputs.revision }}
-        run: |
-          set -euo pipefail
-          checked_out="$(git -C "$ASTRID_TEST_LIFECYCLE_CHECKOUT" rev-parse HEAD)"
-          test "$checked_out" = "$LIFECYCLE_REVISION"
-          echo "- RunPod lifecycle: $checked_out" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Restore pip cache (C-08)
-        id: c08-agent-ci-3
-        uses: actions/cache/restore@v4
-        with:
-          path: "${{ runner.os == 'Windows' && '~/AppData/Local/pip/Cache' || runner.os == 'macOS' && '~/Library/Caches/pip' || '~/.cache/pip' }}"
-          key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('pyproject.toml', 'requirements/*.lock') }}
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Set up pinned uv
-        uses: astral-sh/setup-uv@v6
-        with:
-          version: "0.11.32"
-
-      # The product's pinned Node (.node-version), the one the installer ships: the tests run the same Node the product does.
-      - name: Set up Node.js from .node-version
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: .node-version
-
-      - name: Install pinned Remotion dependencies
-        run: npm ci --prefix remotion
-
-      - name: Install system media tools and a system font
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-dejavu-core ripgrep
-          rg --version
-        shell: bash
-
-      - name: Install package with dev extras
-        run: python -m pip install -e '.[dev]'
-
-      - name: Install the pinned Runtime and client
-        run: python scripts/ci_install_runtime.py
-
-      - name: Read the pinned VibeComfy revision
-        id: vibecomfy-pin
-        run: |
-          rev="$(python3 scripts/vibecomfy_pin.py)"
-          if [[ ! "$rev" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "VibeComfy engine recipe must resolve to a full lowercase 40-hex revision" >&2
-            exit 1
-          fi
-          echo "revision=$rev" >> "$GITHUB_OUTPUT"
-
-      - name: Check out VibeComfy at the pinned engine revision
-        uses: actions/checkout@v4
-        with:
-          repository: banodoco/VibeComfy
-          ref: ${{ steps.vibecomfy-pin.outputs.revision }}
-          path: vibecomfy-checkout
-
-      - name: Record VibeComfy checkout
-        shell: bash
-        env:
-          VIBECOMFY_REVISION: ${{ steps.vibecomfy-pin.outputs.revision }}
-        run: |
-          set -euo pipefail
-          checked_out="$(git -C "$ASTRID_VIBECOMFY_CHECKOUT" rev-parse HEAD)"
-          test "$checked_out" = "$VIBECOMFY_REVISION"
-          echo "- VibeComfy: $checked_out" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Install VibeComfy
-        run: python -m pip install -e ./vibecomfy-checkout
-
-      - name: Unit tests (default lane shard)
-        # Read the committed baseline for selection; write only this shard's
-        # measured tests so the eight artifacts can be merged without stale entries.
-        env:
-          PYTHONUNBUFFERED: 1
-          ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS: 1
-        run: python -m pytest -v -rA --durations=40 --splits 8 --group ${{ matrix.group }} --durations-path tests/.test_durations --store-durations --clean-durations
-
-      - name: Upload measured test durations
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          retention-days: 3
-          name: test-durations-${{ matrix.group }}-${{ matrix.os }}
-          path: tests/.test_durations
-          include-hidden-files: true
-          if-no-files-found: error
-
-      - name: Save pip cache on main or int branches (C-08)
-        if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/int/') || (startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main'))) && steps.c08-agent-ci-3.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: "${{ runner.os == 'Windows' && '~/AppData/Local/pip/Cache' || runner.os == 'macOS' && '~/Library/Caches/pip' || '~/.cache/pip' }}"
-          key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('pyproject.toml', 'requirements/*.lock') }}
-
-  unit:
-    name: unit
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    needs: [checks, unit-shard]
-    env:
-      CHECKS_RESULT: ${{ needs.checks.result }}
-      SHARDS_RESULT: ${{ needs.unit-shard.result }}
-    steps:
-      - name: Require all unit shards and fast checks to pass
-        run: |
-          if [[ "$CHECKS_RESULT" != success || "$SHARDS_RESULT" != success ]]; then
-            echo "::error::unit requires successful dependencies: fast checks=$CHECKS_RESULT, unit shards=$SHARDS_RESULT"
-            exit 1
-          fi
-          echo "unit passed"
-
-  darwin-native:
-    name: darwin native
-    if: github.event_name != 'pull_request'
+  pair:
+    if: github.ref == 'refs/heads/proof/779/darwin-ordered-36dd3357'
     runs-on: macos-latest
     timeout-minutes: 120
     env:
       ASTRID_CI_JOB: darwin-native
-      # A test in both the integration and a darwin lane starts real Runtime daemons from this checkout (tests/helpers/runtime.py).
-      ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/astrid-runtime
-      ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
     steps:
+      - name: Materialize the external observer and immutable reference values
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/r17"
+          cd "$RUNNER_TEMP/r17"
+          cat > r17_observe.py <<'R17_EOF'
+          """Diagnostic-only pytest plugin, no checkout writes or selection changes."""
+          import ast, hashlib, inspect, json, os, sys, threading, time, types
+          from pathlib import Path
+          import pytest
+          D=Path(__file__).parent
+          SIDE=os.environ.get('R17_SIDE')
+          ORDER='e25a7c144630d7b9c91dd1e77407d442693365f57165780861c27a5f1e264785'
+          AUDIO='tests/packs/test_audio_render.py::AudioRenderTest::test_rendered_mp4_contains_audio_stream'
+          events=[];seen=[];results={};codes=[];selected=[];sequence=0
+          def sample(site,after):
+              global sequence
+              ns=time.monotonic_ns();cpu=time.thread_time_ns();tid=threading.get_ident()
+              f=sys._getframe(1);v=f.f_locals
+              txn=v.get('transaction') or v.get('_transaction')
+              process=v.get('process')
+              deadline=getattr(txn,'deadline',v.get('deadline'))
+              started=getattr(txn,'started',v.get('started'))
+              rnd=v.get('reconciliation_round')
+              err=v.get('error',v.get('exc'))
+              saved=None;caller=None
+              if site==655 or site==658:sequence+=1
+              if site in (2894,2910):
+                  c=f.f_back
+                  if site==2894 and c.f_code.co_name=='check_deadline':c=c.f_back
+                  caller=c.f_lineno
+                  rnd=c.f_locals.get('reconciliation_round')
+                  if site==2910:deadline=v['self'].deadline;started=v['self'].started
+              if site in (3426,3446,3597):
+                  saved=v['self']._uncertain
+                  saved=(id(saved),type(saved).__name__,str(saved)[:200])
+              if site in (663,670):saved=getattr(process,'_astrid_tree_uncertain',None)
+              events.append((ns,cpu,tid,sequence,site,after,caller,started,deadline,rnd,
+                             id(process) if process is not None else None,
+                             (id(err),type(err).__name__,str(err)[:200]) if err is not None else None,saved))
+          def instrument(module,names,before,after):
+              path=Path(module.__file__).resolve()
+              assert path.is_relative_to(Path.cwd())
+              tree=ast.parse(path.read_bytes(),str(path))
+              found=set()
+              class Marker(ast.NodeTransformer):
+                  def generic_visit(self,node):
+                      node=super().generic_visit(node)
+                      if not isinstance(node,ast.stmt):return node
+                      n=node.lineno
+                      if n not in before|after:return node
+                      found.add(n)
+                      value=ast.copy_location(ast.Expr(ast.Call(ast.Name('_r17_sample',ast.Load()),[ast.Constant(n),ast.Constant(n in after)],[])),node)
+                      return [node,value] if n in after else [value,node]
+              new=compile(ast.fix_missing_locations(Marker().visit(tree)),str(path),'exec',dont_inherit=True)
+              assert found==before|after,(found,before|after-found)
+              module._r17_sample=sample
+              for name in names:
+                  obj,code=module,new
+                  for part in name.split('.'):
+                      obj=getattr(obj,part)
+                      code,=[v for v in code.co_consts if isinstance(v,types.CodeType) and v.co_name==part]
+                  func=inspect.unwrap(obj)
+                  assert func.__code__.co_freevars==code.co_freevars==()
+                  assert func.__code__.co_argcount==code.co_argcount
+                  assert func.__code__.co_varnames==code.co_varnames
+                  codes.append((func,func.__code__))
+                  func.__code__=code
+          def install(pg,cb):
+              instrument(pg,['observe_tree','_observe_tree'],{658,663,676,677,730,731,740},{670})
+              instrument(cb,['_check_reconciliation_deadline','_ObservationTransaction.check_deadline','ProcessCustody._observation_guard','ProcessCustody.observe_census'],
+                {2894,3422,3424,3442,3444,3488,3489,3523,3524,3525,3546,3548,3551,3555,3576,3582,3583,3589,3591,3594},{2910,3426,3446,3597})
+          def pytest_configure(config):
+              if os.environ.get('PYTEST_PLUGINS')=='r17_observe':os.environ.pop('PYTEST_PLUGINS')
+              os.environ.pop('PYTHONPATH',None)
+              sys.path[:]=[p for p in sys.path if p!=str(D)]
+          @pytest.hookimpl(wrapper=True,tryfirst=True)
+          def pytest_collection_modifyitems(config,items):
+              size=len(items)
+              result=yield
+              selected.extend(i.nodeid for i in items)
+              digest=hashlib.sha256('\n'.join(selected).encode()).hexdigest()
+              print('R17_ORDER',size,len(items),digest,flush=True)
+              if size!={'release':37386,'candidate':37387}[SIDE] or len(items)!=62 or digest!=ORDER or selected[52]!=AUDIO:
+                  raise pytest.UsageError('collection or ordered membership drift')
+              return result
+          @pytest.hookimpl(wrapper=True,tryfirst=True)
+          def pytest_runtest_protocol(item,nextitem):
+              seen.append(item.nodeid)
+              assert seen==selected[:len(seen)]
+              active=item.nodeid==AUDIO
+              if active:
+                  from astrid.core.execution import process_group as pg,custody_broker as cb
+                  install(pg,cb)
+              try:return (yield)
+              finally:
+                  if active:
+                      for func,original in reversed(codes):func.__code__=original
+                      del pg._r17_sample,cb._r17_sample
+                      path=D/(SIDE+'.trace.json')
+                      path.write_text(json.dumps({'test':item.nodeid,'events':events},separators=(',',':')))
+                      print('R17_OBS',len(events),hashlib.sha256(path.read_bytes()).hexdigest(),flush=True)
+                      if not events:pytest.exit('trace absent',returncode=3)
+          def pytest_runtest_logreport(report):
+              if report.when=='call' or report.failed or report.skipped:
+                  results[report.nodeid]=report.outcome
+                  if report.skipped or report.failed and report.nodeid not in ALLOWED:
+                      print('R17_STOP',report.nodeid,report.outcome,flush=True)
+                      pytest.exit('new unrelated failure or missing result',returncode=3)
+          def pytest_sessionfinish(session,exitstatus):
+              (D/(SIDE+'.results.json')).write_text(json.dumps([seen,results,int(exitstatus)]))
+
+          ALLOWED=['tests/integrations/test_managed_media_saved_visualize.py::test_saved_revision_with_managed_media_visualizes_a_frame', 'tests/integrations/test_r14_builtin_transitions.py::test_new_builtin_transition_choices_commit_and_visualize', 'tests/packs/rendering/test_remotion_render_contract.py::RemotionTypecheckSmokeTest::test_remotion_typecheck_when_dependencies_present', 'tests/packs/rendering/test_remotion_render_contract.py::test_real_cli_config_loader_captures_root_and_streaming_gate[0-None]', 'tests/packs/rendering/test_remotion_render_contract.py::test_real_cli_config_loader_captures_root_and_streaming_gate[1-0]', 'tests/packs/rendering/test_remotion_render_contract.py::test_real_cli_config_loader_captures_root_and_streaming_gate[1-4294967296]', 'tests/packs/rendering/test_remotion_render_contract.py::test_real_cli_config_loader_captures_root_and_streaming_gate[1-None]', 'tests/packs/rendering/test_timeline_visualize_motion_views.py::test_a_real_v6_push_comes_from_the_element', 'tests/packs/rendering/test_timeline_visualize_motion_views.py::test_the_fallback_mirror_still_matches_the_element_on_v6_pushes', 'tests/packs/test_audio_render.py::AudioRenderTest::test_rendered_mp4_contains_audio_stream', 'tests/stage1/test_runtime_lifecycle_reproducer.py::test_pinned_launcher_recovers_disposable_partial_state[interrupted]', 'tests/stage1/test_runtime_lifecycle_reproducer.py::test_pinned_launcher_recovers_disposable_partial_state[stale]', 'tests/test_provider_route_grant.py::test_provider_route_grant_reads_runtime_nested_task_inputs', 'tests/test_provider_route_grant.py::test_provider_run_requires_explicit_grant']
+          R17_EOF
+          cat > validate.py <<'R17_EOF'
+          import os,json,sys,hashlib,time,collections
+          from pathlib import Path
+          p=Path(__file__).parent
+          side=sys.argv[1]
+          seen,results,status=json.loads((p/(side+'.results.json')).read_text())
+          assert int(sys.argv[2])==status in [0,1]
+          assert seen==json.loads((p/'order.json').read_text()) and set(seen)==set(results)
+          allowed=set(json.loads((p/'allowed.json').read_text()))
+          bad={n for n,s in results.items() if s!='passed'}
+          assert bad<=allowed and all(v in ('passed','failed') for v in results.values())
+          assert status==int(bool(bad))
+          trace=json.loads((p/(side+'.trace.json')).read_text())
+          events=trace['events']
+          assert trace['test']==seen[52] and events
+          counts=collections.Counter(e[4] for e in events)
+          for code in (658,676,677,3442,3422,3488,3489,3551,2910):assert counts[code],code
+          print(side,'siteCounts',counts,'test',seen[52],'ordered results',json.dumps(results),flush=True)
+          # Preserve all events in the artifact, and a compact human-readable timing stream for a failing transaction.
+          if seen[52] in bad:
+           assert all(counts[s] for s in (2894,670,663)), 'incomplete first-error trace'
+           origin=next(i for i,e in enumerate(events) if e[4]==2894)
+           ex=events[origin]
+           start,deadline=ex[7:9]
+           assert ex[6] is not None and start is not None and deadline is not None
+           seq=ex[3]
+           stores=[e for e in events[origin:] if e[4] in (3426,3597,3446) and e[12] and 'candidate reconciliation budget' in e[12][2]]
+           assert stores
+           save=next(e for e in events[origin:] if e[4]==670 and e[12]==stores[0][12][2])
+           rethrow=next(e for e in events if e[4]==663 and e[10]==save[10] and e[12]==save[12] and e[0]>save[0])
+           print('LINK',ex,stores,save,rethrow)
+           group=[e for e in events if e[7]==start and e[8]==deadline and e[2]==ex[2]]
+           assert group and any(e[4]==3442 for e in group)
+           print('prior successful check',next((e for e in reversed(group) if e[4]==2910 and e[0]<ex[0]),None))
+           for a,z in zip(group,group[1:]):
+            print('R17_DELTA',a[4],z[4],z[9],z[0]-a[0],z[1]-a[1])
+          else:print('NO REPRODUCTION on this side is inconclusive')
+          R17_EOF
+          cat > envcheck.py <<'R17_EOF'
+          import hashlib,sys,os,json,subprocess as sp,platform,importlib.metadata as md
+          from pathlib import Path
+          D=Path(__file__).parent
+          side=sys.argv[1]
+          def cmd(*args):return sp.check_output(args,text=True).strip()
+          def git(*args):return cmd('git',*args)
+          def sha(f):return hashlib.sha256(Path(f).read_bytes()).hexdigest()
+          info=json.loads((D/'pins.json').read_text())[int(side=='candidate')]
+          assert git('rev-parse','HEAD')==info['commit']
+          assert git('rev-parse','HEAD^{tree}')==info['tree']
+          assert not git('status','--porcelain','--untracked-files=no')
+          for f,h in info['blobs'].items():assert git('hash-object',f)==h,(f,h)
+          assert git('-C','astrid-runtime','rev-parse','HEAD')=='35a1cda7701f0b58f0bc012efaac2e80ffb4577b'
+          assert git('-C','vibecomfy-checkout','rev-parse','HEAD')=='9d176376d809e08d4208d1521c205dc69696c92f'
+          for repo in ('astrid-runtime','vibecomfy-checkout'):
+           assert not git('-C',repo,'status','--porcelain','--untracked-files=no')
+          for k in (D/'versions.txt').read_text().splitlines():
+           n,v=k.rsplit('-',1)
+           assert md.version(n)==v,(n,md.version(n),v)
+          assert md.version('fastapi')=='0.168.0'
+          assert platform.python_version()=='3.11.9'
+          assert cmd('sw_vers','-buildVersion')=='25G342' and platform.machine()=='arm64'
+          assert os.environ['ImageVersion']=='20261207.0551.1'
+          assert cmd('node','-v')=='v20.19.4' and cmd('npm','-v')=='10.8.2'
+          assert cmd('ffmpeg','-version').split()[2]=='9.1'
+          assert cmd('codex','--version').endswith('0.163.0')
+          chrome=list(Path('remotion/node_modules/.remotion').rglob('chrome-headless-shell'))
+          chrome=[x for x in chrome if x.is_file() and os.access(x,os.X_OK)]
+          assert len(chrome)==1,chrome
+          version=cmd(str(chrome[0]),'--version')
+          assert '149.0.7790.0' in version,version
+          versions=sorted((d.name,d.version) for d in md.distributions())
+          record=dict(image=os.environ['ImageVersion'],os=cmd('sw_vers'),machine=platform.machine(),versions=versions,chrome=version,
+           node=cmd('node','-v'),npm=cmd('npm','-v'),ffmpeg=cmd('ffmpeg','-version').splitlines()[0],
+           codex=cmd('codex','--version'),hashes={x:sha(cmd('which',x)) for x in ['node','ffmpeg','python','ffprobe']},
+           browser_sha256=sha(chrome[0]),observer_sha256=sha(D/'r17_observe.py'))
+          encoded=json.dumps(record,sort_keys=True)
+          print('R17_INPUT',side,info,encoded,flush=True)
+          if side=='candidate':assert encoded==(D/'release.env.json').read_text()
+          (D/(side+'.env.json')).write_text(encoded)
+          R17_EOF
+      - name: Materialize order.json and related reference data
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/r17"
+          cat > order.json <<'R17_EOF'
+          ["tests/core/execution/test_custody_broker.py::test_real_owned_terminal_capture_substage_releases_mach_port", "tests/core/execution/test_custody_broker.py::test_real_owned_live_capture_retry_uses_actual_native_token[invalid-destination]", "tests/core/execution/test_custody_broker.py::test_real_owned_live_capture_retry_uses_actual_native_token[invalid-argument]", "tests/core/execution/test_custody_broker.py::test_real_owned_live_capture_retry_uses_actual_native_token[name-no-port]", "tests/core/execution/test_custody_broker.py::test_real_owned_ordinary_descendant_exec_refreshes_retained_anchor[False]", "tests/core/execution/test_custody_broker.py::test_real_owned_ordinary_descendant_exec_refreshes_retained_anchor[True]", "tests/core/execution/test_custody_broker.py::test_real_owned_admitted_zombie_signal_observation_requires_original_reap_and_final_census", "tests/core/execution/test_custody_broker.py::test_real_reconciliation_burst_and_deadline_keep_exact_custody[finite]", "tests/core/execution/test_custody_broker.py::test_real_reconciliation_burst_and_deadline_keep_exact_custody[churn]", "tests/core/execution/test_custody_broker.py::test_real_later_absence_reconciles_without_rewriting_capture_history[fresh-absent]", "tests/core/execution/test_custody_broker.py::test_real_later_absence_reconciles_without_rewriting_capture_history[retry-pre-absent]", "tests/core/execution/test_custody_broker.py::test_real_later_absence_reconciles_without_rewriting_capture_history[fresh-absent-sibling]", "tests/core/execution/test_custody_launcher_exit.py::test_a_detached_child_does_not_keep_its_launcher_alive", "tests/core/execution/test_generic_host_child_bridge_d18.py::test_existing_network_sandbox_preserves_inherited_local_channel", "tests/core/execution/test_process_group.py::test_native_multiple_exec_keeps_birth_anchor_and_cleans_with_fresh_token", "tests/core/execution/test_process_group.py::test_target_code_waits_until_suspended_launch_observer_is_ready", "tests/core/execution/test_process_group.py::test_native_vibe_birth_observation_owned_child_has_no_helper_descendants", "tests/core/execution/test_process_group.py::test_native_original_root_term_wait_avoids_unnecessary_kill", "tests/core/execution/test_process_group.py::test_failed_suspended_admission_kills_and_reaps_original_child", "tests/core/execution/test_vibecomfy_engine_adapter.py::test_real_selected_source_birth_preimage_spawns_ps_fixed_native_matches_without_spawn", "tests/integrations/test_generic_host_activation_acceptance.py::test_local_host_control_is_separate_and_survives_multiple_bounded_requests", "tests/integrations/test_managed_media_saved_visualize.py::test_saved_revision_with_managed_media_visualizes_a_frame", "tests/integrations/test_r14_builtin_transitions.py::test_new_builtin_transition_choices_commit_and_visualize", "tests/packs/builtin/generate_image/test_codex_managed_profile.py::test_codex_native_binary_starts_in_host_sandbox", "tests/packs/rendering/test_ffmpeg_sdk_shapes.py::test_clock_matches_the_composition_package_in_node", "tests/packs/rendering/test_remotion_config_loads_as_cjs.py::test_remotion_config_loads_the_way_remotions_cjs_loader_evaluates_it", "tests/packs/rendering/test_remotion_r13_render.py::test_r13_transitions_and_legacy_phases_change_real_remotion_pixels", "tests/packs/rendering/test_remotion_render_contract.py::RemotionTypecheckSmokeTest::test_remotion_typecheck_when_dependencies_present", "tests/packs/rendering/test_remotion_render_contract.py::test_streaming_gate_uses_only_explicit_admitted_memory", "tests/packs/rendering/test_remotion_render_contract.py::test_frame_worker_failed_browser_close_preserves_original_session[False]", "tests/packs/rendering/test_remotion_render_contract.py::test_frame_worker_failed_browser_close_preserves_original_session[True]", "tests/packs/rendering/test_remotion_render_contract.py::test_real_cli_config_loader_captures_root_and_streaming_gate[0-None]", "tests/packs/rendering/test_remotion_render_contract.py::test_real_cli_config_loader_captures_root_and_streaming_gate[1-None]", "tests/packs/rendering/test_remotion_render_contract.py::test_real_cli_config_loader_captures_root_and_streaming_gate[1-0]", "tests/packs/rendering/test_remotion_render_contract.py::test_real_cli_config_loader_captures_root_and_streaming_gate[1-4294967296]", "tests/packs/rendering/test_remotion_render_contract.py::test_real_cli_config_loader_captures_root_and_streaming_gate[1--1]", "tests/packs/rendering/test_remotion_render_contract.py::test_real_cli_config_rejects_missing_selected_config", "tests/packs/rendering/test_remotion_render_contract.py::test_streaming_native_esm_install_requires_selected_absolute_root", "tests/packs/rendering/test_remotion_render_contract.py::test_actual_cli_compiler_resolves_full_selected_import_closure", "tests/packs/rendering/test_remotion_render_contract.py::test_frame_worker_real_esm_spawn_capture_preserves_cold_failure[unset-allocated]", "tests/packs/rendering/test_remotion_render_contract.py::test_frame_worker_real_esm_spawn_capture_preserves_cold_failure[unset-before-allocation]", "tests/packs/rendering/test_remotion_render_contract.py::test_frame_worker_real_esm_spawn_capture_preserves_cold_failure[0-allocated]", "tests/packs/rendering/test_remotion_render_contract.py::test_frame_worker_real_esm_spawn_capture_preserves_cold_failure[0-before-allocation]", "tests/packs/rendering/test_remotion_render_contract.py::test_frame_worker_real_esm_spawn_capture_preserves_cold_failure[1-allocated]", "tests/packs/rendering/test_remotion_render_contract.py::test_frame_worker_real_esm_spawn_capture_preserves_cold_failure[1-before-allocation]", "tests/packs/rendering/test_remotion_v3_aliases.py::test_installed_yaml_parser_accepts_flow_and_rejects_malformed", "tests/packs/rendering/test_remotion_v3_aliases.py::test_explicit_project_binding_resolves_yaml_parser_from_project", "tests/packs/rendering/test_remotion_v3_aliases.py::test_explicit_project_without_parser_does_not_use_module_source_parser", "tests/packs/rendering/test_remotion_v3_aliases.py::test_project_yaml_parser_entry_symlink_outside_project_is_rejected", "tests/packs/rendering/test_review_overlay_props.py::test_review_overlay_shows_only_the_active_phrase", "tests/packs/rendering/test_timeline_visualize_motion_views.py::test_a_real_v6_push_comes_from_the_element", "tests/packs/rendering/test_timeline_visualize_motion_views.py::test_the_fallback_mirror_still_matches_the_element_on_v6_pushes", "tests/packs/test_audio_render.py::AudioRenderTest::test_rendered_mp4_contains_audio_stream", "tests/packs/test_text_card_render.py::TextCardRenderTest::test_text_card_render_smoke", "tests/stage1/test_runtime_lifecycle_reproducer.py::test_pinned_launcher_recovers_disposable_partial_state[stale]", "tests/stage1/test_runtime_lifecycle_reproducer.py::test_pinned_launcher_recovers_disposable_partial_state[interrupted]", "tests/test_generic_host.py::test_native_persistent_capture_failure_contains_known_root_and_scrubs_fake_auth", "tests/test_provider_manifest_readiness.py::test_all_supported_provider_routes_are_ready_and_grantable_with_declared_inputs", "tests/test_provider_route_grant.py::test_provider_route_grant_reads_runtime_nested_task_inputs", "tests/test_provider_route_grant.py::test_provider_run_requires_explicit_grant", "tests/test_release_identity.py::test_b11_runs_declared_generator_twice", "tests/test_release_identity.py::test_b11_local_submodule_is_pinned_and_inside_source_root"]
+          R17_EOF
+          cat > allowed.json <<'R17_EOF'
+          ["tests/integrations/test_managed_media_saved_visualize.py::test_saved_revision_with_managed_media_visualizes_a_frame", "tests/integrations/test_r14_builtin_transitions.py::test_new_builtin_transition_choices_commit_and_visualize", "tests/packs/rendering/test_remotion_render_contract.py::RemotionTypecheckSmokeTest::test_remotion_typecheck_when_dependencies_present", "tests/packs/rendering/test_remotion_render_contract.py::test_real_cli_config_loader_captures_root_and_streaming_gate[0-None]", "tests/packs/rendering/test_remotion_render_contract.py::test_real_cli_config_loader_captures_root_and_streaming_gate[1-0]", "tests/packs/rendering/test_remotion_render_contract.py::test_real_cli_config_loader_captures_root_and_streaming_gate[1-4294967296]", "tests/packs/rendering/test_remotion_render_contract.py::test_real_cli_config_loader_captures_root_and_streaming_gate[1-None]", "tests/packs/rendering/test_timeline_visualize_motion_views.py::test_a_real_v6_push_comes_from_the_element", "tests/packs/rendering/test_timeline_visualize_motion_views.py::test_the_fallback_mirror_still_matches_the_element_on_v6_pushes", "tests/packs/test_audio_render.py::AudioRenderTest::test_rendered_mp4_contains_audio_stream", "tests/stage1/test_runtime_lifecycle_reproducer.py::test_pinned_launcher_recovers_disposable_partial_state[interrupted]", "tests/stage1/test_runtime_lifecycle_reproducer.py::test_pinned_launcher_recovers_disposable_partial_state[stale]", "tests/test_provider_route_grant.py::test_provider_route_grant_reads_runtime_nested_task_inputs", "tests/test_provider_route_grant.py::test_provider_run_requires_explicit_grant"]
+          R17_EOF
+      - name: Materialize versions.txt and related reference data
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/r17"
+          cat > versions.txt <<'R17_EOF'
+          Brotli-1.2.1
+          MarkupSafe-3.0.4
+          PyJWT-2.15.1
+          PyYAML-6.0.4
+          agent-detector-2.0.0
+          aiodns-4.0.4
+          aiofiles-25.1.0
+          aiohappyeyeballs-2.7.1
+          aiohttp-3.14.5
+          aiohttp-retry-2.9.1
+          aioquic-1.9.3
+          aiosignal-1.4.0
+          annotated-doc-0.0.7
+          annotated-types-0.8.0
+          anthropic-2.20.0
+          anyio-4.16.0
+          astrid-0.1.0
+          astrid-runtime-0.1.0
+          astrid-runtime-client-0.2.15
+          asyncstdlib-3.14.0
+          attrs-26.1.0
+          backoff-2.2.1
+          backports.zstd-1.8.1
+          banodoco-timeline-schema-0.0.2
+          bcrypt-5.1.0
+          boto3-1.44.23
+          botocore-1.44.23
+          build-1.4.0
+          cffi-2.1.1
+          charset_normalizer-3.5.3
+          click-8.5.1
+          colorama-0.4.6
+          coverage-7.18.0
+          cryptography-51.0.1
+          detect-installer-0.2.1
+          distro-1.9.0
+          dnspython-2.9.2
+          docstring-parser-0.18.0
+          email-validator-2.4.0
+          fal-client-1.1.0
+          fastapi-0.168.0
+          fastapi-cli-0.0.34
+          fastapi-cloud-cli-0.29.2
+          fastar-0.12.0
+          filelock-4.5.1
+          fonttools-4.69.1
+          frozenlist-1.8.0
+          fsspec-2026.9.0
+          google-auth-2.63.5
+          google-genai-3.9.0
+          googleapis-common-protos-1.76.0
+          h11-0.16.0
+          hf-xet-1.8.2
+          httpcore-1.0.9
+          httpcore2-2.18.1
+          httptools-0.9.0
+          httpx-0.29.0
+          httpx-sse-0.4.3
+          httpx2-2.18.1
+          huggingface_hub-2.7.0
+          idna-3.22
+          iniconfig-2.3.1
+          inquirerpy-0.3.4
+          invoke-3.0.3
+          itsdangerous-2.2.0
+          jinja2-3.1.6
+          jiter-0.19.0
+          jmespath-1.1.0
+          jsonschema-4.26.0
+          jsonschema-specifications-2025.9.1
+          markdown-it-py-4.3.0
+          mdurl-0.1.2
+          msgpack-1.2.4
+          multidict-7.2.1
+          mutagen-1.48.1
+          mypy-1.17.0
+          mypy_extensions-1.2.0
+          numpy-2.4.6
+          openai-2.54.0
+          opencv-python-headless-5.1.0.95
+          opentelemetry-api-1.46.1
+          opentelemetry-exporter-http-transport-0.67b1
+          opentelemetry-exporter-otlp-common-0.67b1
+          opentelemetry-exporter-otlp-proto-common-1.46.1
+          opentelemetry-exporter-otlp-proto-http-1.46.1
+          opentelemetry-proto-1.46.1
+          opentelemetry-sdk-1.46.1
+          opentelemetry-semantic-conventions-0.67b1
+          packaging-26.4
+          paramiko-5.1.0
+          pathspec-1.1.1
+          pfzy-0.3.4
+          pillow-12.3.0
+          platformdirs-4.14.10
+          pluggy-1.7.0
+          prettytable-3.19.0
+          prompt-toolkit-3.0.53
+          propcache-0.5.4
+          protobuf-7.37.0
+          psutil-7.2.2
+          py-cpuinfo-9.0.0
+          pyasn1-0.6.5
+          pyasn1-modules-0.4.2
+          pycares-5.2.1
+          pycparser-3.12
+          pydantic-2.14.4
+          pydantic-core-2.50.5
+          pydantic-extra-types-2.11.1
+          pydantic-settings-2.16.4
+          pygments-2.21.0
+          pylsqpack-1.1.3
+          pynacl-1.6.2
+          pyopenssl-26.5.1
+          pyproject_hooks-1.3.3
+          pytest-9.0.2
+          pytest-cov-7.1.0
+          pytest-split-0.11.0
+          pytest-timeout-2.4.0
+          python-dateutil-2.9.0.post0
+          python-dotenv-1.2.4
+          python-multipart-0.0.34
+          referencing-0.37.0
+          requests-2.34.2
+          rich-15.0.0
+          rich-toolkit-0.20.6
+          rignore-0.8.1
+          rpds-py-2026.9.1
+          ruff-0.12.0
+          runpod-1.12.0
+          runpod-lifecycle-0.3.1.dev0
+          s3transfer-0.19.3
+          scenedetect-0.6.4
+          sentry-sdk-3.1.0
+          service-identity-26.1.0
+          setuptools-80.9.0
+          shellingham-1.5.4
+          six-1.17.0
+          sniffio-1.3.1
+          starlette-1.10.0
+          tenacity-9.1.4
+          tomli-2.5.0
+          tomlkit-0.15.3
+          tqdm-4.70.1
+          tqdm-loggable-0.4.1
+          truststore-0.10.5
+          typer-0.29.3
+          typing-inspection-0.4.5
+          typing_extensions-4.16.0
+          urllib3-2.8.0
+          uvicorn-0.56.0
+          uvloop-0.24.0
+          vibecomfy-2.8.0
+          watchdog-7.1.1
+          watchfiles-1.3.0
+          wcwidth-0.9.6
+          websockets-17.4
+          wheel-0.46.3
+          xxhash-4.1.0
+          yarl-1.25.1
+          zopfli-0.4.3
+          R17_EOF
+          cat > constraints.txt <<'R17_EOF'
+          Brotli==1.2.1
+          MarkupSafe==3.0.4
+          PyJWT==2.15.1
+          PyYAML==6.0.4
+          agent-detector==2.0.0
+          aiodns==4.0.4
+          aiofiles==25.1.0
+          aiohappyeyeballs==2.7.1
+          aiohttp==3.14.5
+          aiohttp-retry==2.9.1
+          aioquic==1.9.3
+          aiosignal==1.4.0
+          annotated-doc==0.0.7
+          annotated-types==0.8.0
+          anthropic==2.20.0
+          anyio==4.16.0
+          asyncstdlib==3.14.0
+          attrs==26.1.0
+          backoff==2.2.1
+          backports.zstd==1.8.1
+          banodoco-timeline-schema==0.0.2
+          bcrypt==5.1.0
+          boto3==1.44.23
+          botocore==1.44.23
+          build==1.4.0
+          cffi==2.1.1
+          charset_normalizer==3.5.3
+          click==8.5.1
+          colorama==0.4.6
+          coverage==7.18.0
+          cryptography==51.0.1
+          detect-installer==0.2.1
+          distro==1.9.0
+          dnspython==2.9.2
+          docstring-parser==0.18.0
+          email-validator==2.4.0
+          fal-client==1.1.0
+          fastapi==0.168.0
+          fastapi-cli==0.0.34
+          fastapi-cloud-cli==0.29.2
+          fastar==0.12.0
+          filelock==4.5.1
+          fonttools==4.69.1
+          frozenlist==1.8.0
+          fsspec==2026.9.0
+          google-auth==2.63.5
+          google-genai==3.9.0
+          googleapis-common-protos==1.76.0
+          h11==0.16.0
+          hf-xet==1.8.2
+          httpcore==1.0.9
+          httpcore2==2.18.1
+          httptools==0.9.0
+          httpx==0.29.0
+          httpx-sse==0.4.3
+          httpx2==2.18.1
+          huggingface_hub==2.7.0
+          idna==3.22
+          iniconfig==2.3.1
+          inquirerpy==0.3.4
+          invoke==3.0.3
+          itsdangerous==2.2.0
+          jinja2==3.1.6
+          jiter==0.19.0
+          jmespath==1.1.0
+          jsonschema==4.26.0
+          jsonschema-specifications==2025.9.1
+          markdown-it-py==4.3.0
+          mdurl==0.1.2
+          msgpack==1.2.4
+          multidict==7.2.1
+          mutagen==1.48.1
+          mypy==1.17.0
+          mypy_extensions==1.2.0
+          numpy==2.4.6
+          openai==2.54.0
+          opencv-python-headless==5.1.0.95
+          opentelemetry-api==1.46.1
+          opentelemetry-exporter-http-transport==0.67b1
+          opentelemetry-exporter-otlp-common==0.67b1
+          opentelemetry-exporter-otlp-proto-common==1.46.1
+          opentelemetry-exporter-otlp-proto-http==1.46.1
+          opentelemetry-proto==1.46.1
+          opentelemetry-sdk==1.46.1
+          opentelemetry-semantic-conventions==0.67b1
+          packaging==26.4
+          paramiko==5.1.0
+          pathspec==1.1.1
+          pfzy==0.3.4
+          pillow==12.3.0
+          platformdirs==4.14.10
+          pluggy==1.7.0
+          prettytable==3.19.0
+          prompt-toolkit==3.0.53
+          propcache==0.5.4
+          protobuf==7.37.0
+          psutil==7.2.2
+          py-cpuinfo==9.0.0
+          pyasn1==0.6.5
+          pyasn1-modules==0.4.2
+          pycares==5.2.1
+          pycparser==3.12
+          pydantic==2.14.4
+          pydantic-core==2.50.5
+          pydantic-extra-types==2.11.1
+          pydantic-settings==2.16.4
+          pygments==2.21.0
+          pylsqpack==1.1.3
+          pynacl==1.6.2
+          pyopenssl==26.5.1
+          pyproject_hooks==1.3.3
+          pytest==9.0.2
+          pytest-cov==7.1.0
+          pytest-split==0.11.0
+          pytest-timeout==2.4.0
+          python-dateutil==2.9.0.post0
+          python-dotenv==1.2.4
+          python-multipart==0.0.34
+          referencing==0.37.0
+          requests==2.34.2
+          rich==15.0.0
+          rich-toolkit==0.20.6
+          rignore==0.8.1
+          rpds-py==2026.9.1
+          ruff==0.12.0
+          runpod==1.12.0
+          runpod-lifecycle==0.3.1.dev0
+          s3transfer==0.19.3
+          scenedetect==0.6.4
+          sentry-sdk==3.1.0
+          service-identity==26.1.0
+          setuptools==80.9.0
+          shellingham==1.5.4
+          six==1.17.0
+          sniffio==1.3.1
+          starlette==1.10.0
+          tenacity==9.1.4
+          tomli==2.5.0
+          tomlkit==0.15.3
+          tqdm==4.70.1
+          tqdm-loggable==0.4.1
+          truststore==0.10.5
+          typer==0.29.3
+          typing-inspection==0.4.5
+          typing_extensions==4.16.0
+          urllib3==2.8.0
+          uvicorn==0.56.0
+          uvloop==0.24.0
+          watchdog==7.1.1
+          watchfiles==1.3.0
+          wcwidth==0.9.6
+          websockets==17.4
+          wheel==0.46.3
+          xxhash==4.1.0
+          yarl==1.25.1
+          zopfli==0.4.3
+          R17_EOF
+          cat > pins.json <<'R17_EOF'
+          [{"commit": "5dc3c1370b476cb315b3246312cc77971297641c", "tree": "a4f4dc0894c813b54371b21222f258ff4a314dff", "blobs": {".github/workflows/ci.yml": "f27949bc20684e48e953330a9dc1cc94cc59d766", ".node-version": "f5b3751f5dd2715bb5a0f3398fb60f0426cba32e", "runtime.lock.json": "b756231007d06ee9b4648ff71a40061ef20b4e3d", "astrid/resources/runtime.lock.json": "b756231007d06ee9b4648ff71a40061ef20b4e3d", "pyproject.toml": "e2f86e5e47b6ce08a53b0c01f2a0d8ba43cf4aef", "remotion/package-lock.json": "3d2c07bf447994de3b2b6021feb54e507b4b6dad", "astrid/core/execution/process_group.py": "12088f9801279bd5e918483818a3b7687fb731d9", "astrid/core/execution/custody_broker.py": "75b6aa65c3ad907e6ece7ba6a0cc4a30b9514641", "tests/packs/test_audio_render.py": "c48fcfb140d3da1ee6baab7914a1d54be018ec42"}, "source": "tree/darwin.txt"}, {"commit": "36dd3357644f87072638cae70fea60baaef268f6", "tree": "73db84afc8c5a6a569c08daba54b1f9f32db5625", "blobs": {".github/workflows/ci.yml": "f27949bc20684e48e953330a9dc1cc94cc59d766", ".node-version": "f5b3751f5dd2715bb5a0f3398fb60f0426cba32e", "runtime.lock.json": "b756231007d06ee9b4648ff71a40061ef20b4e3d", "astrid/resources/runtime.lock.json": "b756231007d06ee9b4648ff71a40061ef20b4e3d", "pyproject.toml": "e2f86e5e47b6ce08a53b0c01f2a0d8ba43cf4aef", "remotion/package-lock.json": "3d2c07bf447994de3b2b6021feb54e507b4b6dad", "astrid/core/execution/process_group.py": "12088f9801279bd5e918483818a3b7687fb731d9", "astrid/core/execution/custody_broker.py": "75b6aa65c3ad907e6ece7ba6a0cc4a30b9514641", "tests/packs/test_audio_render.py": "c48fcfb140d3da1ee6baab7914a1d54be018ec42"}, "source": "full779/partial/darwin.txt"}]
+          R17_EOF
+          shasum -a 256 *
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          path: release
+          ref: 5dc3c1370b476cb315b3246312cc77971297641c
 
       - name: Read the pinned Runtime commit
-        id: runtime-pin
+        id: release-runtime-pin
+        working-directory: release
         run: echo "commit=$(python3 -c 'import json; print(json.load(open("runtime.lock.json"))["source_commit"])')" >> "$GITHUB_OUTPUT"
 
       - name: Check out the Runtime (astrid-runtime)
         uses: actions/checkout@v4
         with:
           repository: banodoco/astrid-runtime
-          ref: ${{ steps.runtime-pin.outputs.commit }}
-          path: astrid-runtime
+          ref: ${{ steps.release-runtime-pin.outputs.commit }}
+          path: release/astrid-runtime
 
       - name: Restore pip cache (C-08)
-        id: c08-agent-ci-2
+        id: release-c08-agent-ci-2
         uses: actions/cache/restore@v4
         with:
           path: "${{ runner.os == 'Windows' && '~/AppData/Local/pip/Cache' || runner.os == 'macOS' && '~/Library/Caches/pip' || '~/.cache/pip' }}"
@@ -452,7 +578,7 @@ jobs:
           python-version: "3.11"
 
       - name: Restore npm cache (C-08)
-        id: c08-agent-ci-1
+        id: release-c08-agent-ci-1
         uses: actions/cache/restore@v4
         with:
           path: "${{ runner.os == 'Windows' && '~/AppData/Local/npm-cache' || '~/.npm' }}"
@@ -460,22 +586,27 @@ jobs:
       - name: Set up Node.js from .node-version
         uses: actions/setup-node@v4
         with:
-          node-version-file: .node-version
+          node-version-file: release/.node-version
 
       - name: Install ffmpeg
+        working-directory: release
         run: brew install ffmpeg
 
       - name: Install Remotion dependencies
+        working-directory: release
         run: npm ci --prefix remotion
 
       - name: Install package with dev extras
-        run: python -m pip install -e '.[dev]'
+        working-directory: release
+        run: python -m pip install -c "$RUNNER_TEMP/r17/constraints.txt" -e '.[dev]' 'fastapi==0.168.0'
 
       - name: Install the Runtime and client from the checkout
-        run: python -m pip install --no-deps -e ./astrid-runtime -e ./astrid-runtime/packages/python
+        working-directory: release
+        run: python -m pip install -c "$RUNNER_TEMP/r17/constraints.txt" --no-deps -e ./astrid-runtime -e ./astrid-runtime/packages/python
 
       - name: Read the pinned VibeComfy revision
-        id: vibecomfy-pin
+        id: release-vibecomfy-pin
+        working-directory: release
         run: |
           rev="$(python3 scripts/vibecomfy_pin.py)"
           if [[ ! "$rev" =~ ^[0-9a-f]{40}$ ]]; then
@@ -488,13 +619,15 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: banodoco/VibeComfy
-          ref: ${{ steps.vibecomfy-pin.outputs.revision }}
-          path: vibecomfy-checkout
+          ref: ${{ steps.release-vibecomfy-pin.outputs.revision }}
+          path: release/vibecomfy-checkout
 
       - name: Record VibeComfy checkout
         shell: bash
         env:
-          VIBECOMFY_REVISION: ${{ steps.vibecomfy-pin.outputs.revision }}
+          ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/release/vibecomfy-checkout
+          VIBECOMFY_REVISION: ${{ steps.release-vibecomfy-pin.outputs.revision }}
+        working-directory: release
         run: |
           set -euo pipefail
           checked_out="$(git -C "$ASTRID_VIBECOMFY_CHECKOUT" rev-parse HEAD)"
@@ -502,151 +635,148 @@ jobs:
           echo "- VibeComfy: $checked_out" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install VibeComfy
-        run: python -m pip install -e ./vibecomfy-checkout
+        working-directory: release
+        run: python -m pip install -c "$RUNNER_TEMP/r17/constraints.txt" -e ./vibecomfy-checkout
 
       - name: Provision the Remotion browser
         run: npx remotion browser ensure
-        working-directory: remotion
+        working-directory: release/remotion
 
       - name: Install the Codex CLI (the codex_cli lane starts its native binary in the host sandbox)
+        working-directory: release
         run: npm install -g @openai/codex@0.163.0
 
-      # The lanes the default run deselects and only this job provides: native macOS, the Remotion install, headless Chromium, the Codex CLI.
-      - name: Darwin native, Remotion and browser tests
-        run: python -m pytest -q -rA -m "darwin_native or remotion or chrome or codex_cli"
-
-  # Release wheel (testing plan R-1: kept from the old m8 artifact job). Hashed build tools, one wheel,
-  # installed with only the hashed runtime lock, and the toolchain recorded next to it. It is also the
-  # one check that every Python pyproject.toml admits (>=3.11) installs and imports Astrid.
-      - name: Save npm cache on main or int branches (C-08)
-        if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/int/') || (startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main'))) && steps.c08-agent-ci-1.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: "${{ runner.os == 'Windows' && '~/AppData/Local/npm-cache' || '~/.npm' }}"
-          key: npm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('remotion/package-lock.json') }}
-      - name: Save pip cache on main or int branches (C-08)
-        if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/int/') || (startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main'))) && steps.c08-agent-ci-2.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: "${{ runner.os == 'Windows' && '~/AppData/Local/pip/Cache' || runner.os == 'macOS' && '~/Library/Caches/pip' || '~/.cache/pip' }}"
-          key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('pyproject.toml', 'requirements/*.lock') }}
-
-  release:
-    name: release wheel / Python ${{ matrix.python-version }}
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.11", "3.12"]
-
-    steps:
+      - name: Verify release inputs and run the complete ordered selection once
+        shell: bash
+        working-directory: release
+        env:
+          ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/release/astrid-runtime
+          ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/release/vibecomfy-checkout
+        run: |
+          set -euo pipefail
+          diag="$RUNNER_TEMP/r17"
+          python "$diag/envcheck.py" release
+          rc=0
+          R17_SIDE=release PYTHONPATH="$diag" PYTEST_PLUGINS=r17_observe python -m pytest -q -rA -m "darwin_native or remotion or chrome or codex_cli" || rc=$?
+          python "$diag/validate.py" release "$rc"
+          git diff --exit-code HEAD -- astrid tests
       - name: Check out repository
         uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Set up pinned uv
-        uses: astral-sh/setup-uv@v6
-        with:
-          version: "0.11.32"
-
-      - name: Install system media tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
-
-      - name: Install wheel builder
-        run: python -m pip install --disable-pip-version-check --no-input --require-hashes -r requirements/build.lock
-
-      - name: Build exactly one wheel
-        run: |
-          python -m build --wheel --no-isolation --outdir dist
-          test "$(ls dist/*.whl | wc -l)" -eq 1
-
-      - name: Install the wheel with the hashed runtime lock only
-        run: |
-          python -m venv "$RUNNER_TEMP/release-venv"
-          "$RUNNER_TEMP/release-venv/bin/python" -m pip install --disable-pip-version-check --no-input --require-hashes -r requirements/runtime.lock
-          "$RUNNER_TEMP/release-venv/bin/python" scripts/ci_install_runtime.py
-          "$RUNNER_TEMP/release-venv/bin/python" -m pip install --no-deps dist/*.whl
-          "$RUNNER_TEMP/release-venv/bin/python" -m pip check
-          cd "$RUNNER_TEMP" && "$RUNNER_TEMP/release-venv/bin/python" -c "import astrid"
-
-      # The default-lane home for "the shipped wheel works when installed" (testing plan R-1):
-      # it adopts the wheel and venv built above, so the wheel that is uploaded is the wheel that is smoked.
-      - name: Smoke the installed wheel
-        run: bash scripts/smoke_wheel_install.sh --wheel dist/*.whl --venv "$RUNNER_TEMP/release-venv"
-
-      - name: Validate locks and record the release toolchain
-        run: python -m scripts.reshape.release_reproducibility --expected-python ${{ matrix.python-version }} --output dist/toolchain.json
-
-      - name: Upload the wheel and its toolchain record
-        uses: actions/upload-artifact@v4
-        with:
-          retention-days: 14
-          name: release-wheel-${{ matrix.python-version }}
-          path: dist/
-
-  # Boundary: every vendored copy matches the immutable Runtime commit selected by runtime.lock.json.
-  # The default-lane test catches local edits; this job also verifies producer manifest and source bytes.
-  boundary:
-    name: boundary
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
+          path: candidate
+          ref: 36dd3357644f87072638cae70fea60baaef268f6
 
       - name: Read the pinned Runtime commit
-        id: runtime-pin
-        run: echo "commit=$(python -c 'import json; print(json.load(open("runtime.lock.json"))["source_commit"])')" >> "$GITHUB_OUTPUT"
+        id: candidate-runtime-pin
+        working-directory: candidate
+        run: echo "commit=$(python3 -c 'import json; print(json.load(open("runtime.lock.json"))["source_commit"])')" >> "$GITHUB_OUTPUT"
 
-      - name: Check out the Runtime (producer)
+      - name: Check out the Runtime (astrid-runtime)
         uses: actions/checkout@v4
         with:
           repository: banodoco/astrid-runtime
-          ref: ${{ steps.runtime-pin.outputs.commit }}
-          path: runtime-producer
+          ref: ${{ steps.candidate-runtime-pin.outputs.commit }}
+          path: candidate/astrid-runtime
 
+      - name: Restore pip cache (C-08)
+        id: candidate-c08-agent-ci-2
+        uses: actions/cache/restore@v4
+        with:
+          path: "${{ runner.os == 'Windows' && '~/AppData/Local/pip/Cache' || runner.os == 'macOS' && '~/Library/Caches/pip' || '~/.cache/pip' }}"
+          key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('pyproject.toml', 'requirements/*.lock') }}
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: All vendored Runtime artifacts match the pinned producer
-        run: python scripts/vendor_lock.py check runtime.lock.json --producer runtime-producer
+      - name: Restore npm cache (C-08)
+        id: candidate-c08-agent-ci-1
+        uses: actions/cache/restore@v4
+        with:
+          path: "${{ runner.os == 'Windows' && '~/AppData/Local/npm-cache' || '~/.npm' }}"
+          key: npm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('remotion/package-lock.json') }}
+      - name: Set up Node.js from .node-version
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: candidate/.node-version
 
-  # A pull request into a release branch comes from a branch of that release and names what it belongs
-  # to: the plan (a plan branch does so by its name) or the astrid-dev issue. See the Release skill,
-  # "How a release runs".
-  landing-reference:
-    name: landing reference
-    if: ${{ github.event_name == 'pull_request' && startsWith(github.base_ref, 'release/') && endsWith(github.base_ref, '/main') }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: The pull request comes from a branch of this release and names its plan or issue
-        env:
-          BASE_REF: ${{ github.base_ref }}
-          HEAD_REF: ${{ github.head_ref }}
-          TITLE: ${{ github.event.pull_request.title }}
-          BODY: ${{ github.event.pull_request.body }}
+      - name: Install ffmpeg
+        working-directory: candidate
+        run: brew install ffmpeg
+
+      - name: Install Remotion dependencies
+        working-directory: candidate
+        run: npm ci --prefix remotion
+
+      - name: Install package with dev extras
+        working-directory: candidate
+        run: python -m pip install -c "$RUNNER_TEMP/r17/constraints.txt" -e '.[dev]' 'fastapi==0.168.0'
+
+      - name: Install the Runtime and client from the checkout
+        working-directory: candidate
+        run: python -m pip install -c "$RUNNER_TEMP/r17/constraints.txt" --no-deps -e ./astrid-runtime -e ./astrid-runtime/packages/python
+
+      - name: Read the pinned VibeComfy revision
+        id: candidate-vibecomfy-pin
+        working-directory: candidate
         run: |
-          release="${BASE_REF#release/}"; release="${release%/main}"
-          if ! printf '%s' "$HEAD_REF" | grep -Eq "^release/${release}/[a-z0-9][a-z0-9-]*$" || [ "$HEAD_REF" = "$BASE_REF" ]; then
-            echo "::error::A pull request into ${BASE_REF} must come from a branch of that release: release/${release}/plan-<PP> or release/${release}/<topic>. This one comes from '${HEAD_REF}'."
+          rev="$(python3 scripts/vibecomfy_pin.py)"
+          if [[ ! "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "VibeComfy engine recipe must resolve to a full lowercase 40-hex revision" >&2
             exit 1
           fi
-          if printf '%s' "$HEAD_REF" | grep -Eq "^release/${release}/plan-[0-9]+$"; then
-            echo "Plan branch: $HEAD_REF"; exit 0
-          fi
-          if printf '%s\n%s\n' "$TITLE" "$BODY" | grep -Eiq '(plan[ -]?[0-9]+|astrid-dev#[0-9]+|astrid-dev/issues/[0-9]+)'; then
-            echo "Reference found."; exit 0
-          fi
-          echo "::error::A pull request into a release branch must name the plan or the astrid-dev issue it belongs to, for example 'Plan 55' or 'banodoco/astrid-dev#721'."
-          exit 1
+          echo "revision=$rev" >> "$GITHUB_OUTPUT"
+
+      - name: Check out VibeComfy at the pinned engine revision
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/VibeComfy
+          ref: ${{ steps.candidate-vibecomfy-pin.outputs.revision }}
+          path: candidate/vibecomfy-checkout
+
+      - name: Record VibeComfy checkout
+        shell: bash
+        env:
+          ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/candidate/vibecomfy-checkout
+          VIBECOMFY_REVISION: ${{ steps.candidate-vibecomfy-pin.outputs.revision }}
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          checked_out="$(git -C "$ASTRID_VIBECOMFY_CHECKOUT" rev-parse HEAD)"
+          test "$checked_out" = "$VIBECOMFY_REVISION"
+          echo "- VibeComfy: $checked_out" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install VibeComfy
+        working-directory: candidate
+        run: python -m pip install -c "$RUNNER_TEMP/r17/constraints.txt" -e ./vibecomfy-checkout
+
+      - name: Provision the Remotion browser
+        run: npx remotion browser ensure
+        working-directory: candidate/remotion
+
+      - name: Install the Codex CLI (the codex_cli lane starts its native binary in the host sandbox)
+        working-directory: candidate
+        run: npm install -g @openai/codex@0.163.0
+
+      - name: Verify candidate inputs and run the complete ordered selection once
+        shell: bash
+        working-directory: candidate
+        env:
+          ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/candidate/astrid-runtime
+          ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/candidate/vibecomfy-checkout
+        run: |
+          set -euo pipefail
+          diag="$RUNNER_TEMP/r17"
+          python "$diag/envcheck.py" candidate
+          rc=0
+          R17_SIDE=candidate PYTHONPATH="$diag" PYTEST_PLUGINS=r17_observe python -m pytest -q -rA -m "darwin_native or remotion or chrome or codex_cli" || rc=$?
+          python "$diag/validate.py" candidate "$rc"
+          git diff --exit-code HEAD -- astrid tests
+      - name: Retain both diagnostic traces and exact inputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ordered-darwin-${{ github.run_id }}
+          path: ${{ runner.temp }}/r17/
+          if-no-files-found: error
+          retention-days: 7
