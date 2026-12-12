@@ -1561,3 +1561,132 @@ def test_admitted_retained_job_checks_the_same_manifest_before_warm_release(mach
         assert run()["files"]["clip.mp4"] == str(output / "clip.mp4")
         assert (output / "clip.mp4").read_bytes() == b"offline"
     assert provider.released == [not corrupt]
+
+
+# Plan 32 F3: replay the v3 example_cloud pack documented in
+# docs/packs/creating-packs.md byte for byte. The core tests pin its
+# references and refusal/recovery controls; the integration test drives the
+# same fixture through the real facade and host.
+def _documented_block(label: str) -> str:
+    import re
+
+    text = (Path(__file__).resolve().parents[3] / "docs/packs/creating-packs.md").read_text(encoding="utf-8")
+    section = text[text.index(f"`{label}`:"):]
+    block = re.search(r"```(?:\w+)?\n(.*?)```", section, re.S)
+    assert block, f"documented example block for {label} not found"
+    return block.group(1)
+
+
+@pytest.fixture
+def documented_pack(tmp_path, monkeypatch):
+    import hashlib
+
+    collection = tmp_path / "packs"
+    pack = collection / "example_cloud"
+    folder = pack / "extensions/generation.machine"
+    folder.mkdir(parents=True)
+    (pack / "pack.yaml").write_text(_documented_block("example_cloud/pack.yaml"), encoding="utf-8")
+    for kind in ("burst", "rented"):
+        (folder / f"{kind}.yaml").write_text(
+            _documented_block(f"example_cloud/extensions/generation.machine/{kind}.yaml"), encoding="utf-8")
+    driver = folder / "driver.py"
+    driver.write_text(_documented_block("example_cloud/extensions/generation.machine/driver.py"), encoding="utf-8")
+    monkeypatch.setattr(reg, "disabled_ids", lambda: frozenset())
+    from astrid.core.extensions.scopes import contribution_roots
+
+    registry = ExtensionRegistry(roots=contribution_roots(extra_pack_roots=(str(collection),))).load()
+
+    def module():
+        for candidate in sys.modules.values():
+            if getattr(candidate, "__file__", None) == str(driver):
+                return candidate
+        raise AssertionError("documented driver module was not imported")
+
+    refs = {kind: f"example_cloud.{kind}@1.0.0#"
+            + hashlib.sha256((folder / f"{kind}.yaml").read_bytes()).hexdigest()[:12]
+            for kind in ("burst", "rented")}
+    return SimpleNamespace(registry=registry, pack=pack, folder=folder, driver=driver,
+                           module=module, refs=refs)
+
+
+def _documented_owner(entry, credential):
+    return entry.binding(pack_roots=(), holds=None,
+                         credentials=lambda name: "fake" if name == credential else None, environ={})
+
+
+def test_documented_machine_pack_pins_distinct_references_for_consumers(documented_pack):
+    registry = documented_pack.registry
+    for kind, lifecycle in (("burst", "per_call"), ("rented", "retained")):
+        contribution = registry.resolve(machine_run.POINT, kind)
+        assert contribution.id == f"example_cloud.{kind}"
+        assert contribution.pack == "example_cloud" and contribution.api == 2
+        assert contribution.version == "1.0.0"
+        assert dict(contribution.fields) == {"lifecycle": lifecycle, "paid": False}
+        # The pinned reference other consumers (IP2) depend on.
+        assert contribution.ref == documented_pack.refs[kind]
+        assert contribution.path == documented_pack.folder / f"{kind}.yaml"
+        machine = registry.entry(contribution)
+        assert (machine.lifecycle, machine.paid) == (lifecycle, False)
+        assert not contribution.id.startswith("runpod")
+    assert documented_pack.refs["burst"] != documented_pack.refs["rented"]
+    assert documented_pack.module().EVENTS == []
+
+
+def test_documented_per_call_recovers_by_durable_id_and_refuses_lease_options(documented_pack, tmp_path):
+    from astrid.core.foundation.hash import sha256_file
+
+    registry = documented_pack.registry
+    entry = machine_run.resolve_machine("burst", registry)
+    module = documented_pack.module()
+    assert module.EVENTS == []
+    for policy in ({"kind": "burst", "machine": "claimed"},
+                   {"kind": "burst", "policy": {"idle_timeout_s": 1}},
+                   {"kind": "burst", "preferences": {"keep_warm": True}}):
+        with pytest.raises(MachineRunError, match="lease"):
+            entry.validate_policy(policy)
+    assert module.EVENTS == [], "lease-option refusal must precede host binding"
+
+    owner = _documented_owner(entry, "BURST_KEY")
+    assert owner.provider_account_ref == "example-cloud-account"
+    assert owner.get(kind="burst", engine="comfyui", preferences=None, job=True) is owner
+    attempt = replace(_attempt(), provider_binding="example_cloud.burst@pin")
+    bound = entry.for_host(owner, attempt=attempt)
+    job = replace(_job(tmp_path), policy={"kind": "burst", "engine": "comfyui"},
+                  attempt=attempt, input_identity={}, requirements={})
+    call_id = bound.submit(job, cancelled=lambda: False)
+    assert call_id.startswith("example-cloud-call-")
+    envelope = [e[2] for e in module.EVENTS if e[0] == "burst" and e[1] == "envelope_sha256"]
+    assert envelope and len(envelope[-1]) == 64, "worker envelope digest must be recorded"
+
+    # A fresh host binding for the same admitted attempt recovers the same
+    # durable call ID without a second submission.
+    restarted = entry.for_host(_documented_owner(entry, "BURST_KEY"), attempt=attempt)
+    assert restarted.recover(attempt) == call_id
+    assert len([e for e in module.EVENTS if e[0] == "burst" and e[1] == "submit"]) == 1
+
+    assert bound.describe(call_id) == {"id": call_id}
+    assert bound.poll(call_id)["state"] == "exited"
+    fetched = bound.fetch(call_id, tmp_path / "fetched")
+    manifest = tmp_path / "fetched" / "manifest.json"
+    assert fetched["manifest_sha256"] == sha256_file(manifest)
+    assert len(fetched["manifest_sha256"]) == 64
+    assert (tmp_path / "fetched" / "result.png").read_bytes() == module.RESULT_PNG
+    bound.cancel(call_id)
+
+
+def test_documented_retained_accepts_lease_policy_and_runs_a_job(documented_pack, tmp_path):
+    registry = documented_pack.registry
+    policy = {"kind": "rented", "engine": "comfyui", "machine": "existing", "idle_timeout_s": 60}
+    entry = machine_run.resolve_machine("rented", registry, policy=policy)
+    module = documented_pack.module()
+    owner = _documented_owner(entry, "RENTED_KEY")
+    bound = entry.for_host(owner, begin=lambda lease: owner.begin(lease, lambda: False), done=owner.done)
+    attempt = replace(_attempt(), provider_binding="example_cloud.rented@pin")
+    job = replace(_job(tmp_path), policy=policy, attempt=attempt, input_identity={}, requirements={})
+    output = tmp_path / "outputs"
+    fetched = run_on_machine(bound, job, destination=output, cancelled=lambda: False, sleep=lambda _: None)
+    assert fetched["files"]["result.png"] == str(output / "result.png")
+    assert (output / "result.png").read_bytes() == module.RESULT_PNG
+    ops = [e[1] for e in module.EVENTS if e[0] == "rented"]
+    assert ops == ["binding", "claim", "begin", "start", "poll", "fetch", "release", "done"]
+    assert ("rented", "release", True) in module.EVENTS

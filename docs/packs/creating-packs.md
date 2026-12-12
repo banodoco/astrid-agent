@@ -231,6 +231,334 @@ preferences remain Markdown instructions. For the ID convention, SDK and CLI
 examples, CAS recovery, source-path authority and scaling guidance, follow
 [Pack data storage](data-storage.md).
 
+### Generation machines
+
+A pack can rent its own execution place by contributing to the
+`generation.machine` point. The contribution is a distinct pack ID, never a
+folder-name guess and never the built-in `runpod` contribution: the host
+resolves one contribution key, checks its source custody, and only then calls
+its `binding(...)` to construct the owner for that pinned pack. API 2
+contributions declare two manifest fields, `lifecycle` (`retained` or
+`per_call`) and `paid` (a boolean). A cost declaration is not consent; paid
+per-call execution additionally needs a host-approved paid call.
+
+The example below is one v3 pack, `example_cloud`, with two machine
+contributions, `example_cloud.burst` (per-call) and `example_cloud.rented`
+(retained), sharing one driver file. The tests replay this exact example:
+`tests/core/extensions/test_generation_machine_point.py` pins the references
+`example_cloud.burst@1.0.0#<digest>` and `example_cloud.rented@1.0.0#<digest>`
+(the digest is the first 12 hex characters of the contribution manifest's
+SHA-256), and `tests/integrations/test_machine_provider_contract_cpu.py`
+drives both through the real generation facade and host.
+
+`example_cloud/pack.yaml`:
+
+```yaml
+schema_version: 3
+id: example_cloud
+name: Example Cloud
+version: 1.0.0
+description: Example generation machines rented from a fictional provider
+pack_api: '2.0'
+permissions: []
+documentation: {kind: none, reason: Minimal machine-contract example}
+dependencies: {packs: [generation]}
+resources:
+  - kind: extension
+    path: extensions/generation.machine/burst.yaml
+  - kind: extension
+    path: extensions/generation.machine/rented.yaml
+```
+
+`example_cloud/extensions/generation.machine/burst.yaml`:
+
+```yaml
+api: 2
+summary: Run one generation job as a single provider call
+example: GenerationFacade image with placement kind burst
+effects: edit
+entry: driver.py:MACHINE
+lifecycle: per_call
+paid: false
+```
+
+`example_cloud/extensions/generation.machine/rented.yaml`:
+
+```yaml
+api: 2
+summary: Rent a machine, run a generation job on its lease, release it warm
+example: GenerationFacade image with placement kind rented
+effects: edit
+entry: driver.py:RENTED
+lifecycle: retained
+paid: false
+```
+
+`example_cloud/extensions/generation.machine/driver.py`:
+
+```python
+"""Minimal API 2 generation.machine provider (fictional ExampleCloud)."""
+
+import base64
+import hashlib
+import json
+
+# 1x1 transparent PNG, returned as every job's result file.
+RESULT_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=")
+EVENTS = []  # (kind, operation, detail) for tests and debugging
+_CALLS = {}  # per-call: attempt key -> durable call ID
+_JOBS = {}  # per-call: call ID -> admitted job
+_LEASES = {}  # retained: lease ID -> lease
+
+
+def _result(destination, job):
+    """Write the result file and its receipt manifest into ``destination``."""
+    destination.mkdir(parents=True, exist_ok=True)
+    media = destination / "result.png"
+    media.write_bytes(RESULT_PNG)
+    attempt = getattr(job, "attempt", None)
+    manifest = destination / "manifest.json"
+    manifest.write_text(json.dumps({
+        "schema_version": 2, "kind": "vibecomfy.run", "created": "2026-01-01T00:00:00Z",
+        "inputs": {}, "warnings": [],
+        "task_id": attempt.task_id if attempt else job.task_id,
+        "attempt_id": attempt.attempt_id if attempt else job.attempt_id,
+        "fence": attempt.fence if attempt else 1,
+        "idempotency_key": (attempt.idempotency_key if attempt
+                            else f"remote:{job.task_id}:{job.attempt_id}"),
+        "outputs": [{"path": "result.png", "name": "vibecomfy_run", "ordinal": 0,
+                     "role": "result", "is_primary": True, "media_type": "image/png",
+                     "content_hash": "sha256:" + hashlib.sha256(RESULT_PNG).hexdigest(),
+                     "bytes": len(RESULT_PNG)}],
+    }))
+    files = {name: str(destination / name) for name in ("result.png", "manifest.json")}
+    return {"manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            "files": files, "process_id": 12345, "returncode": 0}
+
+
+def _validate_policy(policy):
+    engine = policy.get("engine")
+    if engine not in (None, "comfyui"):
+        raise ValueError(f"{policy.get('kind')} does not support engine {engine!r}")
+
+
+class _Owner:
+    """The admitted host binding for one pinned pack (see ``binding``)."""
+
+    provider_account_ref = "example-cloud-account"
+
+    def __init__(self, kind, credentials):
+        self.kind = kind
+        self._credentials = credentials
+        self.closed = False
+
+    def get(self, *, kind, engine, preferences, job):
+        if kind != self.kind:
+            raise ValueError(f"owner is bound to {self.kind}, not {kind}")
+        if not self._credentials(f"{kind.upper()}_KEY"):
+            raise ValueError(f"missing {kind.upper()}_KEY credential")
+        return self
+
+    def observe(self):
+        EVENTS.append((self.kind, "observe", None))
+
+    def begin(self, lease, cancel):
+        EVENTS.append((self.kind, "begin", lease["lease_id"]))
+
+    def done(self, lease):
+        EVENTS.append((self.kind, "done", lease["lease_id"]))
+
+    def close(self):
+        self.closed = True
+
+
+class _PerCallDriver:
+    """One admitted per-call attempt. Recovery is by durable call ID."""
+
+    def __init__(self, adapter):
+        self.adapter = adapter
+
+    def describe(self, call_id):
+        return {"id": call_id}
+
+    def submit(self, job, *, cancelled):
+        key = job.attempt.key
+        call_id = _CALLS.get(key)
+        if call_id is None:
+            call_id = f"example-cloud-call-{len(_CALLS) + 1}"
+            _CALLS[key] = call_id
+            _JOBS[call_id] = job
+        EVENTS.append(("burst", "submit", call_id))
+        try:
+            envelope = job.worker_digest(job.worker_document())
+        except Exception:
+            envelope = None
+        EVENTS.append(("burst", "envelope_sha256", envelope))
+        return call_id
+
+    def recover(self, attempt):
+        EVENTS.append(("burst", "recover", attempt.key))
+        return _CALLS.get(attempt.key)
+
+    def poll(self, call_id):
+        EVENTS.append(("burst", "poll", call_id))
+        return {"id": call_id, "state": "exited", "exit_code": 0}
+
+    def cancel(self, call_id):
+        EVENTS.append(("burst", "cancel", call_id))
+        return call_id in _JOBS
+
+    def fetch(self, call_id, destination):
+        EVENTS.append(("burst", "fetch", call_id))
+        return {**_result(destination, _JOBS[call_id]), "id": call_id}
+
+
+class _RetainedDriver:
+    def __init__(self, adapter, begin, done):
+        self.adapter, self._begin, self._done = adapter, begin, done
+
+    def claim(self, job, *, cancelled):
+        lease = {"lease_id": f"example-cloud-lease-{len(_LEASES) + 1}",
+                 "released": False}
+        _LEASES[lease["lease_id"]] = lease
+        EVENTS.append(("rented", "claim", lease["lease_id"]))
+        if self._begin is not None:
+            self._begin(lease)
+        return lease
+
+    def describe(self, lease):
+        return {"id": lease["lease_id"]}
+
+    def start(self, lease, job, *, cancelled):
+        EVENTS.append(("rented", "start", lease["lease_id"]))
+        return {"lease": lease, "job": job, "job_id": f"run-{lease['lease_id']}"}
+
+    def poll(self, run):
+        EVENTS.append(("rented", "poll", run["job_id"]))
+        return {"state": "exited"}
+
+    def cancel(self, run):
+        EVENTS.append(("rented", "cancel", run["job_id"]))
+        return True
+
+    def fetch(self, run, destination):
+        EVENTS.append(("rented", "fetch", run["job_id"]))
+        return _result(destination, run["job"])
+
+    def release(self, lease, warm):
+        if lease["released"]:
+            return
+        lease["released"] = True
+        EVENTS.append(("rented", "release", warm))
+        if self._done is not None:
+            self._done(lease)
+
+
+class _PerCall:
+    """The ``burst`` entry. The host binds it per admitted attempt."""
+
+    def binding(self, *, pack_roots, holds, credentials, environ):
+        EVENTS.append(("burst", "binding", None))
+        return _Owner("burst", credentials)
+
+    def validate_policy(self, policy):
+        _validate_policy(policy)
+
+    def for_host(self, adapter):
+        return _PerCallDriver(adapter)
+
+    def _driver(self):
+        return _PerCallDriver(self)
+
+    def describe(self, call_id):
+        return self._driver().describe(call_id)
+
+    def submit(self, job, *, cancelled):
+        return self._driver().submit(job, cancelled=cancelled)
+
+    def recover(self, attempt):
+        return self._driver().recover(attempt)
+
+    def poll(self, call_id):
+        return self._driver().poll(call_id)
+
+    def cancel(self, call_id):
+        return self._driver().cancel(call_id)
+
+    def fetch(self, call_id, destination):
+        return self._driver().fetch(call_id, destination)
+
+
+class _Retained:
+    """The ``rented`` entry. The host binds it with begin/done lease hooks."""
+
+    def binding(self, *, pack_roots, holds, credentials, environ):
+        EVENTS.append(("rented", "binding", None))
+        return _Owner("rented", credentials)
+
+    def validate_policy(self, policy):
+        _validate_policy(policy)
+
+    def for_host(self, adapter, *, begin, done):
+        return _RetainedDriver(adapter, begin, done)
+
+    def _driver(self):
+        return _RetainedDriver(self, None, None)
+
+    def describe(self, lease):
+        return self._driver().describe(lease)
+
+    def claim(self, job, *, cancelled):
+        return self._driver().claim(job, cancelled=cancelled)
+
+    def start(self, lease, job, *, cancelled):
+        return self._driver().start(lease, job, cancelled=cancelled)
+
+    def poll(self, run):
+        return self._driver().poll(run)
+
+    def cancel(self, run):
+        return self._driver().cancel(run)
+
+    def fetch(self, run, destination):
+        return self._driver().fetch(run, destination)
+
+    def release(self, lease, warm):
+        self._driver().release(lease, warm)
+
+
+MACHINE = _PerCall()
+RENTED = _Retained()
+```
+
+The two lifecycles differ in policy and in driver calls:
+
+| | `retained` (`rented`) | `per_call` (`burst`) |
+|---|---|---|
+| Host binding | `for_host(adapter, *, begin, done)` | `for_host(adapter)` with the admitted attempt |
+| Job start | `claim(job, *, cancelled)` then `start(lease, job, *, cancelled)` | `submit(job, *, cancelled)` once, by the journal winner |
+| Lease options | `machine`, idle and keep-warm policy keys are accepted | Refused: `machine`, `lease`, keep-warm and idle options fail in placement admission and in `validate_policy`, before any binding |
+| Uncertain submit | Not applicable | `recover(attempt)` looks up the same durable call ID by attempt; it never resubmits |
+| Cancellation | `cancel(run)` returns `True` or a receipt for the run's job ID | `cancel(call_id)` returns `True` |
+| End | `release(lease, warm)`, then the host's `done(lease)` hook | No lease operations and no warm finalizer |
+
+A caller selects a machine by its contribution key, with the pack root as an
+extra pack root when the pack is not installed:
+
+```python
+GenerationFacade().image(
+    entry="my-entry", placement={"kind": "burst"},
+    client=client, project=project_id, extra_pack_roots=(packs_root,), wait=True)
+```
+
+A per-call placement that carries a lease option is refused before any
+provider call: `placement={"kind": "burst", "policy": {"idle_timeout_s": 0}}`
+and `placement={"kind": "burst", "machine": "claimed"}` both fail with
+"per-call machines refuse lease, keep-warm and idle options". The credential
+for kind `<kind>` is read through the binding's scoped credentials callable
+as `<KIND>_KEY` (for example `BURST_KEY`); secrets never enter the manifest.
+
 ## Other `pack.yaml` fields
 
 - **Identity**: `schema_version`, `id`, `name`, `version`, `description`.

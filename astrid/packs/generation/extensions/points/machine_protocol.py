@@ -31,6 +31,20 @@ There are no lease operations or warm finalizers for this lifecycle.
 
 Both drivers may expose failure_recorder(job, machine_of, timing) for a
 post-settlement callback. Local and attached placements remain built in.
+
+A complete v3 example pack (``example_cloud`` with one per-call and one
+retained contribution) is documented in ``docs/packs/creating-packs.md``
+under "Generation machines". Its driver is the contract in miniature:
+``binding`` returns the admitted owner (``get`` reads only the scoped
+``<KIND>_KEY`` credential), per-call ``validate_policy`` refuses machine,
+lease, keep-warm and idle options at the policy top level and inside any
+``policy`` or ``preferences`` sub-mapping, retained policies accept those
+lease options, and per-call ``recover`` returns the durable call ID recorded
+for the admitted attempt without resubmitting. The example is replayed as a
+fixture by ``tests/core/extensions/test_generation_machine_point.py`` (which
+pins the ``example_cloud.burst`` and ``example_cloud.rented`` references for
+its consumers) and driven through the real facade and host by
+``tests/integrations/test_machine_provider_contract_cpu.py``.
 """
 
 from __future__ import annotations
