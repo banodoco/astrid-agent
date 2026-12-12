@@ -12,6 +12,157 @@ from astrid.packs.h3_av.shared.request import normalize_request
 from astrid.packs.vibecomfy.invocation_preflight import InvocationPreflightError, preflight_invocation
 
 
+def _feature_job(tmp_path, kind):
+    from tests.packs.h3_av.test_character_swap import _files, _request
+
+    files = _files(tmp_path, source=kind == "masked")
+    raw = _request(source=kind == "masked", adapter=kind == "character_swap")
+    if kind == "masked":
+        raw["media"][0]["edit"][0]["mask"] = {"rectangle": [0, 0, 64, 64]}
+    prepared = prepare_request(normalize_request(raw), asset_map={key: str(path) for key, path in files.items()})
+    return prepared["job"], {key: prepared[key] for key in ("assets", "occurrence_bindings", "request_digest")}
+
+
+@pytest.mark.parametrize("kind", ["source_free", "masked", "character_swap"])
+def test_compile_job_assembles_same_executable_contributions(tmp_path, monkeypatch, kind):
+    from dataclasses import replace
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared import compile as compiler, generation
+    import vibecomfy.model_assets
+
+    job, bindings = _feature_job(tmp_path, kind)
+    for name in ("_compile_generation", "_compile_native_masked_edit", "_compile_character_swap_v2"):
+        monkeypatch.setattr(compiler, name, lambda *args, **kwargs: pytest.fail("whole request compiler selected"))
+    executed = []
+    resolved = []
+    resolve = vibecomfy.model_assets.resolve_referenced_assets
+    def resolve_once(graph):
+        import inspect
+        caller = inspect.currentframe().f_back
+        resolved.append(Path(caller.f_code.co_filename))
+        return resolve(graph)
+    monkeypatch.setattr(vibecomfy.model_assets, "resolve_referenced_assets", resolve_once)
+    original = generation._generation_lowerings
+    def traced(callbacks):
+        result = []
+        for lowering in original(callbacks):
+            def apply(state, lowering=lowering):
+                executed.append(lowering.name)
+                return lowering.apply(state)
+            result.append(replace(lowering, apply=apply))
+        return tuple(result)
+    monkeypatch.setattr(generation, "_generation_lowerings", traced)
+    compiled = compiler.compile_job(job, bindings, tmp_path / "compiled")
+    assert executed == ["model", "references", "masks", "sample", "compose"]
+    # VibeComfy independently validates requirements when emitting its bundle;
+    # H3 resolves the shared pass once, rather than once in every contribution.
+    assert sum(path.is_relative_to(Path(compiler.__file__).parent) for path in resolved) == 1
+    graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=compiled["workflow_inputs"])
+    assert sum(row["class_type"] == "SamplerCustomAdvanced" for row in graph.values()) == 1
+    target = next(row for row in graph.values() if row["class_type"] == "MiniMaxH3ReferenceToVideo")
+    assert target["inputs"]["prompt"] == job["prompt"]
+    assert "ref_images.ref_image_0" in target["inputs"]
+    assert "ref_videos.ref_video_0" in target["inputs"]
+    assert compiled["workflow_inputs"]["reference_0"]
+    assert compiled["workflow_inputs"]["video_reference_0"]
+    if kind == "masked":
+        source = next(row for row in graph.values() if row["class_type"] == "H3V2VGranularFractionalDenoise")
+        loader = graph[source["inputs"]["source_mask"][0]]
+        assert loader["inputs"]["image"] == compiled["workflow_inputs"]["mask_0"]
+    if kind == "character_swap":
+        assert any(row["class_type"] == "LoraLoaderModelOnly" and row["inputs"]["lora_name"] == generation.CHARACTER_SWAP_FILENAME for row in graph.values())
+
+
+@pytest.mark.parametrize("kind", ["source_free", "masked", "character_swap"])
+def test_compile_job_missing_actual_mask_contribution_fails_before_emission(tmp_path, monkeypatch, kind):
+    from astrid.packs.h3_av.shared import compile as compiler, generation
+    import vibecomfy.workflow_bundle
+
+    job, bindings = _feature_job(tmp_path, kind)
+    original = generation._generation_lowerings
+    monkeypatch.setattr(generation, "_generation_lowerings", lambda callbacks:
+                        tuple(stage for stage in original(callbacks) if stage.name != "masks"))
+    monkeypatch.setattr(vibecomfy.workflow_bundle, "emit_bundle", lambda *args, **kwargs: pytest.fail("emission preceded dependency resolution"))
+    with pytest.raises(CompilationError, match="sample requires missing handles.*sampling_model.*sampling_latent"):
+        compiler.compile_job(job, bindings, tmp_path / "compiled")
+    assert not list((tmp_path / "compiled").rglob("workflow.py"))
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_continuation_refuses_prefix_audio_grants_before_artifacts(tmp_path, fixed):
+    import subprocess
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from tests.packs.h3_av.test_native_v2_contract import _av
+
+    source = tmp_path / "source.mkv"
+    _av(source, frames=42, color="blue", frequency=440)
+    raw = {"version": 2, "prompt": "Continue", "duration": 2, "continuation": True,
+           "media": [{"id": "prefix", "asset": "source", "role": "timeline", "modality": "video",
+                      "at": {"frame": 0}, "range": [0, 1.75], "edit": [{"stream": "audio", "during": [0, 1]}]}]}
+    files = {"source": str(source)}
+    if fixed:
+        voice = tmp_path / "voice.wav"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        "sine=frequency=880:sample_rate=48000:duration=1", "-ac", "1", str(voice)], check=True, capture_output=True)
+        files["voice"] = str(voice)
+        raw["media"].append({"id": "voice", "asset": "voice", "role": "reference", "modality": "audio"})
+        raw["media"][0]["edit"][0]["guides"] = ["voice"]
+    prepared = prepare_request(normalize_request(raw), asset_map=files)
+    with pytest.raises(CompilationError, match=r"prefix.edit\[0\].*continuation prefix.*second job"):
+        compile_job(prepared["job"], {key: prepared[key] for key in
+                    ("assets", "occurrence_bindings", "request_digest")}, tmp_path / "compiled")
+    assert not list((tmp_path / "compiled").rglob("*"))
+
+
+def test_zero_only_grant_order_seals_the_inert_sampler_seed(tmp_path):
+    import copy
+    from tests.packs.h3_av.test_character_swap import _files, _request
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.compile import compile_job
+
+    files = _files(tmp_path, source=True)
+    jobs = []
+    for first, second in ((0, 17), (17, 0)):
+        raw = _request(source=True, adapter=False)
+        raw["settings"]["seed"] = 99
+        edit = raw["media"][0]["edit"][0]
+        edit.update(mask={"rectangle": [0, 0, 64, 64]}, strength=0, seed=first)
+        raw["media"][0]["edit"].append({**copy.deepcopy(edit), "seed": second})
+        prepared = prepare_request(normalize_request(raw), asset_map={key: str(path) for key, path in files.items()})
+        job = prepared["job"]
+        assert all(grant["seed"] is None for grant in job["grants"])
+        assert job["sampling"]["seed"] == first
+        compiled = compile_job(job, {key: prepared[key] for key in
+                    ("assets", "occurrence_bindings", "request_digest")}, tmp_path / f"compiled-{first}")
+        graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=compiled["workflow_inputs"])
+        assert next(row["inputs"]["noise_seed"] for row in graph.values() if row["class_type"] == "RandomNoise") == first
+        jobs.append(job)
+    assert jobs[0]["grants"] == jobs[1]["grants"]
+    assert jobs[0] != jobs[1]
+
+
+def test_compile_job_uses_frozen_job_without_request_or_route_selection(tmp_path, monkeypatch):
+    from PIL import Image
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared import compile as compiler
+
+    reference = tmp_path / "reference.png"
+    Image.new("RGB", (64, 64), "blue").save(reference)
+    preparation = prepare_request(normalize_request({
+        "version": 2, "duration": 1, "prompt": "The subject in <Picture 1> waves.",
+        "media": [{"id": "subject", "asset": "subject", "role": "reference", "modality": "image"}],
+    }), asset_map={"subject": str(reference)})
+    bindings = {key: preparation[key] for key in ("assets", "occurrence_bindings", "request_digest")}
+    preparation["request"]["prompt"] = "This unsealed request must never be consulted."
+    monkeypatch.setattr(compiler, "branch_for", lambda *_: pytest.fail("compile_job selected a request route"))
+    result = compiler.compile_job(preparation["job"], bindings, tmp_path / "compiled")
+    graph = load_workflow_any(result["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=result["workflow_inputs"])
+    target = next(row for row in graph.values() if row["class_type"] == "MiniMaxH3ReferenceToVideo")
+    assert target["inputs"]["prompt"] == preparation["job"]["prompt"]
+    assert result["request_digest"] == bindings["request_digest"]
+    assert result["capabilities"]["conditioning"][0]["occurrence"] == preparation["job"]["conditioning"][0]["occurrence"]
+
+
 def _assert_single_public_video(compiled: dict, *, internal_outputs: list[str]) -> None:
     persisted = json.loads(Path(compiled["manifest_path"]).read_text())
     public = persisted["capabilities"]["public_generation"]
