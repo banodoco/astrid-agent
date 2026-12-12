@@ -312,7 +312,7 @@ def _materialize_managed_generation_result(
 ) -> dict[str, Any]:
     """Rebase one producer envelope into the host-owned output spool.
 
-    ``after_outputs`` (a vibecomfy.workflows hook, see ``_after_outputs``) sees the copied output
+    ``after_outputs`` (a vibecomfy.workflows hook, see ``_after_outputs``) sees the staged output
     files before their digests are recorded here, and may replace them (h3's composed candidate).
     """
     output_root = output_root.expanduser().resolve()
@@ -356,21 +356,25 @@ def _materialize_managed_generation_result(
 
     def reserve_destination(name: str, fallback: str, source: Path) -> Path:
         destination = outputs_root / _friendly_output_name(name, fallback, taken)
-        if destination.exists() and destination.resolve() != source.resolve():
+        if destination.is_symlink() or (
+            destination.exists() and destination.resolve() != source.resolve()
+        ):
             raise AstridValueError(f"managed output destination collides: {destination.name}")
         return destination
 
     for output in result.outputs:
-        source = (producer_root / output.path).resolve(strict=True)
+        declared_source = producer_root / output.path
+        source = declared_source.resolve(strict=True)
         try:
             source.relative_to(producer_root)
         except ValueError as exc:
             raise AstridValueError(f"managed output escapes producer custody: {output.path}") from exc
-        if not source.is_file() or source.is_symlink():
+        if not source.is_file() or declared_source.is_symlink():
             raise AstridValueError(f"managed output is not a regular file: {output.path}")
         destination = reserve_destination(source.name, output.output_port, source)
         if destination.resolve() != source:
-            shutil.copy2(source, destination)
+            # Transfer the verified file within the job spool without another copy of its bytes.
+            source.replace(destination)
         rebased = output.to_dict()
         rebased["path"] = destination.relative_to(managed_root).as_posix()
         rebased["output_port"] = "vibecomfy_run"

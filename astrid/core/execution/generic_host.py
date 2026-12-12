@@ -246,6 +246,7 @@ from astrid.core.execution.provider_route_grant import (
 )
 from astrid.core.execution.task_scope import TaskScopeUnresolved
 from astrid.core.execution.task_scope import spawn as spawn_task_scope
+from astrid.core.execution.terminal_publication import publish_before_cleanup
 from astrid.core.execution.terminal_result import serialize_terminal_result
 from astrid.core.execution.thumbnails import (
     THUMBNAIL_RECIPE_VERSION,
@@ -7319,6 +7320,10 @@ class GenericPackHost:
         machine = resolve_machine(policy["kind"]).for_host(
             provider, begin=lambda lease: target_context.begin(lease, cancel_signal),
             done=target_context.done)
+        defer_cleanup = getattr(machine, "defer_cleanup", None)
+        if callable(defer_cleanup):
+            # Internal attempt state only: the finalizer never enters the result.
+            defer_cleanup(lambda finalize: terminal.update(machine_finalizer=finalize))
         timing = phase_timing.PhaseTiming() if is_runpod else None
         job = MachineJob(
             entry=entry, mode=metadata.get("mode"), policy=policy,
@@ -7340,7 +7345,7 @@ class GenericPackHost:
                                      poll_seconds=float(filesystem.environ.get("ASTRID_MACHINE_POLL_SECONDS") or 5.0),
                                      on_claim=claimed, on_failure=failed)
         finally:
-            # Success and failure both carry the one timing block (release is done by now).
+            # Deferred cleanup may still hold the lease active at publication.
             phase_timing.attach(terminal.get("machine"), timing)
         terminal["machine"] = {**terminal.get("machine", {}), "manifest_sha256": fetched.get("manifest_sha256"),
                                "files": sorted(fetched.get("files", {})), "process_id": fetched.get("process_id")}
@@ -13872,15 +13877,7 @@ class GenericPackHost:
                     _terminal["ensure_failure"](_terminal["error"])
                 except BaseException as reporting_error:
                     _terminal["reporting_error"] = reporting_error
-            # Publish terminal evidence before any release/cleanup can stall.
-            try:
-                self._write_task_result(_terminal)
-            except BaseException as receipt_error:
-                _terminal.update(minimal=True, write_attempted=False)
-                self._write_task_result(_terminal)
-            if _terminal.get("recorded"):
-                pump_stop.set()
-                pump_thread.join(timeout=2)
+            publish_before_cleanup(self._write_task_result, _terminal, pump_stop, pump_thread, cleanup_errors)
             if child_bridge is not None:
                 child_bridge.revoke()
                 with self._process_lock:
