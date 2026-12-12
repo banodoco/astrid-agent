@@ -613,8 +613,12 @@ def _machine_policy(admitted, *, engine, consent, preview=False):
         policy["gpu_types"] = list(placement.policy.gpu_types)
     if idle is not None:
         policy["idle_timeout_s"] = idle
-    if preview:
-        return policy
+    # A preview (dry-run readiness or a paid quote) runs the same admitted
+    # local policy check as submission: check_policy only invokes the
+    # machine's validate_policy on a copy, with no binding or transport, so
+    # an invalid policy is refused here instead of quoted as validated.
+    # The preview flag is retained for callers; it no longer skips the check.
+    _ = preview
     try:
         admitted.check_policy(policy)
     except Exception as exc:  # noqa: BLE001 - a provider refusal must stop before invocation
@@ -2527,6 +2531,12 @@ class GenerationFacade:
             if align == 'trust':
                 readiness['alignment'] = {'mode': 'trust', 'verified': False}
             if not quote:
+                if is_remote_target:
+                    # Ordinary dry-run readiness must not appear validated
+                    # while the provider policy is unchecked: run the same
+                    # local validate_policy as submission (no binding or
+                    # transport) and refuse an invalid policy here.
+                    _machine_policy(admitted, engine=remote_engine, consent=code_consent, preview=True)
                 return readiness
             placement_policy = _machine_policy(admitted, engine=remote_engine, consent=code_consent, preview=True)
 
