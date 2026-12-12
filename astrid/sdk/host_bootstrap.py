@@ -921,10 +921,11 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
     the whole group is refused.
 
     On Darwin a member whose leader is gone has no surviving original waiter and
-    Runtime grants no signal authority without one. Such a group is refused with
-    :class:`PackHostBootstrapError` before any signal, and a native custody
-    refusal is converted to the same typed error. The caller's markers are then
-    kept and nothing is relaunched while any member survives.
+    Runtime grants no signal authority without one. Before the first (TERM) round
+    only, such a group is refused with :class:`PackHostBootstrapError` and nothing
+    is signalled. In any round, Runtime's typed native custody refusal is converted
+    to the same typed error; any other exception propagates unchanged. The caller's
+    markers are then kept and nothing is relaunched while any member survives.
     """
     if pgid <= 1 or pgid == platform.process_group(os.getpid()):
         raise PackHostBootstrapError("refusing to signal an unsafe process group")
@@ -939,7 +940,8 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
             return forced
         if not leader_birth:
             raise PackHostBootstrapError("registered host group lacks a leader birth anchor")
-        if sys.platform == "darwin" and _darwin_group_leader_gone(pgid, leader_birth):
+        if (sys.platform == "darwin" and sig == platform.TERM
+                and _darwin_group_leader_gone(pgid, leader_birth)):
             raise PackHostBootstrapError(_DARWIN_ORPHAN_REFUSAL)
         try:
             signal_observed_group(pgid, sig, leader_birth=leader_birth)
@@ -950,6 +952,8 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
         except OSError as exc:
             raise PackHostBootstrapError("prior host group cannot be signalled safely") from exc
         except Exception as exc:
+            # By design only Runtime's typed custody refusal is converted; any other
+            # exception (a programming error included) propagates unchanged.
             if sys.platform == "darwin" and _is_native_custody_refusal(exc):
                 raise PackHostBootstrapError(
                     "Darwin refused to signal the prior host group without retained authority; "

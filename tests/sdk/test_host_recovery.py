@@ -303,31 +303,45 @@ def test_gone_host_with_empty_group_is_dropped_and_relaunched(harness):
     assert harness.marker()["pid"] == FAKE_PID
 
 
-# Declared platform split (Lead RULING 7660464644 item 2). Linux keeps the success
-# expectation. On Darwin the orphan's only valid waiter was the dead leader and
-# Runtime grants no signal authority without it, so recovery is a typed refusal
-# that keeps the orphan and both markers and launches nothing.
-@pytest.mark.parametrize("native", [
-    pytest.param("linux", marks=pytest.mark.linux_native),
-    pytest.param("darwin", marks=pytest.mark.darwin_native),
-])
-def test_dead_leader_with_surviving_member_is_killed_then_dropped(harness, native):
+def test_dead_leader_with_surviving_member_is_killed_then_dropped(harness):
     proc, member = harness.host(child="child")
     harness.kill_leader(proc)
     assert not _gone(member, 0.2), "the orphan must be alive before recovery"
-    if native == "darwin":
-        registration = harness.marker()
-        ready = harness.marker("generic-host.ready.json")
-        with pytest.raises(host_bootstrap.PackHostBootstrapError, match="Darwin"):
-            harness.ensure()
-        assert not _gone(member, 0.2), "Darwin must keep the orphan it cannot settle"
-        assert not harness.launches, "no relaunch while a group member survives"
-        assert harness.marker() == registration and harness.marker()["pid"] == proc.pid
-        assert harness.marker("generic-host.ready.json") == ready
-        return
     harness.ensure()
     assert _gone(member), "orphan in the dead host's group must be killed"
     assert len(harness.launches) == 1 and harness.marker()["pid"] == FAKE_PID
+
+
+def test_darwin_dead_leader_with_surviving_member_is_refused_without_signal(tmp_path, monkeypatch):
+    """Declared Darwin split of the case above (Lead RULING 7660464644 item 2), as a seam contract.
+
+    The orphan's only valid waiter was the dead leader and Darwin grants no signal
+    authority without it, so retirement must refuse with the typed orphan refusal,
+    signal nothing and keep both markers byte-identical. Darwin is simulated through
+    the census and signal seams; the native Darwin run is held for the 38-L10
+    fixture map and darwin selector edit.
+    """
+    leader, member, birth = 5000, 5001, "darwin-birth-1"
+    monkeypatch.setattr(host_bootstrap.sys, "platform", "darwin")
+    monkeypatch.setattr(host_bootstrap.platform, "process_group", lambda _pid: 1)
+    monkeypatch.setattr(host_bootstrap, "_process_snapshot",
+                        lambda: {member: SimpleNamespace(pid=member, pgid=leader, birth="member-birth")})
+    monkeypatch.setattr(host_bootstrap, "_host_pid_alive", lambda pid: pid == member)
+    monkeypatch.setattr(host_bootstrap, "_registered_host_status", lambda _state: "gone")
+    signalled = []
+    monkeypatch.setattr(host_bootstrap, "signal_observed_group",
+                        lambda *args, **kwargs: signalled.append((args, kwargs)))
+    state = {"pid": leader, "process_birth_id": birth, "support_root": str(tmp_path)}
+    registration, ready = tmp_path / "generic-host.json", tmp_path / "generic-host.ready.json"
+    registration.write_text(json.dumps(state), encoding="utf-8")
+    ready.write_text(json.dumps({"pid": leader, "process_birth_id": birth}), encoding="utf-8")
+    before = (registration.read_bytes(), ready.read_bytes())
+
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="leader is gone"):
+        host_bootstrap._retire_host_locked(state, tmp_path)
+
+    assert signalled == [], "no signal may reach an orphan whose waiter is gone"
+    assert (registration.read_bytes(), ready.read_bytes()) == before
 
 
 def test_live_host_with_stale_source_is_retired_by_registration_when_idle(harness):
