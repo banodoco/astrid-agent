@@ -1353,23 +1353,68 @@ def _timing_ok(block):
             <= stamps["job_started_at"] <= stamps["job_ended_at"] <= stamps["released_at"])
 
 
-def test_a_successful_job_carries_the_phase_timing_block_and_no_receipt(journey):
+def _published_timing_ok(block):
+    """The block as published: CT-6 defers reset until after terminal
+    publication, so it ends at ``job_ended_at`` with no release stamp yet."""
+    assert block["schema"] == "astrid.generation.phase-timing.v1"
+    stamps = block["stamps"]
+    assert "capacity_wait_started_at" not in stamps
+    assert block["phases"]["capacity_wait"] is None
+    assert "released_at" not in stamps, "release stamp preceded deferred cleanup"
+    assert (stamps["claimed_at"] <= stamps["preparation_ended_at"]
+            <= stamps["job_started_at"] <= stamps["job_ended_at"])
+
+
+def _capture_timing_collectors(monkeypatch):
+    """Observe the real PhaseTiming collectors the host creates for jobs."""
+    from astrid.core.execution import phase_timing
+
+    captured = []
+
+    class _Capturing(phase_timing.PhaseTiming):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            captured.append(self)
+
+    monkeypatch.setattr(phase_timing, "PhaseTiming", _Capturing)
+    return captured
+
+
+def _completed_timing(captured, published):
+    """Bounded observation of the same job's collector through deferred
+    cleanup: stamps must match the published block, then gain released_at."""
+    published_stamps = published["stamps"]
+    deadline = time.monotonic() + 60
+    while True:
+        for collector in captured:
+            stamps = collector.block()["stamps"]
+            if "released_at" in stamps and all(
+                    stamps.get(name) == value for name, value in published_stamps.items()):
+                return collector.block()
+        assert time.monotonic() < deadline, "deferred cleanup never stamped released_at"
+        time.sleep(0.05)
+
+
+def test_a_successful_job_carries_the_phase_timing_block_and_no_receipt(journey, monkeypatch):
     j = journey
+    captured = _capture_timing_collectors(monkeypatch)
     s = j.start()
     j.claim()
     first = j.image()
     assert first.ok, first.to_dict()
     machine = s["client"].tasks.show(first.task_id).data["result"]["machine"]
-    _timing_ok(machine["timing"])
+    _published_timing_ok(machine["timing"])
     assert machine["timing"]["phases"]["collection"]["seconds"] is not None
     assert _receipts()[1] == []
+    _timing_ok(_completed_timing(captured, machine["timing"]))
     _released(s["provider"], j.release())
 
 
-def test_an_execution_failure_writes_a_receipt_and_both_records_carry_timing(journey):
+def test_an_execution_failure_writes_a_receipt_and_both_records_carry_timing(journey, monkeypatch):
     from astrid.core._shared import run_logs
 
     j = journey
+    captured = _capture_timing_collectors(monkeypatch)
     s = j.start()
     j.claim()
     s["provider"].job_failure = (1, (FRAME + json.dumps({"code": "generation_failed", "category": "execution"}) + "\n").encode())
@@ -1383,7 +1428,8 @@ def test_an_execution_failure_writes_a_receipt_and_both_records_carry_timing(jou
     assert receipt["collection"]["bytes"] == 0
     assert receipt["collection"]["cap_bytes"] == run_logs.CAP_BYTES
     assert receipt["files"] == []
-    _timing_ok(receipt["timing"])
+    _published_timing_ok(receipt["timing"])
+    _timing_ok(_completed_timing(captured, receipt["timing"]))
     _released(s["provider"], j.release())
 
 

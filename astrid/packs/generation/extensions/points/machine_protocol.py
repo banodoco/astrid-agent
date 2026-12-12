@@ -40,7 +40,10 @@ under "Generation machines". Its driver is the contract in miniature:
 lease, keep-warm and idle options at the policy top level and inside any
 ``policy`` or ``preferences`` sub-mapping, retained policies accept those
 lease options, and per-call ``recover`` returns the durable call ID recorded
-for the admitted attempt without resubmitting. The example is replayed as a
+for the admitted attempt without resubmitting. Each driver's ``describe``
+supplies the machine record's real ``id``, ``placement`` (its kind) and
+``machine`` (its ``<pack>.<kind>`` contribution ID), for the call ID on
+per-call and for the lease ID on retained. The example is replayed as a
 fixture by ``tests/core/extensions/test_generation_machine_point.py`` (which
 pins the ``example_cloud.burst`` and ``example_cloud.rented`` references for
 its consumers) and driven through the real facade and host by

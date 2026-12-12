@@ -380,7 +380,7 @@ class _PerCallDriver:
         self.adapter = adapter
 
     def describe(self, call_id):
-        return {"id": call_id}
+        return {"id": call_id, "placement": "burst", "machine": "example_cloud.burst"}
 
     def submit(self, job, *, cancelled):
         key = job.attempt.key
@@ -428,7 +428,8 @@ class _RetainedDriver:
         return lease
 
     def describe(self, lease):
-        return {"id": lease["lease_id"]}
+        return {"id": lease["lease_id"], "placement": "rented",
+                "machine": "example_cloud.rented"}
 
     def start(self, lease, job, *, cancelled):
         EVENTS.append(("rented", "start", lease["lease_id"]))

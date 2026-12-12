@@ -209,3 +209,49 @@ def test_retained_provider_runs_through_facade_and_host(machine_journey):
     assert machine["placement"] == "rented"
     assert machine["machine"] == "example_cloud.rented"
     assert re.fullmatch(r"[0-9a-f]{64}", machine["manifest_sha256"])
+
+
+@pytest.mark.timeout(900)
+def test_same_host_alternates_per_call_and_retained_through_one_entry(machine_journey):
+    """One host, one supported entry: burst, rented, burst again."""
+    state = machine_journey
+    driver = state.documented.driver
+    rented = {"kind": "rented", "machine": "existing-machine", "policy": {"idle_timeout_s": 60}}
+
+    call_ids = []
+    for placement, kind in (("burst", "burst"), (rented, "rented"), ("burst", "burst")):
+        result = _image(state, placement)
+        assert result.ok, result.to_dict()
+        module = driver_module(driver)
+        assert module is not None
+        delivered = deliver_generation(result, client=state.client,
+                                       out=state.tmp / f"out-{kind}-{len(call_ids)}",
+                                       project=state.project)
+        assert Path(delivered["image_paths"][0]).read_bytes() == module.RESULT_PNG
+        machine = _task_machine(state, result)
+        assert machine["placement"] == kind
+        assert machine["machine"] == f"example_cloud.{kind}"
+        assert re.fullmatch(r"[0-9a-f]{64}", machine["manifest_sha256"])
+        rows = [r for r in result.to_dict()["manifest"]["outputs"] if r.get("role") == "result"]
+        assert rows and any(_sha256(module.RESULT_PNG) in str(value)
+                            for row in rows for value in row.values())
+        if kind == "burst":
+            call_ids.append(machine["id"])
+
+    # Each burst admission pins its own contribution and pack, unpaid; the
+    # second burst is a new durable call, never a resubmit of the first.
+    assert len(call_ids) == 2 and call_ids[0] != call_ids[1]
+    for call_id in call_ids:
+        job = module._JOBS[call_id]
+        assert job.policy["machine_ref"] == state.documented.refs["burst"]
+        assert job.policy["pack_digest"] == state.documented.digest
+        assert job.policy["lifecycle"] == "per_call" and job.policy["paid"] is False
+    submits = [e for e in driver_events(driver, "burst") if e[1] == "submit"]
+    assert [e[2] for e in submits] == call_ids
+    envelopes = [e[2] for e in driver_events(driver, "burst") if e[1] == "envelope_sha256"]
+    assert envelopes == [module._JOBS[c].worker_digest(module._JOBS[c].worker_document())
+                         for c in call_ids]
+    assert all(re.fullmatch(r"[0-9a-f]{64}", value) for value in envelopes)
+    ops = [e[1] for e in driver_events(driver, "rented")]
+    assert ops == ["binding", "claim", "begin", "start", "poll", "fetch", "release", "done"]
+    assert ("rented", "release", True) in driver_events(driver, "rented")

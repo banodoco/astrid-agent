@@ -1791,7 +1791,8 @@ def test_documented_per_call_recovers_by_durable_id_and_refuses_lease_options(do
     assert restarted.recover(attempt) == call_id
     assert len([e for e in module.EVENTS if e[0] == "burst" and e[1] == "submit"]) == 1
 
-    assert bound.describe(call_id) == {"id": call_id}
+    assert bound.describe(call_id) == {"id": call_id, "placement": "burst",
+                                       "machine": "example_cloud.burst"}
     assert bound.poll(call_id)["state"] == "exited"
     fetched = bound.fetch(call_id, tmp_path / "fetched")
     manifest = tmp_path / "fetched" / "manifest.json"
@@ -1817,3 +1818,6 @@ def test_documented_retained_accepts_lease_policy_and_runs_a_job(documented_pack
     ops = [e[1] for e in module.EVENTS if e[0] == "rented"]
     assert ops == ["binding", "claim", "begin", "start", "poll", "fetch", "release", "done"]
     assert ("rented", "release", True) in module.EVENTS
+    assert bound.describe({"lease_id": "example-cloud-lease-1"}) == {
+        "id": "example-cloud-lease-1", "placement": "rented",
+        "machine": "example_cloud.rented"}
