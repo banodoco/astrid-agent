@@ -2647,6 +2647,48 @@ class TestV3AuthoringAdvisories(MinimalPackTestCase):
         _write(root / "pack.yaml", manifest)
         _write(root / "actions" / "run.py", "def run(value=None):\n    return value\n")
 
+    def _pack_in_folder_named_video(self) -> Path:
+        root = self.make_pack_root("video")
+        self.write_v3_pack(
+            root,
+            manifest="""schema_version: 3
+id: test_pack
+name: Test Pack
+version: 0.1.0
+pack_api: "2.3"
+description: Return the supplied value.
+actions:
+  run:
+    description: Return the supplied value.
+    invocation: {kind: python, path: actions/run.py, function: run}
+    inputs:
+      - {name: value, type: string, description: Value to return., required: false}
+    outputs:
+      - {name: result, type: string, description: The value.}
+""",
+        )
+        return root
+
+    def test_pack_checked_on_its_own_may_live_in_any_folder(self) -> None:
+        # resources/video holds astrid_video: a pack checked by itself is
+        # named by its manifest, not its folder.
+        from astrid.core.pack.cli_basic import _validation_errors
+        from astrid.core.pack.validate_first_party import validate_pack_roots
+
+        root = self._pack_in_folder_named_video()
+        report = validate_pack_roots((root,), context="standalone", root=root)
+        self.assertEqual(list(report.errors), [])
+        self.assertEqual(_validation_errors(root, list(report.errors)), [])
+
+    def test_pack_in_a_packs_folder_still_needs_its_folder_named_for_it(self) -> None:
+        from astrid.core.pack.validate_first_party import validate_pack_roots
+
+        root = self._pack_in_folder_named_video()
+        errors, _ = validate_pack(root)
+        self.assertTrue(any("must match folder name 'video'" in e for e in errors), errors)
+        report = validate_pack_roots((root,), context="assembled")
+        self.assertTrue(any("must match folder name 'video'" in e for e in report.errors), report.errors)
+
     def test_incomplete_optional_authoring_metadata_is_actionable_warning(self) -> None:
         root = self.make_pack_root()
         self.write_v3_pack(

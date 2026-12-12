@@ -241,14 +241,24 @@ class PackLayoutContractError(ValidationError):
 class PackValidator:
     """Validates an external pack directory statically."""
 
-    def __init__(self, pack_root: Path):
+    def __init__(self, pack_root: Path, *, standalone: bool = False):
         self.pack_root = pack_root.resolve()
+        # A pack checked on its own is named by its manifest; only a packs
+        # folder, where packs are found by folder, needs the folder named
+        # after the pack id.
+        self.standalone = standalone
         self.errors: list[str] = []
         self.warnings: list[str] = []
         self._pack_data: Optional[dict[str, Any]] = None
         self._layout_issues: list[LayoutValidationIssue] = []
         self._layout_exceptions: list[PackLayoutException] = []
         self._schema_cache: dict[tuple, tuple[dict[str, Any], Registry]] = {}
+
+    def _standalone_pack_id(self) -> str | None:
+        if not self.standalone or not isinstance(self._pack_data, dict):
+            return None
+        pack_id = self._pack_data.get("id")
+        return pack_id if isinstance(pack_id, str) and pack_id else None
 
     def validate(self) -> list[str]:
         """Run all validations. Returns list of error strings (empty = valid)."""
@@ -294,7 +304,7 @@ class PackValidator:
             )
 
             try:
-                validate_canonical_pack(self.pack_root)
+                validate_canonical_pack(self.pack_root, expected_pack_id=self._standalone_pack_id())
             except CanonicalPackValidationError as exc:
                 self.errors.append(str(exc))
                 return self.errors
@@ -311,7 +321,7 @@ class PackValidator:
             )
 
             try:
-                canonical = validate_canonical_pack(self.pack_root)
+                canonical = validate_canonical_pack(self.pack_root, expected_pack_id=self._standalone_pack_id())
             except CanonicalPackValidationError as exc:
                 self.errors.append(str(exc))
                 return self.errors
@@ -319,6 +329,7 @@ class PackValidator:
             self._validate_v3_authoring_metadata(canonical.definition)
             self._validate_v3_documentation()
             self._validate_v3_contract_schemas()
+            self._validate_v3_element_text(canonical.definition)
             self._validate_layout_contract(version=version)
             self._flush_layout_issues()
             return self.errors
@@ -1121,6 +1132,41 @@ class PackValidator:
         """Parse the small YAML frontmatter contract used by skill bundles."""
         return _parse_skill_frontmatter(text)
 
+    def _validate_v3_element_text(self, definition: Any) -> None:
+        """Check declared element capability text with the admission limits."""
+        from astrid.core.contracts.capability_schema import validate_capability_text
+
+        for key, declaration in definition.rendering.items():
+            if declaration["type"] != "element":
+                continue
+            path = self.pack_root / declaration["path"]
+            data = self._load_yaml(path, manifest_kind="element")
+            if data is None:
+                continue
+            rel = self._rel(path)
+            description = data.get("description")
+            short_description = data.get("short_description")
+            keywords = data.get("keywords")
+            try:
+                if description is not None and not isinstance(description, str):
+                    raise ValidationError("description must be a string")
+                if short_description is not None and not isinstance(short_description, str):
+                    raise ValidationError("short_description must be a string")
+                if keywords is not None and (
+                    not isinstance(keywords, list)
+                    or not all(isinstance(item, str) for item in keywords)
+                ):
+                    raise ValidationError("keywords must be a list of strings")
+                validate_capability_text(
+                    description if description is not None else "",
+                    short_description if short_description is not None else "",
+                    tuple(keywords) if keywords is not None else (),
+                    manifest_id=definition.declaration_id("rendering", key),
+                    error_cls=ValidationError,
+                )
+            except ValidationError as exc:
+                self.errors.append(f"{rel}: {exc}")
+
     def _validate_v3_contract_schemas(self) -> None:
         """Check inline and local JSON Schema contracts without resolving imports."""
         if self._pack_data is None:
@@ -1371,16 +1417,20 @@ class PackValidator:
             return str(path)
 
 
-def validate_pack(pack_root: str | Path) -> tuple[list[str], list[str]]:
+def validate_pack(
+    pack_root: str | Path, *, standalone: bool = False
+) -> tuple[list[str], list[str]]:
     """Validate an external pack directory.
 
     Args:
         pack_root: Path to the pack root directory.
+        standalone: The pack is checked on its own, so its folder may have
+            any name; inside a packs folder the folder must be the pack id.
 
     Returns:
         A tuple of (errors, warnings). Empty errors list means valid.
     """
-    validator = PackValidator(Path(pack_root))
+    validator = PackValidator(Path(pack_root), standalone=standalone)
     errors = validator.validate()
     return errors, validator.warnings
 

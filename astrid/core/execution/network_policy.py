@@ -15,6 +15,7 @@ import hmac
 import ipaddress
 import json
 import os
+import platform
 import socket
 import subprocess
 import sys
@@ -401,6 +402,11 @@ def _local_process_probe(command: Any) -> bool:
 
 def _patch_native_descendants(originals: MutableMapping[tuple[Any, str], Any]) -> None:
     """Fail closed when a Python provider tries to escape via a native child."""
+    # CPython 3.11 on Windows fills platform.uname() by running ``ver`` through
+    # the shell, which this guard refuses. packaging.markers.default_environment
+    # (pack compatibility in discovery) needs it inside every child, so take
+    # the standard library's own cached OS probe once, before the guard is armed.
+    platform.uname()
     original_popen = subprocess.Popen
 
     def check(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> None:

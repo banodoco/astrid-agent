@@ -237,8 +237,8 @@ def _clip(ctx, owner, row, limit, kind, verified, *, raw_window=False, bound_tra
             bound_tracks.append(captured)
 
 
-def add_media(ctx, command):
-    owner, limit = _owner(ctx, command['select'])
+def add_media(ctx, command, *, owner_info=None):
+    owner, limit = owner_info if owner_info is not None else _owner(ctx, command['select'])
     _exclusive(ctx, owner)
     # Automatic births also depend on promotion and legacy-group eligibility.
     # Keep absent fields guarded even when no pool removal follows the birth.

@@ -200,6 +200,8 @@ if sys.argv[1:2] == ["credential"]:
     os.environ.update(env)
     from astrid.core.util.credential_store import main
     raise SystemExit(main(sys.argv[2:]))
+if sys.argv[1:2] == ["python"]:
+    replace_process([python, *sys.argv[2:]], env)
 replace_process([python, "-X", "utf8", "-I", "-m", "astrid.omp_agent", *sys.argv[1:]], env)
 '''
 

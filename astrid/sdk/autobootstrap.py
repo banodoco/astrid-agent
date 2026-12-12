@@ -23,6 +23,8 @@ from astrid.sdk.lock_wait import thread_lock
 PROFILE = "astrid"
 RECONFIGURE_ACTION = "run the Astrid install line again"
 INSTALL_RUNTIME_ACTION = "run the Astrid install line again"
+# A busy acquisition lock means a peer is mid-start; reinstalling cannot help.
+RUNTIME_BUSY_ACTION = "retry in a moment, and run `astrid doctor` only if it keeps timing out"
 
 
 class AutoBootstrapError(RuntimeError):
@@ -214,7 +216,9 @@ def _acquisition_file_lock(
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise AutoBootstrapError(
-                        f"neutral runtime acquisition lock timed out; {RECONFIGURE_ACTION}",
+                        "Runtime acquisition lock timed out: another Astrid process is "
+                        f"starting or holding the Runtime; {RUNTIME_BUSY_ACTION}",
+                        next_action=RUNTIME_BUSY_ACTION,
                         code="runtime_acquisition_lock_timeout",
                     )
                 time.sleep(min(0.05, remaining))
@@ -259,6 +263,18 @@ def _lifecycle_result(
             raw_details = {}
             reason = str(raw_error or "launcher rejected the request")
         if raw_details.get("code") == "identity_mismatch":
+            release = _configured("ASTRID_INSTALL_RELEASE")
+            managed_by = _configured("ASTRID_INSTALL_MANAGED_BY")
+            prefix = Path(sys.prefix).resolve()
+            running_from_version = prefix.parent.parent.name == "versions"
+            correctly_managed = (release.isdigit() and (release == "0" or not release.startswith("0"))
+                                 and managed_by in ("", "pinokio"))
+            if running_from_version and not correctly_managed:
+                command = "run-astrid python"
+                raise AutoBootstrapError(
+                    f"This SDK script was started outside the Astrid launcher. Run it with `{command}`.",
+                    next_action=command, code="runtime_identity_mismatch", details=raw_details,
+                )
             stuck = raw_details.get('stuck_tasks')
             hints = [marker['hint'] for marker in stuck.values()
                      if isinstance(marker, Mapping) and isinstance(marker.get('hint'), str)] if isinstance(stuck, Mapping) else []
@@ -474,7 +490,8 @@ def ensure_runtime(*, start_pack_host: bool = True, data_root: str | Path | None
                 locks.enter_context(thread_lock(_ACQUISITION_LOCK, "in-process Runtime acquisition lock"))
             except TimeoutError as exc:
                 raise AutoBootstrapError(
-                    f"{exc}; {RECONFIGURE_ACTION}",
+                    f"{exc}; {RUNTIME_BUSY_ACTION}",
+                    next_action=RUNTIME_BUSY_ACTION,
                     code="runtime_acquisition_lock_timeout",
                 ) from exc
             locks.enter_context(_acquisition_file_lock(Path(data_root)))

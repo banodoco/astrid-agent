@@ -242,8 +242,9 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         for entry in broken:
             _print_broken_link(entry)
     _save_explicit_skill_policy(args)
-    # A sync that leaves a broken route in a view is not a success.
-    return 1 if broken else rc
+    # Broken source links are reported above; they do not invalidate a sync
+    # that successfully wrote the requested view.
+    return rc
 
 
 def _skill_policy(args: argparse.Namespace) -> tuple[bool, str]:

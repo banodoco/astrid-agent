@@ -323,6 +323,20 @@ _ENGINE_REASONS = frozenset({
     'unsupported engine service operation',
     'unsupported supervisor operation',
     'uv version differs from recipe',
+    # Whisper install checks (engine_runner_target), the custody marker
+    # publication checks and the Linux install-lock placement check.
+    'Linux engine install locking must run on the Linux engine machine',
+    'Whisper artifact staging is Windows resolve-once only',
+    'compiled lock has an altered Whisper source or hash',
+    'compiled lock has an invalid Whisper entry',
+    'compiled lock lacks the pinned Whisper entry',
+    'different supervisor incarnation retains its marker',
+    'pinned Whisper artifact hash mismatch',
+    'portable Whisper lock contains a local path',
+    'portable Whisper lock contains an invalid requirement',
+    'portable Whisper lock contains duplicate requirements',
+    'unsafe Whisper artifact temporary file',
+    'unsafe engine marker publication lock',
 })
 
 
@@ -905,6 +919,8 @@ class InstallReceipt:
     failed_step_id: str | None = None
     # Model directory the install bound; absent in receipts written before this field (then <root>/models).
     models_root: TargetPath | None = None
+    # Optional provenance for an exact managed offer. Legacy installs omit it.
+    managed_offer_sha256: Digest | None = None
 
 
 @dataclass(frozen=True)

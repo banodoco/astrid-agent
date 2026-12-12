@@ -176,6 +176,24 @@ def test_distinct_empty_and_identical_logs_remain_distinct_outputs(tmp_path):
     assert len({row['filename'] for row in published}) == 4
 
 
+def test_temporary_declared_log_is_uploaded_with_temporary_durability(tmp_path):
+    output = tmp_path / 'outputs'
+    output.mkdir()
+    diagnostic = output / 'codex-session.json'
+    diagnostic.write_text('{"schema":"test"}', encoding='utf-8')
+    run_logs.declare(output, run_logs.LogDecl(
+        name='codex-session', role='run', path=str(diagnostic.resolve()), durability='temporary',
+    ))
+
+    descriptors = GenericPackHost(pack_roots=[])._log_outputs(output, attempt=tmp_path)
+
+    assert len(descriptors) == 1
+    assert descriptors[0]['role'] == 'log'
+    assert descriptors[0]['output_port'] == 'logs'
+    assert descriptors[0]['name'] == 'codex-session'
+    assert descriptors[0]['durability'] == 'temporary'
+
+
 def test_collected_logs_are_outside_task_output_and_scratch_caps(tmp_path):
     attempt = tmp_path / 'attempt'
     output = attempt / 'outputs'

@@ -448,6 +448,33 @@ def _release0_service_command(version: Version, data: Path, *, windows: bool, lo
     return [str(python), "-X", "utf8", "-I", "-c", script]
 
 
+def _linux_birth_scope(birth: object) -> dict[str, str]:
+    """The boot and pid-namespace parts of a Linux birth id (proc-start-ticks:N;boot:B;pidns:P)."""
+    if not isinstance(birth, str) or not birth.startswith("proc-start-ticks:"):
+        return {}
+    scope = {}
+    for part in birth.split(";")[1:]:
+        key, sep, value = part.partition(":")
+        if sep and key in {"boot", "pidns"} and value:
+            scope[key] = value
+    return scope
+
+
+def _foreign_birth_scope(recorded: str, observed: object) -> str | None:
+    """Why a recorded birth id cannot name the process now at its pid, or None.
+
+    Both ids must carry the part that differs: a different boot means the recorded process
+    is gone; a different pid namespace (a record written inside a sandbox) means its pid
+    numbers another process here. Missing scope is never proof.
+    """
+    old, new = _linux_birth_scope(recorded), _linux_birth_scope(observed)
+    if old.get("boot") and new.get("boot") and old["boot"] != new["boot"]:
+        return "before this computer restarted"
+    if old.get("pidns") and new.get("pidns") and old["pidns"] != new["pidns"]:
+        return "in another process namespace, such as a sandbox"
+    return None
+
+
 def systemd_quote(value: str) -> str:
     # systemd performs specifier expansion even inside double quotes.
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("\n", "\\n") + '"'
@@ -543,6 +570,7 @@ class Service:
         # Retain our child handle for bookkeeping; C1 and the live recorded
         # process identity decide whether an unpublished owner can be stopped.
         self._foreground_process = None
+        self.stale_foreground: str | None = None  # why stop_foreground retired a record unsignaled
         if self.system == "darwin":
             self.path = self.home / "Library" / "LaunchAgents" / f"{LABEL}.plist"
         elif self.system == "linux":
@@ -1328,6 +1356,7 @@ class Service:
 
     def stop_foreground(self, *, expected: dict | None = None) -> None:
         """Stop the recorded incarnation when called under Runtime's C1 fence."""
+        self.stale_foreground = None
         if expected is None:
             raise RuntimeError("Use Runtime's validated installer stop handoff for foreground cleanup.")
         record = self.recorded()
@@ -1348,6 +1377,12 @@ class Service:
             raise ValueError("The foreground process identity is incomplete.")
         identity = platform.process_identity(pid)
         if identity is None:
+            return
+        if identity.get("pid") == pid and (why := _foreign_birth_scope(birth, identity.get("birth_id"))):
+            # This pid is another process; the recorded one is unreachable from here. Never signal
+            # it: the caller retires the unchanged record after C1 and logs this reason.
+            self.stale_foreground = (f"Cleared a stale foreground Runtime record: pid {pid} was started {why}, "
+                                     "so it was not signaled.")
             return
         if identity.get("pid") != pid or identity.get("birth_id") != birth:
             raise ValueError("The foreground process identity changed; refusing to signal it.")

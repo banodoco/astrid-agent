@@ -385,16 +385,19 @@ def plan_authoring_media(
         entry.pop("source", None)
         entry["media_id"] = row["digest"]
         entry["type"] = row["media_type"].split("/", 1)[0]
+        # Resolution belongs to the selected local bytes even when the alias
+        # already carried a catalog pin. Older catalog rows may omit still
+        # dimensions, and an old resolution would describe the prior object.
+        width, height = row.get("width"), row.get("height")
+        if width is not None and height is not None:
+            entry["resolution"] = f"{width}x{height}"
+        else:
+            entry.pop("resolution", None)
         # Catalog-bound rebinds retain authored labels and opaque fields.
         # Unmarked aliases receive the imported media metadata.
         if not had_catalog_binding:
             entry["media_type"] = row["media_type"]
             entry["filename"] = row["filename"]
-            width, height = row.get("width"), row.get("height")
-            if width is not None and height is not None:
-                entry["resolution"] = f"{width}x{height}"
-            else:
-                entry.pop("resolution", None)
             if "duration_seconds" in row:
                 entry["duration"] = row["duration_seconds"]
             else:
