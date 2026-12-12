@@ -14,6 +14,7 @@ import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+from time import time
 from typing import Any
 
 from astrid.core.contracts.errors import AstridError
@@ -266,10 +267,17 @@ class PlacementAdmission:
     contribution: Any = None
     registry: Any = None
     digest: str | None = None
+    approval_ref: str | None = None
 
     @property
     def runpod(self) -> bool:
         return self.contribution is not None and self.contribution.id == "runpod.runpod"
+
+    @property
+    def provider_binding(self) -> str:
+        from astrid.core.foundation.hash import canonical_json_digest
+
+        return canonical_json_digest((str(self.contribution.path.parents[2]), self.contribution.ref, self.digest))
 
     @property
     def identity(self) -> dict[str, Any]:
@@ -279,16 +287,112 @@ class PlacementAdmission:
         return {"machine_ref": c.ref, "pack_digest": self.digest,
                 "lifecycle": c.fields["lifecycle"], "paid": c.fields["paid"]}
 
-    def check_policy(self, policy: Mapping[str, Any]) -> None:
-        """Authorize no transport. Only the admitted machine's local validator may run."""
+    def check_source(self) -> None:
         from astrid.core.pack.identity import pack_digest
 
         c = self.contribution
         root = c.path.parents[2]
         if pack_digest(root) != self.digest:
             raise _refuse(f"{c.id} source changed after placement admission")
-        machine = self.registry.entry(c)
+
+    def check_policy(self, policy: Mapping[str, Any]) -> None:
+        """Authorize no transport. Only the admitted machine's local validator may run."""
+        self.check_source()
+        machine = self.registry.entry(self.contribution)
         machine.validate_policy(policy)
+
+
+@dataclass(frozen=True)
+class PaidCallApproval:
+    """One host-approved call. Prices are conservative upper bounds in millionths of a USD.
+
+    Only the digest of this record travels with the request. The SDK and host
+    independently read it from the host's private state. No provider, workflow
+    or generation option can issue an approval. Runtime assigns the attempt
+    after admission, so the host binds it durably before transport.
+    """
+
+    account_id: str
+    project_id: str
+    provider_binding: str
+    request_sha256: str
+    expires_at: int
+    max_usd_micros: int
+    compute_usd_micros: int
+    setup_usd_micros: int
+    storage_usd_micros: int
+    transfer_usd_micros: int
+
+    @classmethod
+    def read(cls, reference: str, *, excluded_roots=()) -> PaidCallApproval:
+        """Check consent and the host's independently maintained current account."""
+        import json
+        import os
+
+        from astrid.core.execution.generic_host import GenericPackHost
+        from astrid.core.execution.host_errors import HostError
+        from astrid.core.execution.machine_attempts import SQLiteMachineAttemptJournal
+        from astrid.core.foundation.hash import canonical_json_digest, validate_digest
+        from astrid.core.foundation.paths import REPO_ROOT
+        from astrid.sdk.storage_root import resolve_runtime_data_root
+
+        def private_record(path, directory_fd):
+            identity = SQLiteMachineAttemptJournal._check_file(path)
+            if directory_fd is None:
+                source = path.open("rb")
+            else:
+                fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
+                source = os.fdopen(fd, "rb")
+            with source:
+                info = os.fstat(source.fileno())
+                if (info.st_dev, info.st_ino) != identity or info.st_size > 4096:
+                    raise ValueError("invalid approval record")
+                return json.load(source)
+
+        try:
+            validate_digest(reference)
+            directory = resolve_runtime_data_root() / "machine-attempts"
+            if any(directory.resolve().is_relative_to(root.resolve()) for root in (REPO_ROOT, *excluded_roots)):
+                raise ValueError("unsafe approval directory")
+            with GenericPackHost._open_attempt_directory(directory, private_root=directory) as (fd, _):
+                document = private_record(directory / f"{reference}.approval.json", fd)
+                if canonical_json_digest(document) != reference:
+                    raise ValueError("approval changed")
+                approval = cls(**document)
+                validate_digest(approval.provider_binding)
+                validate_digest(approval.request_sha256)
+                account = private_record(directory / f"{approval.provider_binding}.account.json", fd)
+        except (HostError, AstridError, OSError, TypeError, ValueError) as exc:
+            raise ValueError("machine requires approved paid execution from the host") from exc
+        approval.check_bounds()
+        if account != {"account_id": approval.account_id}:
+            raise ValueError("paid execution differs from the current provider account")
+        return approval
+
+    def check_bounds(self) -> None:
+        if any(not isinstance(value, str) or not value.strip() for value in (self.project_id, self.account_id)):
+            raise ValueError("paid execution requires a project and provider account")
+        if type(self.expires_at) is not int or self.expires_at <= time():
+            raise ValueError("paid execution approval expired")
+        costs = (self.compute_usd_micros, self.setup_usd_micros, self.storage_usd_micros, self.transfer_usd_micros)
+        if (type(self.max_usd_micros) is not int or self.max_usd_micros <= 0
+                or any(type(cost) is not int or cost < 0 for cost in costs)):
+            raise ValueError("paid execution requires a known total cost bound")
+        if sum(costs) > self.max_usd_micros:
+            raise ValueError("paid execution exceeds the approved cost ceiling")
+
+
+def paid_request_sha256(*, policy, metadata, files, execution, build_commitment) -> str:
+    """Bind the frozen build and every input before Runtime assigns task and attempt IDs."""
+    from astrid.core.execution.machine_run import MachineJob
+
+    if (policy.get("paid") is not True or policy.get("lifecycle") != "per_call"
+            or not {"python", "companion", "source"} <= files.keys()):
+        raise ValueError("paid execution requires one per-call machine and a frozen workflow")
+    return MachineJob.worker_digest({
+        "policy": {k: v for k, v in policy.items() if k != "approval_ref"},
+        "metadata": metadata, "files": files, "execution": execution, "build_commitment": build_commitment,
+    })
 
 
 def _machine_admission(placement: Placement, *, repo: str | Path | None,

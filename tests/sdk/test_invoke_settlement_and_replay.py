@@ -337,6 +337,50 @@ def test_replayed_failed_task_reruns_with_fresh_key_when_asked():
     assert calls[1]["idempotency_key"] and calls[1]["idempotency_key"] != calls[0].get("idempotency_key")
 
 
+def test_paid_replay_cannot_allocate_a_fresh_key_or_bypass_approval(tmp_path, monkeypatch):
+    from astrid.core.generation.placement import paid_request_sha256
+    from astrid.sdk import remote
+    from astrid.sdk.exceptions import CapabilityValidationError
+    from tests.core.generation.test_placement_refused import OfflineApprover
+
+    host = OfflineApprover(tmp_path, monkeypatch)
+    policy = {"kind": "burst", "lifecycle": "per_call", "engine": "comfyui", "paid": True,
+              "machine_ref": "cloud_tools.burst@2", "pack_digest": "a" * 64}
+    files = {"python": "a" * 64, "companion": "b" * 64, "source": "c" * 64}
+    request = paid_request_sha256(policy=policy, metadata={}, files=files, execution={}, build_commitment=None)
+    reference = host.issue(request_sha256=request)
+    inputs = {name: {"digest": f"sha256:{digest}"} for name, digest in files.items()}
+    capability = SimpleNamespace(id="vibecomfy.run", capability_type="executor",
+                                 inputs=[SimpleNamespace(name=name, type="file") for name in inputs])
+    client, calls = _admit_kernel(None, [_resp("queued", _fresh_time()), _resp("failed", _old_time())])
+    preflights = []
+    client.get_object = lambda *_: pytest.fail("unexpected object transfer")
+    monkeypatch.setattr(remote, "_vibecomfy_invocation_preflight",
+                        lambda *args, **kwargs: preflights.append(True))
+
+    def invoke(ref=reference, **kwargs):
+        body = {**inputs, "placement_policy": json.dumps({**policy, "approval_ref": ref})}
+        return invocation._kernel_invoke(capability, kind="executor", project="project",
+                                         inputs=body, outputs={}, _client=client, **kwargs)
+
+    for rejected in ({"ref": None}, {"ref": "f" * 64}, {"rerun": True}, {"idempotency_key": "fresh"},
+                     {"idempotency_context": {"build_commitment": {"digest": "forged"}}}):
+        with pytest.raises(CapabilityValidationError):
+            invoke(**rejected)
+    assert calls == preflights == []
+    assert invoke()[5] is True
+    replay = invoke()
+    assert replay[5] is False and replay[4]["error"]["code"] == "replayed_failed_task"
+    assert "new approval" in replay[4]["error"]["message"]
+    assert [call["idempotency_key"] for call in calls] == [f"machine-call-{reference}"] * 2
+    assert len(preflights) == 2
+    monkeypatch.setattr(remote, "_vibecomfy_invocation_preflight",
+                        lambda *args, **kwargs: setattr(host, "now", 10_060))
+    with pytest.raises(CapabilityValidationError, match="expired"):
+        invoke()
+    assert len(calls) == 2
+
+
 def test_invoke_exposes_replay_label_on_the_result(monkeypatch):
     capability = _declared_capability()
     _stub_action_preflight(monkeypatch)

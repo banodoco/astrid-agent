@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from runtime_protocol.dirfd import filesystem
 
 from .host_errors import HostError
+from .machine_attempts import SQLiteMachineAttemptJournal
 
 
 def prepare_machine_inputs(terminal, inputs, build_context, baseline):
@@ -19,6 +20,73 @@ def prepare_machine_inputs(terminal, inputs, build_context, baseline):
     terminal["machine_input_baseline"] = baseline
 
 
+def _check_paid_job(job, task_data, metadata):
+    """Rebuild the approved request using host evidence, never worker declarations."""
+    from astrid.core.generation.placement import PaidCallApproval, paid_request_sha256
+
+    from .build_commitment import retain_context
+    from .generic_host import _admitted_task_spec
+
+    attempt = job.require_attempt()
+    authority = _admitted_task_spec(task_data).get("authority_context", {})
+    build = retain_context(authority, task_id=attempt.task_id, attempt_id=attempt.attempt_id)
+    execution = {k: v for k, v in job.inputs.items() if k not in job.files}
+    context = execution.pop("build_execution_context", None)
+    if build is not None and len(build.output_roles) != 1:
+        raise HostError("paid execution requires a single admitted build output")
+    if context != (build.for_role(build.output_roles[0]) if build is not None else None):
+        raise HostError("paid execution differs from the admitted build")
+    try:
+        approval = PaidCallApproval.read(job.policy["approval_ref"])
+        request = paid_request_sha256(
+            policy=job.policy, metadata=metadata, files=job.input_identity, execution=execution,
+            build_commitment=authority.get("build_commitment"),
+        )
+    except (TypeError, ValueError) as exc:
+        raise HostError(str(exc)) from exc
+    if (approval.account_id != attempt.account_id or approval.project_id != attempt.project_id
+            or approval.provider_binding != attempt.provider_binding or approval.request_sha256 != request):
+        raise HostError("paid execution differs from the approved account, project, provider, build or inputs")
+
+
+class _PaidCallJournal(SQLiteMachineAttemptJournal):
+    """One budget can fund only one host-admitted attempt, even across task retries."""
+
+    def __init__(self, attempt, *, approval_ref, excluded_roots):
+        super().__init__(attempt, excluded_roots=excluded_roots)
+        self._approval_ref = approval_ref
+
+    def reserve_submit(self, attempt):
+        from astrid.core.generation.placement import PaidCallApproval
+
+        # Commit the grant before the ordinary submit intent. A crash between
+        # them leaves only this same attempt eligible for the insert race.
+        with self._transaction(attempt) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS paid_calls (
+                reference TEXT PRIMARY KEY, identity TEXT UNIQUE NOT NULL,
+                approval TEXT NOT NULL, fence INTEGER NOT NULL
+            )""")
+            binding = (attempt.idempotency_key, attempt.approval_sha256, attempt.fence)
+            db.execute("INSERT INTO paid_calls VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
+                       (self._approval_ref, *binding))
+            row = db.execute("SELECT identity,approval,fence FROM paid_calls WHERE reference=?",
+                             (self._approval_ref,)).fetchone()
+            if row is None or tuple(row) != binding:
+                raise HostError("paid approval is already bound to another attempt, request or fence")
+            try:
+                approval = PaidCallApproval.read(self._approval_ref)
+            except ValueError as exc:
+                raise HostError(str(exc)) from exc
+        winner = super().reserve_submit(attempt)
+        if winner:
+            # A competing writer can delay the submit transaction past expiry.
+            try:
+                approval.check_bounds()
+            except ValueError as exc:
+                raise HostError(str(exc)) from exc
+        return winner
+
+
 def _admit_machine_job(owner, selected, task_data, policy, inputs, *, root, task_id, attempt_id, fence, terminal):
     """Bind the job to the same provider account before any machine work."""
     from . import phase_timing
@@ -26,9 +94,11 @@ def _admit_machine_job(owner, selected, task_data, policy, inputs, *, root, task
     from .machine_attempts import admit_job
     from .machine_run import WORKFLOW_FILE_ENTRY, MachineJob
 
-    if selected.paid:
+    if selected.paid and (selected.lifecycle != "per_call" or not isinstance(policy.get("approval_ref"), str)):
         # A manifest declaration and code approval grant no spending authority.
         raise HostError("machine requires approved paid execution before submission")
+    if not selected.paid and "approval_ref" in policy:
+        raise HostError("selected machine cannot use a paid call approval")
     metadata = (_task_generation_intent(task_data) or {}).get("metadata") or {}
     entry = metadata.get("model")
     if not isinstance(entry, str) or not entry or entry == WORKFLOW_FILE_ENTRY:
@@ -56,13 +126,17 @@ def _admit_machine_job(owner, selected, task_data, policy, inputs, *, root, task
         account = getattr(owner, "provider_account_ref", None)
         if not isinstance(account, str) or not account.strip():
             raise HostError("machine binding has no admitted provider account")
-    provider = owner.get(
-        kind=policy["kind"], engine=policy.get("engine"),
-        preferences=policy.get("preferences"), job=True,
-    )
-    if not legacy and (owner.provider_account_ref != account
-                       or getattr(provider, "provider_account_ref", account) != account):
-        raise HostError("machine binding changed its admitted provider account")
+
+    def get_provider():
+        provider = owner.get(kind=policy["kind"], engine=policy.get("engine"),
+                             preferences=policy.get("preferences"), job=True)
+        if not legacy and (owner.provider_account_ref != account
+                           or getattr(provider, "provider_account_ref", account) != account):
+            raise HostError("machine binding changed its admitted provider account")
+        return provider
+
+    if not selected.paid:
+        provider = get_provider()
 
     baseline = terminal.pop("machine_input_baseline", None)
     if not legacy or (baseline is not None and task_data.get("project_id")):
@@ -75,6 +149,9 @@ def _admit_machine_job(owner, selected, task_data, policy, inputs, *, root, task
             binding=binding, fence=fence, baseline=baseline or {},
             requirements=metadata.get("requirements"),
         )
+    if selected.paid:
+        _check_paid_job(job, task_data, metadata)
+        provider = get_provider()
     return provider, job
 
 
@@ -84,7 +161,6 @@ def run_machine_job_in_scope(host, record, task_data, policy, target_context, in
     from astrid.core.foundation.paths import REPO_ROOT
 
     from . import phase_timing
-    from .machine_attempts import SQLiteMachineAttemptJournal
     from .machine_run import run_on_machine
 
     if record.id != "vibecomfy.run":
@@ -96,9 +172,12 @@ def run_machine_job_in_scope(host, record, task_data, policy, target_context, in
     )
     journal = None
     if selected.lifecycle == "per_call":
-        journal = SQLiteMachineAttemptJournal(
-            job.require_attempt(), excluded_roots=(root, REPO_ROOT, *host.pack_roots),
-        )
+        excluded = (root, REPO_ROOT, *host.pack_roots)
+        if selected.paid:
+            journal = _PaidCallJournal(job.require_attempt(), approval_ref=policy["approval_ref"],
+                                       excluded_roots=excluded)
+        else:
+            journal = SQLiteMachineAttemptJournal(job.require_attempt(), excluded_roots=excluded)
         machine = selected.for_host(provider, attempt=job.attempt)
     else:
         machine = selected.for_host(

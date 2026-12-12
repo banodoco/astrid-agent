@@ -2575,6 +2575,37 @@ def _ingested_object_digest(response: Any) -> str | None:
     return getattr(response, "digest", None)
 
 
+def _paid_machine_request(policy, inputs, metadata, authority):
+    """Reconstruct the exact pre-transfer request, including the managed file witnesses."""
+    from astrid.core.execution.machine_run import FILE_INPUTS
+    from astrid.core.execution.managed_inputs import managed_file_digest
+    from astrid.core.generation.placement import paid_request_sha256
+
+    files = {name: managed_file_digest(inputs[name], name).removeprefix("sha256:")
+             for name in FILE_INPUTS.intersection(inputs)}
+    execution = {k: v for k, v in inputs.items()
+                 if k not in FILE_INPUTS and k != "placement_policy" and v is not None}
+    return paid_request_sha256(policy=policy, metadata=metadata, files=files, execution=execution,
+                               build_commitment=(authority or {}).get("build_commitment"))
+
+
+def _paid_machine_key(policy, *, project, inputs, metadata, authority, idempotency_key):
+    from astrid.core.generation.placement import PaidCallApproval
+
+    reference = policy.get("approval_ref")
+    try:
+        approval = PaidCallApproval.read(reference)
+        digest = _paid_machine_request(policy, inputs, metadata, authority)
+    except (TypeError, ValueError) as exc:
+        raise CapabilityValidationError(str(exc)) from exc
+    if approval.project_id != project or approval.request_sha256 != digest:
+        raise CapabilityValidationError("paid execution differs from the approved project, build or inputs")
+    key = f"machine-call-{reference}"
+    if idempotency_key not in (None, key):
+        raise CapabilityValidationError("paid execution requires the approved call's idempotency key")
+    return key
+
+
 def _kernel_invoke(
     capability: Any,
     *,
@@ -2656,7 +2687,25 @@ def _kernel_invoke(
         spec = merge_execution_request_inputs(execution_request, spec)
     except ExecutionRequestError as exc:
         raise CapabilityValidationError(str(exc)) from exc
+    paid_policy = None
     if str(capability.id) == "vibecomfy.run":
+        raw_policy = spec["inputs"].get("placement_policy")
+        if raw_policy:
+            try:
+                policy = json.loads(raw_policy)
+            except (TypeError, ValueError) as exc:
+                raise CapabilityValidationError("invalid generation placement policy") from exc
+            if not isinstance(policy, dict):
+                raise CapabilityValidationError("invalid generation placement policy")
+            if policy.get("paid") or "approval_ref" in policy:
+                paid_policy = policy
+                idempotency_key = _paid_machine_key(
+                    policy, project=project, inputs=spec["inputs"],
+                    metadata=(generation_intent or {}).get("metadata", {}),
+                    authority=idempotency_context, idempotency_key=idempotency_key,
+                )
+                if rerun:
+                    raise CapabilityValidationError("a paid rerun requires a new approval")
         # Canonical sibling/source invocations use the same preflight as the
         # direct remote task route.  Convert request-owned descriptors into the
         # preflight view when callers supplied only the frozen request, and do
@@ -3134,6 +3183,11 @@ def _kernel_invoke(
         admission["child_delegation"] = _validate_child_policy(child_delegation)
     def admit(request: Mapping[str, Any], *, replace_frozen: bool = False) -> Any:
         request = dict(request)
+        if paid_policy is not None:
+            # Runtime object preflight may have outlasted the approval.
+            _paid_machine_key(paid_policy, project=project, inputs=spec["inputs"],
+                              metadata=(generation_intent or {}).get("metadata", {}),
+                              authority=idempotency_context, idempotency_key=idempotency_key)
         if _recovery is None:
             return create_task(**request)
         prepare = getattr(tasks, "prepare_admission", None)
@@ -3144,9 +3198,12 @@ def _kernel_invoke(
             resolved = tasks._typed("get_project", project)
             if not resolved.ok:
                 raise CapabilityInvocationError("recovery cannot resolve the canonical task project")
-            canonical_project = resolved.data.get("project_id")
+            canonical_project = (resolved.data.get("project_id") if isinstance(resolved.data, Mapping)
+                                 else getattr(resolved.data, "project_id", None))
             if not isinstance(canonical_project, str) or not canonical_project:
                 raise CapabilityInvocationError("recovery project lookup returned no canonical identity")
+            if paid_policy is not None and canonical_project != project:
+                raise CapabilityValidationError("paid execution differs from the approved project")
             request["project_id"] = canonical_project
             if isinstance(request.get("settlement_effect"), Mapping):
                 effect = dict(request["settlement_effect"])
@@ -3195,7 +3252,8 @@ def _kernel_invoke(
             "message": (
                 f"task {task_id} already {_task_state(data)} with this exact input "
                 f"(created {replay['created_at']}); it was replayed, not re-run. "
-                "Pass rerun=True (CLI: --rerun) to admit a fresh task."
+                + ("A fresh paid call requires a new approval." if paid_policy is not None
+                   else "Pass rerun=True (CLI: --rerun) to admit a fresh task.")
             ),
             "details": {"task_id": task_id, "run_id": run_id, "replayed": replay},
         }

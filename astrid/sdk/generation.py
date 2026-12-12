@@ -129,7 +129,8 @@ def _timed_generation_invocation(function, /, *args, **kwargs):
         return function(*args, **kwargs)
 
 
-def _import_generation_member(path: Path, controls: dict[str, Any]) -> dict[str, Any]:
+def _import_generation_member(path: Path, controls: dict[str, Any], *,
+                              approval_ref=None, expected_sha256=None) -> dict[str, Any]:
     with stage("object import"):
         import hashlib
 
@@ -146,6 +147,15 @@ def _import_generation_member(path: Path, controls: dict[str, Any]) -> dict[str,
         controls.update(out=invoke_out, project=invoke_project)
         data = path.read_bytes()
         sha256 = hashlib.sha256(data).hexdigest()
+        if approval_ref is not None:
+            from astrid.core.generation.placement import PaidCallApproval
+
+            if sha256 != expected_sha256:
+                raise GenerationInputError("paid execution input changed before transfer")
+            try:
+                PaidCallApproval.read(approval_ref)
+            except ValueError as exc:
+                raise GenerationInputError(str(exc)) from exc
         imported = importer(project=invoke_project, path=path)
         stored = getattr(imported, 'data', None) if getattr(imported, 'ok', False) else None
         if not isinstance(stored, Mapping):
@@ -169,6 +179,48 @@ def _retain_generation_source(path: Path, controls: dict[str, Any]) -> dict[str,
         snapshot = Path(scratch) / path.name
         snapshot.write_bytes(data)
         return _import_generation_member(snapshot, controls)
+
+
+class _PendingMachineInputs:
+    """Keep exact bytes local until the whole paid request can be checked."""
+
+    def __init__(self, job_dirs):
+        from tempfile import mkdtemp
+
+        self.root = Path(mkdtemp(prefix="astrid-machine-approval-"))
+        self._paths = {}
+        job_dirs.append(self.root)
+
+    def stage(self, source: Path) -> dict[str, Any]:
+        from shutil import copyfile
+        from tempfile import mkdtemp
+
+        from astrid.core.foundation.hash import sha256_file
+
+        snapshot = Path(mkdtemp(dir=self.root)) / source.name
+        copyfile(source, snapshot)
+        digest = sha256_file(snapshot)
+        self._paths[digest, source.name] = snapshot
+        return {"sha256": digest, "digest": "sha256:" + digest,
+                "filename": source.name, "bytes": snapshot.stat().st_size}
+
+    def path(self, descriptor):
+        return self._paths[descriptor["sha256"], descriptor["filename"]]
+
+    def transfer(self, files, controls, admitted):
+        from astrid.core.foundation.hash import sha256_file
+
+        for descriptor in files.values():
+            path = self.path(descriptor)
+            if sha256_file(path) != descriptor["sha256"]:
+                raise GenerationInputError("paid execution input changed before transfer")
+        admitted.check_source()
+        for descriptor in files.values():
+            imported = _import_generation_member(self.path(descriptor), controls,
+                                                approval_ref=admitted.approval_ref,
+                                                expected_sha256=descriptor["sha256"])
+            if imported != descriptor:
+                raise GenerationInputError("paid execution input changed during transfer")
 
 
 @contextmanager
@@ -515,17 +567,35 @@ def _admit_generation_placement(selector, *, dry_run, client=None, project_root=
     """Choose one destination before retaining user files or preparing a live job."""
     from astrid.core.generation import placement as placements
 
+    # A saved default may select a machine but can never supply an approval.
+    reference = None
+    if isinstance(selector, Mapping) and "approval_ref" in selector:
+        selector = dict(selector)
+        reference = selector.pop("approval_ref")
+        if not selector.get("kind") or not isinstance(reference, str):
+            raise GenerationInputError("a paid approval requires an explicit machine kind and reference")
     resolved = placements.resolve_placement(placements.request_from_selector(selector),
                                             client=client, repo=project_root)
     admitted = placements.admit_placement(resolved, repo=project_root, extra_pack_roots=extra_pack_roots)
-    # A provider declaration, a node consent token and a saved preference are
-    # not spending authority. Only the existing RunPod claim has that authority.
+    if reference is not None and not admitted.identity.get("paid"):
+        raise GenerationInputError("this machine does not accept a paid call approval")
     if not dry_run and admitted.identity.get("paid"):
-        raise GenerationInputError(f"{resolved.kind} requires approved paid execution before submission")
+        if not reference or admitted.identity["lifecycle"] != "per_call":
+            raise GenerationInputError(f"{resolved.kind} requires approved paid execution before submission")
+        excluded = [admitted.contribution.path.parents[2], *map(Path, extra_pack_roots)]
+        if project_root is not None:
+            excluded.append(Path(project_root))
+        try:
+            approval = placements.PaidCallApproval.read(reference, excluded_roots=excluded)
+        except ValueError as exc:
+            raise GenerationInputError(str(exc)) from exc
+        if approval.provider_binding != admitted.provider_binding:
+            raise GenerationInputError("paid approval differs from the admitted machine or pack pin")
+        admitted = replace(admitted, approval_ref=reference)
     return admitted
 
 
-def _machine_policy(admitted, *, engine, consent):
+def _machine_policy(admitted, *, engine, consent, preview=False):
     placement = admitted.placement
     user_consent = [scope for scope in consent if scope == "user_env"]
     idle = placement.policy.requested_idle_timeout_s
@@ -533,6 +603,8 @@ def _machine_policy(admitted, *, engine, consent):
         return _runpod_placement_policy(engine=engine, machine=placement.machine,
                                         consent=user_consent, idle_timeout_s=idle)
     policy = {"kind": placement.kind, "engine": engine, **admitted.identity}
+    if admitted.approval_ref is not None:
+        policy["approval_ref"] = admitted.approval_ref
     if placement.machine is not None:
         policy["machine"] = placement.machine
     if user_consent:
@@ -541,6 +613,8 @@ def _machine_policy(admitted, *, engine, consent):
         policy["gpu_types"] = list(placement.policy.gpu_types)
     if idle is not None:
         policy["idle_timeout_s"] = idle
+    if preview:
+        return policy
     try:
         admitted.check_policy(policy)
     except Exception as exc:  # noqa: BLE001 - a provider refusal must stop before invocation
@@ -1782,7 +1856,7 @@ class GenerationFacade:
                     placement, dry_run=dry_run, client=client, project_root=project_root,
                     extra_pack_roots=extra_pack_roots)
                 retained_source = None
-                if not dry_run:
+                if not dry_run and not admitted.approval_ref:
                     original_source = frozen.with_name('source.json') if frozen.suffix == '.py' else frozen
                     if not original_source.is_file():
                         original_source = frozen
@@ -1843,6 +1917,14 @@ class GenerationFacade:
         invoke_out, invoke_project = _resolve_invoke_destination(
             client=client, out=out, project=project, project_root=project_root, dry_run=dry_run,
         )
+        if not dry_run and placement_policy and (placement_policy.get("paid") or "approval_ref" in placement_policy):
+            from .invocation import _paid_machine_key
+
+            idempotency_key = _paid_machine_key(
+                placement_policy, project=invoke_project,
+                inputs={k: v for k, v in inputs.items() if k != "generation_intent"},
+                metadata=(generation_intent or {}).get("metadata", {}),
+                authority=idempotency_context, idempotency_key=idempotency_key)
         sdk_module = importlib.import_module(self.sdk_module_name)
         invoke_result = client.invoke_result if client is not None else sdk_module.invoke_result
         return invoke_result(
@@ -2073,7 +2155,28 @@ class GenerationFacade:
             mode=mode, defer_managed=is_managed_target))
         backend = VibeComfyBackend(target_client=target_client)
 
+        # A standalone paid preview exposes the exact request digest to the
+        # approving host. The internal preview of an approved call needs only
+        # the ordinary readiness checks.
+        quote = (dry_run and not admitted.approval_ref and admitted.identity.get("paid")
+                 and admitted.identity.get("lifecycle") == "per_call")
+        pending = _PendingMachineInputs(_job_dirs) if quote or (admitted.approval_ref and not dry_run) else None
+        if admitted.approval_ref and not dry_run:
+            controls["out"], controls["project"] = _resolve_invoke_destination(
+                client=controls.get("client"), out=controls.get("out"), project=controls.get("project"),
+                project_root=controls.get("project_root"), dry_run=True)
+            show = getattr(getattr(controls.get("client"), "projects", None), "show", None)
+            if controls["project"] and callable(show):
+                resolved = show(controls["project"])
+                row = resolved.data if resolved.ok else None
+                project_id = row.get("project_id") if isinstance(row, Mapping) else getattr(row, "project_id", None)
+                if not isinstance(project_id, str) or not project_id:
+                    raise GenerationInputError("paid execution requires a canonical Runtime project")
+                controls["project"] = project_id
+
         def import_member(path: Path) -> dict[str, Any]:
+            if pending is not None:
+                return pending.stage(path)
             return _import_generation_member(path, candidate_controls)
 
         source_ref = retained_source
@@ -2159,7 +2262,7 @@ class GenerationFacade:
                         workflow, plan, schema, assets = timed_call("workflow build", _prepare_catalog_target_workflow,
                             registry=registry, candidate=candidate, mode=mode, modality=modality,
                             inputs=inputs, target_client=target_client, backend=backend,
-                            retain_source=None if dry_run else retain_source,
+                            retain_source=retain_source if not dry_run or quote else None,
                             defer_target=is_remote_target or (is_managed_target and not dry_run), align=align,
                             reuse_default_registry=getattr(
                                 registry, '_astrid_default_generation_registry', False))
@@ -2203,11 +2306,14 @@ class GenerationFacade:
                             build_inputs = _validate_workflow_build_inputs(candidate, candidate_inputs)
                             build_options: dict[str, Any] = {}
                             published_sources: list[dict[str, Any]] = []
-                            if not dry_run and workflow_entries.publishes_source(candidate):
+                            if (not dry_run or quote) and workflow_entries.publishes_source(candidate):
                                 def publish_source(path: Path, expected: str) -> tuple[Path, dict[str, Any]]:
                                     descriptor = import_member(path)
                                     if descriptor['sha256'] != expected:
                                         raise CapabilityInvocationError('managed source digest mismatch during publication')
+                                    if pending is not None:
+                                        published_sources.append(dict(descriptor))
+                                        return pending.path(descriptor), descriptor
                                     client = candidate_controls.get('client')
                                     project = candidate_controls.get('project')
                                     opened = client.media.open(project, descriptor['digest'], materialize=True,
@@ -2243,7 +2349,7 @@ class GenerationFacade:
                             workflow, assets = built['workflow'], dict(built.get('assets') or {})
                             plan = {'kind': candidate['kind'], 'unbound': [], 'bindings': dict(built['bindings']),
                                     'build_plan': built.get('plan'), 'job_dir': str(job_dir)}
-                            if not dry_run and source_ref is None:
+                            if (not dry_run or quote) and source_ref is None:
                                 retained = Path(built['bundle']) / 'source.json'
                                 retain_source(retained.name, retained.read_bytes())
                             schema = timed_call('target node list', workflow_entries.target_schema,candidate, workflow, target_client, engine=remote_engine,
@@ -2251,7 +2357,7 @@ class GenerationFacade:
                                 align=(requested_align or 'align') if is_remote_target else align)
                         else:
                             with _snapshot_generation_workflow(workflow_entries.bundle_path(candidate)) as frozen:
-                                if initial_readiness is None and not dry_run and source_ref is None:
+                                if initial_readiness is None and (not dry_run or quote) and source_ref is None:
                                     original_path = frozen
                                     retained = frozen.with_name('source.json')
                                     if retained.is_file():
@@ -2420,7 +2526,9 @@ class GenerationFacade:
             readiness['entry'].update(preview)
             if align == 'trust':
                 readiness['alignment'] = {'mode': 'trust', 'verified': False}
-            return readiness
+            if not quote:
+                return readiness
+            placement_policy = _machine_policy(admitted, engine=remote_engine, consent=code_consent, preview=True)
 
         from vibecomfy.workflow_bundle import emit_bundle
         if source_ref is None:
@@ -2447,9 +2555,21 @@ class GenerationFacade:
                     manifest = build_asset_manifest(assets, lineage=transport.lineage)
                     archive = root / "assets.zip"
                     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zipped:
-                        zipped.writestr("manifest.json", json.dumps(manifest))
-                        for record in manifest["assets"]:
-                            zipped.write(assets[record["binding"]], record["member"])
+                        if pending is None:
+                            zipped.writestr("manifest.json", json.dumps(manifest))
+                            for record in manifest["assets"]:
+                                zipped.write(assets[record["binding"]], record["member"])
+                        else:
+                            # Approval covers exact archive bytes, independent of file mtimes.
+                            from shutil import copyfileobj
+
+                            zipped.writestr(zipfile.ZipInfo("manifest.json"), json.dumps(manifest))
+                            for record in manifest["assets"]:
+                                info = zipfile.ZipInfo(record["member"])
+                                info.compress_type = zipfile.ZIP_DEFLATED
+                                with Path(assets[record["binding"]]).open("rb") as src, zipped.open(
+                                        info, "w", force_zip64=True) as dst:
+                                    copyfileobj(src, dst)
                     asset_arguments["managed_assets"] = import_member(archive)
             if is_remote_target and entry_id != 'workflow':
                 with stage("bundle materialisation"):
@@ -2486,16 +2606,36 @@ class GenerationFacade:
                     job = workflow_entries.entry_job(candidate, inputs, plan['job_dir'], hooks={})
                     hook_job = json.dumps({'entry': candidate['id'], 'job_dir': plan['job_dir'],
                                            'inputs': job['inputs'], 'files': job['files']}, sort_keys=True)
+            files = {"python": import_member(root / "workflow.py"),
+                     "companion": import_member(root / "workflow.vibe.json"),
+                     "source": source_ref, **asset_arguments}
+            bindings = json.dumps(sent_inputs, sort_keys=True, allow_nan=False)
+            metadata = {"model": entry_id, "mode": mode, "code_approvals": code_approvals,
+                        **({"align": requested_align} if requested_align is not None else {})}
+            if pending is not None:
+                from .invocation import _paid_machine_key, _paid_machine_request
+
+                if quote:
+                    readiness["target"].update(
+                        provider_binding=admitted.provider_binding,
+                        request_sha256=_paid_machine_request(
+                            placement_policy, {**files, "workflow_inputs": bindings}, metadata,
+                            controls.get("idempotency_context")))
+                    return readiness
+
+                controls["idempotency_key"] = _paid_machine_key(
+                    placement_policy, project=controls["project"], inputs={**files, "workflow_inputs": bindings},
+                    metadata=metadata, authority=controls.get("idempotency_context"),
+                    idempotency_key=controls.get("idempotency_key"))
+                pending.transfer(files, controls, admitted)
             result = _timed_generation_invocation(self.workflow,
                 **({'after_outputs_job': hook_job} if hook_job else {}),
-                python=import_member(root / "workflow.py"),
-                companion=import_member(root / "workflow.vibe.json"),
-                source=source_ref,
+                **files,
                 # Carry explicit native bindings through the executor as well
                 # as the sealed graph. The attached runner chooses a fresh
                 # seed when no seed binding is supplied. Media bindings are
                 # supplied separately by the staged asset manifest.
-                workflow_inputs=json.dumps(sent_inputs, sort_keys=True, allow_nan=False),
+                workflow_inputs=bindings,
                 # The managed client is for preparation and inventory. Passing its
                 # loopback URL as an attached endpoint bypasses managed alignment
                 # and lifecycle ownership in the action.
@@ -2507,10 +2647,9 @@ class GenerationFacade:
                         "selector": "main-0", "ordinal": 0,
                         "variant_key": "original", "required": True,
                     }]}],
-                    "metadata": {"model": entry_id, "mode": mode, "code_approvals": code_approvals,
-                                 **({"align": requested_align} if requested_align is not None else {})},
+                    "metadata": metadata,
                 },
-                **asset_arguments, **controls,
+                **controls,
             )
         if controls.get('wait') is False:
             return result

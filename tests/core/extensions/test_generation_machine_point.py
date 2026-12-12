@@ -1346,6 +1346,152 @@ def test_host_refuses_unsupported_authority_before_transfer(durable_call, refusa
     assert c.events == [("binding",)] and not c.state.exists()
 
 
+@pytest.fixture
+def paid_job(durable_call, machines, tmp_path, monkeypatch):
+    from vibecomfy.workflow import VibeWorkflow, WorkflowSource
+    from vibecomfy.workflow_bundle import emit_bundle
+
+    from astrid.core.execution import build_commitment, generic_host
+    from astrid.core.execution.guards import ExecutionGuardPolicy
+    from astrid.core.foundation.hash import canonical_json_digest, sha256_file
+    from astrid.core.generation.placement import paid_request_sha256
+    from tests.core.generation.test_placement_refused import OfflineApprover
+
+    c = durable_call
+    approver = OfflineApprover(tmp_path, monkeypatch)
+    selected = machine_run.resolve_machine("burst", machines(
+        burst=(2, c.provider, "lifecycle: per_call\npaid: true")))
+    pack = selected.contribution.path.parents[2]
+    root = c.job.scratch
+    source = root / "inputs"
+    source.mkdir()
+    graph = VibeWorkflow("paid-offline", WorkflowSource("paid-offline"))
+    graph.add_node("SaveImage", _id="1", uid="sink", filename_prefix="paid")
+    emit_bundle(graph, source / "workflow.py", {"operation": "authored"})
+    (source / "source.json").write_text('{"nodes":[],"links":[]}')
+    files = {"python": source / "workflow.py", "companion": source / "workflow.vibe.json",
+             "source": source / "source.json"}
+    execution = {"workflow_inputs": '{"seed": 42}'}
+    proposal = {"version": 1, "namespace": "fixture.build.v1", "digest": "sha256:" + "d" * 64,
+                "output_roles": ["vibecomfy_run:0"]}
+    authority = {"build_commitment": proposal}
+    metadata = {"model": "workflow", "mode": "t2i", "code_approvals": [], "align": "check"}
+    task = {"project_id": "project", "generation_intent": {"metadata": metadata},
+            "spec": {"spec": {"authority_context": authority}}}
+    policy = dict(c.job.policy, machine_ref=selected.contribution.ref, paid=True)
+    binding = canonical_json_digest((str(pack), selected.contribution.ref, policy["pack_digest"]))
+    request = paid_request_sha256(policy=policy, metadata=metadata, execution=execution,
+                                  files={k: sha256_file(path) for k, path in files.items()},
+                                  build_commitment=proposal)
+    policy["approval_ref"] = approver.issue(provider_binding=binding, request_sha256=request)
+    transfers = []
+    submit = c.provider.submit
+
+    def transport(job, *, cancelled):
+        transfers.append(job.worker_document())
+        return submit(job, cancelled=cancelled)
+
+    monkeypatch.setattr(c.provider, "submit", transport)
+
+    def execute(task_id="t", attempt_id="a", fence=7):
+        build = build_commitment.retain_context(authority, task_id=task_id, attempt_id=attempt_id)
+        inputs = build_commitment._prepare_build_execution(
+            build, {**execution, **{k: str(path) for k, path in files.items()}})
+        terminal = {"machine_input_baseline": ExecutionGuardPolicy().immutable_input_baseline(source)}
+        generic_host.GenericPackHost._run_machine_job_in_scope(
+            SimpleNamespace(pack_roots=(pack,)), SimpleNamespace(id="vibecomfy.run"), task, policy,
+            (c.owner, selected), inputs, root=root, output_root=c.output, cancelled=lambda: False,
+            cancel_signal=None, task_id=task_id, attempt_id=attempt_id, fence=fence, terminal=terminal)
+        return terminal["machine"]
+
+    return SimpleNamespace(execute=execute, policy=policy, task=task, metadata=metadata, proposal=proposal,
+                           execution=execution, files=files, owner=c.owner, events=c.events, transfers=transfers,
+                           approver=approver, provider=c.provider)
+
+
+def test_paid_call_replays_only_the_authorized_attempt(paid_job):
+    from astrid.core.execution.host_errors import HostError
+
+    p = paid_job
+    receipt = p.execute()
+    assert receipt["id"] == "call-1" and receipt["files"] == ["clip.mp4", "manifest.json"]
+    assert p.execute() == receipt
+    for changed in ({"task_id": "new"}, {"attempt_id": "new"}, {"fence": 8}):
+        with pytest.raises(HostError, match="already bound"):
+            p.execute(**changed)
+    assert len(p.transfers) == 1
+    assert [event[0] for event in p.events].count("submit") == 1
+    assert p.events.count(("fetch", "call-1")) == 1
+    admission = p.transfers[0]["admission"]
+    assert admission["paid"] is True
+    assert admission["approval_sha256"] == p.provider.job.attempt.approval_sha256
+    assert "approval_ref" not in admission and "account_id" not in admission
+
+
+def test_paid_call_recovers_when_host_loses_the_acknowledgement(paid_job, monkeypatch):
+    from astrid.core.execution.machine_attempts import SQLiteMachineAttemptJournal
+
+    def interrupted(*args):
+        raise RuntimeError("lost acknowledgement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SQLiteMachineAttemptJournal, "commit_call_id", interrupted)
+        with pytest.raises(RuntimeError, match="lost acknowledgement"):
+            paid_job.execute()
+    assert paid_job.execute()["id"] == "call-1"
+    assert len(paid_job.transfers) == 1
+    operations = [event[0] for event in paid_job.events]
+    assert operations.count("submit") == operations.count("recover") == operations.count("fetch") == 1
+
+
+@pytest.mark.parametrize("change", ["account", "project", "pack", "provider", "build", "wire", "file",
+                                    "code", "expiry", "expiry_at_submit", "expiry_during_reservation", "fabricated"])
+def test_paid_host_rechecks_before_transport(paid_job, change, monkeypatch):
+    from astrid.core.execution.host_errors import HostError
+
+    p = paid_job
+    if change == "account":
+        p.owner.provider_account_ref = "another"
+    elif change == "project":
+        p.task["project_id"] = "another"
+    elif change == "pack":
+        p.policy["pack_digest"] = "a" * 64
+    elif change == "provider":
+        p.policy["machine_ref"] = "different.burst@2"
+    elif change == "build":
+        p.proposal["digest"] = "sha256:" + "e" * 64
+    elif change == "wire":
+        p.execution["workflow_inputs"] = '{"seed": 43}'
+    elif change == "file":
+        p.files["source"].write_text('{"nodes":[],"links":[],"changed":true}')
+    elif change == "code":
+        p.metadata["code_approvals"] = [{"placement_class": "burst", "token": "fake"}]
+    elif change == "expiry":
+        p.approver.now += 60
+    elif change == "expiry_at_submit":
+        def delayed_binding(adapter):
+            p.approver.now += 60
+            return p.provider
+        monkeypatch.setattr(p.provider, "for_host", delayed_binding)
+    elif change == "expiry_during_reservation":
+        from astrid.core.execution.machine_attempts import SQLiteMachineAttemptJournal
+
+        reserve = SQLiteMachineAttemptJournal.reserve_submit
+
+        def delayed_reservation(journal, attempt):
+            winner = reserve(journal, attempt)
+            p.approver.now += 60
+            return winner
+
+        monkeypatch.setattr(SQLiteMachineAttemptJournal, "reserve_submit", delayed_reservation)
+    else:
+        p.policy.update(approval_ref="f" * 64, consent=["paid"], max_usd_micros=1000)
+    with pytest.raises(HostError, match="paid execution"):
+        p.execute()
+    assert p.transfers == []
+    assert not any(event[0] in {"submit", "recover"} for event in p.events)
+
+
 def test_unique_intent_precedes_transport_and_blocks_competing_submission(durable_call, monkeypatch):
     import threading
     from concurrent.futures import ThreadPoolExecutor
