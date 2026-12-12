@@ -1,0 +1,204 @@
+"""Build the TS-19 Minkhole-structure fixture into a temp directory.
+
+The committed ``structure.json`` next to this file is derived from the
+Minkhole cut (``minkhole-cut.astrid`` timeline.json on astrid-marketing
+main).  This builder generates deterministic placeholder media for every
+referenced object and a flat Timeline document, so tests need neither the
+66 MB cut archive nor any real media.
+
+Ruled lane/status mapping (Lead, Plan 126 TS-19; recorded here as an
+authored choice): the approved take -> status ``output``; any other take
+-> ``draft``; plan inputs -> ``guide``; previs -> ``previs``.  Within a
+shot the approved take is the last take in the plan takes list; shots
+with no takes contribute no output clip.  Takes use lane V1, inputs and
+previs use lane V2.  Durations: a ranged input uses its range length; a
+still with no range (and every take) uses the placement occurrence's
+``duration_ms``; previs uses its registry duration.  Plan inputs with a
+null media reference have no object to stand in for and are recorded in
+``skipped_null_inputs`` instead of becoming clips.
+
+Placeholders are ffmpeg-generated with bitexact flags, fixed
+size/fps/pix_fmt/codec, a background colour derived from the object id,
+and the full object id drawn as visible text in two lines.  Encoding is
+single-threaded libx264 ultrafast, so the same input yields the same
+bytes on every run on the same ffmpeg build.
+
+Usage:
+    python3 build_fixture.py --out /tmp/minkhole-fixture [--no-export]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+WIDTH = 640
+HEIGHT = 360
+FPS = 24
+
+FONT_CANDIDATES = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+]
+
+STRUCTURE_PATH = Path(__file__).with_name("structure.json")
+
+# Union of lanes in the cut (shot internal timelines plus the parent VO
+# lane).  Only V1 and V2 carry fixture clips; the audio lanes held
+# present media (not missing objects) in the cut.
+LANES = [
+    ("V1", "visual"), ("V2", "visual"),
+    ("A1", "audio"), ("A2", "audio"), ("A3", "audio"),
+    ("A4", "audio"), ("A5", "audio"), ("A6", "audio"),
+    ("VO1", "audio"),
+]
+
+
+def load_structure(path: Path | None = None) -> dict:
+    return json.loads((path or STRUCTURE_PATH).read_text(encoding="utf-8"))
+
+
+def fontfile() -> str:
+    for candidate in FONT_CANDIDATES:
+        if Path(candidate).is_file():
+            return candidate
+    raise FileNotFoundError(
+        "no placeholder font found; looked for " + ", ".join(FONT_CANDIDATES)
+    )
+
+
+def placeholder_relpath(object_id: str, duration_s: float) -> str:
+    ms = int(round(duration_s * 1000))
+    return f"media/{object_id}-{ms:06d}.mp4"
+
+
+def background_colour(object_id: str) -> str:
+    raw = bytes.fromhex(object_id[:6])
+    return "0x" + "".join(f"{byte:02x}" for byte in raw)
+
+
+def make_placeholder(object_id: str, duration_s: float, out_path: Path) -> Path:
+    """Render one deterministic placeholder video labelled with the object id."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    frames = int(round(duration_s * FPS))
+    font = fontfile()
+    top, bottom = object_id[:32], object_id[32:]
+    drawtext = (
+        f"drawtext=fontfile={font}:text='{top}':fontsize=13:fontcolor=white:"
+        f"x=(w-text_w)/2:y=(h-text_h)/2-10,"
+        f"drawtext=fontfile={font}:text='{bottom}':fontsize=13:fontcolor=white:"
+        f"x=(w-text_w)/2:y=(h-text_h)/2+4"
+    )
+    cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-fflags", "+bitexact", "-flags:v", "+bitexact",
+        "-f", "lavfi", "-i",
+        f"color=c={background_colour(object_id)}:s={WIDTH}x{HEIGHT}:r={FPS}:d={duration_s:.6f}",
+        "-vf", drawtext,
+        "-frames:v", str(frames),
+        "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1",
+        "-pix_fmt", "yuv420p", "-map_metadata", "-1",
+        str(out_path),
+    ]
+    subprocess.run(cmd, check=True)
+    return out_path
+
+
+def build_fixture(structure: dict, out_dir: Path) -> dict:
+    """Write placeholder media and timeline.json under out_dir; return paths."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    media_files: dict[str, Path] = {}
+    assets: dict[str, dict] = {}
+    clips = []
+    for occ in structure["occurrences"]:
+        rel = placeholder_relpath(occ["object_id"], occ["duration_s"])
+        if rel not in media_files:
+            make_placeholder(occ["object_id"], occ["duration_s"], out_dir / rel)
+            media_files[rel] = out_dir / rel
+            assets[Path(rel).stem] = {"type": "video", "duration": occ["duration_s"]}
+        clips.append({
+            "id": occ["clip_id"],
+            "track": occ["lane"],
+            "clipType": "media",
+            "asset": Path(rel).stem,
+            "at": occ["at_s"],
+            "from": 0,
+            "to": occ["duration_s"],
+            "hold": occ["duration_s"],
+            "status": occ["status"],
+        })
+    document = {
+        "tracks": [{"id": lane, "kind": kind, "label": lane} for lane, kind in LANES],
+        "clips": clips,
+        "registry": {"assets": assets},
+    }
+    timeline_path = out_dir / "timeline.json"
+    timeline_path.write_text(json.dumps(document, indent=1) + "\n", encoding="utf-8")
+    return {"timeline_path": timeline_path, "media_files": media_files, "out_dir": out_dir}
+
+
+def output_occurrences(structure: dict) -> list[dict]:
+    return [occ for occ in structure["occurrences"] if occ["status"] == "output"]
+
+
+def export_output_video(structure: dict, built: dict) -> dict:
+    """Concat the output placeholders (frame-exact copy) and write framemd5."""
+    out_dir: Path = built["out_dir"]
+    outputs = output_occurrences(structure)
+    list_path = out_dir / "output-concat.txt"
+    lines = []
+    for occ in outputs:
+        rel = placeholder_relpath(occ["object_id"], occ["duration_s"])
+        lines.append(f"file '{(out_dir / rel).resolve()}'")
+    list_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    export_path = out_dir / "export.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-fflags", "+bitexact", "-flags:v", "+bitexact",
+         "-f", "concat", "-safe", "0", "-i", str(list_path),
+         "-c", "copy", "-map_metadata", "-1", str(export_path)],
+        check=True,
+    )
+    framemd5_path = out_dir / "export.framemd5.txt"
+    framemd5_text = framemd5_of(export_path)
+    framemd5_path.write_text(framemd5_text, encoding="utf-8")
+    return {"export_path": export_path, "framemd5_path": framemd5_path, "framemd5": framemd5_text}
+
+
+def framemd5_of(media_path: Path) -> str:
+    proc = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(media_path), "-f", "framemd5", "-"],
+        check=True, capture_output=True, text=True,
+    )
+    return proc.stdout
+
+
+def framemd5_digests(framemd5_text: str) -> list[str]:
+    import re
+    return [m.group(1) for line in framemd5_text.splitlines()
+            if not line.startswith("#")
+            for m in [re.search(r", ([0-9a-f]{32})(?:,|$)", line)] if m]
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True, help="fixture output directory")
+    parser.add_argument("--structure", type=Path, default=None, help="structure.json path")
+    parser.add_argument("--no-export", action="store_true", help="skip export.mp4 and framemd5")
+    args = parser.parse_args(argv)
+    structure = load_structure(args.structure)
+    built = build_fixture(structure, args.out)
+    print(f"timeline: {built['timeline_path']}")
+    print(f"placeholder files: {len(built['media_files'])}")
+    if not args.no_export:
+        exported = export_output_video(structure, built)
+        print(f"export: {exported['export_path']}")
+        print(f"framemd5: {exported['framemd5_path']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
