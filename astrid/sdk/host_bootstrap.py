@@ -874,12 +874,57 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None) -> list[int]
     return members
 
 
+_DARWIN_ORPHAN_REFUSAL = (
+    "registered host leader is gone but its process group still has live members; "
+    "on Darwin only the original waiter could settle them, so the group and its "
+    "registration are kept and no replacement host is launched"
+)
+
+
+def _darwin_group_leader_gone(pgid: int, leader_birth: str) -> bool:
+    """Darwin: whether the anchored leader no longer runs (absent, zombie or unprovable)."""
+    try:
+        leader = _process_snapshot().get(pgid)
+    except CleanupUncertainError as exc:
+        raise PackHostBootstrapError("process census unavailable; field=process_group") from exc
+    if leader is None:
+        return True
+    if str(leader.birth) != leader_birth or leader.pgid != pgid:
+        raise PackHostBootstrapError("registered host pid was reused; group not signalled")
+    try:
+        return not _host_pid_alive(pgid)
+    except PackHostBootstrapError:
+        return True  # An unprovable leader is treated as gone: refuse, never signal.
+
+
+def _is_native_custody_refusal(error: BaseException) -> bool:
+    """Whether *error* is Runtime's typed refusal to signal without retained authority."""
+    refusals: list[type] = []
+    try:
+        from runtime_protocol import process_binding
+        refusals.append(process_binding.ProcessBindingError)
+    except (ImportError, AttributeError):
+        pass
+    try:
+        from astrid_runtime.custody_broker import CustodyError as RuntimeCustodyError
+        refusals.append(RuntimeCustodyError)
+    except ImportError:
+        pass
+    return bool(refusals) and isinstance(error, tuple(refusals))
+
+
 def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | None = None) -> bool:
     """TERM, wait, KILL the anchored group; return whether SIGKILL was sent.
 
     The leader started its own session, so the group id equals the registered pid.
     Its birth token anchors the group. If the pid now names another incarnation,
     the whole group is refused.
+
+    On Darwin a member whose leader is gone has no surviving original waiter and
+    Runtime grants no signal authority without one. Such a group is refused with
+    :class:`PackHostBootstrapError` before any signal, and a native custody
+    refusal is converted to the same typed error. The caller's markers are then
+    kept and nothing is relaunched while any member survives.
     """
     if pgid <= 1 or pgid == platform.process_group(os.getpid()):
         raise PackHostBootstrapError("refusing to signal an unsafe process group")
@@ -894,6 +939,8 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
             return forced
         if not leader_birth:
             raise PackHostBootstrapError("registered host group lacks a leader birth anchor")
+        if sys.platform == "darwin" and _darwin_group_leader_gone(pgid, leader_birth):
+            raise PackHostBootstrapError(_DARWIN_ORPHAN_REFUSAL)
         try:
             signal_observed_group(pgid, sig, leader_birth=leader_birth)
             if sig == platform.KILL:
@@ -902,6 +949,13 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
             pass
         except OSError as exc:
             raise PackHostBootstrapError("prior host group cannot be signalled safely") from exc
+        except Exception as exc:
+            if sys.platform == "darwin" and _is_native_custody_refusal(exc):
+                raise PackHostBootstrapError(
+                    "Darwin refused to signal the prior host group without retained authority; "
+                    "registration kept and replacement blocked"
+                ) from exc
+            raise
         deadline = time.monotonic() + wait
         while time.monotonic() < deadline and _group_survivors(pgid, leader_birth=leader_birth):
             time.sleep(0.05)

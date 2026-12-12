@@ -303,10 +303,28 @@ def test_gone_host_with_empty_group_is_dropped_and_relaunched(harness):
     assert harness.marker()["pid"] == FAKE_PID
 
 
-def test_dead_leader_with_surviving_member_is_killed_then_dropped(harness):
+# Declared platform split (Lead RULING 7660464644 item 2). Linux keeps the success
+# expectation. On Darwin the orphan's only valid waiter was the dead leader and
+# Runtime grants no signal authority without it, so recovery is a typed refusal
+# that keeps the orphan and both markers and launches nothing.
+@pytest.mark.parametrize("native", [
+    pytest.param("linux", marks=pytest.mark.linux_native),
+    pytest.param("darwin", marks=pytest.mark.darwin_native),
+])
+def test_dead_leader_with_surviving_member_is_killed_then_dropped(harness, native):
     proc, member = harness.host(child="child")
     harness.kill_leader(proc)
     assert not _gone(member, 0.2), "the orphan must be alive before recovery"
+    if native == "darwin":
+        registration = harness.marker()
+        ready = harness.marker("generic-host.ready.json")
+        with pytest.raises(host_bootstrap.PackHostBootstrapError, match="Darwin"):
+            harness.ensure()
+        assert not _gone(member, 0.2), "Darwin must keep the orphan it cannot settle"
+        assert not harness.launches, "no relaunch while a group member survives"
+        assert harness.marker() == registration and harness.marker()["pid"] == proc.pid
+        assert harness.marker("generic-host.ready.json") == ready
+        return
     harness.ensure()
     assert _gone(member), "orphan in the dead host's group must be killed"
     assert len(harness.launches) == 1 and harness.marker()["pid"] == FAKE_PID
