@@ -126,7 +126,7 @@ def test_placeholders_and_export_carry_bt709_color_tags(built) -> None:
         "color_space": "bt709",
         "color_primaries": "bt709",
         "color_transfer": "bt709",
-        "color_range": "tv",
+        "color_range": "pc",
     }
     media_files = sorted((built["out_dir"] / "media").glob("*.mp4"))
     assert len(media_files) == 82

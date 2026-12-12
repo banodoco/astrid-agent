@@ -21,7 +21,7 @@ Placeholders are ffmpeg-generated with bitexact flags, fixed
 size/fps/pix_fmt/codec, a background colour derived from the object id,
 and the full object id drawn as visible text in two lines.  Every
 placeholder carries explicit bt709 colour metadata (matrix, primaries
-and transfer bt709, limited/tv range) so decoders need not guess a
+and transfer bt709, full/pc range) so decoders need not guess a
 conversion for unspecified-colour YUV; the stream-copied export keeps
 the same tags.  Encoding is single-threaded libx264 ultrafast, so the
 same input yields the same bytes on every run on the same ffmpeg build.
@@ -96,13 +96,15 @@ def make_placeholder(object_id: str, duration_s: float, out_path: Path) -> Path:
         f"drawtext=fontfile={font}:text='{bottom}':fontsize=13:fontcolor=white:"
         f"x=(w-text_w)/2:y=(h-text_h)/2+4"
     )
-    # Convert to yuv420p with explicit bt709/limited colour params so the
-    # encoded stream carries bt709 matrix/primaries/transfer and tv range
+    # Convert to yuv420p with explicit bt709/full colour params so the
+    # encoded stream carries bt709 matrix/primaries/transfer and pc range
     # (both in the frames and as output tags) instead of unspecified.
+    # Full range is an authored fixture choice (see README.md): limited
+    # range decodes differently in Chrome/libyuv and ffmpeg/swscale.
     filter_chain = (
-        f"{drawtext},scale=in_color_matrix=bt709:in_range=tv:"
-        f"out_color_matrix=bt709:out_range=tv,format=yuv420p,"
-        f"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=limited"
+        f"{drawtext},scale=in_color_matrix=bt709:in_range=pc:"
+        f"out_color_matrix=bt709:out_range=pc,format=yuv420p,"
+        f"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=full"
     )
     cmd = [
         "ffmpeg", "-y", "-v", "error",
@@ -114,7 +116,7 @@ def make_placeholder(object_id: str, duration_s: float, out_path: Path) -> Path:
         "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1",
         "-pix_fmt", "yuv420p", "-map_metadata", "-1",
         "-colorspace", "bt709", "-color_primaries", "bt709",
-        "-color_trc", "bt709", "-color_range", "tv",
+        "-color_trc", "bt709", "-color_range", "pc",
         str(out_path),
     ]
     subprocess.run(cmd, check=True)

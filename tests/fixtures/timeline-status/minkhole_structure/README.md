@@ -33,6 +33,20 @@ still with no range and every take use the placement occurrence's
 69, previs 5; 66 distinct objects (54 missing from the cut archive,
 7 present inputs, 5 previs), 9 distinct output objects.
 
+## Colour range (authored choice)
+
+Placeholders are encoded and tagged bt709 full range (pc: scale in/out
+pc, setparams full, `-color_range pc`). This is an authored fixture
+choice, not a product requirement: the card requires only
+deterministic labelled placeholders of the same duration. Measured in
+TS-19 phase 3 against an ffmpeg decode of the export at the repo
+viewing-parity bound (≤0.1% pixels with channel error >2/255), bt709
+limited-range (tv) media met the bound on 6/21 samples (PSNR
+35.63–49.87 dB) while full-range (pc) media met it on 21/21 (PSNR
+45.99–68.34 dB, max error ≤2, 0 pixels >2/255), because Chrome/libyuv
+and ffmpeg/swscale expand limited-range YUV differently. The bound
+itself was not changed.
+
 ## Regenerate by hand
 
 ```
