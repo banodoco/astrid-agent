@@ -578,6 +578,16 @@ def _identity_value(value: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _validate_output_prefix(media: list[dict[str, Any]], duration: Any, *,
+                            required: bool, allow_unresolved: bool = False) -> bool:
+    """Return whether a prefix-only output still needs measurement."""
+    if not required or has_preserved_video_prefix(media, duration):
+        return False
+    if allow_unresolved and has_preserved_video_prefix(media, duration, allow_unresolved=True):
+        return True
+    raise H3RequestError("output.lead_in is valid only for a continuation; generation output must declare size")
+
+
 def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] | None = None) -> H3Request:
     if "_derived_pass_view" in raw:
         raise H3RequestError("derived pass view cannot be executed: rebuild it from the full request")
@@ -815,9 +825,10 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
                         for i, t in enumerate(segment["during"])]
                 if span[1] <= span[0]:
                     raise H3RequestError(f"{path} must have end > start")
-    if ("output" in raw and not has_preserved_video_prefix(occurrences, duration, allow_unresolved=True)
-            and ("size" not in output or "lead_in" in output)):
-        raise H3RequestError("output.lead_in is valid only for a continuation; generation output must declare size")
+    pending_output_check = _validate_output_prefix(
+        occurrences, duration, allow_unresolved=True,
+        required="output" in raw and ("size" not in output or "lead_in" in output),
+    )
     _validate_character_swap_media(settings, occurrences, duration=duration)
     prefix_conflict = continuation_prefix_conflict(
         occurrences, prefix_video_geometry(occurrences, duration), duration)
@@ -839,7 +850,8 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
     if lead_in != DEFAULT_LEAD_IN:
         value["output"] = {"lead_in": lead_in}
     encoded = json.dumps(json_times(_identity_value(value)), ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    return H3Request(value=value, digest=hashlib.sha256(encoded).hexdigest())
+    return H3Request(value=value, digest=hashlib.sha256(encoded).hexdigest(),
+                     _pending_output_check=pending_output_check)
 
 
 def read_prepared_request(raw: Mapping[str, Any], expected_digest: Any, *, require_normalized_v2: bool = False) -> H3Request:
