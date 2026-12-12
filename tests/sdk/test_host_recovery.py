@@ -937,8 +937,39 @@ def test_windows_command_observation_uses_read_only_cim_and_validates_pid(monkey
     assert "[Convert]::ToBase64String" in calls[0][0][-1]
     assert calls[0][1]["capture_output"] is True
     assert "encoding" not in calls[0][1]
-    assert calls[0][1]["timeout"] == 5.0
+    assert calls[0][1]["timeout"] == 15.0
     assert calls[0][1]["check"] is False
+
+
+def test_windows_command_observation_allows_slow_cim_without_retry(monkeypatch):
+    calls = []
+    payload = json.dumps({"ProcessId": 4321, "CommandLine": "python.exe"}).encode()
+
+    def slow_cim(argv, **kwargs):
+        calls.append(kwargs["timeout"])
+        if kwargs["timeout"] < 8:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return SimpleNamespace(returncode=0, stdout=host_bootstrap.base64.b64encode(payload))
+
+    monkeypatch.setattr(host_bootstrap.subprocess, "run", slow_cim)
+    monkeypatch.setattr(host_bootstrap, "_split_windows_command_line", lambda value: [value])
+    assert host_bootstrap._windows_process_argv(4321) == ["python.exe"]
+    assert calls == [15.0]
+
+
+def test_windows_command_observation_timeout_is_bounded_and_sanitized(monkeypatch):
+    calls = []
+
+    def stuck_cim(argv, **kwargs):
+        calls.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired("private arguments", kwargs["timeout"], output=b"private output")
+
+    monkeypatch.setattr(host_bootstrap.subprocess, "run", stuck_cim)
+    with pytest.raises(OSError) as exc:
+        host_bootstrap._windows_process_argv(4321)
+    assert host_bootstrap._observation_detail("command_line", exc.value) == "query=command_line; cim=timeout"
+    assert isinstance(exc.value.__cause__, subprocess.TimeoutExpired)
+    assert calls == [15.0]
 
 
 def test_windows_command_observation_fails_closed_on_output_decode_error(monkeypatch):

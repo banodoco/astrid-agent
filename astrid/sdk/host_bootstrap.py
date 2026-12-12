@@ -735,6 +735,11 @@ def _windows_venv_base_executable(selected_executable: str) -> str:
     return ""
 
 
+# Cold PowerShell startup plus CIM can exceed five seconds. Bound each observation
+# so two queries still leave time for host work in a 60-second defaults command.
+_WINDOWS_CIM_TIMEOUT_SECONDS = 15.0
+
+
 class _CommandObservationError(OSError):
     def __init__(self, stage: str, message: str = "failed"):
         super().__init__(f"Windows process command observation {message}")
@@ -778,7 +783,7 @@ def _windows_process_argv(pid: int) -> list[str]:
     try:
         result = subprocess.run(
             [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", query],
-            stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=5.0,
+            stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=_WINDOWS_CIM_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired as exc:
         raise _CommandObservationError("timeout") from exc
