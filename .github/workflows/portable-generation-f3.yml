@@ -1,0 +1,113 @@
+name: Plan 32 F3 offline Linux CPU proof
+on:
+  push:
+    branches: ['proof/portable-generation-f3-de20672dc2a3b5147d70d91d8c44bf6f6478c955']
+permissions:
+  contents: read
+jobs:
+  marked:
+    if: github.repository == 'banodoco/astrid-agent'
+    name: F3 ${{ matrix.stage }} Linux CPU
+    strategy:
+      fail-fast: false
+      matrix:
+        stage: [worker, joined]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CANDIDATE: 'de20672dc2a3b5147d70d91d8c44bf6f6478c955'
+      TREE: '7befd080d9b2e5f7ba676a876d47ea7befb74aaa'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 'de20672dc2a3b5147d70d91d8c44bf6f6478c955'
+          persist-credentials: false
+          fetch-depth: ${{ matrix.stage == 'joined' && '0' || '1' }}
+      - name: Verify the exact Agent checkout
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse HEAD^{tree})" = "$TREE"
+          test -z "$(git status --porcelain)"
+          echo "Agent $CANDIDATE tree $TREE, proof workflow $GITHUB_SHA"
+      - name: Prove the exact fast-forward from the accepted Plan 32 head
+        if: matrix.stage == 'joined'
+        env:
+          PLAN: '6416eae6cd9e8ed025b96057e753d8feabe4cb2d'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse refs/remotes/origin/release/18/plan-32)" = "$PLAN"
+          git merge-base --is-ancestor "$PLAN" "$CANDIDATE"
+          test "$(git merge-tree --write-tree "$PLAN" "$CANDIDATE")" = "$TREE"
+          echo "Fast-forward $PLAN to $CANDIDATE, joined tree $TREE"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.32"
+          enable-cache: false
+      - name: Prepare the pinned Agent worker environment
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+          bash scripts/worker-env/agent-setup.sh
+          cd "$PWD.env"
+          test "$(git -C runtime rev-parse HEAD)" = 35a1cda7701f0b58f0bc012efaac2e80ffb4577b
+          test "$(git -C vibecomfy rev-parse HEAD)" = 9d176376d809e08d4208d1521c205dc69696c92f
+          test "$(git -C lifecycle rev-parse HEAD)" = 9f88ef7640bc664f697112d966ecefa123d44340
+      - name: Verify the pinned CPU fixture input
+        run: |
+          set -euo pipefail
+          # The stock isolated fixture fetches this dependency and verifies HEAD.
+          python3 - <<'PY'
+          import json
+          with open('astrid/packs/vibecomfy/pins.json') as f:
+              source = json.load(f)['sources']['comfyui']
+          assert source['repository'] == 'https://github.com/Comfy-Org/ComfyUI.git'
+          assert source['revision'] == '6bfaacc67c2103481e5f0c84d75257cd0581d86a'
+          PY
+      - name: Check joined offline approvals, refusal and settlement
+        if: matrix.stage == 'joined'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          export PYTEST_ADDOPTS="-rA"
+          bash scripts/worker-env/agent-pytest.sh -q tests/core/generation/test_placement_refused.py tests/sdk/test_generation_workflow.py tests/sdk/test_invoke_settlement_and_replay.py tests/core/extensions/test_generation_machine_point.py 2>&1 | tee "$RUNNER_TEMP/approval.log"
+          grep -Eq '[1-9][0-9]* passed' "$RUNNER_TEMP/approval.log"
+          if grep -Eq '[1-9][0-9]* (deselected|skipped|xfailed|xpassed|failed|errors?)' "$RUNNER_TEMP/approval.log"; then exit 1; fi
+          for name in test_paid_call_replays_only_the_authorized_attempt test_paid_call_recovers_when_host_loses_the_acknowledgement test_paid_host_rechecks_before_transport test_host_refuses_unsupported_authority_before_transfer test_paid_preview_binds_exact_files_and_checks_account_before_import; do
+            grep -F 'PASSED ' "$RUNNER_TEMP/approval.log" | grep -F "::$name" >/dev/null
+          done
+      - name: Run the three marked CPU files and verify every result
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          export PYTEST_ADDOPTS="-rA --junitxml=$RUNNER_TEMP/marked.xml"
+          status=0
+          bash scripts/worker-env/agent-pytest.sh -q -m integration tests/integrations/test_machine_provider_contract_cpu.py tests/integrations/test_remote_machine_cpu.py tests/integrations/test_workflow_file_placements_cpu.py > "$RUNNER_TEMP/marked.log" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/marked.log"
+          echo "Marked command exit $status"
+          if [ "$status" -ne 0 ]; then exit "$status"; fi
+          git diff --exit-code HEAD --
+          python3 - "$RUNNER_TEMP/marked.xml" "$RUNNER_TEMP/marked.log" <<'PY'
+          from collections import Counter
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          cases = list(ET.parse(sys.argv[1]).iter("testcase"))
+          names = Counter(case.attrib["name"] for case in cases)
+          required = ['test_per_call_provider_runs_through_facade_and_host', 'test_retained_provider_runs_through_facade_and_host', 'test_same_host_alternates_per_call_and_retained_through_one_entry', 'test_cold_run_then_warm_second_run_reuses_the_machine', 'test_resolved_runpod_policy_controls_the_claim_and_warm_hold', 'test_paid_idle_bound_caps_placement_and_reports_effective_timeout[default]', 'test_paid_idle_bound_caps_placement_and_reports_effective_timeout[explicit]', 'test_overridden_gpu_lease_remains_manageable_with_saved_preferences', 'test_a_failed_reset_releases_the_pod_instead_of_settling_it', 'test_a_custody_change_refuses_warm_reuse', 'test_cancel_mid_poll_stops_the_job_then_releases', 'test_a_bad_mount_mapping_fails_before_install_and_releases', 'test_a_killed_pod_ends_its_lease_and_the_next_default_job_claims_fresh', 'test_an_installed_pack_entry_and_an_as_entry_user_entry_run_on_the_machine', 'test_an_entry_from_a_pack_outside_the_active_selection_is_refused_before_the_claim', 'test_a_workflow_file_job_runs_on_the_machine_without_a_named_entry', 'test_machine_cli_release_binds_requested_id_through_runtime_to_owner[False]', 'test_machine_cli_release_binds_requested_id_through_runtime_to_owner[True]', 'test_machine_cli_keep_then_release_uses_the_retained_owner', 'test_machine_cli_claim_then_generate_reuses_pod_and_paid_expiry', 'test_machine_claim_quote_after_owner_loss_refuses_without_releasing_custody', 'test_a_successful_job_carries_the_phase_timing_block_and_no_receipt', 'test_an_execution_failure_writes_a_receipt_and_both_records_carry_timing', 'test_a_pod_validation_exit_writes_a_workflow_validation_receipt', 'test_a_manifest_digest_mismatch_writes_an_output_collection_receipt', 'test_no_stock_writes_a_no_machine_receipt', 'test_generate_failure_prints_the_journey_receipt', 'test_workflow_file_runs_on_each_placement[local-managed]', 'test_workflow_file_runs_on_each_placement[attached]', 'test_workflow_file_runs_on_each_placement[runpod]']
+          log = Path(sys.argv[2]).read_text()
+          if re.search(r"\b[1-9][0-9]* (?:deselected|skipped|xfailed|xpassed|failed|errors?)\b", log):
+              raise SystemExit("Required matrix did not run cleanly")
+          if any(case.find(tag) is not None for case in cases for tag in ("error", "skipped", "failure")):
+              raise SystemExit("Non-passing test result")
+          missing = [case for case in required if names[case] != 1]
+          if missing:
+              raise SystemExit("Required case missing or duplicated: " + repr(missing))
+          if not re.search(rf"\b{len(cases)} passed\b", log):
+              raise SystemExit("XML and test output disagree")
+          print(f"Verified {len(cases)} passing cases, including all {len(required)} required IDs")
+
+          PY
