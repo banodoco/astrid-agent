@@ -29,7 +29,7 @@ from typing import Any
 
 from .asset_dimensions import canonicalize_asset_dimensions
 from .duration import clip_timeline_duration
-from .shot_composition import validate_shot_composition
+from .shot_composition import _validate_child_timeline, _validate_status_row, validate_shot_composition
 from .validators.meta import validate_meta, validate_timeline_meta_locations
 
 _LOGGER = logging.getLogger(__name__)
@@ -765,6 +765,7 @@ def project_runtime_parent_composition(
     placed_timelines: list[Mapping[str, Any]] = []
     for index, raw in enumerate(raw_occurrences):
         occurrence = copy.deepcopy(dict(_mapping(raw, f"occurrences[{index}]")))
+        _validate_status_row(occurrence, path=f"parent_revision.payload.occurrences[{index}]")
         occurrence_id = occurrence.get("occurrence_id")
         shot_id = occurrence.get("shot_id")
         shot_revision_id = occurrence.get("shot_revision_id", occurrence.get("revision_id"))
@@ -798,7 +799,7 @@ def project_runtime_parent_composition(
             f"internal_timeline_revisions[{internal_revision_id!r}].payload",
         )
         placed_timelines.append(timeline)
-        validate_timeline_meta_locations(
+        _validate_child_timeline(
             timeline,
             path=f"internal_timeline_revisions[{internal_revision_id!r}].payload",
         )

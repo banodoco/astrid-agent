@@ -9,7 +9,11 @@ from pathlib import Path
 import pytest
 
 from astrid.core.timeline.duration import clip_end_frame, clip_start_frame, clip_timeline_duration
-from astrid.core.timeline.shot_composition import MissingDependencyError, validate_shot_composition
+from astrid.core.timeline.shot_composition import (
+    MissingDependencyError,
+    ShotCompositionValidationError,
+    validate_shot_composition,
+)
 from astrid.core.timeline.shot_composition_projection import (
     ShotCompositionProjectionError,
     _build_track_group,
@@ -364,6 +368,43 @@ def _status_placement_projection(source, runtime):
             for revision in source["shot_revisions"]
         ],
     ).config
+
+
+@pytest.mark.parametrize("runtime", [False, True], ids=["graph", "runtime-closure"])
+@pytest.mark.parametrize("rows,field,value", [
+    ("occurrences", "role", "source"),
+    ("occurrences", "status", "bogus"),
+    ("clips", "role", "source"),
+    ("tracks", "role", "source"),
+    ("clips", "status", None),
+    ("tracks", "status", "bogus"),
+])
+def test_projection_refuses_invalid_authored_rows_before_inheritance(runtime, rows, field, value):
+    source, child, _ = _status_placement_case()
+    for track in child["tracks"]:
+        track["status"] = "output"
+    owner = source if rows == "occurrences" else child
+    owner[rows][0][field] = value
+    before = copy.deepcopy(source)
+    with pytest.raises(ShotCompositionValidationError, match=rf"{rows}\[0\]\.{field}"):
+        _status_placement_projection(source, runtime)
+    assert source == before
+
+
+@pytest.mark.parametrize("runtime", [False, True], ids=["graph", "runtime-closure"])
+@pytest.mark.parametrize("status", ["output", "reference", "previs", "guide", "draft", "x-review-2"])
+def test_projection_keeps_valid_occurrence_status_and_explicit_overrides(runtime, status):
+    from astrid.core.timeline.banodoco_composer import _exclude_source_tracks
+
+    source, child, _ = _status_placement_case()
+    source["occurrences"][0].update(status=status, meta={"notes": {"role": "source"}})
+    child["clips"][0]["meta"] = {"notes": {"role": "source"}}
+    projected = _status_placement_projection(source, runtime)
+    _exclude_source_tracks(projected)
+    ids = {clip["id"] for clip in projected["clips"]}
+    assert "occ-vision:vision-plate" in ids  # Explicit, declared x-final.
+    assert ("occ-vision:vision-title" in ids) == (status == "output")
+    assert "occ-repeat:vision-title" in ids
 
 
 @pytest.mark.parametrize("runtime", [False, True], ids=["graph", "runtime-closure"])

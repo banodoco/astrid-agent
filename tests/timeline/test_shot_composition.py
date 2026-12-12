@@ -90,6 +90,26 @@ def test_contract_rejects_legacy_group_and_shot_clip_shapes() -> None:
         parse_shot_composition(legacy_clip)
 
 
+@pytest.mark.parametrize("field,value", [
+    ("role", None), ("role", "source"), ("status", None), ("status", "bogus"), ("status", "x-Bad"),
+])
+def test_prepare_refuses_invalid_occurrence_fields(field, value) -> None:
+    source = load_fixture()
+    source["occurrences"][0]["status"] = "output"
+    source["occurrences"][0][field] = value
+    with pytest.raises(ShotCompositionValidationError, match=rf"occurrences\[0\]\.{field}"):
+        prepare_shot_composition(source)
+
+
+@pytest.mark.parametrize("status", ["output", "reference", "previs", "guide", "draft", "x-review-2"])
+def test_prepare_preserves_status_and_unrelated_roles(status) -> None:
+    source = load_fixture()
+    child = source["shot_revisions"][0]["internal_timeline_revision"]["timeline"]
+    for row in (source["occurrences"][0], child["tracks"][0], child["clips"][0]):
+        row.update(status=status, meta={"notes": {"role": "source"}})
+    assert prepare_shot_composition(source) == source
+
+
 def test_prepare_normalizes_typed_source_records_and_stable_identities() -> None:
     fixture = load_fixture()
     occurrences = copy.deepcopy(fixture["occurrences"])

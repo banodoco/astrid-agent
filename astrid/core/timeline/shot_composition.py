@@ -339,6 +339,31 @@ def _source_to_graph(
     return graph
 
 
+def _validate_status_row(row: Mapping[str, Any], *, path: str) -> None:
+    """Check authored fields before an override can hide them from effective_status."""
+    if "role" in row:
+        _fail(f"{path}.role", "legacy timeline role is not allowed; use status")
+    if "status" not in row:
+        return
+
+    from .status_vocabulary import _BUILTINS, _CUSTOM_ID
+
+    # A custom ID is valid even when this document grants it no rendering rights.
+    status = row["status"]
+    if not isinstance(status, str) or not (
+        any(status == entry.id for entry in _BUILTINS) or _CUSTOM_ID.fullmatch(status)
+    ):
+        _fail(f"{path}.status", f"unknown status {status!r}")
+
+
+def _validate_child_timeline(timeline: Mapping[str, Any], *, path: str) -> None:
+    validate_timeline_meta_locations(timeline, path=path)
+    for collection in ("tracks", "clips"):
+        for index, row in enumerate(timeline.get(collection, [])):
+            if isinstance(row, Mapping):
+                _validate_status_row(row, path=f"{path}.{collection}[{index}]")
+
+
 def _walk_for_legacy(value: Any, path: str = "contract") -> None:
     if isinstance(value, Mapping):
         if "pinnedShotGroups" in value:
@@ -553,7 +578,7 @@ def validate_shot_composition(raw: Mapping[str, Any]) -> dict[str, Any]:
         timeline = _mapping(internal.get("timeline"), f"{path}.internal_timeline_revision.timeline")
         if not isinstance(timeline.get("tracks"), list) or not isinstance(timeline.get("clips"), list):
             _fail(f"{path}.internal_timeline_revision.timeline", "tracks and clips must be lists")
-        validate_timeline_meta_locations(
+        _validate_child_timeline(
             timeline,
             path=f"{path}.internal_timeline_revision.timeline",
         )
@@ -614,6 +639,7 @@ def validate_shot_composition(raw: Mapping[str, Any]) -> dict[str, Any]:
     for index, raw_occurrence in enumerate(occurrences):
         path = f"occurrences[{index}]"
         occurrence = _mapping(raw_occurrence, path)
+        _validate_status_row(occurrence, path=path)
         if "meta" in occurrence:
             validate_meta(occurrence["meta"], path=f"{path}.meta")
         occurrence_id = _string(occurrence.get("occurrence_id"), f"{path}.occurrence_id")
