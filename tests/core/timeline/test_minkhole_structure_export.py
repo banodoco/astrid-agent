@@ -121,6 +121,21 @@ def test_export_video_frames_are_exactly_the_output_placeholders(built) -> None:
     print(f"TS19_EXPORT_FRAMES={len(digests)}")
 
 
+def test_placeholders_and_export_carry_bt709_color_tags(built) -> None:
+    expected = {
+        "color_space": "bt709",
+        "color_primaries": "bt709",
+        "color_transfer": "bt709",
+        "color_range": "tv",
+    }
+    media_files = sorted((built["out_dir"] / "media").glob("*.mp4"))
+    assert len(media_files) == 82
+    for media_path in media_files:
+        assert builder.probe_video_color_tags(media_path) == expected, media_path.name
+    # The Agent export is a stream copy of the placeholders; it keeps the tags.
+    assert builder.probe_video_color_tags(Path(built["exported"]["export_path"])) == expected
+
+
 def test_fixture_timeline_json_is_valid_document(built) -> None:
     document = json.loads(Path(built["timeline_path"]).read_text(encoding="utf-8"))
     assert {track["id"] for track in document["tracks"]} == {

@@ -19,9 +19,12 @@ null media reference have no object to stand in for and are recorded in
 
 Placeholders are ffmpeg-generated with bitexact flags, fixed
 size/fps/pix_fmt/codec, a background colour derived from the object id,
-and the full object id drawn as visible text in two lines.  Encoding is
-single-threaded libx264 ultrafast, so the same input yields the same
-bytes on every run on the same ffmpeg build.
+and the full object id drawn as visible text in two lines.  Every
+placeholder carries explicit bt709 colour metadata (matrix, primaries
+and transfer bt709, limited/tv range) so decoders need not guess a
+conversion for unspecified-colour YUV; the stream-copied export keeps
+the same tags.  Encoding is single-threaded libx264 ultrafast, so the
+same input yields the same bytes on every run on the same ffmpeg build.
 
 Usage:
     python3 build_fixture.py --out /tmp/minkhole-fixture [--no-export]
@@ -93,15 +96,25 @@ def make_placeholder(object_id: str, duration_s: float, out_path: Path) -> Path:
         f"drawtext=fontfile={font}:text='{bottom}':fontsize=13:fontcolor=white:"
         f"x=(w-text_w)/2:y=(h-text_h)/2+4"
     )
+    # Convert to yuv420p with explicit bt709/limited colour params so the
+    # encoded stream carries bt709 matrix/primaries/transfer and tv range
+    # (both in the frames and as output tags) instead of unspecified.
+    filter_chain = (
+        f"{drawtext},scale=in_color_matrix=bt709:in_range=tv:"
+        f"out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+        f"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=limited"
+    )
     cmd = [
         "ffmpeg", "-y", "-v", "error",
         "-fflags", "+bitexact", "-flags:v", "+bitexact",
         "-f", "lavfi", "-i",
         f"color=c={background_colour(object_id)}:s={WIDTH}x{HEIGHT}:r={FPS}:d={duration_s:.6f}",
-        "-vf", drawtext,
+        "-vf", filter_chain,
         "-frames:v", str(frames),
         "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1",
         "-pix_fmt", "yuv420p", "-map_metadata", "-1",
+        "-colorspace", "bt709", "-color_primaries", "bt709",
+        "-color_trc", "bt709", "-color_range", "tv",
         str(out_path),
     ]
     subprocess.run(cmd, check=True)
@@ -166,6 +179,22 @@ def export_output_video(structure: dict, built: dict) -> dict:
     framemd5_text = framemd5_of(export_path)
     framemd5_path.write_text(framemd5_text, encoding="utf-8")
     return {"export_path": export_path, "framemd5_path": framemd5_path, "framemd5": framemd5_text}
+
+
+def probe_video_color_tags(media_path: Path) -> dict[str, str]:
+    """Return the first video stream's colour_space/primaries/transfer/range."""
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=color_space,color_primaries,color_transfer,color_range",
+         "-of", "default=noprint_wrappers=1", str(media_path)],
+        check=True, capture_output=True, text=True,
+    )
+    tags = {}
+    for line in proc.stdout.splitlines():
+        key, _, value = line.partition("=")
+        if key:
+            tags[key] = value
+    return tags
 
 
 def framemd5_of(media_path: Path) -> str:
