@@ -427,3 +427,65 @@ def test_recovery_path_refuses_replayed_failed_task_then_reruns_on_request():
     assert ok is True and task_id == "task-2" and "replayed" not in raw
     assert len(receipt.frozen) == 2
     assert prepared[1]["deterministic_idempotency"] is False and prepared[1]["idempotency_key"]
+
+
+def _machine_task(policy, capability_id='vibecomfy.run'):
+    return {'state': 'running', 'task_id': TASK, 'run_id': RUN,
+            'spec': {'spec': {'capability_id': capability_id, 'inputs': {'placement_policy': policy}}}}
+
+
+_BURST = {'kind': 'burst', 'engine': 'comfyui', 'machine_ref': 'cloud_tools.burst@1.0.0#' + 'a' * 12,
+          'pack_digest': 'b' * 64, 'paid': False, 'lifecycle': 'per_call'}
+
+
+@pytest.mark.parametrize('policy,expected', [
+    (_BURST, 'burst'),
+    ({'kind': 'runpod'}, 'runpod'),
+    ({'kind': 'local'}, None),
+    ({'kind': 'attached'}, None),
+    ({'kind': 'burst'}, None),
+    ({**_BURST, 'kind': 'other'}, None),
+    ({**_BURST, 'pack_digest': 'invalid'}, None),
+])
+def test_interrupt_keeps_admitted_placement_despite_replaced_status(monkeypatch, policy, expected):
+    cancelled = []
+    def cancel(task_id, *, idempotency_key):
+        cancelled.append((task_id, idempotency_key.split('-interrupt-')[0]))
+
+    def interrupt(_):
+        raise KeyboardInterrupt
+
+    replacement = {'kind': 'local'} if expected else {'kind': 'runpod'}
+    tasks = SimpleNamespace(show=lambda _: _machine_task(replacement), cancel=cancel)
+    monkeypatch.setattr(invocation.time, 'sleep', interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        _wait(_client(tasks), initial_task=_machine_task(policy))
+    assert cancelled == ([(TASK, expected)] if expected else [])
+
+
+def test_pinned_machine_cancels_even_before_first_status_reply():
+    cancelled = []
+    def show(task_id):
+        raise KeyboardInterrupt
+    tasks = SimpleNamespace(show=show, cancel=lambda task_id, **kwargs: cancelled.append(task_id))
+    with pytest.raises(KeyboardInterrupt):
+        _wait(_client(tasks), initial_task=_machine_task(json.dumps(_BURST)))
+    assert cancelled == [TASK]
+
+
+@pytest.mark.parametrize('initial,limit', [
+    (_BURST, 3600), ({'kind': 'runpod'}, 3600),
+    ({'kind': 'runpod', 'capacity_timeout_seconds': 10}, 3610),
+])
+def test_wait_limit_uses_immutable_admission_and_never_adopts_later_capacity(monkeypatch, initial, limit):
+    now = [0.0]
+    def show(task_id):
+        assert now[0] <= limit
+        return _machine_task({'kind': 'runpod', 'wait_for_capacity': True})
+    monkeypatch.setattr(invocation.time, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(invocation.time, 'sleep', lambda delay: now.__setitem__(0, now[0] + delay))
+    raw, ok, _ = invocation._wait_for_kernel_task(
+        _client(SimpleNamespace(show=show)), task_id=TASK, run_id=RUN, timeout_seconds=3600,
+        poll_seconds=60, initial_task=_machine_task(dict(initial)))
+    assert not ok and raw['error']['code'] == 'task_wait_timeout'
+    assert now[0] == raw['error']['details']['timeout_seconds'] == limit

@@ -1215,7 +1215,10 @@ class LocalGenerationReadiness:
 
 
 def _gpu_guidance(mode: str | None = None) -> str:
-    guidance = 'Generation needs a local GPU or --placement runpod.'
+    from .placement import registered_machine_kinds
+
+    alternatives = ''.join(f' or --placement {kind}' for kind in registered_machine_kinds())
+    guidance = f'Generation needs a local GPU{alternatives}.'
     if mode == 'tts':
         guidance += (' For voice, explicitly choose Edge TTS through '
                      'generation.generate_speech with provider=edge-tts.')
@@ -1567,14 +1570,15 @@ def _select_generation_target(target: str, *, repo=None, entry_id=None, defer_ma
     from astrid.core.generation.backends.comfy_target import ComfyTarget, ComfyTargetClient
     from astrid.core.generation.targets import TargetConfigError, resolve_target
 
-    from astrid.core.generation.placement import is_runpod_placement
+    from astrid.core.generation.placement import registered_machine_kinds
 
-    if is_runpod_placement(target):
-        raise AstridError(
-            "RunPod generation requires an explicitly prepared target; automatic provisioning is unavailable",
-            code="COMFY_TARGET_UNSUPPORTED", field="target",
-            fix="Use --placement managed inside an existing prepared pod, or --placement auto locally",
-        )
+    if isinstance(target, str) and target not in ("auto", "managed") and "://" not in target:
+        if target in registered_machine_kinds():
+            raise AstridError(
+                f"{target} generation requires an explicitly prepared target; automatic provisioning is unavailable",
+                code="COMFY_TARGET_UNSUPPORTED", field="target",
+                fix="Select the machine through generation placement or use --placement managed locally",
+            )
     try:
         selection = resolve_target(target, repo=repo)
         record = selection.record
