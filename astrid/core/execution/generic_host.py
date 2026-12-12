@@ -246,6 +246,7 @@ from astrid.core.execution.provider_route_grant import (
 )
 from astrid.core.execution.task_scope import TaskScopeUnresolved
 from astrid.core.execution.task_scope import spawn as spawn_task_scope
+from astrid.core.execution.terminal_publication import publish_before_cleanup
 from astrid.core.execution.terminal_result import serialize_terminal_result
 from astrid.core.execution.thumbnails import (
     THUMBNAIL_RECIPE_VERSION,
@@ -13876,25 +13877,7 @@ class GenericPackHost:
                     _terminal["ensure_failure"](_terminal["error"])
                 except BaseException as reporting_error:
                     _terminal["reporting_error"] = reporting_error
-            # Publish terminal evidence before any release/cleanup can stall.
-            try:
-                try:
-                    self._write_task_result(_terminal)
-                except BaseException as receipt_error:
-                    _terminal.update(minimal=True, write_attempted=False)
-                    self._write_task_result(_terminal)
-            finally:
-                if _terminal.get("recorded"):
-                    pump_stop.set()
-                    pump_thread.join(timeout=2)
-                finalize_machine = _terminal.pop("machine_finalizer", None)
-                if finalize_machine is not None:
-                    try:
-                        # The provider releases instead of reusing the machine
-                        # when terminal publication is still unconfirmed.
-                        finalize_machine(bool(_terminal.get("recorded")))
-                    except Exception as exc:
-                        cleanup_errors.append(f"machine cleanup: {type(exc).__name__}")
+            publish_before_cleanup(self._write_task_result, _terminal, pump_stop, pump_thread, cleanup_errors)
             if child_bridge is not None:
                 child_bridge.revoke()
                 with self._process_lock:
