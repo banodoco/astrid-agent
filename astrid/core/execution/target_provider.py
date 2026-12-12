@@ -111,7 +111,7 @@ def resolve_target_provider(kind: str, pack_roots: tuple[Path, ...], *, policy=N
     if previous is not None:
         target = previous
     else:
-        machine = registry.entry(contribution)
+        machine = registry.entry(contribution, source_digest=digest)
         legacy = importlib.import_module("astrid.packs.runpod.adapter") if contribution.api == 1 else None
         factory = legacy.TargetProviderBindings if legacy else machine.binding
         prefix = kind.upper().replace("-", "_") + "_"
