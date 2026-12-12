@@ -380,3 +380,111 @@ def test_h3_resolves_to_its_engine_through_the_same_helper(live_machine, monkeyp
     assert json.loads(client.calls[0][1]['inputs']['placement_policy'])['engine'] == 'comfyui'
 
 
+
+
+@pytest.fixture
+def burst_pack(tmp_path, monkeypatch):
+    """The selected kind is not a pack name. Only policy validation may execute locally."""
+    root = tmp_path / 'cloud_tools'
+    folder = root / 'extensions/generation.machine'
+    folder.mkdir(parents=True)
+    (root / 'pack.yaml').write_text(
+        "schema_version: 3\nid: cloud_tools\nname: Offline tools\nversion: 1.0.0\n"
+        "pack_api: '2.0'\ndocumentation: {kind: none, reason: Test fixture.}\n"
+        "resources:\n  - {kind: extension, path: extensions/generation.machine/burst.yaml}\n"
+        "  - {kind: implementation, path: extensions/generation.machine/machine.py}\n")
+    (folder / 'burst.yaml').write_text(
+        'api: 2\nsummary: Run one call\nexample: test\neffects: edit\n'
+        'entry: machine.py:MACHINE\nlifecycle: per_call\npaid: false\n')
+    (folder / 'machine.py').write_text("""
+class Provider:
+    def validate_policy(self, policy):
+        assert policy['kind'] == 'burst'
+        if policy.get('gpu_types') == ['unavailable']:
+            raise ValueError('unsupported GPU')
+        policy['kind'] = 'runpod'
+    def binding(self, *, pack_roots, holds, credentials, environ): raise AssertionError
+    def for_host(self, adapter): raise AssertionError
+    def submit(self, job, *, cancelled): raise AssertionError
+    def recover(self, attempt): raise AssertionError
+    def describe(self, call_id): raise AssertionError
+    def poll(self, call_id): raise AssertionError
+    def cancel(self, call_id): raise AssertionError
+    def fetch(self, call_id, destination): raise AssertionError
+MACHINE = Provider()
+""")
+    monkeypatch.setenv('ASTRID_PACKS_PATH', str(tmp_path))
+    from astrid.core.generation import placement
+
+    def forbid(*args, **kwargs):
+        pytest.fail('a per-call placement reached RunPod')
+
+    monkeypatch.setattr(placement, '_runpod_leases', forbid)
+    monkeypatch.setattr(generation, '_runpod_placement_policy', forbid)
+    monkeypatch.setattr(entries, 'runpod_engine', forbid)
+    return root
+
+
+def test_per_call_preview_and_submit_use_one_pinned_placement(burst_pack, monkeypatch):
+    from astrid.core.generation import settings
+    from astrid.core.pack.identity import pack_digest
+
+    reads = []
+    def changing_default(*args, **kwargs):
+        reads.append(True)
+        return {'kind': 'burst' if len(reads) == 1 else 'runpod'}
+
+    monkeypatch.setattr(settings, 'placement_default', changing_default)
+    client = NoPodClient()
+    preview = GenerationFacade().image(entry='z-image', prompt='a boat', placement='auto',
+                                        dry_run=True, client=client)
+    assert not client.calls and len(reads) == 1
+    target = preview['target']
+    assert target['placement'] == 'burst' and target['machine_ref'].startswith('cloud_tools.burst@')
+    assert target['pack_digest'] == pack_digest(burst_pack)
+    assert target['paid'] is False and target['lifecycle'] == 'per_call'
+    reads.clear()
+    GenerationFacade().image(entry='z-image', prompt='a boat', placement='auto', wait=False,
+                             project='demo', client=client, consent=('user_env',))
+    assert len(reads) == 1 and len(client.calls) == 1
+    policy = json.loads(client.calls[0][1]['inputs']['placement_policy'])
+    assert policy == {'kind': 'burst', 'engine': target['engine'], 'consent': ['user_env'],
+                      **{key: target[key] for key in ('machine_ref', 'pack_digest', 'lifecycle', 'paid')}}
+
+
+@pytest.mark.parametrize('options', [{'machine': 'pod-a'}, {'policy': {'idle_timeout_s': 0}}])
+def test_per_call_rejects_lease_options_before_submit(burst_pack, options):
+    client = NoPodClient()
+    with pytest.raises(AstridError, match='per-call'):
+        generation._admit_generation_placement({'kind': 'burst', **options}, client=client, dry_run=False)
+    assert not client.calls
+
+
+def test_per_call_rejects_invalid_policy_and_changed_source(burst_pack):
+    placement = {'kind': 'burst', 'policy': {'gpu_types': ['unavailable']}}
+    admitted = generation._admit_generation_placement(placement, dry_run=False)
+    with pytest.raises(generation.GenerationInputError, match='unsupported GPU'):
+        generation._machine_policy(admitted, engine='comfyui', consent=())
+    (burst_pack / 'extensions/generation.machine/machine.py').write_text('raise AssertionError()\n')
+    with pytest.raises(generation.GenerationInputError, match='source changed'):
+        generation._machine_policy(admitted, engine='comfyui', consent=())
+
+
+def test_unapproved_paid_placement_stops_before_workflow_retention(burst_pack, monkeypatch, tmp_path):
+    from astrid.core.generation import availability
+    from contextlib import nullcontext
+
+    manifest = burst_pack / 'extensions/generation.machine/burst.yaml'
+    manifest.write_text(manifest.read_text().replace('paid: false', 'paid: true'))
+    dry = generation._admit_generation_placement('burst', dry_run=True)
+    assert dry.identity['paid'] is True
+    monkeypatch.setattr(availability, 'require_bundled_workflow_available', lambda *args, **kwargs: None)
+    monkeypatch.setattr(generation, '_snapshot_generation_workflow', nullcontext)
+    monkeypatch.setattr(generation, '_retain_generation_source', lambda *args: pytest.fail('source transferred'))
+    workflow = tmp_path / 'workflow.json'
+    workflow.write_text('{}')
+    client = NoPodClient()
+    with pytest.raises(generation.GenerationInputError, match='approved paid execution'):
+        GenerationFacade().workflow(workflow=workflow, placement='burst', client=client,
+                                    consent=('user_env',), project='demo')
+    assert not client.calls

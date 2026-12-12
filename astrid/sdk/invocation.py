@@ -3381,38 +3381,81 @@ def _capability_declares_outputs(capability: Any) -> bool:
 _RUNPOD_CLAIM_CAPABILITY_ID = "runpod.claim"
 
 
-def _runpod_generation_placement(
+def _generation_placement(
     task: Mapping[str, Any], *, allow_direct_spec: bool = False,
 ) -> tuple[str, Mapping[str, Any]] | None:
+    """Read only the admitted executable. Never rediscover a provider while following a task."""
     spec = task_executable_spec(task)
     if spec is None and allow_direct_spec:
-        # The waiter also accepts admitted tasks carrying the executable spec directly.
         spec = task.get("spec")
-    inputs = spec.get("inputs") if isinstance(spec, Mapping) else None
+    if not isinstance(spec, Mapping):
+        return None
+    capability_id = spec.get("capability_id")
+    inputs = spec.get("inputs")
     policy = inputs.get("placement_policy") if isinstance(inputs, Mapping) else None
     try:
         policy = json.loads(policy) if isinstance(policy, str) else policy
     except (ValueError, TypeError):
         return None
-    if not isinstance(spec, Mapping) or not isinstance(policy, Mapping) or policy.get("kind") != "runpod":
+    if not isinstance(policy, Mapping):
         return None
-    capability_id = spec.get("capability_id")
-    if capability_id not in ("vibecomfy.run", _RUNPOD_CLAIM_CAPABILITY_ID):
+    kind = policy.get("kind")
+    if kind == "runpod" and capability_id in ("vibecomfy.run", _RUNPOD_CLAIM_CAPABILITY_ID):
+        return capability_id, policy
+    if capability_id != "vibecomfy.run" or not isinstance(kind, str) or kind in ("local", "attached"):
         return None
-    return capability_id, policy
+    # A kind alone is not a machine binding. No unpinned task may opt into
+    # interruption handling or inherit the RunPod capacity wait convention.
+    ref, digest = policy.get("machine_ref"), policy.get("pack_digest")
+    if (re.fullmatch(r"[a-z][a-z0-9_-]*", kind) and isinstance(ref, str)
+            and re.fullmatch(r"[a-z][a-z0-9_-]*\." + re.escape(kind) + r"@[^#]+#[a-f0-9]{12}", ref)
+            and isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest)
+            and policy.get("lifecycle") in ("retained", "per_call") and type(policy.get("paid")) is bool
+            and isinstance(policy.get("engine"), str) and policy["engine"]):
+        return capability_id, policy
+    return None
 
 
-def _runpod_generation_policy(
-    task: Mapping[str, Any], *, allow_direct_spec: bool = False,
-) -> Mapping[str, Any] | None:
-    placement = _runpod_generation_placement(task, allow_direct_spec=allow_direct_spec)
-    if placement is None:
+def _capacity_policy(placement: tuple[str, Mapping[str, Any]] | None) -> Mapping[str, Any] | None:
+    if placement is None or placement[1]["kind"] != "runpod":
         return None
     capability_id, policy = placement
     if capability_id == _RUNPOD_CLAIM_CAPABILITY_ID:
         paid = policy.get("paid_consent")
         return paid if isinstance(paid, Mapping) else None
     return policy
+
+
+def _runpod_generation_policy(
+    task: Mapping[str, Any], *, allow_direct_spec: bool = False,
+) -> Mapping[str, Any] | None:
+    return _capacity_policy(_generation_placement(task, allow_direct_spec=allow_direct_spec))
+
+
+class _GenerationFollow:
+    """Latch the first executable spec, even for local or unrelated tasks."""
+
+    def __init__(self, task_id: str, run_id: str):
+        self.task_id, self.run_id = task_id, run_id
+        self.captured = False
+        self.kind: str | None = None
+        self.capacity: dict[str, Any] | None = None
+
+    def observe(self, task: Mapping[str, Any]) -> None:
+        if self.captured:
+            return
+        spec = task_executable_spec(task) or task.get("spec")
+        if not isinstance(spec, Mapping) or "capability_id" not in spec:
+            return
+        self.captured = True
+        if task.get("task_id", self.task_id) != self.task_id or task.get("run_id", self.run_id) != self.run_id:
+            return
+        placement = _generation_placement(task, allow_direct_spec=True)
+        if placement is not None:
+            self.kind = placement[1]["kind"]
+            policy = _capacity_policy(placement)
+            if policy is not None:
+                self.capacity = dict(policy)
 
 
 def _wait_for_kernel_task(
@@ -3427,30 +3470,27 @@ def _wait_for_kernel_task(
     owner_tick: Any | None = None,
     initial_task: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool, str]:
-    """Follow a task, cancelling an admitted RunPod generation on caller Ctrl-C."""
-    latest: dict[str, Any] = dict(initial_task) if isinstance(initial_task, Mapping) else {}
-
-    def observed(task):
-        # Keep the admitted spec when a status response contains only mutable fields.
-        latest.update(task)
-        if owner_tick is not None:
-            owner_tick(task)
+    """Follow a task, cancelling only its admitted remote generation on caller Ctrl-C."""
+    follow = _GenerationFollow(task_id, run_id)
+    if isinstance(initial_task, Mapping):
+        follow.observe(initial_task)
 
     try:
         return _wait_for_kernel_task_loop(
             client, task_id=task_id, run_id=run_id, timeout_seconds=timeout_seconds,
             poll_seconds=poll_seconds, read_managed_outputs=read_managed_outputs,
-            expects_outputs=expects_outputs, owner_tick=observed)
+            expects_outputs=expects_outputs, owner_tick=owner_tick, follow=follow)
     except KeyboardInterrupt as interrupt:
-        placement = _runpod_generation_placement(latest, allow_direct_spec=True)
         cancel = getattr(getattr(client, "tasks", None), "cancel", None)
-        if placement is not None and callable(cancel):
+        if follow.kind is not None and callable(cancel):
+            label = "RunPod" if follow.kind == "runpod" else follow.kind
+            note = f"{label} task cancellation was not confirmed; inspect this task before retrying."
             try:
-                result = cancel(task_id, idempotency_key=f"runpod-interrupt-{uuid.uuid4().hex}")
+                result = cancel(task_id, idempotency_key=f"{follow.kind}-interrupt-{uuid.uuid4().hex}")
                 if getattr(result, "ok", True) is False:
-                    interrupt.add_note("RunPod task cancellation was not confirmed; inspect this task before retrying.")
+                    interrupt.add_note(note)
             except Exception:  # noqa: BLE001 - preserve the interrupt when cancellation fails
-                interrupt.add_note("RunPod task cancellation was not confirmed; inspect this task before retrying.")
+                interrupt.add_note(note)
         raise
 
 
@@ -3499,6 +3539,7 @@ def _wait_for_kernel_task_loop(
     read_managed_outputs: bool = False,
     expects_outputs: bool = False,
     owner_tick: Any | None = None,
+    follow: _GenerationFollow | None = None,
 ) -> tuple[dict[str, Any], bool, str]:
     """Follow one admitted task until completion, failure, or requested cancellation."""
     if not math.isfinite(float(timeout_seconds)) or timeout_seconds <= 0:
@@ -3512,6 +3553,7 @@ def _wait_for_kernel_task_loop(
             "runtime client does not expose task status for synchronous invocation"
         )
 
+    follow = follow or _GenerationFollow(task_id, run_id)
     started = last_heartbeat = time.monotonic()
     effective_timeout = float(timeout_seconds)
     deadline = started + effective_timeout
@@ -3551,12 +3593,14 @@ def _wait_for_kernel_task_loop(
             }, False, ""
 
         task = dict(data)
+        follow.observe(task)
         if owner_tick is not None:
             owner_tick(task)
-        runpod_policy = _runpod_generation_policy(task, allow_direct_spec=True)
+        runpod_policy = follow.capacity
         if runpod_policy is not None and runpod_policy.get("wait_for_capacity", True) is not False:
             capacity_timeout = runpod_policy.get("capacity_timeout_seconds")
-            if capacity_timeout is None and float(timeout_seconds) == 3600.0:
+            if (capacity_timeout is None and runpod_policy.get("wait_for_capacity") is True
+                    and float(timeout_seconds) == 3600.0):
                 deadline = None
             elif (type(capacity_timeout) in (int, float) and math.isfinite(capacity_timeout)
                   and capacity_timeout > 0):

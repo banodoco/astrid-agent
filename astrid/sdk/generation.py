@@ -511,6 +511,43 @@ def _explicit_workflow_needs(needs):
     return [need for need in needs if need.get('code') != 'audio_mode_unknown']
 
 
+def _admit_generation_placement(selector, *, dry_run, client=None, project_root=None, extra_pack_roots=()):
+    """Choose one destination before retaining user files or preparing a live job."""
+    from astrid.core.generation import placement as placements
+
+    resolved = placements.resolve_placement(placements.request_from_selector(selector),
+                                            client=client, repo=project_root)
+    admitted = placements.admit_placement(resolved, repo=project_root, extra_pack_roots=extra_pack_roots)
+    # A provider declaration, a node consent token and a saved preference are
+    # not spending authority. Only the existing RunPod claim has that authority.
+    if not dry_run and admitted.identity.get("paid"):
+        raise GenerationInputError(f"{resolved.kind} requires approved paid execution before submission")
+    return admitted
+
+
+def _machine_policy(admitted, *, engine, consent):
+    placement = admitted.placement
+    user_consent = [scope for scope in consent if scope == "user_env"]
+    idle = placement.policy.requested_idle_timeout_s
+    if admitted.runpod:
+        return _runpod_placement_policy(engine=engine, machine=placement.machine,
+                                        consent=user_consent, idle_timeout_s=idle)
+    policy = {"kind": placement.kind, "engine": engine, **admitted.identity}
+    if placement.machine is not None:
+        policy["machine"] = placement.machine
+    if user_consent:
+        policy["consent"] = user_consent
+    if placement.policy.gpu_types:
+        policy["gpu_types"] = list(placement.policy.gpu_types)
+    if idle is not None:
+        policy["idle_timeout_s"] = idle
+    try:
+        admitted.check_policy(policy)
+    except Exception as exc:  # noqa: BLE001 - a provider refusal must stop before invocation
+        raise GenerationInputError(f"{placement.kind} refused the generation policy: {exc}") from exc
+    return policy
+
+
 def _require_claimed_machine(kind, machine=None):
     """Read local custody only; the owning host rechecks it before running."""
     import time
@@ -1721,7 +1758,6 @@ class GenerationFacade:
         _reject_claim_controls(inputs or {})
         _require_single_declared_output(workflow=workflow, companion=companion)
         if placement is not None:
-            from astrid.core.generation import placement as placements
             from astrid.core.generation.entries import resolve_workflow_inputs
             if align is not None:
                 controls['align'] = _align_mode(align)
@@ -1742,6 +1778,9 @@ class GenerationFacade:
                 if original.is_dir():
                     original = original / 'workflow.py'
                 require_bundled_workflow_available(frozen, source_path=original)
+                admitted = _admit_generation_placement(
+                    placement, dry_run=dry_run, client=client, project_root=project_root,
+                    extra_pack_roots=extra_pack_roots)
                 retained_source = None
                 if not dry_run:
                     original_source = frozen.with_name('source.json') if frozen.suffix == '.py' else frozen
@@ -1752,7 +1791,10 @@ class GenerationFacade:
                 try:
                     # An attached ComfyUI's own schema names a saved workflow's custom-node inputs, as the run reads them.
                     with stage("workflow inputs"):
-                        attached = placements.attached_comfy_url(placement, client=client)
+                        attached = admitted.placement.endpoint if admitted.placement.kind == 'attached' else None
+                        if attached:
+                            from astrid.core.generation.targets import normalize_target
+                            attached = normalize_target({"endpoint": attached}).endpoint
                         description, values = resolve_workflow_inputs(
                             frozen, inputs or {}, mode=mode, **({'comfy_url': attached} if attached else {}))
                 except ImportError as exc:
@@ -1768,7 +1810,7 @@ class GenerationFacade:
                     project_root=project_root, extra_pack_roots=extra_pack_roots), model=None,
                     mode=description['mode'], modality=description['kind'], placement=placement,
                     execution=None, inputs=values, dry_run=dry_run, workflow_entry=workflow_entry,
-                    retained_source=retained_source,
+                    retained_source=retained_source, _admitted=admitted,
                     client=client, project=project, out=out, wait=wait,
                     project_root=project_root, extra_pack_roots=extra_pack_roots,
                     banodoco_config=banodoco_config, active_theme=active_theme,
@@ -1823,6 +1865,10 @@ class GenerationFacade:
         job_dirs: list[Path] = []
         state = _WorkflowAdmissionState()
         try:
+            if "_admitted" not in kwargs and not kwargs["dry_run"]:
+                kwargs["_admitted"] = _admit_generation_placement(
+                    kwargs["placement"], dry_run=kwargs["dry_run"], client=kwargs.get("client"),
+                    project_root=kwargs.get("project_root"), extra_pack_roots=kwargs.get("extra_pack_roots", ()))
             if kwargs.get("model") is not None:
                 discovery = kwargs.get("_discovery")
                 row = (timed_call('entry lookup', discovery.find_entry, kwargs['model'])
@@ -1832,15 +1878,10 @@ class GenerationFacade:
                         row, kwargs.get("inputs") or {}, kwargs, job_dirs, state))
             else:
                 kwargs["_admission_state"] = state
-            if not kwargs.get("dry_run") and kwargs.get("placement") is not None:
-                from astrid.core.generation import placement as placements
-                resolved = placements.validate_placement(placements.resolve_placement(
-                    placements.request_from_selector(kwargs["placement"]),
-                    client=kwargs.get("client"), repo=kwargs.get("project_root")))
-                if resolved.kind not in placements.BUILTIN_KINDS:
-                    # A remote request is refused locally, with the same dry-run preflight,
-                    # before the claimed-machine requirement below can apply.
-                    self._generate_on_target_impl(_job_dirs=job_dirs, **{**kwargs, "dry_run": True})
+            if not kwargs["dry_run"] and kwargs["_admitted"].contribution is not None:
+                # The local preflight and the live call share placement, selected entry and engine.
+                kwargs["_preview"] = self._generate_on_target_impl(
+                    _job_dirs=job_dirs, **{**kwargs, "dry_run": True})
             return self._generate_on_target_impl(_job_dirs=job_dirs, **kwargs)
         finally:
             for directory in job_dirs:
@@ -1861,6 +1902,8 @@ class GenerationFacade:
         workflow_entry: dict[str, Any] | None = None,
         retained_source: dict[str, Any] | None = None,
         _admission_state: _WorkflowAdmissionState | None = None,
+        _admitted: Any = None,
+        _preview: Mapping[str, Any] | None = None,
         _discovery: Any = None,
         **controls: Any,
     ) -> Any:
@@ -1985,13 +2028,15 @@ class GenerationFacade:
             discovery.complete_ready(candidates[0][1])
         default_id = (candidates[0][1].id if candidates[0][0] == 'catalog'
                       else candidates[0][1]['id']) if candidates else None
-        # Qualify every candidate before the placement resolver can probe discovery.
-        placement = placements.validate_placement(placements.resolve_placement(
-            placements.request_from_selector(placement), client=controls.get('client'),
-            repo=controls.get('project_root')))
+        admitted = _admitted or _admit_generation_placement(
+            placement, dry_run=dry_run, client=controls.get("client"), project_root=controls.get("project_root"),
+            extra_pack_roots=controls.get("extra_pack_roots", ()))
+        placement = admitted.placement
         is_managed_target = placement.kind == 'local'
-        is_remote_target = placement.kind not in placements.BUILTIN_KINDS
-        if is_remote_target and not dry_run:
+        is_remote_target = admitted.contribution is not None
+        if is_remote_target and not dry_run and _preview is None:
+            raise GenerationInputError("remote generation requires an admitted preview")
+        if admitted.runpod and not dry_run:
             try:
                 _require_claimed_machine(placement.kind, placement.machine)
             except GenerationInputError:
@@ -1999,24 +2044,25 @@ class GenerationFacade:
                 # refusal, just as the owning host does before attaching a job.
                 entry_id = workflow_entry.get('id') if workflow_entry is not None else model
                 if entry_id is not None:
-                    from astrid.core.execution.machine_run import resolve_machine
-
-                    machine = resolve_machine(placement.kind)
+                    machine = admitted.registry.entry(admitted.contribution)
                     entry_refusal = getattr(machine, 'entry_refusal', None)
                     reason = entry_refusal(entry_id) if callable(entry_refusal) else None
                     if reason is not None:
                         raise GenerationInputError(reason) from None
                 raise
         code_consent = tuple(controls.get('consent', ()))
-        placement_policy = (_runpod_placement_policy(engine=None, machine=placement.machine,
-                            consent=tuple(scope for scope in code_consent if scope == 'user_env'),
-                            idle_timeout_s=placement.policy.requested_idle_timeout_s)
-                            if is_remote_target and not dry_run else
-                            {"kind": "local", "device": placement.device, **(
-                                {"idle_timeout_s": placement.policy.requested_idle_timeout_s}
-                                if placement.policy.requested_idle_timeout_s is not None else {})}
-                            if is_managed_target else None)
-        runpod_engine = pending_target = None
+        placement_policy = None
+        if is_managed_target:
+            placement_policy = {"kind": "local", "device": placement.device}
+            if placement.policy.requested_idle_timeout_s is not None:
+                placement_policy["idle_timeout_s"] = placement.policy.requested_idle_timeout_s
+        if _preview is not None:
+            placement_policy = _machine_policy(admitted, engine=_preview["target"]["engine"], consent=code_consent)
+            candidates = [(source, candidate) for source, candidate in candidates
+                          if (candidate.id if source == "catalog" else candidate["id"]) == _preview["entry"]["id"]]
+            if not candidates:
+                raise GenerationInputError("the selected generation entry changed after preview")
+        remote_engine = pending_target = None
         for name in ('engine', 'consent'):
             controls.pop(name, None)
         # Managed and remote workflows are frozen from declarations. The host
@@ -2095,9 +2141,18 @@ class GenerationFacade:
                             import tempfile
                             _job_dirs.append(Path(tempfile.mkdtemp(prefix='astrid-job-')))
                             candidate = workflow_entries.attach_hooks(candidate, candidate_inputs, _job_dirs[-1])
-                        runpod_engine = workflow_entries.runpod_engine(candidate if source == "workflow" else
-                            discovery.find_entry(template) if template else None)
-                        pending_target = {'engine': runpod_engine, 'placement': 'runpod', 'state': 'pending_host_readiness'}
+                        if _preview is not None:
+                            remote_engine = _preview["target"]["engine"]
+                        elif admitted.runpod:
+                            remote_engine = workflow_entries.runpod_engine(candidate if source == "workflow" else
+                                discovery.find_entry(template) if template else None)
+                        else:
+                            # This facade currently prepares only ComfyUI workflows.
+                            remote_engine = "comfyui"
+                        if getattr(placement, "engine", None) not in (None, remote_engine):
+                            raise GenerationInputError(f"{placement.kind} does not support engine {placement.engine!r}")
+                        pending_target = {"engine": remote_engine, "placement": placement.kind,
+                                          "state": "pending_host_readiness", **admitted.identity}
                     if source == "catalog":
                         if is_managed_target and not dry_run:
                             timed_call("target check", require_generation_target_readiness, candidate, mode, target_client)
@@ -2191,7 +2246,7 @@ class GenerationFacade:
                             if not dry_run and source_ref is None:
                                 retained = Path(built['bundle']) / 'source.json'
                                 retain_source(retained.name, retained.read_bytes())
-                            schema = timed_call('target node list', workflow_entries.target_schema,candidate, workflow, target_client, engine=runpod_engine,
+                            schema = timed_call('target node list', workflow_entries.target_schema,candidate, workflow, target_client, engine=remote_engine,
                                 pending_target=pending_target,
                                 align=(requested_align or 'align') if is_remote_target else align)
                         else:
@@ -2217,7 +2272,7 @@ class GenerationFacade:
                                 needs.extend(need for need in candidate.get('needs', [])
                                              if need.get('ambiguity') and need not in needs)
                                 candidate = {**candidate, 'needs': _explicit_workflow_needs(needs)}
-                            schema = timed_call('target node list', workflow_entries.target_schema,candidate, workflow, target_client, engine=runpod_engine,
+                            schema = timed_call('target node list', workflow_entries.target_schema,candidate, workflow, target_client, engine=remote_engine,
                                 pending_target=pending_target,
                                 align=(requested_align or 'align') if is_remote_target else align,
                                 **({'initial_readiness': initial_readiness} if initial_readiness is not None else {}))
@@ -2282,12 +2337,14 @@ class GenerationFacade:
                       else placement.endpoint if placement.kind == 'attached' else placement.kind]
             for name, value in inputs.items():
                 retry.extend(['--input', name + '=' + (value if isinstance(value, str) else json.dumps(value))])
+        if is_remote_target and node_manifest['extra']['nodes']:
+            from vibecomfy.node_approvals import PLACEMENT_CLASSES
+            if placement.kind not in PLACEMENT_CLASSES:
+                raise GenerationInputError(f"node code approval is unavailable for placement {placement.kind!r}")
         code_approvals = authorize_nodes(node_manifest['extra']['nodes'],
             placement_class=placement.kind, consent=code_consent,
             entry=candidate if source == 'workflow' else None,
             retry_argv=retry, persist=not dry_run)
-        if is_remote_target and placement_policy is not None:
-            placement_policy["engine"] = runpod_engine
         target_record = getattr(target_client, 'generation_target', None)
         from astrid.core.generation.targets import TargetRecord
         if target_record is None:
