@@ -191,3 +191,266 @@ def test_group_extension_facts_reach_both_factories(installed_provider, monkeypa
     # Scope is reset even when a hook raises.
     from astrid.core.generation.engine_facts import _BUILD_REGISTRY
     assert _BUILD_REGISTRY.get() is None
+
+
+# Plan 32 R18-3 exercises the actual registry, pack parser and machine protocol.
+# The provider is generated in each admitted root; importing it leaves a marker
+# outside its tree so a premature import is observable even when binding fails.
+_MACHINE_SOURCE = """
+from pathlib import Path
+Path({marker!r}).touch()
+
+class Owner:
+    def __init__(self, roots, holds, credentials, environ):
+        self.roots, self.holds = roots, holds
+        self.credentials, self.environ = credentials, environ
+        self.observed = self.closed = 0
+        self.fail = False
+
+    def get(self, *, kind, engine, preferences, job):
+        return self
+
+    def observe(self):
+        self.observed += 1
+        if self.fail:
+            raise RuntimeError("offline")
+
+    def close(self):
+        self.closed += 1
+        if self.fail:
+            raise RuntimeError("close failed")
+
+    def begin(self, lease, cancel): pass
+    def done(self, lease): pass
+
+class Machine:
+    def binding(self, *, pack_roots, holds, credentials, environ):
+        return Owner(pack_roots, holds, credentials, environ)
+
+    def validate_policy(self, policy):
+        if policy.get("engine") != "fixture":
+            raise ValueError("unsupported fixture engine")
+
+    def for_host(self, adapter, *, begin, done): return self
+    def claim(self, job, *, cancelled): pass
+    def start(self, lease, job, *, cancelled): pass
+    def poll(self, run): pass
+    def describe(self, lease): pass
+    def fetch(self, run, destination): pass
+    def cancel(self, run): pass
+    def release(self, lease, warm): pass
+
+class PerCall(Machine):
+    def for_host(self, adapter): return self
+    def submit(self, job, *, cancelled): pass
+    def recover(self, attempt): pass
+    def poll(self, call_id): pass
+    def describe(self, call_id): pass
+    def cancel(self, call_id): pass
+    def fetch(self, call_id, destination): pass
+
+MACHINE = Machine()
+CALL = PerCall()
+"""
+
+
+@pytest.fixture
+def machine_pack(tmp_path, monkeypatch):
+    import hashlib
+    import socket
+
+    def forbidden(*args):
+        pytest.fail("machine binding attempted network I/O")
+
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.delenv("ASTRID_PACKS_PATH", raising=False)
+    collection = tmp_path / "selected"
+
+    def create(pack="cloud_tools", kind="alpha", *, entry="driver.py:MACHINE", lifecycle="retained"):
+        root = collection / pack
+        folder = root / "extensions/generation.machine"
+        folder.mkdir(parents=True)
+        marker = tmp_path / f"imported-{pack}"
+        driver = folder / "driver.py"
+        driver.write_text(_MACHINE_SOURCE.format(marker=str(marker)), encoding="utf-8")
+        manifest = folder / f"{kind}.yaml"
+        manifest.write_text(
+            f"api: 2\nsummary: Run offline\nexample: test\neffects: edit\nentry: {entry}\n"
+            f"lifecycle: {lifecycle}\npaid: false\n", encoding="utf-8")
+        (root / "pack.yaml").write_text(
+            f"schema_version: 3\nid: {pack}\nname: Fixture\nversion: 1.0.0\n"
+            "description: Local test machine\npack_api: '2.0'\npermissions: []\n"
+            "documentation: {kind: none, reason: Test fixture}\n"
+            "dependencies: {packs: [generation]}\n"
+            f"resources:\n  - kind: extension\n    path: extensions/generation.machine/{kind}.yaml\n",
+            encoding="utf-8")
+        digest = hashlib.sha256(manifest.read_bytes()).hexdigest()[:12]
+        policy = dict(kind=kind, engine="fixture", lifecycle=lifecycle, paid=False,
+                      machine_ref=f"{pack}.{kind}@1.0.0#{digest}", pack_digest=pack_digest(root))
+        return SimpleNamespace(root=root, marker=marker, driver=driver, policy=policy)
+
+    return create
+
+
+def test_machine_owners_alternate_without_sharing_credentials_leases_or_polls(machine_pack, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from astrid.core.execution.generic_host import CleanupUncertainError, GenericPackHost, HostError
+
+    first = machine_pack()
+    second = machine_pack("compute", "beta")
+    monkeypatch.setenv("ASTRID_MACHINE_LIVENESS_SECONDS", "10")
+    monkeypatch.setenv("BETA_KEY", "ambient-fake")
+    host = GenericPackHost(pack_roots=[first.root.parent],
+                           credential_source={"ALPHA_KEY": "fake-a", "BETA_KEY": "fake-b"})
+    slot = GenericPackHost(pack_roots=[])
+    slot._handoff_accounting_owner = host
+    try:
+        alpha, machine = host._host_target_bindings("alpha", policy=first.policy, with_machine=True)
+        assert machine.contribution.ref == first.policy["machine_ref"]
+        assert first.marker.exists() and not second.marker.exists()
+        alpha.fail = True
+        host._observe_machines(100)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(instance._host_target_bindings, "beta", policy=second.policy)
+                     for instance in (slot, host)]
+            beta = calls[0].result()
+            assert calls[1].result() is beta
+        assert slot._host_target_bindings("alpha", policy=first.policy) is alpha
+        assert alpha is not beta
+        assert alpha.roots == (first.root,) and beta.roots == (second.root,)
+        assert "BETA_KEY" not in alpha.environ
+        assert alpha.credentials("ALPHA_KEY") == "fake-a"
+        assert beta.credentials("BETA_KEY") == "fake-b"
+        with pytest.raises(ValueError, match="credential"):
+            alpha.credentials("BETA_KEY")
+        with pytest.raises(ValueError, match="credential"):
+            beta.credentials("ALPHA_KEY")
+        # Identical local lease keys must still belong to separate owner locks.
+        leases = [(binding, binding.holds.lease("same", stop=lambda: None, lock=threading.RLock()))
+                  for binding in (alpha, beta)]
+        for binding, lease in leases:
+            binding.holds.release(lease, holding=None, idle_seconds=0)
+        for instance in (host, slot):
+            instance._observe_machines(101)
+            instance._observe_machines(102)
+        assert (alpha.observed, beta.observed) == (1, 1)
+        host._observe_machines(111)
+        assert (alpha.observed, beta.observed) == (2, 2)
+        slot.shutdown()
+        assert (alpha.closed, beta.closed) == (0, 0)
+    finally:
+        if first.marker.exists():
+            with pytest.raises(CleanupUncertainError):
+                host.shutdown()
+        else:
+            host.shutdown()
+    with pytest.raises(CleanupUncertainError):
+        host.shutdown()
+    host._observe_machines(200)
+    assert (alpha.observed, beta.observed) == (2, 2)
+    assert (alpha.closed, beta.closed) == (1, 1)
+    with pytest.raises(HostError, match="shutdown"):
+        host._host_target_bindings("alpha", policy=first.policy)
+
+
+def test_machine_admission_is_rechecked_before_import_and_owner_reuse(machine_pack, monkeypatch):
+    from astrid.core.execution.generic_host import GenericPackHost
+    from astrid.core.extensions import registry
+
+    fixture = machine_pack()
+    generation = Path(__file__).resolve().parents[3] / "astrid/packs/generation"
+    host = GenericPackHost(pack_roots=[fixture.root, generation])
+    try:
+        # Discovery pins an independent digest. A changed policy cannot
+        # authorize changed provider code under the same sidecar reference.
+        host.discover()
+        assert host._discovered_source_inventory[str(fixture.root)][0] == fixture.policy["pack_digest"]
+        for change in ({"machine_ref": "old"}, {"paid": 0}, {"pack_digest": "0" * 64},
+                       {"lifecycle": "per_call"}, {"kind": "other"}):
+            with pytest.raises(ValueError, match="policy"):
+                host._host_target_bindings("alpha", policy={**fixture.policy, **change})
+        with pytest.raises(ValueError, match="policy"):
+            host._host_target_bindings("alpha")
+        source = fixture.driver.read_bytes()
+        fixture.driver.write_bytes(source + b"\n")
+        with pytest.raises(ValueError, match="inventory"):
+            host._host_target_bindings("alpha", policy={**fixture.policy, "pack_digest": pack_digest(fixture.root)})
+        fixture.driver.write_bytes(source)
+        assert not fixture.marker.exists()
+        binding = host._host_target_bindings("alpha", policy=fixture.policy)
+        assert fixture.marker.exists()
+        with pytest.raises(ValueError, match="unsupported fixture engine"):
+            host._host_target_bindings("alpha", policy={**fixture.policy, "engine": "wrong"})
+        monkeypatch.setattr(registry, "disabled_ids", lambda: frozenset({"cloud_tools.alpha"}))
+        with pytest.raises(ValueError, match="disabled"):
+            host._host_target_bindings("alpha", policy=fixture.policy)
+        assert binding.observed == binding.closed == 0
+    finally:
+        host.shutdown()
+
+
+@pytest.mark.parametrize("reason", ["ambiguous", "disabled", "outside", "escaped", "symlink", "foreign", "pin"])
+def test_machine_rejects_untrusted_source_before_import(machine_pack, monkeypatch, tmp_path, reason):
+    from astrid.core.execution.target_provider import resolve_target_provider
+    from astrid.core.extensions import registry
+
+    fixture = machine_pack(entry="foreign_package.driver:MACHINE" if reason == "foreign" else "driver.py:MACHINE")
+    roots = (fixture.root.parent,)
+    if reason == "ambiguous":
+        other = machine_pack("neighbor")
+    elif reason == "disabled":
+        monkeypatch.setattr(registry, "disabled_ids", lambda: frozenset({"cloud_tools.alpha"}))
+    elif reason == "outside":
+        monkeypatch.setenv("ASTRID_PACKS_PATH", str(fixture.root.parent))
+        roots = (tmp_path / "not-selected",)
+    elif reason == "escaped":
+        outside = fixture.driver.rename(tmp_path / "driver.py")
+        fixture.driver.symlink_to(outside)
+    elif reason == "symlink":
+        link = tmp_path / "linked"
+        link.symlink_to(fixture.root, target_is_directory=True)
+        roots = (link,)
+    elif reason == "foreign":
+        package = tmp_path / "foreign_package"
+        package.mkdir()
+        (package / "__init__.py").write_text(f"from pathlib import Path\nPath({str(fixture.marker)!r}).touch()\n")
+        monkeypatch.syspath_prepend(str(tmp_path))
+    elif reason == "pin":
+        (fixture.root / "PIN").write_text("uncommitted\n")
+    with pytest.raises(ValueError):
+        resolve_target_provider("alpha", roots, policy=fixture.policy)
+    assert not fixture.marker.exists()
+    if reason == "ambiguous":
+        assert not other.marker.exists()
+
+
+def test_machine_package_must_resolve_to_admitted_root_before_initializer(machine_pack, tmp_path, monkeypatch):
+    import astrid.packs
+    from astrid.core.execution.target_provider import resolve_target_provider
+
+    fixture = machine_pack(entry="astrid.packs.cloud_tools.driver:MACHINE")
+    package = tmp_path / "shadow/cloud_tools"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(f"from pathlib import Path\nPath({str(fixture.marker)!r}).touch()\n")
+    (package / "driver.py").write_bytes(fixture.driver.read_bytes())
+    monkeypatch.setattr(astrid.packs, "__path__", [str(package.parent), *astrid.packs.__path__])
+    with pytest.raises(ValueError, match="imports do not match"):
+        resolve_target_provider("alpha", (fixture.root,), policy=fixture.policy)
+    assert not fixture.marker.exists()
+
+
+def test_per_call_owner_is_never_observed_as_a_lease(machine_pack):
+    from astrid.core.execution.generic_host import GenericPackHost
+
+    fixture = machine_pack(entry="driver.py:CALL", lifecycle="per_call")
+    host = GenericPackHost(pack_roots=[fixture.root])
+    try:
+        binding, machine = host._host_target_bindings("alpha", policy=fixture.policy, with_machine=True)
+        assert machine.lifecycle == "per_call"
+        host._observe_machines(100)
+        assert binding.observed == 0
+    finally:
+        host.shutdown()
+    assert binding.closed == 1
