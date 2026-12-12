@@ -176,14 +176,15 @@ def test_per_call_provider_runs_through_facade_and_host(machine_journey):
     assert envelope == [job.worker_digest(job.worker_document())]
     assert re.fullmatch(r"[0-9a-f]{64}", envelope[0])
     # Receipt evidence: the host publishes the fetched manifest digest and the
-    # delivered result row hashes to the documented PNG bytes.
+    # managed result association's digest hashes to the documented PNG bytes.
     machine = _task_machine(state, result)
     assert machine["placement"] == "burst"
     assert machine["machine"] == "example_cloud.burst"
     assert machine["id"] == call_id
     assert re.fullmatch(r"[0-9a-f]{64}", machine["manifest_sha256"])
     rows = [r for r in result.to_dict()["manifest"]["outputs"] if r.get("role") == "result"]
-    assert rows and rows[0]["content_hash"] == "sha256:" + _sha256(module.RESULT_PNG)
+    assert rows and rows[0].get("association_id")
+    assert rows[0]["digest"] == "sha256:" + _sha256(module.RESULT_PNG)
     ops = [e[1] for e in driver_events(driver, "burst")]
     assert ops[0] == "binding"
     assert "submit" in ops and "poll" in ops and "fetch" in ops

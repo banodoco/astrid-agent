@@ -917,9 +917,10 @@ def test_overridden_gpu_lease_remains_manageable_with_saved_preferences(journey)
     _released(state["provider"], j.release())
 
 
-def test_a_failed_reset_releases_the_pod_instead_of_settling_it(journey):
+def test_a_failed_reset_releases_the_pod_instead_of_settling_it(journey, monkeypatch):
     """T5f: the outputs are delivered, but a pod whose reset failed is never left warm."""
     j = journey
+    captured = _capture_timing_collectors(monkeypatch)
     s = j.start()
     j.claim()
     provider = s["provider"]
@@ -928,6 +929,9 @@ def test_a_failed_reset_releases_the_pod_instead_of_settling_it(journey):
     assert first.ok, first.to_dict()
     delivered = deliver_generation(first, client=s["client"], out=j.tmp / "first", project=s["project"])
     assert Path(delivered["image_paths"][0]).read_bytes() == provider.image
+    machine = s["client"].tasks.show(first.task_id).data["result"]["machine"]
+    _published_timing_ok(machine["timing"])
+    _timing_ok(_completed_timing(captured, machine["timing"]))
     record = j.record()
     _released(provider, record)
     assert record["lease"]["ended"] == "reset_failed" and record["lease"]["job"]["state"] == "exited"
