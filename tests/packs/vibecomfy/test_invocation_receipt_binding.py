@@ -620,22 +620,27 @@ def test_sdk_standalone_source_video_host_round_trip(attached_case, tmp_path, mo
     # path. Exercise the actual retained-host rented route up to its target
     # acquisition, using a sentinel in place of a paid provider.
     reached = []
+    boundary_args = []
     class TargetBoundary(HostError):
         pass
-    def target_boundary(kind):
+    def target_boundary(kind, *, policy=None, with_machine=False):
         reached.append(kind)
+        boundary_args.append((policy, with_machine))
         raise TargetBoundary("matching source reached rented target acquisition")
     monkeypatch.setattr(case.host, "_host_target_bindings", target_boundary)
     with pytest.raises(TargetBoundary, match="matching source reached rented target acquisition"):
         case.host.run(once=True)
     assert reached == ["runpod"]
+    assert boundary_args == [({"kind": "runpod", "engine": "comfyui"}, True)]
     reached.clear()
+    boundary_args.clear()
     stale = {**task.spec["spec"], "invocation_preflight": {
         **receipt, "api_digest": _wrong_digest("api_digest"),
     }}
     stale_id = _admit(case, stale, wire, key="ra6-video-stale")
     _assert_refused(case, stale_id, "api_digest", lambda: case.host.run(once=True))
     assert reached == []
+    assert boundary_args == []
 
 
 def test_unrecomputable_bytes_have_receipt_code_and_cause(canonical, tmp_path):
