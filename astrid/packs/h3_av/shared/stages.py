@@ -366,9 +366,23 @@ def load_compilation_manifest(directory: Path, *, expected_digest: str,
     return manifest
 
 
-def materialize_file_map(request: H3Request, files: Mapping[str, Any], destination: Path,
+def materialize_file_map(request: H3Request, files: Mapping[str, Any], destination: Path, *,
+                         frozen_source: Mapping[str, Any] | None = None,
                          ) -> tuple[dict[str, str], list[dict[str, Any]]]:
     """Copy exactly the request's declared assets from ``{id: path}`` into ``destination``."""
+    prepared_asset = None
+    prepared_basename = None
+    if frozen_source is not None:
+        prepared_asset = _authoritative_source_asset_id(request)
+        if prepared_asset is None or frozen_source.get("asset") != prepared_asset:
+            raise PreparationError("prepared source identity does not match the original request")
+        conform = frozen_source.get("conform")
+        output = conform.get("output") if isinstance(conform, Mapping) else None
+        # The conformer publishes one canonical file, not the archive's numbered
+        # transport locator or an arbitrary filename supplied by an envelope.
+        if not isinstance(output, Mapping) or output.get("file") != "source.mp4":
+            raise PreparationError("prepared source basename must be source.mp4")
+        prepared_basename = output["file"]
     destination = destination.resolve()
     paths: dict[str, str] = {}
     identities: list[dict[str, Any]] = []
@@ -385,7 +399,9 @@ def materialize_file_map(request: H3Request, files: Mapping[str, Any], destinati
         source = Path(value).expanduser().resolve(strict=True)
         if not source.is_file():
             raise PreparationError(f"asset {asset_id!r} is not a regular file: {source}")
-        member = f"assets/{hashlib.sha256(asset_id.encode()).hexdigest()[:16]}{source.suffix}"
+        basename = (prepared_basename if asset_id == prepared_asset
+                    else f"{hashlib.sha256(asset_id.encode()).hexdigest()[:16]}{source.suffix}")
+        member = f"assets/{basename}"
         target = (destination / member).resolve()
         if not target.is_relative_to(destination):
             raise PreparationError("asset member escapes its attempt directory")
@@ -427,7 +443,8 @@ def compile_stages(request: H3Request, files: Mapping[str, Any], destination: Pa
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise PreparationError("output directory already exists for a different or unsealed build") from exc
         preparation_dir = Path(tempfile.mkdtemp(prefix="preparation-", dir=destination))
-    paths, identities = materialize_file_map(request, files, destination / "assets")
+    paths, identities = materialize_file_map(request, files, destination / "assets",
+                                             frozen_source=frozen_source)
     preparation = prepare_request(request, asset_map=paths, out_dir=preparation_dir, frozen_source=frozen_source,
                                   provider_inputs=provider_inputs)
     paths = {str(item["asset"]): str(item["path"]) for item in preparation["assets"]}

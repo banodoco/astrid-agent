@@ -1576,3 +1576,164 @@ def test_cc8_public_still_and_declared_clip_keep_occurrence_rgb_and_pcm_offsets(
     expected_pcm = bytearray(pcm[:63 * 2000 * 4])
     expected_pcm[20000 * 4:54000 * 4] = pcm[14000 * 4:48000 * 4]
     assert actual_pcm == expected_pcm
+
+
+def _vhs_aac_mux(tmp_path, name, frames, audio_32k, *, pad_audio=True):
+    """Mux like the H3 workflow's VHS_VideoCombine: AAC model audio, ``-shortest``.
+
+    Pictures are lossless RGB so every stand-in frame stays exact; the audio
+    pass repeats the node's arguments (32 kHz f32le stdin, AAC, apad, -shortest).
+    """
+    video = tmp_path / f"{name}-pictures.mp4"
+    muxed = tmp_path / f"{name}.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pixel_format", "rgb24",
+                    "-video_size", "64x64", "-framerate", "24", "-i", "pipe:0", "-c:v", "libx264rgb",
+                    "-qp", "0", "-pix_fmt", "rgb24", str(video)], input=b"".join(frames), check=True, capture_output=True)
+    apad = ["-af", f"apad=whole_dur={len(frames) / 24 + 1}"] if pad_audio else []
+    subprocess.run(["ffmpeg", "-v", "error", "-n", "-i", str(video), "-ar", "32000", "-ac", "2", "-f", "f32le",
+                    "-i", "-", "-c:v", "copy", "-c:a", "aac", "-movflags", "use_metadata_tags", *apad,
+                    "-shortest", str(muxed)], input=audio_32k, check=True, capture_output=True)
+    return muxed
+
+
+@pytest.mark.ffmpeg
+def test_cc8_end_stills_at_124_frames_compose_the_picture_bounded_aac_generated_audio(tmp_path):
+    """Live failure: 124 frames (31/6 s), chunk stills at frame 0 and -1.
+
+    124 frames is on the native 17k+5 grid, so nothing is trimmed: the model
+    decodes 207 ticks (165600 samples at 32 kHz, 248400 at 48 kHz) but the
+    -shortest AAC mux keeps 161 whole 1024-sample frames, 247296 of the
+    248000 delivered samples.
+    """
+    import struct
+
+    from astrid.packs.h3_av.shared.compose import (
+        CompositionError, _decode_exact_pcm, _decoded_rgb, _muxed_audio_tail_floor, compose_candidate)
+    from astrid.packs.h3_av.shared.generation import generation_timing
+    from astrid.packs.h3_av.shared.stages import compile_stages
+
+    delivered = 124
+    timing = generation_timing(Fraction(31, 6))
+    assert (timing["requested_frames"], timing["raw_frames"], timing["trim_tail_frames"]) == (delivered, delivered, 0)
+    assets, pixels, _, standin, _ = _cc8_public_media(tmp_path, delivered)
+    ticks = round(Fraction(delivered * 40, 24))
+    assert ticks == 207
+    audio = b"".join(struct.pack("<ff", (index % 640) / 640 - 0.5, (index % 400) / 800 - 0.25)
+                     for index in range(ticks * 800))
+    generated = _vhs_aac_mux(tmp_path, "generated", standin, audio)
+    generated_pcm, channels = _decode_exact_pcm(generated, generated=True)
+    assert channels == 2 and len(generated_pcm) == 247296 * 4 < delivered * 2000 * 4
+    assert _muxed_audio_tail_floor(generated, delivered * 2000) == 247296
+    assert _muxed_audio_tail_floor(generated, delivered * 2000 + 1) is None
+    assert _muxed_audio_tail_floor(tmp_path / "standin.mkv", delivered * 2000) is None
+
+    raw = {"version": 2, "duration": "31/6", "prompt": "Animate between exact endpoint images.",
+           "output": {"size": [64, 64]}, "settings": {"steps": 8, "seed": 42, "turbo": {"enabled": True}},
+           "media": [{"id": f"still{index}", "asset": f"image-{index}", "role": "timeline", "modality": "image",
+                      "at": {"frame": position}, "hold": "chunk"} for index, position in enumerate((0, -1))]}
+    _, prepared, compiled = compile_stages(normalize_request(raw), assets, tmp_path / "public")
+    assert compiled["status"] == "compiled" and prepared["status"] == "prepared"
+    assert [row["still"]["delivered_hold"] for row in prepared["job"]["placed"]] == [[0, 1], [120, 124]]
+    assert prepared["mask_schedule"]["audio"]["generated_intervals"] == [[0, delivered / 24]]
+    source = tmp_path / "public" / "compile" / "prepared-still-source.mkv"
+
+    result = compose_candidate(preparation=prepared, generated=generated, source=source, out_dir=tmp_path / "composed")
+    candidate = Path(result["candidate"]["path"])
+    assert result["status"] == "composed"
+    actual = list(_decoded_rgb(candidate, first=0, count=delivered, width=64, height=64))
+    assert len(actual) == delivered
+    for frame, picture in enumerate(actual):
+        assert picture == (pixels[0] if frame == 0 else pixels[1] if frame >= 120 else standin[frame]), frame
+    soundtrack, delivered_channels = _decode_exact_pcm(candidate)
+    assert delivered_channels == 2
+    assert soundtrack == generated_pcm + bytes((delivered * 2000 - 247296) * 4)
+
+    # Audio that stops before the mux's own cut was really truncated: refuse it.
+    short = _vhs_aac_mux(tmp_path, "short", standin, audio[:160 * 1024 * 8], pad_audio=False)
+    assert len(_decode_exact_pcm(short, generated=True)[0]) < 247296 * 4
+    with pytest.raises(CompositionError, match="does not cover its requested sample spans"):
+        compose_candidate(preparation=prepared, generated=short, source=source, out_dir=tmp_path / "refused")
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize("delivered, kept", [(124, 247296), (192, 384000), (140, 280000)])
+def test_source_free_generation_conforms_the_picture_bounded_aac_tail(tmp_path, delivered, kept):
+    """Native-grid lengths (no trimmed tail) lose part of one AAC frame to the mux; others do not."""
+    import struct
+    import wave
+
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, _normalize_full_replacement
+    from astrid.packs.h3_av.shared.generation import generation_timing
+
+    raw = generation_timing(Fraction(delivered, 24))["raw_frames"]
+    frames = [bytes((index % 251, 7, 9)) * (64 * 64) for index in range(raw)]
+    audio = b"".join(struct.pack("<ff", (index % 320) / 640, -(index % 160) / 640)
+                     for index in range(round(Fraction(raw * 40, 24)) * 800))
+    generated = _vhs_aac_mux(tmp_path, "generated", frames, audio)
+    generated_pcm, channels = _decode_exact_pcm(generated, generated=True)
+    destination = tmp_path / "candidate.mkv"
+    _normalize_full_replacement(generated_video=generated, generated_audio=None,
+                                destination=destination, duration=delivered / 24)
+    with wave.open(str(destination.with_suffix(".delivery.wav")), "rb") as reader:
+        pcm = reader.readframes(reader.getnframes())
+    assert channels == 2 and len(pcm) == delivered * 2000 * 4
+    assert pcm == generated_pcm[:kept * 4] + bytes((delivered * 2000 - kept) * 4)
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize("delivered,kept", [(119, 236544), (121, 241152), (130, 259584)])
+def test_cc16_prefix_continuation_records_only_the_picture_bounded_aac_tail(tmp_path, delivered, kept):
+    """The existing native prefix path keeps source PCM and every generated sample index."""
+    import struct
+
+    from astrid.packs.h3_av.shared.compose import (
+        CompositionError, _decode_exact_pcm, _decoded_rgb, _exact_audio_for_request,
+        _muxed_audio_tail_floor, compose_candidate,
+    )
+
+    prefix = 41
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    _, _, source, source_frames, source_pcm = _cc8_public_media(source_dir, prefix)
+    frames = [bytes((index % 251, 7, 9)) * (64 * 64) for index in range(delivered)]
+    audio = b"".join(struct.pack("<ff", (index % 320) / 640, -(index % 160) / 640)
+                     for index in range(round(Fraction(delivered * 32000, 24))))
+    generated = _vhs_aac_mux(tmp_path, "generated", frames, audio)
+    generated_pcm, channels = _decode_exact_pcm(generated, generated=True)
+    assert channels == 2 and len(generated_pcm) == kept * 4
+    assert _muxed_audio_tail_floor(generated, delivered * 2000) == kept
+
+    request = normalize_request({
+        "version": 2, "prompt": "Continue from the exact prefix.", "duration": f"{delivered}/24",
+        "output": {"size": [64, 64]},
+        "media": [{"id": "prefix", "asset": "source", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, f"{prefix}/24"]}],
+    })
+    prepared = prepare_request(request, asset_map={"source": str(source)})
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    assert compiled["continuation_timing"]["expected_graph_output_frames"] == delivered
+    result = compose_candidate(preparation=prepared, source=source, generated=generated,
+                               out_dir=tmp_path / "composed")
+    candidate = Path(result["candidate"]["path"])
+    assert result["status"] == "composed"
+    assert result["coverage"]["candidate"]["video"]["frames"] == delivered
+    assert list(_decoded_rgb(candidate, first=0, count=delivered, width=64, height=64)) == (
+        source_frames + frames[prefix:])
+    pcm, delivered_channels = _decode_exact_pcm(candidate)
+    assert delivered_channels == 2
+    assert pcm == source_pcm + generated_pcm[prefix * 2000 * 4:] + bytes((delivered * 2000 - kept) * 4)
+    assert result["composition"]["exact_audio"]["delivered_spans"] == [
+        {"samples": [0, prefix * 2000], "source": "source"},
+        {"samples": [prefix * 2000, delivered * 2000], "source": "generated",
+         "generated_mux_tail_silence": [kept, delivered * 2000]},
+    ]
+
+    # One fewer coded audio frame is real truncation, even for the same pictures.
+    short = _vhs_aac_mux(tmp_path, "short", frames,
+                         audio[:(kept * 2 // 3 - 1024) * 8], pad_audio=False)
+    assert len(_decode_exact_pcm(short, generated=True)[0]) < kept * 4
+    with pytest.raises(CompositionError, match="prefix continuation generated audio is short; no PCM padding is allowed"):
+        _exact_audio_for_request(prepared, source=source, generated=short,
+                                 destination=tmp_path / "refused.wav",
+                                 duration=delivered / 24, source_offset=0)
+    assert not (tmp_path / "refused.wav").exists()

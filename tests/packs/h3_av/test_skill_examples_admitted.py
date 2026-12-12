@@ -587,7 +587,9 @@ def _guard_skill_prose_fields(text, schema):
     # explicitly documented non-fields. Unknown identifiers cannot silently
     # become invented request fields.
     nonfields = {'describe', 'end', 'template', 'request'}
-    for token in re.findall(r'`([^`]+)`', text):
+    # Match complete backtick delimiters so a fenced command cannot consume
+    # one delimiter of a later inline field and hide that field from the guard.
+    for _, token in re.findall(r'(?<!`)(`+)(?!`)(.*?)\1(?!`)', text, re.S):
         if re.fullmatch(r'[a-z_][a-z_0-9]*', token):
             assert token in fields or token in nonfields, token
         match = re.fullmatch(r'role:\s*([a-z_]+)', token)
@@ -609,23 +611,69 @@ def test_skill_recipe_links_resolve_to_installed_templates():
         assert find(f'h3:{name}')['template']['name'] == name
 
 
-def test_skill_guards_reject_bad_prose():
-    """Negative controls exercise forms outside the kind table and links."""
-    text = SKILL.read_text()
+@pytest.mark.parametrize(('guard', 'bad', 'reason'), [
+    pytest.param(_guard_skill_recipes_and_requests,
+                 ' Inline request: `{"version": 2, "prompt": "x"}`.',
+                 'inline request text', id='inline-json-request'),
+    pytest.param(_guard_skill_recipes_and_requests,
+                 ' Inline version: 2 and prompt: x.',
+                 'request text', id='inline-request-fields'),
+    pytest.param(_guard_skill_recipes_and_requests,
+                 '\nversion: 2\nprompt: x\n',
+                 'request text', id='multiline-request-fields'),
+    pytest.param(_guard_skill_recipes_and_requests,
+                 ' Try h3:imaginary-recipe for this shot.',
+                 'imaginary-recipe', id='unknown-recipe'),
+    pytest.param(_guard_skill_prose_fields, ' Set settings.imaginary to 1.',
+                 'settings.imaginary', id='unknown-setting'),
+    pytest.param(_guard_skill_prose_fields, ' Set settings.turbo.imaginary to 1.',
+                 'settings.turbo.imaginary', id='unknown-nested-setting'),
+    pytest.param(_guard_skill_prose_fields, ' Set `imaginary_field` to 1.',
+                 'imaginary_field', id='unknown-bare-field'),
+    pytest.param(_guard_skill_prose_fields, ' Use `role: imaginary`.',
+                 'role: imaginary', id='invalid-role-value'),
+])
+@pytest.mark.parametrize('context', [
+    pytest.param('', id='plain'),
+    pytest.param('\n```sh\nastrid generate templates show h3:NAME\n```\n',
+                 id='after-shell-fence'),
+])
+def test_skill_guards_reject_bad_prose(guard, bad, reason, context):
+    """Each control is invalid and rejected for its own reason, even after a fence."""
+    import re
     from astrid.core.generation.templates import installed
+
+    text = SKILL.read_text() + context
     names = {name.removeprefix('h3:') for name, _, _ in installed() if name.startswith('h3:')}
     schema = json.loads((SKILL.parent.parent / 'schemas/request.v2.json').read_text())
-    _guard_skill_prose_fields(text, schema)
-    for bad in (' Inline request: `{"version": 2, "prompt": "x"}`.',
-                ' Inline version: 2 and prompt: x.',
-                '\nversion: 2\nprompt: x\n',
-                ' Try h3:imaginary-recipe for this shot.'):
-        with pytest.raises(AssertionError):
-            _guard_skill_recipes_and_requests(text + bad, names)
-    for bad in (' Set settings.imaginary to 1.', ' Set settings.turbo.imaginary to 1.', ' Set `imaginary_field` to 1.',
-                ' Use `role: imaginary`.'):
-        with pytest.raises(AssertionError):
-            _guard_skill_prose_fields(text + bad, schema)
+    if guard is _guard_skill_prose_fields:
+        allowed = schema
+        # Check the live schema before expecting rejection: a newly admitted
+        # field or value must not silently turn a control into valid prose.
+        if reason == 'settings.imaginary':
+            assert 'imaginary' not in schema['$defs']['settings']['properties']
+        elif reason == 'settings.turbo.imaginary':
+            assert 'imaginary' not in schema['$defs']['settings']['properties']['turbo']['properties']
+        elif reason == 'role: imaginary':
+            # role is real; this control rejects its value, not its field name.
+            assert 'imaginary' not in schema['$defs']['media']['properties']['role']['enum']
+        else:
+            fields, nodes = set(), [schema]
+            while nodes:
+                node = nodes.pop()
+                if isinstance(node, dict):
+                    fields.update(node.get('properties', {}))
+                    nodes.extend(node.values())
+                elif isinstance(node, list):
+                    nodes.extend(node)
+            assert reason not in fields, reason
+    else:
+        allowed = names
+        if reason == 'imaginary-recipe':
+            assert reason not in names
+    guard(text, allowed)
+    with pytest.raises(AssertionError, match=rf'^{re.escape(reason)}(?:\n|$)'):
+        guard(text + bad, allowed)
 
 
 def test_skill_kind_table_matches_describe_and_schema():
