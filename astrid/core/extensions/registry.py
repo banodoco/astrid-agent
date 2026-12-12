@@ -429,6 +429,38 @@ class ExtensionRegistry:
         c = self._require_current(c)
         if c.entry is None:
             return None
+        if c.point == "generation.machine":
+            # resolve() exposes the snapshot's fields by reference. On first activation
+            # parse and hash the same bytes independently, then use the adapter's frozen copy.
+            if c.ref in self._loaded:
+                admitted = self._loaded[c.ref].contribution
+            else:
+                try:
+                    admitted = parse_contribution(
+                        c.path,
+                        pack=c.pack,
+                        pack_root=c.path.parents[2],
+                        scope=c.scope,
+                        pack_version=c.version,
+                        point=self._points[c.point],
+                        text=c.path.read_bytes().decode("utf-8"),
+                    )
+                except (OSError, ValueError) as exc:
+                    raise ExtensionUnavailable(
+                        f"cannot verify {c.id}: {one_line(exc)}",
+                        reason="custody",
+                        fix="refresh the registry and resolve the machine again",
+                    ) from None
+            # Mapping equality alone treats a boolean and its integer value as equal.
+            if admitted != c or any(
+                type(c.fields.get(key)) is not type(value) for key, value in admitted.fields.items()
+            ):
+                raise ExtensionUnavailable(
+                    f"{c.id} changed since it was resolved",
+                    reason="custody",
+                    fix="refresh the registry and resolve the machine again",
+                )
+            c = admitted
         if c.ref in self._loaded:
             return self._loaded[c.ref]
         try:

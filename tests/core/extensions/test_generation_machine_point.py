@@ -341,6 +341,46 @@ def test_machine_manifest_api_is_per_contribution_in_both_load_orders(machines, 
     assert legacy.events == shared.events == call.events == []
 
 
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize(("field", "changed"), [("paid", False), ("paid", 1), ("lifecycle", "per_call")])
+def test_machine_refuses_changed_declarations_under_the_same_ref(machines, cached, field, changed):
+    provider = _Retained()
+    registry = machines(rented=(2, provider, RETAINED))
+    resolved = registry.resolve(machine_run.POINT, "rented")
+    ref = resolved.ref
+    machine = registry.entry(resolved) if cached else None
+
+    resolved.fields[field] = changed
+    assert resolved.ref == ref
+    with pytest.raises(ExtensionUnavailable) as caught:
+        registry.entry(resolved)
+    assert caught.value.reason == "custody"
+    if cached:
+        assert machine.contribution.ref == ref
+        assert machine.contribution.fields == {"lifecycle": "retained", "paid": True}
+        assert machine.lifecycle == "retained" and machine.paid is True
+
+    registry.load(refresh=True)
+    fresh = machine_run.resolve_machine("rented", registry)
+    assert fresh.contribution.ref == ref
+    assert fresh.lifecycle == "retained" and fresh.paid is True
+    assert provider.events == []
+
+
+def test_cached_machine_exposes_read_only_declarations(machines):
+    provider = _Retained()
+    registry = machines(rented=(2, provider, RETAINED))
+    machine = machine_run.resolve_machine("rented", registry)
+    with pytest.raises(TypeError):
+        machine.contribution.fields["paid"] = False
+    with pytest.raises(TypeError):
+        machine.contribution.fields["lifecycle"] = "per_call"
+    assert machine_run.resolve_machine("rented", registry) is machine
+    assert machine.contribution.fields == {"lifecycle": "retained", "paid": True}
+    assert machine.lifecycle == "retained" and machine.paid is True
+    assert provider.events == []
+
+
 def test_api_one_is_driver_compatible_without_granting_host_capabilities(machines, tmp_path):
     legacy = RentedDirMachine()
     registry = machines(old=(1, legacy, ""))

@@ -34,6 +34,7 @@ from __future__ import annotations
 import inspect
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import Any, Callable, Mapping
 
 from astrid.core.execution.machine_run import (
@@ -154,6 +155,9 @@ class Machine:
 
     @classmethod
     def _adapt(cls, obj: Any, contribution: Contribution | None) -> Machine:
+        if contribution is not None:
+            # Machine fields are scalars. Keep the cached declarations independent of callers.
+            contribution = replace(contribution, fields=MappingProxyType(dict(contribution.fields)))
         # Direct, manifest-free protocol probes check only the legacy driver.
         if contribution is None or contribution.api == 1:
             if contribution is not None and contribution.fields:
