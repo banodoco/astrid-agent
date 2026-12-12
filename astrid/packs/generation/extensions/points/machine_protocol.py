@@ -223,7 +223,13 @@ class Machine:
         # Only expose operations belonging to the selected contract.
         if name not in _COMMON and (self.lifecycle == "per_call" or name not in _RETAINED):
             raise AttributeError(name)
-        return getattr(self._entry if self._bound is None else self._bound, name)
+        if self._bound is not None:
+            return getattr(self._bound, name)
+        # Only the legacy driver and local shipping preflight use the raw entry.
+        # For per-call drivers, for_host also requires the admitted attempt.
+        if self.lifecycle is not None and name != "entry_refusal":
+            raise MachineRunError(f"{self.lifecycle} {name} requires host binding")
+        return getattr(self._entry, name)
 
     def validate_policy(self, policy: Mapping[str, Any]) -> None:
         """Check the selected destination before any owner or provider is acquired."""
@@ -283,13 +289,20 @@ class Machine:
 
 
 class _Retained(Machine):
-    def claim(self, job: MachineJob, *, cancelled: Callable[[], bool]) -> Any:
+    def _check_job(self, operation: str, job: MachineJob, cancelled: Callable[[], bool] | None) -> None:
         if self._bound is None or not callable(cancelled):
-            raise MachineRunError("retained claim requires host binding and cancellation")
+            raise MachineRunError(f"retained {operation} requires host binding and cancellation")
         self.validate_policy(job.policy)
         if cancelled():
-            raise MachineRunCancelled("generation cancelled before claim")
+            raise MachineRunCancelled(f"generation cancelled before {operation}")
+
+    def claim(self, job: MachineJob, *, cancelled: Callable[[], bool]) -> Any:
+        self._check_job("claim", job, cancelled)
         return self._bound.claim(job, cancelled=cancelled)
+
+    def start(self, lease: Any, job: MachineJob, *, cancelled: Callable[[], bool] | None = None) -> Any:
+        self._check_job("start", job, cancelled)
+        return self._bound.start(lease, job, cancelled=cancelled)
 
 
 class _PerCall(Machine):

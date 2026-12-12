@@ -260,6 +260,7 @@ class _Retained(_Provider, RentedDirMachine):
         return self
 
     def describe(self, lease):
+        self.events.append(("describe",))
         return {"id": lease["lease"]}
 
     def claim(self, job, *, cancelled=None):
@@ -278,6 +279,7 @@ class _Call(_Provider):
         return self
 
     def describe(self, call_id):
+        self.events.append(("describe", call_id))
         return {"id": call_id}
 
     def submit(self, job, *, cancelled):
@@ -290,12 +292,15 @@ class _Call(_Provider):
         return self.calls.get(attempt.key)
 
     def poll(self, call_id):
+        self.events.append(("poll", call_id))
         return {"state": "exited"}
 
     def fetch(self, call_id, destination):
+        self.events.append(("fetch", call_id))
         return {"files": {}}
 
     def cancel(self, call_id):
+        self.events.append(("cancel", call_id))
         return call_id in self.calls.values()
 
 
@@ -498,6 +503,72 @@ def test_legacy_host_checks_description_and_cancellation_before_binding(machines
         with pytest.raises(MachineRunError, match=control):
             _bind_retained(machine_run.resolve_machine(kind, registry))
     assert missing_description.events == missing_callback.events == []
+
+
+@pytest.mark.parametrize("operation", [
+    "start", "describe", "poll", "cancel", "fetch", "release", "defer_cleanup",
+    "release_after_storage_refusal", "failure_recorder",
+])
+def test_unbound_retained_operations_never_reach_the_provider(machines, tmp_path, operation):
+    provider = _Retained()
+    provider.defer_cleanup = lambda register: provider.events.append(("defer_cleanup",))
+    provider.release_after_storage_refusal = lambda machine, op: provider.events.append(("release",))
+    provider.failure_recorder = lambda job, machine_of, timing: provider.events.append(("recorder",))
+    entry = machine_run.resolve_machine("rented", machines(rented=(2, provider, RETAINED)))
+    job = replace(_job(tmp_path), policy={"kind": "rented"})
+    lease = {"lease": 1, "released": False}
+    run = {"lease": lease, "job": job, "polls": 0}
+    args = {
+        "start": (lease, job), "describe": (lease,), "poll": (run,), "cancel": (run,),
+        "fetch": (run, tmp_path), "release": (lease, False), "defer_cleanup": (lambda fn: None,),
+        "release_after_storage_refusal": ("machine", "op"), "failure_recorder": (job, lambda: None, None),
+    }
+    with pytest.raises(MachineRunError, match="host binding"):
+        getattr(entry, operation)(*args[operation])
+    assert provider.events == []
+
+
+@pytest.mark.parametrize("operation", ["describe", "poll", "cancel", "fetch", "failure_recorder"])
+def test_unbound_per_call_operations_never_reach_the_provider(machines, tmp_path, operation):
+    provider = _Call()
+    provider.failure_recorder = lambda job, machine_of, timing: provider.events.append(("recorder",))
+    entry = machine_run.resolve_machine("burst", machines(burst=(2, provider, PER_CALL)))
+    args = {"fetch": ("call-1", tmp_path), "failure_recorder": (_job(tmp_path), lambda: None, None)}
+    with pytest.raises(MachineRunError):
+        getattr(entry, operation)(*args.get(operation, ("call-1",)))
+    assert provider.events == []
+
+
+@pytest.mark.parametrize(("driver", "fields"), [(_Retained, RETAINED), (_Call, PER_CALL)])
+def test_api_two_local_preflight_needs_no_binding(machines, driver, fields):
+    provider = driver()
+    provider.entry_refusal = lambda entry: f"cannot ship {entry}"
+    registry = machines(test=(2, provider, fields))
+    entry = machine_run.resolve_machine("test", registry, policy={"kind": "test"})
+    assert entry.entry_refusal("local") == "cannot ship local"
+    assert provider.events == []
+
+
+def test_retained_start_rechecks_binding_policy_and_cancellation(machines, tmp_path):
+    provider = _Retained()
+    entry = machine_run.resolve_machine("rented", machines(rented=(2, provider, RETAINED)))
+    job = replace(_job(tmp_path), policy={"kind": "rented"})
+    lease = {"lease": 1, "released": False}
+    with pytest.raises(MachineRunError, match="host binding"):
+        entry.start(lease, job, cancelled=lambda: False)
+    machine = _bind_retained(entry)
+    with pytest.raises(MachineRunError, match="policy"):
+        machine.start(lease, _job(tmp_path), cancelled=lambda: False)
+    with pytest.raises(MachineRunError, match="unsupported engine"):
+        machine.start(lease, replace(job, policy={**job.policy, "engine": "unsupported"}),
+                      cancelled=lambda: False)
+    with pytest.raises(MachineRunError, match="cancellation"):
+        machine.start(lease, job)
+    with pytest.raises(MachineRunError, match="cancellation"):
+        machine.start(lease, job, cancelled=None)
+    with pytest.raises(MachineRunCancelled, match="before start"):
+        machine.start(lease, job, cancelled=lambda: True)
+    assert provider.events == []
 
 
 def test_retained_hosts_keep_the_existing_driver_and_explicit_machine_policy(machines, tmp_path):
