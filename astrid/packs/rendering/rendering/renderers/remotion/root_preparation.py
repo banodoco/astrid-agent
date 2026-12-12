@@ -408,6 +408,15 @@ def _prepared_remotion_root_selected(
                 # resolved theme dict is built fresh for this render.
                 theme_color = merged_props["theme"].setdefault("visual", {}).setdefault("color", {})
                 theme_color["bg"] = "transparent"
+            elif not frame_mode:
+                # Gap ground: the DOM composition paints this colour behind
+                # every uncovered frame, so an export's gaps would decode as
+                # the theme navy (#050814 -> (5, 6, 20)) instead of the black
+                # the preview and the FFmpeg export paint. Force pure black
+                # in these per-run props only; frame capture keeps the
+                # resolved theme its scene observer compares against.
+                theme_color = merged_props["theme"].setdefault("visual", {}).setdefault("color", {})
+                theme_color["bg"] = "#000000"
             stage_summary = backend._stage_effect_assets_for_timeline(
                 merged_props["timeline"],
                 project_dir=project_dir,

@@ -1805,7 +1805,7 @@ def test_alpha_stamp_appends_transparent_flags_to_remotion_cli(
     --codec=prores --prores-profile=4444 appended to the remotion CLI, the
     rendered output is remapped to .mov, and the serialized theme's
     visual.color.bg is transparent. Unstamped timelines use JPEG95 frames,
-    .mp4 output, and keep their opaque theme background."""
+    .mp4 output, and their export gap ground is forced to pure black."""
     seen: dict[str, list[str]] = {"commands": []}
     props_seen: list[dict[str, object]] = []
 
@@ -1880,10 +1880,82 @@ def test_alpha_stamp_appends_transparent_flags_to_remotion_cli(
     opaque_output = Path(opaque_cmd[opaque_cmd.index("--output") + 1])
     assert opaque_output.suffix == ".mp4"
     # Theme background neutralization: stamped props carry a transparent bg,
-    # the unstamped path keeps the opaque theme bg.
+    # the unstamped export path forces the gap ground to pure black.
     opaque_props, alpha_props = props_seen
     assert alpha_props["theme"]["visual"]["color"]["bg"] == "transparent"
-    assert opaque_props["theme"]["visual"]["color"]["bg"] != "transparent"
+    assert opaque_props["theme"]["visual"]["color"]["bg"] == "#000000"
+
+
+def test_remotion_export_gap_ground_is_pure_black_in_prepared_props(
+    tmp_path: Path,
+) -> None:
+    """Gap frames paint the prepared theme ground, so it must be pure black.
+
+    The timeline leaves its first second uncovered, like a planned-shot gap
+    in the Minkhole-structured projection.  On 12 Dec the forced-Remotion
+    export carried the theme navy #050814 there and the gap frames decoded
+    as (5, 6, 20); the preview and the FFmpeg export paint (0, 0, 0).  The
+    fake CLI captures the exact prepared props the real render consumes.
+    """
+    timeline_path = tmp_path / "gap.timeline.json"
+    timeline.save_timeline(
+        {
+            "theme": "banodoco-default",
+            "theme_overrides": {
+                "visual": {"canvas": {"width": 320, "height": 180, "fps": 24}}
+            },
+            "tracks": [{"id": "v1", "kind": "visual", "label": "Title"}],
+            "clips": [
+                {
+                    "id": "title",
+                    "at": 1.0,
+                    "track": "v1",
+                    "clipType": "text",
+                    "hold": 1.0,
+                    "text": {"content": "AFTER GAP", "fontSize": 30},
+                }
+            ],
+        },
+        timeline_path,
+    )
+    assets_path = tmp_path / "gap.assets.json"
+    timeline.save_registry({"assets": {}}, assets_path)
+    project = _write_project(tmp_path)
+    props_seen: list[dict[str, object]] = []
+
+    def fake_run(command, **kwargs):
+        normalized = [str(part) for part in command]
+        if _is_remotion_render_command(normalized):
+            props_path = Path(normalized[normalized.index("--props") + 1])
+            props_seen.append(json.loads(props_path.read_text(encoding="utf-8")))
+            _write_fake_remotion_output(normalized)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    with (
+        mock.patch.object(remotion, "_active_pack_order_for_provenance", return_value=[]),
+        mock.patch.object(remotion, "_regenerate_element_registries"),
+        mock.patch.object(
+            remotion,
+            "_effective_registry_state",
+            return_value={"version": 1, "hash": "registry-hash"},
+        ),
+        mock.patch.object(remotion, "_available_remotion_port", return_value=3001),
+        mock.patch.object(remotion.subprocess, "run", side_effect=fake_run),
+    ):
+        _execute_direct(
+            timeline_path, assets_path, tmp_path / "gap.mp4", project_dir=project
+        )
+
+    assert len(props_seen) == 1
+    resolved = remotion._resolved_theme_for_render(timeline_path, None)
+    color = props_seen[0]["theme"]["visual"]["color"]
+    assert color["bg"] == "#000000"
+    assert tuple(int(color["bg"][i:i + 2], 16) for i in (1, 3, 5)) == (0, 0, 0)
+    assert color["fg"] == resolved["visual"]["color"]["fg"]
+    assert color["accent"] == resolved["visual"]["color"]["accent"]
+    assert props_seen[0]["theme"]["id"] == resolved["id"]
+    # The forcing is per-run props only; the resolved theme is untouched.
+    assert resolved["visual"]["color"]["bg"] == "#050814"
 
 
 @pytest.mark.integration
