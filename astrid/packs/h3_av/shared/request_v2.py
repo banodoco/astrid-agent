@@ -870,6 +870,36 @@ def read_prepared_request(raw: Mapping[str, Any], expected_digest: Any, *, requi
     return request
 
 
+def verify_historical_request(raw: Mapping[str, Any], expected_digest: Any) -> str:
+    """Verify sealed pre-SR1 request bytes for readback without admitting them.
+
+    Hashes every saved field exactly as stored and returns only the verified
+    digest: never an H3Request or normalized value, so historical readback
+    cannot feed preparation, compilation, or generation. The retired
+    ``continuation`` field is hashed as saved, never interpreted or stripped.
+    The input mapping is not mutated.
+    """
+    if not isinstance(expected_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
+        raise H3RequestError("historical request digest is missing or malformed")
+    if (not isinstance(raw, Mapping) or raw.get("version") != 2
+            or raw.get("profile") != PROFILE or raw.get("output_count") != 1
+            or "model_tags" not in raw):
+        raise H3RequestError("request is not a sealed historical v2 request")
+    tags = raw["model_tags"]
+    media = raw.get("media")
+    if not isinstance(tags, Mapping) or not isinstance(media, list):
+        raise H3RequestError("sealed historical request model tags are malformed")
+    for item in media:
+        if not isinstance(item, Mapping) or "model_tag" not in item:
+            raise H3RequestError("sealed historical request media is missing its model tag")
+        if tags.get(item.get("id", item.get("occurrence_id"))) != item["model_tag"]:
+            raise H3RequestError("sealed historical request model tags do not match media model tags")
+    encoded = json.dumps(json_times(raw), ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()
+    if digest != expected_digest:
+        raise H3RequestError("historical request digest does not match its sealed bytes")
+    return digest
+
 
 def timeline_image_limit_error(value: Mapping[str, Any]) -> str | None:
     for item in value["media"]:
@@ -894,4 +924,4 @@ def timeline_image_limit_error(value: Mapping[str, Any]) -> str | None:
 
 
 
-__all__ = ["PROFILE", "SAMPLE_RATE", "FPS", "normalize_v2", "read_prepared_request"]
+__all__ = ["PROFILE", "SAMPLE_RATE", "FPS", "normalize_v2", "read_prepared_request", "verify_historical_request"]
