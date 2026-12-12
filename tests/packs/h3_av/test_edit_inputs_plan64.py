@@ -16,11 +16,11 @@ def test_character_swap_minimum_and_additional_references_are_admitted():
         {"role": "reference", "modality": "image"},
         {"role": "reference", "modality": "video"},
         {"role": "reference", "modality": "image"},
-    ], False)
+    ])
     with pytest.raises(H3RequestError, match="at least one video"):
         _validate_character_swap_media({"adapter": {"id": "character_swap_v1"}}, [
             {"role": "reference", "modality": "image"},
-        ], False)
+        ])
 
 
 def test_shared_limits_table_has_node_and_lowering_sources():
@@ -336,8 +336,8 @@ def test_character_swap_requires_each_minimum_reference():
     for missing in ("image", "video"):
         refs = [{"role": "reference", "modality": kind} for kind in ("image", "video") if kind != missing]
         with pytest.raises(H3RequestError, match="references"):
-            _validate_character_swap_media(settings, refs, False)
-    _validate_character_swap_media(settings, [{"role": "reference", "modality": kind} for kind in ("image", "video")], False)
+            _validate_character_swap_media(settings, refs)
+    _validate_character_swap_media(settings, [{"role": "reference", "modality": kind} for kind in ("image", "video")])
 
 
 @pytest.mark.parametrize("modality", ["video", "audio"])
