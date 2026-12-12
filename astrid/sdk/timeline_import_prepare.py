@@ -13,6 +13,7 @@ from typing import Any
 from astrid.core.timeline.asset_dimensions import canonicalize_asset_dimensions
 from astrid.core.timeline.authoring_bundle import compile_authoring_candidate
 from astrid.sdk.timeline._common import TimelineEditError
+from astrid.sdk.timeline.units import LIVE_SCENE
 from astrid.sdk.timeline_duplicate import _copy_source, copy_content, id_map
 from astrid.sdk.timeline_restructure import STRUCTURE_KEY
 
@@ -93,6 +94,10 @@ def check_import_manifest(manifest: Mapping[str, Any], *, elements: Any = None) 
         if current is None:
             if item.get("pinned"):
                 _fail(f"This timeline pins {key[2]} at a revision this Astrid installation cannot provide.")
+            # Release 17 archives inventory embedded scenes as unpinned effects.
+            # Keep their descriptors for round trips. There is no pack to install.
+            if key == ("", "effect", LIVE_SCENE) and not item.get("revision"):
+                continue
             missing.append(item)
             continue
         wanted_revision = item.get("revision")

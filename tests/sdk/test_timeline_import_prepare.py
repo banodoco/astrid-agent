@@ -301,6 +301,34 @@ def test_builtin_hold_clip_round_trips_through_inventory_and_prepare():
     assert prepared["publication"]["parent_composition"]["clips"] == builtins
 
 
+def test_embedded_live_scene_keeps_its_archive_identity_without_a_missing_effect_warning():
+    from astrid.core.element.catalog import list_element_descriptors
+    from astrid.sdk.timeline_export import inventory_elements
+
+    source = _source_bundle()
+    clip = {"id": "scene", "clipType": "haus.astrid.liveScene", "track": "V1", "at": 0, "hold": 1,
+            "app": {"liveScene": {"html": "<canvas></canvas>"}}}
+    source["parent"]["clips"] = [clip]
+    source["parent"]["config"]["clips"] = [copy.deepcopy(clip)]
+    catalog = list_element_descriptors()
+    rows = inventory_elements(source, elements=catalog)
+    # Existing Release 17 exports include the unpinned descriptor.
+    assert [row for row in rows if row["id"] == "haus.astrid.liveScene"] == [
+        {"packId": "", "kind": "effect", "id": "haus.astrid.liveScene", "revision": "", "pinned": False}
+    ]
+    manifest = {"format": "astrid.timeline/1", "name": "Scene", "elements": rows}
+    prepared = prepare_import(source, manifest, {}, "target", elements=catalog, timeline_id="restored")
+    assert prepared["differences"] == {"missing_effects": [], "different_effects": []}
+    assert prepared["publication"]["parent_composition"]["clips"] == [clip]
+
+
+def test_similar_missing_pack_and_animation_still_reported():
+    effect = {"packId": "external", "kind": "effect", "id": "haus.astrid.liveScene", "revision": "", "pinned": False}
+    rows = [effect, dict(effect, packId="", kind="animation"), dict(effect, packId="", revision="v1")]
+    result = check_import_manifest({"format": "astrid.timeline/1", "elements": rows}, elements=[])
+    assert result["missing_effects"] == rows
+
+
 def test_inventory_to_prepare_reports_unknown_unpinned_transition_from_source_pack():
     from astrid.core.element.catalog import list_element_descriptors
     from astrid.sdk.timeline_export import inventory_elements
