@@ -207,7 +207,9 @@ def _backend_frames(case: dict) -> int:
         registry={"assets": {"a": {"file": "a.mp4", "type": "video/mp4"}}},
     )
     filters, _ = command.build_filter_graph(inputs)
-    chain = next(f for f in filters if "trim=end_frame=" in f)
+    # A clip starting after zero also gets a background trimmed to the
+    # timeline end. Check the source clip's duration, excluding that gap.
+    chain = next(f for f in filters if f.startswith("[0:v]") and "trim=end_frame=" in f)
     return int(chain.split("trim=end_frame=")[1].split(",")[0])
 
 

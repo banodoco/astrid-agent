@@ -312,12 +312,17 @@ def _filter_complex(argv: list[str]) -> str:
     return argv[argv.index("-filter_complex") + 1]
 
 
-def test_overlay_png_inputs_come_after_asset_inputs(tmp_path) -> None:
-    argv = command.build_render_command_from_inputs(_overlay_inputs(tmp_path))
+@pytest.mark.parametrize("fps", [24, 30])
+def test_overlay_png_inputs_come_after_asset_inputs(tmp_path, fps) -> None:
+    inputs = _overlay_inputs(tmp_path)
+    inputs.timeline_data["theme_overrides"]["visual"]["canvas"]["fps"] = fps
+    argv = command.build_render_command_from_inputs(inputs)
     i_asset = argv.index(str(tmp_path / "source.mp4"))
     i_png = argv.index(str(tmp_path / "title.png"))
     # PNG inputs are appended after the asset inputs, looped and capped.
-    assert argv[i_asset + 1 : i_png] == ["-loop", "1", "-t", "3.000000", "-i"]
+    assert argv[i_asset + 1 : i_png] == [
+        "-loop", "1", "-framerate", str(fps), "-t", "3.000000", "-i",
+    ]
     assert argv.count("-i") == 2  # the text clip demanded no extra asset
 
 
@@ -326,9 +331,8 @@ def test_overlay_input_t_is_absolute_end_not_duration(tmp_path) -> None:
     i_png = argv.index(str(tmp_path / "title.png"))
     overlay_input_index = argv[:i_png].count("-i") - 1
     assert overlay_input_index == 1  # the PNG sits after the one asset input
-    # ONE assertion: -t caps the looped PNG input at absolute END (3.0),
-    # not the window length (2.0).
-    assert argv[i_png - 5 : i_png] == ["-loop", "1", "-t", "3.000000", "-i"]
+    # Cap the looped PNG at its absolute end (3.0) even though it lasts 2.0.
+    assert argv[i_png - 3 : i_png] == ["-t", "3.000000", "-i"]
 
 
 def test_no_shortest_with_overlays(tmp_path) -> None:
