@@ -16,6 +16,10 @@ job) and close(). Retained owners also observe(), begin(lease, cancel) and done(
 Retained drivers claim(job, *, cancelled), describe(lease), start(lease, job,
 *, cancelled), poll(run), cancel(run), fetch(run, destination) and finally
 release(lease, warm). The owner enforces paid limits and verified reuse.
+API 2 cancel(run) confirms a verified stop with True or a receipt mapping
+whose id matches the run's nonempty job_id string and whose state is
+cancelled or exited. Otherwise cancellation fails and release runs cold.
+API 1 keeps its convention of raising on failure.
 
 For one per-call job the host supplies its trusted attempt to the adapter,
 which calls the provider's for_host(adapter). Only the host's durable intent
@@ -303,6 +307,18 @@ class _Retained(Machine):
     def start(self, lease: Any, job: MachineJob, *, cancelled: Callable[[], bool] | None = None) -> Any:
         self._check_job("start", job, cancelled)
         return self._bound.start(lease, job, cancelled=cancelled)
+
+    def cancel(self, run: Any) -> bool | Mapping[str, Any]:
+        if self._bound is None:
+            raise MachineRunError("retained cancel requires host binding")
+        job_id = getattr(run, "job_id", None)
+        reply = self._bound.cancel(run)
+        if reply is True:
+            return True
+        if (isinstance(reply, Mapping) and isinstance(job_id, str) and job_id.strip()
+                and reply.get("id") == job_id and reply.get("state") in ("cancelled", "exited")):
+            return reply
+        raise MachineRunError("retained cancellation was not confirmed")
 
 
 class _PerCall(Machine):

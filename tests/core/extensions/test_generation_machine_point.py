@@ -571,6 +571,61 @@ def test_retained_start_rechecks_binding_policy_and_cancellation(machines, tmp_p
     assert provider.events == []
 
 
+@pytest.mark.parametrize(("api", "reply", "confirmed"), [
+    (1, None, True),
+    (2, True, True),
+    (2, False, False),
+    (2, None, False),
+    (2, 1, False),
+])
+def test_running_job_cancellation_requires_api_two_acknowledgement(
+    machines, tmp_path, api, reply, confirmed,
+):
+    class Provider(_Retained):
+        def cancel(self, run):
+            self.events.append(("cancel",))
+            return reply
+
+    provider = Provider()
+    registry = machines(test=(api, provider, RETAINED if api == 2 else ""))
+    machine = _bind_retained(machine_run.resolve_machine("test", registry))
+    failures = []
+    with pytest.raises(MachineRunError) as error:
+        run_on_machine(machine, _job(tmp_path), destination=tmp_path / "out",
+                       cancelled=lambda: ("poll", 1) in provider.events,
+                       sleep=lambda seconds: None, on_failure=failures.append)
+    if confirmed:
+        assert isinstance(error.value, MachineRunCancelled)
+        assert "remote job was stopped" in str(error.value)
+    else:
+        assert not isinstance(error.value, MachineRunCancelled)
+        assert "cancellation was not confirmed" in str(error.value)
+    assert [(f["stage"], f["failure"]) for f in failures] == [("cancel", error.value)]
+    assert [event[0] for event in provider.events] == ["claim", "start", "poll", "cancel", "release"]
+    assert provider.released == [False]
+
+
+@pytest.mark.parametrize(("job_id", "state", "confirmed"), [
+    ("job-1", "cancelled", True),
+    ("job-1", "exited", True),
+    ("job-1", "running", False),
+    ("job-2", "cancelled", False),
+    (None, "cancelled", False),
+])
+def test_retained_stop_receipt_must_confirm_the_exact_job(machines, job_id, state, confirmed):
+    provider = _Retained()
+    receipt = {"id": job_id, "state": state}
+    provider.cancel = lambda run: receipt
+    registry = machines(test=(2, provider, RETAINED))
+    machine = _bind_retained(machine_run.resolve_machine("test", registry))
+    run = SimpleNamespace(job_id="job-1" if job_id else None)
+    if confirmed:
+        assert machine.cancel(run) == receipt
+    else:
+        with pytest.raises(MachineRunError, match="cancellation was not confirmed"):
+            machine.cancel(run)
+
+
 def test_retained_hosts_keep_the_existing_driver_and_explicit_machine_policy(machines, tmp_path):
     provider = _Retained()
     registry = machines(rented=(2, provider, RETAINED))
