@@ -391,6 +391,108 @@ def test_machine_admission_is_rechecked_before_import_and_owner_reuse(machine_pa
         host.shutdown()
 
 
+def test_machine_update_at_same_path_uses_admitted_driver_across_hosts(machine_pack):
+    import os
+    import py_compile
+
+    from astrid.core.execution.generic_host import GenericPackHost
+    from astrid.core.generation.placement import Placement, admit_placement
+
+    fixture = machine_pack()
+    generation = Path(__file__).resolve().parents[3] / "astrid/packs/generation"
+    roots = [fixture.root, generation]
+
+    def admit():
+        return admit_placement(Placement(kind="alpha"), extra_pack_roots=(str(fixture.root.parent),))
+
+    original = admit()
+    original.check_policy(fixture.policy)
+    first = GenericPackHost(pack_roots=roots)
+    try:
+        first.discover()
+        old_owner = first._host_target_bindings("alpha", policy=fixture.policy)
+    finally:
+        first.shutdown()
+
+    # Even timestamp-based bytecode looks current after this same-size replacement.
+    driver = fixture.driver
+    stamp = driver.stat()
+    py_compile.compile(
+        str(driver), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP
+    )
+    driver.write_bytes(driver.read_bytes().replace(b'"fixture"', b'"updated"'))
+    os.utime(driver, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert driver.stat().st_size == stamp.st_size
+    current = admit()
+    assert current.contribution.ref == original.contribution.ref
+    assert current.digest != original.digest
+    policy = {**fixture.policy, "pack_digest": current.digest, "engine": "updated"}
+    second = GenericPackHost(pack_roots=roots)
+    try:
+        second.discover()
+        owner = second._host_target_bindings("alpha", policy=policy)
+        assert type(owner) is not type(old_owner)
+        current.check_policy(policy)
+        with pytest.raises(ValueError, match="unsupported fixture engine"):
+            current.check_policy({**policy, "engine": "fixture"})
+        # The registry's adapted-entry cache must also follow source changes
+        # when only the driver changes, leaving its metadata snapshot intact.
+        original.registry.entry(original.contribution).validate_policy(policy)
+    finally:
+        second.shutdown()
+
+
+@pytest.mark.parametrize("caller", ["host", "placement"])
+def test_machine_entry_refuses_driver_change_after_admission(machine_pack, monkeypatch, caller):
+    from astrid.core.execution.target_provider import resolve_target_provider
+    from astrid.core.extensions.registry import ExtensionUnavailable
+    from astrid.core.generation.placement import Placement, admit_placement
+
+    fixture = machine_pack()
+    entry = ExtensionRegistry.entry
+
+    def replace_before_import(registry, contribution, **kwargs):
+        fixture.driver.write_bytes(fixture.driver.read_bytes() + b"# changed after admission\n")
+        return entry(registry, contribution, **kwargs)
+
+    monkeypatch.setattr(ExtensionRegistry, "entry", replace_before_import)
+    with pytest.raises(ExtensionUnavailable, match="machine source changed") as error:
+        if caller == "host":
+            resolve_target_provider("alpha", (fixture.root,), policy=fixture.policy)
+        else:
+            placement = admit_placement(
+                Placement(kind="alpha"), extra_pack_roots=(str(fixture.root.parent),)
+            )
+            placement.check_policy(fixture.policy)
+    assert error.value.reason == "custody"
+    assert not fixture.marker.exists()
+
+
+def test_machine_entries_share_driver_only_within_one_verified_pack(machine_pack):
+    from astrid.core.generation.placement import Placement, admit_placement
+
+    fixture = machine_pack()
+    folder = fixture.driver.parent
+    (folder / "beta.yaml").write_text(
+        (folder / "alpha.yaml").read_text().replace(":MACHINE", ":CALL").replace("retained", "per_call"))
+    manifest = fixture.root / "pack.yaml"
+    manifest.write_text(
+        manifest.read_text() + "  - kind: extension\n    path: extensions/generation.machine/beta.yaml\n"
+    )
+
+    def activate(kind):
+        admission = admit_placement(Placement(kind=kind), extra_pack_roots=(str(fixture.root.parent),))
+        admission.check_policy({"kind": kind, "engine": "fixture"})
+
+    activate("alpha")
+    fixture.marker.unlink()
+    activate("beta")
+    assert not fixture.marker.exists(), "a shared entry must not reinitialize module state"
+    (fixture.root / "settings.txt").write_text("new pack revision")
+    activate("beta")
+    assert fixture.marker.exists(), "a new pack digest must not inherit the previous module state"
+
+
 @pytest.mark.parametrize("reason", ["ambiguous", "disabled", "outside", "escaped", "symlink", "foreign", "pin"])
 def test_machine_rejects_untrusted_source_before_import(machine_pack, monkeypatch, tmp_path, reason):
     from astrid.core.execution.target_provider import resolve_target_provider

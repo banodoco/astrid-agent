@@ -298,7 +298,7 @@ class PlacementAdmission:
     def check_policy(self, policy: Mapping[str, Any]) -> None:
         """Authorize no transport. Only the admitted machine's local validator may run."""
         self.check_source()
-        machine = self.registry.entry(self.contribution)
+        machine = self.registry.entry(self.contribution, source_digest=self.digest)
         machine.validate_policy(policy)
 
 
