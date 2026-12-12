@@ -672,3 +672,205 @@ def test_missing_durable_call_id_is_uncertain(machines, tmp_path):
     job = replace(_job(tmp_path), policy={"kind": "burst"}, attempt=_attempt())
     with pytest.raises(MachineRunError, match="uncertain.*durable call ID"):
         machine.submit(job, cancelled=lambda: False)
+
+
+class _CoroutineCall:
+    """A callable instance whose call produces a coroutine nobody awaits."""
+
+    async def __call__(self, *args, **kwargs): ...
+
+
+class _GeneratorCall:
+    def __call__(self, *args, **kwargs):
+        yield None
+
+
+class _AsyncGeneratorCall:
+    async def __call__(self, *args, **kwargs):
+        yield None
+
+
+class _AsyncRelease:
+    async def __call__(self, lease, warm): ...
+
+
+class _SyncReleaseCall:
+    """A synchronous callable instance with the release(lease, warm) shape."""
+
+    def __init__(self, machine):
+        self.machine = machine
+
+    def __call__(self, lease, warm):
+        if lease["released"]:
+            return
+        lease["released"] = True
+        self.machine.released.append(warm)
+        self.machine.events.append(("release", warm))
+
+
+@pytest.mark.parametrize("control", ["claim", "poll", "fetch", "release"])
+@pytest.mark.parametrize("replacement", [_CoroutineCall(), _GeneratorCall(), _AsyncGeneratorCall()])
+def test_non_synchronous_callable_instances_fail_required_controls(machines, control, replacement):
+    provider = _Retained()
+    setattr(provider, control, replacement)
+    registry = machines(rented=(2, provider, RETAINED))
+    with pytest.raises(ExtensionUnavailable, match=control):
+        machine_run.resolve_machine("rented", registry)
+    assert provider.events == []
+
+
+@pytest.mark.parametrize("replacement", [_CoroutineCall(), _GeneratorCall(), _AsyncGeneratorCall()])
+def test_non_synchronous_callable_release_fails_the_api_one_protocol(machines, replacement):
+    provider = RentedDirMachine()
+    provider.release = replacement
+    registry = machines(old=(1, provider, ""))
+    with pytest.raises(ExtensionUnavailable, match="release"):
+        machine_run.resolve_machine("old", registry)
+    assert provider.events == []
+
+
+def test_returned_driver_async_release_callable_is_rejected_before_claim(machines):
+    provider = _Retained()
+    registry = machines(rented=(2, provider, RETAINED))
+    entry = machine_run.resolve_machine("rented", registry)
+
+    class ReturnedDriver(_Retained):
+        def __init__(self):
+            super().__init__()
+            self.acquired = []
+            self.release = _AsyncRelease()
+
+        def claim(self, job, *, cancelled=None):
+            self.acquired.append(job)
+            return super().claim(job)
+
+    driver = ReturnedDriver()
+    provider.for_host = lambda adapter, *, begin, done: driver
+    with pytest.raises(MachineRunError, match="release"):
+        entry.for_host(object(), begin=lambda lease: None, done=lambda lease: None)
+    assert driver.acquired == []
+    assert provider.events == []
+
+
+def test_synchronous_callable_release_instance_runs_a_job(machines, tmp_path):
+    provider = RentedDirMachine()
+    provider.release = _SyncReleaseCall(provider)
+    registry = machines(old=(1, provider, ""))
+    machine = machine_run.resolve_machine("old", registry)
+    run_on_machine(machine, _job(tmp_path), destination=tmp_path / "out",
+                   cancelled=lambda: False, sleep=lambda seconds: None)
+    assert provider.released == [True]
+
+
+def test_binding_rejects_a_non_synchronous_callable_owner_control(machines):
+    provider = _Retained()
+    registry = machines(rented=(2, provider, RETAINED))
+    entry = machine_run.resolve_machine("rented", registry)
+    owner = _Owner()
+    owner.done = _CoroutineCall()
+    provider.binding = lambda *, pack_roots, holds, credentials, environ: owner
+    with pytest.raises(MachineRunError, match="done"):
+        _owner(entry)
+
+
+class _AsyncLeaseCall:
+    async def __call__(self, lease): ...
+
+
+class _GeneratorLeaseCall:
+    def __call__(self, lease):
+        yield lease
+
+
+class _AsyncGeneratorLeaseCall:
+    async def __call__(self, lease):
+        yield lease
+
+
+class _SyncLeaseCall:
+    def __init__(self):
+        self.leases = []
+
+    def __call__(self, lease):
+        self.leases.append(lease)
+
+
+async def _async_lease_callback(lease): ...
+
+
+def _generator_lease_callback(lease):
+    yield lease
+
+
+async def _async_generator_lease_callback(lease):
+    yield lease
+
+
+_INCOMPATIBLE_LEASE_CALLBACKS = [
+    lambda: None,
+    lambda lease, cancel: None,
+    lambda lease, *, token: None,
+    lambda *, lease: None,
+    _async_lease_callback,
+    _generator_lease_callback,
+    _async_generator_lease_callback,
+    _AsyncLeaseCall(),
+    _GeneratorLeaseCall(),
+    _AsyncGeneratorLeaseCall(),
+]
+
+
+@pytest.mark.parametrize("bad_begin", _INCOMPATIBLE_LEASE_CALLBACKS)
+def test_incompatible_begin_is_rejected_before_for_host(machines, bad_begin):
+    provider = _Retained()
+    registry = machines(rented=(2, provider, RETAINED))
+    entry = machine_run.resolve_machine("rented", registry)
+    calls = []
+    provider.for_host = lambda adapter, *, begin, done: calls.append("for_host") or provider
+    with pytest.raises(MachineRunError, match="begin"):
+        entry.for_host(object(), begin=bad_begin, done=lambda lease: None)
+    assert calls == []
+    assert provider.events == []  # no claim, hence no lease acquisition
+
+
+@pytest.mark.parametrize("bad_done", _INCOMPATIBLE_LEASE_CALLBACKS)
+def test_incompatible_done_is_rejected_before_for_host(machines, bad_done):
+    provider = _Retained()
+    registry = machines(rented=(2, provider, RETAINED))
+    entry = machine_run.resolve_machine("rented", registry)
+    calls = []
+    provider.for_host = lambda adapter, *, begin, done: calls.append("for_host") or provider
+    with pytest.raises(MachineRunError, match="done"):
+        entry.for_host(object(), begin=lambda lease: None, done=bad_done)
+    assert calls == []
+    assert provider.events == []  # no claim, hence no lease acquisition
+
+
+def test_api_one_incompatible_begin_is_rejected_before_for_host(machines):
+    provider = _Retained()
+    registry = machines(old=(1, provider, ""))
+    entry = machine_run.resolve_machine("old", registry)
+    with pytest.raises(MachineRunError, match="begin"):
+        entry.for_host(object(), begin=lambda: None, done=lambda lease: None)
+    assert provider.events == []
+
+
+def test_valid_one_lease_callbacks_are_preserved(machines):
+    provider = _Retained()
+    registry = machines(rented=(2, provider, RETAINED))
+    entry = machine_run.resolve_machine("rented", registry)
+    seen = []
+    sync_call = _SyncLeaseCall()
+
+    def with_default(lease, extra=None):
+        seen.append(lease)
+
+    # The host's own shapes: a one-lease lambda, a bound done(lease), and a
+    # synchronous callable instance. Validation binds, never calls.
+    assert entry.for_host(object(), begin=lambda lease: seen.append(lease),
+                          done=sync_call).lifecycle == "retained"
+    assert entry.for_host(object(), begin=sync_call,
+                          done=_Owner().done).lifecycle == "retained"
+    assert entry.for_host(object(), begin=with_default,
+                          done=lambda value: None).lifecycle == "retained"
+    assert sync_call.leases == [] and seen == []

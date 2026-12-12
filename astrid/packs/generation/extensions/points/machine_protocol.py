@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import inspect
 from copy import deepcopy
+from functools import partial
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any, Callable, Mapping
@@ -54,6 +55,30 @@ _COMMON = frozenset({"describe", "poll", "cancel", "fetch", "failure_recorder", 
 _RETAINED = frozenset({"claim", "start", "release", "defer_cleanup", "release_after_storage_refusal"})
 
 
+def _is_not_synchronous(method: Any) -> bool:
+    """Whether calling ``method`` would produce a coroutine or generator.
+
+    ``inspect`` flags routines directly, but a callable instance hides its
+    implementation behind its bound ``__call__`` and a ``partial`` hides it
+    behind ``.func``, so follow both to the underlying implementation.
+    """
+    current = method
+    for _ in range(8):
+        if (inspect.iscoroutinefunction(current) or inspect.isgeneratorfunction(current)
+                or inspect.isasyncgenfunction(current)):
+            return True
+        if isinstance(current, partial):
+            current = current.func
+            continue
+        if inspect.isroutine(current) or inspect.isclass(current):
+            return False
+        call = getattr(current, "__call__", None)
+        if call is None or call is current or inspect.ismethodwrapper(call):
+            return False
+        current = call
+    return False
+
+
 def _require(obj: Any, name: str, *args: str, keywords: tuple[str, ...] = (),
              forwarding: bool = False) -> None:
     """Check the actual synchronous call shape, including explicit control parameters.
@@ -66,8 +91,7 @@ def _require(obj: Any, name: str, *args: str, keywords: tuple[str, ...] = (),
     **kwargs through a variadic or positional-only namesake.
     """
     method = getattr(obj, name, None)
-    if (not callable(method) or inspect.iscoroutinefunction(method)
-            or inspect.isgeneratorfunction(method) or inspect.isasyncgenfunction(method)):
+    if not callable(method) or _is_not_synchronous(method):
         raise TypeError(f"requires a synchronous callable {name}()")
     expected = f"{name}() must accept ({', '.join((*args, *keywords))})"
     signature = None
@@ -98,6 +122,23 @@ def _require(obj: Any, name: str, *args: str, keywords: tuple[str, ...] = (),
     for index, key in enumerate(args):
         if index < len(explicit) and explicit[index] != key:
             raise TypeError(expected) from None
+
+
+def _check_host_callback(name: str, callback: Any) -> None:
+    """Check the one-lease call the host callbacks actually receive.
+
+    Drivers invoke ``begin(lease)`` and ``done(lease)`` positionally, after
+    a lease is acquired, so a synchronous callback that binds one positional
+    argument must be proven here, before any acquisition.
+    """
+    if _is_not_synchronous(callback):
+        raise MachineRunError(
+            f"machine host requires a synchronous one-lease {name} callback: {name}(lease)")
+    try:
+        inspect.signature(callback).bind(object())
+    except (TypeError, ValueError):
+        raise MachineRunError(
+            f"machine host requires a synchronous one-lease {name} callback: {name}(lease)") from None
 
 
 def _check_driver(obj: Any, lifecycle: str | None, *, live: bool = False) -> None:
@@ -223,6 +264,8 @@ class Machine:
         if self.lifecycle != "per_call":
             if not callable(begin) or not callable(done):
                 raise MachineRunError("machine host requires begin and done callbacks")
+            _check_host_callback("begin", begin)
+            _check_host_callback("done", done)
             hooks = {"begin": begin, "done": done}
         elif begin is not None or done is not None:
             raise MachineRunError("per-call machines do not accept lease callbacks")
