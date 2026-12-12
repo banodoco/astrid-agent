@@ -470,6 +470,40 @@ def test_per_call_rejects_invalid_policy_and_changed_source(burst_pack):
         generation._machine_policy(admitted, engine='comfyui', consent=())
 
 
+def test_per_call_preview_policy_validates_invalid_gpu_types(burst_pack):
+    # preview=True (the quote path) runs the same local validate_policy as
+    # submission, with zero binding or transport (the fixture's binding
+    # raises AssertionError if ever constructed).
+    admitted = generation._admit_generation_placement(
+        {'kind': 'burst', 'policy': {'gpu_types': ['unavailable']}}, dry_run=True)
+    with pytest.raises(generation.GenerationInputError, match='unsupported GPU'):
+        generation._machine_policy(admitted, engine='comfyui', consent=(), preview=True)
+    valid = generation._admit_generation_placement(
+        {'kind': 'burst', 'policy': {'gpu_types': ['gpu-a']}}, dry_run=True)
+    policy = generation._machine_policy(valid, engine='comfyui', consent=(), preview=True)
+    assert policy['kind'] == 'burst' and policy['gpu_types'] == ['gpu-a']
+
+
+def test_per_call_public_dry_run_rejects_invalid_policy(burst_pack):
+    client = NoPodClient()
+    with pytest.raises(generation.GenerationInputError, match='unsupported GPU'):
+        GenerationFacade().image(
+            entry='z-image', prompt='a boat', dry_run=True, client=client,
+            placement={'kind': 'burst', 'policy': {'gpu_types': ['unavailable']}})
+    assert not client.calls
+
+
+def test_per_call_paid_quote_rejects_invalid_policy(burst_pack):
+    manifest = burst_pack / 'extensions/generation.machine/burst.yaml'
+    manifest.write_text(manifest.read_text().replace('paid: false', 'paid: true'))
+    client = NoPodClient()
+    with pytest.raises(generation.GenerationInputError, match='unsupported GPU'):
+        GenerationFacade().image(
+            entry='z-image', prompt='a boat', dry_run=True, client=client,
+            placement={'kind': 'burst', 'policy': {'gpu_types': ['unavailable']}})
+    assert not client.calls
+
+
 def test_unapproved_paid_placement_stops_before_workflow_retention(burst_pack, monkeypatch, tmp_path):
     from astrid.core.generation import availability
     from contextlib import nullcontext
