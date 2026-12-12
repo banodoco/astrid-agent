@@ -630,12 +630,16 @@ def _registered_host_status(state: Mapping[str, Any]) -> str:
         if not support_root or not expected_executable:
             return "foreign"
         try:
+            query = "executable"
             executable = platform.process_executable(pid)
+            query = "command_line"
             argv = _windows_process_argv(pid)
+            query = "identity_recheck"
             after = platform.process_identity(pid)
         except OSError as exc:
             raise PackHostBootstrapError(
-                "host native process metadata unavailable; field=registered_host"
+                "host native process metadata unavailable; field=registered_host; "
+                + _observation_detail(query, exc)
             ) from exc
         if after is None:
             return "gone"
@@ -731,6 +735,27 @@ def _windows_venv_base_executable(selected_executable: str) -> str:
     return ""
 
 
+class _CommandObservationError(OSError):
+    def __init__(self, stage: str, message: str = "failed"):
+        super().__init__(f"Windows process command observation {message}")
+        self.stage = stage
+
+
+def _observation_detail(query: str, exc: OSError) -> str:
+    # Keep paths, process arguments, exception text and CIM payloads out of diagnostics.
+    detail = f"query={query}"
+    source = exc
+    if isinstance(exc, _CommandObservationError):
+        detail += f"; cim={exc.stage}"
+        if isinstance(exc.__cause__, OSError):
+            source = exc.__cause__
+    for key in ("winerror", "errno"):
+        value = getattr(source, key, None)
+        if type(value) is int:
+            detail += f"; {key}={value}"
+    return detail
+
+
 def _windows_process_argv(pid: int) -> list[str]:
     """Read and parse a Windows process command using the native CIM interface.
 
@@ -755,10 +780,14 @@ def _windows_process_argv(pid: int) -> list[str]:
             [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", query],
             stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=5.0,
         )
-    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
-        raise OSError("Windows process command observation failed") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise _CommandObservationError("timeout") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _CommandObservationError("launch") from exc
+    except UnicodeError as exc:
+        raise _CommandObservationError("decode") from exc
     if result.returncode != 0:
-        raise OSError("Windows process command observation failed")
+        raise _CommandObservationError(f"exit_{int(result.returncode)}")
     try:
         # PowerShell 5.1 may write redirected stdout with the machine's OEM
         # code page even when Console.OutputEncoding is set. The JSON payload
@@ -775,7 +804,7 @@ def _windows_process_argv(pid: int) -> list[str]:
             raise ValueError("malformed process command")
         command_line = command_line_value
     except (TypeError, ValueError, json.JSONDecodeError) as exc:
-        raise OSError("Windows process command observation was malformed") from exc
+        raise _CommandObservationError("malformed", "was malformed") from exc
     return _split_windows_command_line(command_line)
 
 
