@@ -25,6 +25,7 @@ def frozen_source(tmp_path: Path) -> dict[str, object]:
     engine_facts.install(comfyui_facts())
     source = _video(tmp_path / "source.mp4", 3)
     document = json.loads(REQUEST.read_text(encoding="utf-8"))
+    del document["continuation"]
     document["media"][0]["asset"]["id"] = "source"
     request = normalize_request(document)
     request_path = tmp_path / "request.json"
