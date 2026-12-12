@@ -37,11 +37,23 @@ def _seconds(value: float) -> Fraction:
     return Fraction(repr(float(value))).limit_denominator(_TIME_DENOMINATOR)
 
 
+def _frame_time(frame: int, fps: Fraction) -> str:
+    """Shortest decimal for a frame's start time that parses back to that frame."""
+    exact = frame / fps
+    for places in range(16):
+        text = f"{float(exact):.{places}f}"
+        if _seconds(float(text)) == exact:
+            return text
+    return f"{float(exact):.15f}"
+
+
 def frame_bounds(start: float, end: float, fps: Fraction) -> tuple[int, int]:
     """Frame indices ``[first, after-last)``; both ends must land on a frame."""
     first, after = _seconds(start) * fps, _seconds(end) * fps
     if first.denominator != 1 or after.denominator != 1:
-        raise ValueError(f"range {start}..{end} does not fall on a frame boundary at {fps} fps")
+        nearest = f"{_frame_time(round(first), fps)}..{_frame_time(round(after), fps)}"
+        raise ValueError(f"range {start}..{end} does not fall on a frame boundary at {fps} fps; "
+                         f"nearest frames: {nearest}")
     return int(first), int(after)
 
 

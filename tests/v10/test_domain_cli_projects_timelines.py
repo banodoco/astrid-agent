@@ -648,8 +648,9 @@ def test_projects_help_is_executable(argv: list[str]) -> None:
 def test_timelines_parser_has_visualize_and_no_aliases() -> None:
     from astrid.packs.timeline.cli import COMMANDS, build_parser
 
-    # Plan 59 adds appearance (ee0d08d76).
+    # Plan 59 adds appearance (ee0d08d76); Retake adds import-scene.
     assert tuple(spec.name for spec in COMMANDS) == (
+        "import-scene",
         "import",
         "export",
         "checkout",
@@ -694,6 +695,7 @@ def test_timelines_parser_has_visualize_and_no_aliases() -> None:
     # manifest-declared nested ``shots`` mount (task T29) and the nested
     # ``transcripts`` mount (narration transcript sync).
     assert _subparser_choices(build_parser(_FakeClient())) == {
+        "import-scene",
         "import",
         "export",
         "checkout",
@@ -2791,6 +2793,16 @@ def test_projects_list_default_matches_explicit_json(capsys) -> None:
     assert envelope["ok"] is True
     assert envelope["data"] == [{"slug": "demo", "name": "Demo"}]
 
+
+def test_timelines_list_without_project_names_the_current_project(capsys) -> None:
+    client = _FakeClient()
+
+    assert _run("timelines", ["list"], client=client) == 0
+
+    assert ("timelines.list", {"project": None}) in client.calls
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "TIMELINE  NAME  PROJECT"
+    assert lines[1] == "main  Main  demo"
 
 def test_timelines_visualize_forwards_scan_options(capsys) -> None:
     client = _FakeClient()

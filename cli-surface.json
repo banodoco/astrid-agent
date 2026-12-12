@@ -168,6 +168,12 @@
         },
         "list": {
           "flags": {
+            "--all": {
+              "required": false
+            },
+            "--cursor": {
+              "required": false
+            },
             "--json": {
               "required": false
             },
@@ -2501,6 +2507,38 @@
           },
           "positionals": [
             "file"
+          ],
+          "verbs": {}
+        },
+        "import-scene": {
+          "flags": {
+            "--at": {
+              "required": false
+            },
+            "--clip-id": {
+              "required": false
+            },
+            "--from": {
+              "required": false
+            },
+            "--json": {
+              "required": false
+            },
+            "--project": {
+              "required": true
+            },
+            "--timeline": {
+              "required": false
+            },
+            "--to": {
+              "required": false
+            },
+            "--track": {
+              "required": false
+            }
+          },
+          "positionals": [
+            "path"
           ],
           "verbs": {}
         },
