@@ -136,7 +136,11 @@ def test_active_h3_runtime_declarations_match_the_shared_recipe_and_lock(tmp_pat
     contribution = yaml.safe_load((PACK / "extensions/vibecomfy.workflows/h3.yaml").read_text())
     manifest = PACK / "extensions/vibecomfy.workflows/h3.yaml"
     bundle = (manifest.parent / contribution["ready_root"] / contribution["entries"][0]["bundle"]).resolve()
-    assert bundle == PACK / "workflows/lanpaint_h3_av_generalized"
+    assert bundle == PACK / "workflows/native_v2v_discovery/_v2v.py"
+    assert bundle.is_file() and bundle.with_suffix(".vibe.json").is_file()
+    assert bundle.with_name("source.json").is_file()
+    # Keep the independent three-file guard for the original archive.
+    bundle = PACK / "workflows/lanpaint_h3_av_generalized"
     assert all((bundle / name).is_file() for name in ("source.json", "workflow.py", "workflow.vibe.json"))
     assert contribution["build"] == "hooks.py:build"
     assert not (PACK / "workflows/native_h3_continuation").exists()
