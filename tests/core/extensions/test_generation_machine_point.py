@@ -1299,8 +1299,11 @@ def test_per_call_cancel_before_submit_and_no_lease(durable_call):
     assert c.events == [("binding",)] and not list(c.output.iterdir())
 
 
-@pytest.mark.parametrize("defect", ["digest", "file", "path", "extra", "link", "fence"])
+@pytest.mark.parametrize("defect", ["digest", "file", "path", "extra", "link", "fence",
+                                        "outer_task", "outer_attempt"])
 def test_per_call_refuses_partial_or_changed_outputs(durable_call, monkeypatch, defect):
+    import json
+
     from astrid.core._shared.result_manifest import ResultManifestError
     from astrid.core.foundation.hash import sha256_file
 
@@ -1321,6 +1324,19 @@ def test_per_call_refuses_partial_or_changed_outputs(durable_call, monkeypatch, 
         elif defect == "link":
             media.rename(destination / "other")
             media.symlink_to(destination / "other")
+        elif defect in ("outer_task", "outer_attempt"):
+            # A valid nested receipt must not excuse a conflicting identity
+            # supplied by the outer manifest layer.
+            body = json.loads(manifest.read_text())
+            body["managed_generation_result"] = {
+                "task_id": body["task_id"], "attempt_id": body["attempt_id"], "fence": body["fence"],
+            }
+            if defect == "outer_task":
+                body["task_id"] = "other-task"
+            else:
+                body["attempt_id"] = "other-attempt"
+            manifest.write_text(json.dumps(body))
+            result["manifest_sha256"] = sha256_file(manifest)
         else:
             manifest.write_text(manifest.read_text().replace('"fence": 1', '"fence": 3'))
             result["manifest_sha256"] = sha256_file(manifest)
@@ -1330,6 +1346,48 @@ def test_per_call_refuses_partial_or_changed_outputs(durable_call, monkeypatch, 
     with pytest.raises((MachineRunError, ResultManifestError)):
         c.run()
     assert not list(c.output.iterdir()) and list(c.job.scratch.iterdir()) == [c.output]
+
+
+@pytest.mark.parametrize("shape", ["single", "nested_absent_outer", "nested_matching_outer",
+                                   "nested_conflicting_outer"])
+def test_verified_files_checks_identities_on_every_supplying_layer(tmp_path, shape):
+    # Direct witness check only: no submission, journal, publication or install.
+    import json
+
+    from astrid.core.execution.machine_attempts import _verified_files
+    from astrid.core.foundation.hash import sha256_file
+
+    attempt = _attempt()
+    directory = (tmp_path / "result").resolve()
+    directory.mkdir(parents=True)
+    media = directory / "clip.mp4"
+    media.write_bytes(b"offline")
+    body = {
+        "schema_version": 2, "kind": "vibecomfy.run", "created": "now", "inputs": {}, "warnings": [],
+        "outputs": [{"path": media.name, "content_hash": "sha256:" + sha256_file(media), "bytes": 7}],
+    }
+    receipt = {
+        "task_id": attempt.task_id, "attempt_id": attempt.attempt_id,
+        "fence": attempt.fence, "idempotency_key": attempt.idempotency_key,
+    }
+    if shape == "single":
+        body.update(receipt)
+    else:
+        body["managed_generation_result"] = dict(receipt)
+        if shape == "nested_matching_outer":
+            body.update({"task_id": attempt.task_id, "attempt_id": attempt.attempt_id,
+                         "fence": attempt.fence, "idempotency_key": attempt.idempotency_key})
+        elif shape == "nested_conflicting_outer":
+            body.update({"task_id": "other-task", "attempt_id": "other-attempt"})
+    manifest = directory / "manifest.json"
+    manifest.write_text(json.dumps(body))
+    if shape == "nested_conflicting_outer":
+        with pytest.raises(MachineRunError, match="differs from the admitted attempt"):
+            _verified_files(directory, sha256_file(manifest), attempt)
+    else:
+        files = _verified_files(directory, sha256_file(manifest), attempt)
+        assert set(files) == {"manifest.json", "clip.mp4"}
+    assert {path.name for path in directory.iterdir()} == {"manifest.json", "clip.mp4"}
 
 
 def test_retained_cleanup_failure_keeps_original_error_and_reports_both(tmp_path):

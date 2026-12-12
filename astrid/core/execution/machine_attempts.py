@@ -292,10 +292,19 @@ def _verified_files(directory: Path, manifest_sha256: str, attempt: MachineAttem
         raise MachineRunError("machine result manifest must be an object")
     verified = validate_result_manifest(body, staging_root=directory)
     receipt = body.get("managed_generation_result", body)
-    if (not isinstance(receipt, Mapping) or receipt.get("task_id") != attempt.task_id
-            or receipt.get("attempt_id") != attempt.attempt_id):
+    if not isinstance(receipt, Mapping):
         raise MachineRunError("machine manifest differs from the admitted attempt")
-    for source in (body, receipt):
+    # The receipt (nested when present, otherwise the manifest itself) is
+    # the witness and must supply the admitted identities. Any other layer
+    # that supplies a task or attempt identity must agree with them too;
+    # the universal validator does not resolve nested identities.
+    if receipt.get("task_id") != attempt.task_id or receipt.get("attempt_id") != attempt.attempt_id:
+        raise MachineRunError("machine manifest differs from the admitted attempt")
+    layers = (body,) if receipt is body else (body, receipt)
+    for source in layers:
+        if (("task_id" in source and source["task_id"] != attempt.task_id)
+                or ("attempt_id" in source and source["attempt_id"] != attempt.attempt_id)):
+            raise MachineRunError("machine manifest differs from the admitted attempt")
         fence = source.get("fence", attempt.fence)
         if (type(fence) is not int or fence != attempt.fence
                 or source.get("idempotency_key", attempt.idempotency_key) != attempt.idempotency_key):
