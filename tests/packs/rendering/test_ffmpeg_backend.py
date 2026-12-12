@@ -299,6 +299,7 @@ def test_build_render_command_is_pure_and_preserves_stream_copy(
         dataclasses.replace(inputs, stream_copy_allowed=True)
     )
     assert copy_argv[copy_argv.index("-c:v") + 1] == "copy"
+    assert "-r" not in copy_argv
     assert copy_argv[-1] == str((tmp_path / "outputs" / "result.mp4").resolve())
     assert not (tmp_path / "outputs").exists()
 

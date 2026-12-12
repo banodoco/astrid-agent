@@ -775,6 +775,9 @@ def build_render_command_from_inputs(inputs: RenderCommandInputs) -> list[str]:
         *(["-map", "0:a:0" if generated_picture else "[aout]"] if has_audio else []),
         "-c:v",
         "copy" if copy_video_input is not None else "prores_ks" if alpha else "libx264",
+        # concat uses a microsecond time base. Give the encoder the canvas
+        # rate so the final MP4 sample also gets a full frame's duration.
+        *(["-r", str(timeline_canvas(inputs.timeline_data)[2])] if copy_video_input is None and not alpha else []),
         *(
             (["-profile:v", "4", "-alpha_bits", "16"] if alpha else ["-preset", "veryfast", "-crf", "20"])
             if copy_video_input is None

@@ -12,6 +12,7 @@ import json
 import os
 import random
 import subprocess
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -254,10 +255,10 @@ def test_clock_matches_the_composition_package_in_node() -> None:
 
 
 @pytest.mark.ffmpeg
-@pytest.mark.parametrize("fps", [30, 25])
+@pytest.mark.parametrize("fps", FPS_VALUES)
 def test_real_render_has_the_canonical_frame_count_and_audio(tmp_path: Path, fps: int) -> None:
     sources = {}
-    for index, rate in enumerate((25, 30, 24)):  # none of them the canvas rate on purpose
+    for index, rate in enumerate((25, 30, 24)):
         path = tmp_path / f"v{index}.mp4"
         subprocess.run(
             ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
@@ -286,10 +287,13 @@ def test_real_render_has_the_canonical_frame_count_and_audio(tmp_path: Path, fps
     subprocess.run(argv, check=True, capture_output=True)
     probe = json.loads(subprocess.run(
         ["ffprobe", "-v", "error", "-count_frames", "-show_entries",
-         "stream=codec_type,nb_frames,nb_read_frames,r_frame_rate", "-of", "json",
+         "stream=codec_type,nb_frames,nb_read_frames,avg_frame_rate,duration_ts,time_base", "-of", "json",
          str(tmp_path / "outputs" / "out.mp4")],
         check=True, capture_output=True, text=True,
     ).stdout)
     video = next(s for s in probe["streams"] if s["codec_type"] == "video")
     assert int(video["nb_frames"]) == int(video["nb_read_frames"]) == total
+    # All frames can decode even when the last sample has no duration.
+    assert Fraction(video["avg_frame_rate"]) == fps
+    assert int(video["duration_ts"]) * Fraction(video["time_base"]) == Fraction(total, fps)
     assert any(s["codec_type"] == "audio" for s in probe["streams"])
