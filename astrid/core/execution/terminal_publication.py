@@ -19,7 +19,7 @@ def publish_before_cleanup(
     try:
         try:
             write_result(terminal)
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - attempt the minimal receipt even on cancellation
             terminal.update(minimal=True, write_attempted=False)
             write_result(terminal)
     finally:
@@ -32,5 +32,5 @@ def publish_before_cleanup(
                 # The provider releases instead of reusing the machine
                 # when terminal publication is still unconfirmed.
                 finalize_machine(bool(terminal.get("recorded")))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - provider cleanup must not mask the published result
                 cleanup_errors.append(f"machine cleanup: {type(exc).__name__}")
