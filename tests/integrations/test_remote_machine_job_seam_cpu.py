@@ -2,19 +2,21 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import shlex
 import threading
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from astrid.core.execution.machine_run import MachineJob
+from astrid.core.execution.machine_run import MachineAttempt, MachineJob
 from astrid.core.generation import entries
 from astrid.core.generation.backends.vibecomfy import VibeComfyBackend
 from astrid.core.generation.job_inputs import write_archive
-from astrid.core.generation.local_job import run_job
+from astrid.core.generation.local_job import JobInputError, run_job
 from astrid.core.model_catalog.registry import ModelRegistry
 from astrid.packs.runpod import machine
 from astrid.sdk.generation import _prepare_catalog_target_workflow
@@ -69,7 +71,9 @@ def _owned_cpu_engine(provider, installed, monkeypatch):
             read_peer_events(provider, records)
 
 
-def test_controller_shipped_default_job_runs_on_the_real_local_path(tmp_path, monkeypatch, pinned_managed_install):  # noqa: F811
+@pytest.mark.parametrize("admitted", [False, True], ids=["legacy", "admitted"])
+def test_controller_shipped_default_job_runs_on_the_real_local_path(
+        tmp_path, monkeypatch, pinned_managed_install, admitted):  # noqa: F811
     """Real shared preparation -> machine.start's uploads -> unmodified run_job.
 
     Claim/source-bootstrap/Runtime journeys have their own provider tests. This
@@ -111,6 +115,13 @@ def test_controller_shipped_default_job_runs_on_the_real_local_path(tmp_path, mo
                 'entry_inputs': str(archive)},
         invocation_id='task:attempt', task_id='task', attempt_id='attempt',
         scratch=folder, progress_path=folder / 'progress.json', align='trust')
+    if admitted:
+        job = replace(job, policy={"kind": "runpod", "engine": "comfyui"},
+                      requirements=entries.requirements(described, public_values),
+                      input_identity={key: hashlib.sha256(Path(path).read_bytes()).hexdigest()
+                                      for key, path in job.inputs.items() if key in job.files},
+                      attempt=MachineAttempt("account", "project", "runpod-binding", "task", "attempt",
+                                             "a" * 64, 3))
     remote = machine.RunPodMachine(adapter).start(lease, job)
     job_path = Path(remote.remote_root) / 'job.json'
     # Read the uploaded bytes without reconstructing or rewriting their file paths.
@@ -122,6 +133,31 @@ def test_controller_shipped_default_job_runs_on_the_real_local_path(tmp_path, mo
     assert 'workflow_inputs' not in shipped['execution']
     assert '--job ' + str(job_path) in started[0]
     assert owner.record['lease']['job']['state'] == 'running'
+
+    # Use the independent controller command, never a digest recomputed from job.json.
+    export, assignment = shlex.split(started[0].splitlines()[0])
+    key, digest = assignment.split("=", 1)
+    assert export == "export" and key == MachineJob.WORKER_DIGEST_ENV
+    monkeypatch.setenv(key, digest)
+    if admitted:
+        admission = shipped["admission"]
+        assert admission["placement_class"] == "runpod"
+        assert admission["engine_ref"] == "comfyui"
+        assert admission["input_identity"] == job.input_identity
+        assert admission["requirements"] == job.requirements
+        assert admission["fence"] == job.attempt.fence
+        assert shipped["idempotency_key"] == job.attempt.idempotency_key
+        member = Path(shipped["execution"]["python"])
+        member.write_bytes(b"changed")
+        with pytest.raises(JobInputError, match="input differs"):
+            run_job(identifier, job_path, Path(remote.remote_root) / 'out', mode=mode)
+        member.write_bytes(transport.uploads[str(member)])
+    else:
+        assert "admission" not in shipped and shipped["idempotency_key"] == "remote:task:attempt"
+    job_path.write_text(json.dumps({**shipped, "attempt_identity": "another"}))
+    with pytest.raises(JobInputError, match="admitted request"):
+        run_job(identifier, job_path, Path(remote.remote_root) / 'out', mode=mode)
+    job_path.write_bytes(transport.uploads[str(job_path)])
 
     provider = SlotPod(tmp_path / 'claim.json', tmp_path / 'attempts', _slot_classes(slot))
     with _owned_cpu_engine(provider, pinned_managed_install, monkeypatch):

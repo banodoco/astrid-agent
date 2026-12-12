@@ -872,6 +872,17 @@ class RunPodMachine:
 
     def _start(self, lease: MachineLease, job: Any, *, cancelled: Callable[[], bool] | None,
                check_cancelled: Callable[[], None]) -> MachineRun:
+        if job.policy.get("kind", KIND) != KIND:
+            raise MachineError("job placement differs from the RunPod machine")
+        body = job.worker_document()
+        admission = body.get("admission")
+        files = {key: Path(str(value)) for key, value in job.inputs.items() if key in job.files}
+        for name, local in files.items():
+            check_cancelled()
+            if local.is_symlink() or not local.is_file():
+                raise MachineError(f"job input {name!r} is not a regular file")
+            if admission and sha256_file(local) != admission["input_identity"][name]:
+                raise MachineError(f"job input {name!r} differs from its admitted digest")
         adapter = self._require()
         placement, state, ops = adapter.placement, lease.state, lease.claim.ops
         run_id = uuid.uuid4().hex
@@ -881,39 +892,31 @@ class RunPodMachine:
         check_cancelled()
         staging = Path(job.scratch) / "machine"
         staging.mkdir(parents=True, exist_ok=True)
-        shipped: dict[str, Any] = {}
-        for name, value in sorted(job.inputs.items()):
+
+        for name, local in sorted(files.items()):
             check_cancelled()
             if name == "entry_inputs":
                 continue  # this controller-side envelope becomes the job's public inputs below
-            if name in job.files:
-                local = Path(str(value))
-                if local.is_symlink() or not local.is_file():
-                    raise MachineError(f"job input {name!r} is not a regular file")
-                remote = f"{remote_root}/in/{name}{''.join(local.suffixes)[-16:]}"
-                placement._put_checked(state, local, remote)
-                check_cancelled()
-                shipped[name] = remote
-            else:
-                shipped[name] = value
-        public_inputs = {}
-        if job.entry and job.inputs.get("entry_inputs"):
+            remote = f"{remote_root}/in/{name}{''.join(local.suffixes)[-16:]}"
+            if admission:
+                admission["file_sha256"][remote] = admission["input_identity"][name]
+            placement._put_checked(state, local, remote)
+            check_cancelled()
+            body["execution"][name] = remote
+        if job.entry and "entry_inputs" in files:
             from astrid.core.generation.job_inputs import read_archive
             def ship(local):
                 check_cancelled()
                 remote = f"{remote_root}/in/entry-{local.name}"
+                if admission:
+                    admission["file_sha256"][remote] = sha256_file(local)
                 placement._put_checked(state, local, remote)
                 check_cancelled()
                 return remote
-            public_inputs = read_archive(Path(str(job.inputs["entry_inputs"])), staging / "entry-inputs", map_file=ship)
-        bindings = json.loads(shipped.pop("workflow_inputs", "{}") or "{}")
-        if not isinstance(bindings, dict):
-            raise MachineError("job entry bindings must be an object")
-        body = {"schema": "astrid.machine-job.v1", "entry": job.entry, "mode": job.mode, "align": job.align,
-                "task_identity": job.task_id, "attempt_identity": job.attempt_id,
-                "idempotency_key": f"remote:{job.task_id}:{job.attempt_id}",
-                "inputs": public_inputs, "bindings": bindings, "execution": shipped,
-                "code_approvals": list(job.code_approvals)}
+            archive = files["entry_inputs"]
+            body["inputs"] = read_archive(archive, staging / "entry-inputs", map_file=ship)
+            if admission and sha256_file(archive) != admission["input_identity"]["entry_inputs"]:
+                raise MachineError("job entry inputs changed during staging")
         from astrid.core.generation.settings import model_trust_unchanged
 
         body["generation_settings"] = {"models": {"trust_unchanged": model_trust_unchanged()}}
@@ -924,6 +927,8 @@ class RunPodMachine:
             body["storage_volume"] = {"id": record["network_volume_id"], "size_gb": size,
                                       "mount_path": mount}
         local_job = staging / JOB_NAME
+        # Pin the controller's in-memory document before transport can touch it.
+        expected_digest = job.worker_digest(body)
         local_job.write_text(json.dumps(body, sort_keys=True, indent=2) + "\n", encoding="utf-8")
         from .failure_diagnostics import graph_facts
         lease.node_ids, lease.node_names = graph_facts(job.inputs.get("source"))
@@ -942,6 +947,7 @@ class RunPodMachine:
         # The entry check runs inside the job's one command, on the prepared connection.
         command = generation_command(job.entry, remote_root, mode=job.mode, active_job={
             "run_id": run_id, "task": job.task_id, "attempt": job.attempt_id})
+        command = f"export {job.WORKER_DIGEST_ENV}={expected_digest}\n{command}"
         lease.run_dir = remote_root
         job_id = uuid.uuid4().hex
         check_cancelled()

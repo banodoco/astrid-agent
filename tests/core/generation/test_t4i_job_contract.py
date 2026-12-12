@@ -121,3 +121,131 @@ def test_job_runs_readiness_and_target_schema_on_the_machine(user_entry, ready, 
     with pytest.raises(ValueError, match="requires review"):
         _run_cli(tmp_path, user_entry, {})
     assert len(runs) == 1
+
+
+def _admitted(tmp_path, *, kind="runpod"):
+    from astrid.core.execution.machine_run import MachineAttempt, MachineJob
+    from astrid.core.generation.node_approvals import approval_record
+
+    approval = approval_record({"repo": "https://example.test/pack.git", "commit": "a" * 40},
+                               placement_class="runpod")
+    attempt = MachineAttempt("account", "project", "owner-binding", "task", "attempt", "b" * 64, 7)
+    build = {"task_id": "task", "attempt_id": "attempt", "expected_digest": "sha256:" + "d" * 64,
+             "version": 1, "namespace": "fixture.build.v1", "output_role": "vibecomfy_run:0"}
+    return MachineJob(
+        entry="example", mode="t2i", policy={
+            "kind": kind, "engine": "comfyui", "machine_ref": f"other-pack.{kind}@1#123456abcdef",
+            "pack_digest": "c" * 64, "lifecycle": "retained", "paid": True,
+            "preferences": {"token": "never-ship"}},
+        inputs={"build_execution_context": build, "workflow_inputs": '{"seed": 42}',
+                "entry_inputs": str(tmp_path / "archive")}, invocation_id="invocation", task_id="task",
+        attempt_id="attempt", scratch=tmp_path, progress_path=tmp_path / "progress.json",
+        align="check", code_approvals=[approval] if kind == "runpod" else [], attempt=attempt,
+        requirements={"engine": "comfyui", "models": ["fixture"]}, input_identity={"entry_inputs": "e" * 64})
+
+
+def _serialize(job):
+    body = job.worker_document()
+    body["inputs"] = {"prompt": "hello"}
+    return body
+
+
+@pytest.mark.parametrize("kind", ["runpod", "studio"])
+def test_worker_uses_the_admitted_placement_and_execution(tmp_path, monkeypatch, kind):
+    from astrid.core.generation import local_job
+
+    job = _admitted(tmp_path, kind=kind)
+    body = _serialize(job)
+    path = tmp_path / "job.json"
+    path.write_text(json.dumps(body))
+    assert "never-ship" not in path.read_text()
+    monkeypatch.setenv(job.WORKER_DIGEST_ENV, job.worker_digest(body))
+    loaded = local_job.read_job(path)
+    assert loaded["admission"] == {
+        "placement_class": kind, "engine_ref": job.policy["engine"], "requirements": job.requirements,
+        "input_identity": job.input_identity, "provider_binding": job.attempt.provider_binding,
+        "machine_ref": job.policy["machine_ref"], "pack_digest": job.policy["pack_digest"],
+        "paid": True, "lifecycle": "retained", "file_sha256": {},
+        "fence": 7, "approval_sha256": job.attempt.approval_sha256}
+    assert loaded["idempotency_key"] == job.attempt.idempotency_key
+    calls = []
+    monkeypatch.setattr("astrid.packs.vibecomfy.local_job.run_prepared_job",
+                        lambda *args, **kwargs: calls.append((args, kwargs)) or {})
+    local_job.run_job(job.entry, path, tmp_path / "out")
+    [(args, kwargs)] = calls
+    assert args[:4] == ("example", {"prompt": "hello"},
+                        {"build_execution_context": job.inputs["build_execution_context"]}, {"seed": 42})
+    assert kwargs["placement_class"] == kind and kwargs["code_approvals"] == job.code_approvals
+    assert (kwargs["task"], kwargs["attempt"], kwargs["mode"], kwargs["align"]) == (
+        "task", "attempt", "t2i", "check")
+
+
+@pytest.mark.parametrize("field", [
+    "task_identity", "attempt_identity", "idempotency_key", "entry", "mode", "align",
+    "admission.placement_class", "admission.engine_ref", "admission.requirements",
+    "admission.input_identity", "admission.approval_sha256", "admission.fence",
+    "admission.provider_binding", "admission.machine_ref", "admission.pack_digest",
+    "execution.build_execution_context", "inputs.prompt", "bindings.seed", "code_approvals", "admission",
+])
+def test_worker_refuses_drift_even_with_a_valid_replacement_approval(tmp_path, monkeypatch, field):
+    from astrid.core.generation import local_job
+    from astrid.core.generation.node_approvals import approval_record
+
+    job = _admitted(tmp_path)
+    body = _serialize(job)
+    monkeypatch.setenv(job.WORKER_DIGEST_ENV, job.worker_digest(body))
+    if field == "admission":
+        del body[field]  # Removing the entire extension cannot downgrade this launch to v1.
+    elif field == "code_approvals":
+        body[field] = [approval_record({"repo": "https://example.test/pack.git", "commit": "f" * 40},
+                                       placement_class="runpod")]
+    else:
+        section, _, key = field.rpartition(".")
+        target = body[section] if section else body
+        target[key] = {"align": "trust", "fence": 8, "seed": 43}.get(key, "changed")
+    path = tmp_path / "job.json"
+    path.write_text(json.dumps(body))
+    with pytest.raises(local_job.JobInputError, match="admitted request"):
+        local_job.run_job(job.entry, path, tmp_path / "out")
+
+
+def test_worker_requires_independent_authority_and_rechecks_before_execution(tmp_path, monkeypatch):
+    from astrid.core.generation import local_job
+
+    job = _admitted(tmp_path)
+    body = _serialize(job)
+    path = tmp_path / "job.json"
+    path.write_text(json.dumps(body))
+    monkeypatch.delenv(job.WORKER_DIGEST_ENV, raising=False)
+    with pytest.raises(local_job.JobInputError, match="trusted context"):
+        local_job.read_job(path)
+    monkeypatch.setenv(job.WORKER_DIGEST_ENV, job.worker_digest(body))
+    loaded = local_job.read_job(path)
+    loaded["code_approvals"].clear()
+    with pytest.raises(local_job.JobInputError, match="admitted request"):
+        local_job._run_job(job.entry, loaded, tmp_path / "out")
+
+
+def test_controller_requires_a_matching_attempt_build_and_placement(tmp_path):
+    from dataclasses import replace
+
+    from astrid.core.execution.machine_run import MachineRunError
+
+    job = _admitted(tmp_path)
+    for invalid in [replace(job, attempt=None), replace(job, task_id="changed"),
+                    replace(job, policy={**job.policy, "kind": "studio"}),
+                    replace(job, input_identity={}),
+                    replace(job, inputs={**job.inputs, "build_execution_context": {"task_id": "different"}})]:
+        with pytest.raises(MachineRunError):
+            _serialize(invalid)
+
+
+def test_runpod_refuses_input_drift_before_transport(tmp_path):
+    from types import SimpleNamespace
+
+    from astrid.packs.runpod.machine import MachineError, RunPodMachine
+
+    job = _admitted(tmp_path)
+    (tmp_path / "archive").write_bytes(b"replacement")
+    with pytest.raises(MachineError, match="differs from its admitted digest"):
+        RunPodMachine()._start(SimpleNamespace(), job, cancelled=None, check_cancelled=lambda: None)
