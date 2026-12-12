@@ -1682,3 +1682,108 @@ def test_source_free_generation_conforms_the_picture_bounded_aac_tail(tmp_path, 
         pcm = reader.readframes(reader.getnframes())
     assert channels == 2 and len(pcm) == delivered * 2000 * 4
     assert pcm == generated_pcm[:kept * 4] + bytes((delivered * 2000 - kept) * 4)
+
+
+@pytest.mark.ffmpeg
+def test_continuation_accepts_only_the_mux_sub_frame_cut_and_records_its_silence(tmp_path):
+    """AAC-1 continuation caveat, bounded to this branch's continuation fixture.
+
+    A 42-frame prefix continued to 48 frames: VHS_VideoCombine's ``-shortest``
+    AAC mux keeps 62 whole 1024-sample frames at 32 kHz, i.e. 95232 of the
+    96000 delivered samples at 48 kHz (768 short, under one 1536-sample codec
+    frame at 48 kHz). Composition accepts exactly that cut, fills the tail
+    with silence and records it as ``generated_mux_tail_silence``. Shorter
+    audio is still refused: a lossless PCM file 900 samples short (also under
+    one frame, but not such a mux) and an AAC mux whose audio stops before
+    its own cut are both truncated, never padded.
+    """
+    from astrid.packs.h3_av.shared.compose import (
+        CompositionError, _decode_exact_pcm, _muxed_audio_tail_floor, compose_candidate)
+
+    def av_stereo(path, *, frames, color, frequency):
+        # The contract ``_av`` stand-in is mono; the workflow mux is stereo, so
+        # pin stereo here to keep every sample count below in delivered samples.
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                        "-f", "lavfi", "-i", f"color=c={color}:s=1024x576:r=24",
+                        "-f", "lavfi", "-i", f"sine=frequency={frequency}:sample_rate=48000",
+                        "-frames:v", str(frames), "-t", str(frames / 24),
+                        "-c:v", "ffv1", "-c:a", "pcm_s16le", "-ac", "2", str(path)],
+                       check=True, capture_output=True)
+
+    total, kept, mux_cut = 48 * 2000, 42 * 2000, 95232
+    source = tmp_path / "source.mkv"
+    av_stereo(source, frames=42, color="blue", frequency=440)
+    request = normalize_request({"version": 2, "prompt": "Continue", "duration": 2,
+        "media": [{"asset": "source", "role": "timeline", "modality": "video", "at": {"frame": 0}, "range": [0, 1.75]}]})
+    preparation = prepare_request(request, asset_map={"source": str(source)})
+    assert preparation["mask_schedule"]["audio"]["protected_intervals"] == [[0.0, 1.75]]
+    assert preparation["mask_schedule"]["audio"]["generated_intervals"] == [[1.75, 2.0]]
+    manifest = compile_preparation(preparation, out_dir=tmp_path / "compiled")
+    timing = manifest["continuation_timing"]
+    assert (timing["source_frames"], timing["requested_new_frames"]) == (42, 6)
+    assert timing["expected_graph_output_frames"] == 48
+    standin = tmp_path / "standin.mkv"
+    av_stereo(standin, frames=48, color="red", frequency=880)
+
+    def vhs_aac_mux(name, *, audio_32k=None, pad_audio=True, shortest=True):
+        """Mux the stand-in as VHS_VideoCombine does: copied pictures, AAC ``-shortest``."""
+        pictures, muxed = tmp_path / f"{name}-pictures.mp4", tmp_path / f"{name}.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(standin), "-map", "0:v:0",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(pictures)],
+                       check=True, capture_output=True)
+        if audio_32k is None:
+            audio_32k = subprocess.run(["ffmpeg", "-v", "error", "-i", str(standin), "-map", "0:a:0",
+                                        "-ar", "32000", "-ac", "2", "-f", "f32le", "-"],
+                                       check=True, capture_output=True).stdout
+        apad = ["-af", f"apad=whole_dur={48 / 24 + 1}"] if pad_audio else []
+        shortest_flag = ["-shortest"] if shortest else []
+        subprocess.run(["ffmpeg", "-v", "error", "-n", "-i", str(pictures), "-ar", "32000", "-ac", "2",
+                        "-f", "f32le", "-i", "-", "-c:v", "copy", "-c:a", "aac",
+                        "-movflags", "use_metadata_tags", *apad, *shortest_flag, str(muxed)],
+                       input=audio_32k, check=True, capture_output=True)
+        return muxed
+
+    # Accepted: audio reaches the mux's own cut; the dropped sub-frame tail is
+    # silence at the same indices, recorded on the delivered span.
+    generated = vhs_aac_mux("generated")
+    generated_pcm, channels = _decode_exact_pcm(generated, generated=True)
+    assert channels == 2 and len(generated_pcm) == mux_cut * 4 < total * 4
+    assert _muxed_audio_tail_floor(generated, total) == mux_cut
+    composition = compose_candidate(preparation=preparation, generated=generated, source=source,
+                                    out_dir=tmp_path / "composed")
+    assert composition["status"] == "composed"
+    assert composition["coverage"]["candidate"]["video"]["frames"] == 48
+    assert composition["composition"]["exact_audio"]["delivered_spans"] == [
+        {"samples": [0, kept], "source": "source"},
+        {"samples": [kept, total], "source": "generated", "generated_mux_tail_silence": [mux_cut, total]},
+    ]
+    delivered, delivered_channels = _decode_exact_pcm(Path(composition["candidate"]["path"]))
+    source_pcm, _ = _decode_exact_pcm(source)
+    assert delivered_channels == 2 and len(delivered) == total * 4
+    assert delivered[:kept * 4] == source_pcm[:kept * 4]
+    assert delivered[kept * 4:mux_cut * 4] == generated_pcm[kept * 4:mux_cut * 4]
+    assert delivered[mux_cut * 4:] == bytes((total - mux_cut) * 4)
+
+    # Refused: 900 samples short as lossless PCM. The shortfall is also under
+    # one codec frame, but this is not the mux's own cut, so nothing is padded.
+    truncated = tmp_path / "truncated.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(standin), "-map", "0:v:0", "-map", "0:a:0",
+                    "-c:v", "copy", "-af", f"atrim=end_sample={total - 900}", "-c:a", "pcm_s16le",
+                    str(truncated)], check=True, capture_output=True)
+    assert len(_decode_exact_pcm(truncated, generated=True)[0]) == (total - 900) * 4
+    assert _muxed_audio_tail_floor(truncated, total) is None
+    with pytest.raises(CompositionError, match="prefix continuation generated audio is short; no PCM padding is allowed"):
+        compose_candidate(preparation=preparation, generated=truncated, source=source,
+                          out_dir=tmp_path / "refused-pcm")
+
+    # Refused: an AAC mux whose audio stops before its own cut (60k samples at
+    # 32 kHz is 90k at 48 kHz, before the 95232 cut) was really truncated.
+    full_32k = subprocess.run(["ffmpeg", "-v", "error", "-i", str(standin), "-map", "0:a:0",
+                               "-ar", "32000", "-ac", "2", "-f", "f32le", "-"],
+                              check=True, capture_output=True).stdout
+    short_mux = vhs_aac_mux("short", audio_32k=full_32k[:60000 * 8], pad_audio=False, shortest=False)
+    assert len(_decode_exact_pcm(short_mux, generated=True)[0]) < mux_cut * 4
+    assert _muxed_audio_tail_floor(short_mux, total) == mux_cut
+    with pytest.raises(CompositionError, match="does not cover the compiled raw/context timeline"):
+        compose_candidate(preparation=preparation, generated=short_mux, source=source,
+                          out_dir=tmp_path / "refused-short-mux")

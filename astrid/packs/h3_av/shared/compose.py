@@ -1636,15 +1636,25 @@ def _exact_audio_for_request(preparation: Mapping[str, Any], *, source: Path, ge
         source_start = 0
     else:
         source_start = round(source_offset * 48000)
-    if _has_continuation_video(preparation) and generated_spans and candidate_pcm is not None:
-        needed = max(last for _, last in generated_spans)
-        if len(candidate_pcm) < needed * channels * 2:
-            raise CompositionError("prefix continuation generated audio is short; no PCM padding is allowed")
     mux_floor = None
+    unavailable_tail = None
     if generated_spans and candidate_pcm is not None:
         needed = max(last for _, last in generated_spans)
-        if len(candidate_pcm) < needed * channels * 2:
+        available = len(candidate_pcm) // (channels * 2)
+        if available < needed:
+            # The workflow's -shortest AAC mux keeps only whole codec frames that
+            # end by the last picture, so the file can stop up to one AAC frame
+            # (< 1536 samples at 48 kHz) before the timeline end even though the
+            # model decoded every sample (MiniMaxH3AssembleExtension delivers the
+            # exact timeline). That cut is the most the file can carry; audio
+            # short of it was really truncated.
             mux_floor = _muxed_audio_tail_floor(generated, needed)
+            if _has_continuation_video(preparation) and (mux_floor is None or available < mux_floor):
+                # A continuation's tail has no other owner, so only the mux's own
+                # sub-frame cut may be filled; anything shorter stays refused.
+                raise CompositionError("prefix continuation generated audio is short; no PCM padding is allowed")
+            if mux_floor is not None and mux_floor <= available:
+                unavailable_tail = (available, needed)
     pcm = _splice_exact_pcm(source_pcm, channels=channels, total_samples=total,
                             source_start=source_start, generated=candidate_pcm,
                             generated_spans=generated_spans, fixed_spans=decoded_fixed,
@@ -1662,7 +1672,12 @@ def _exact_audio_for_request(preparation: Mapping[str, Any], *, source: Path, ge
     for first, last in zip(boundaries, boundaries[1:]):
         owner = "fixed" if any(a <= first and last <= b for a, b, _, _ in decoded_fixed) else (
             "generated" if any(a <= first and last <= b for a, b in owned_generated_spans) else "source")
-        spans.append({"samples": [first, last], "source": owner})
+        span: dict[str, Any] = {"samples": [first, last], "source": owner}
+        if unavailable_tail is not None and owner == "generated" and last > unavailable_tail[0]:
+            # Record, never hide, the generated samples the AAC mux dropped and
+            # silence now stands in for. Every delivered sample keeps its index.
+            span["generated_mux_tail_silence"] = [max(first, unavailable_tail[0]), min(last, unavailable_tail[1])]
+        spans.append(span)
     return destination, pcm, channels, spans
 
 
