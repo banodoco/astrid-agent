@@ -435,7 +435,9 @@ class ExtensionRegistry:
             obj = _import_ref(c.entry)
             point = self._points.get(c.point)
             if point is not None and point.protocol is not None:
-                self._check_protocol(point, obj)
+                adapted = self._check_protocol(point, obj, contribution=c)
+                if adapted is not None:
+                    obj = adapted
         except _LoadFailure as exc:
             self._runtime_failed[c.ref] = Quarantined(
                 id=c.id, point=c.point, path=c.path, error=one_line(f"{c.id}: {exc}"), fix=exc.fix
@@ -446,12 +448,24 @@ class ExtensionRegistry:
         self._loaded[c.ref] = obj
         return obj
 
-    def _check_protocol(self, point: ExtensionPoint, obj: Any) -> None:
+    def _check_protocol(
+        self, point: ExtensionPoint, obj: Any, *, contribution: Contribution | None = None
+    ) -> Any:
         assert point.protocol is not None
         proto = self._protocols.get(point.id)
         if proto is None:
             proto = _import_ref(point.protocol)
             self._protocols[point.id] = proto
+        if point.id == "generation.machine":
+            # Only the point is shared. Adapt each admitted entry separately,
+            # even if two manifests target the same Python object.
+            try:
+                return proto._adapt(obj, contribution)
+            except (AttributeError, TypeError, ValueError) as exc:
+                raise _LoadFailure(
+                    f"does not match the protocol of {point.id}: {exc}",
+                    "check the machine API, declarations and method signatures",
+                ) from None
         problems: list[str] = []
         fixes: list[str] = []
         optional = set(getattr(proto, "__optional__", ()))
@@ -479,6 +493,7 @@ class ExtensionRegistry:
                 f"does not match the protocol of {point.id}: {'; '.join(problems)}",
                 "; ".join(fixes) or f"make the entry match {point.id}",
             )
+        return None
 
 
 __all__ = [

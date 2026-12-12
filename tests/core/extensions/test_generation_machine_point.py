@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 import inspect
+import sys
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from astrid.core.execution import machine_run
-from astrid.core.execution.machine_run import MachineJob, MachineRunCancelled, MachineRunError, run_on_machine
+from astrid.core.execution.machine_run import (
+    MachineAttempt,
+    MachineJob,
+    MachineRunCancelled,
+    MachineRunError,
+    run_on_machine,
+)
 from astrid.core.extensions import registry as reg
-from astrid.core.extensions.registry import ExtensionRegistry
+from astrid.core.extensions.registry import ExtensionRegistry, ExtensionUnavailable
 
 REQUIRED = ("claim", "start", "poll", "cancel", "fetch", "release")
 
@@ -195,3 +204,340 @@ def test_a_failed_fetch_releases_cold(tmp_path) -> None:
         run_on_machine(machine, _job(tmp_path), destination=tmp_path / "outputs",
                        cancelled=lambda: False, sleep=lambda s: None)
     assert machine.released == [False]
+
+
+# Plan 32 R18-1. Read the actual machine point and real contribution manifests.
+# Only pack discovery and the in-memory provider implementations are fixtures.
+@pytest.fixture
+def machines(tmp_path, monkeypatch):
+    folder = tmp_path / "cloud_tools" / "extensions" / machine_run.POINT
+    folder.mkdir(parents=True)
+    pack = Path(__file__).resolve().parents[3] / "astrid/packs/generation"
+    records = [SimpleNamespace(id="generation", pack_dir=pack),
+               SimpleNamespace(id="cloud_tools", pack_dir=folder.parents[1])]
+    monkeypatch.setattr(reg, "disabled_ids", lambda: frozenset())
+
+    def load(**rows):
+        for kind, (api, entry, declarations) in rows.items():
+            attr = f"fixture_{id(entry)}"
+            monkeypatch.setattr(sys.modules[__name__], attr, entry, raising=False)
+            (folder / f"{kind}.yaml").write_text(
+                f"api: {api}\nsummary: Run a test job\nexample: test\neffects: edit\n"
+                f"entry: {__name__}:{attr}\n{declarations}\n", encoding="utf-8"
+            )
+        return ExtensionRegistry(roots=(), sdk_root=tmp_path / "no-sdk",
+                                 discover=lambda **kwargs: records).load()
+
+    return load
+
+
+RETAINED = "lifecycle: retained\npaid: true"
+PER_CALL = "lifecycle: per_call\npaid: false"
+
+
+class _Owner:
+    def get(self, *, kind, engine, preferences, job):
+        return self
+
+    def close(self): ...
+    def observe(self): ...
+    def begin(self, lease, cancel): ...
+    def done(self, lease): ...
+
+
+class _Provider:
+    def binding(self, *, pack_roots, holds, credentials, environ):
+        self.events.append(("binding",))
+        return _Owner()
+
+    def validate_policy(self, policy):
+        if policy.get("engine") == "unsupported":
+            raise MachineRunError("unsupported engine")
+
+
+class _Retained(_Provider, RentedDirMachine):
+    def for_host(self, adapter, *, begin, done):
+        return self
+
+    def describe(self, lease):
+        return {"id": lease["lease"]}
+
+    def claim(self, job, *, cancelled=None):
+        return super().claim(job)
+
+    def start(self, lease, job, *, cancelled=None):
+        return super().start(lease, job)
+
+
+class _Call(_Provider):
+    def __init__(self):
+        self.events = []
+        self.calls = {}
+
+    def for_host(self, adapter):
+        return self
+
+    def describe(self, call_id):
+        return {"id": call_id}
+
+    def submit(self, job, *, cancelled):
+        self.events.append(("submit", job.attempt.key, cancelled))
+        self.calls[job.attempt.key] = "call-1"
+        return "call-1"
+
+    def recover(self, attempt):
+        self.events.append(("recover", attempt.key))
+        return self.calls.get(attempt.key)
+
+    def poll(self, call_id):
+        return {"state": "exited"}
+
+    def fetch(self, call_id, destination):
+        return {"files": {}}
+
+    def cancel(self, call_id):
+        return call_id in self.calls.values()
+
+
+def _owner(machine):
+    return machine.binding(pack_roots=(), holds=None, credentials=lambda name: None, environ={})
+
+
+def _bind_retained(machine):
+    return machine.for_host(object(), begin=lambda lease: None, done=lambda lease: None)
+
+
+def test_runpod_host_still_binds_with_deferred_cleanup_and_failure_hooks(registry):
+    machine = _bind_retained(machine_run.resolve_machine("runpod", registry))
+    for name in (*REQUIRED, "describe", "defer_cleanup", "failure_recorder"):
+        assert callable(getattr(machine, name)), name
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_machine_manifest_api_is_per_contribution_in_both_load_orders(machines, reverse):
+    legacy, shared, call = RentedDirMachine(), _Retained(), _Call()
+    registry = machines(old=(1, legacy, ""), wrong=(2, legacy, RETAINED),
+                        compatible=(1, shared, ""), rented=(2, shared, RETAINED),
+                        burst=(2, call, PER_CALL), wrong_old=(1, call, ""))
+    point = next(p for p in registry.points() if p.id == machine_run.POINT)
+    assert (point.version, point.min_supported) == (2, 1)
+    names = ["old", "compatible", "wrong_old", "wrong", "rented", "burst"]
+    if reverse:
+        names.reverse()
+    entries = {}
+    for kind in names:
+        if kind.startswith("wrong"):
+            with pytest.raises(ExtensionUnavailable, match="protocol"):
+                machine_run.resolve_machine(kind, registry)
+        else:
+            entries[kind] = machine_run.resolve_machine(kind, registry)
+    for kind, entry in reversed(entries.items()):
+        assert machine_run.resolve_machine(kind, registry) is entry
+        assert entry.contribution.id == f"cloud_tools.{kind}"
+    assert entries["compatible"].contribution.entry == entries["rented"].contribution.entry
+    assert entries["compatible"].lifecycle is entries["compatible"].paid is None
+    assert (entries["rented"].lifecycle, entries["rented"].paid) == ("retained", True)
+    assert (entries["burst"].lifecycle, entries["burst"].paid) == ("per_call", False)
+    assert legacy.events == shared.events == call.events == []
+
+
+def test_api_one_is_driver_compatible_without_granting_host_capabilities(machines, tmp_path):
+    legacy = RentedDirMachine()
+    registry = machines(old=(1, legacy, ""))
+    machine = machine_run.resolve_machine("old", registry)
+    with pytest.raises(MachineRunError, match="for_host"):
+        _bind_retained(machine)
+    with pytest.raises(MachineRunError, match="binding"):
+        _owner(machine)
+    with pytest.raises(MachineRunError, match="policy"):
+        machine_run.resolve_machine("old", registry, policy={"kind": "old"})
+    assert legacy.events == []
+    run_on_machine(machine, _job(tmp_path), destination=tmp_path / "out",
+                   cancelled=lambda: False, sleep=lambda seconds: None)
+    assert legacy.released == [True]
+
+
+def test_legacy_host_checks_description_and_cancellation_before_binding(machines):
+    missing_description = _Retained()
+    missing_description.describe = None
+    missing_callback = _Retained()
+    missing_callback.start = lambda lease, job: pytest.fail("unexpected start")
+    registry = machines(first=(1, missing_description, ""), second=(1, missing_callback, ""))
+    for kind, control in (("first", "describe"), ("second", "cancelled")):
+        with pytest.raises(MachineRunError, match=control):
+            _bind_retained(machine_run.resolve_machine(kind, registry))
+    assert missing_description.events == missing_callback.events == []
+
+
+def test_retained_hosts_keep_the_existing_driver_and_explicit_machine_policy(machines, tmp_path):
+    provider = _Retained()
+    registry = machines(rented=(2, provider, RETAINED))
+    policy = {"kind": "rented", "machine": "existing", "idle_timeout_s": 1}
+    entry = machine_run.resolve_machine("rented", registry, policy=policy)
+    with pytest.raises(MachineRunError, match="host binding"):
+        entry.claim(_job(tmp_path), cancelled=lambda: False)
+    owner = _owner(entry)
+    machine = entry.for_host(owner, begin=lambda lease: None, done=owner.done)
+    assert machine.lifecycle == "retained" and not hasattr(machine, "submit")
+    with pytest.raises(MachineRunError, match="policy"):
+        machine.claim(_job(tmp_path), cancelled=lambda: False)
+    assert provider.events == [("binding",)]
+    run_on_machine(machine, replace(_job(tmp_path), policy=policy), destination=tmp_path / "out",
+                   cancelled=lambda: False, sleep=lambda seconds: None)
+    assert [event[0] for event in provider.events] == [
+        "binding", "claim", "start", "poll", "poll", "fetch", "release"
+    ]
+
+
+@pytest.mark.parametrize(("api", "fields"), [
+    (1, RETAINED), (2, ""), (2, "paid: true"), (2, "lifecycle: retained"),
+    (2, "lifecycle: guessed\npaid: true"), (2, "lifecycle: retained\npaid: 1"), (3, RETAINED),
+])
+def test_machine_declarations_do_not_default_or_upgrade_an_entry(machines, api, fields):
+    provider = _Retained()
+    registry = machines(rented=(api, provider, fields))
+    with pytest.raises(ExtensionUnavailable):
+        machine_run.resolve_machine("rented", registry)
+    assert provider.events == []
+
+
+@pytest.mark.parametrize("name", [
+    "binding", "validate_policy", "for_host", "describe", "submit", "recover", "poll", "cancel", "fetch"
+])
+def test_per_call_requires_every_control_before_acquisition(machines, name):
+    provider = _Call()
+    setattr(provider, name, None)
+    registry = machines(burst=(2, provider, PER_CALL))
+    with pytest.raises(ExtensionUnavailable, match=name):
+        machine_run.resolve_machine("burst", registry)
+    assert provider.events == []
+
+
+@pytest.mark.parametrize(("name", "replacement"), [
+    ("binding", lambda *, pack_roots, holds, environ: None),
+    ("validate_policy", lambda policy, additional: None),
+    ("for_host", lambda adapter, *, begin: None),
+    ("describe", lambda *, lease: None),
+    ("claim", lambda job, **kwargs: None),
+    ("start", lambda job, lease, *, cancelled: None),
+    ("poll", lambda *, run: None),
+    ("cancel", lambda run, token: None),
+    ("fetch", lambda destination, run: None),
+    ("release", lambda lease, *, warm: None),
+])
+def test_retained_checks_actual_call_shapes_before_acquisition(machines, name, replacement):
+    provider = _Retained()
+    setattr(provider, name, replacement)
+    registry = machines(rented=(2, provider, RETAINED))
+    with pytest.raises(ExtensionUnavailable, match=name):
+        machine_run.resolve_machine("rented", registry)
+    assert provider.events == []
+
+
+def test_host_checks_the_binding_and_returned_driver_before_use(machines):
+    provider = _Call()
+    provider.binding = lambda *, pack_roots, holds, credentials, environ: object()
+    broken = _Call()
+    broken.submit = lambda job: pytest.fail("unexpected submit")
+    provider.for_host = lambda adapter: broken
+    registry = machines(burst=(2, provider, PER_CALL))
+    entry = machine_run.resolve_machine("burst", registry)
+    with pytest.raises(MachineRunError, match="binding.*get"):
+        _owner(entry)
+    with pytest.raises(MachineRunError, match="submit.*cancelled"):
+        entry.for_host(object(), attempt=_attempt())
+    assert provider.events == broken.events == []
+
+
+@pytest.mark.parametrize("overrides", [
+    {"machine": "claimed"}, {"lease": "other"}, {"keep_warm": True}, {"idle_timeout_s": 0},
+    {"policy": {"idle_timeout_s": 1}}, {"preferences": {"until_release": True}},
+    {"kind": "another"}, {"engine": "unsupported"},
+])
+def test_per_call_refuses_incompatible_policy_before_binding(machines, overrides):
+    provider = _Call()
+    registry = machines(burst=(2, provider, PER_CALL))
+    with pytest.raises(MachineRunError):
+        machine_run.resolve_machine("burst", registry, policy={"kind": "burst", **overrides})
+    assert provider.events == []
+
+
+def _attempt():
+    return MachineAttempt("account", "project", "cloud_tools.burst@pin", "t", "a", "a" * 64, 1)
+
+
+def test_durable_identity_is_scoped_but_a_new_fence_or_approval_never_mints_another_slot():
+    attempt = _attempt()
+    assert attempt.key == ("account", "project", "cloud_tools.burst@pin", "t", "a")
+    assert attempt.idempotency_key == replace(attempt, fence=2, approval_sha256="b" * 64).idempotency_key
+    for field in ("account_id", "project_id", "provider_binding", "task_id", "attempt_id"):
+        assert replace(attempt, **{field: "other"}).idempotency_key != attempt.idempotency_key
+        with pytest.raises(MachineRunError):
+            replace(attempt, **{field: ""})
+    for invalid in ({"approval_sha256": ""}, {"fence": True}, {"fence": 0}):
+        with pytest.raises(MachineRunError):
+            replace(attempt, **invalid)
+
+
+def test_per_call_driver_uses_an_approved_attempt_and_durable_id_without_a_lease(machines, tmp_path):
+    provider = _Call()
+    registry = machines(burst=(2, provider, PER_CALL))
+    policy = {"kind": "burst"}
+    entry = machine_run.resolve_machine("burst", registry, policy=policy)
+    owner = _owner(entry)
+    with pytest.raises(MachineRunError, match="admitted attempt"):
+        entry.for_host(owner)
+    machine = entry.for_host(owner, attempt=_attempt())
+    assert not any(hasattr(machine, op) for op in ("claim", "start", "release", "defer_cleanup"))
+    job = replace(_job(tmp_path), policy=policy, attempt=_attempt())
+
+    def cancelled():
+        return False
+
+    for wrong in (None, replace(job.attempt, attempt_id="stale")):
+        with pytest.raises(MachineRunError, match="matching admitted attempt"):
+            machine.submit(replace(job, attempt=wrong), cancelled=cancelled)
+    with pytest.raises(MachineRunCancelled, match="before submission"):
+        machine.submit(job, cancelled=lambda: True)
+    assert provider.events == [("binding",)]
+    with pytest.raises(MachineRunError, match="uncertain"):
+        machine.recover(job.attempt)
+    call_id = machine.submit(job, cancelled=cancelled)
+    assert call_id == "call-1"
+    assert machine.recover(job.attempt) == call_id
+    assert machine.describe(call_id) == {"id": call_id}
+    assert machine.poll(call_id) == {"state": "exited"}
+    assert machine.fetch(call_id, tmp_path) == {"files": {}}
+    machine.cancel(call_id)
+    with pytest.raises(MachineRunError, match="not confirmed"):
+        machine.cancel("unknown")
+    assert [e for e in provider.events if e[0] == "submit"] == [("submit", job.attempt.key, cancelled)]
+
+
+@pytest.mark.parametrize("change", [
+    {"account_id": "other"}, {"project_id": "other"}, {"provider_binding": "other"},
+    {"approval_sha256": "b" * 64}, {"fence": 2},
+])
+def test_per_call_checks_host_identity_before_transport(machines, tmp_path, change):
+    provider = _Call()
+    registry = machines(burst=(2, provider, PER_CALL))
+    entry = machine_run.resolve_machine("burst", registry)
+    machine = entry.for_host(_owner(entry), attempt=_attempt())
+    altered = replace(_attempt(), **change)
+    job = replace(_job(tmp_path), policy={"kind": "burst"}, attempt=altered)
+    with pytest.raises(MachineRunError, match="admitted attempt"):
+        machine.submit(job, cancelled=lambda: False)
+    with pytest.raises(MachineRunError, match="admitted attempt"):
+        machine.recover(altered)
+    assert provider.events == [("binding",)]
+
+
+def test_missing_durable_call_id_is_uncertain(machines, tmp_path):
+    provider = _Call()
+    provider.submit = lambda job, *, cancelled: " "
+    registry = machines(burst=(2, provider, PER_CALL))
+    entry = machine_run.resolve_machine("burst", registry)
+    machine = entry.for_host(_owner(entry), attempt=_attempt())
+    job = replace(_job(tmp_path), policy={"kind": "burst"}, attempt=_attempt())
+    with pytest.raises(MachineRunError, match="uncertain.*durable call ID"):
+        machine.submit(job, cancelled=lambda: False)

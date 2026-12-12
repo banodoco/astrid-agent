@@ -1,7 +1,15 @@
-description: A machine a generation job runs on; RunPod is the first rented one, local and attached are built in.
-version: 1
+description: Run an approved generation job on a retained machine or as a single provider call.
+version: 2
 min_supported: 1
 side: agent
 cardinality: many
 effects_allowed: [read, edit]
 protocol: machine_protocol.py:Machine
+# API 1 has no point-specific fields. The point checks the exact set for
+# the contribution's API at activation, before constructing a host binding.
+schema:
+  type: object
+  additionalProperties: false
+  properties:
+    lifecycle: {enum: [retained, per_call]}
+    paid: {type: boolean}

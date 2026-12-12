@@ -1,37 +1,228 @@
-"""Protocol of the generation.machine point (Plan 32 T5).
+"""The generation.machine entry and host boundary (Plan 32 R18-1).
 
-A machine runs the same local generation command a local run uses
-(``astrid generate <entry> --placement local``) on hardware the controller
-does not own. Core keeps paid consent and the lease; a machine only does:
+API 1 admits the original six driver calls. It declares no paid or lease
+capabilities. Its existing host path additionally needs a cancellable driver,
+for_host(adapter, *, begin, done) and describe(lease).
 
-claim(job)                  -> lease: rent or reuse a machine for this job
-start(lease, job)           -> run: ship the job directory and start the command
-poll(run)                   -> {"state": running|exited|cancelled, "progress": {...}|None}
-cancel(run)                 -> stop the remote job (the caller then releases)
-fetch(run, destination)     -> files copied back under a digest manifest
-release(lease, warm)        -> settle warm (reusable) or release the machine
+API 2 declares lifecycle (retained or per_call) and paid in the manifest.
+The admitted entry supplies validate_policy(policy), binding(*, pack_roots,
+holds, credentials, environ) and for_host. Validation and construction are
+local, with no transfer, credential lookup, acquisition or spend. The host
+checks source provenance before activation and scopes the owner to the pinned
+contribution. A cost declaration never grants consent. The host checks approval,
+retains owners and publishes. Owners implement get(*, kind, engine, preferences,
+job) and close(). Retained owners also observe(), begin(lease, cancel) and done(lease).
 
-A contribution may also expose ``failure_recorder(job, machine_of, timing)``
-returning a callback for failure facts after release. ``machine_of()`` reads the
-host's current machine record; contributions without this hook need no recorder.
+Retained drivers claim(job, *, cancelled), describe(lease), start(lease, job,
+*, cancelled), poll(run), cancel(run), fetch(run, destination) and finally
+release(lease, warm). The owner enforces paid limits and verified reuse.
 
-``local`` and ``attached`` are built in and are not contributions.
+For one per-call job the host supplies its trusted attempt to the adapter,
+which calls the provider's for_host(adapter). Only the host's durable intent
+winner may submit(job, *, cancelled). Return one durable call ID. On uncertain
+transport recover(attempt) by authenticated lookup of the same scoped attempt,
+never by resubmission. Use describe, poll, cancel and fetch with that call ID.
+Confirm cancellation explicitly. Fetch into staging for host verification.
+There are no lease operations or warm finalizers for this lifecycle.
+
+Both drivers may expose failure_recorder(job, machine_of, timing) for a
+post-settlement callback. Local and attached placements remain built in.
 """
 
 from __future__ import annotations
 
-from typing import Any, Protocol
+import inspect
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Mapping
+
+from astrid.core.execution.machine_run import (
+    MachineAttempt,
+    MachineJob,
+    MachineRunCancelled,
+    MachineRunError,
+)
+from astrid.core.extensions.model import Contribution
+
+_LEASE_OPTIONS = frozenset({
+    "machine", "machine_id", "lease", "lease_id", "keep", "keep_warm", "warm",
+    "idle_timeout_s", "idle_timeout_seconds", "requested_idle_timeout_s",
+    "idle_seconds", "requested_idle_seconds", "until_release", "fresh_claim",
+})
+_COMMON = frozenset({"describe", "poll", "cancel", "fetch", "failure_recorder", "entry_refusal"})
+_RETAINED = frozenset({"claim", "start", "release", "defer_cleanup", "release_after_storage_refusal"})
 
 
-class Machine(Protocol):
-    def claim(self, job: Any) -> Any: ...
+def _require(obj: Any, name: str, *args: str, keywords: tuple[str, ...] = ()) -> None:
+    """Check the actual synchronous call shape, including explicit control parameters."""
+    method = getattr(obj, name, None)
+    if (not callable(method) or inspect.iscoroutinefunction(method)
+            or inspect.isgeneratorfunction(method) or inspect.isasyncgenfunction(method)):
+        raise TypeError(f"requires a synchronous callable {name}()")
+    try:
+        signature = inspect.signature(method)
+        signature.bind(**{key: key for key in (*args, *keywords)})
+        bound = signature.bind(*args, **{key: key for key in keywords})
+        # Binding alone accepts reversed arguments or **kwargs swallowing cancellation.
+        if any(bound.arguments.get(key) != key for key in (*args, *keywords)):
+            raise TypeError
+    except (TypeError, ValueError):
+        raise TypeError(f"{name}() must accept ({', '.join((*args, *keywords))})") from None
 
-    def start(self, lease: Any, job: Any) -> Any: ...
 
-    def poll(self, run: Any) -> Any: ...
+def _check_driver(obj: Any, lifecycle: str | None, *, live: bool = False) -> None:
+    per_call = lifecycle == "per_call"
+    handle = "call_id" if per_call else "run"
+    for method in ("poll", "cancel"):
+        _require(obj, method, handle)
+    _require(obj, "fetch", handle, "destination")
+    if lifecycle is not None or live:
+        _require(obj, "describe", "call_id" if per_call else "lease")
+    if per_call:
+        _require(obj, "submit", "job", keywords=("cancelled",))
+        _require(obj, "recover", "attempt")
+        return
+    for name, args in (("claim", ("job",)), ("start", ("lease", "job"))):
+        if lifecycle is None and not live:
+            _require(obj, name, *args)
+            if "cancelled" not in inspect.signature(getattr(obj, name)).parameters:
+                continue
+        _require(obj, name, *args, keywords=("cancelled",))
+    _require(obj, "release", "lease", "warm")
+    parameters = inspect.signature(obj.release).parameters
+    if "failure" in parameters:
+        details = ("failure", "stage") if "stage" in parameters else ("failure",)
+        _require(obj, "release", "lease", "warm", keywords=details)
 
-    def cancel(self, run: Any) -> Any: ...
 
-    def fetch(self, run: Any, destination: Any) -> Any: ...
+@dataclass(frozen=True)
+class Machine:
+    """Point-local view of an entry. Never annotate a shared provider singleton."""
 
-    def release(self, lease: Any, warm: Any) -> Any: ...
+    contribution: Contribution | None
+    _entry: Any = field(repr=False)
+    lifecycle: str | None = None
+    paid: bool | None = None
+    _bound: Any = field(default=None, repr=False)
+    _attempt: MachineAttempt | None = field(default=None, repr=False)
+
+    @classmethod
+    def _adapt(cls, obj: Any, contribution: Contribution | None) -> Machine:
+        # Direct, manifest-free protocol probes check only the legacy driver.
+        if contribution is None or contribution.api == 1:
+            if contribution is not None and contribution.fields:
+                raise ValueError("API 1 cannot declare API 2 machine capabilities")
+            _check_driver(obj, None)
+            return cls(contribution, obj)
+
+        lifecycle = contribution.fields.get("lifecycle")
+        paid = contribution.fields.get("paid")
+        if contribution.api != 2 or lifecycle not in ("retained", "per_call") or type(paid) is not bool:
+            raise ValueError("API 2 requires lifecycle and a boolean paid declaration")
+        _require(obj, "binding", keywords=("pack_roots", "holds", "credentials", "environ"))
+        _require(obj, "validate_policy", "policy")
+        hooks = ("begin", "done") if lifecycle == "retained" else ()
+        _require(obj, "for_host", "adapter", keywords=hooks)
+        _check_driver(obj, lifecycle)
+        adapter = _PerCall if lifecycle == "per_call" else _Retained
+        return adapter(contribution, obj, lifecycle, paid)
+
+    def __getattr__(self, name: str) -> Any:
+        # A v1 object may happen to have v2-looking methods, or vice versa.
+        # Only expose operations belonging to the selected contract.
+        if name not in _COMMON and (self.lifecycle == "per_call" or name not in _RETAINED):
+            raise AttributeError(name)
+        return getattr(self._entry if self._bound is None else self._bound, name)
+
+    def validate_policy(self, policy: Mapping[str, Any]) -> None:
+        """Check the selected destination before any owner or provider is acquired."""
+        if self.lifecycle is None or self.contribution is None:
+            raise MachineRunError("API 1 has no declared machine policy")
+        if not isinstance(policy, Mapping) or policy.get("kind") != self.contribution.key:
+            raise MachineRunError("machine policy differs from the selected contribution")
+        if self.lifecycle == "per_call":
+            for options in (policy, policy.get("policy", {}), policy.get("preferences", {})):
+                if isinstance(options, Mapping) and _LEASE_OPTIONS.intersection(options):
+                    raise MachineRunError("per-call machines refuse lease, keep-warm and idle options")
+        # A validator can refuse, but cannot rewrite host approvals or select a fallback.
+        if self._entry.validate_policy(deepcopy(dict(policy))) is not None:
+            raise MachineRunError("validate_policy must raise on refusal and return None on success")
+
+    def binding(self, *, pack_roots: Any, holds: Any, credentials: Any, environ: Any) -> Any:
+        """Construct only this admitted entry's host owner, never one selected by folder name."""
+        if self.lifecycle is None:
+            raise MachineRunError("API 1 has no declared provider binding")
+        owner = self._entry.binding(
+            pack_roots=pack_roots, holds=holds, credentials=credentials, environ=environ
+        )
+        try:
+            _require(owner, "get", keywords=("kind", "engine", "preferences", "job"))
+            _require(owner, "close")
+            if self.lifecycle == "retained":
+                _require(owner, "observe")
+                _require(owner, "begin", "lease", "cancel")
+                _require(owner, "done", "lease")
+        except TypeError as exc:
+            raise MachineRunError(f"invalid provider binding: {exc}") from None
+        return owner
+
+    def for_host(self, adapter: Any, *, begin: Any = None, done: Any = None,
+                 attempt: MachineAttempt | None = None) -> Machine:
+        """Check both the unconfigured and returned driver before acquisition."""
+        hooks = {}
+        if self.lifecycle != "per_call":
+            if not callable(begin) or not callable(done):
+                raise MachineRunError("machine host requires begin and done callbacks")
+            hooks = {"begin": begin, "done": done}
+        elif begin is not None or done is not None:
+            raise MachineRunError("per-call machines do not accept lease callbacks")
+        elif not isinstance(attempt, MachineAttempt):
+            raise MachineRunError("per-call host requires its admitted attempt")
+        try:
+            if self.lifecycle is None:
+                _require(self._entry, "for_host", "adapter", keywords=("begin", "done"))
+                _check_driver(self._entry, None, live=True)
+            driver = self._entry.for_host(adapter, **hooks)
+            _check_driver(driver, self.lifecycle, live=True)
+        except TypeError as exc:
+            raise MachineRunError(f"invalid machine host controls: {exc}") from None
+        return replace(self, _bound=driver, _attempt=attempt)
+
+
+class _Retained(Machine):
+    def claim(self, job: MachineJob, *, cancelled: Callable[[], bool]) -> Any:
+        if self._bound is None or not callable(cancelled):
+            raise MachineRunError("retained claim requires host binding and cancellation")
+        self.validate_policy(job.policy)
+        if cancelled():
+            raise MachineRunCancelled("generation cancelled before claim")
+        return self._bound.claim(job, cancelled=cancelled)
+
+
+class _PerCall(Machine):
+    """Recovery and submission share identity. Only the host journal authorizes a submit."""
+
+    def submit(self, job: MachineJob, *, cancelled: Callable[[], bool]) -> str:
+        if self._bound is None or not callable(cancelled):
+            raise MachineRunError("per-call submission requires host binding and cancellation")
+        if job.require_attempt() != self._attempt:
+            raise MachineRunError("submission differs from the admitted attempt")
+        self.validate_policy(job.policy)
+        if cancelled():
+            raise MachineRunCancelled("generation cancelled before submission")
+        call_id = self._bound.submit(job, cancelled=cancelled)
+        if not isinstance(call_id, str) or not call_id.strip():
+            raise MachineRunError("submission uncertain: missing durable call ID")
+        return call_id
+
+    def recover(self, attempt: MachineAttempt) -> str:
+        if self._bound is None or attempt != self._attempt:
+            raise MachineRunError("recovery requires the host's admitted attempt")
+        call_id = self._bound.recover(attempt)
+        if not isinstance(call_id, str) or not call_id.strip():
+            raise MachineRunError("submission uncertain: no authenticated call ID for the attempt")
+        return call_id
+
+    def cancel(self, call_id: str) -> None:
+        if self._bound is None or self._bound.cancel(call_id) is not True:
+            raise MachineRunError("per-call cancellation was not confirmed")
