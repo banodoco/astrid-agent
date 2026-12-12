@@ -390,3 +390,104 @@ def _h3_engine_facts():
     from astrid.core.generation.engine_facts import comfyui_facts
     from astrid.packs.h3_av.shared import engine_facts
     engine_facts.install(comfyui_facts())
+
+
+# 38-L proof-only observation. Original predicates run once, on their original
+# arguments. Only allowlisted categories are written to the pytest summary.
+_R17_OBSERVATIONS = {}
+_R17_REASONS = {
+    "Linux PID namespace observation unavailable", "Linux effective UID observation unavailable",
+    "Linux process record interrupted after stat observation",
+    "Linux process incarnation, effective UID or topology changed during observation",
+    "Linux process incarnation or topology changed across census",
+    "Linux process topology interrupted after stat observation",
+    "Linux process topology unavailable or changed", "process appeared during census",
+    "process disappeared during census", "enumerated process disappeared",
+    "dying process is not a zombie witness", "malformed Linux process stat",
+    "malformed Linux process topology", "negative Linux process topology",
+    "unknown Linux process state", "malformed Linux process status uid",
+    "Linux process status uid out of range", "Linux PID namespace observation malformed",
+}
+
+
+def _r17_reason(reason):
+    if reason in _R17_REASONS:
+        return reason
+    if isinstance(reason, str) and reason.startswith("[Errno 13]"):
+        return "permission-denied"
+    if isinstance(reason, str) and reason.startswith("[Errno 2]"):
+        return "not-found"
+    return "other-redacted" if reason else "none"
+
+
+def _r17_capture(stage, snapshot, predicate, state):
+    unknown = getattr(snapshot, "unknown", {})
+    pid = state.get("pid")
+    row = state.get("row")
+    classification = next((name for name in ("unknown", "outside_scope", "identity_unavailable",
+                          "unverified_parents") if pid in getattr(snapshot, name, ())), "none")
+    clock = getattr(snapshot, "topology_clock", None)
+    scope = getattr(snapshot, "topology_scope", None)
+    scope_ok = bool(clock) and scope == {"boot_id": clock.get("boot_id"), "pidns_inode": clock.get("pidns_inode")}
+    if predicate == "row-age-or-link" and isinstance(row, dict):
+        tick = row.get("start_ticks")
+        if not isinstance(tick, str) or not tick.isascii() or not tick.isdigit():
+            predicate = "tick-unavailable"
+        elif int(tick) >= state["oldest"]:
+            predicate = "same-or-newer"
+        elif row["parent_pid"] in state["owned"]:
+            predicate = "owned-parent"
+        else:
+            predicate = "private-group-or-session"
+    elif predicate == "row-or-owned":
+        predicate = "owned" if pid in state.get("owned", ()) else "no-topology"
+    first = next(iter(unknown), None)
+    summary = (stage, predicate, classification, _r17_reason(unknown.get(first)),
+               _r17_reason(unknown.get(pid)), "clock-scope-match" if scope_ok else "clock-scope-missing-or-different",
+               "unknown-with-topology" if first in getattr(snapshot, "topology", {}) else "no-unknown-topology")
+    _R17_OBSERVATIONS.setdefault((stage, bool(unknown)), summary)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _r17_observe_coverage():
+    from astrid.core.execution import process_group as pg, platform_helpers as ph
+    original_tree, original_global = pg._tree_census_complete, pg._census_complete
+    cases = {207: "unavailable", 212: "scope-clock-or-anchor", 215: "birth-clock-mismatch",
+             223: "row-or-owned", 228: "malformed-topology", 233: "row-age-or-link",
+             240: "live-mismatch", 245: "exit-mismatch"}
+    def observe(frame, event, result):
+        if event != "return" or result is not False:
+            return
+        if frame.f_code is ph._scoped_linux_rows_excludable.__code__:
+            state = frame.f_locals
+            _r17_capture("launch", state["snapshot"], cases.get(frame.f_lineno, "other-refusal"), state)
+        elif frame.f_code is original_tree.__code__ and frame.f_lineno in (316, 320):
+            _r17_capture("tree", frame.f_locals["snapshot"], "custody" if frame.f_lineno == 316 else "root-binding", {})
+        elif frame.f_code is ph._scoped_linux_census_complete.__code__ and frame.f_lineno in (190, 196):
+            _r17_capture("tree", frame.f_locals["snapshot"], "unavailable-or-unexplained", {})
+    def tree(process, snapshot):
+        if sys.getprofile() is not None:
+            return original_tree(process, snapshot)
+        sys.setprofile(observe)
+        try:
+            return original_tree(process, snapshot)
+        finally:
+            sys.setprofile(None)
+    def complete(snapshot):
+        result = original_global(snapshot)
+        caller = sys._getframe(1).f_code
+        if not result and caller.co_filename.endswith("/sdk/host_bootstrap.py"):
+            _r17_capture("host", snapshot, "global-completeness", {})
+        return result
+    pg._tree_census_complete, pg._census_complete = tree, complete
+    try:
+        yield
+    finally:
+        pg._tree_census_complete, pg._census_complete = original_tree, original_global
+
+
+def pytest_terminal_summary(terminalreporter):
+    for summary in _R17_OBSERVATIONS.values():
+        terminalreporter.write_line("R17-OBS " + " | ".join(summary))
+    if not _R17_OBSERVATIONS:
+        terminalreporter.write_line("R17-OBS no in-process coverage refusal observed")
