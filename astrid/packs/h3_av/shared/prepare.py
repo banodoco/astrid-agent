@@ -588,7 +588,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
     from .request_v2 import (
         FPS,
         continuation_prefix_conflict,
-        has_preserved_video_prefix,
+        _validate_output_prefix,
         prefix_video_geometry,
         effective_settings,
         json_times,
@@ -615,8 +615,11 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
         # The sort is stable; each authored span (including overlap or gaps)
         # remains independently inspectable on the final delivery clock.
         prompt = sorted(segments, key=lambda row: row["interval"][0])
-    if "lead_in" in value.get("output", {}) and not has_preserved_video_prefix(value["media"], value.get("duration")):
-        raise PreparationError("output.lead_in is valid only for a continuation; generation output must declare size")
+    try:
+        _validate_output_prefix(value["media"], value.get("duration"),
+                                required=intent._pending_output_check or "lead_in" in value.get("output", {}))
+    except H3RequestError as exc:
+        raise PreparationError(str(exc)) from exc
     prefix_conflict = continuation_prefix_conflict(
         value["media"], prefix_video_geometry(value["media"], value.get("duration")), value.get("duration"))
     if prefix_conflict:
@@ -1824,14 +1827,20 @@ def _validate_frozen_source(request: H3Request, source: Mapping[str, Any], path:
     try:
         probe = subprocess.run(
             [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
-             "stream=width,height", "-of", "csv=p=0:s=x", str(path)],
+             "stream=width,height", "-of", "json", str(path)],
             check=True, capture_output=True, text=True, timeout=30,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
+        # CSV includes an extra field separator when a stream carries side
+        # data such as an ICC profile. Compare the named geometry fields only.
+        stream, = json.loads(probe.stdout)["streams"]
+        width, height = stream["width"], stream["height"]
+        if type(width) is not int or type(height) is not int:
+            raise ValueError("invalid video dimensions")
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as exc:
         raise PreparationError("cannot probe prepared source geometry") from exc
-    if probe.stdout.strip() != f"{canvas[0]}x{canvas[1]}":
+    if (width, height) != canvas:
         raise PreparationError(
-            f"prepared source video dimensions {probe.stdout.strip() or 'unknown'} "
+            f"prepared source video dimensions {width}x{height} "
             f"do not match requested {canvas[0]}x{canvas[1]}"
         )
     if not isinstance(record.get("decoded_av"), Mapping):
@@ -1850,6 +1859,7 @@ def prepare_request(
     out_dir: str | Path | None = None,
     frozen_source: Mapping[str, Any] | None = None,
     provider_inputs: Any = None,
+    _output_check_only: bool = False,
 ) -> dict[str, Any]:
     """Create a deterministic preparation manifest without touching a runtime."""
 
@@ -1941,8 +1951,14 @@ def prepare_request(
                     for item in request.value["media"]
                 ) == 1,
             )
+            from .request_v2 import _validate_output_prefix
+            _validate_output_prefix(request.value["media"], request.value.get("duration"),
+                                    required=original_request._pending_output_check
+                                    or "lead_in" in request.value.get("output", {}))
         except H3RequestError as exc:
             raise PreparationError(str(exc)) from exc
+        if _output_check_only:
+            return {}
         resolved_original = request
         insert_context = _admit_insert_placement(resolved_original)
     if out_dir is not None:
