@@ -28,7 +28,8 @@ CASES = json.loads((Path(__file__).parent / "fixtures/spec_min.json").read_text(
 
 # Generated with the original normalizers read with git show from Agent base
 # 1784da3e903cbe2943039e0c2c9f95cab9827e7d, before adding the canonical view.
-# V2 pins follow the normalized generation defaults introduced by 2c58a6b21.
+# The two non-extension V2 pins now follow the removal of the
+# continuation:false field.
 LEGACY_DIGESTS = {
     "source_free_generate": (
         "de3ab4d9992d03c5b5005fa6134810f878a8f2e9d259d08d6e8e0f08f9bb4b12",

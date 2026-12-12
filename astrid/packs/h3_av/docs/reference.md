@@ -21,16 +21,19 @@ compile; accepted sizes and CPU admission do not establish inference quality.
 The v2 schema describes possible prefix shapes; it does not by itself grant
 continuation eligibility. Structurally, a request with exactly one timeline
 item that can be a timeline video may declare `output.lead_in` without
-`output.size`, and every other shape must declare `output.size` and must not
-declare `lead_in`. Resolved eligibility is stricter and depends on resolved
-placement and duration: the single timeline video must sit at frame zero,
-span less than the full duration (leaving a nonempty generated suffix), and
-carry no generated video edit inside the prefix. A full-span or shifted
-single timeline video therefore passes the structural shape yet fails
-normalization when it relies on `lead_in` or omits `size`. When inspection is
-deferred, normalization admits the unresolved shape provisionally and the
-resolved-media recheck in preparation refuses it if inspection resolves to a
-non-video modality or a full-span range. The runtime prefix check in
+`output.size`, and every other shape that declares an `output` object must
+declare `output.size` in it and must not declare `lead_in`; omitting `output`
+entirely passes with the default size. Resolved eligibility is stricter and
+depends on resolved placement and duration: the single timeline video must
+sit at frame zero, span less than the full duration (leaving a nonempty
+generated suffix), and carry no generated video edit inside the prefix. A
+full-span or shifted single timeline video therefore passes the structural
+shape yet fails normalization when it relies on `lead_in` or declares an
+`output` object without `size`. When inspection is deferred, normalization
+admits the unresolved shape provisionally and, once the ID-2 admission
+change (`_pending_output_check`) is merged, the resolved-media recheck in
+preparation refuses it if inspection resolves to a non-video modality or a
+full-span range. The runtime prefix check in
 normalization and preparation stays authoritative; do not treat schema
 success alone as eligibility. The retired top-level `continuation` flag and
 `output.clip_lead_in` are refused by both the schema and normalization.
