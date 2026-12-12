@@ -1005,6 +1005,8 @@ def test_valid_one_lease_callbacks_are_preserved(machines):
 # Plan 32 R18-5. A transport process survives its controller. Every replay
 # obtains a fresh host journal handle, even when running in another thread.
 class _DurableCall(_Call):
+    process_id = 7913
+
     def submit(self, job, *, cancelled):
         self.job = job
         return super().submit(job, cancelled=cancelled)
@@ -1023,7 +1025,8 @@ class _DurableCall(_Call):
             "task_id": self.job.task_id, "attempt_id": self.job.attempt_id, "fence": self.job.attempt.fence,
             "outputs": [{"path": media.name, "content_hash": "sha256:" + sha256_file(media), "bytes": 7}],
         }))
-        return {"manifest_sha256": sha256_file(manifest), "files": {p.name: str(p) for p in (media, manifest)}}
+        return {"manifest_sha256": sha256_file(manifest), "files": {p.name: str(p) for p in (media, manifest)},
+                "process_id": self.process_id, "returncode": 0}
 
 
 @pytest.fixture
@@ -1115,6 +1118,99 @@ def test_restart_two_retries_one_submission_and_publication(durable_call, lost, 
     with pytest.raises(ResultManifestError):
         c.run()
     assert publications == [c.output]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("process_id", None), ("process_id", True), ("process_id", 0), ("process_id", -1),
+    ("process_id", "7913"), ("process_id", 7.5), ("returncode", None), ("returncode", False),
+    ("returncode", 0.0), ("returncode", 1), ("id", "other-call"),
+])
+def test_per_call_rejects_invalid_process_evidence_before_install(durable_call, monkeypatch, field, value):
+    c = durable_call
+    fetch = c.provider.fetch
+
+    def invalid(call_id, destination):
+        result = fetch(call_id, destination)
+        result["payload"] = {"process_id": 9888, "returncode": 0}
+        if value is None:
+            del result[field]
+        else:
+            result[field] = value
+        return result
+
+    monkeypatch.setattr(c.provider, "fetch", invalid)
+    with pytest.raises(MachineRunError, match="process|exit code|successful call"):
+        c.run()
+    assert not list(c.output.iterdir())
+    assert c.journal().publication(c.job.attempt, "call-1", c.output) is None
+
+
+def test_concurrent_fetch_cannot_replace_the_winning_process(durable_call, monkeypatch):
+    c = durable_call
+    fetch = c.provider.fetch
+    winner = {}
+
+    def late(call_id, destination):
+        result = fetch(call_id, destination)
+        # A retry publishes the same manifest with its own process evidence
+        # while this fetch is in flight.
+        monkeypatch.setattr(c.provider, "fetch", fetch)
+        c.provider.process_id = 8807
+        winner.update(c.run())
+        return result
+
+    monkeypatch.setattr(c.provider, "fetch", late)
+    with pytest.raises(MachineRunError, match="process evidence"):
+        c.run()
+    assert c.run() == winner
+    assert winner["process_id"] == 8807 and winner["returncode"] == 0
+    assert [event[0] for event in c.events].count("submit") == 1
+    assert c.events.count(("fetch", "call-1")) == 2
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_legacy_publication_cannot_acquire_new_process_evidence(durable_call, committed):
+    from astrid.core.foundation.hash import canonical_json_digest
+
+    c = durable_call
+    result = c.run()
+    attempt = c.job.attempt
+    # Recreate the prior schema and receipt after an install, either side
+    # of the commit. Reopening must preserve the intent and any old receipt.
+    old_receipt = canonical_json_digest([
+        attempt.idempotency_key, "call-1", str(c.output), result["manifest_sha256"],
+    ]) if committed else None
+    with c.journal()._transaction(attempt) as db:
+        db.execute("DROP TABLE publication_evidence")
+        db.execute("UPDATE attempts SET receipt=?", (old_receipt,))
+    with pytest.raises(MachineRunError, match="lacks reserved process evidence"):
+        c.run()
+    with c.journal()._transaction(attempt) as db:
+        assert db.execute("SELECT receipt FROM attempts").fetchone()[0] == old_receipt
+        assert db.execute("SELECT count(*) FROM publication_evidence").fetchone()[0] == 0
+    assert [event[0] for event in c.events].count("submit") == 1
+    assert c.events.count(("fetch", "call-1")) == 1
+
+
+def test_recovery_rechecks_process_binding_even_before_first_commit(durable_call, monkeypatch):
+    from astrid.core.execution.machine_attempts import SQLiteMachineAttemptJournal
+
+    c = durable_call
+
+    def interrupt(*args):
+        raise RuntimeError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SQLiteMachineAttemptJournal, "commit_publication", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            c.run()
+    with c.journal()._transaction(c.job.attempt) as db:
+        db.execute("UPDATE publication_evidence SET process_id=process_id+1")
+    with pytest.raises(MachineRunError, match="process evidence conflicts"):
+        c.run()
+    with c.journal()._transaction(c.job.attempt) as db:
+        assert db.execute("SELECT receipt FROM attempts").fetchone()[0] is None
+    assert c.events.count(("fetch", "call-1")) == 1
 
 
 def test_conflicting_owner_fence_and_approval_never_reach_provider(durable_call):
@@ -1257,6 +1353,16 @@ def test_retained_cleanup_failure_keeps_original_error_and_reports_both(tmp_path
     assert facts[0]["release_failed"] and facts[0]["release_error"] is cleanup
 
 
+def _check_host_process(result, terminal, attempt_id, fence):
+    from astrid.core.execution.generic_host import _completed_process_evidence
+
+    evidence = _completed_process_evidence(
+        capability_id="vibecomfy.run", attempt_id=attempt_id, fence=fence, result=result, payload={})
+    assert evidence["process_id"] == terminal["machine"]["process_id"] == _DurableCall.process_id
+    assert evidence["returncode"] == 0
+    assert result.payload == {}
+
+
 def test_host_binds_admitted_job_to_owner_and_replays_without_second_lookup(durable_call, monkeypatch):
     import json
 
@@ -1290,10 +1396,11 @@ def test_host_binds_admitted_job_to_owner_and_replays_without_second_lookup(dura
 
     def execute():
         terminal = {"machine_input_baseline": baseline}
-        generic_host.GenericPackHost._run_machine_job_in_scope(
+        result = generic_host.GenericPackHost._run_machine_job_in_scope(
             host, SimpleNamespace(id="vibecomfy.run"), task, c.job.policy, (c.owner, c.entry),
             inputs, root=root, output_root=c.output, cancelled=lambda: False, cancel_signal=None,
             task_id="t", attempt_id="a", fence=7, terminal=terminal)
+        _check_host_process(result, terminal, "a", 7)
         assert "machine_finalizer" not in terminal
         return terminal["machine"]
 
@@ -1398,10 +1505,11 @@ def paid_job(durable_call, machines, tmp_path, monkeypatch):
         inputs = build_commitment._prepare_build_execution(
             build, {**execution, **{k: str(path) for k, path in files.items()}})
         terminal = {"machine_input_baseline": ExecutionGuardPolicy().immutable_input_baseline(source)}
-        generic_host.GenericPackHost._run_machine_job_in_scope(
+        result = generic_host.GenericPackHost._run_machine_job_in_scope(
             SimpleNamespace(pack_roots=(pack,)), SimpleNamespace(id="vibecomfy.run"), task, policy,
             (c.owner, selected), inputs, root=root, output_root=c.output, cancelled=lambda: False,
             cancel_signal=None, task_id=task_id, attempt_id=attempt_id, fence=fence, terminal=terminal)
+        _check_host_process(result, terminal, attempt_id, fence)
         return terminal["machine"]
 
     return SimpleNamespace(execute=execute, policy=policy, task=task, metadata=metadata, proposal=proposal,
@@ -1426,6 +1534,25 @@ def test_paid_call_replays_only_the_authorized_attempt(paid_job):
     assert admission["paid"] is True
     assert admission["approval_sha256"] == p.provider.job.attempt.approval_sha256
     assert "approval_ref" not in admission and "account_id" not in admission
+
+
+def test_paid_recovery_after_install_uses_reserved_process_evidence(paid_job, monkeypatch):
+    from astrid.core.execution.machine_attempts import SQLiteMachineAttemptJournal
+
+    def interrupted(*args):
+        raise RuntimeError("lost after installation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SQLiteMachineAttemptJournal, "commit_publication", interrupted)
+        with pytest.raises(RuntimeError, match="lost after installation"):
+            paid_job.execute()
+    paid_job.provider.process_id = 9999
+    receipt = paid_job.execute()
+    assert receipt["process_id"] == 7913
+    assert paid_job.execute() == receipt
+    assert len(paid_job.transfers) == 1
+    operations = [event[0] for event in paid_job.events]
+    assert operations.count("submit") == operations.count("poll") == operations.count("fetch") == 1
 
 
 def test_paid_call_recovers_when_host_loses_the_acknowledgement(paid_job, monkeypatch):
