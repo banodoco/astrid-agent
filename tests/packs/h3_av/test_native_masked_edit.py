@@ -910,19 +910,23 @@ def test_silent_character_swap_source_delivers_implicit_and_explicit_audio(tmp_p
 def test_v2_continuation_composes_shorter_source_and_generated_suffix(tmp_path):
     from astrid.packs.h3_av.shared.compose import compose_candidate
     from astrid.packs.h3_av.shared.prepare import prepare_request
+    from astrid.packs.h3_av.shared.take import is_continuation
     from tests.packs.h3_av.test_native_v2_contract import _av
 
     source, generated = tmp_path / "source.mkv", tmp_path / "generated.mkv"
     # Plan 59 c518417a10 requires at least 39 continuation source frames.
     _av(source, frames=42, color="blue", frequency=440)
-    request = normalize_request({"version": 2, "prompt": "Continue", "duration": 2, "continuation": True,
+    request = normalize_request({"version": 2, "prompt": "Continue", "duration": 2,
         "media": [{"asset": "source", "role": "timeline", "modality": "video", "at": {"frame": 0}, "range": [0, 1.75]}]})
     preparation = prepare_request(request, asset_map={"source": str(source)})
-    assert preparation["request"]["continuation"] is True
+    assert "continuation" not in preparation["request"]
+    assert is_continuation(preparation["request"])
     assert preparation["mask_schedule"]["audio"]["protected_intervals"] == [[0.0, 1.75]]
     assert preparation["mask_schedule"]["audio"]["generated_intervals"] == [[1.75, 2.0]]
     manifest = compile_preparation(preparation, out_dir=tmp_path / "compiled")
-    _av(generated, frames=manifest["continuation_timing"]["expected_graph_output_frames"], color="red", frequency=880)
+    timing = manifest["continuation_timing"]
+    assert (timing["source_frames"], timing["requested_new_frames"]) == (42, 6)
+    _av(generated, frames=timing["expected_graph_output_frames"], color="red", frequency=880)
     result = compose_candidate(preparation=preparation, generated=generated, source=source, out_dir=tmp_path / "composed")
     assert result["coverage"]["candidate"]["video"]["frames"] == 48
     assert [segment["source"] for segment in result["composition"]["audio_segments"]] == ["source", "generated"]

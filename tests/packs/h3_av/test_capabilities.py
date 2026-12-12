@@ -458,17 +458,51 @@ def test_conditioning_duration_limits_and_one_sample_past(monkeypatch):
     assert str(exc.value), total["source_ref"]
 
 
+@pytest.mark.parametrize("shape", ["empty", "reference", "prefix"])
+@pytest.mark.parametrize("size", [(1024, 576), (1056, 576), (512, 288)])
+def test_prepared_output_size(tmp_path, shape, size):
+    import subprocess
+
+    from PIL import Image
+
+    from astrid.packs.h3_av.shared.prepare import prepare_request
+    from astrid.packs.h3_av.shared.request_v2 import has_preserved_video_prefix
+
+    request = _request()
+    if shape == "empty":
+        request["media"] = []
+    elif shape == "reference":
+        Image.new("RGB", (64, 32), "red").save(tmp_path / "image.png")
+    else:
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=64x32:r=24",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+            "-t", "2", "-c:v", "ffv1", "-c:a", "pcm_s16le", str(tmp_path / "prefix.mkv"),
+        ], check=True, capture_output=True)
+        request["media"] = [{"asset": "prefix.mkv", "role": "timeline", "modality": "video",
+                             "at": {"frame": 0}, "range": [0, 2]}]
+
+    request["output"] = {"size": list(size)}
+    normalized = normalize_request(request)
+    assert has_preserved_video_prefix(normalized.value["media"], request["duration"]) == (shape == "prefix")
+    files = {item["asset"]: str(tmp_path / item["asset"]) for item in request["media"]}
+    prepared = prepare_request(normalized, asset_map=files, out_dir=tmp_path / "prepared")
+    assert (prepared["media"]["width"], prepared["media"]["height"]) == size
+
+    if size == (1024, 576):
+        for width in (0, 16416, 1057):
+            request["output"] = {"size": [width, 576]}
+            with pytest.raises(H3RequestError) as exc:
+                normalize_request(request)
+            assert str(exc.value) == "output.size width and height must each be 32–16384 inclusive and divisible by 32"
+
+
 def test_continuation_canvas_and_timeline_image_frame_limits():
     from astrid.packs.h3_av.shared.request_v2 import timeline_image_limit_error
 
     canvas = LIMITS["place"]["limits"]["continuation_canvas"]
-    request = _request()
-    request.update(continuation=True, output={"size": canvas["value"]})
-    assert normalize_request(request), canvas["source_ref"]
-    request["output"] = {"size": [canvas["value"][0] + 32, canvas["value"][1]]}
-    with pytest.raises(H3RequestError, match="continuation_canvas") as exc:
-        normalize_request(request)
-    assert str(exc.value), canvas["source_ref"]
+    assert canvas["value"] == [1024, 576], canvas["source_ref"]
+    assert normalize_request(_request()).value["canvas"] == {"width": 1024, "height": 576}
 
     row = LIMITS["place"]["limits"]["timeline_image_frame"]
     request = _request()
