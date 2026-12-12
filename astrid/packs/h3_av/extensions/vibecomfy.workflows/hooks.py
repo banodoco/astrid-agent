@@ -234,8 +234,6 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
     facts = _shared("engine_facts").facts()
     stages, request_module = _shared("stages"), _shared("request")
 
-    work = _state_dir(out)
-    work.mkdir(parents=True, exist_ok=True)
     if _given(inputs, files, "request"):
         document = request_module.load_request_document(_path(inputs, files, "request"))
         asset_map = _file_map(inputs, files)
@@ -253,6 +251,18 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
             raise ValueError(f"invalid H3 prepared-source handoff: {exc}") from exc
         if not isinstance(frozen_source, dict):
             raise ValueError("H3 prepared-source handoff must be an object")
+    options = {"provider_inputs": _shared("contributions").host_provider_inputs(facts)}
+    if frozen_source is not None:
+        options["frozen_source"] = frozen_source
+    if publish_source is not None:
+        options["publish_source"] = publish_source
+    # With no supplied directory _state_dir itself allocates temporary
+    # storage. Otherwise compile_stages gates the first materialization.
+    if not out and request._pending_output_check:
+        _shared("prepare").prepare_request(request, asset_map=asset_map, frozen_source=frozen_source,
+                                           _output_check_only=True)
+    work = _state_dir(out)
+    paths, preparation, compilation = stages.compile_stages(request, asset_map, work / "plan", **options)
     run_logs = facts.run_logs
     for name, relative in {
         "h3.preparation": "preparation.json",
@@ -262,12 +272,6 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
         "h3.verification": "verify.json",
     }.items():
         run_logs.declare(work.parent, run_logs.LogDecl(name, "run", str(Path("h3") / relative)))
-    options = {"provider_inputs": _shared("contributions").host_provider_inputs(facts)}
-    if frozen_source is not None:
-        options["frozen_source"] = frozen_source
-    if publish_source is not None:
-        options["publish_source"] = publish_source
-    paths, preparation, compilation = stages.compile_stages(request, asset_map, work / "plan", **options)
     if local_native_bindings is not None:
         _seal_local_compilation(compilation, preparation, local_native_bindings, facts)
     # Compile scratch can be moved or discarded after build. Retain the exact

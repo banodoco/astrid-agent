@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping
 
@@ -46,6 +46,14 @@ class H3RequestError(ValueError):
 class H3Request:
     value: dict[str, Any]
     digest: str
+
+    # Authored output intent can be elided by normalization. Keep the pending
+    # check off the wire and out of equality, repr and dataclass serialization.
+    _pending_output_check: InitVar[bool] = False
+
+    def __post_init__(self, _pending_output_check: bool) -> None:
+        if _pending_output_check:
+            object.__setattr__(self, "_pending_output_check", True)
 
     @property
     def canonical(self) -> H3Spec:

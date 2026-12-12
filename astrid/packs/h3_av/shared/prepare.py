@@ -588,7 +588,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
     from .request_v2 import (
         FPS,
         continuation_prefix_conflict,
-        has_preserved_video_prefix,
+        _validate_output_prefix,
         prefix_video_geometry,
         effective_settings,
         json_times,
@@ -615,8 +615,11 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
         # The sort is stable; each authored span (including overlap or gaps)
         # remains independently inspectable on the final delivery clock.
         prompt = sorted(segments, key=lambda row: row["interval"][0])
-    if "lead_in" in value.get("output", {}) and not has_preserved_video_prefix(value["media"], value.get("duration")):
-        raise PreparationError("output.lead_in is valid only for a continuation; generation output must declare size")
+    try:
+        _validate_output_prefix(value["media"], value.get("duration"),
+                                required=intent._pending_output_check or "lead_in" in value.get("output", {}))
+    except H3RequestError as exc:
+        raise PreparationError(str(exc)) from exc
     prefix_conflict = continuation_prefix_conflict(
         value["media"], prefix_video_geometry(value["media"], value.get("duration")), value.get("duration"))
     if prefix_conflict:
@@ -1856,6 +1859,7 @@ def prepare_request(
     out_dir: str | Path | None = None,
     frozen_source: Mapping[str, Any] | None = None,
     provider_inputs: Any = None,
+    _output_check_only: bool = False,
 ) -> dict[str, Any]:
     """Create a deterministic preparation manifest without touching a runtime."""
 
@@ -1947,8 +1951,14 @@ def prepare_request(
                     for item in request.value["media"]
                 ) == 1,
             )
+            from .request_v2 import _validate_output_prefix
+            _validate_output_prefix(request.value["media"], request.value.get("duration"),
+                                    required=original_request._pending_output_check
+                                    or "lead_in" in request.value.get("output", {}))
         except H3RequestError as exc:
             raise PreparationError(str(exc)) from exc
+        if _output_check_only:
+            return {}
         resolved_original = request
         insert_context = _admit_insert_placement(resolved_original)
     if out_dir is not None:
