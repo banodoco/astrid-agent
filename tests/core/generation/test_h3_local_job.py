@@ -38,6 +38,7 @@ def test_job_runs_h3_build_and_after_outputs_once_each(tmp_path, monkeypatch, pr
     action = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
     source = _video(tmp_path / "source.mp4", 3)
     request = json.loads(REQUEST.read_text())
+    del request["continuation"]
     request["media"][0]["asset"]["id"] = "source"
     source_id = "source"
     request_path = tmp_path / "controller-request.json"
