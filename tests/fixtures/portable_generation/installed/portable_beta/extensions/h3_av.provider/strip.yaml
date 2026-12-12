@@ -1,0 +1,24 @@
+api: 1
+summary: A separately authored preprocessing action reference with no graph lowering.
+example: Make a gradient strip image, then bind the image as an ordinary H3 reference.
+version: 1.1.0
+effects: none
+sockets: []
+nodes: []
+ports: {}
+parameters_schema: {type: object, additionalProperties: false}
+clocks: {}
+footprint:
+  writes: []
+  requirements: [portable_beta.make_strip.image]
+  refuses: []
+  cost: 0
+dependencies: []
+capabilities: {}
+actions: [portable_beta.make_strip]
+intent:
+  line: Make a gradient strip reference before requesting H3 generation.
+  choose_when: A normal reference image should carry the gradient strip.
+  gives_up: Does not patch conditioning, models or samplers.
+templates: [portable_beta.strip-reference]
+skill_section: docs/portable_beta.md#strip
