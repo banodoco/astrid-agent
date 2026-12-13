@@ -88,20 +88,12 @@ def _number(value: object) -> float | None:
     return value if value >= 0 else None
 
 
-_COMPLETED_KEYS = (
-    "completed_units",
-    "completed",
-    "done",
-    "current",
-    "rendered",
-    "frames_rendered",
-    "rendered_frames",
-    "completed_frames",
-    "frames_completed",
-    "current_frame",
-)
-_TOTAL_KEYS = ("total_units", "total", "total_frames")
-_PERCENT_KEYS = ("percent", "percentage")
+# The only two progress shapes: the Runtime's ``progress.current`` /
+# ``progress.total`` / ``progress.percent`` and this module's observation
+# ``completed_units`` / ``total_units`` / ``progress_percent``.
+_COMPLETED_KEYS = ("completed_units", "current")
+_TOTAL_KEYS = ("total_units", "total")
+_PERCENT_KEYS = ("progress_percent", "percent")
 
 
 def _first_number(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> float | None:
@@ -123,9 +115,9 @@ def _completed_total_percent(
 
     Observations carry ``completed_units``/``total_units``/``progress_percent``;
     raw Runtime statuses carry them nested under ``progress`` (or
-    ``result.progress``) as ``current``/``total``/``percent`` and frame-named
-    variants.  Accept either shape so the follow formatters show the frames
-    the Runtime already reported, without reading any on-disk attempt files.
+    ``result.progress``) as ``current``/``total``/``percent``.  Accept only
+    those two shapes so the follow formatters show the frames the Runtime
+    already reported, without reading any on-disk attempt files.
     """
     merged: dict[str, Any] = {}
     result = source.get("result")
@@ -139,7 +131,7 @@ def _completed_total_percent(
     merged.update(source)
     completed = _first_number(merged, _COMPLETED_KEYS)
     total = _first_number(merged, _TOTAL_KEYS)
-    explicit_percent = _first_number(merged, ("progress_percent", *_PERCENT_KEYS))
+    explicit_percent = _first_number(merged, _PERCENT_KEYS)
     if explicit_percent is not None:
         percent: float | None = min(100.0, explicit_percent)
     elif completed is not None and total is not None and total > 0 and completed <= total:
