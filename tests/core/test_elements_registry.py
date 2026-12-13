@@ -590,3 +590,57 @@ def test_lookup_default_registry_omits_default_root_keyword(monkeypatch, retry, 
     assert calls == [expected_call]
     expected_root = project_root.resolve() if explicit_root else Path(element_registry.REPO_ROOT).resolve()
     assert published_keys == ([(str(expected_root), False, ())] if retry else [])
+
+
+def test_element_registry_kind_catalog_is_isolated_from_global(tmp_path):
+    """A plain registry cannot mutate the catalog of a published snapshot (#1588)."""
+    from copy import deepcopy
+
+    from astrid.core.element.registry import (
+        ElementRegistry,
+        ElementSource,
+        _element_kind_registry_for_packs,
+        load_source_elements,
+    )
+    from astrid.core.pack import ELEMENT_KIND_REGISTRY
+    from astrid.core.pack.registry import ElementKindDescriptor
+
+    probe = "isolation_probe"
+    saved_global = deepcopy(ELEMENT_KIND_REGISTRY.__dict__)
+    try:
+        # Discovery with no declared kinds must not hand out the global catalog.
+        discovered_kinds = _element_kind_registry_for_packs(())
+        published = ElementRegistry()
+        plain = ElementRegistry()
+        plain.element_kind_registry.register(ElementKindDescriptor(id=probe))
+
+        assert probe not in ELEMENT_KIND_REGISTRY.canonical_kinds()
+        assert probe not in discovered_kinds.canonical_kinds()
+        assert probe not in published.element_kind_registry.canonical_kinds()
+        assert probe not in ElementRegistry().element_kind_registry.canonical_kinds()
+
+        # Source loading with no explicit registry must not pick up the probe kind.
+        kind_root = tmp_path / probe / "probe-element"
+        kind_root.mkdir(parents=True)
+        (kind_root / "component.tsx").write_text(
+            "export default function Element() { return null; }\n", encoding="utf-8"
+        )
+        (kind_root / "element.yaml").write_text(
+            json.dumps(
+                {
+                    "id": "probe-element",
+                    "kind": probe,
+                    "metadata": {"label": "probe"},
+                    "schema": {"type": "object"},
+                    "defaults": {"enabled": True},
+                    "dependencies": {"js_packages": [], "python_requirements": []},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        source = ElementSource(name="probe", root=tmp_path, priority=10, editable=False)
+        assert load_source_elements(source) == ()
+    finally:
+        ELEMENT_KIND_REGISTRY.__dict__.clear()
+        ELEMENT_KIND_REGISTRY.__dict__.update(saved_global)
