@@ -30,7 +30,7 @@ def test_generic_host_process_preflights_and_reports_readiness(tmp_path: Path) -
             "-m",
             "astrid.core.execution.generic_host",
             "--pack-root",
-            str(ROOT / "astrid" / "packs" / "editorial"),
+            str(ROOT / "astrid" / "packs" / "generation"),
             "--ready-file",
             str(ready_file),
             "--support-root",
