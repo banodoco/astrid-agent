@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
 import shlex
 import uuid
@@ -153,15 +154,17 @@ class _OutboxChanged(TimelineEditError):
 class FlightOwnedByAnotherActor(TimelineEditError):
     """Another actor's in-flight request, refused for resend or discard without explicit adoption.
 
-    Typed fields: ``owner`` (the actor stamped on the flight), ``actor`` (the
-    actor that was refused), ``key`` (the flight's idempotency key) and
-    ``adopt`` (the explicit route that takes the flight over).
+    Typed fields: ``owner`` (the actor stamped on the record), ``actor`` (the
+    actor that was refused), ``key`` (the flight's idempotency key, None for a
+    queued command set), ``adopt`` (the explicit route that takes it over),
+    ``session`` and ``pid`` (the owning process's session id and pid).
     """
 
     code = "flight_owned_by_another_actor"
 
-    def __init__(self, *, owner, actor, key, adopt):
+    def __init__(self, *, owner, actor, key, adopt, session=None, pid=None):
         self.owner, self.actor, self.key, self.adopt = owner, actor, key, adopt
+        self.session, self.pid = session, pid
         super().__init__(
             f"the in-flight request {key!r} belongs to actor {owner!r}, not {actor!r}; it was neither "
             f"resent nor discarded. To take it over deliberately, adopt it: {adopt}")
@@ -180,24 +183,115 @@ def _current_actor():
     return f"{actor['kind']}:{actor['id']}"
 
 
-def _claim_flight(state, *, adopt=False, route=_ADOPT_FLUSH):
-    """Refuse another actor's stamped flight; with ``adopt`` restamp it to this actor.
+_SESSION_ID = None
 
-    A flight without an actor stamp (written before stamping existed) keeps
-    its historical behaviour. Returns True when the flight was restamped and
-    the caller must persist the state.
+
+def _session_id():
+    """A fresh id per process: the part of the stamp that tells two agents sharing one actor apart."""
+    global _SESSION_ID
+    if _SESSION_ID is None:
+        _SESSION_ID = uuid.uuid4().hex
+    return _SESSION_ID
+
+
+def _boot_id():
+    """The host boot id where /proc exposes it (Linux); None elsewhere."""
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return None
+
+
+def _start_ticks(pid):
+    """Process start time in clock ticks since boot (/proc, Linux); None when unreadable."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    try:
+        return int(stat[stat.rindex(")") + 2:].split()[19])
+    except (ValueError, IndexError):
+        return None
+
+
+def _owner_stamp(actor):
+    """The stamp on a new flight or queued command set: actor, process session id and liveness key."""
+    return {"actor": actor, "session": _session_id(),
+            "process": {"pid": os.getpid(), "boot_id": _boot_id(), "started": _start_ticks(os.getpid())}}
+
+
+def _process_alive(process):
+    """Whether a liveness key's process is still running on the boot that wrote it.
+
+    A differing boot id means a reboot; a reused pid has another start time.
     """
-    flight = state.get("flight")
-    if not isinstance(flight, dict) or "actor" not in flight:
+    if not isinstance(process, dict) or type(process.get("pid")) is not int:
+        return False
+    pid, boot_id, started = process["pid"], process.get("boot_id"), process.get("started")
+    if boot_id and _boot_id() and boot_id != _boot_id():
+        return False
+    running = _start_ticks(pid)
+    if running is not None:
+        return started is None or running == started
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:  # the process exists but belongs to another user
+        pass
+    return True
+
+
+def _live_foreign_session(stamp):
+    """True when a stamp names another process of the same actor that is still alive."""
+    session = stamp.get("session")
+    if not isinstance(session, str) or not session:
+        return False  # written before the session stamp existed
+    if session == _session_id() and (stamp.get("process") or {}).get("pid") == os.getpid():
+        return False
+    return _process_alive(stamp.get("process"))
+
+
+def _claim_owner(owner, *, key, adopt, route):
+    """Refuse another owner's stamped flight or queued commands; with ``adopt`` restamp them.
+
+    Another actor is refused whatever became of its process; the same actor in
+    another live process is refused too, since both share one actor string. A
+    record without an actor stamp, or whose process is gone (crash or reboot),
+    keeps its historical recovery. Returns True when the record was restamped
+    and the caller must persist the state.
+    """
+    if "actor" not in owner:
         return False
     actor = _current_actor()
-    if flight["actor"] == actor:
+    if owner["actor"] == actor and not _live_foreign_session(owner):
         return False
     if not adopt:
-        raise FlightOwnedByAnotherActor(owner=flight["actor"], actor=actor,
-                                        key=flight.get("key"), adopt=route)
-    flight["actor"] = actor
+        process = owner.get("process") if isinstance(owner.get("process"), dict) else {}
+        raise FlightOwnedByAnotherActor(owner=owner["actor"], actor=actor, key=key, adopt=route,
+                                        session=owner.get("session"), pid=process.get("pid"))
+    owner.update(_owner_stamp(actor))
     return True
+
+
+def _claim_flight(state, *, adopt=False, route=_ADOPT_FLUSH):
+    """Refuse another owner's stamped flight; with ``adopt`` restamp it to this process."""
+    flight = state.get("flight")
+    if not isinstance(flight, dict):
+        return False
+    return _claim_owner(flight, key=flight.get("key"), adopt=adopt, route=route)
+
+
+def _claim_pending(state, *, adopt=False, route=_ADOPT_FLUSH):
+    """Refuse another live owner's queued commands when no flight covers them yet.
+
+    Returns True when the queue was restamped (adopted) and the caller must
+    persist the state.
+    """
+    owner = state.get("pending_owner")
+    if not state.get("pending") or not isinstance(owner, dict):
+        return False
+    return _claim_owner(owner, key=None, adopt=adopt, route=route)
 
 
 class CommitOutcomeUnknown(TimelineEditError, WorkspaceClientError):
@@ -849,7 +943,7 @@ class TimelineSession:
             flight = {"kind": "assembly-admission",
                       "body": request_bytes(admission_body(prepared)).decode(),
                       "key": prepared["idempotency_key"], "fence": uuid.uuid4().hex,
-                      "actor": _current_actor()}
+                      **_owner_stamp(_current_actor())}
             with self.outbox.locked():
                 if self._state() != state:
                     raise TimelineEditError("outbox changed during assembly capture; nothing was admitted")
@@ -889,6 +983,7 @@ class TimelineSession:
             state['base'] = {'revision_id': batch['base_revision_id'],
                              'publication_id': batch['base_publication_id']}
             state['pending'], state['rationale'] = batch['commands'], batch['rationale']
+            state['pending_owner'] = _owner_stamp(_current_actor())
             self.outbox.write(state)
         return copy.deepcopy(batch['commands'])
 
@@ -1003,6 +1098,7 @@ class TimelineSession:
             with self.outbox.locked():
                 state = self._state()
                 _claim_flight(state)
+                _claim_pending(state)
                 if base is not None and state["base"] != _pin(base):
                     raise TimelineEditError("outbox no longer has the original sheet basis")
                 if any(call['op'] == 'producer.guard' for call in state['pending']):
@@ -1022,6 +1118,7 @@ class TimelineSession:
                         continue
                     raise TimelineEditError("outbox changed during capture; original intent was not queued")
                 state["pending"].extend(copy.deepcopy(commands))
+                state["pending_owner"] = _owner_stamp(_current_actor())
                 self.outbox.write(state)
                 return copy.deepcopy(commands)
 
@@ -1160,6 +1257,7 @@ class TimelineSession:
             if state["pending"] and state["pending"] != [command]:
                 raise TimelineEditError("flush pending intent before undo")
             state["pending"] = [command]
+            state["pending_owner"] = _owner_stamp(_current_actor())
             # Freeze v2 metadata with new intent. An existing flight, including
             # one persisted by an older caller, must keep its original body.
             if state["flight"] is None and "commit_options" not in state:
@@ -1194,6 +1292,7 @@ class TimelineSession:
             if state["pending"] and state["pending"] != [command]:
                 raise TimelineEditError("flush pending intent before restore")
             state["pending"] = [command]
+            state["pending_owner"] = _owner_stamp(_current_actor())
             self.outbox.write(state)
         return self.flush(idempotency_key=idempotency_key, dry_run=dry_run, via=via)
 
@@ -1390,6 +1489,7 @@ class TimelineSession:
                     state["next_logical_key"] = previous_logical_key
             state["base"] = _pin(base or state["base"])
             state["pending"] = copy.deepcopy(commands)
+            state["pending_owner"] = _owner_stamp(_current_actor())
             state["flight"] = None
             state.pop("conflict", None)
             state["commit_options"] = options
@@ -1437,6 +1537,8 @@ class TimelineSession:
             if flight is None:
                 if not state["pending"]:
                     raise TimelineEditError("no pending timeline commands")
+                if _claim_pending(state, adopt=adopt):
+                    self.outbox.write(state)
                 body = {"api_version": 1, "project_id": self.project_id, "timeline_id": self.timeline_id,
                         "base_revision_id": state["base"]["revision_id"],
                         "base_publication_id": state["base"]["publication_id"],
@@ -1456,7 +1558,7 @@ class TimelineSession:
                        else f"timeline-edit-{uuid.uuid4().hex}")
                 flight = {"path": self.path, "body": request_bytes(body).decode(), "key": key,
                           "count": len(state["pending"]), "fence": uuid.uuid4().hex,
-                          "explicit_key": logical_key is not None, "actor": _current_actor()}
+                          "explicit_key": logical_key is not None, **_owner_stamp(_current_actor())}
                 if state.get("pending_close") is not None:
                     flight["pending_id"] = state["pending_close"]
                     if state.get("pending_close_path") is not None:
