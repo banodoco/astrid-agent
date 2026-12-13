@@ -1955,9 +1955,10 @@ class GenerationFacade:
         job_dirs: list[Path] = []
         state = _WorkflowAdmissionState()
         try:
-            if "_admitted" not in kwargs and not kwargs["dry_run"]:
+            # Callers may omit dry_run/placement (older call shape); absent means live, default placement.
+            if "_admitted" not in kwargs and not kwargs.get("dry_run"):
                 kwargs["_admitted"] = _admit_generation_placement(
-                    kwargs["placement"], dry_run=kwargs["dry_run"], client=kwargs.get("client"),
+                    kwargs.get("placement"), dry_run=bool(kwargs.get("dry_run")), client=kwargs.get("client"),
                     project_root=kwargs.get("project_root"), extra_pack_roots=kwargs.get("extra_pack_roots", ()))
             if kwargs.get("model") is not None:
                 discovery = kwargs.get("_discovery")
@@ -1968,7 +1969,7 @@ class GenerationFacade:
                         row, kwargs.get("inputs") or {}, kwargs, job_dirs, state))
             else:
                 kwargs["_admission_state"] = state
-            if not kwargs["dry_run"] and kwargs["_admitted"].contribution is not None:
+            if not kwargs.get("dry_run") and kwargs["_admitted"].contribution is not None:
                 # The local preflight and the live call share placement, selected entry and engine.
                 kwargs["_preview"] = self._generate_on_target_impl(
                     _job_dirs=job_dirs, **{**kwargs, "dry_run": True})
