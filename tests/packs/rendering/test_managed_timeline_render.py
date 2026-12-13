@@ -1080,3 +1080,247 @@ def test_visual_media_fit_is_admitted(kind):
     config = {'tracks': [{'id': 'v', 'kind': 'visual', 'fit': 'cover'}],
               'clips': [{'id': 'good', 'track': 'v', 'clipType': kind, 'asset': 'a', 'fit': 'contain'}]}
     managed_timeline._validate_render_element_clip_types(snapshot, config)
+
+
+# --- Plan 136 SWN-7: verify the cut-and-mix fixture through a real render ---
+# The fixed SWN-2a request (V4) places one shared shot twice at 24 fps: u1
+# frames [0, 72), u2 frames [72, 144) cut to [72, 132). A loose score clip
+# spans [0, 144) throughout. V7 is excluded (bus gain is not implemented).
+# Recipe, content hashes and expected frames live in the receipt fixture.
+
+_SWN7_RECEIPT = Path(__file__).parent / "fixtures" / "swn7_v4_receipt.json"
+_SWN7_W, _SWN7_H, _SWN7_FPS = 160, 90, 24
+
+
+def _swn7_receipt() -> dict:
+    return json.loads(_SWN7_RECEIPT.read_text(encoding="utf-8"))
+
+
+def _swn7_ffmpeg(*args, inp: bytes | None = None) -> bytes:
+    import subprocess
+
+    return subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", *args], input=inp, check=True, capture_output=True
+    ).stdout
+
+
+def _swn7_media(tmp_path: Path, receipt: dict) -> dict[str, Path]:
+    """Generate the fixed request's media from the receipt recipe."""
+    recipe = receipt["recipe"]
+    width, height, fps = recipe["width"], recipe["height"], recipe["fps"]
+    raw_frames = b"".join(
+        bytes([recipe["ramp_luma_base"] + n]) * (width * height)
+        + bytes([128]) * (width * height // 2)
+        for n in range(recipe["ramp_frames"])
+    )
+    tags = ["-color_range", "pc", "-colorspace", "bt709",
+            "-color_primaries", "bt709", "-color_trc", "bt709"]
+    ramp = tmp_path / "ramp.mp4"
+    _swn7_ffmpeg(
+        "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{width}x{height}",
+        "-r", str(fps), *tags, "-i", "-", "-c:v", "libx264", "-crf", "0",
+        "-pix_fmt", "yuv420p", *tags, "-r", str(fps), str(ramp),
+        inp=raw_frames,
+    )
+    media = {"ramp": ramp}
+    for name in ("tone", "score"):
+        spec = recipe[name]
+        path = tmp_path / f"{name}.wav"
+        _swn7_ffmpeg(
+            "-f", "lavfi", "-i",
+            f"sine=frequency={spec['frequency_hz']}:sample_rate=48000:duration={spec['duration_s']}",
+            "-af", f"volume={spec['volume']}", "-c:a", "pcm_s16le", str(path),
+        )
+        media[name] = path
+    decoded = {
+        "ramp_raw_frames_sha256": hashlib.sha256(raw_frames).hexdigest(),
+        "ramp_decoded_gray_sha256": hashlib.sha256(_swn7_ffmpeg(
+            "-i", str(ramp), "-f", "rawvideo", "-pix_fmt", "gray", "-")).hexdigest(),
+        "tone_decoded_s16le_sha256": hashlib.sha256(_swn7_ffmpeg(
+            "-i", str(media["tone"]), "-f", "s16le", "-ac", "1", "-ar", "48000", "-")).hexdigest(),
+        "score_decoded_s16le_sha256": hashlib.sha256(_swn7_ffmpeg(
+            "-i", str(media["score"]), "-f", "s16le", "-ac", "1", "-ar", "48000", "-")).hexdigest(),
+    }
+    assert decoded == receipt["hashes"]["media"], decoded
+    return media
+
+
+def _swn7_document(media_ids: dict[str, str]) -> dict:
+    """The fixed SWN-2a request as a two-use document (V4, uncut)."""
+    import copy as _copy
+
+    from astrid.sdk.timeline.commit import _digest, _manifest
+    from tests.sdk.test_timeline_commit_provider_document import document_fixture
+
+    document = document_fixture()
+    internal = document["internal_timeline_revisions"][0]
+    payload = internal["payload"]
+    payload["output"] = {"fps": _SWN7_FPS, "resolution": f"{_SWN7_W}x{_SWN7_H}"}
+    payload["tracks"] = [
+        {"id": "picture", "kind": "visual"},
+        {"id": "audio", "kind": "audio", "volume": 0.2},
+    ]
+    payload["clips"] = [
+        {"id": "pic", "track": "picture", "asset": "ramp", "clipType": "media", "at": 0, "hold": 3},
+        {"id": "tone-a", "track": "audio", "asset": "tone-a", "clipType": "media", "at": 0, "hold": 3},
+    ]
+    payload["registry"]["assets"] = {
+        "ramp": {"media_id": media_ids["ramp"], "type": "video", "file": "ramp.mp4"},
+        "tone-a": {"media_id": media_ids["tone"], "type": "audio", "file": "tone.wav"},
+    }
+    internal["content_digest"] = _digest(payload)
+    parent = document["parent_revision"]["payload"]
+    parent["config"] = {
+        "output": {"fps": _SWN7_FPS, "resolution": f"{_SWN7_W}x{_SWN7_H}"},
+        "theme_overrides": {"visual": {"canvas": {"width": _SWN7_W, "height": _SWN7_H, "fps": _SWN7_FPS}}},
+        "tracks": [{"id": "picture", "kind": "visual"}, {"id": "score", "kind": "audio"}],
+        "clips": [{"id": "score", "clipType": "media", "track": "score",
+                   "at": 0, "hold": 6, "asset": "score-source"}],
+    }
+    parent["clips"] = _copy.deepcopy(parent["config"]["clips"])
+    parent["registry"] = {"assets": {
+        "score-source": {"media_id": media_ids["score"], "type": "audio", "file": "score.wav"}}}
+    for row, start_ms in zip(parent["occurrences"], (0, 3000)):
+        row["placement"]["start_ms"] = start_ms
+        row["duration_ms"] = 3000
+        row["source_offset"] = {"start": 0, "end": 3000}
+    document["parent_revision"]["content_digest"] = _digest(parent)
+    fixture_media = "sha256:" + "1" * 64
+    document["dependency_manifest"] = _manifest(
+        document["shot_revisions"], document["internal_timeline_revisions"],
+        [{"media_id": fixture_media, "content_digest": fixture_media}]
+        + [{"media_id": media_ids[name], "content_digest": media_ids[name]}
+           for name in ("ramp", "tone", "score")],
+        [],
+    )
+    return document
+
+
+def _swn7_project(document: dict):
+    from astrid.core.timeline.shot_composition_projection import (
+        project_runtime_parent_composition,
+    )
+
+    return project_runtime_parent_composition(
+        {**document["parent_revision"], "project_id": document["project_id"],
+         "timeline_id": document["timeline_id"]},
+        shot_revisions=document["shot_revisions"],
+        internal_timeline_revisions=document["internal_timeline_revisions"],
+    )
+
+
+def _swn7_timing_summary(config: dict) -> str:
+    summary = {
+        "tracks": [[track["id"], track["kind"]] for track in config["tracks"]],
+        "clips": sorted(
+            [clip["id"], clip["track"], clip.get("asset"), clip.get("at"),
+             clip.get("hold"), clip.get("from"), clip.get("to")]
+            for clip in config["clips"]
+        ),
+    }
+    return hashlib.sha256(
+        json.dumps(summary, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _swn7_clip(config: dict, clip_id: str) -> dict:
+    return next(clip for clip in config["clips"] if clip["id"] == clip_id)
+
+
+def test_swn7_v4_cut_and_mix_fixture_renders_expected_frames(tmp_path: Path) -> None:
+    import copy
+    import shutil
+    import subprocess
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg unavailable")
+
+    from astrid.core.timeline.duration import clip_end_frame, clip_start_frame
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.command import (
+        RenderCommandInputs,
+        build_render_command_from_inputs,
+    )
+    from astrid.sdk.timeline._command_state import present
+    from astrid.sdk.timeline.checkout import Checkout
+    from astrid.sdk.timeline.commit import bundle_from_document, document_from_bundle
+    from tests.editing_conformance.test_doc_patch_v2 import change, patch, submit
+    from tests.sdk.test_timeline_commit_provider import DetachedRealm
+
+    receipt = _swn7_receipt()
+    expected = receipt["expected"]
+    media = _swn7_media(tmp_path, receipt)
+    media_ids = {
+        name: "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+        for name, path in media.items()
+    }
+
+    # Commit the fixed request, then the V4 cut (occ-b 3000 -> 2500 ms).
+    document = _swn7_document(media_ids)
+    before = _swn7_project(document).config
+    realm = DetachedRealm(document)
+    result = submit(
+        realm,
+        patch(change(["occurrences", "occurrence_id:occ-b", "duration_ms"],
+                     present(3000), 2500)),
+        reads=[],
+    )
+    assert result["data"]["status"] == "accepted"
+    landed = realm.documents[realm.head["revision_id"]]
+
+    # Save through Checkout, reload, and publish the stored document. The
+    # cut last window is kept (Plan 136 SWN-3a); publish writes no window.
+    checkout = Checkout(copy.deepcopy(bundle_from_document(landed)))
+    assert checkout._sync_film_length() == []
+    saved = checkout.save(tmp_path / "draft.json", quiet=True)
+    reloaded = Checkout.load(saved)
+    windows = {row["occurrence_id"]: row["duration_ms"] for row in reloaded.bundle["placements"]}
+    assert windows == {"occ-a": 3000, "occ-b": 2500}
+    published = document_from_bundle(copy.deepcopy(reloaded.bundle))
+    landed_rows = {row["occurrence_id"]: row
+                   for row in published["parent_revision"]["payload"]["occurrences"]}
+    assert landed_rows["occ-b"]["duration_ms"] == 2500
+    assert landed_rows["occ-a"]["duration_ms"] == 3000
+
+    # Reloaded before rendering: timing vectors hold, the score and the
+    # first use are untouched by the cut.
+    projected = _swn7_project(published)
+    assert _swn7_timing_summary(projected.config) == receipt["hashes"]["projected_timing_sha256"]
+    placement = ("id", "track", "asset", "at", "hold", "from", "to")
+    for clip_id in ("score", "occ-a:pic", "occ-a:tone-a"):
+        assert {key: _swn7_clip(projected.config, clip_id).get(key) for key in placement} == {
+            key: _swn7_clip(before, clip_id).get(key) for key in placement}
+    u1_picture = _swn7_clip(projected.config, "occ-a:pic")
+    u2_picture = _swn7_clip(projected.config, "occ-b:pic")
+    u2_audio = _swn7_clip(projected.config, "occ-b:tone-a")
+    score = _swn7_clip(projected.config, "score")
+    assert (clip_start_frame(u1_picture, 24), clip_end_frame(u1_picture, 24)) == (0, 72)
+    assert (clip_start_frame(u2_picture, 24), clip_end_frame(u2_picture, 24)) == (72, 132)
+    assert (clip_start_frame(u2_audio, 24), clip_end_frame(u2_audio, 24)) == (72, 132)
+    assert (clip_start_frame(score, 24), clip_end_frame(score, 24)) == (0, 144)
+
+    # Render the reloaded projection through the ffmpeg backend and compare
+    # the decoded luma at the V4 boundary frames. Frame 132 is past the
+    # rendered picture (black): the output ends at frame 132 while the
+    # score clip above still covers [0, 144).
+    registry = copy.deepcopy(projected.registry)
+    for entry in registry["assets"].values():
+        entry["file"] = str(media[Path(entry["file"]).stem])
+    inputs = RenderCommandInputs(
+        tmp_path / "timeline.json", tmp_path / "assets.json", tmp_path / "out.mp4",
+        copy.deepcopy(projected.config), registry,
+    )
+    rendered = subprocess.run(
+        build_render_command_from_inputs(inputs), check=True, capture_output=True)
+    assert rendered.returncode == 0
+    decoded = _swn7_ffmpeg("-i", str(tmp_path / "out.mp4"),
+                           "-f", "rawvideo", "-pix_fmt", "gray", "-")
+    frame_size = _SWN7_W * _SWN7_H
+    frame_count = len(decoded) // frame_size
+    assert frame_count == expected["rendered_frame_count"] == 132
+    tolerance = expected["rendered_luma_tolerance"]
+    for frame, luma in expected["frames"].items():
+        if frame == "132":
+            assert luma == "black"
+        else:
+            observed = decoded[int(frame) * frame_size]
+            assert abs(observed - luma) <= tolerance, (frame, observed, luma)
