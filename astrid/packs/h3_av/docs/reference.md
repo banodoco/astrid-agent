@@ -14,8 +14,10 @@ Character Swap requires a video reference and a replacement image; additional
 references are accepted but untested. Its adapter is selected by
 `settings.adapter.id` as `character_swap_v1`.
 
-`output.size` dimensions are multiples of 32 from 32 through 16384. Continuation
-uses the default 1024×576. The documented CPU examples at 512×288 and 768×448
+`output.size` dimensions are multiples of 32 from 32 through 16384 (32–16384),
+subject to the existing route checks. When `output.size` is omitted, including
+for prefix continuation, the canvas is the default 1024×576; it is a default,
+not a hard limit. The documented CPU examples at 512×288 and 768×448
 compile; accepted sizes and CPU admission do not establish inference quality.
 
 The v2 schema describes possible prefix shapes; it does not by itself grant
