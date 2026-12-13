@@ -738,9 +738,11 @@ def main(argv: list[str] | None = None) -> int:
     # Same reachability for the element CLI: `astrid project-pack admit …` (the
     # documented tail) and its `astrid elements …` family form both route here.
     if rest and rest[0] in {"project-pack", "elements"}:
-        from .core.element.cli import main as element_main
+        from .core.element.cli import main as element_main, route_argv
 
-        return element_main(rest if rest[0] == "project-pack" else rest[1:])
+        _element_argv = route_argv(rest)
+        if _element_argv is not None:
+            return element_main(_element_argv)
 
     if rest and rest[0] == "install":
         return _dispatch_toolkit(rest)

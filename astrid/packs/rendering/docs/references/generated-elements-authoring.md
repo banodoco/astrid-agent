@@ -25,9 +25,11 @@ This returns the saved head, clip/ref identity, current settings/timing, actual 
 A project draft pack is durable user data outside application checkouts, `.otto`, site-packages and build caches. It is not `/tmp` and has no automatic expiry while timelines depend on it. No pack is created during inspection. When custom code is needed, use the returned explicit lazy command:
 
 ```bash
-python3 -m astrid.core.element.cli project-pack init --realm <realm-id> --project <project-id>
-python3 -m astrid.core.element.cli project-pack inspect --realm <realm-id> --project <project-id>
+run-astrid project-pack init --realm <realm-id> --project <project-id>
+run-astrid project-pack inspect --realm <realm-id> --project <project-id>
 ```
+
+`astrid project-pack ...` is the same command on an installed stack; from a source checkout use `python3 -m astrid.core.element.cli project-pack ...` (or `python -m astrid project-pack ...`) instead.
 
 The current root is selected by `ASTRID_PROJECT_PACKS_ROOT` (default `~/.local/share/astrid/project-packs`). The source binding is selected by the project’s Runtime document: kind `astrid.project-pack`, payload schema `astrid.project-pack/v1`, stable default document ID. Its portable binding and admitted refs use normal document version/CAS; local paths and compiler argv stay in native configuration. There is no realm-wide JSON authority or appended preference prose. Additional collections use their stable pack ID as the document name. Do not guess hidden source folders, edit product packages, silently use the shared Personal pack, or hand-edit the generated selection artifact.
 
@@ -39,8 +41,10 @@ Edit these files with normal filesystem tools. For existing effects preserve the
 
 ```bash
 python3 -m astrid.core.pack.cli validate <pack-root> --json
-python3 -m astrid.core.element.cli project-pack admit --realm <realm-id> --project <project-id>
+run-astrid project-pack admit --realm <realm-id> --project <project-id>
 ```
+
+(`astrid project-pack admit ...` equivalently; source checkout: `python3 -m astrid.core.element.cli project-pack admit ...`.)
 
 Admission validates canonical ownership/resources, import closure and full content revision, verifies a bounded immutable source snapshot, compiles each element with the renderer's own pinned Node and Remotion esbuild, and CAS-selects the project pack document only after the compile succeeds. No toolchain setup is needed on an installed stack. If the renderer Node or Remotion esbuild is missing or mismatched, the admit error names the repair; then admit again.
 
