@@ -172,3 +172,131 @@ def test_preview_exposes_authoritative_steps_and_merge_mode_from_prepared_record
     assert result["data"]["would_status"] == "merged"
     assert result["data"]["steps"] == prepared["records"]["steps"]
     assert result["data"]["merge_mode"] == "atomic"
+
+
+def _preview_scope(prepared):
+    result = complete_preview(
+        {"data": {"status": "preview"}, "receipt": None},
+        prepared,
+        {"base_revision_id": "rev-0", "base_publication_id": "pub-0"},
+        {"revision_id": "rev-0", "publication_id": "pub-0"},
+    )
+    return result["data"]
+
+
+def test_preview_scope_list_remove_distinguishes_target_from_order_assertions():
+    change = {
+        "op": "list.remove", "ref": "internal-revision:rev-1", "path": ["clips"],
+        "id": "clip-b", "before": present({"id": "clip-b"}),
+        "order_before": ["clip-a", "clip-b", "clip-c"],
+    }
+    prepared = {"records": {
+        "label": "Remove clip",
+        "steps": [{
+            "id": "s0", "label": "Remove clip", "intent": "", "tags": [],
+            "command_ordinals": [0], "patch": [change],
+            "dependencies": [{
+                "kind": "collection", "ref": "internal-revision:rev-1", "path": ["clips"],
+                "members": ["clip-a", "clip-b", "clip-c"],
+                "order": ["clip-a", "clip-b", "clip-c"],
+            }],
+        }],
+        "commands": [{
+            "command": {"op": "doc.patch", "select": None, "args": {"changes": [change]}},
+            "writes": [{
+                "ref": "internal-revision:rev-1", "path": ["clips", "id:clip-b"],
+                "before": present({"id": "clip-b"}), "after": {"state": "absent"},
+            }],
+            "derived_writes": [], "reads": [], "selections": [], "created": [],
+        }],
+    }}
+
+    data = _preview_scope(prepared)
+
+    assert data["scope"]["targets"] == ["clip-b"]
+    assert data["scope"]["assertions"] == ["clip-a", "clip-c"]
+    assert "This change touches exactly:" in data["scope_summary"]
+    assert "clip-b" in data["scope_summary"]
+
+
+def test_preview_scope_set_element_distinguishes_target_from_selection_assertions():
+    prepared = {"records": {
+        "label": "Set effect",
+        "steps": [{
+            "id": "s0", "label": "Set effect", "intent": "", "tags": [],
+            "command_ordinals": [0],
+            "patch": [{
+                "op": "set", "ref": "internal-revision:rev-1",
+                "path": ["clips", "id:picture-1", "elementRef"],
+                "before": present({"id": "reveal"}), "value": {"id": "reveal2"},
+            }],
+            "dependencies": [{
+                "kind": "collection", "ref": "internal-revision:rev-1", "path": ["clips"],
+                "members": ["picture-1", "voice-1"], "order": ["picture-1", "voice-1"],
+            }],
+        }],
+        "commands": [{
+            "command": {
+                "op": "clip.set-element", "select": "occurrence:occ-1/clip:picture-1",
+                "resolved": ["occurrence:occ-1/clip:picture-1"], "args": {},
+            },
+            "writes": [{
+                "ref": "occurrence:occ-1/clip:picture-1", "path": ["elementRef"],
+                "before": present({"id": "reveal"}), "after": present({"id": "reveal2"}),
+            }],
+            "derived_writes": [],
+            "reads": [{
+                "ref": "occurrence:occ-1/clip:picture-1", "path": ["elementRef"],
+                "state": present({"id": "reveal"}),
+            }],
+            "selections": [{
+                "key": "element.targets", "owner": "occurrence:occ-1",
+                "members": ["occurrence:occ-1/clip:picture-1", "occurrence:occ-1/clip:voice-1"],
+                "order": ["occurrence:occ-1/clip:picture-1", "occurrence:occ-1/clip:voice-1"],
+                "boundaries": ["occurrence:occ-1/clip:picture-1", "occurrence:occ-1/clip:voice-1"],
+                "policy": "guard-membership", "query_version": 1,
+            }],
+            "created": [],
+        }],
+    }}
+
+    data = _preview_scope(prepared)
+
+    assert data["scope"]["targets"] == ["picture-1"]
+    assert data["scope"]["assertions"] == ["voice-1"]
+    assert "This change touches exactly:" in data["scope_summary"]
+    assert "voice-1" in data["scope_summary"]
+
+
+def test_preview_scope_parent_cleanup_set_targets_only_removed_clip():
+    before = [{"id": "clip-a"}, {"id": "clip-b"}, {"id": "clip-c"}]
+    after = [{"id": "clip-a"}, {"id": "clip-c"}]
+    prepared = {"records": {
+        "label": "Clean parent clips",
+        "steps": [{
+            "id": "s0", "label": "Clean parent clips", "intent": "", "tags": [],
+            "command_ordinals": [0],
+            "patch": [{
+                "op": "set", "ref": "parent", "path": ["config", "clips"],
+                "before": present(before), "value": after,
+            }],
+            "dependencies": [{
+                "kind": "collection", "ref": "parent", "path": ["config", "clips"],
+                "members": ["clip-a", "clip-b", "clip-c"],
+                "order": ["clip-a", "clip-b", "clip-c"],
+            }],
+        }],
+        "commands": [{
+            "command": {"op": "doc.patch", "select": None, "args": {"changes": []}},
+            "writes": [{
+                "ref": "parent", "path": ["config", "clips"],
+                "before": present(before), "after": present(after),
+            }],
+            "derived_writes": [], "reads": [], "selections": [], "created": [],
+        }],
+    }}
+
+    data = _preview_scope(prepared)
+
+    assert data["scope"]["targets"] == ["clip-b"]
+    assert data["scope"]["assertions"] == ["clip-a", "clip-c"]
