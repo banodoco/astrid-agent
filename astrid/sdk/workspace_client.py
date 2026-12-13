@@ -12,7 +12,6 @@ import ipaddress
 import json
 import math
 import os
-import re
 import stat
 import sys
 import time
@@ -92,28 +91,25 @@ def _verification_seconds(value: Any) -> float | None:
 
 
 def _pending_verification_progress(
-    code: str, message: str, details: Any
+    code: str, details: Any
 ) -> tuple[int | None, int | None, float | None] | None:
     """Progress of Runtime's pending-verification refusal, or None if not pending.
 
-    Only ``realm_admission_failed`` with verification still pending counts:
-    a failed verification (or any other refusal) is never waited out. The
-    counts and retry delay may ride in the nested verification status, the
-    flat details, or the message text.
+    Only ``realm_admission_failed`` whose nested verification status is
+    still pending counts: a failed verification (or any other refusal,
+    including one whose message merely mentions progress) is never waited
+    out. Counts and the retry delay are read only from the structured
+    fields the Runtime sends flat and under ``verification``
+    (``history_rows_checked``, ``history_rows_total``,
+    ``retry_after_seconds``); the message text is never parsed.
     """
     if code != "realm_admission_failed":
         return None
     report = dict(details) if isinstance(details, Mapping) else {}
     verification = report.get("verification")
-    verification = dict(verification) if isinstance(verification, Mapping) else {}
-
-    states = [
-        state for state in (
-            verification.get("state"), verification.get("status"),
-            report.get("state"), report.get("verification_state"),
-        ) if isinstance(state, str) and state.strip()
-    ]
-    if states and not any(state.strip().lower() == "pending" for state in states):
+    if not isinstance(verification, Mapping):
+        return None
+    if verification.get("state") != "pending":
         return None
 
     def pick_count(key: str) -> int | None:
@@ -123,36 +119,16 @@ def _pending_verification_progress(
                 return count
         return None
 
-    checked, total = pick_count("checked"), pick_count("total")
     retry_after = None
     for source in (verification, report):
         retry_after = _verification_seconds(source.get("retry_after_seconds"))
         if retry_after is not None:
             break
-
-    text = message or ""
-    if checked is None or total is None:
-        match = re.search(r"(\d+)\s*/\s*(\d+)", text)
-        if match:
-            checked = checked if checked is not None else int(match.group(1))
-            total = total if total is not None else int(match.group(2))
-    if retry_after is None:
-        match = re.search(r"retry_after_seconds\D{0,4}(\d+(?:\.\d+)?)", text) or re.search(
-            r"retry (?:in|after)\D{0,12}(\d+(?:\.\d+)?)\s*(?:s\b|seconds?)", text, re.IGNORECASE
-        )
-        if match:
-            retry_after = _verification_seconds(float(match.group(1)))
-
-    if states:
-        return checked, total, retry_after
-    lowered = text.lower()
-    if checked is not None and total is not None:
-        return checked, total, retry_after
-    if "verification in progress" in lowered or (
-        "verification" in lowered and "progress" in lowered
-    ):
-        return checked, total, retry_after
-    return None
+    return (
+        pick_count("history_rows_checked"),
+        pick_count("history_rows_total"),
+        retry_after,
+    )
 
 
 def _capture_streams(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> tuple[list[tuple[Any, int]], bool]:
@@ -457,7 +433,10 @@ class WorkspaceClient:
             key = kwargs.get("idempotency_key")
             resendable = isinstance(key, str) and bool(key.strip())
             streams, unseekable_stream = _capture_streams(args, kwargs)
-            waited = 0.0
+            # The bound is wall-clock from the first attempt, so request
+            # time counts towards it, not only time spent sleeping.
+            started = time.monotonic()
+            deadline = started + _VERIFICATION_MAX_WAIT_SECONDS
             while True:
                 try:
                     value = generated(*args, **kwargs)
@@ -478,14 +457,21 @@ class WorkspaceClient:
                         request_id=str(getattr(exc, "request_id", "")),
                     )
                     progress = (
-                        _pending_verification_progress(code, message, details)
+                        _pending_verification_progress(code, details)
                         if resendable and not unseekable_stream else None
                     )
                     if progress is None:
                         raise converted from exc
                     checked, total, retry_after = progress
                     wait = retry_after if retry_after else _VERIFICATION_DEFAULT_RETRY_SECONDS
-                    if waited + wait > _VERIFICATION_MAX_WAIT_SECONDS or not _rewind_streams(streams):
+                    now = time.monotonic()
+                    if now + wait > deadline:
+                        # Give up with the original refusal, marked
+                        # structurally so callers can tell the wait ran out.
+                        converted.details["verification_wait_exhausted"] = True
+                        converted.details["verification_wait_seconds"] = now - started
+                        raise converted from exc
+                    if not _rewind_streams(streams):
                         raise converted from exc
                     if checked is not None and total is not None:
                         progress_line = f"verifying history {checked}/{total}, retrying in {wait:g}s"
@@ -493,7 +479,6 @@ class WorkspaceClient:
                         progress_line = f"verifying history, retrying in {wait:g}s"
                     print(progress_line, file=sys.stderr, flush=True)
                     time.sleep(wait)
-                    waited += wait
         except WorkspaceClientError:
             raise
         except Exception as exc:  # generated ApiError has stable fields
