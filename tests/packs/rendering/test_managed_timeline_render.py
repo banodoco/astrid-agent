@@ -1132,17 +1132,95 @@ def _swn7_media(tmp_path: Path, receipt: dict) -> dict[str, Path]:
             "-af", f"volume={spec['volume']}", "-c:a", "pcm_s16le", str(path),
         )
         media[name] = path
+    # Picture hashes are portable (lossless x264 of fixed raw frames, read
+    # back as gray) and stay exact.
     decoded = {
         "ramp_raw_frames_sha256": hashlib.sha256(raw_frames).hexdigest(),
         "ramp_decoded_gray_sha256": hashlib.sha256(_swn7_ffmpeg(
             "-i", str(ramp), "-f", "rawvideo", "-pix_fmt", "gray", "-")).hexdigest(),
-        "tone_decoded_s16le_sha256": hashlib.sha256(_swn7_ffmpeg(
-            "-i", str(media["tone"]), "-f", "s16le", "-ac", "1", "-ar", "48000", "-")).hexdigest(),
-        "score_decoded_s16le_sha256": hashlib.sha256(_swn7_ffmpeg(
-            "-i", str(media["score"]), "-f", "s16le", "-ac", "1", "-ar", "48000", "-")).hexdigest(),
     }
     assert decoded == receipt["hashes"]["media"], decoded
+    # Sound hashes are not: ffmpeg builds generate and resample the sine with
+    # slightly different sample values, so the stored audio hashes are
+    # informational (the environment the receipt was recorded in) and the
+    # sources are checked by length, frequency and level instead.
+    for name in ("tone", "score"):
+        spec = recipe[name]
+        pcm = _swn7_pcm(media[name])
+        peak = _SWN7_SINE_FULL_SCALE * spec["volume"]
+        _swn7_assert_tone(
+            pcm, name=name, length=round(48000 * spec["duration_s"]),
+            onset=0, end=round(48000 * spec["duration_s"]),
+            frequency=spec["frequency_hz"], peak=peak,
+        )
     return media
+
+
+# ffmpeg's ``sine`` source peaks at 1/8 of 16-bit full scale (4096) before
+# the recipe's ``volume``.
+_SWN7_SINE_FULL_SCALE = 32768 / 8
+_SWN7_RATE = 48000
+_SWN7_SAMPLES_PER_FRAME = _SWN7_RATE // _SWN7_FPS  # 2,000 samples per video frame
+# Stem length tolerance: AAC codes 1,024-sample frames, adds 1,024 samples of
+# encoder priming and pads the tail to a frame boundary. Builds differ in how
+# much of that the mp4 edit list trims on decode, so a stem may read up to
+# two AAC frames (2,048 samples, about one video frame) long or short.
+_SWN7_LENGTH_TOLERANCE = 2048
+# Onset and end of a tone: within one video frame (2,000 samples). One
+# 220 Hz or 110 Hz period (218 or 436 samples) plus AAC pre-echo and any
+# untrimmed priming fit inside it; a one-frame shift of the cut does not.
+_SWN7_EDGE_TOLERANCE = _SWN7_SAMPLES_PER_FRAME
+# Level: RMS and peak within 10 percent of the expected sine level, which
+# absorbs lossy coding at 192 kbit/s and generator rounding but not a
+# changed gain (0.2 against 1.0, or the 0.8 tone at the score's 0.2).
+_SWN7_LEVEL_TOLERANCE = 0.10
+
+
+def _swn7_pcm(path: Path, *, channels: int = 1) -> "array.array":
+    """Decode ``path``'s first audio stream to 16-bit PCM at 48 kHz and
+    return its first channel (no downmix: a stereo stem is read as left)."""
+    import array
+    import sys
+
+    pcm = array.array("h", _swn7_ffmpeg(
+        "-i", str(path), "-map", "0:a:0", "-f", "s16le", "-ac", str(channels),
+        "-ar", str(_SWN7_RATE), "-"))
+    if sys.byteorder == "big":
+        pcm.byteswap()
+    return pcm[0::channels]
+
+
+def _swn7_assert_tone(pcm, *, name: str, length: int, onset: int, end: int,
+                      frequency: float, peak: float) -> None:
+    """Check a decoded stem holds one sine at ``frequency`` and ``peak``
+    on samples [onset, end) and silence elsewhere, within the build-portable
+    tolerances above."""
+    import math
+
+    assert abs(len(pcm) - length) <= _SWN7_LENGTH_TOLERANCE, (name, len(pcm), length)
+    threshold = peak * 0.25
+    loud = [index for index, value in enumerate(pcm) if abs(value) > threshold]
+    assert loud, (name, "silent")
+    observed_onset, observed_end = loud[0], loud[-1] + 1
+    assert abs(observed_onset - onset) <= _SWN7_EDGE_TOLERANCE, (name, observed_onset, onset)
+    assert abs(observed_end - end) <= _SWN7_EDGE_TOLERANCE, (name, observed_end, end)
+    # Level and frequency are read on the interior, one frame in from each
+    # edge, so edge ramps and priming do not count.
+    body = pcm[onset + _SWN7_EDGE_TOLERANCE:end - _SWN7_EDGE_TOLERANCE]
+    rms = math.sqrt(sum(value * value for value in body) / len(body))
+    assert abs(rms - peak / math.sqrt(2)) <= _SWN7_LEVEL_TOLERANCE * peak / math.sqrt(2), (
+        name, "rms", rms, peak / math.sqrt(2))
+    observed_peak = max(abs(value) for value in body)
+    assert abs(observed_peak - peak) <= _SWN7_LEVEL_TOLERANCE * peak, (
+        name, "peak", observed_peak, peak)
+    crossings = sum(1 for a, b in zip(body, body[1:]) if (a < 0) != (b < 0))
+    observed_frequency = crossings * _SWN7_RATE / (2 * len(body))
+    assert abs(observed_frequency - frequency) <= 0.02 * frequency, (
+        name, "frequency", observed_frequency, frequency)
+    # Outside [onset, end) the stem is silent (beyond the edge tolerance).
+    outside = list(pcm[:max(0, onset - _SWN7_EDGE_TOLERANCE)]) + list(
+        pcm[end + _SWN7_EDGE_TOLERANCE:])
+    assert all(abs(value) <= threshold for value in outside), (name, "not silent outside")
 
 
 def _swn7_document(media_ids: dict[str, str]) -> dict:
@@ -1227,6 +1305,32 @@ def _swn7_clip(config: dict, clip_id: str) -> dict:
     return next(clip for clip in config["clips"] if clip["id"] == clip_id)
 
 
+def _swn7_stem(tmp_path: Path, config: dict, registry: dict, clip_id: str):
+    """Render ``config`` with its picture and only the audio clip ``clip_id``,
+    and return that render's decoded sound."""
+    import copy
+    import subprocess
+
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.command import (
+        RenderCommandInputs,
+        build_render_command_from_inputs,
+    )
+
+    audio_tracks = {track["id"] for track in config["tracks"] if track["kind"] == "audio"}
+    stem_config = copy.deepcopy(config)
+    stem_config["clips"] = [
+        clip for clip in stem_config["clips"]
+        if clip["track"] not in audio_tracks or clip["id"] == clip_id
+    ]
+    assert sum(clip["track"] in audio_tracks for clip in stem_config["clips"]) == 1
+    out = tmp_path / f"stem-{len(list(tmp_path.glob('stem-*.mp4')))}.mp4"
+    subprocess.run(build_render_command_from_inputs(RenderCommandInputs(
+        tmp_path / "stem-timeline.json", tmp_path / "stem-assets.json", out,
+        stem_config, copy.deepcopy(registry),
+    )), check=True, capture_output=True)
+    return _swn7_pcm(out, channels=2)
+
+
 def test_swn7_v4_cut_and_mix_fixture_renders_expected_frames(tmp_path: Path) -> None:
     import copy
     import shutil
@@ -1256,7 +1360,8 @@ def test_swn7_v4_cut_and_mix_fixture_renders_expected_frames(tmp_path: Path) -> 
 
     # Commit the fixed request, then the V4 cut (occ-b 3000 -> 2500 ms).
     document = _swn7_document(media_ids)
-    before = _swn7_project(document).config
+    before_projection = _swn7_project(document)
+    before = before_projection.config
     realm = DetachedRealm(document)
     result = submit(
         realm,
@@ -1324,3 +1429,50 @@ def test_swn7_v4_cut_and_mix_fixture_renders_expected_frames(tmp_path: Path) -> 
         else:
             observed = decoded[int(frame) * frame_size]
             assert abs(observed - luma) <= tolerance, (frame, observed, luma)
+
+    # Sound, read per stem (audio.md: each instance and the score are read
+    # as separate per-track outputs). Each stem is the same reloaded
+    # projection rendered with one audio clip kept, so placement comes from
+    # the renderer, not from the test. u2's Tone A ends at frame 132; u1's
+    # is whole on [0, 72); the score covers [0, 144) at its own level.
+    tone, score_spec = receipt["recipe"]["tone"], receipt["recipe"]["score"]
+    # The renderer lifts each mono source to stereo (aformat), and ffmpeg's
+    # default mono-to-stereo rematrix puts the centre at -3 dB in each side.
+    upmix = 1 / 2 ** 0.5
+    tone_peak = _SWN7_SINE_FULL_SCALE * tone["volume"] * 0.2 * upmix  # track gain 0.2
+    score_peak = _SWN7_SINE_FULL_SCALE * score_spec["volume"] * upmix  # gain 1.0
+    frame = _SWN7_SAMPLES_PER_FRAME
+    stems = {}
+    for clip_id, start, end, frequency, peak in (
+        ("occ-a:tone-a", 0, 72, tone["frequency_hz"], tone_peak),
+        ("occ-b:tone-a", 72, 132, tone["frequency_hz"], tone_peak),
+        ("score", 0, 144, score_spec["frequency_hz"], score_peak),
+    ):
+        stems[clip_id] = _swn7_stem(tmp_path, projected.config, registry, clip_id)
+        _swn7_assert_tone(
+            stems[clip_id], name=clip_id, length=max(end, 132) * frame,
+            onset=start * frame, end=end * frame, frequency=frequency, peak=peak,
+        )
+
+    # The score is identical with and without the cut: the same score stem
+    # rendered from the uncut request in this run, compared sample for
+    # sample (exact, and portable because both renders share one ffmpeg).
+    uncut_registry = copy.deepcopy(before_projection.registry)
+    for entry in uncut_registry["assets"].values():
+        entry["file"] = str(media[Path(entry["file"]).stem])
+    uncut_score = _swn7_stem(tmp_path, before, uncut_registry, "score")
+    assert len(uncut_score) == len(stems["score"])
+    assert uncut_score == stems["score"]
+
+    # Informational: this environment's hashes, kept next to the recipe in
+    # the receipt (``hashes.informational``), not compared.
+    observed = {
+        "tone_decoded_s16le_sha256": hashlib.sha256(_swn7_pcm(media["tone"]).tobytes()).hexdigest(),
+        "score_decoded_s16le_sha256": hashlib.sha256(_swn7_pcm(media["score"]).tobytes()).hexdigest(),
+        **{f"stem_{clip_id}_s16le_sha256": hashlib.sha256(pcm.tobytes()).hexdigest()
+           for clip_id, pcm in stems.items()},
+    }
+    (tmp_path / "swn7_observed_hashes.json").write_text(
+        json.dumps({"ffmpeg": _swn7_ffmpeg("-version").splitlines()[0].decode(),
+                    "hashes": observed}, indent=2), encoding="utf-8")
+    assert set(observed) == set(receipt["hashes"]["informational"]["values"])
