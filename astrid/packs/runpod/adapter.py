@@ -419,7 +419,11 @@ def build_host_adapter(*, preferences, engine, holds, quiesce, credentials, envi
         raise PaidSelectionError("retained host credential resolver is unavailable")
     credential = credentials(credential_name)
     if not isinstance(credential, str) or not credential:
-        raise PaidSelectionError("configured provider credential is unavailable to the retained host")
+        raise PaidSelectionError(
+            f"configured provider credential {preferences.credential_ref or 'env:RUNPOD_API_KEY'} is unavailable "
+            "to the retained host: the running Runtime was started without it in its environment; restart it "
+            "from a shell where the variable is set with `astrid-runtime restart`, or set the credential the "
+            "way the preference expects and try again")
     recipe = engine_recipe.load_recipe(engine, "linux-x86_64-cu130")
     root = f"{ENGINE_BASE}/{engine}"
     plan = engine_runner.plan_install(recipe, root=root, placement="local")
