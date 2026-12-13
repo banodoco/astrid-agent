@@ -381,12 +381,6 @@ def _build_track_group(
     occurrence_status = occurrence.get("status")
     if not isinstance(occurrence_status, str) or not occurrence_status:
         occurrence_status = None
-    # Parent lanes holding loose (non-occurrence) clips; projected child
-    # clips always carry ``shot_occurrence_id``.
-    loose_lanes = {
-        clip.get("track") for clip in config.get("clips", [])
-        if isinstance(clip, Mapping) and not clip.get("shot_occurrence_id")
-    }
 
     def stamp_status(row: dict[str, Any]) -> None:
         # Effective status resolves clip > track > occurrence (126 RS1.3):
@@ -430,29 +424,12 @@ def _build_track_group(
             tracks.insert(insert_at, merged)
             by_id[track_id] = merged
         else:
-            # One instance per occurrence and child track (Plan 136 SWN-5):
-            # a bare audio id is shared only when the existing row already
-            # carries this child definition and effective status and holds no
-            # loose parent clip. A parent lane holding loose sound is never
-            # shared, even when its row reads equal (audio.md V8c: the
-            # collision merges nothing); differing settings or a
-            # per-occurrence status also split into this occurrence's own
-            # instance beside the bare row.
-            existing = by_id[track_id]
-            effective_status = track.get("status") or occurrence_status
-            if (track_id not in loose_lanes and dict(existing) == dict(track)
-                    and existing.get("status") == effective_status):
-                continue
-            projected_id = f"{occurrence['occurrence_id']}~{track_id}"
-            if projected_id in by_id:
-                continue
-            track_ids[track_id] = projected_id
-            projected = copy.deepcopy(dict(track))
-            projected["id"] = projected_id
-            stamp_status(projected)
-            insert_at = next(i for i, row in enumerate(tracks) if row.get("id") == track_id)
-            tracks.insert(insert_at + 1, projected)
-            by_id[projected_id] = projected
+            # Declared by this occurrence only, beside an existing audio row
+            # of the same id (a parent lane): merge onto that bare lane, and
+            # the existing definition wins, exactly as the App's
+            # ``groupedTracksFor``/``projectClip`` do. Ids declared by more
+            # than one occurrence were scoped above (audio.md V1-V3, V8c).
+            continue
 
     declared_ids = {track.get("id") for track in shot_tracks}
     for raw in timeline.get("clips", []):

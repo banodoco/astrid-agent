@@ -801,6 +801,26 @@ def test_swn5_single_use_keeps_the_bare_child_audio_lane():
     assert clip["track"] == "audio"
 
 
+@pytest.mark.parametrize("cafe_track_volume", [0.2, None])
+def test_swn5_single_use_merges_onto_a_parent_audio_lane_like_the_app(cafe_track_volume):
+    # Parity with the App (SWN-6 ``groupedTracksFor``/``projectClip``): a
+    # child audio id declared by one occurrence merges onto the bare parent
+    # lane of that id, even when the parent lane holds a loose clip or has a
+    # different definition; the parent definition wins. Only ids declared by
+    # more than one occurrence split (V8c is the two-occurrence case).
+    authored = _swn5_graph(same_revision=True, cafe_track_volume=cafe_track_volume)
+    authored["occurrences"] = authored["occurrences"][:1]
+    base = _swn5_base(loose_audio=True)
+    projected = project_shot_composition(authored, base_config=base)
+    tracks = [track for track in projected.config["tracks"] if track["kind"] == "audio"]
+    assert tracks == [{"id": "score", "kind": "audio"}, {"id": "audio", "kind": "audio"}]
+    clip, _track = _swn5_audio(projected, "occ-1", "cafe-audio")
+    assert clip["track"] == "audio"
+    assert (clip_start_frame(clip, 24), clip_end_frame(clip, 24)) == (0, 72)
+    loose = next(item for item in projected.config["clips"] if item["id"] == "loose-220")
+    assert loose == base["clips"][1]
+
+
 def test_swn5_v4_cut_round_trip_through_detached_realm():
     # SWN-5 round trip: submit the V4 cut (3000 -> 2500 ms on the second use)
     # through DetachedRealm, reload the landed document and project it.
