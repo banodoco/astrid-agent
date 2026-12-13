@@ -1,4 +1,4 @@
-"""Pins the taxonomy and declared content kinds of the twelve core packs.
+"""Pins the taxonomy and declared content kinds of the five shipped core packs.
 
 Packs are schema-v3 (``pack.yaml`` with ``actions`` / ``rendering`` maps; commit
 71d43e00). The retired v2 layout (``content`` roots of executors/orchestrators/
@@ -19,19 +19,15 @@ PACKS_ROOT = REPO_ROOT / "astrid" / "packs"
 # Reviewable table: pack id -> (domain, rendering descriptor types it declares).
 # Every pack here declares actions; only `rendering` also declares rendering
 # descriptors (renderers, finalizers, and the render-time elements).
+# Dropped under D10 (moved to poms_packs; first "Moved to poms_packs" line in
+# config/astrid-beta-capabilities.json): editorial :83, fal :293, foley :323,
+# moirae :744, understanding :1105, video_editing :122, youtube :1361.
 CORE_PACKS: dict[str, tuple[str, frozenset[str]]] = {
     "rendering": ("media", frozenset({"renderer", "finalizer", "element"})),
-    "understanding": ("media", frozenset()),
     "generation": ("generation", frozenset()),
-    "editorial": ("editorial", frozenset()),
-    "video_editing": ("media", frozenset()),
-    "foley": ("media", frozenset()),
     "training": ("development", frozenset()),
-    "youtube": ("integration", frozenset()),
-    "fal": ("integration", frozenset()),
     "vibecomfy": ("integration", frozenset()),
     "runpod": ("infrastructure", frozenset()),
-    "moirae": ("integration", frozenset()),
 }
 
 RETIRED_V2_MANIFESTS = {"executor.yaml", "orchestrator.yaml"}

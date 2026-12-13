@@ -30,6 +30,9 @@ def _parser_action(
 
 class PackRunCliChoicesTests(unittest.TestCase):
     def test_importable_pack_parsers_use_static_choices(self) -> None:
+        # Dropped under D10 (moved to poms_packs; first "Moved to poms_packs"
+        # line in config/astrid-beta-capabilities.json): understanding :1105,
+        # editorial :83, foley :323, video_editing :122.
         cases = [
             ("astrid.packs.generation.actions.generate_image.run", (), "mode"),
             ("astrid.packs.generation.actions.generate_video.run", (), "enable_safety_checker"),
@@ -40,29 +43,11 @@ class PackRunCliChoicesTests(unittest.TestCase):
             ("astrid.packs.generation.actions.generate_image_openai.run", (), "moderation"),
             ("astrid.packs.rendering.actions.sprite_sheet.run", (), "upscale_filter"),
             ("astrid.packs.rendering.actions.sprite_sheet.run", (), "ai_upscale_provider"),
-            ("astrid.packs.understanding.actions.video_understand.run", (), "mode"),
-            ("astrid.packs.understanding.actions.audio_understand.run", (), "audition_reel"),
-            ("astrid.packs.understanding.actions.audio_understand.run", (), "mode"),
-            ("astrid.packs.understanding.actions.understand.run", (), "mode"),
-            ("astrid.packs.understanding.actions.visual_understand.run", (), "mode"),
-            ("astrid.packs.understanding.actions.visual_understand.run", (), "detail"),
-            ("astrid.packs.editorial.actions.transcribe.run", (), "diarize"),
-            ("astrid.packs.editorial.actions.boundary_candidates.run", (), "kind"),
             ("astrid.packs.training.actions.search_loras.run", (), "mode"),
             ("astrid.packs.training.actions.search_loras.run", (), "match_mode"),
             ("astrid.packs.training.actions.search_loras.run", (), "direction"),
             ("astrid.packs.runpod.shared.common", ("exec",), "upload_mode"),
             ("astrid.packs.runpod.shared.common", ("session",), "upload_mode"),
-            ("astrid.packs.foley.actions.foley_map.run", (), "stop_after"),
-            ("astrid.packs.video_editing.actions.cut.run", (), "renderer"),
-            ("astrid.packs.video_editing.actions.vary_grid.run", (), "quality"),
-            ("astrid.packs.video_editing.actions.vary_grid.run", (), "output_format"),
-            ("astrid.packs.video_editing.actions.thumbnail_maker.run", (), "quality"),
-            ("astrid.packs.video_editing.actions.thumbnail_maker.run", (), "output_format"),
-            ("astrid.packs.video_editing.actions.thumbnail_maker.run", (), "visual_mode"),
-            ("astrid.packs.video_editing.actions.thumbnail_maker.run", (), "reference_mode"),
-            ("astrid.packs.video_editing.actions.logo_ideas.run", (), "provider"),
-            ("astrid.packs.video_editing.actions.logo_ideas.run", (), "output_format"),
             ("astrid.packs.vibecomfy.actions.run.run", (), "command"),
             ("astrid.packs.vibecomfy.actions.validate.run", (), "command"),
         ]
