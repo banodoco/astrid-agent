@@ -11,8 +11,10 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 import shutil
 import subprocess
+import tarfile
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -38,7 +40,7 @@ _EXTENT_KEY = "astrid_composition_duration_frames"
 _ROOT = Path(__file__).resolve().parents[3]
 _REMOTION_ROOT = _ROOT / "remotion"
 _ROOT_TSX = _REMOTION_ROOT / "src" / "Root.tsx"
-_DURATION_CHUNK = "chunk-A6LVBEHN.js"
+_DURATION_EXPORT = "getTimelineDurationInFrames"
 _COMPOSITION_PACKAGE = "@banodoco/timeline-composition"
 
 _ROOT_PROBE = r"""
@@ -72,6 +74,7 @@ const Composition = () => null;
 const Sequence = props => props.children;
 const Video = () => null;
 const modules = {
+  react: {useMemo: factory => factory()},
   'react/jsx-runtime': {
     Fragment: 'Fragment',
     jsx: (type, props) => ({type, props}),
@@ -188,15 +191,45 @@ def _composition_archive() -> Path:
     return archive
 
 
+def _duration_chunk(archive: Path) -> tuple[str, bytes]:
+    """Find the dist chunk that defines and exports the duration function.
+
+    Chunk names are build hashes, so locate the chunk in the pinned archive
+    by content: the file that both defines and exports
+    ``getTimelineDurationInFrames`` (the export Root.tsx imports and the
+    probe needs). Importers and re-exporters mention the name but do not
+    define it.
+    """
+    definition = re.compile(
+        rb"(?:var|let|const|function)\s+" + re.escape(_DURATION_EXPORT.encode()) + rb"\b"
+    )
+    export = re.compile(
+        rb"export\s*\{[^}]*\b" + re.escape(_DURATION_EXPORT.encode()) + rb"\b[^}]*\}"
+    )
+    candidates: list[tuple[str, bytes]] = []
+    with tarfile.open(archive, "r:gz") as bundle:
+        for member in bundle.getmembers():
+            if not member.isfile():
+                continue
+            if not (member.name.startswith("package/dist/") and member.name.endswith(".js")):
+                continue
+            extracted = bundle.extractfile(member)
+            assert extracted is not None, member.name
+            content = extracted.read()
+            if definition.search(content) and export.search(content):
+                candidates.append((member.name, content))
+    assert len(candidates) == 1, (
+        f"expected exactly one dist chunk defining {_DURATION_EXPORT} in {archive}, "
+        f"found {[name for name, _content in candidates]}"
+    )
+    return candidates[0]
+
+
 def _root_probe(tmp_path: Path, props: dict[str, object]) -> dict[str, object]:
     archive = _composition_archive()
-    duration_path = tmp_path / _DURATION_CHUNK
-    extract = subprocess.run(
-        ["tar", "-xOf", str(archive), f"package/dist/{_DURATION_CHUNK}"],
-        check=True,
-        capture_output=True,
-    )
-    duration_path.write_bytes(extract.stdout)
+    chunk_name, chunk_content = _duration_chunk(archive)
+    duration_path = tmp_path / Path(chunk_name).name
+    duration_path.write_bytes(chunk_content)
     node = shutil.which("node")
     assert node is not None, "Root callback probe requires Node"
     typescript = (
