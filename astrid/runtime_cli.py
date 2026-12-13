@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from astrid.sdk.pinokio_start import is_pinokio_owned, pinokio_start_action
 from astrid.sdk.storage_root import ensure_no_unmigrated_runtime, resolve_runtime_data_root
 
 RUNTIME_COMMAND_ENV = "ASTRID_RUNTIME_CLI"
@@ -375,17 +376,11 @@ def _emit(data: Mapping[str, Any], *, json_mode: bool) -> None:
 
 
 def _pinokio_start_action(env: Mapping[str, Any] | None = None) -> str:
-    """Start guidance for a Pinokio-owned install, whose Runtime is started
-    by its own ``program/run`` launcher rather than the install line."""
-    target = os.environ if env is None else env
-    root = str(target.get("ASTRID_INSTALL_PROGRAM_ROOT", "") or "").strip().rstrip("/\\")
-    launcher = f"{root}/run" if root else "program/run"
-    return f"start it with the install's `program/run` launcher: `{launcher} --door-port <port>`"
+    return pinokio_start_action(env)
 
 
 def _is_pinokio_owned(error: str = "", env: Mapping[str, Any] | None = None) -> bool:
-    target = os.environ if env is None else env
-    return str(target.get("ASTRID_INSTALL_MANAGED_BY", "") or "").strip() == "pinokio" or "pinokio owns" in error.lower()
+    return is_pinokio_owned(error, env)
 
 
 def _next_action(code: str, error: str = "", *, env: Mapping[str, Any] | None = None) -> str:

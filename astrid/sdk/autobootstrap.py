@@ -19,6 +19,7 @@ from runtime_protocol import platform
 
 from astrid.sdk.command_timing import stage
 from astrid.sdk.lock_wait import thread_lock
+from astrid.sdk.pinokio_start import is_pinokio_owned, pinokio_start_action
 
 PROFILE = "astrid"
 RECONFIGURE_ACTION = "run the Astrid install line again"
@@ -57,18 +58,11 @@ def _configured(name: str) -> str:
 
 
 def _pinokio_start_action() -> str:
-    """Start guidance for a Pinokio-owned install.
-
-    Rerunning the install line does not start such a Runtime; its own
-    launcher does. Name that launcher (``program/run``) with its door port.
-    """
-    root = _configured("ASTRID_INSTALL_PROGRAM_ROOT").rstrip("/\\")
-    launcher = f"{root}/run" if root else "program/run"
-    return f"start it with the install's `program/run` launcher: `{launcher} --door-port <port>`"
+    return pinokio_start_action()
 
 
 def _is_pinokio_owned(reason: str) -> bool:
-    return _configured("ASTRID_INSTALL_MANAGED_BY") == "pinokio" or "pinokio owns" in reason.lower()
+    return is_pinokio_owned(reason)
 
 
 def _manifest_from_environment() -> Path | None:

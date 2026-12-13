@@ -90,3 +90,46 @@ def test_runtime_cli_generic_unavailable_keeps_install_line(monkeypatch, tmp_pat
     assert runtime_cli.main(["up", "--json"]) == 1
     payload = json.loads(capsys.readouterr().out)
     assert payload["next_action"] == "run the Astrid install line again"
+
+
+# --- launcher path quoting -------------------------------------------------
+
+import shlex
+
+from astrid.sdk import autobootstrap, pinokio_start
+
+
+def _both_actions(monkeypatch, root):
+    monkeypatch.setenv("ASTRID_INSTALL_MANAGED_BY", "pinokio")
+    monkeypatch.setenv("ASTRID_INSTALL_PROGRAM_ROOT", root)
+    return {"bootstrap": autobootstrap._pinokio_start_action(), "runtime_cli": runtime_cli._pinokio_start_action()}
+
+
+@pytest.mark.parametrize("which", ["bootstrap", "runtime_cli"])
+def test_pinokio_start_action_quotes_launcher_with_spaces(monkeypatch, which):
+    root = "/Users/some one/pinokio/api/astrid/program"
+    action = _both_actions(monkeypatch, root)[which]
+    expected = shlex.quote(root + "/run")
+    assert expected.startswith("'")
+    assert f"`{expected} --door-port <port>`" in action
+    # Pasteable: the backticked command parses to the real launcher + args.
+    command = action.split("`")[-2]
+    assert shlex.split(command) == [root + "/run", "--door-port", "<port>"]
+
+
+@pytest.mark.parametrize("which", ["bootstrap", "runtime_cli"])
+@pytest.mark.parametrize("root", ["/tmp/a`touch x`/program", "/tmp/a\nb/program", "/tmp/a\rb", "/tmp/a\x1bb"])
+def test_pinokio_start_action_refuses_unsafe_root(monkeypatch, which, root):
+    action = _both_actions(monkeypatch, root)[which]
+    assert "`program/run --door-port <port>`" in action
+    assert "touch x" not in action
+    assert "\n" not in action and "\r" not in action and "\x00" not in action and "\x1b" not in action
+    assert action.count("`") == 4
+
+
+def test_pinokio_start_action_refuses_nul_in_root_mapping():
+    # A NUL cannot live in a real process environment; an injected mapping can.
+    env = {"ASTRID_INSTALL_PROGRAM_ROOT": "/tmp/a\x00b/program"}
+    for action in (runtime_cli._pinokio_start_action(env), pinokio_start.pinokio_start_action(env)):
+        assert "`program/run --door-port <port>`" in action
+        assert "\x00" not in action
