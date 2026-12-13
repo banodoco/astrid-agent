@@ -705,10 +705,12 @@ def _registry_observation() -> dict[str, Any]:
     config_files = _registry_config_files(os.environ)
     _refuse_git_config_indirection(config_files)
     managed_git_roots, managed_config_files = _managed_registry_configuration()
+    from astrid.core.rendering import _effect_registry
     clear_default_registry_cache()
-    registry = generator._element_registry()
-    state = generator.compute_generated_registry_state(registry=registry)  # include_local=True
-    render_pack_roots = generator.render_pack_roots(registry=registry, include_aliases=True)
+    with _effect_registry.recording_read_digests() as read_digests:
+        registry = generator._element_registry()
+        state = generator.compute_generated_registry_state(registry=registry)  # include_local=True
+        render_pack_roots = generator.render_pack_roots(registry=registry, include_aliases=True)
     inventory = active_source_inventory(verify=True)
     packs = discover_pack_metadata(project_root=generator.TOOLS_DIR)
     roots = [str(Path(astrid.__file__).resolve().parent / 'packs')]
@@ -746,6 +748,7 @@ def _registry_observation() -> dict[str, Any]:
             'runtime_origin': __file__,
             **dependency_origins,
             'managed_inventory_identity': inventory.identity,
+            'read_digests': read_digests,
             'lock_path': str(lock._resolved_lock_path()),
             'startup': {'executable': sys.executable, 'prefix': sys.prefix, 'base_prefix': sys.base_prefix}}
 
@@ -789,6 +792,17 @@ def _registry_inputs(observation: Mapping[str, Any], *, digest_memo: dict | None
         # Single-probe fence: nothing the probe read may have changed since it started.
         for path in unique.values():
             if path.suffix != '.pyc' and max(path.stat().st_mtime_ns, path.stat().st_ctime_ns) > changed_after_ns:
+                raise RemotionValidationError('registry corpus changed during owned discovery')
+        # Content fence (coarse timestamps): what the probe read must still be on disk.
+        read_digests = observation.get('read_digests')
+        if not isinstance(read_digests, Mapping):
+            raise RemotionValidationError('registry discovery returned no read digests')
+        for raw, read_digest in read_digests.items():
+            try:
+                current = hashlib.sha256(Path(raw).read_bytes()).hexdigest()
+            except OSError:
+                current = None
+            if current != read_digest:
                 raise RemotionValidationError('registry corpus changed during owned discovery')
     bindings = [_file_binding(unique[key], digest_memo=digest_memo) for key in sorted(unique)]
     return {'inventory': inventory, 'render_pack_roots': observation.get('render_pack_roots', []),
