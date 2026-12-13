@@ -860,6 +860,13 @@ class WorkspaceClient:
         idempotency_key: str,
         filename: str | None = None,
     ) -> Any:
+        """Ingest bytes as a project object.
+
+        Returns the ``{data, receipt}`` envelope: the ingested object
+        descriptor is under ``result["data"]`` and the committed receipt
+        is under ``result["receipt"]``. For a prepared-scene upload, the
+        prepared-scene envelope is under ``result["data"]``.
+        """
         return self._call_generated(
             "ingest_project_object",
             project_id,
