@@ -172,6 +172,11 @@ def entries(contribution: Any, *, with_inputs: bool = False) -> list[dict[str, A
     return rows
 
 
+def declares_build_hook(fields: Mapping[str, Any]) -> bool:
+    """Whether the contribution fields declare the ``build`` hook (``HOOKS[0]``)."""
+    return bool(fields.get(HOOKS[0]))
+
+
 def hook(registry: Any, contribution: Any, name: str) -> Callable[..., Any] | None:
     """Import the named hook lazily, or None when the contribution declares none."""
     if name not in HOOKS + CONTROLLER_HOOKS:

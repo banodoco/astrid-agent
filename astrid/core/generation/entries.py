@@ -1563,9 +1563,10 @@ def inspect_entry_inputs(
 
 def publishes_source(entry: Mapping[str, Any], *, registry: Any = None) -> bool:
     """Whether the trusted workflow contribution opts in to managed source publication."""
+    from astrid.core.generation import workflows
     contribution = _entry_contribution(entry, registry)
     return (contribution is not None and contribution.fields.get('publish_source') is True
-            and bool(contribution.fields.get('build')))
+            and workflows.declares_build_hook(contribution.fields))
 
 
 def entry_job(entry: Mapping[str, Any], inputs: Mapping[str, Any], job_dir: Any, *, hooks: Mapping[str, Any],
