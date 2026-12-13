@@ -73,7 +73,7 @@ def _key(sub, **overrides):
 def test_window_cache_key_only_matches_the_full_identity():
     sub = _sub_timeline()
     current = _key(sub)
-    # Identical revision, parameters, inputs and profile: the same receipt.
+    # Identical revision, parameters, inputs and profile: the same cache key.
     assert _key(copy.deepcopy(sub)) == current
     assert _key(sub, asset_digests={"bg": "a" * 64},
                 element_digests={"py-square": "src-v1"}) == current
@@ -134,7 +134,7 @@ def test_render_key_binds_scope_and_revision():
     )
 
 
-# -- source digests (Remotion-side provider receipt) --------------------------
+# -- source digests (element-window cache key input) ---------------------------
 
 
 def test_element_source_digest_binds_every_pixel_input(tmp_path):
