@@ -270,6 +270,41 @@ class ElementRegistryTest(unittest.TestCase):
                 finally:
                     clear_default_registry_cache()
 
+    def test_default_registry_notices_in_place_manifest_edit(self) -> None:
+        from unittest import mock
+
+        from astrid.core.element import registry as registry_module
+        from astrid.core.element.registry import clear_default_registry_cache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            packs = Path(tmp) / "packs"
+            write_pack_element(packs / "demo", "effects", "inplace-edit", pack_id="demo", label="Before")
+            finalize_v3_pack(packs / "demo", [("effects", "inplace-edit")])
+            manifest = packs / "demo" / "rendering" / "elements" / "effects" / "inplace-edit" / "element.yaml"
+            real_discover = registry_module.discover_packs
+            with mock.patch.dict("os.environ", {"ASTRID_PACKS_PATH": str(packs)}):
+                clear_default_registry_cache()
+                try:
+                    with mock.patch.object(registry_module, "discover_packs", wraps=real_discover) as discover:
+                        first = registry_module.load_default_registry()
+                        self.assertEqual(first.get("effects", "inplace-edit").metadata["label"], "Before")
+                        discovery_count = discover.call_count
+                        self.assertGreater(discovery_count, 0)
+                        # An unchanged root keeps serving the cached registry.
+                        second = registry_module.load_default_registry()
+                        self.assertEqual(second.get("effects", "inplace-edit").metadata["label"], "Before")
+                        self.assertEqual(discover.call_count, discovery_count)
+                        # An in-place manifest edit must be noticed by the next load.
+                        data = json.loads(manifest.read_text(encoding="utf-8"))
+                        data["metadata"]["label"] = "After!"
+                        manifest.write_text(json.dumps(data), encoding="utf-8")
+                        stamp = manifest.stat()
+                        os.utime(manifest, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
+                        third = registry_module.load_default_registry()
+                        self.assertEqual(third.get("effects", "inplace-edit").metadata["label"], "After!")
+                finally:
+                    clear_default_registry_cache()
+
     def test_element_schema_retries_after_element_is_installed_in_same_process(self) -> None:
         from unittest import mock
 
