@@ -146,6 +146,10 @@ def _run_console(
         from .core.pack.cli import main as packs_main
 
         return packs_main(rest[1:])
+    if rest and rest[0] in {"project-pack", "elements"}:
+        from .core.element.cli import main as element_main
+
+        return element_main(rest if rest[0] == "project-pack" else rest[1:])
     if rest and rest[0] == "action":
         from .core.action_cli import main as action_main
 
