@@ -12,6 +12,15 @@ its approved image or the approved model cache is absent on Modal.
 The deployment record below is the operator-deployed, pinned worker
 (Plan 133 decision D1). Nothing here deploys, builds an image or substitutes
 another provider; the setup instructions live in ``docs/SKILL.md``.
+
+Recovery (Plan 133, M4) has no lease to release. The call ID the host
+journals is the only way back to a call: a restarted host reattaches to
+it and fetches without submitting again. Modal has no lookup of a call
+by attempt, so an attempt whose call ID was never journaled is reported
+as uncertain. Only a result that passes every check is written, and a
+cancellation stops only the attempt's own call. The host's own poll
+deadline ends a run whose call the provider still reports as running
+past the pinned run limit.
 """
 
 from __future__ import annotations
@@ -21,12 +30,13 @@ import hashlib
 import json
 import math
 import re
+import time
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
 
 from astrid.core.execution.machine_run import MachineRunCancelled, MachineRunError
-from astrid.packs.cloud_tools.transfer import safe_join
+from astrid.packs.cloud_tools.transfer import TransferError, safe_join
 from astrid.packs.cloud_tools.transport import (
     SKILL,
     CallRequest,
@@ -54,6 +64,9 @@ DEPLOYMENT = MappingProxyType({
 
 RESULT_SCHEMA = "astrid.cloud_tools.result/v1"
 MANIFEST_NAME = "manifest.json"
+#: How long past the pinned run limit the host keeps polling a call the provider
+#: still reports as running. The provider's own deadline ends the call first.
+POLL_GRACE_SECONDS = 60
 POLICY_KEYS = frozenset({
     "kind", "engine", "machine_ref", "pack_digest", "lifecycle", "paid",
     "approval_ref", "consent", "gpu_types",
@@ -125,6 +138,7 @@ class _Owner:
         self.provider_account_ref = hashlib.sha256(
             b"modal\x00" + self._token("MODAL_TOKEN_ID").encode("utf-8")).hexdigest()
         self.closed = False
+        self._transport = None  # the one client of the attempt using this binding
 
     def _token(self, name: str) -> str:
         value = self._credentials(name)
@@ -141,8 +155,17 @@ class _Owner:
         return self
 
     def transport(self) -> ModalTransport:
-        return ModalTransport(DEPLOYMENT, token_id=self._token("MODAL_TOKEN_ID"),
-                              token_secret=self._token("MODAL_TOKEN_SECRET"))
+        """The one transport of the attempt in use; opened on first use, closed by ``release``."""
+        if self._transport is None:
+            self._transport = ModalTransport(DEPLOYMENT, token_id=self._token("MODAL_TOKEN_ID"),
+                                            token_secret=self._token("MODAL_TOKEN_SECRET"))
+        return self._transport
+
+    def release(self) -> None:
+        """Close the attempt's client once its run, stop or fetch is over."""
+        transport, self._transport = self._transport, None
+        if transport is not None:
+            transport.close()
 
     def close(self):
         self.closed = True
@@ -158,34 +181,66 @@ def _publish(result: CallResult, destination: Path) -> dict[str, Any]:
             or not isinstance(document.get("manifest"), dict) or not isinstance(document.get("outputs"), list)):
         raise MachineRunError("worker result differs from the agreed result document")
     manifest = document["manifest"]
-    declared = {item.get("path"): item for item in manifest.get("outputs", [])}
-    written = {path: safe_join(destination, path) for path in declared}
+    entries = manifest.get("outputs")
+    if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+        raise MachineRunError("worker result manifest does not declare its outputs")
+    try:
+        # Resolving under the staging directory rejects escapes and unsafe paths.
+        targets = {item.get("path"): safe_join(destination, item.get("path")) for item in entries}
+    except TransferError as exc:
+        raise MachineRunError("worker result declares an unsafe output path") from exc
+    if len(targets) != len(entries):
+        raise MachineRunError("worker result manifest repeats an output")
+    if MANIFEST_NAME in targets:
+        raise MachineRunError("worker result may not deliver the result manifest")
+    declared = {item.get("path"): item for item in entries}
+    delivered = {}
     for item in document["outputs"]:
-        if (not isinstance(item, dict) or item.get("path") not in written
-                or item["path"] not in declared):
+        path = item.get("path") if isinstance(item, dict) else None
+        if not isinstance(path, str) or path not in targets:
             raise MachineRunError("worker result carries an undeclared output")
-        data = base64.b64decode(item.get("content_b64") or "", validate=True)
+        if path in delivered:
+            raise MachineRunError("worker result repeats an output")
+        try:
+            data = base64.b64decode(item.get("content_b64") or "", validate=True)
+        except (TypeError, ValueError) as exc:
+            raise MachineRunError(f"worker output {path!r} is not base64 text") from exc
         digest = "sha256:" + hashlib.sha256(data).hexdigest()
-        if declared[item["path"]].get("content_hash") != digest or declared[item["path"]].get("bytes") != len(data):
-            raise MachineRunError(f"worker output {item['path']!r} differs from its manifest entry")
-        written[item["path"]].parent.mkdir(parents=True, exist_ok=True)
-        written[item["path"]].write_bytes(data)
-    if set(declared) != {item["path"] for item in document["outputs"]}:
+        if declared[path].get("content_hash") != digest or declared[path].get("bytes") != len(data):
+            raise MachineRunError(f"worker output {path!r} differs from its manifest entry")
+        delivered[path] = data
+    if set(targets) != set(delivered):
         raise MachineRunError("worker result omits a declared output")
+    # Nothing is written until the whole document checked out.
+    for path, data in delivered.items():
+        targets[path].parent.mkdir(parents=True, exist_ok=True)
+        targets[path].write_bytes(data)
     manifest_bytes = json.dumps(manifest, sort_keys=True, indent=2).encode("utf-8") + b"\n"
     (destination / MANIFEST_NAME).write_bytes(manifest_bytes)
     return {"id": result.call_id,
             "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
             "files": {MANIFEST_NAME: str(destination / MANIFEST_NAME),
-                      **{path: str(path_) for path, path_ in written.items()}},
+                      **{path: str(target) for path, target in targets.items()}},
             "process_id": document.get("process_id"), "returncode": document.get("returncode")}
 
 
 class _Driver:
-    """One admitted per-call attempt over the pinned Modal deployment."""
+    """One admitted per-call attempt over the pinned Modal deployment.
+
+    The attempt's client is reused across its polls and released once the
+    run, stop or fetch is over. A call the provider still reports as
+    running past the pinned run limit ends the run: the host's poll loop
+    has its own deadline.
+    """
 
     def __init__(self, adapter: _Owner):
         self.adapter = adapter
+        self._polling_since = None
+
+    def _release(self):
+        """End this use of the attempt's client: close it and restart the poll deadline."""
+        self._polling_since = None
+        self.adapter.release()
 
     def describe(self, call_id):
         return {"id": call_id, "placement": "modal", "machine": "cloud_tools.modal"}
@@ -226,20 +281,39 @@ class _Driver:
         return None
 
     def poll(self, call_id):
-        status = self.adapter.transport().status(call_id)
+        try:
+            now = time.monotonic()
+            if self._polling_since is None:
+                self._polling_since = now
+            limit = DEPLOYMENT["max_run_seconds"] + POLL_GRACE_SECONDS
+            if now - self._polling_since > limit:
+                raise MachineRunError(
+                    f"remote call is still running {now - self._polling_since:.0f}s after the host first "
+                    f"polled it, past the poll deadline of {limit:.0f}s")
+            status = self.adapter.transport().status(call_id)
+        except BaseException:
+            self._release()
+            raise
         if status.state is CallState.SUCCEEDED:
             return {"id": call_id, "state": "exited", "exit_code": 0}
         if status.state is CallState.ACCEPTED:
             return {"id": call_id, "state": "queued"}
         if status.state is CallState.RUNNING:
             return {"id": call_id, "state": "running"}
+        self._release()
         raise MachineRunError(f"remote call is {status.state.value}: {status.error or 'no result'}")
 
     def cancel(self, call_id):
-        return self.adapter.transport().cancel(call_id).state is CallState.CANCELLED
+        try:
+            return self.adapter.transport().cancel(call_id).state is CallState.CANCELLED
+        finally:
+            self._release()
 
     def fetch(self, call_id, destination):
-        return _publish(self.adapter.transport().fetch(call_id), Path(destination))
+        try:
+            return _publish(self.adapter.transport().fetch(call_id), Path(destination))
+        finally:
+            self._release()
 
 
 class _Modal:
