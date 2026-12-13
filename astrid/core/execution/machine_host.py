@@ -177,7 +177,19 @@ def run_machine_job_in_scope(host, record, task_data, policy, target_context, in
 
     if record.id != "vibecomfy.run":
         raise HostError("only generation runs on a rented machine")
-    owner, selected = target_context
+    if isinstance(target_context, tuple):
+        owner, selected = target_context
+    else:
+        # Older call shape: a bare provider context, with the machine resolved
+        # from the policy's kind. An entry without the Plan 32 declarations is
+        # an unpaid legacy (lifecycle None) machine.
+        from .machine_run import resolve_machine
+
+        owner, resolved = target_context, resolve_machine(policy["kind"])
+        selected = SimpleNamespace(
+            paid=getattr(resolved, "paid", False), lifecycle=getattr(resolved, "lifecycle", None),
+            contribution=getattr(resolved, "contribution", None), for_host=resolved.for_host,
+        )
     provider, job = _admit_machine_job(
         owner, selected, task_data, policy, inputs,
         root=root, task_id=task_id, attempt_id=attempt_id, fence=fence, terminal=terminal,
