@@ -65,7 +65,7 @@ def test_external_dir_off_dry_run_is_read_only_through_cli(tmp_path, monkeypatch
     record_path = service.install_selection(home, sys.platform)
     service.write_json(record_path, {"owner": service.LABEL, "program_root": str(tmp_path / "program"),
         "choices": {"skills": True, "skill_copies": False}})
-    skills.install(["foley"], ["hermes"], mechanism="external-dir")
+    skills.install(["generation"], ["hermes"], mechanism="external-dir")
     config_path = hermes_home / "config.yaml"
     config_bytes = config_path.read_bytes()
     state_bytes = state.state_path().read_bytes()

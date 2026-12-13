@@ -26,7 +26,7 @@ Read this launch's packaged Astrid skill first:
 `{{ASTRID_PACKAGE_ROOT}}/packs/_core/docs/SKILL.md`.
 For an installed capability, read its pack guide under
 `{{ASTRID_PACKAGE_ROOT}}/packs/<pack>/docs/SKILL.md`; for example,
-`{{ASTRID_PACKAGE_ROOT}}/packs/media/docs/SKILL.md` documents `media.clip_extract`.
+`{{ASTRID_PACKAGE_ROOT}}/packs/rendering/docs/SKILL.md` documents `rendering.render`.
 These files belong to the selected Astrid installation. Prefer them over
 ambient `skill://astrid` or user-home skill links that can point to another
 checkout. Do not chase a missing global link when the packaged guide exists.
