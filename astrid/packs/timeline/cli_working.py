@@ -170,6 +170,11 @@ def _discard_recoverable_outbox(outbox, expected_scope, *, return_kept_count=Fal
         if flight is not None:
             if not _valid_replay_flight(state, expected_scope, outbox):
                 return "invalid"
+            # Another actor's stamped flight (and the suffix queued behind it)
+            # is never discarded here; the refusal names the explicit adopt route.
+            from astrid.sdk.timeline.sync import _ADOPT_DISCARD, _claim_flight
+
+            _claim_flight(state, route=_ADOPT_DISCARD)
             kind = flight.get("kind") if isinstance(flight, Mapping) else None
             if kind != "assembly-admission" and _is_dry_run_flight(flight):
                 # A preview cannot land: the Runtime keeps nothing for it, so

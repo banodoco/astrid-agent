@@ -150,6 +150,56 @@ class _OutboxChanged(TimelineEditError):
     """A different writer changed the outbox before this intent was queued."""
 
 
+class FlightOwnedByAnotherActor(TimelineEditError):
+    """Another actor's in-flight request, refused for resend or discard without explicit adoption.
+
+    Typed fields: ``owner`` (the actor stamped on the flight), ``actor`` (the
+    actor that was refused), ``key`` (the flight's idempotency key) and
+    ``adopt`` (the explicit route that takes the flight over).
+    """
+
+    code = "flight_owned_by_another_actor"
+
+    def __init__(self, *, owner, actor, key, adopt):
+        self.owner, self.actor, self.key, self.adopt = owner, actor, key, adopt
+        super().__init__(
+            f"the in-flight request {key!r} belongs to actor {owner!r}, not {actor!r}; it was neither "
+            f"resent nor discarded. To take it over deliberately, adopt it: {adopt}")
+
+
+_ADOPT_FLUSH = "TimelineSession.flush(adopt=True)"
+_ADOPT_DISCARD = "TimelineSession.discard_in_flight(adopt=True)"
+_ADOPT_ASSEMBLY = "TimelineSession.admit_assembly(..., adopt=True)"
+
+
+def _current_actor():
+    """The SDK actor (ASTRID_ACTOR, else the OS user) stamped on new flights."""
+    from astrid.sdk.timeline.journal import current_actor
+
+    actor = current_actor()
+    return f"{actor['kind']}:{actor['id']}"
+
+
+def _claim_flight(state, *, adopt=False, route=_ADOPT_FLUSH):
+    """Refuse another actor's stamped flight; with ``adopt`` restamp it to this actor.
+
+    A flight without an actor stamp (written before stamping existed) keeps
+    its historical behaviour. Returns True when the flight was restamped and
+    the caller must persist the state.
+    """
+    flight = state.get("flight")
+    if not isinstance(flight, dict) or "actor" not in flight:
+        return False
+    actor = _current_actor()
+    if flight["actor"] == actor:
+        return False
+    if not adopt:
+        raise FlightOwnedByAnotherActor(owner=flight["actor"], actor=actor,
+                                        key=flight.get("key"), adopt=route)
+    flight["actor"] = actor
+    return True
+
+
 class CommitOutcomeUnknown(TimelineEditError, WorkspaceClientError):
     """A sent request whose outcome cannot yet be verified."""
 
@@ -766,14 +816,19 @@ class TimelineSession:
         return self._queue(lambda state: capture_move(self._capture_bundle(state, for_execution=True), select, on))
 
     def admit_assembly(self, child_outputs, *, replace_clips, assembler_digest, idempotency_key,
-                       rationale="Assemble ordered child visuals"):
-        """Freeze the original closure before registered assembler work."""
+                       rationale="Assemble ordered child visuals", adopt=False):
+        """Freeze the original closure before registered assembler work.
+
+        Another actor's stamped admission is resent only with ``adopt=True``.
+        """
         from astrid.core.contracts.runtime_orchestration import build_assembler_admission
         from astrid.sdk.timeline.assembly import admission_body, capture_assembly, retry_assembly
 
         child_outputs, replace_clips = copy.deepcopy(list(child_outputs)), list(replace_clips)
         with self.outbox.locked():
             state = self._state()
+            if _claim_flight(state, adopt=adopt, route=_ADOPT_ASSEMBLY):
+                self.outbox.write(state)
             flight = state["flight"]
             if _flight_kind(flight) == "assembly-admission":
                 retry_assembly(self, state, flight, child_outputs, replace_clips,
@@ -793,7 +848,8 @@ class TimelineSession:
                 idempotency_key=admission.idempotency_key))["data"]
             flight = {"kind": "assembly-admission",
                       "body": request_bytes(admission_body(prepared)).decode(),
-                      "key": prepared["idempotency_key"], "fence": uuid.uuid4().hex}
+                      "key": prepared["idempotency_key"], "fence": uuid.uuid4().hex,
+                      "actor": _current_actor()}
             with self.outbox.locked():
                 if self._state() != state:
                     raise TimelineEditError("outbox changed during assembly capture; nothing was admitted")
@@ -946,6 +1002,7 @@ class TimelineSession:
         while True:
             with self.outbox.locked():
                 state = self._state()
+                _claim_flight(state)
                 if base is not None and state["base"] != _pin(base):
                     raise TimelineEditError("outbox no longer has the original sheet basis")
                 if any(call['op'] == 'producer.guard' for call in state['pending']):
@@ -1029,6 +1086,7 @@ class TimelineSession:
             flight = in_flight
             if flight is None:
                 return None
+            _claim_flight({'flight': copy.deepcopy(flight)})
             body = json.loads(flight['body'])
             logical_key = flight.get('logical_key', flight['key'] if flight.get('explicit_key') else None)
             if (flight['path'] != self.path or logical_key != key
@@ -1140,12 +1198,17 @@ class TimelineSession:
         return self.flush(idempotency_key=idempotency_key, dry_run=dry_run, via=via)
 
     def flush(self, *, idempotency_key=None, dry_run=False, via="python", release_conflict=True,
-              expected_flight=None):
-        """Send/retry exactly one prefix; leave newer local commands untouched."""
-        return self._flush(idempotency_key=idempotency_key, dry_run=dry_run, via=via,
-                           release_conflict=release_conflict, expected_flight=expected_flight)
+              expected_flight=None, adopt=False):
+        """Send/retry exactly one prefix; leave newer local commands untouched.
 
-    def discard_in_flight(self, *, via="python"):
+        Another actor's stamped flight is refused with FlightOwnedByAnotherActor
+        unless ``adopt=True`` explicitly takes it over before the exact resend.
+        """
+        return self._flush(idempotency_key=idempotency_key, dry_run=dry_run, via=via,
+                           release_conflict=release_conflict, expected_flight=expected_flight,
+                           adopt=adopt)
+
+    def discard_in_flight(self, *, via="python", adopt=False):
         """Confirm an unknown-outcome flight, then discard it only if provably unlandable.
 
         Confirmation reads verified Runtime history for the flight's
@@ -1160,10 +1223,14 @@ class TimelineSession:
         head has moved past) is dropped with its unsent suffix. When
         history cannot be verified the flight is retained.
         Returns "committed", "not_committed", "in_flight", "invalid",
-        "clear", or "cleared_preview".
+        "clear", or "cleared_preview". Another actor's stamped flight is
+        refused with FlightOwnedByAnotherActor unless ``adopt=True``.
         """
         with self.outbox.locked():
-            flight = copy.deepcopy(self._state().get("flight"))
+            state = self._state()
+            if _claim_flight(state, adopt=adopt, route=_ADOPT_DISCARD):
+                self.outbox.write(state)
+            flight = copy.deepcopy(state.get("flight"))
         if flight is None:
             return "clear"
         if _flight_kind(flight) == "assembly-admission":
@@ -1239,6 +1306,7 @@ class TimelineSession:
                      and state.get("conflict", {}).get("details", {}).get("status") == "conflict"
                      and (state.get("evaluation") or {}).get("kind") == "function")
             if owned:
+                _claim_flight(state)
                 self._flight_body(state, release_flight, None, release_dry_run)
                 record["parts"].extend(snapshot(state, release_flight, failure)["parts"][1:])
             external = pending_id and pending_path and Path(pending_path).resolve() != self.outbox.path.resolve()
@@ -1352,11 +1420,14 @@ class TimelineSession:
                            release_conflict=release_conflict)
 
     def _flush(self, *, idempotency_key=None, dry_run=False, via="python", prepare=None,
-               release_conflict=False, expected_flight=None):
+               release_conflict=False, expected_flight=None, adopt=False):
         with self.outbox.locked():
             state = self._state()
             if expected_flight is not None and state["flight"] != expected_flight:
                 return None
+            # Before prepare: a prepare may replace (discard) the current flight.
+            if _claim_flight(state, adopt=adopt):
+                self.outbox.write(state)
             if prepare is not None:
                 prepare(state)
             flight = state["flight"]
@@ -1385,7 +1456,7 @@ class TimelineSession:
                        else f"timeline-edit-{uuid.uuid4().hex}")
                 flight = {"path": self.path, "body": request_bytes(body).decode(), "key": key,
                           "count": len(state["pending"]), "fence": uuid.uuid4().hex,
-                          "explicit_key": logical_key is not None}
+                          "explicit_key": logical_key is not None, "actor": _current_actor()}
                 if state.get("pending_close") is not None:
                     flight["pending_id"] = state["pending_close"]
                     if state.get("pending_close_path") is not None:
