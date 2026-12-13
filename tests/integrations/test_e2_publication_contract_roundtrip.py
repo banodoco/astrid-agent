@@ -42,19 +42,21 @@ def _write_pack(root: Path) -> Path:
     executor_root = root / "executors" / "render"
     executor_root.mkdir(parents=True)
     (root / "pack.yaml").write_text(
-        "\n".join(
-            (
-                "schema_version: 1",
-                "id: publication_contract_pack",
-                "name: Publication Contract Pack",
-                "version: 1.0",
-                "capabilities:",
-                "  - render",
-                "content:",
-                "  executors: executors",
-                "",
-            )
-        ),
+        json.dumps(
+            {
+                "schema_version": 3,
+                "id": "publication_contract_pack",
+                "name": "Publication Contract Pack",
+                "version": "1.0.0",
+                "pack_api": "2.0",
+                "description": "Bounded synthetic publication-contract producer pack.",
+                "capabilities": ["render"],
+                "resources": [
+                    {"kind": "implementation", "path": "executors/render/executor.yaml"},
+                ],
+            }
+        )
+        + "\n",
         encoding="utf-8",
     )
     command = (
@@ -105,7 +107,7 @@ def _write_pack(root: Path) -> Path:
 
 
 def test_publication_contract_producer_upload_fenced_settlement_roundtrip(tmp_path: Path, real_runtime) -> None:
-    pack_root = _write_pack(tmp_path / "publication-pack")
+    pack_root = _write_pack(tmp_path / "publication_contract_pack")
     daemon = real_runtime()
     host: GenericPackHost | None = None
     try:
