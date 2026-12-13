@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
+import io
 import os
 import unittest
 from unittest.mock import patch
@@ -42,7 +44,6 @@ class PackRunCliChoicesTests(unittest.TestCase):
             ("astrid.packs.generation.actions.generate_image_openai.run", (), "background"),
             ("astrid.packs.generation.actions.generate_image_openai.run", (), "moderation"),
             ("astrid.packs.rendering.actions.sprite_sheet.run", (), "upscale_filter"),
-            ("astrid.packs.rendering.actions.sprite_sheet.run", (), "ai_upscale_provider"),
             ("astrid.packs.training.actions.search_loras.run", (), "mode"),
             ("astrid.packs.training.actions.search_loras.run", (), "match_mode"),
             ("astrid.packs.training.actions.search_loras.run", (), "direction"),
@@ -59,6 +60,28 @@ class PackRunCliChoicesTests(unittest.TestCase):
                     parser = module.build_parser()
                     action = _parser_action(parser, dest=dest, parser_path=parser_path)
                     self.assertIsInstance(action.choices, StaticChoices)
+
+    def test_sprite_sheet_parser_refuses_retired_ai_upscale_flags(self) -> None:
+        module = importlib.import_module(
+            "astrid.packs.rendering.actions.sprite_sheet.run"
+        )
+        parser = module.build_parser()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(
+            SystemExit
+        ) as ctx:
+            parser.parse_args(
+                [
+                    "--animation",
+                    "run",
+                    "--subject",
+                    "cat",
+                    "--ai-upscale-provider",
+                    "fal",
+                ]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--ai-upscale-provider", stderr.getvalue())
 
 if __name__ == "__main__":
     unittest.main()
