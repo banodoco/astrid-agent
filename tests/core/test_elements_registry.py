@@ -305,6 +305,96 @@ class ElementRegistryTest(unittest.TestCase):
                 finally:
                     clear_default_registry_cache()
 
+    def test_default_registry_notices_nested_component_removal_and_addition(self) -> None:
+        """Editing a nested non-manifest file refreshes the cached corpus (#1497)."""
+        from unittest import mock
+
+        from astrid.core.element import registry as registry_module
+        from astrid.core.element.registry import clear_default_registry_cache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            packs = Path(tmp) / "packs"
+            write_pack_element(packs / "demo", "effects", "nested-probe", pack_id="demo", label="Before")
+            finalize_v3_pack(packs / "demo", [("effects", "nested-probe")])
+            component = packs / "demo" / "rendering" / "elements" / "effects" / "nested-probe" / "component.tsx"
+            real_discover = registry_module.discover_packs
+            with mock.patch.dict("os.environ", {"ASTRID_PACKS_PATH": str(packs)}):
+                clear_default_registry_cache()
+                try:
+                    with mock.patch.object(registry_module, "discover_packs", wraps=real_discover) as discover:
+                        first = registry_module.load_default_registry()
+                        self.assertEqual(first.get("effects", "nested-probe").metadata["label"], "Before")
+                        discovery_count = discover.call_count
+                        self.assertGreater(discovery_count, 0)
+                        # An unchanged root keeps serving the cached registry.
+                        registry_module.load_default_registry()
+                        self.assertEqual(discover.call_count, discovery_count)
+                        # Removing the nested component invalidates the element.
+                        component.unlink()
+                        third = registry_module.load_default_registry()
+                        self.assertGreater(discover.call_count, discovery_count)
+                        with self.assertRaises(KeyError):
+                            third.get("effects", "nested-probe")
+                        discovery_count = discover.call_count
+                        # Restoring the nested component revives the element.
+                        component.write_text(
+                            "export default function Element() { return null; }\n",
+                            encoding="utf-8",
+                        )
+                        stamp = component.stat()
+                        os.utime(component, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
+                        fourth = registry_module.load_default_registry()
+                        self.assertGreater(discover.call_count, discovery_count)
+                        self.assertEqual(fourth.get("effects", "nested-probe").metadata["label"], "Before")
+                finally:
+                    clear_default_registry_cache()
+
+    def test_schema_cache_invalidates_when_nested_component_is_removed(self) -> None:
+        """A removed nested component stops the cached schema from validating (#1497)."""
+        from unittest import mock
+
+        from astrid.core.element.registry import clear_default_registry_cache
+        from astrid.sdk import timeline_address
+
+        with tempfile.TemporaryDirectory() as tmp:
+            packs = Path(tmp) / "packs"
+            element = "nested-schema-probe"
+            write_pack_element(
+                packs / "demo", "effects", element, pack_id="demo", label="Probe")
+            (packs / "demo" / "elements" / "effects" / element / "element.yaml").write_text(
+                json.dumps({
+                    "id": element, "kind": "effect", "pack_id": "demo",
+                    "metadata": {"label": "Probe"},
+                    "schema": {"type": "object", "properties": {"old": {"type": "boolean"}}},
+                    "defaults": {},
+                }), encoding="utf-8")
+            finalize_v3_pack(packs / "demo", [("effects", element)])
+            component = packs / "demo" / "rendering" / "elements" / "effects" / element / "component.tsx"
+            for store in (timeline_address._SCHEMAS, timeline_address._SCHEMA_BINDINGS,
+                          timeline_address._SCHEMA_PROVIDER_HINTS):
+                store.pop(element, None)
+            with mock.patch.dict("os.environ", {"ASTRID_PACKS_PATH": str(packs)}):
+                clear_default_registry_cache()
+                try:
+                    schema = timeline_address.element_schema(element)
+                    self.assertEqual(schema["properties"], {"old": {"type": "boolean"}})
+                    component.unlink()
+                    with self.assertRaises(timeline_address.ElementManifestInvalid):
+                        timeline_address.element_schema(element)
+                    component.write_text(
+                        "export default function Element() { return null; }\n",
+                        encoding="utf-8",
+                    )
+                    stamp = component.stat()
+                    os.utime(component, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
+                    restored = timeline_address.element_schema(element)
+                    self.assertEqual(restored["properties"], {"old": {"type": "boolean"}})
+                finally:
+                    for store in (timeline_address._SCHEMAS, timeline_address._SCHEMA_BINDINGS,
+                                  timeline_address._SCHEMA_PROVIDER_HINTS):
+                        store.pop(element, None)
+                    clear_default_registry_cache()
+
     def test_element_schema_retries_after_element_is_installed_in_same_process(self) -> None:
         from unittest import mock
 

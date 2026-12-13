@@ -278,7 +278,7 @@ def _nothing(tl: Any, raw: str) -> str:
 
 _SCHEMA_LOCK = Lock()
 _SCHEMAS: dict[str, Any] = {}
-_SCHEMA_BINDINGS: dict[str, tuple[str, Path, Path, tuple[int, int, int, int], tuple[int, int, int, int]]] = {}
+_SCHEMA_BINDINGS: dict[str, tuple[str, Path, Path, tuple[int, int, int, int], tuple[int, int, int, int], Path, tuple[int, int, int, int] | None]] = {}
 # Installed-packs stamp for entries resolved through a clip-type alias, keyed by the alias name.
 # An exact element installed later must shadow the cached alias, so these entries are only
 # current while the stamp is unchanged; exact entries need no stamp and keep the fast path.
@@ -306,9 +306,15 @@ def _file_identity(path: Path) -> tuple[int, int, int, int] | None:
 
 
 def _schema_binding(definition: Any, manifest: Path) -> tuple[
-    str, Path, Path, tuple[int, int, int, int], tuple[int, int, int, int]
+    str, Path, Path, tuple[int, int, int, int], tuple[int, int, int, int], Path, tuple[int, int, int, int] | None
 ] | None:
-    """Pack id, element root and pack/element manifest identities for a resolved schema."""
+    """Pack id, element root and pack/element manifest identities for a resolved schema.
+
+    The executable file identity (component, or the Python entry for a
+    ``python`` adapter) joins the binding so removing a nested file in an
+    installed pack invalidates the cached schema instead of validating
+    against a stale definition (#1497).
+    """
     element_root = Path(definition.root).resolve()
     pack_root = next((parent for parent in element_root.parents if (parent / "pack.yaml").is_file()), None)
     if pack_root is None:
@@ -318,17 +324,27 @@ def _schema_binding(definition: Any, manifest: Path) -> tuple[
     if pack_identity is None or element_identity is None:
         return None
     pack_id = str((definition.metadata or {}).get("pack_id") or definition.source.removeprefix("pack:"))
-    return pack_id, element_root, pack_manifest, pack_identity, element_identity
+    runtime = definition.runtime if isinstance(definition.runtime, dict) else {}
+    entry = runtime.get("entry")
+    if runtime.get("adapter") == "python" and isinstance(entry, str) and entry:
+        executable = (pack_root / entry).resolve()
+    else:
+        executable = element_root / "component.tsx"
+    return (pack_id, element_root, pack_manifest, pack_identity, element_identity,
+            executable, _file_identity(executable))
 
 
 def _cached_schema_is_current(binding: tuple) -> bool:
-    _, element_root, pack_manifest, pack_identity, element_identity = binding
+    if len(binding) != 7:
+        return False
+    _, element_root, pack_manifest, pack_identity, element_identity, executable, executable_identity = binding
     from astrid.core.element.schema import ELEMENT_MANIFEST_NAMES
 
     manifest = next((element_root / name for name in ELEMENT_MANIFEST_NAMES
                      if (element_root / name).is_file()), element_root / "element.yaml")
     return (_file_identity(pack_manifest) == pack_identity
-            and _file_identity(manifest) == element_identity)
+            and _file_identity(manifest) == element_identity
+            and _file_identity(executable) == executable_identity)
 
 
 def _installed_packs_fingerprint() -> Any:

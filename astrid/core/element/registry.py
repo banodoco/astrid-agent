@@ -20,7 +20,6 @@ from astrid.core.pack import (
     pack_element_kind_descriptors,
     validate_element_pack_id,
 )
-from astrid.core.pack._common import PACK_MANIFEST_NAMES
 from astrid.core.pack.alias_resolver import (
     AliasResolver,
     _register_pack_aliases,
@@ -31,7 +30,6 @@ from astrid.core.pack.walkers import iter_element_manifest_paths
 from astrid.core.registry import CapabilityRegistry
 
 from .schema import (
-    ELEMENT_MANIFEST_NAMES,
     ElementDefinition,
     ElementKind,
     ElementValidationError,
@@ -247,17 +245,20 @@ def _pack_roots(project_root, extra_pack_roots):
     return tuple(paths)
 
 
-# Manifest files the registry load actually reads: pack manifests feed
-# discovery, element manifests feed the element loader.
-_FINGERPRINT_FILE_NAMES = frozenset((*ELEMENT_MANIFEST_NAMES, *PACK_MANIFEST_NAMES))
+# Generated/vendored trees the loader never reads; pruning them bounds the
+# fingerprint walk (#1497).
+_FINGERPRINT_EXCLUDED_DIRS = frozenset(("__pycache__", ".git", "node_modules"))
 
 
 def _root_state(roots):
     """Fingerprint each pack root for cache validation.
 
     The root directory's own mtime cannot see in-place edits, so each entry
-    also carries ``(path, size, mtime_ns)`` for every pack and element
-    manifest under the root.  Computed only when the registry is asked.
+    also carries ``(path, size, mtime_ns)`` for every file under the root:
+    manifests alone miss edits to nested files the loader depends on, such
+    as an element's component, assets, or Python entry (#1497).  Stat-only
+    (no file reads), so an unchanged root still serves the cached corpus
+    without rediscovery.  Computed only when the registry is asked.
     """
     state = []
     for root in roots:
@@ -268,10 +269,8 @@ def _root_state(roots):
             continue
         files = []
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [name for name in dirnames if name not in ("__pycache__", ".git")]
+            dirnames[:] = [name for name in dirnames if name not in _FINGERPRINT_EXCLUDED_DIRS]
             for filename in filenames:
-                if filename not in _FINGERPRINT_FILE_NAMES:
-                    continue
                 path = Path(dirpath) / filename
                 try:
                     stamp = path.stat()
