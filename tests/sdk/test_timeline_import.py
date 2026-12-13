@@ -619,6 +619,7 @@ _ARC6_ELEMENTS = [
      "revision": None, "pinned": False},
 ]
 _ARC6_ASSET = {"media_id": _ARC6_M, "managedCopy": dict(_ARC6_MANAGED)}
+_ARC6_MANIFEST_KEYS = {"format", "name", "exported_at", "astrid", "theme", "media", "elements", "transcripts"}
 
 
 def _arc6_entry(source_id):
@@ -685,7 +686,7 @@ class _Arc6Transport:
                 "filename": "media-a.bin"}
 
 
-def _arc6_export(tmp_path, bundle, selection, name="selected.astrid"):
+def _arc6_source(bundle):
     transport = _Arc6Transport()
 
     class Timelines:
@@ -697,6 +698,11 @@ def _arc6_export(tmp_path, bundle, selection, name="selected.astrid"):
         projects=SimpleNamespace(show=lambda _ref: SimpleNamespace(ok=True, data={"project_id": _ARC6_SRC})),
         timelines=Timelines(), _transport=transport,
     )
+    return client, transport
+
+
+def _arc6_export(tmp_path, bundle, selection, name="selected.astrid"):
+    client, transport = _arc6_source(bundle)
     plan = export_plan(client, _ARC6_SRC, "main", selection=selection)
     path = tmp_path / name
     export_timeline(client, _ARC6_SRC, "main", path, selection=plan)
@@ -790,6 +796,16 @@ def test_arc6_reopens_selected_archive_exact_bytes_remaps_and_declared_copy(tmp_
     assert manifest["transcripts"] == plan["manifest"]["transcripts"]
     assert manifest["elements"] == _ARC6_ELEMENTS
     assert not any(_ARC6_SOURCE_PATH.encode() in body for body in bodies.values())
+    # The selection, and with it `referenced`, is plan-only: the manifest
+    # carries exactly the writer's keys.
+    assert set(manifest) == _ARC6_MANIFEST_KEYS
+    assert plan["selection"]["mode"] == "referenced"
+    assert plan["selection"]["snapshot"] == {
+        "timeline": hashlib.sha256(bodies["timeline.json"]).hexdigest(),
+        "referenced": hashlib.sha256(json.dumps([_ARC6_REF_SRC], separators=(",", ":")).encode()).hexdigest(),
+        "transcripts": {_arc6_entry(source_id): _ARC6_DOCS[source_id][3]
+                        for source_id in ("arc2-extra", "arc2-ref")},
+    }
 
     timeline = json.loads(bodies["timeline.json"])
     # P2 declared cleanup: the locator is gone, everything else of the asset stays.
@@ -880,6 +896,93 @@ def test_arc6_zero_association_reopens_with_every_transcript_excluded(tmp_path):
     # The opaque association lookalike selects nothing and is not remapped.
     assert parent["extension_fields"] == {_ARC6_NS: _ARC6_OPAQUE}
     assert parent["registry"]["assets"]["asset-arc2-a"] == _ARC6_ASSET
+
+
+def test_arc6_unselected_export_is_complete_backup_and_reopens(tmp_path):
+    # RULING (astrid-dev#4451): no selection is a complete backup. Every
+    # matching transcript, the draft and production ones included, travels.
+    bundle = _arc6_bundle()
+    saved = copy.deepcopy(bundle)
+    client, transport = _arc6_source(bundle)
+    plan = export_plan(client, _ARC6_SRC, "main", selection=None)
+    path = tmp_path / "backup.astrid"
+    export_timeline(client, _ARC6_SRC, "main", path, selection=None)
+    assert bundle == saved
+    assert set(transport.streamed) == {"/v1/objects/sha256%3A" + _ARC6_HEX}
+
+    every = sorted(_arc6_entry(source_id) for source_id in _ARC6_DOCS)
+    assert set(plan) == {"manifest", "timeline", "transcripts", "media", "selection"}
+    assert set(plan["selection"]) == {"mode", "referenced", "extra", "excluded", "snapshot"}
+    assert plan["selection"]["mode"] == "backup"
+    assert plan["selection"]["referenced"] == [_ARC6_REF_SRC]
+    assert plan["selection"]["extra"] == []
+    assert plan["selection"]["excluded"] == []
+    assert plan["manifest"]["transcripts"] == every
+    assert set(plan["manifest"]) == _ARC6_MANIFEST_KEYS
+
+    with zipfile.ZipFile(path) as archive:
+        bodies = {entry: archive.read(entry) for entry in archive.namelist()}
+    assert set(bodies) == {"manifest.json", "timeline.json", _ARC6_MA, *every}
+    assert bodies[_ARC6_MA] == _ARC6_BYTES
+    assert hashlib.sha256(bodies[_ARC6_MA]).hexdigest() == _ARC6_HEX
+    for source_id, (_src_id, _dst_id, text, digest) in _ARC6_DOCS.items():
+        body = bodies[_arc6_entry(source_id)]
+        assert hashlib.sha256(body).hexdigest() == digest
+        assert json.loads(body) == {
+            "media_id": _ARC6_M, "schema": "media.transcript/v1", "source_id": source_id, "text": text}
+    assert plan["selection"]["snapshot"] == {
+        "timeline": hashlib.sha256(bodies["timeline.json"]).hexdigest(),
+        "referenced": hashlib.sha256(json.dumps([_ARC6_REF_SRC], separators=(",", ":")).encode()).hexdigest(),
+        "transcripts": {_arc6_entry(source_id): _ARC6_DOCS[source_id][3] for source_id in _ARC6_DOCS},
+    }
+    # `referenced` and the selection are plan-only: not in the manifest and in
+    # no entry name.
+    manifest = json.loads(bodies["manifest.json"])
+    assert set(manifest) == _ARC6_MANIFEST_KEYS
+    assert manifest["transcripts"] == every
+    assert manifest["media"] == plan["manifest"]["media"] == [{
+        "sha256": _ARC6_HEX, "size": len(_ARC6_BYTES),
+        "media_type": "application/octet-stream", "original_name": "media-a.bin"}]
+    assert manifest["elements"] == _ARC6_ELEMENTS
+    assert not any("referenced" in entry or "selection" in entry for entry in bodies)
+    assert not any(_ARC6_SOURCE_PATH.encode() in body for body in bodies.values())
+    timeline = json.loads(bodies["timeline.json"])
+    assert "selection" not in timeline and "referenced" not in timeline
+    assert timeline["parent"]["config"]["bundle"]["transcriptReferences"]["associations"] == [_ARC6_ASSOC]
+
+    target, uploads, commits = _arc6_target()
+    receipt = timeline_import.import_timeline(target, path, _ARC6_DST)
+    assert len(uploads) == 1
+    upload_kwargs, raw = uploads[0]
+    assert raw == _ARC6_BYTES
+    assert upload_kwargs["expected_digest"] == _ARC6_M
+    assert upload_kwargs["project"] == _ARC6_DST
+    assert receipt["media"] == {"count": 1, "bytes": len(_ARC6_BYTES),
+                                 "uploaded": 1, "uploaded_bytes": len(_ARC6_BYTES)}
+    assert len(commits) == 1
+    project_id, body, _key = commits[0]
+    assert project_id == _ARC6_DST
+    assert "selection" not in body and "referenced" not in body
+    # All four transcripts arrive, each under its fields.md destination id
+    # (the importer orders them by destination id).
+    assert body["transcripts"] == [
+        {"document_id": _ARC6_DOCS[source_id][1], "kind": "media.transcript", "content": {
+            "media_id": _ARC6_M, "schema": "media.transcript/v1", "source_id": source_id,
+            "text": _ARC6_DOCS[source_id][2]}}
+        for source_id in ("arc2-prod", "arc2-extra", "arc2-draft", "arc2-ref")]
+    publication = body["publication"]
+    parent = publication["parent_composition"]
+    assert parent["config"]["bundle"]["transcriptReferences"] == {
+        "schema": "media.transcript.references/v1",
+        "associations": [{"assetId": "asset-arc2-a", "documentId": _ARC6_REF_DST}]}
+    assert parent["extension_fields"] == {_ARC6_NS: _ARC6_OPAQUE}
+    # The declared managed copy keeps its digest; the closure is that one object.
+    assert parent["registry"]["assets"] == {
+        "asset-arc2-a": _ARC6_ASSET, "asset-arc2-b": {}, "asset-arc2-c": {}}
+    assert publication["dependency_manifest"]["media"] == [
+        {"media_id": _ARC6_M, "content_digest": _ARC6_M}]
+    internal = publication["internal_timeline_revisions"][0]["payload"]
+    assert internal["registry"]["assets"] == {"asset-arc2-a": _ARC6_ASSET}
 
 
 def test_arc6_rejects_same_size_media_substitution_before_upload(tmp_path):
