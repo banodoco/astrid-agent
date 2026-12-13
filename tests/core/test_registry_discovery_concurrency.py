@@ -537,3 +537,75 @@ def test_miss_during_discovery_waits_for_and_returns_new_publication(monkeypatch
     assert second.get("effects", "text-card").metadata["label"] == original_label
     assert "caller-only-element" not in {item.id for item in second.list("effects")}
     _clear_cache()
+
+
+def test_hit_during_peer_removal_refresh_is_revalidated(monkeypatch, tmp_path: Path):
+    """A hit served from a snapshot a peer is refreshing past must revalidate (#1542).
+
+    The pack removal changes the root state while a peer discovery is paused.
+    An arriving lookup first sees the stale snapshot hit, then must wait for
+    the serialized revalidation instead of returning the removed element.
+    """
+    discovery_started = threading.Event()
+    release_discovery = threading.Event()
+    stale_hit_seen = threading.Event()
+    state = {"mtime": 0}
+    discoveries = 0
+
+    class FakeRegistry:
+        def __init__(self, elements=(), **_kwargs):
+            self.elements = set(elements)
+
+        def register(self, element):
+            self.elements.add(element)
+
+        def get(self, _kind, element_id):
+            return element_id if element_id in self.elements else None
+
+    def load_data(*_key):
+        nonlocal discoveries
+        discoveries += 1
+        if discoveries == 1:
+            return (("known",), registry.ELEMENT_KIND_REGISTRY, ())
+        # The removal refresh: paused mid-discovery, corpus has no "known".
+        discovery_started.set()
+        assert release_discovery.wait(10)
+        return ((), registry.ELEMENT_KIND_REGISTRY, ())
+
+    def find_removed(loaded):
+        result = loaded.get("effects", "known")
+        if result is not None and threading.current_thread().name.startswith("arriving"):
+            stale_hit_seen.set()
+        return result
+
+    monkeypatch.setattr(registry, "ElementRegistry", FakeRegistry)
+    monkeypatch.setattr(registry, "create_shared_alias_resolver", lambda: None)
+    monkeypatch.setattr(registry, "_register_pack_aliases", lambda *_args: None)
+    monkeypatch.setattr(registry, "_pack_roots", lambda *_args: (tmp_path / "packs",))
+    monkeypatch.setattr(registry, "_root_state", lambda _roots: (state["mtime"],))
+    monkeypatch.setattr(registry, "_load_default_registry_data", load_data)
+    _clear_cache()
+    registry.load_default_registry(project_root=tmp_path)  # warm: publishes "known" at state 0
+    state["mtime"] = 1  # the pack removal changes the root state
+
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="arriving") as pool:
+        refreshing = pool.submit(
+            registry.lookup_default_registry,
+            lambda loaded: loaded.get("effects", "known"),
+            project_root=tmp_path,
+        )
+        assert discovery_started.wait(10)
+        arriving = pool.submit(registry.lookup_default_registry, find_removed, project_root=tmp_path)
+        assert stale_hit_seen.wait(10)
+        # The arriving hit must not return the removed element from the stale
+        # snapshot; it waits for the peer publication to revalidate against.
+        assert not arriving.done()
+        release_discovery.set()
+        found_refreshing, _ = refreshing.result(timeout=10)
+        found_arriving, registry_after = arriving.result(timeout=10)
+
+    assert found_refreshing is None
+    assert found_arriving is None
+    assert "known" not in registry_after.elements
+    assert discoveries == 2  # one initial publication and one shared removal refresh
+    _clear_cache()
