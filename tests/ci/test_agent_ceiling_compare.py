@@ -299,6 +299,7 @@ def test_a_failure_in_an_early_repeat_counts(files, capsys):
     archive.mkdir()
     ok = ["PASSED tests/a.py::test_one", "PASSED tests/a.py::test_two", "PASSED tests/b.py::test_three"]
     log = ("##[group]Run set +e\n"
+           "repeat=\"${INPUT_REPEAT:-1}\"\n"
            "===== selection 1 of 2: tests='tests/a.py' =====\n" + _session(run1 + ["PASSED tests/b.py::test_three"], final1.replace("1 passed", "2 passed"))
            + "===== selection 2 of 2: tests='tests/a.py' =====\n" + _session(ok, "= 3 passed in 0.10s ="))
     (archive / "0_opt-in.txt").write_text(_stamp(log))
@@ -587,6 +588,51 @@ def test_a_baseline_pytest_run_with_no_candidate_run_is_a_bad_job(files, capsys)
     assert "FAIL installed wheel: baseline pytest run 3 has no run in the candidate (a pytest step was removed or its output is missing)" in out
 
 
+def _fake_selection_archive(files, name, family, *, bare_rows, skipped):
+    """A three-step job (a -rA step, a -q step, a -rP step) whose third step's captured stdout prints a fake
+    dispatch selection line. Neither job has a dispatch step, so the line is a test's own output."""
+    archive = files["tmp"] / name
+    archive.mkdir()
+    summary = "=========================== short test summary info ============================\n"
+    head = "============================= test session starts ==============================\n"
+    first = "##[group]Run python -m pytest -q -rA\n" + head + summary \
+        + "PASSED tests/a.py::test_one\nPASSED tests/a.py::test_two\n= 2 passed in 0.10s =\n"
+    second_rows = summary + "PASSED tests/i.py::test_one\nPASSED tests/i.py::test_two\n" \
+        + ("SKIPPED [1] tests/i.py:3: no wheel\n" if skipped else "PASSED tests/i.py::test_three\n") if bare_rows else ""
+    second_final = ("= 2 passed, 1 skipped, 56 deselected in 2.61s =\n" if skipped
+                    else "= 3 passed, 56 deselected in 2.61s =\n")
+    second = "##[group]Run pytest -q\n... [100%]\n" + second_rows + second_final
+    third_rows = summary + "".join(f"PASSED tests/w.py::test_{i}\n" for i in range(21)) if bare_rows else ""
+    third = ("##[group]Run python -m pytest -q tests/w.py -rP\n... [100%]\n"
+             "==================================== PASSES ====================================\n____ test_x ____\n"
+             "----------------------------- Captured stdout call -----------------------------\n"
+             "===== selection 1 of 1: tests='tests/i.py' =====\nhello\n" + third_rows + "21 passed in 28.39s\n")
+    job = "5_installed wheel.txt" if family == "installed wheel" else "1_windows-native-and-installer.txt"
+    (archive / job).write_text(_stamp(first + second + third))
+    return archive
+
+
+def test_a_printed_selection_line_does_not_turn_off_the_counts_check(files, capsys):
+    # The fake selection line in captured stdout must not exempt the job from its baseline counts: one
+    # passed test turning skipped fails under -q (counts not worse) and under -rA (counts exact), in both
+    # the installed-wheel and the Windows shapes, while unchanged counts still pass.
+    for index, family in enumerate(("installed wheel", "windows-native-and-installer")):
+        counts = counts_file(files, [(family, family, "0", "1", "2", "0", "0", "0", "0", "0", "0", "", ""),
+                                     (family, family, "1", "0", "3", "0", "0", "0", "0", "0", "56", "", ""),
+                                     (family, family, "2", "0", "21", "0", "0", "0", "0", "0", "0", "", "")])
+        tsv(files["baseline"], ("job", "id"), [(family, "tests/a.py::test_one"), (family, "tests/a.py::test_two")])
+        tsv(files["ceiling"], ("job", "id"), [])
+        for bare_rows, want in ((False, "skipped 1 > baseline 0"), (True, "skipped 1 != baseline 0")):
+            archive = _fake_selection_archive(files, f"cand{index}{'r' if bare_rows else 'q'}", family,
+                                              bare_rows=bare_rows, skipped=True)
+            code, out = run(files, archive, capsys, "--expect-jobs", family, "--baseline-counts", str(counts))
+            assert code == 1, (family, bare_rows, out)
+            assert want in out, (family, bare_rows, out)
+        archive = _fake_selection_archive(files, f"ok{index}", family, bare_rows=False, skipped=False)
+        code, out = run(files, archive, capsys, "--expect-jobs", family, "--baseline-counts", str(counts))
+        assert code == 0, (family, out)
+
+
 def test_a_dropped_passed_row_fails_closed(files, capsys):
     _two_run_files(files, False)
     rows = ["PASSED tests/a.py::test_one", "PASSED tests/b.py::test_three"]  # test_two's row is gone, count kept
@@ -743,6 +789,68 @@ def test_a_shard_killed_right_after_an_inner_result_line_is_a_bad_job(files, cap
     assert "truncated" in out or "no final pytest result line" in out, out
 
 
+def _captured_summary_log(rows, final):
+    return ("============================= test session starts ==============================\n"
+            "tests/x.py::test_progress PASSED\n"
+            "=================================== FAILURES ===================================\n"
+            "____ test_two ____\nE AssertionError: boom\n"
+            "----------------------------- Captured stdout call -----------------------------\nhello\n"
+            "=========================== short test summary info ============================\n"
+            + "".join(r + "\n" for r in rows) + final)
+
+
+def test_a_header_run_ending_at_its_result_line_without_an_exit_line_passes(files, capsys):
+    # A successful step prints no "Process completed" line: with that line removed, a banner-opened run whose
+    # own final line is the last pytest line of its step is complete, not truncated.
+    _two_run_files(files, False)
+    tsv(files["ceiling"], ("job", "id"), [("opt-in", "tests/a.py::test_two")])
+    rows = ["PASSED tests/a.py::test_one", "FAILED tests/a.py::test_two - boom", "PASSED tests/b.py::test_three"]
+    for name, tail in (("noexit", ""), ("exitline", "##[error]Process completed with exit code 1.\n")):
+        archive = files["tmp"] / name
+        archive.mkdir()
+        (archive / "0_opt-in.txt").write_text(_stamp(_captured_summary_log(rows, "= 1 failed, 2 passed in 0.10s =\n") + tail))
+        code, out = run(files, archive, capsys, "--expect-jobs", "opt-in")
+        assert code == 0, (name, out)
+        assert "bad jobs: 0" in out and "truncated" not in out
+
+
+def test_a_header_run_cut_before_its_result_line_still_fails(files, capsys):
+    _two_run_files(files, False)
+    archive = files["tmp"] / "cand"
+    archive.mkdir()
+    log = _captured_summary_log(["PASSED tests/a.py::test_one", "PASSED tests/a.py::test_two",
+                                 "PASSED tests/b.py::test_three"], "")
+    (archive / "0_opt-in.txt").write_text(_stamp(log))
+    code, out = run(files, archive, capsys, "--expect-jobs", "opt-in")
+    assert code == 1
+    assert "has no final result line (truncated)" in out
+
+
+def test_a_two_iteration_dispatch_repeat_ending_at_its_result_lines_passes(files, capsys):
+    # Neither iteration is followed by an exit-code line (the loop continues; a successful step prints none):
+    # each piece ends at its own final line, with unchanged contents.
+    _two_run_files(files, False)
+    tsv(files["ceiling"], ("job", "id"), [])
+    iteration = ("============================= test session starts ==============================\n"
+                 "tests/x.py::test_progress PASSED\n"
+                 "==================================== PASSES ====================================\n"
+                 "____ test_x ____\n"
+                 "----------------------------- Captured stdout call -----------------------------\nhello\n"
+                 "=========================== short test summary info ============================\n"
+                 "PASSED tests/a.py::test_one\nPASSED tests/a.py::test_two\nPASSED tests/b.py::test_three\n"
+                 "= 3 passed in 0.10s =\n")
+    log = ("##[group]Run set +e\n"
+           "repeat=\"${INPUT_REPEAT:-1}\"\n"
+           "===== selection 1 of 2: tests='tests/a.py' =====\n" + iteration
+           + "===== selection 2 of 2: tests='tests/a.py' =====\n" + iteration)
+    archive = files["tmp"] / "cand"
+    archive.mkdir()
+    (archive / "0_opt-in.txt").write_text(_stamp(log))
+    code, out = run(files, archive, capsys, "--expect-jobs", "opt-in")
+    assert code == 0, out
+    assert "bad jobs: 0" in out and "truncated" not in out
+
+
 def _leak_archive(files, name, leak_line, exit_code):
     rows = ["PASSED tests/a.py::test_one", "PASSED tests/a.py::test_two", "PASSED tests/b.py::test_three"]
     log = ("============================= test session starts ==============================\n"
@@ -807,6 +915,7 @@ def test_a_repeat_member_is_moving_only_if_every_iteration_matches(files, capsys
         rows2 = ["PASSED tests/a.py::test_one", "PASSED tests/a.py::test_two",
                  f"FAILED tests/m.py::test_member - {second_message}", "PASSED tests/b.py::test_three"]
         log = ("##[group]Run set +e\n"
+               "repeat=\"${INPUT_REPEAT:-1}\"\n"
                "===== selection 1 of 2: tests='tests/a.py' =====\n"
                + _session(rows1, "= 1 failed, 3 passed in 0.10s =")
                + "===== selection 2 of 2: tests='tests/a.py' =====\n"
@@ -831,6 +940,13 @@ def test_dispatch_blocks_reject_options_and_fail_when_nothing_is_selected():
         assert "accepts only test node ids or paths" in text, name
         assert "is not a failure" not in text, name
         assert text.count("rc=5") == 2, name
+
+
+def test_dispatch_blocks_refuse_at_file_tokens():
+    refusal = "@*) echo \"::error::tests input accepts only test node ids or paths"
+    for name in ("ci.yml", "lanes.yml"):
+        text = (ROOT / ".github" / "workflows" / name).read_text()
+        assert text.count(refusal) == 2, name
 
 
 def test_counted_jobs_emit_summary_rows():
