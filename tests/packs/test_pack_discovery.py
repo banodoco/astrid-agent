@@ -20,11 +20,17 @@ def write_pack(root: Path, pack_id: str, *, folder: str | None = None) -> Path:
     (pack_root / "pack.yaml").write_text(
         "\n".join(
             [
-                "schema_version: 2",
+                "schema_version: 3",
+                'pack_api: "2.0"',
                 f"id: {pack_id}",
                 f"name: {pack_id.title()} Pack",
                 "version: 1.0.0",
                 "capabilities: [test]",
+                "documents:",
+                "  note:",
+                "    format_version: 1",
+                "    schema:",
+                "      type: object",
             ]
         )
         + "\n",
@@ -75,7 +81,7 @@ def write_orchestrator(root: Path, folder: str, orchestrator_id: str) -> Path:
 
 
 def write_element(root: Path, kind: str, element_id: str, *, pack_id: str) -> Path:
-    element_root = root / "elements" / kind / element_id
+    element_root = root / "rendering" / "elements" / kind / element_id
     element_root.mkdir(parents=True)
     (element_root / "component.tsx").write_text("export default function Element() { return null; }\n", encoding="utf-8")
     singular = {"effects": "effect", "animations": "animation", "transitions": "transition"}[kind]
@@ -94,6 +100,21 @@ def write_element(root: Path, kind: str, element_id: str, *, pack_id: str) -> Pa
         + "\n",
         encoding="utf-8",
     )
+    # Schema v3 elements are discovered only through a rendering declaration.
+    manifest_path = root / "pack.yaml"
+    manifest_text = manifest_path.read_text(encoding="utf-8")
+    entry = (
+        f"  {kind}/{element_id}:\n"
+        "    type: element\n"
+        f"    path: rendering/elements/{kind}/{element_id}/element.yaml\n"
+        "    resources:\n"
+        "    - kind: implementation\n"
+        f"      path: rendering/elements/{kind}/{element_id}/component.tsx\n"
+    )
+    if "\nrendering:\n" in manifest_text or manifest_text.startswith("rendering:\n"):
+        manifest_path.write_text(manifest_text + entry, encoding="utf-8")
+    else:
+        manifest_path.write_text(manifest_text + "rendering:\n" + entry, encoding="utf-8")
     return element_root
 
 
@@ -127,35 +148,36 @@ class PackDiscoveryTest(unittest.TestCase):
         executor_registry = load_executor_registry()
         orchestrator_registry = load_orchestrator_registry(executor_registry=executor_registry)
 
-        self.assertGreaterEqual(len(executor_registry.list()), 51)
-        # Orchestrators were folded into pack.yaml actions (schema_version 3):
-        # only actions opted in with metadata.local_orchestrator remain.
-        self.assertIn("h3_av.transform", orchestrator_registry.as_mapping())
-        self.assertIn("video_editing.cut", executor_registry.as_mapping())
-        self.assertIn("moirae.moirae", executor_registry.as_mapping())
-        self.assertIn("media.clip_extract", executor_registry.as_mapping())
-        self.assertEqual(
-            sorted(executor.id for executor in executor_registry.list() if "clip_extract" in executor.id),
-            ["media.clip_extract"],
-        )
-        self.assertIn("video_editing.hype", executor_registry.as_mapping())
-        self.assertNotIn("video_editing.hype", orchestrator_registry.as_mapping())
+        # Floor 47 = 51 - 4 executors moved to poms_packs and recorded in
+        # config/astrid-beta-capabilities.json: media.clip_extract (:562-565),
+        # moirae.moirae (:741-744), video_editing.cut (:1251-1254) and
+        # video_editing.hype (:1283-1285). h3_av declares no actions or
+        # local_orchestrator in astrid/packs/h3_av/pack.yaml, so there is no
+        # h3_av.transform orchestrator to assert.
+        self.assertGreaterEqual(len(executor_registry.list()), 47)
 
     def test_canonical_content_roots_are_used_for_discovery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             packs_root = Path(tmp) / "packs"
             pack_root = write_pack(packs_root, "builtin")
+            # Schema v3 has no content map: executors/orchestrators roots have
+            # no v3 equivalent and are found under the pack, while the element
+            # root moves to a rendering declaration.
             (pack_root / "pack.yaml").write_text(
                 "\n".join(
                     [
-                        "schema_version: 2",
+                        "schema_version: 3",
+                        'pack_api: "2.0"',
                         "id: builtin",
                         "name: Builtin Pack",
                         "version: 1.0.0",
-                        "content:",
-                        "  executors: executors",
-                        "  orchestrators: orchestrators",
-                        "  elements: ui_elements",
+                        "rendering:",
+                        "  effects/stamp:",
+                        "    type: element",
+                        "    path: rendering/elements/effects/stamp/element.yaml",
+                        "    resources:",
+                        "    - kind: implementation",
+                        "      path: rendering/elements/effects/stamp/component.tsx",
                     ]
                 )
                 + "\n",
@@ -165,7 +187,7 @@ class PackDiscoveryTest(unittest.TestCase):
             (pack_root / "orchestrators").mkdir()
             write_executor(pack_root / "executors", "sample_executor", "builtin.sample_executor")
             write_orchestrator(pack_root / "orchestrators", "sample_orchestrator", "builtin.sample_orchestrator")
-            element_root = pack_root / "ui_elements" / "effects" / "stamp"
+            element_root = pack_root / "rendering" / "elements" / "effects" / "stamp"
             element_root.mkdir(parents=True)
             (element_root / "component.tsx").write_text("export default function Element() { return null; }\n")
             (element_root / "element.yaml").write_text(
@@ -198,7 +220,7 @@ class PackDiscoveryTest(unittest.TestCase):
             write_pack(packs_root, "builtin")
             hidden_root = write_pack(packs_root, "external")
             hidden_root.joinpath("pack.yaml").write_text(
-                "schema_version: 2\nid: external\nname: External\nversion: 1.0.0\nvisibility: hidden\ncapabilities: [hidden]\n",
+                'schema_version: 3\npack_api: "2.0"\nid: external\nname: External\nversion: 1.0.0\nvisibility: hidden\ncapabilities: [hidden]\ndocuments:\n  note:\n    format_version: 1\n    schema:\n      type: object\n',
                 encoding="utf-8",
             )
             self.assertEqual([pack.id for pack in discover_packs(packs_root)], ["builtin"])

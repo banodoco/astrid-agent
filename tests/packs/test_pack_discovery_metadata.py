@@ -36,8 +36,9 @@ def write_pack(root: Path, pack_id: str, *, folder: str | None = None) -> Path:
     pack_root = root / (folder or pack_id)
     pack_root.mkdir(parents=True)
     (pack_root / "pack.yaml").write_text(
-        f"schema_version: 2\nid: {pack_id}\nname: {pack_id.title()} Pack\n"
-        "version: 1.0.0\ncapabilities: [testing]\n",
+        f'schema_version: 3\npack_api: "2.0"\nid: {pack_id}\nname: {pack_id.title()} Pack\n'
+        "version: 1.0.0\ncapabilities: [testing]\n"
+        "documents:\n  note:\n    format_version: 1\n    schema:\n      type: object\n",
         encoding="utf-8",
     )
     return pack_root
@@ -126,7 +127,10 @@ class PackDiscoveryMetadataTest(unittest.TestCase):
                 )
 
             self.assertFalse((local_pack / "pack.yaml").is_file())
-            self.assertEqual([dp.id for dp in discovered], [])
+            self.assertEqual(
+                [(dp.id, dp.source_kind) for dp in discovered],
+                [("hivemind", "source")],
+            )
 
     def test_existing_invalid_local_pack_manifest_is_not_overwritten(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -170,9 +174,9 @@ class PackDiscoveryMetadataTest(unittest.TestCase):
 
             discovered = discover_pack_metadata(discover_packs_fn=scan)
 
-        self.assertEqual([dp.id for dp in discovered], ["alpha", "beta"])
+        self.assertEqual([dp.id for dp in discovered], ["hivemind", "alpha", "beta"])
         self.assertTrue(all(dp.source_kind == "source" for dp in discovered))
-        self.assertEqual([dp.priority_index for dp in discovered], [0, 1])
+        self.assertEqual([dp.priority_index for dp in discovered], [0, 1, 2])
 
     def test_local_layer_only_keeps_local_pack(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -200,9 +204,10 @@ class PackDiscoveryMetadataTest(unittest.TestCase):
                 discover_packs_fn=scan,
             )
 
-        # source first, then only the `local` pack from the project layer.
-        self.assertEqual([dp.id for dp in discovered], ["alpha", "local"])
-        self.assertEqual([dp.source_kind for dp in discovered], ["source", "local"])
+        # hivemind source first, then source, then only the `local` pack
+        # from the project layer.
+        self.assertEqual([dp.id for dp in discovered], ["hivemind", "alpha", "local"])
+        self.assertEqual([dp.source_kind for dp in discovered], ["source", "source", "local"])
 
     def test_extra_roots_layer_excludes_local(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -285,17 +290,17 @@ class PackDiscoveryMetadataTest(unittest.TestCase):
                     extra_pack_roots=(str(external_root / ".." / "external"),),
                 )
 
-        self.assertEqual([dp.id for dp in discovered], ["alpha", "gamma"])
-        self.assertEqual([dp.source_kind for dp in discovered], ["source", "extra"])
+        self.assertEqual([dp.id for dp in discovered], ["hivemind", "alpha", "gamma"])
+        self.assertEqual([dp.source_kind for dp in discovered], ["source", "source", "extra"])
 
     def test_skill_roots_expose_only_the_declared_pack_skill(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             packs_root = Path(tmp) / "packs"
             pack_root = write_pack(packs_root, "builtin")
             with (pack_root / "pack.yaml").open("a", encoding="utf-8") as manifest:
-                manifest.write("documentation:\n  kind: skill\n  path: skill/SKILL.md\n")
-            (pack_root / "skill").mkdir()
-            (pack_root / "skill" / "SKILL.md").write_text("---\nname: builtin\n---\n", encoding="utf-8")
+                manifest.write("documentation:\n  kind: skill\n  path: docs/SKILL.md\n")
+            (pack_root / "docs").mkdir()
+            (pack_root / "docs" / "SKILL.md").write_text("---\nname: builtin\n---\n", encoding="utf-8")
             executor_root = write_executor(pack_root, "sample_executor", "builtin.sample_executor")
             orchestrator_root = write_orchestrator(pack_root, "sample_orchestrator", "builtin.sample_orchestrator")
             for nested in (executor_root, orchestrator_root):
@@ -305,7 +310,7 @@ class PackDiscoveryMetadataTest(unittest.TestCase):
             discovered = DiscoveredPack(pack=packs[0], source_kind="source", priority_index=0)
 
             skill_roots = discovered.skill_roots()
-            declared_root = (pack_root / "skill").resolve()
+            declared_root = (pack_root / "docs").resolve()
 
         # Nested component guides are never exported as extra skills.
         self.assertEqual(tuple(p.resolve() for p in skill_roots), (declared_root,))
@@ -346,9 +351,9 @@ class PackDiscoveryMetadataTest(unittest.TestCase):
                     )
                 ]
 
-        self.assertEqual(exec_ids, ["alpha", "beta"])
-        self.assertEqual(orch_ids, ["alpha", "beta"])
-        self.assertEqual(helper_ids, ["alpha", "beta"])
+        self.assertEqual(exec_ids, ["hivemind", "alpha", "beta"])
+        self.assertEqual(orch_ids, ["hivemind", "alpha", "beta"])
+        self.assertEqual(helper_ids, ["hivemind", "alpha", "beta"])
 
     def test_discover_packs_ordered_returns_pack_definitions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -361,7 +366,7 @@ class PackDiscoveryMetadataTest(unittest.TestCase):
 
             ordered = discover_packs_ordered(discover_packs_fn=scan)
 
-        self.assertEqual([p.id for p in ordered], ["alpha"])
+        self.assertEqual([p.id for p in ordered], ["hivemind", "alpha"])
 
     def test_rendering_consumers_receive_source_kind_and_priority_metadata(self) -> None:
         """Rendering registries consume metadata, not the compatibility wrapper
@@ -388,8 +393,9 @@ class PackDiscoveryMetadataTest(unittest.TestCase):
         self.assertEqual(
             [(item.id, item.source_kind, item.priority_index) for item in discovered],
             [
-                ("source_pack", "source", 0),
-                ("extra_pack", "extra", 1),
+                ("hivemind", "source", 0),
+                ("source_pack", "source", 1),
+                ("extra_pack", "extra", 2),
             ],
         )
 
