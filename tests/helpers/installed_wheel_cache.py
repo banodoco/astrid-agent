@@ -59,6 +59,7 @@ class InstalledWheelSession:
     pip_cache_dir: Path
     wheel: Path
     runtime_lock: Path
+    source_snapshot: Path
 
 
 def _pip_environment(home: Path, tmp: Path, pip_cache_dir: Path) -> dict[str, str]:
@@ -92,7 +93,7 @@ def _run_checked(command: list[str], *, cwd: Path, env: dict[str, str], what: st
 
 def _build_wheel_once(
     session_root: Path, pip_cache_dir: Path
-) -> tuple[Path, Path]:
+) -> tuple[Path, Path, Path]:
     """Build the Astrid wheel once, with the hashed build lock, for the session."""
     workspace = session_root / "wheel-build"
     source_snapshot = workspace / "source"
@@ -149,15 +150,7 @@ def _build_wheel_once(
     wheel = select_single_wheel(dist_dir)
     artifact = inspect_wheel(wheel)
     assert artifact.distribution.lower().replace("-", "_") == "astrid", artifact
-    return wheel, runtime_lock
-
-
-# One build per pytest session, keyed by that session's basetemp.  The
-# fixture below is normally registered once for the whole session (via
-# ``pytest_plugins`` in the test modules), but this guard keeps the
-# build-once/shared-cache property even if the fixture is ever reached
-# through more than one module.
-_SESSION_CACHE: dict[str, InstalledWheelSession] = {}
+    return wheel, runtime_lock, source_snapshot
 
 
 @pytest.fixture(scope="session")
@@ -168,17 +161,16 @@ def installed_wheel_session(tmp_path_factory: pytest.TempPathFactory) -> Install
     and the pip cache live under the pytest basetemp for this session and
     nowhere else (in particular, not in the user's own pip cache).
     """
-    basetemp = str(Path(tmp_path_factory.getbasetemp()).resolve())
-    if basetemp in _SESSION_CACHE:
-        return _SESSION_CACHE[basetemp]
     root = tmp_path_factory.mktemp("installed-wheel-cache")
     pip_cache_dir = root / "pip-cache"
-    wheel, runtime_lock = _build_wheel_once(root, pip_cache_dir)
-    session = InstalledWheelSession(
-        root=root, pip_cache_dir=pip_cache_dir, wheel=wheel, runtime_lock=runtime_lock
+    wheel, runtime_lock, source_snapshot = _build_wheel_once(root, pip_cache_dir)
+    return InstalledWheelSession(
+        root=root,
+        pip_cache_dir=pip_cache_dir,
+        wheel=wheel,
+        runtime_lock=runtime_lock,
+        source_snapshot=source_snapshot,
     )
-    _SESSION_CACHE[basetemp] = session
-    return session
 
 
 def build_installed_harness(
@@ -244,6 +236,14 @@ def build_installed_harness(
         env=env,
         what="locked installed environment pip check",
     )
-    return InstalledArtifactHarness.attach(
+    harness = InstalledArtifactHarness.attach(
         ROOT, wheel=session.wheel, venv_dir=venv_dir, workspace=workspace_path
     )
+    # ``attach`` points ``source_snapshot`` at a placeholder under the
+    # harness workspace, because nothing is copied there.  Point it at the
+    # real tree the session wheel was built from and re-probe, so the
+    # import-path and sys.path source-leak checks run against the build
+    # tree the wheel actually came from.
+    harness.source_snapshot = session.source_snapshot
+    harness.probe_identity()
+    return harness
