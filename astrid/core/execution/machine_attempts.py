@@ -459,6 +459,28 @@ def run_per_call(machine, job, *, journal, destination, cancelled, poll_seconds,
                 raise MachineRunError("machine destination is not empty")
             submitting = False
 
+            def check_paid_request():
+                # The cancellation callback can perform Runtime I/O. After it,
+                # reread the host-held approval and account (with expiry and
+                # bounds) and the admitted binding and request before transport.
+                from astrid.core.generation.placement import PaidCallApproval
+
+                from .host_errors import HostError
+
+                try:
+                    approval = PaidCallApproval.read(getattr(journal, "_approval_ref", None))
+                except ValueError as exc:
+                    raise HostError(str(exc)) from exc
+                request = MachineJob.worker_digest({
+                    "entry": job.entry, "mode": job.mode, "align": job.align, "policy": job.policy,
+                    "requirements": job.requirements, "files": job.input_identity,
+                    "code_approvals": job.code_approvals,
+                    "execution": {k: v for k, v in job.inputs.items() if k not in job.files},
+                })
+                if ((approval.account_id, approval.project_id, approval.provider_binding) != attempt.key[:3]
+                        or job.require_attempt() != attempt or request != attempt.approval_sha256):
+                    raise HostError("paid execution differs from the approved account, project, provider or request")
+
             def submit_cancelled():
                 # The adapter revalidates policy and checks cancellation before
                 # it enters the provider. Failures up to this point are refusals.
@@ -466,6 +488,7 @@ def run_per_call(machine, job, *, journal, destination, cancelled, poll_seconds,
                 stop = cancelled()
                 if not stop and not submitting:
                     if machine.paid:
+                        check_paid_request()
                         _mark_paid_transport(journal, attempt)
                     submitting = True
                 return stop
