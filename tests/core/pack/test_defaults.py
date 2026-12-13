@@ -349,13 +349,13 @@ def test_h3_nkd_default_selection_and_opt_out():
     nkd = load_pack_manifest(nkd_root / "pack.yaml").to_dict()
     assert h3["default_addons"] == ["h3_nkd_steering"]
     assert h3["dependencies"]["packs"] == ["vibecomfy"]
-    assert nkd["dependencies"]["packs"] == ["h3_av"]
-    assert not nkd.get("permissions")
+    assert nkd["dependencies"]["packs"] == ["h3_av", "vibecomfy"]
+    assert nkd["permissions"] == [{"id": "subprocess", "reason": "Use local FFmpeg to bound video input and convert the settled lossless audio result to PCM WAV."}]
     pin = {
         "repo": "https://github.com/banodoco/poms_packs",
-        "commit": "601ae1a2ea19079191c410085f6b4fa1af403a9e",
+        "commit": "fb65468aaff918b06f45254ec78b8c71ff3580b2",
         "digest_rule": "pack-tree-v1",
-        "digest": "faeb64cae20990eb1c8859f299dac7e5c623df22ddaec33d218cbee90df22c52",
+        "digest": "d63fdff33b504501eb422f88b15bd9f66b132cb01d393e005fa60da0705b290c",
     }
     assert pack_digest(nkd_root) == pin["digest"]
     args = dict(requested=(), hosts={"h3_av": h3}, approved_pins={"h3_nkd_steering": pin},

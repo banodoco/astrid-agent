@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -207,7 +208,7 @@ def test_h3_nkd_candidate_reconcile_and_explicit_readd(venue):
     new = candidate("new-h3", data)
     prepared = delivery.prepare()
     assert tree_snapshot(root) == before
-    assert prepared["proofs"]["h3_nkd_steering"]["permissions"]["permissions"] == []
+    assert prepared["proofs"]["h3_nkd_steering"]["permissions"]["permissions"] == [{"id": "subprocess", "reason": "Use local FFmpeg to bound video input and convert the settled lossless audio result to PCM WAV."}]
     applied = delivery.apply(previous=old)
     assert applied["status"] == "applied"
     assert set(applied["publication"]["pack_ids"]) == set(data["packs"])
@@ -229,7 +230,7 @@ def test_h3_nkd_candidate_reconcile_and_explicit_readd(venue):
     assert tree_snapshot(root) == before
     assert read_group(root).removals == ("h3_nkd_steering",)
     install_group(source=repo.bare.as_uri(), revision=repo.commit, packs={"h3_nkd_steering": "h3_nkd_steering"},
-                  packs_root=root, python_packages={}, origin="user")
+                  packs_root=root, python_packages={"vibecomfy": version("vibecomfy")}, origin="user")
     assert read_group(root).removals == ()
     assert read_pin(root / "h3_nkd_steering/PIN")["origin"] == "user"
     # Same-ID explicit user ownership is not permission for defaults to take

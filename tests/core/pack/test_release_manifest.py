@@ -4,6 +4,7 @@ from __future__ import annotations
 import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -563,7 +564,7 @@ def test_h3_nkd_frozen_release_pin_group(tmp_path):
     root = tmp_path / "Astrid/packs"
     previews, receipts = [], []
     result = install_release_manifest(
-        manifest=data, packs_root=root,
+        manifest=data, packs_root=root, python_packages={"vibecomfy": version("vibecomfy")},
         consent=lambda preview: previews.append(preview) or True,
         on_prepared=receipts.append)
     assert result.revision == 1
@@ -575,7 +576,7 @@ def test_h3_nkd_frozen_release_pin_group(tmp_path):
     for pack_id, pin in data["packs"].items():
         installed = verify_release_default(root / pack_id, pin)
         assert receipts[0]["pins"][pack_id] == installed == previews[0]["packs"][pack_id]["after"]
-    assert previews[0]["packs"]["h3_nkd_steering"]["permissions"] == []
+    assert previews[0]["packs"]["h3_nkd_steering"]["permissions"] == [{"id": "subprocess", "reason": "Use local FFmpeg to bound video input and convert the settled lossless audio result to PCM WAV."}]
     before = tree_snapshot(root)
     bad = {**data, "packs": {**data["packs"], "h3_nkd_steering": {
         **data["packs"]["h3_nkd_steering"], "digest": "0" * 64}}}
@@ -588,7 +589,8 @@ def test_h3_nkd_frozen_release_pin_group(tmp_path):
     # declaration is the only route by which the omitted root can join.
     soft_root = tmp_path / "soft/packs"
     soft = install_release_manifest(
-        manifest={**data, "requested_packs": ["astrid_motion"]}, packs_root=soft_root)
+        manifest={**data, "requested_packs": ["astrid_motion"]}, packs_root=soft_root,
+        python_packages={"vibecomfy": version("vibecomfy")})
     assert soft.default_addons.pack_ids == ("astrid_motion", "h3_nkd_steering")
     assert set(soft.paths) == set(data["packs"])
     install_group(source="", packs={}, packs_root=soft_root, python_packages={},
