@@ -1625,3 +1625,44 @@ def test_host_descendant_and_absence_census_exclude_only_proven_non_members(monk
     current = census([(host, 1, host, 1000)], [*other_users, (4403, 1, host, 2003)])
     with pytest.raises(host_bootstrap.PackHostBootstrapError, match="process group census incomplete"):
         host_bootstrap._group_survivors(host, leader_birth=birth(1000))  # a hidden group member
+
+
+def test_group_survivors_resamples_a_raced_row_then_refuses_if_unsettled(monkeypatch):
+    """38-LR4: a member appearing mid-census is a raced row, not evidence either way."""
+    from astrid.core.execution import process_group as pg
+
+    boot, pidns, leader = "b007-1d", 4026531836, 4321
+
+    def birth(ticks):
+        return f"proc-start-ticks:{ticks};boot:{boot};pidns:{pidns}"
+
+    def census(raced):
+        snapshot = pg._Census()
+        snapshot.topology_scope = {"boot_id": boot, "pidns_inode": pidns}
+        snapshot[leader] = pg._ProcessInfo(leader, 1, leader, birth(1000), uid=1000, session=leader)
+        snapshot[4322] = pg._ProcessInfo(4322, leader, leader, birth(1001), uid=1000, session=leader)
+        if raced:
+            snapshot.unknown = {4323: "process appeared during census"}
+            snapshot.status = "partial"
+        return snapshot
+
+    linux = SimpleNamespace(**{**vars(sys), "platform": "linux"})
+    monkeypatch.setattr(host_bootstrap, "sys", linux)
+    monkeypatch.setattr(pg, "sys", linux)
+    monkeypatch.setattr(pg.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(host_bootstrap, "_host_pid_alive", lambda pid: True)
+    samples, taken = [census(True), census(True), census(False)], []
+
+    def take():
+        taken.append(1)
+        return samples.pop(0)
+
+    monkeypatch.setattr(host_bootstrap, "_process_snapshot", take)
+    monkeypatch.setattr(pg, "_process_snapshot", take)
+    assert host_bootstrap._group_survivors(leader, leader_birth=birth(1000)) == [leader, 4322]
+    assert len(taken) == 3  # the first sample and two bounded re-samples
+    taken.clear()
+    samples.extend(census(True) for _ in range(1 + pg._CENSUS_RESAMPLES))
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="process group census incomplete"):
+        host_bootstrap._group_survivors(leader, leader_birth=birth(1000))
+    assert len(taken) == 1 + pg._CENSUS_RESAMPLES

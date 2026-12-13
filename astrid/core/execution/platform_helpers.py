@@ -195,10 +195,11 @@ def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessio
     if not unresolved:
         return False  # An unexplained partial result cannot be excluded.
     return _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved,
-                                         groups=groups, sessions=sessions)
+                                         groups=groups, sessions=sessions, ancestry=True)
 
 
-def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, groups=(), sessions=()) -> bool:
+def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, groups=(), sessions=(),
+                                  ancestry=False) -> bool:
     """Check specified unresolved rows; this alone never certifies a census."""
     from .process_group import _clock_for_birth, linux_birth_scope
 
@@ -216,6 +217,7 @@ def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, group
     oldest = min(int(linux_birth_scope(birth)[0]) for _, birth in births)
     owned = {pid for pid, _ in births}
     topology = getattr(snapshot, "topology", {})
+    adopters = _linux_launch_adopters(snapshot) if ancestry else None
     for pid in (set(unresolved) | set(getattr(snapshot, "outside_scope", {}))
                 | set(getattr(snapshot, "identity_unavailable", {}))):
         row = topology.get(pid)
@@ -228,7 +230,7 @@ def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, group
             return False
         tick = row.get("start_ticks")
         if (not isinstance(tick, str) or not tick.isascii() or not tick.isdigit()
-                or int(tick) >= oldest or row["parent_pid"] in owned
+                or row["parent_pid"] in owned
                 or row["process_group"] in groups or row["session_id"] in sessions):
             return False
         live = snapshot.get(pid)
@@ -243,7 +245,84 @@ def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, group
             scope = linux_birth_scope(witness)
             if scope is None or scope[0] != tick or row["kind"] != "exited":
                 return False
+        if int(tick) >= oldest and not (adopters is not None and _linux_outside_launch_proven(
+                snapshot, pid, oldest, owned, groups, sessions, adopters)):
+            return False
     return True
+
+
+def _linux_chain_record(snapshot, pid):
+    """(parent, start ticks, group, session) from the census's own record, else None."""
+    from .process_group import _classified_row, linux_birth_scope
+
+    row = getattr(snapshot, "topology", {}).get(pid)
+    if row is not None:
+        record = _classified_row(snapshot, pid)  # agrees with any live row or witness
+        return None if record is None else (record["parent_pid"], record["start_ticks"],
+                                            record["process_group"], record["session_id"])
+    info = snapshot.get(pid) if type(pid) is int else None
+    scope = linux_birth_scope(getattr(info, "birth", None))
+    if (scope is None or any(type(value) is not int or value < 0
+                             for value in (info.ppid, info.pgid, info.session))):
+        return None
+    return info.ppid, int(scope[0]), info.pgid, info.session
+
+
+def _linux_launch_adopters(snapshot):
+    """Every live process that can have adopted an orphan of this process's launches.
+
+    Linux reparents an orphan to a subreaper among its ancestors inside its
+    PID namespace, else to that namespace's init. A launch root's ancestors
+    are its own tree, this launching process and this process's ancestors.
+    A former ancestor that adopted an orphan is a subreaper, and a subreaper
+    stays an ancestor while it lives (a dead process between reparents us to
+    the nearest subreaper above it, which is at or below it). So the live
+    adopters outside the tree are this process's current ancestor chain plus
+    pid 1. None when any link of that chain is unreadable.
+    """
+    adopters, node = {1}, os.getpid()
+    while node != 0:
+        if node in adopters and node != 1 or len(adopters) > len(snapshot) + 2:
+            return None  # a cycle proves nothing
+        adopters.add(node)
+        record = _linux_chain_record(snapshot, node)
+        if record is None:
+            return None
+        node = record[0]
+    return adopters
+
+
+def _linux_outside_launch_proven(snapshot, pid, oldest, owned, groups, sessions, adopters) -> bool:
+    """A row started at or after the launch, proved never to be in its tree.
+
+    Walk recorded parents, each strictly older than its child, to the first
+    process started before the oldest launch birth. That process predates the
+    launch, so it is not in the tree; if it is also not a possible adopter
+    (this process, its ancestors, pid 1), nothing in the chain was ever
+    reparented out of the tree, so the row is not and never was a member.
+    A parent outside this namespace (0) likewise holds no orphan of the tree,
+    whose orphans go to an ancestor inside the namespace. Any owned pid,
+    private group or session, missing or contradictory record, cycle, or
+    parent that is not strictly older keeps the row unproven.
+    """
+    node, child_ticks, seen = pid, None, set()
+    while True:
+        if node in owned or node in seen or node == 0:
+            return False
+        seen.add(node)
+        record = _linux_chain_record(snapshot, node)
+        if record is None:
+            return False
+        parent, ticks, group, session = record
+        if child_ticks is not None and not ticks < child_ticks:
+            return False  # an equal or younger parent may be a reused pid
+        if ticks < oldest:
+            return node not in adopters
+        if group in groups or session in sessions:
+            return False
+        if parent == 0:
+            return True
+        node, child_ticks = parent, ticks
 
 
 def _linux_kernel_pid_absent(pid: int, original_clock) -> bool:

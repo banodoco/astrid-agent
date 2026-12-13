@@ -1063,9 +1063,16 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None) -> list[int]
         from astrid.core.execution.process_group import _census_complete, linux_birth_scope
         if leader_birth is not None and linux_birth_scope(leader_birth) is None:
             raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only")
-        from astrid.core.execution.process_group import _census_complete_for
-        if not (_census_complete(census)
-                or _census_complete_for(census, anchor_birth=leader_birth, group=pgid)):
+        from astrid.core.execution.process_group import _census_complete_for, _resampled
+
+        def answered(sample) -> bool:
+            return _census_complete(sample) or _census_complete_for(sample, anchor_birth=leader_birth, group=pgid)
+
+        try:  # A raced row (e.g. a member appearing mid-census) gets a bounded re-sample.
+            census = _resampled(census, answered, None)
+        except CleanupUncertainError as exc:
+            raise PackHostBootstrapError("process census unavailable; field=process_group") from exc
+        if not answered(census):
             raise PackHostBootstrapError("process group census incomplete")
     leader = census.get(pgid)
     observed_leader_birth = (str(leader.birth) if leader is not None else
