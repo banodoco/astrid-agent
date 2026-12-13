@@ -1,5 +1,4 @@
 profile: h3_av.native.v2
-workflow: workflows/native_h3_continuation_refs
 operations: [transform]
 fps: 24
 sample_rate: 48000

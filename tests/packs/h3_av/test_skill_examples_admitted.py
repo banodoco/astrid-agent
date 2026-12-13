@@ -458,6 +458,7 @@ def test_installed_base_recipes_compile(name, tmp_path, monkeypatch):
                           source_range=[{'frame': 7}, {'frame': 46}])
     assignments = [hole['name'] + '=' + json.dumps(values[hole['name']]) for hole in document['template']['holes']]
     request = fill(document, assignments)
+    assert "continuation" not in request
     path = tmp_path / 'request.json'
     path.write_text(json.dumps(request))
     observed = {}
@@ -479,6 +480,20 @@ def test_installed_base_recipes_compile(name, tmp_path, monkeypatch):
         assert graph['prefix_assemble']['class_type'] == 'MiniMaxH3AssembleExtension'
         assert graph['timed_guide_0']['class_type'] == 'MiniMaxH3AddGuide'
         assert graph['timed_guide_0']['inputs']['frame_idx'] == 62
+
+
+def test_typed_extension_emits_flag_free_document():
+    from fractions import Fraction
+    from astrid.packs.h3_av.shared.spec import H3Spec, Operation, Source, _normalize_spec
+
+    operation = Operation("extend", (Fraction(2), Fraction(3)), stream="av")
+    spec = H3Spec("Continue the action.", Fraction(3),
+                  Source("source", (Fraction(0), Fraction(2))), ops=(operation,))
+    document = {}
+    normalized = _normalize_spec(spec, None, request_document=document)
+    assert "continuation" not in document
+    assert normalized.ops == (operation,)
+    assert normalize_request(document).canonical.ops == (operation,)
 
 
 def test_installed_template_occurrence_dry_run_and_replay(tmp_path, monkeypatch, capsys):

@@ -5,7 +5,10 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "prompt", "media", "settings"],
-  "if": {"not": {"properties": {"continuation": {"const": true}}, "required": ["continuation"]}},
+  "if": {"not": {"properties": {"media": {"allOf": [
+    {"contains": {"required": ["role"], "properties": {"role": {"const": "timeline"}}}, "minContains": 1, "maxContains": 1},
+    {"contains": {"required": ["role"], "properties": {"role": {"const": "timeline"}, "modality": {"const": "video"}}}}
+  ]}}}},
   "then": {"properties": {"output": {"required": ["size"], "not": {"required": ["lead_in"]}}}},
   "properties": {
     "version": {"const": 2},
@@ -17,7 +20,6 @@
           "text": {"type": "string", "minLength": 1}}}}
     ]},
     "duration": {"type": ["number", "string"], "exclusiveMinimum": 0},
-    "continuation": {"type": "boolean"},
     "output": {
       "type": "object",
       "additionalProperties": false,

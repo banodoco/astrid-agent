@@ -326,7 +326,7 @@ def test_engine_install_schema_and_argv_including_defaults():
     assert schema["required"] == ["engine"]
     assert {key: value["type"] for key, value in schema["properties"].items()} == {
         "engine": "string", "platform": "string", "placement": "string", "root": "string",
-        "deadline": "number", "dry_run": "boolean", "models_root": "string"}
+        "deadline": "number", "dry_run": "boolean", "apply": "string", "models_root": "string"}
     # The declared deadline type is the one the CLI parses (float seconds), so schema and argv agree.
     assert schema["properties"]["deadline"]["type"] == "number"
     assert schema["properties"]["placement"]["enum"] == ["local", "runpod"]
@@ -341,7 +341,8 @@ def test_engine_install_schema_and_argv_including_defaults():
     assert (defaults.platform, defaults.placement, defaults.deadline, defaults.dry_run) == (
         "linux-x86_64-cu130", "local", 3600.0, False)
     assert (defaults.root, defaults.models_root) == (None, None)
-    for invalid in ([], ["e", "--placement", "invalid"]):
+    assert defaults.apply is None
+    for invalid in ([], ["e", "--placement", "invalid"], ["e", "--dry-run", "--apply", "a" * 64]):
         with pytest.raises(SystemExit) as exc:
             _real_leaf(tool).parse_args(invalid)
         assert exc.value.code == 2
@@ -548,6 +549,7 @@ def test_engine_install_success_and_coded_error_envelopes(monkeypatch):
         root: str
         platform: str
         placement: str
+        engine: str
 
     class Recipe(dict):
         models_lock = None
@@ -555,7 +557,7 @@ def test_engine_install_success_and_coded_error_envelopes(monkeypatch):
     monkeypatch.setattr(engine_cli, "load_recipe", lambda engine, platform: Recipe(id=engine, platform=platform))
     monkeypatch.setattr(engine_cli, "_root", lambda args: "/fake/engine")
     monkeypatch.setattr(engine_cli, "plan_install", lambda recipe, root, placement, models_root=None: Plan(
-        root=root, platform=recipe["platform"], placement=placement))
+        root=root, platform=recipe["platform"], placement=placement, engine=recipe["id"]))
     monkeypatch.setattr(engine_cli, "_disk_anchor", lambda root: ("/", 1, 1, 100 * 1024 ** 3))
     monkeypatch.setattr(engine_cli, "_custody_preflight", lambda root: None)
     monkeypatch.setattr(engine_cli, "install_engine", lambda *args, **kwargs: {"status": "installed", "engine": "e"})
@@ -591,11 +593,31 @@ def test_engine_install_success_and_coded_error_envelopes(monkeypatch):
     dry_run = mcp_server.call_tool(tools["engines_install"], {"engine": "e", "dry_run": True})
     assert dry_run["isError"] is False
     assert dry_run["structuredContent"] == {
-        "plan": {"root": "/fake/engine", "platform": "linux-x86_64-cu130", "placement": "local"},
+        "plan": {"root": "/fake/engine", "platform": "linux-x86_64-cu130", "placement": "local", "engine": "e"},
         "recipe": {"id": "e", "platform": "linux-x86_64-cu130"},
         "disk_check": {"required_bytes": engine_cli.ENGINE_INSTALL_MIN_FREE_BYTES, "free_bytes": 100 * 1024 ** 3,
                        "status": "ok", "basis": "minimum_free_space_floor"},
+        "managed_offer": {
+            "schema": "astrid.engine-managed-offer.v1", "available": False,
+            "offer_sha256": None, "location": "/fake/engine", "cost_usd": 0,
+            "cost_scope": "no provider charge; local electricity/network not included",
+            "estimated_seconds": None, "peak_additional_bytes": None,
+            "size_basis": "unmeasured", "volumes": [], "model_download_bytes": 0,
+            "models_included": False, "previous_root": None, "previous_copy_retained": True,
+            "apply_argv": None, "reason": "unsupported_local_platform",
+        },
     }
+
+    digest = "a" * 64
+    rejected = mcp_server.call_tool(tools["engines_install"], {
+        "engine": "e", "root": "/fake/engine", "apply": digest})
+    assert rejected["isError"] is True and "structuredContent" not in rejected
+    assert json.loads(rejected["content"][0]["text"]) == {
+        "error": {"code": "managed_offer_rejected", "reason": "unsupported_local_platform",
+                  "message": "Inspect a fresh managed dry-run; no install was authorized."},
+    }
+    assert calls[-1][calls[-1].index("engines"):] == [
+        "engines", "install", "e", "--root", "/fake/engine", "--apply", digest]
 
 
 def test_generation_mcp_rejects_non_object_inputs_before_invocation(monkeypatch):
