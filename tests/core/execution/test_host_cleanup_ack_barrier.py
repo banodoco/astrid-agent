@@ -13,7 +13,7 @@ import pytest
 from astrid.core.execution import generic_host as host
 
 
-@pytest.mark.skipif(sys.platform != 'darwin', reason='Darwin native audit-token lifecycle')
+@pytest.mark.darwin_native
 def test_native_exec_changes_token_without_changing_process_lifetime():
     """A controlled exec reproduces the stale token; imports are a separate phase.
 
@@ -152,6 +152,7 @@ def test_failed_cleanup_ack_does_not_release_exit_barrier(monkeypatch):
         client.close()
 
 
+@pytest.mark.darwin_native
 def test_real_private_peer_delayed_cleanup_ack_before_exit(tmp_path):
     """Actual kernel peer and protected role designation; no authentication doubles."""
     from astrid.core.execution import custody_broker as custody
