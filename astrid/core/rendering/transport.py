@@ -286,9 +286,10 @@ class CommandTransport:
                 try:
                     observe_tree(process, deadline=None)
                 except CustodyLockBusy:
-                    # Unobserved, not uncertain; the loop's render deadline
-                    # still bounds the total wait.
-                    continue
+                    # Unobserved, not uncertain: fall through so the child's
+                    # pipes are still drained and the stall clock still runs.
+                    # The custody observer thread keeps observing.
+                    pass
                 remaining = (
                     None if deadline is None else deadline - time.monotonic()
                 )

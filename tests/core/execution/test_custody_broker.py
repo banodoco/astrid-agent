@@ -4505,6 +4505,40 @@ def test_guard_acquired_at_deadline_is_busy_and_does_not_poison_custody(observed
     assert live == {100: "root"} and owner._uncertain is None
 
 
+def test_guard_late_acquire_for_reentrant_owner_fails_closed(observed_descendant):
+    owner, _, initial = _ordinary_census_fixture(observed_descendant)
+    real_lock = owner._lock
+    clock = SimpleNamespace(now=10.0)
+    events = []
+
+    class ReentrantLateLock:
+        """The calling thread already owns this RLock and a re-acquire is
+        granted at the deadline; that owner must fail closed, not turn busy."""
+        def acquire(self, *, timeout):
+            events.append(("acquire", timeout))
+            clock.now = 10.5
+            return True
+
+        def release(self):
+            events.append(("release",))
+
+        def _is_owned(self):
+            return True
+
+    owner._lock = ReentrantLateLock()
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(custody.time, "monotonic", lambda: clock.now)
+            with pytest.raises(custody.CustodyError, match="budget ran out") as caught:
+                owner.observe_census({100: "root"}, census=initial,
+                                    fresh_census=lambda: {}, deadline=10.5)
+        assert not isinstance(caught.value, custody.CustodyLockBusy)
+        assert events == [("acquire", 0.5)]
+        assert owner._uncertain is None
+    finally:
+        owner._lock = real_lock
+
+
 @pytest.mark.darwin_native
 @pytest.mark.parametrize("mode", ["finite", "churn"])
 def test_real_reconciliation_burst_and_deadline_keep_exact_custody(tmp_path, monkeypatch, mode):

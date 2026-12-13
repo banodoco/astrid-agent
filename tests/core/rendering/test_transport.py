@@ -409,6 +409,17 @@ def test_observe_tree_busy_is_retried_and_a_later_attempt_succeeds(
     clock = SimpleNamespace(now=100.0)
     process, result_path = _fake_render_process(tmp_path, monkeypatch, clock)
     attempts = []
+    polled = []
+    finish = process.communicate
+
+    def communicate(*, timeout):
+        # A busy observation does not skip the pipe drain: the child stays
+        # alive until the third observation succeeds.
+        polled.append(timeout)
+        clock.now += 0.01
+        if len(attempts) < 3:
+            raise subprocess.TimeoutExpired(["renderer"], timeout)
+        return finish(timeout=timeout)
 
     def observe(owned, **kwargs):
         assert owned is process
@@ -419,6 +430,7 @@ def test_observe_tree_busy_is_retried_and_a_later_attempt_succeeds(
                 "candidate reconciliation deadline expired acquiring custody lock")
         return {}
 
+    process.communicate = communicate
     monkeypatch.setattr(transport_module, "observe_tree", observe)
     result = CommandTransport(RENDERER_ID).run(
         "render", [sys.executable, BACKEND_SCRIPT],
@@ -429,6 +441,7 @@ def test_observe_tree_busy_is_retried_and_a_later_attempt_succeeds(
 
     assert isinstance(result, RenderResult)
     assert attempts == [{"deadline": None}] * 3
+    assert polled == [0.05] * 3
 
 
 def test_observe_tree_busy_still_times_out_at_the_render_deadline(
@@ -437,6 +450,11 @@ def test_observe_tree_busy_still_times_out_at_the_render_deadline(
     clock = SimpleNamespace(now=100.0)
     process, result_path = _fake_render_process(tmp_path, monkeypatch, clock)
     attempts = []
+    polled = []
+
+    def communicate(*, timeout):
+        polled.append(timeout)
+        raise subprocess.TimeoutExpired(["renderer"], timeout)
 
     def observe(owned, **kwargs):
         assert owned is process
@@ -445,6 +463,7 @@ def test_observe_tree_busy_still_times_out_at_the_render_deadline(
         raise custody_broker.CustodyLockBusy(
             "candidate reconciliation deadline expired acquiring custody lock")
 
+    process.communicate = communicate
     monkeypatch.setattr(transport_module, "observe_tree", observe)
     with pytest.raises(RendererTimeoutError) as caught:
         CommandTransport(RENDERER_ID).run(
@@ -455,7 +474,47 @@ def test_observe_tree_busy_still_times_out_at_the_render_deadline(
         )
 
     assert caught.value.error.kind == "timeout"
+    assert caught.value.error.details["kind"] == "wall_clock"
     assert len(attempts) == 3
+    assert polled == [0.05, 0.05]
+    assert not result_path.exists()
+
+
+def test_observe_tree_busy_with_unbounded_timeout_still_detects_a_stall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no render wall cap, a busy run must still drain and stall-check."""
+    clock = SimpleNamespace(now=100.0)
+    process, result_path = _fake_render_process(tmp_path, monkeypatch, clock)
+    attempts = []
+    polled = []
+
+    def communicate(*, timeout):
+        polled.append(timeout)
+        clock.now += 0.06
+        raise subprocess.TimeoutExpired(["renderer"], timeout)
+
+    def observe(owned, **kwargs):
+        assert owned is process
+        attempts.append(kwargs)
+        if len(attempts) > 50:
+            raise AssertionError("busy retry loop never drained the child")
+        raise custody_broker.CustodyLockBusy(
+            "candidate reconciliation deadline expired acquiring custody lock")
+
+    process.communicate = communicate
+    monkeypatch.setattr(transport_module, "observe_tree", observe)
+    with pytest.raises(RendererTimeoutError) as caught:
+        CommandTransport(RENDERER_ID).run(
+            "render", [sys.executable, BACKEND_SCRIPT],
+            request_path=_request(tmp_path, {"action": "result",
+                                             "payload": _wire_fixture("result.json")}),
+            result_path=result_path, cwd=tmp_path, timeout=None, stall_timeout=0.2,
+        )
+
+    assert caught.value.error.details["kind"] == "stall"
+    assert polled == [0.05] * 4
+    assert len(attempts) == 4
     assert not result_path.exists()
 
 
