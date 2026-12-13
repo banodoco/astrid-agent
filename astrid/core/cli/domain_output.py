@@ -133,6 +133,7 @@ def render_envelope_json(result: object) -> str:
 
 _TERMINAL_STATES = frozenset({"completed", "succeeded", "failed", "cancelled", "canceled", "expired"})
 _LOG_TAIL_KEYS = ("log_tail", "log", "tail", "last_log_lines")
+_LOG_TAIL_LINE_LIMIT = 200
 
 
 def _parse_timestamp(value: object) -> datetime | None:
@@ -163,7 +164,11 @@ def _log_tail_lines(source: Mapping[str, Any]) -> list[str]:
         if isinstance(value, str) and value.strip():
             return value.strip().splitlines()[-5:]
         if isinstance(value, (list, tuple)):
-            lines = [str(item) for item in value if str(item).strip()]
+            lines: list[str] = []
+            for item in value:
+                text = str(item)
+                if text.strip():
+                    lines.extend(text.splitlines())
             if lines:
                 return lines[-5:]
     return []
@@ -220,22 +225,33 @@ def _identity_summary(data: object) -> str:
             result_map = data.get("result")
             progress = result_map.get("progress") if isinstance(result_map, Mapping) else None
         progress_map = progress if isinstance(progress, Mapping) else {}
+        # Phase, elapsed and log-tail lines are task observations; this
+        # renderer is shared by every domain, so other records (projects,
+        # media, timelines) must not grow a meaningless elapsed line.
+        is_task_record = bool(data.get("task_id") or data.get("capability_id"))
         state = str(data.get("state") or data.get("status") or "").lower()
         phase = data.get("phase") or progress_map.get("phase")
-        phase_shown = isinstance(phase, str) and bool(phase) and phase != state
+        phase_shown = is_task_record and isinstance(phase, str) and bool(phase) and phase != state
         if phase_shown:
-            lines.append(f"phase: {phase}")
-        if state and state not in _TERMINAL_STATES:
+            from astrid.core._shared.log_redaction import redact_log
+
+            redacted_phase = redact_log(phase).rstrip("\n")
+            lines.append(f"phase: {redacted_phase}")
+        if is_task_record and state and state not in _TERMINAL_STATES:
             started = _parse_timestamp(data.get("started_at")) or _parse_timestamp(data.get("created_at"))
             if started is not None:
                 elapsed = int((datetime.now(timezone.utc) - started).total_seconds())
                 lines.append(f"elapsed: {_duration_text(elapsed)}")
-        tail = _log_tail_lines(progress_map) or _log_tail_lines(data)
+        tail = (_log_tail_lines(progress_map) or _log_tail_lines(data)) if is_task_record else []
         if tail:
             from astrid.core._shared.log_redaction import redact_log
 
             lines.append("log tail:")
-            lines.extend("  " + redact_log(line) for line in tail)
+            for line in tail:
+                redacted = redact_log(line).rstrip("\n")
+                if len(redacted) > _LOG_TAIL_LINE_LIMIT:
+                    redacted = redacted[:_LOG_TAIL_LINE_LIMIT] + "…"
+                lines.append("  " + redacted)
         for key in ("progress", "summary", "counts"):
             value = data.get(key)
             if isinstance(value, Mapping):

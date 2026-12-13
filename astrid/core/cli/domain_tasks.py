@@ -53,7 +53,7 @@ import sys
 from collections.abc import Mapping
 from typing import Any
 
-from astrid.core.cli.domain_output import exit_code, print_result
+from astrid.core.cli.domain_output import _TERMINAL_STATES, exit_code, print_result
 from astrid.core.cli.list_narrow import primary_output_name, resolve_cli_id
 from astrid.core.cli.registration import CommandSpec, register_product_commands
 from astrid.core.cli.task_progress import (
@@ -237,7 +237,8 @@ def _cmd_show(parsed: argparse.Namespace) -> int:
         # task can show its phase, elapsed time and log tail. The JSON
         # envelope keeps the exact SDK data untouched.
         data = dict(result.data)
-        if not isinstance(data.get("progress"), Mapping):
+        state = str(data.get("state") or data.get("status") or "").lower()
+        if state not in _TERMINAL_STATES and not isinstance(data.get("progress"), Mapping):
             reported = _runtime_progress(parsed.client, task_id)
             if reported is not None:
                 data["progress"] = dict(reported)
