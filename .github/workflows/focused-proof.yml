@@ -6,6 +6,8 @@
 # selectors and deselect; nonempty selectors override the selected commit's trailer.
 # Inputs reach the script only through env, never through a shell string.
 # runtime_ref accepts an exact official Runtime commit; empty retains the lock.
+# splits (default 1) runs the chosen tests as a matrix of N duration-balanced
+# groups from tests/.test_durations; 1 is the single unsplit job.
 # Each selector runs separately; a missing match or zero executed cases fails.
 name: Focused proof
 on:
@@ -29,13 +31,56 @@ on:
         description: "Optional full lowercase 40-hex commit from banodoco/astrid-runtime; empty uses runtime.lock.json"
         required: false
         type: string
+      splits:
+        description: "Optional number of parallel duration-balanced groups (positive integer); default 1 runs one unsplit job"
+        required: false
+        default: "1"
+        type: string
 permissions:
   contents: read
 jobs:
-  proof:
+  prepare:
     if: github.repository == 'banodoco/astrid-agent'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.splits.outputs.matrix }}
+    steps:
+      - id: splits
+        env:
+          REQUESTED_SPLITS: ${{ inputs.splits }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          raw = (os.environ.get("REQUESTED_SPLITS") or "").strip()
+          if not raw:
+              splits = 1
+          elif re.fullmatch(r"[0-9]+", raw) and int(raw) >= 1:
+              splits = int(raw)
+          else:
+              raise SystemExit(f"splits must be a positive integer: {raw!r}")
+          include = [
+              {
+                  "group": group,
+                  "splits": splits,
+                  "label": "" if splits == 1 else f" ({group}/{splits})",
+                  "artifact_suffix": "" if splits == 1 else f"-{group}-of-{splits}",
+              }
+              for group in range(1, splits + 1)
+          ]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"matrix={json.dumps({'include': include}, separators=(',', ':'))}\n")
+          PY
+
+  proof:
+    if: github.repository == 'banodoco/astrid-agent'
+    needs: prepare
+    name: proof${{ matrix.label }}
+    runs-on: ubuntu-latest
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     env:
       ASTRID_CI_JOB: unit-shard-ubuntu-latest
       ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/astrid-runtime
@@ -380,13 +425,15 @@ jobs:
         env:
           PROOF_SELECTORS: ${{ inputs.selectors }}
           PROOF_DESELECT: ${{ inputs.deselect }}
+          PROOF_SPLITS: ${{ matrix.splits }}
+          PROOF_GROUP: ${{ matrix.group }}
           REPORT_DIR: ${{ runner.temp }}/focused-proof
         run: python3 .github/focused-proof.py
       - name: Upload per-test reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: focused-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          name: focused-proof-${{ github.run_id }}-${{ github.run_attempt }}${{ matrix.artifact_suffix }}
           path: |
             ${{ runner.temp }}/focused-proof/*.xml
             ${{ runner.temp }}/focused-proof/*.json
