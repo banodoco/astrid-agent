@@ -55,11 +55,13 @@ def test_catalog_preserves_stage1_capability_census() -> None:
     orchestrators = load_orchestrators(executor_registry=executors)
     elements = load_elements()
     assert tuple(pack.id for pack in packs) == PACK_IDS
+    # Element count 27 (was 24): slide-push, wipe and zoom-through added
+    # by 9c7152de4 (FIX-25: R13 transitions and phase effects).
     assert (len(packs), len(executors.list()), len(orchestrators.list()), len(elements.list())) == (
         11,
         49,
         0,
-        24,
+        27,
     )
 
 
