@@ -2183,7 +2183,11 @@ def evaluate_gpu_matrix(candidate, manifest, results, required=None):
         if not isinstance(schema, str) or not schema.strip():
             errors.append(f"{name}: manifest runtime schema digest is absent")
         checks = row.get("checks")
-        for key in contract["checks"]:
+        # The GPU contract (docs/development/gpu-journey-receipts.md) requires
+        # one_runtime == "pass" on every row alongside the scenario checks;
+        # task_settled, workspace_content and unrelated_sentinel are already
+        # enforced for every row by evaluate() above.
+        for key in dict.fromkeys((*contract["checks"], "one_runtime")):
             if not isinstance(checks, dict) or checks.get(key) != "pass":
                 errors.append(f"{name}: {key} assertion did not pass")
         exits = row.get("inner_exits")
