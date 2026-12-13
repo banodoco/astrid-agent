@@ -701,11 +701,27 @@ def test_visualize_prune_drops_stale_unused_asset_but_keeps_used_refusal() -> No
     assert pruned["assets"]["good"]["media_id"] == "m-good"
     assert pruned["assets"]["good"]["content_sha256"] == digest
     used_config = {"tracks": [], "clips": [{"id": "clip-stale", "asset": "stale"}]}
-    with pytest.raises(ManagedRenderValidationError):
+    with pytest.raises(ManagedRenderValidationError, match="clip-stale"):
         _runtime_snapshot_registry(
             registry, project_ref="demo", client=runtime, config=used_config,
             drop_redundant_object_routes=False, prune_unused_invalid=True,
         )
+    # A clip reaches a registry asset through more than ``asset``: every form
+    # must keep the stale entry (and the refusal must name that clip) instead
+    # of pruning an asset the timeline actually plays.
+    for clip in (
+        {"id": "clip-source", "source": "stale"},
+        {"id": "clip-source-map", "source": {"asset": "stale"}},
+        {"id": "clip-assets", "assets": ["stale"]},
+        {"id": "clip-bind", "params": {"mediaBindings": {"bg": "stale"}}},
+        {"id": "clip-slots", "params": {"__astridAssets": {"badge": "stale"}}},
+    ):
+        with pytest.raises(ManagedRenderValidationError, match=clip["id"]):
+            _runtime_snapshot_registry(
+                registry, project_ref="demo", client=runtime,
+                config={"tracks": [], "clips": [clip]},
+                drop_redundant_object_routes=False, prune_unused_invalid=True,
+            )
 
 
 def test_route_to_another_object_is_still_a_retired_locator() -> None:

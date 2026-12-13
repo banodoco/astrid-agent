@@ -916,6 +916,12 @@ def prepare_filmstrip(
         # against managed render admission so every asset is authorized and
         # materializable before Remotion runs, but send the projection itself:
         # Runtime admits a capture only when its registry equals that projection.
+        # The one exception is shared by construction: both this check and
+        # Runtime's capture projector prune assets no clip selects (through
+        # any spelling) that admission refuses on shape alone, so the pruned
+        # snapshot registry still equals Runtime's authoritative projection
+        # (banodoco/astrid-dev#1238). An invalid asset a clip uses is kept
+        # here and refuses below, naming that clip.
         from astrid.packs.rendering.actions.render.managed_timeline import (
             _runtime_snapshot_registry,
         )

@@ -1140,7 +1140,10 @@ class RuntimeCommitService:
         ``normalize_appearance=False`` skips the Node placement package, which
         only resolves canvas geometry; the commit-time reader check uses it.
         """
-        from astrid.core.timeline.reader_projection import normalize_legacy_reader_fields
+        from astrid.core.timeline.reader_projection import (
+            normalize_legacy_reader_fields,
+            prune_unused_invalid_assets,
+        )
         from astrid.core.timeline.shot_composition_projection import (
             project_runtime_parent_composition,
         )
@@ -1253,6 +1256,11 @@ class RuntimeCommitService:
         normalize_legacy_reader_fields(
             projected.config, projected.registry, preserve_transition_ids=True,
         )
+        # The SDK capture prunes the same unused structurally-invalid
+        # entries before admission (banodoco/astrid-dev#1238); pruning here
+        # too keeps the certified snapshot registry equal to this projection.
+        projected_registry = prune_unused_invalid_assets(
+            projected.config, projected.registry)
         shot_rows = []
         for row in shots:
             payload = row["payload"]
@@ -1274,7 +1282,7 @@ class RuntimeCommitService:
                              outputs=list(projected.outputs), graph=projected.graph)
         else:
             expansion["working_copy"] = marker
-        result = {"config": projected.config, "registry": projected.registry, "expansion": expansion}
+        result = {"config": projected.config, "registry": projected_registry, "expansion": expansion}
         _json(result)
         return copy.deepcopy(result)
 

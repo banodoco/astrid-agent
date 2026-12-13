@@ -14,6 +14,11 @@ from astrid.pack_api import write_json_atomic
 from astrid.core.foundation.hash import validate_digest
 from astrid.core.rendering.assets import without_redundant_object_route
 from astrid.core.timeline.duration import render_clock
+from astrid.core.timeline.reader_projection import (
+    RETIRED_LOCATOR_FIELDS,
+    clip_asset_keys,
+    prune_unused_invalid_assets,
+)
 from astrid.sdk.pagination import paged_rows
 
 
@@ -538,7 +543,7 @@ def _clips_using_asset(config: Mapping[str, Any] | None, key: str) -> list[str]:
     return [
         str(clip.get("id", f"#{index}"))
         for index, clip in enumerate(clips)
-        if isinstance(clip, Mapping) and clip.get("asset") == key
+        if isinstance(clip, Mapping) and key in clip_asset_keys(clip)
     ]
 
 
@@ -563,6 +568,18 @@ def _runtime_snapshot_registry(
     if not isinstance(raw_assets, dict):
         return rebased
     admitted = _runtime_media_admissions(client, project_ref)
+    if prune_unused_invalid and config is not None:
+        # Capture-only: drop assets no clip selects (through any spelling)
+        # that managed admission refuses on shape alone, so one stale entry
+        # cannot fail every frame (banodoco/astrid-dev#1238). Runtime's
+        # capture projector applies the same shared prune, so a certified
+        # capture registry still equals its projection; entries a clip
+        # uses stay and refuse below, naming that clip.
+        _container = rebased if isinstance(rebased.get("assets"), dict) else {"assets": raw_assets}
+        _pruned_assets = prune_unused_invalid_assets(config, _container).get("assets")
+        if isinstance(_pruned_assets, dict):
+            raw_assets.clear()
+            raw_assets.update(_pruned_assets)
     seen_media: dict[str, str] = {}
     # Detect contradictory authored aliases before checking runtime presence so
     # malformed canonical documents are reported deterministically even when
@@ -591,23 +608,6 @@ def _runtime_snapshot_registry(
             )
         seen_media[media_id] = digest
     seen_media.clear()
-    if prune_unused_invalid and config is not None:
-        _used_keys = {
-            str(clip.get("asset"))
-            for clip in (config.get("clips") or [])
-            if isinstance(clip, Mapping) and clip.get("asset") is not None
-        }
-        for _stale_key in list(raw_assets):
-            if str(_stale_key) in _used_keys:
-                continue
-            try:
-                _runtime_snapshot_registry(
-                    {"assets": {_stale_key: raw_assets[_stale_key]}},
-                    project_ref=project_ref, client=client, config=config,
-                    drop_redundant_object_routes=drop_redundant_object_routes,
-                )
-            except ManagedRenderValidationError:
-                del raw_assets[_stale_key]
     for key in list(raw_assets):
         entry = raw_assets[key]
         if not isinstance(entry, dict):
@@ -621,10 +621,7 @@ def _runtime_snapshot_registry(
             entry.pop("thumbnailUrl", None)
             entry.pop("thumbnail_url", None)
             raw_assets[key] = entry
-        forbidden = [field for field in (
-            "url", "uri", "sourceUrl", "remoteUrl", "file", "path",
-            "source_path", "locator", "realm",
-        ) if field in entry]
+        forbidden = [field for field in RETIRED_LOCATOR_FIELDS if field in entry]
         if forbidden:
             users = _clips_using_asset(config, str(key))
             used = (
