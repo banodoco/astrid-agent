@@ -1166,10 +1166,13 @@ _SWN7_SAMPLES_PER_FRAME = _SWN7_RATE // _SWN7_FPS  # 2,000 samples per video fra
 # much of that the mp4 edit list trims on decode, so a stem may read up to
 # two AAC frames (2,048 samples, about one video frame) long or short.
 _SWN7_LENGTH_TOLERANCE = 2048
-# Onset and end of a tone: within one video frame (2,000 samples). One
-# 220 Hz or 110 Hz period (218 or 436 samples) plus AAC pre-echo and any
-# untrimmed priming fit inside it; a one-frame shift of the cut does not.
-_SWN7_EDGE_TOLERANCE = _SWN7_SAMPLES_PER_FRAME
+# Onset and end of a tone must round to the expected video frame: within
+# half a frame (1,000 samples). The detected edge sits within a fraction of
+# one 220 Hz or 110 Hz period (218 or 436 samples) of the true edge, AAC
+# pre-echo is shorter, and decoders trim the encoder priming through the mp4
+# edit list (observed edges here are within 20 samples). A one-frame shift
+# of the cut (2,000 samples) fails with a 1,000-sample margin.
+_SWN7_EDGE_TOLERANCE = _SWN7_SAMPLES_PER_FRAME // 2
 # Level: RMS and peak within 10 percent of the expected sine level, which
 # absorbs lossy coding at 192 kbit/s and generator rounding but not a
 # changed gain (0.2 against 1.0, or the 0.8 tone at the score's 0.2).
