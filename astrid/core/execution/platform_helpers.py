@@ -379,8 +379,13 @@ def _linux_leaderless_members_proven(snapshot, pgid: int, leader_birth: str, mem
     kernel cannot give the pid to a new process while any session or group
     member holds it, so a different group with this id needs the whole session
     to have emptied, the pid to be reallocated, and the new holder to have
-    started this session and then exited. That sequence is not excludable
-    from one census; the walk refuses if the pid reappears before any signal.
+    started this session and then exited. Reallocating the pid needs the
+    cyclic pid counter to wrap past it after the leader's birth, so any row
+    (live, zombie or classified topology) started after the leader with a
+    lower pid is direct evidence of a wrap and refuses the walk. What remains
+    is a wrap that left no such witness (every process created after it
+    below the pid has since exited); that is not excludable from one census.
+    The walk also refuses if the pid reappears before any signal.
     """
     from .process_group import linux_birth_scope
 
@@ -392,6 +397,16 @@ def _linux_leaderless_members_proven(snapshot, pgid: int, leader_birth: str, mem
             or any(pgid in getattr(snapshot, name, {}) for name in ("unknown", "outside_scope",
                                                                     "identity_unavailable"))):
         return False
+    leader_ticks = int(scope[0])
+    started = {pid: linux_birth_scope(info.birth) for pid, info in snapshot.items()}
+    if any(type(pid) is not int or pid < pgid and (birth is None or int(birth[0]) > leader_ticks)
+           for pid, birth in started.items()):
+        return False  # pid counter wrapped since the leader (or an unreadable start below it)
+    for pid, row in getattr(snapshot, "topology", {}).items():
+        ticks = row.get("start_ticks") if isinstance(row, Mapping) else None
+        if (type(pid) is not int or pid < pgid
+                and (not isinstance(ticks, str) or not ticks.isdigit() or int(ticks) > leader_ticks)):
+            return False
     for row in members.values():
         member = linux_birth_scope(row.birth)
         if (member is None or member[1:] != scope[1:] or int(member[0]) < int(scope[0])

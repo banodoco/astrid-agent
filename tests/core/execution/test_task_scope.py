@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -637,3 +638,104 @@ def test_reaped_leader_group_walk_refuses_unproven_membership(linux, monkeypatch
     assert sent == []
     if breakage == "classified-row-at-pid":  # refused by the helper itself, not only by the census gate
         assert not helpers._linux_leaderless_members_proven(census, TARGET, _birth(1000), {930: census[930]})
+
+
+@pytest.mark.parametrize("witness", [
+    ("live", 400, 1500), ("classified", 400, 1500), ("zombie", 400, 1500),
+])
+def test_reaped_leader_walk_refuses_on_pid_wrap_evidence(linux, monkeypatch, witness):
+    kind, pid, ticks = witness
+    member = (930, 1, TARGET, TARGET, 1001)
+    extra = {
+        "live": None,
+        "classified": {"outside_scope": {pid: "Linux PID namespace observation unavailable"}},
+        "zombie": {"exited": {pid: _birth(ticks)}},
+    }[kind]
+    helpers, census, sent = _leaderless(monkeypatch, [member], extra=extra)
+    if kind == "live":
+        census[pid] = pg._ProcessInfo(pid, 1, pid, _birth(ticks), uid=1000, session=pid)
+    if kind != "live":  # a live row is wrap evidence by itself, even without its topology row
+        census.topology[pid] = _row(pid, 1, pid, pid, ticks, "exited" if kind == "zombie" else "live")
+    # Started after the leader with a lower pid: the pid counter wrapped since the leader.
+    assert not helpers._linux_leaderless_members_proven(census, TARGET, _birth(1000), {930: census[930]})
+    with pytest.raises(OSError, match="census incomplete|leader is absent or changed"):
+        helpers._signal_linux_observed_group(TARGET, signal.SIGKILL, _birth(1000))
+    assert sent == []
+
+
+@pytest.mark.parametrize("row", [(400, 999), (400, 1000), (600, 1500)])
+def test_reaped_leader_walk_ignores_rows_that_are_no_wrap_evidence(linux, monkeypatch, row):
+    pid, ticks = row  # lower pid started no later than the leader, or a higher pid started after it
+    member = (930, 1, TARGET, TARGET, 1001)
+    helpers, census, sent = _leaderless(monkeypatch, [member, (pid, 1, pid, pid, ticks)])
+    assert helpers._linux_leaderless_members_proven(census, TARGET, _birth(1000), {930: census[930]})
+    helpers._signal_linux_observed_group(TARGET, signal.SIGKILL, _birth(1000))
+    assert sent == [930]
+
+
+def test_descendant_age_proof_needs_a_strictly_older_row(linux):
+    anchor = _birth(1000)
+    same_tick = _census(live=[HOST], outside=[(917, 7777, 917, 917, 1000)])  # parent outside the census
+    assert not pg._census_complete_for(same_tick, anchor_birth=anchor, descendants_of=TARGET)
+    older = _census(live=[HOST], outside=[(917, 7777, 917, 917, 999)])
+    assert pg._census_complete_for(older, anchor_birth=anchor, descendants_of=TARGET)
+
+
+SCOPE_CASES = ["proven", "other-session", "wrap-evidence", "reallocated-leader-pid"]
+
+
+def _scope_case(monkeypatch, case):
+    member = (930, 1, TARGET, 77 if case == "other-session" else TARGET, 1001)
+    helpers, census, sent = _leaderless(monkeypatch, [member])
+    if case == "wrap-evidence":
+        census[400] = pg._ProcessInfo(400, 1, 400, _birth(1500), uid=1000, session=400)
+        census.topology[400] = _row(400, 1, 400, 400, 1500)
+    elif case == "reallocated-leader-pid":
+        census[TARGET] = pg._ProcessInfo(TARGET, 1, TARGET, _birth(5000), uid=1000, session=TARGET)
+    monkeypatch.setattr(task_scope, "signal_observed_group", helpers.signal_observed_group)
+
+    def signalled(identity, sig):
+        sent.append(identity["pid"])
+        census.pop(identity["pid"], None)  # the member exits on the signal
+
+    monkeypatch.setattr(helpers.platform, "signal_process", signalled)
+    return census, sent
+
+
+@pytest.mark.parametrize("case", SCOPE_CASES)
+def test_launch_side_stop_after_the_caller_reaped_the_leader(linux, monkeypatch, case):
+    """task_scope._killpg: signal_tree finds no leader; the journalled birth anchors the walk."""
+    census, sent = _scope_case(monkeypatch, case)
+    class Owner:  # a retained Popen stand-in (the owner table holds weak references)
+        pid, _astrid_scope_birth = TARGET, _birth(1000)
+
+    owner = Owner()
+    monkeypatch.setitem(task_scope._owners, TARGET, owner)
+
+    def reaped(process, sig):
+        raise ProcessLookupError("leader reaped")
+
+    monkeypatch.setattr(task_scope.platform, "signal_tree", reaped)
+    note = task_scope._killpg(TARGET, signal.SIGTERM)
+    if case == "proven":
+        assert note == "" and sent == [930]
+    else:
+        assert note.startswith("scope signal(15):") and sent == []
+
+
+@pytest.mark.parametrize("case", SCOPE_CASES)
+def test_orphan_sweep_after_a_crashed_host_with_a_reaped_leader(linux, monkeypatch, tmp_path, case):
+    """task_scope.reap_orphans: the journalled leader is gone, its group may still hold members."""
+    census, sent = _scope_case(monkeypatch, case)
+    monkeypatch.setattr(task_scope, "sys", SimpleNamespace(**{**vars(sys), "platform": "linux"}))
+    journal = tmp_path / "scopes.json"
+    journal.write_text(json.dumps([{"pid": TARGET, "pgid": TARGET, "start": _birth(1000), "task": "t"}]))
+    notes = task_scope.reap_orphans(journal)
+    if case == "proven":
+        assert sent == [930] and json.loads(journal.read_text()) == []
+        assert any("killed orphan task scope" in note for note in notes)
+    elif case == "reallocated-leader-pid":
+        assert sent == []  # the sweep itself sees an unrelated process at the pid and skips the entry
+    else:
+        assert sent == [] and json.loads(journal.read_text()) != []
+        assert any("unchecked" in note for note in notes)
