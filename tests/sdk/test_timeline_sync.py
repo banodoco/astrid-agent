@@ -2026,18 +2026,44 @@ def test_unknown_outcome_discard_clears_guarded_flight_past_moved_head(connected
     assert json.loads(generated.calls[-1][0])["commands"] == [later]
 
 
+def _guard_next_flight(path):
+    """Freeze a guarded ``merge`` False body for the next flight from this outbox."""
+    state = json.loads(path.read_bytes())
+    state["commit_options"] = {"merge": False}
+    path.write_text(json.dumps(state), encoding="utf-8")
+
+
 def test_unknown_outcome_discard_retains_unverified_key_receipt(connected):
     session = open_session(connected)
     _, generated, path = connected
     _install_history(generated)
+    # A guarded merge=False flight whose own commit moved the head: skipping
+    # the tampered receipt would leave "no key, head moved, guarded" and
+    # wrongly discard it as not committed, so only retention keeps it.
+    _guard_next_flight(path)
     _lose_ack_move(session, generated, key="discard-unverified-key")
     before = path.read_bytes()
     assert len(generated.accepted) == 1
+    assert json.loads(json.loads(before)["flight"]["body"])["merge"] is False
+    assert generated.head != {"revision_id": "r0", "publication_id": "pub0"}
     original = generated.list_timeline_commits
 
     def tampered(mode):
         def list_timeline_commits(project, timeline, *, cursor=None, limit=100):
             result = original(project, timeline, cursor=cursor, limit=limit)
+            if mode == "duplicate":
+                # A verified receipt followed by a second entry carrying the
+                # same key that fails verification: still contradictory.
+                landed = result["items"][-1]
+                forged = copy.deepcopy(landed)
+                forged["publication_id"], forged["revision_id"] = "pub-forged", "r-forged"
+                forged["previous"] = {"revision_id": landed["revision_id"],
+                                      "publication_id": landed["publication_id"]}
+                forged["receipt"]["receipt_id"] = "pub-forged"
+                forged["receipt"]["request_hash"] = "0" * 64
+                result["items"].append(forged)
+                result["head"] = {"revision_id": "r-forged", "publication_id": "pub-forged"}
+                return result
             receipt = result["items"][-1]["receipt"]
             if mode == "hash":
                 receipt["request_hash"] = "0" * 64
@@ -2049,8 +2075,46 @@ def test_unknown_outcome_discard_retains_unverified_key_receipt(connected):
 
     # A receipt carrying the flight key that fails verification is
     # contradictory evidence: retain byte-for-byte, never discard.
-    for mode in ("hash", "missing-result"):
+    for mode in ("hash", "missing-result", "duplicate"):
         generated.list_timeline_commits = tampered(mode)
+        assert session.discard_in_flight() == "in_flight"
+        assert path.read_bytes() == before
+    generated.list_timeline_commits = original
+    assert session.discard_in_flight() == "committed"
+    assert path.read_bytes() == before
+
+
+def test_unknown_outcome_discard_retains_guarded_flight_whose_entry_lacks_key(connected):
+    session = open_session(connected)
+    _, generated, path = connected
+    _install_history(generated)
+    _guard_next_flight(path)
+    _lose_ack_move(session, generated, key="discard-keyless-entry")
+    before = path.read_bytes()
+    assert len(generated.accepted) == 1
+    assert json.loads(json.loads(before)["flight"]["body"])["merge"] is False
+    assert generated.head != {"revision_id": "r0", "publication_id": "pub0"}
+    original = generated.list_timeline_commits
+
+    def keyless(mode):
+        def list_timeline_commits(project, timeline, *, cursor=None, limit=100):
+            result = original(project, timeline, cursor=cursor, limit=limit)
+            entry = result["items"][-1]
+            if mode == "no-key":
+                entry["receipt"].pop("idempotency_key")
+            elif mode == "empty-key":
+                entry["receipt"]["idempotency_key"] = ""
+            else:
+                entry.pop("receipt")
+            return result
+
+        return list_timeline_commits
+
+    # The guarded flight itself moved the head, but its history entry does not
+    # carry a key: nothing proves the entry is another writer's, so the
+    # flight may be committed and must be retained byte-for-byte.
+    for mode in ("no-key", "empty-key", "no-receipt"):
+        generated.list_timeline_commits = keyless(mode)
         assert session.discard_in_flight() == "in_flight"
         assert path.read_bytes() == before
     generated.list_timeline_commits = original

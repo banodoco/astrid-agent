@@ -283,7 +283,9 @@ def _flight_committed(session, flight, body):
     land it afterwards as accepted, merged or rebased. Returns False only
     when the flight provably cannot land any more: a guarded body
     (``merge`` is False, so it commits only on its exact base) whose base
-    the verified head has already moved past.
+    the verified head has already moved past, where every entry after the
+    base carries a receipt with a nonempty idempotency key other than the
+    flight's. An entry without such a key could be the flight's own commit.
     """
     from .clash import _history
 
@@ -326,7 +328,16 @@ def _flight_committed(session, flight, body):
         return True
     if matches:
         return None
-    if body.get("merge") is False and head != base:
+    # Every entry after the base must be provably another writer's (a receipt
+    # with a different nonempty key); an entry without one could be the
+    # flight itself having moved the head, so it keeps the flight.
+    foreign = all(
+        isinstance(entry, dict) and isinstance(entry.get("receipt"), dict)
+        and isinstance(entry["receipt"].get("idempotency_key"), str)
+        and entry["receipt"]["idempotency_key"]
+        and entry["receipt"]["idempotency_key"] != key
+        for entry in entries)
+    if body.get("merge") is False and head != base and entries and foreign:
         return False
     return None
 

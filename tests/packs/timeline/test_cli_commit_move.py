@@ -458,6 +458,8 @@ def test_discard_confirms_unknown_outcome_committed(command, sync_connection, ca
     capsys.readouterr()
     before = json.loads(generated.path.read_bytes())
     calls = list(generated.calls)
+    # The `discard` retention below also holds before #1246 (discard always
+    # retained an in-flight request); the "committed" confirmation is new.
     assert _discard_session(sync_connection, generated).discard_in_flight(via="cli") == "committed"
     assert json.loads(generated.path.read_bytes())["flight"] == before["flight"]
     assert run("discard", "t", "--project", "p") == 0
