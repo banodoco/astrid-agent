@@ -13,8 +13,13 @@ send bodies/keys and durable flight state, never message wording.
 from __future__ import annotations
 
 import json
+import os
+import re
+import subprocess
+import sys
 
 import pytest
+from runtime_protocol import platform
 
 from astrid.sdk.timeline._common import TimelineEditError
 from astrid.sdk.timeline.sync import CommitOutcomeUnknown, TimelineSession
@@ -155,8 +160,8 @@ def test_legacy_unstamped_flight_is_recovered_and_resent_as_today(tmp_path, monk
 #
 # The actor stamp cannot tell two agents that share one actor string apart, so
 # each flight and each queued command set is also stamped with the sending
-# process's session id and a liveness key (pid, host boot id, process start
-# time). Another live process never resends, discards, stages behind or sends
+# process's session id and a liveness key (pid, platform birth identity, pid
+# namespace). Another live process never resends, discards, stages behind or sends
 # it without ``adopt=True``; a dead owner's record (or one written before the
 # stamp existed) recovers exactly as before.
 
@@ -242,13 +247,6 @@ def _run_helper(data_root, *args):
                             stderr=subprocess.PIPE, env=env, cwd=repo, text=True)
 
 
-def _boot_id():
-    from pathlib import Path
-
-    path = Path("/proc/sys/kernel/random/boot_id")
-    return path.read_text().strip() if path.exists() else None
-
-
 class Holder:
     """A first process sharing the actor: it left a flight or queued commands and stays alive."""
 
@@ -319,13 +317,18 @@ def _assert_session_refusal(outcome, holder, *, key, adopt):
 
 
 def test_flight_and_queue_carry_the_process_session_and_liveness_stamp(holders):
+    from astrid.sdk.timeline import sync
+
     for kind in ("flight", "pending"):
         holder = holders(kind)
         state = holder.state
         stamp = holder.stamp
         assert isinstance(stamp["session"], str) and stamp["session"]
-        assert stamp["process"]["pid"] == holder.pid and type(stamp["process"]["started"]) is int
-        assert stamp["process"]["boot_id"] == _boot_id()
+        process = stamp["process"]
+        assert process["pid"] == holder.pid
+        # The platform birth identity of the live holder, as its reader observes it.
+        assert process["birth_id"] == platform.process_identity(holder.pid)["birth_id"]
+        assert process["pid_namespace"] == sync._pid_namespace()
         assert (state["flight"] is None) == (kind == "pending")
         assert state["pending_owner"]["session"] == stamp["session"]
 
@@ -389,4 +392,175 @@ def test_explicit_adopt_takes_over_a_live_foreign_flight_and_queue(tmp_path, hol
     holder = holders("pending")
     outcome = _probe(holder, "flush-adopt")["flush-adopt"]
     assert "error" not in outcome and len(outcome["calls"]) == 1
+    assert json.loads(holder.bytes)["pending"] == []
+
+
+# --- Liveness key: platform birth identity and pid namespace; never a signal ---
+
+FLUSH_ADOPT = "TimelineSession.flush(adopt=True)"
+DISCARD_ADOPT = "TimelineSession.discard_in_flight(adopt=True)"
+
+
+def _dead_pid():
+    """A pid whose process is gone (reaped, so it is absent, not a zombie)."""
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    process.wait()
+    return process.pid
+
+
+def _another_birth(pid):
+    """A well-formed birth identity of the same boot and namespace other than the live process's (another start)."""
+    return re.sub(r"\d", lambda digit: str((int(digit.group()) + 1) % 10), platform.process_identity(pid)["birth_id"], count=1)
+
+
+def _flight_of_a_gone_process(monkeypatch, tmp_path, *, dry_run=False):
+    """Alpha's lost-ack flight, re-stamped as a same-actor process whose pid is gone; optionally a preview."""
+    from astrid.sdk.timeline import sync
+    from astrid.sdk.timeline.outbox import request_bytes
+
+    client, generated, alpha, first_body, first_key = _alpha_flight_with_lost_ack(monkeypatch, tmp_path)
+    state = json.loads(alpha.outbox.path.read_bytes())
+    if dry_run:  # a preview whose process died before it could be released
+        state["flight"]["body"] = request_bytes({**json.loads(state["flight"]["body"]), "dry_run": True}).decode()
+    state["flight"].update(session="a-process-that-is-gone",
+                           process={"pid": _dead_pid(), "birth_id": _another_birth(os.getpid())})
+    alpha.outbox.write(state)
+    return client, generated, first_body, first_key, sync
+
+
+def test_liveness_probe_never_signals_a_process(monkeypatch):
+    """Windows os.kill(pid, 0) is CTRL_C_EVENT: liveness is read from the platform identity only."""
+    from astrid.sdk.timeline import sync
+
+    def signal(*_args):
+        raise AssertionError("os.kill was used as a liveness probe")
+
+    monkeypatch.setattr(sync.os, "kill", signal)
+    assert sync._process_alive({"pid": _dead_pid(), "birth_id": _another_birth(os.getpid())}) is False
+    assert sync._process_alive({"pid": os.getpid(), "birth_id": sync._process_identity(os.getpid())["birth_id"]}) is True
+    assert sync._process_alive({"pid": os.getpid(), "birth_id": _another_birth(os.getpid())}) is False
+
+
+def test_recycled_pid_of_a_dead_owner_does_not_block_recovery(tmp_path, monkeypatch):
+    """The owner died and its pid was reused: the same pid with another birth identity is a dead owner."""
+    client, generated, first_body, first_key, sync = _flight_of_a_gone_process(monkeypatch, tmp_path)
+    alpha = _open_as(client, monkeypatch, ALPHA)
+    state = json.loads(alpha.outbox.path.read_bytes())
+    state["flight"]["process"] = {"pid": os.getpid(), "birth_id": _another_birth(os.getpid())}
+    alpha.outbox.write(state)
+    calls_before = list(generated.calls)
+    monkeypatch.setattr(sync, "_process_identity",
+                        lambda pid: {"pid": pid, "birth_id": platform.process_identity(pid)["birth_id"]}, raising=False)
+
+    _open_as(client, monkeypatch, ALPHA).flush()
+
+    assert generated.calls[len(calls_before):] == [(first_body, first_key)]
+    assert _flight(alpha) is None
+
+
+def test_a_flight_stamped_in_another_pid_namespace_is_treated_as_live(tmp_path, monkeypatch):
+    """Containers sharing one outbox see one boot id but cannot observe each other's pids."""
+    client, generated, _body, _key, sync = _flight_of_a_gone_process(monkeypatch, tmp_path)
+    alpha = _open_as(client, monkeypatch, ALPHA)
+    state = json.loads(alpha.outbox.path.read_bytes())
+    state["flight"].update(session="live-in-another-pid-namespace",
+                           process={"pid": _dead_pid(), "birth_id": _another_birth(os.getpid()),
+                                    "pid_namespace": "pid:[4026532200]"})
+    alpha.outbox.write(state)
+    before, calls_before = alpha.outbox.path.read_bytes(), list(generated.calls)
+    monkeypatch.setattr(sync, "_pid_namespace", lambda: "pid:[4026531834]", raising=False)
+    monkeypatch.setattr(sync, "_process_identity", lambda pid: None, raising=False)  # that pid is not observable here
+
+    with pytest.raises(TimelineEditError) as excinfo:
+        _open_as(client, monkeypatch, ALPHA).flush()
+
+    error = excinfo.value
+    assert error.code == "flight_owned_by_another_actor"
+    assert (error.owner, error.actor, error.key, error.adopt) == (ALPHA, ALPHA, "alpha-move", FLUSH_ADOPT)
+    assert generated.calls == calls_before and alpha.outbox.path.read_bytes() == before
+
+
+def _live_queue_behind_a_dead_flight(monkeypatch, tmp_path, *, dry_run, reader_name):
+    """Process B queued behind dead A's flight; the reader is another process, for which B is live."""
+    from astrid.sdk.timeline import sync
+
+    client, generated, _body, _key, sync = _flight_of_a_gone_process(monkeypatch, tmp_path, dry_run=dry_run)
+    process_b = _open_as(client, monkeypatch, ALPHA)
+    process_b.queue_move("parent/clip:b", 7)
+    state = process_b._state()
+    assert len(state["pending"]) == 2 and state["pending_owner"]["process"]["pid"] == os.getpid()
+    monkeypatch.setattr(sync, "_session_id", lambda: reader_name)
+    return client, generated, _open_as(client, monkeypatch, ALPHA), sync
+
+
+def _assert_live_queue_refused(excinfo, reader_name):
+    error = excinfo.value
+    assert error.code == "flight_owned_by_another_actor"
+    assert (error.owner, error.actor, error.key, error.adopt) == (ALPHA, ALPHA, None, DISCARD_ADOPT)
+    assert error.session != reader_name and error.pid == os.getpid()
+
+
+def test_discard_of_a_dead_flight_never_drops_a_live_process_queued_behind_it(tmp_path, monkeypatch):
+    from astrid.packs.timeline.cli_working import _discard_recoverable_outbox
+
+    for dry_run, cleared in ((True, "cleared_preview"), (False, "not_committed")):
+        client, generated, reader, sync = _live_queue_behind_a_dead_flight(
+            monkeypatch, tmp_path, dry_run=dry_run, reader_name=f"reader-{dry_run}")
+        monkeypatch.setattr(sync, "_flight_committed", lambda *args: False)
+        before, calls = reader.outbox.path.read_bytes(), list(generated.calls)
+        with pytest.raises(TimelineEditError) as excinfo:
+            reader.discard_in_flight()
+        _assert_live_queue_refused(excinfo, f"reader-{dry_run}")
+        with pytest.raises(TimelineEditError) as cli_excinfo:
+            _discard_recoverable_outbox(reader.outbox, json.loads(before)["scope"])
+        _assert_live_queue_refused(cli_excinfo, f"reader-{dry_run}")
+        assert (reader.outbox.path.read_bytes(), generated.calls) == (before, calls)
+        # Only the explicit adopt takes the dead flight and the live queue over.
+        assert reader.discard_in_flight(adopt=True) == cleared
+        assert json.loads(reader.outbox.path.read_bytes())["pending"] == [] and generated.calls == calls
+
+
+UNDO = {"schema_version": 1, "op": "timeline.inverse", "version": "1", "select": None, "args": {"publications": ["pub-1"]}}
+RESTORE = {"schema_version": 1, "op": "timeline.restore", "version": "1", "select": None,
+           "args": {"revision_id": "rev-1", "content_digest": "digest-1"}}
+
+
+@pytest.mark.parametrize("call, intent", [("undo", (["pub-1"],)), ("restore", ("rev-1", "digest-1"))])
+def test_undo_and_restore_do_not_take_over_a_live_foreign_queue(tmp_path, monkeypatch, call, intent):
+    """The queue already equals the undo/restore command, queued by another live process of this actor."""
+    monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(tmp_path / "data"))
+    monkeypatch.delenv("ASTRID_SESSION", raising=False)
+    generated = Generated(tmp_path / "unused.json")
+    client = Client(generated)
+    alpha = _open_as(client, monkeypatch, ALPHA)
+    generated.path = alpha.outbox.path
+    alpha.queue_move("parent/clip:a", 5)
+    state = json.loads(alpha.outbox.path.read_bytes())
+    state["pending"] = [UNDO if call == "undo" else RESTORE]
+    state["pending_owner"].update(session="another-live-process-of-alpha")  # this process's pid and birth: alive
+    alpha.outbox.write(state)
+    before, calls = alpha.outbox.path.read_bytes(), list(generated.calls)
+
+    with pytest.raises(TimelineEditError) as excinfo:
+        getattr(alpha, call)(*intent)
+
+    error = excinfo.value
+    assert error.code == "flight_owned_by_another_actor"
+    assert (error.owner, error.actor, error.key, error.adopt) == (ALPHA, ALPHA, None, FLUSH_ADOPT)
+    assert alpha.outbox.path.read_bytes() == before and generated.calls == calls
+
+
+def test_legacy_queue_without_any_owner_key_recovers_as_before(tmp_path, holders):
+    """A queued outbox saved before ``pending_owner`` existed has no such key at all."""
+    holder = holders("pending")
+    state = holder.state
+    state.pop("pending_owner")
+    holder.outbox.write(state)
+    commands = state["pending"]
+
+    outcome = _probe(holder, "flush")["flush"]
+
+    assert "error" not in outcome, outcome
+    assert len(outcome["calls"]) == 1
+    assert json.loads(outcome["calls"][0][0])["commands"] == commands  # sent exactly as queued
     assert json.loads(holder.bytes)["pending"] == []

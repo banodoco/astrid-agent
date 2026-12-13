@@ -23,6 +23,7 @@ from astrid.core.receipts.contract import CommandReceipt
 from astrid.sdk.timeline._common import TimelineEditError
 from astrid.sdk.timeline.outbox import Outbox, request_bytes
 from astrid.sdk.workspace_client import WorkspaceClientError
+from runtime_protocol import platform
 
 
 def _strip_retained_transcript_captures(bundle):
@@ -194,52 +195,46 @@ def _session_id():
     return _SESSION_ID
 
 
-def _boot_id():
-    """The host boot id where /proc exposes it (Linux); None elsewhere."""
-    try:
-        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-    except OSError:
-        return None
+def _process_identity(pid):
+    """The platform's process identity; None only when the process is proven absent.
+
+    Never a signal: on Windows ``os.kill(pid, 0)`` is CTRL_C_EVENT.
+    """
+    return platform.process_identity(pid)
 
 
-def _start_ticks(pid):
-    """Process start time in clock ticks since boot (/proc, Linux); None when unreadable."""
+def _pid_namespace():
+    """The id of this process's pid namespace (Linux ``/proc/self/ns/pid``); None elsewhere."""
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
+        return os.readlink("/proc/self/ns/pid")
     except OSError:
-        return None
-    try:
-        return int(stat[stat.rindex(")") + 2:].split()[19])
-    except (ValueError, IndexError):
         return None
 
 
 def _owner_stamp(actor):
     """The stamp on a new flight or queued command set: actor, process session id and liveness key."""
     return {"actor": actor, "session": _session_id(),
-            "process": {"pid": os.getpid(), "boot_id": _boot_id(), "started": _start_ticks(os.getpid())}}
+            "process": {"pid": os.getpid(), "birth_id": _process_identity(os.getpid())["birth_id"],
+                        "pid_namespace": _pid_namespace()}}
 
 
 def _process_alive(process):
-    """Whether a liveness key's process is still running on the boot that wrote it.
+    """Whether a liveness key's process is still running.
 
-    A differing boot id means a reboot; a reused pid has another start time.
+    The key's birth identity is compared with the one observed now: a reused
+    pid has another birth. A key from another pid namespace cannot be observed
+    from here (containers sharing one outbox), so that process may be alive.
     """
     if not isinstance(process, dict) or type(process.get("pid")) is not int:
         return False
-    pid, boot_id, started = process["pid"], process.get("boot_id"), process.get("started")
-    if boot_id and _boot_id() and boot_id != _boot_id():
+    namespace, here = process.get("pid_namespace"), _pid_namespace()
+    if namespace and here and namespace != here:
+        return True
+    identity = _process_identity(process["pid"])
+    if identity is None:
         return False
-    running = _start_ticks(pid)
-    if running is not None:
-        return started is None or running == started
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except OSError:  # the process exists but belongs to another user
-        pass
-    return True
+    birth = process.get("birth_id")
+    return birth is None or platform.process_birth_matches(birth, identity["birth_id"]) is not False
 
 
 def _live_foreign_session(stamp):
@@ -1256,6 +1251,8 @@ class TimelineSession:
                 raise TimelineEditError("retry the original assembly admission before undo")
             if state["pending"] and state["pending"] != [command]:
                 raise TimelineEditError("flush pending intent before undo")
+            if state["pending"]:  # already queued: another live process's queue is not taken over here
+                _claim_pending(state)
             state["pending"] = [command]
             state["pending_owner"] = _owner_stamp(_current_actor())
             # Freeze v2 metadata with new intent. An existing flight, including
@@ -1291,6 +1288,8 @@ class TimelineSession:
             state = self._state()
             if state["pending"] and state["pending"] != [command]:
                 raise TimelineEditError("flush pending intent before restore")
+            if state["pending"]:
+                _claim_pending(state)
             state["pending"] = [command]
             state["pending_owner"] = _owner_stamp(_current_actor())
             self.outbox.write(state)
@@ -1345,6 +1344,7 @@ class TimelineSession:
                 state = self._state()
                 if state.get("flight") != flight:
                     return "in_flight"
+                _claim_pending(state, adopt=adopt, route=_ADOPT_DISCARD)
                 self._flight_body(state, flight, None, True)
                 _release_preview(state, flight)
                 state["pending"] = []
@@ -1365,8 +1365,11 @@ class TimelineSession:
                     return "in_flight"
                 self._flight_body(state, flight, None, False)
                 _release_oversize(state, flight)
+                _claim_pending(state, adopt=adopt, route=_ADOPT_DISCARD)  # the unsent suffix may be another live process's queue
                 state["pending"] = []
                 self.outbox.write(state)
+        except FlightOwnedByAnotherActor:
+            raise
         except TimelineEditError:
             return "invalid"
         return "not_committed"
