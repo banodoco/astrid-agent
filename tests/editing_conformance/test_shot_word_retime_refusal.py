@@ -461,6 +461,24 @@ def test_asset_only_swap_keeps_exact_shot_word_binding():
         validate_final_candidate(retimed, baseline=baseline)
 
 
+@pytest.mark.parametrize("entry", [
+    pytest.param({"media_id": "sha256:" + "2" * 64, "type": "audio", "source": "new.wav"},
+                 id="different-media"),
+    pytest.param(None, id="new-entry-same-media"),
+])
+def test_asset_only_swap_of_word_source_audio_is_refused(entry):
+    baseline = _with_provable_anchor()
+    candidate = copy.deepcopy(baseline)
+    registry = candidate["shots"]["chapter-shot"]["internal_timeline"]["registry"]["assets"]
+    if entry is None:
+        entry = {**registry["picture"], "source": "new.wav"}
+    registry["new-voice"] = entry
+    _shot_clips(candidate)[0]["asset"] = "new-voice"
+
+    with pytest.raises(AuthoringBundleError, match=re.escape(GUIDANCE)):
+        validate_final_candidate(candidate, baseline=baseline)
+
+
 def test_word_ripple_preserves_shot_footage_source_and_duration():
     baseline = _with_provable_anchor()
     _, picture = _shot_clips(baseline)

@@ -145,7 +145,7 @@ class _ResolvedWord(NamedTuple):
     binding: _ShotWordBinding
     edge: Fraction
     interval: tuple[Fraction, Fraction]
-    source_timing: tuple[Fraction, Fraction, Fraction, Fraction]
+    source_timing: tuple
 
 
 class _WordSearchInputs(NamedTuple):
@@ -219,7 +219,11 @@ def _exact_word(bundle, pool, owner, field, declaration):
     )
     interval = edges[0][0], edges[-1][1]
     edge = interval[1] if moment.edge == "end" else interval[0]
-    return _ResolvedWord(projected, edge, interval, (start, end, rate, origin))
+    # The source clip's asset identity is part of the timing basis: swapping
+    # the audio that contains the word makes the resolved word a different
+    # word even when the transcript and timing fields are unchanged.
+    return _ResolvedWord(projected, edge, interval,
+                         (start, end, rate, origin, _source_asset_identity(bundle, source)))
 
 
 class ShotWordRetimeInputs:
@@ -338,28 +342,88 @@ class ShotWordRetimeInputs:
         return _WordSearchInputs(audio, references, pins, [row["pin"] for row in capture_rows if row["pin"] in pins])
 
 
-def _mapping(bundle, key, clip):
-    # The clip's own asset entry is not compared: an asset-only swap keeps
-    # timing, and exact binding equality below decides whether a swapped
-    # audio source still proves the same word.
+def _mapping(bundle, key, clip, compare_asset=False):
+    # The clip's own asset entry is compared only when the clip is the source
+    # of a word binding: an asset-only swap of a merely anchored clip keeps
+    # timing, but swapping the audio that contains the word must invalidate
+    # the binding.
     internal = bundle["shots"][key[1]]["internal_timeline"]
     internal_id = bundle["source_mapping"]["shots"][key[1]].get("internal_timeline_id")
-    return (internal_id, {field: internal.get(field) for field in ("source_window", "time_map", "timeMap")})
+    asset = _registry_assets(internal).get(clip.get("asset")) if compare_asset else None
+    return (internal_id, asset, {field: internal.get(field) for field in ("source_window", "time_map", "timeMap")})
+
+
+def _is_binding_source(baseline, key):
+    """Whether the keyed shot clip is the word source of any binding in its shot."""
+    shot_id, clip_id = key[1], key[2]
+    try:
+        clips = baseline.bundle["shots"][shot_id]["internal_timeline"]["clips"]
+    except (KeyError, TypeError):
+        return False
+    for other in clips:
+        declarations = intent._app(other)
+        anchors = declarations.get("word_anchors")
+        anchors = anchors if isinstance(anchors, Mapping) else {}
+        for name in ("on", "until"):
+            if name in anchors:
+                continue
+            text = declarations.get(name)
+            if not isinstance(text, str) or not text.strip():
+                continue
+            try:
+                if moments.parse(text).kind != "word":
+                    continue
+            except ValueError:
+                continue
+            resolved = baseline.word(("shot", shot_id, other.get("id")), name, text)
+            if resolved is not None and resolved.binding.source[1] == shot_id \
+                    and resolved.binding.source[2] == clip_id:
+                return True
+    return False
+
+
+def _source_asset_identity(bundle, source):
+    _, shot_id, clip_id = source
+    if shot_id in bundle.get("shots", {}):
+        holder = bundle["shots"][shot_id]["internal_timeline"]
+    else:
+        holder = bundle.get("parent") or {}
+    clip = next((row for row in _holder_clips(holder) if row.get("id") == clip_id), None)
+    if clip is None:
+        return None
+    return clip.get("asset"), clip.get("asset_id"), _registry_assets(holder).get(clip.get("asset"))
 
 
 def prove_shot_word_retime(candidate, baseline, key, clip, prior, field, text):
     """Return exact before/after bindings and authored intervals, or no proof."""
     if prior is None or _fps(candidate.bundle) != _fps(baseline.bundle):
         return None
+    # An asset-only swap keeps timing only for a clip that is not the source
+    # of any word binding in the shot. A source clip's asset is the audio the
+    # word was heard from, so swapping it invalidates the binding.
+    baseline_internal = baseline.bundle["shots"][key[1]]["internal_timeline"]
+    candidate_internal = candidate.bundle["shots"][key[1]]["internal_timeline"]
+    asset_changed = (
+        prior.get("asset") != clip.get("asset")
+        or prior.get("asset_id") != clip.get("asset_id")
+        or _registry_assets(baseline_internal).get(prior.get("asset"))
+        != _registry_assets(candidate_internal).get(clip.get("asset"))
+    )
+    is_source = _is_binding_source(baseline, key) if asset_changed else False
+    exempt = {"at", "asset", "asset_id"} if asset_changed and not is_source else {"at"}
     if any(prior.get(name) != clip.get(name)
-           for name in (prior.keys() | clip.keys()) - {"at", "asset", "asset_id"}):
+           for name in (prior.keys() | clip.keys()) - exempt):
         return None
     try:
-        if _mapping(baseline.bundle, key, prior) != _mapping(candidate.bundle, key, clip):
+        if _mapping(baseline.bundle, key, prior, is_source) \
+                != _mapping(candidate.bundle, key, clip, is_source):
             return None
         before = baseline.word(key, field, text)
         after = candidate.word(key, field, text)
         if before is None or after is None or before.binding != after.binding:
+            return None
+        if _source_asset_identity(baseline.bundle, before.binding.source) \
+                != _source_asset_identity(candidate.bundle, before.binding.source):
             return None
         old_interval = baseline.interval(key, prior)
         new_interval = candidate.interval(key, clip)
