@@ -304,6 +304,8 @@ def build_filter_graph(
         # The base declares the film's colour state because overlay hands the
         # main input's colour properties to its output, and the final scale must
         # read the spine as BT.709 limited to pass it through unchanged.
+        # A clip that would not land whole on the chroma grid (an odd scaled
+        # size or offset) does not get that evidence and keeps the RGBA spine.
         spine_format = "yuva420p" if inputs.yuv_spine else "rgba"
         base = f"color=c=black:s={width}x{height}:r={fps}:d={duration:.6f},format={spine_format}"
         if inputs.yuv_spine:

@@ -13,7 +13,9 @@ The cases that keep the RGBA spine are pinned here too, because the RGBA path
 does more than re-quantise them: an undeclared matrix (read as BT.601 and
 converted to BT.709), a matrix other than BT.709, full range, an alpha plane,
 RGB, another depth or chroma layout, and text overlays (RGBA with a fade alpha,
-blended in RGB).
+blended in RGB).  So does a clip whose scaled size or centring offset is odd:
+``pad`` on ``yuva420p`` rounds to the chroma grid and would drop its last
+column or row.
 
 The Minkhole-structure fixture (``tests/fixtures/timeline-status/
 minkhole_structure``) supplies tv BT.709 placeholders.  Its Output-only
@@ -28,7 +30,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import math
-import shutil
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -54,6 +55,10 @@ FRAME_PIXELS = WIDTH * HEIGHT
 # channel error above 2/255.
 MAX_OUTSIDE_FRACTION = 0.001
 CHANNEL_ERROR = 2
+# The ruling on the real (crf 20) export: PSNR against the source frame.
+MIN_REAL_EXPORT_PSNR_DB = 46.0
+
+pytestmark = pytest.mark.ffmpeg
 
 
 def _load_builder():
@@ -70,11 +75,6 @@ builder = _load_builder()
 STRUCTURE = builder.load_structure(FIXTURE_DIR / "structure.json")
 
 
-def _skip_without_ffmpeg() -> None:
-    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
-        pytest.skip("ffmpeg unavailable")
-
-
 def _ffmpeg(*args: str) -> None:
     subprocess.run(["ffmpeg", "-v", "error", "-y", *args], check=True, capture_output=True)
 
@@ -84,9 +84,9 @@ def _small_video(path: Path, lavfi: str, *output: str) -> Path:
     return path
 
 
-def _timeline(*clips: dict, fps: int = 10) -> dict:
+def _timeline(*clips: dict, fps: int = 10, canvas: tuple[int, int] = (64, 36)) -> dict:
     return {
-        "theme_overrides": {"visual": {"canvas": {"width": 64, "height": 36, "fps": fps}}},
+        "theme_overrides": {"visual": {"canvas": {"width": canvas[0], "height": canvas[1], "fps": fps}}},
         "tracks": [{"id": "top", "kind": "visual"}, {"id": "bottom", "kind": "visual"}],
         "clips": list(clips),
     }
@@ -148,7 +148,6 @@ def _source(tmp_path: Path, name: str) -> Path:
 
 @pytest.mark.parametrize("name", sorted(_SOURCES))
 def test_yuv_spine_evidence_needs_opaque_420_yuv_in_the_film_colour_state(tmp_path, name) -> None:
-    _skip_without_ffmpeg()
     source = _source(tmp_path, name)
     probe = ffprobe_metadata_strict(source)
     assert support._source_in_film_colour_state(probe) is _SOURCES[name][2], (
@@ -160,7 +159,6 @@ def test_yuv_spine_evidence_needs_opaque_420_yuv_in_the_film_colour_state(tmp_pa
 
 def test_yuv_spine_reads_an_undeclared_range_as_the_film_range(tmp_path) -> None:
     """``tv`` and an undeclared range are the same evidence; ``pc`` is not."""
-    _skip_without_ffmpeg()
     probe = ffprobe_metadata_strict(_source(tmp_path, "tv_bt709"))
     raw = json.loads(json.dumps(probe._raw))
     raw["streams"][0]["color_range"] = "unknown"
@@ -172,7 +170,6 @@ def test_yuv_spine_reads_an_undeclared_range_as_the_film_range(tmp_path) -> None
 
 
 def test_yuv_spine_needs_evidence_for_every_picture_clip(tmp_path) -> None:
-    _skip_without_ffmpeg()
     opaque = _source(tmp_path, "tv_bt709")
     alpha = _source(tmp_path, "alpha")
     still = tmp_path / "still.png"
@@ -235,7 +232,6 @@ def test_layered_graph_without_evidence_is_the_rgba_spine() -> None:
 
 
 def test_render_command_carries_the_evidence_into_the_graph(tmp_path) -> None:
-    _skip_without_ffmpeg()
     opaque = _source(tmp_path, "tv_bt709")
     alpha = _source(tmp_path, "alpha")
     registry = _registry(
@@ -259,7 +255,6 @@ def test_render_command_carries_the_evidence_into_the_graph(tmp_path) -> None:
 
 
 def test_text_overlays_keep_the_rgba_spine(tmp_path) -> None:
-    _skip_without_ffmpeg()
     opaque = _source(tmp_path, "tv_bt709")
     overlay = tmp_path / "title.png"
     _ffmpeg("-f", "lavfi", "-i", "color=white@0.0:s=64x36:r=10:d=1,format=rgba", "-frames:v", "1", str(overlay))
@@ -282,6 +277,212 @@ def test_text_overlays_keep_the_rgba_spine(tmp_path) -> None:
     # Without the overlay the same sources take the YUV spine.
     argv = command.build_render_command(request, workspace, scratch_dir=workspace)
     assert "yuva420p" in argv[argv.index("-filter_complex") + 1]
+
+
+# ---------------------------------------------------------------------------
+# A clip that does not land whole on the chroma grid keeps the RGBA spine
+# ---------------------------------------------------------------------------
+
+CANVAS = (640, 360)
+
+# (source size, canvas) -> the size scale gives it and where pad centres it:
+# (scaled width, scaled height, x, y).  The first three were measured losing
+# their last column or row on the YUV spine; 640x358 has an even size at an
+# odd centring offset (y=1), which pad rounds down to 0.
+_LAYOUTS = {
+    (637, 360): (637, 360, 1, 0),
+    (642, 358): (640, 357, 0, 1),
+    (641, 361): (639, 360, 0, 0),
+    (1280, 720): (640, 360, 0, 0),
+    (636, 360): (636, 360, 2, 0),
+    (640, 358): (640, 358, 0, 1),
+    (640, 356): (640, 356, 0, 2),
+}
+# The cases above that keep the RGBA spine: an odd scaled size or offset.
+_RGBA_LAYOUTS = frozenset({(637, 360), (642, 358), (641, 361), (640, 358)})
+
+
+def _marked_source(path: Path, size: tuple[int, int]) -> Path:
+    """A tv BT.709 white clip with a blue top-left and a red bottom-right 8x8 mark.
+
+    ``mpeg4`` keeps an odd size; libx264 and the lavfi source round it.
+    """
+    width, height = size
+    return _small_video(
+        path,
+        f"color=white:s={width}x{height}:r=10:d=1,format=rgb24,"
+        "drawbox=x=0:y=0:w=8:h=8:color=blue:t=fill,"
+        "drawbox=x=iw-8:y=ih-8:w=8:h=8:color=red:t=fill",
+        "-c:v", "mpeg4", "-q:v", "1", "-pix_fmt", "yuv420p", *_BT709, "-color_range", "tv",
+    )
+
+
+def _render_marked(workspace: Path, size: tuple[int, int]) -> dict:
+    """A marked clip at the source size, rendered by the real command on the 640x360 canvas.
+
+    Two tracks make the layered graph; the first second is the first clip alone.
+    """
+    source = _marked_source(workspace / "source.mp4", size)
+    request = _write_workspace(
+        workspace,
+        _timeline(
+            _clip("marked", "bottom", id="first", duration=1.0),
+            _clip("marked", "top", id="second", at=1.0, duration=1.0),
+            canvas=CANVAS,
+        ),
+        _registry(workspace, ("marked", {"name": "source.mp4", "type": "video", "duration": 1.0})),
+    )
+    report = _verb("support", workspace, request)
+    assert report["supported"] is True, report["reasons"]
+    argv = command.build_render_command(request, workspace, scratch_dir=workspace)
+    subprocess.run([*argv[:-1], str(workspace / "outputs" / "out.mp4")], check=True, capture_output=True)
+    frames = list(_decode_rgb(workspace / "outputs" / "out.mp4", *CANVAS))
+    assert len(frames) == 20
+    return {"report": report, "graph": argv[argv.index("-filter_complex") + 1], "frame": frames[0]}
+
+
+def _assert_whole_picture(frame: np.ndarray, size: tuple[int, int]) -> None:
+    """Both corner marks sit at the layout the RGBA spine has always given the picture."""
+    scaled_w, scaled_h, x, y = _LAYOUTS[size]
+    assert frame[y, x, 2] > frame[y, x, 0] + 60, ("blue top-left mark", x, y, frame[y, x].tolist())
+    last_x, last_y = x + scaled_w - 1, y + scaled_h - 1
+    assert frame[last_y, last_x, 0] > frame[last_y, last_x, 2] + 60, (
+        "red bottom-right mark", last_x, last_y, frame[last_y, last_x].tolist()
+    )
+    # The bar beside the picture's last column and under its last row is
+    # black (one pixel clear of the mark, whose 4:2:0 chroma reaches into
+    # the pixel next to it), so the marks above are the picture's own edge
+    # and nothing of it is cut off.
+    for column, row in ((x + scaled_w + 1, last_y), (last_x, y + scaled_h + 1)):
+        if column < CANVAS[0] and row < CANVAS[1]:
+            assert frame[row, column].max() < 32, (column, row, frame[row, column].tolist())
+    if x > 0:
+        assert frame[last_y, x - 1].max() < 32, frame[last_y, x - 1].tolist()
+    if y > 0:
+        assert frame[y - 1, last_x].max() < 32, frame[y - 1, last_x].tolist()
+
+
+@pytest.mark.parametrize("size", sorted(_RGBA_LAYOUTS))
+def test_an_odd_scaled_size_or_centring_offset_keeps_the_rgba_spine_and_the_whole_picture(tmp_path, size) -> None:
+    """``pad`` on ``yuva420p`` rounds the picture and its offset to the chroma grid.
+
+    The first three lost their last column or row and moved by a pixel on
+    the YUV spine (637x360 came out as columns 0-635); 640x358 moves from
+    row 1 to row 0.  They keep the RGBA spine, which is the graph before
+    this card.
+    """
+    workspace = tmp_path / "film"
+    workspace.mkdir()
+    rendered = _render_marked(workspace, size)
+    assert rendered["report"]["features"]["yuv_spine"] is False
+    assert rendered["graph"].startswith(
+        f"color=c=black:s={CANVAS[0]}x{CANVAS[1]}:r=10:d=2.000000,format=rgba[layer0]"
+    )
+    assert "yuva420p" not in rendered["graph"]
+    assert ",format=rgba,scale=640:360:force_original_aspect_ratio=decrease," in rendered["graph"]
+    _assert_whole_picture(rendered["frame"], size)
+
+
+@pytest.mark.parametrize("size", sorted(set(_LAYOUTS) - _RGBA_LAYOUTS))
+def test_an_even_scaled_size_at_an_even_offset_takes_the_yuv_spine(tmp_path, size) -> None:
+    """The exclusion is only for odd sizes and offsets: these still blend in YUV."""
+    workspace = tmp_path / "film"
+    workspace.mkdir()
+    rendered = _render_marked(workspace, size)
+    assert rendered["report"]["features"]["yuv_spine"] is True, rendered["report"]
+    assert rendered["graph"].startswith(
+        f"color=c=black:s={CANVAS[0]}x{CANVAS[1]}:r=10:d=2.000000,format=yuva420p,{command._COLOUR_FRAMES}[layer0]"
+    )
+    assert "format=rgba" not in rendered["graph"]
+    _assert_whole_picture(rendered["frame"], size)
+
+
+_SCALED_SIZES = [
+    (637, 360), (642, 358), (641, 361), (3840, 1600), (1920, 1088), (1280, 720), (640, 360),
+    (636, 360), (639, 360), (640, 358), (359, 640), (720, 1280), (1000, 1001), (1920, 1080),
+    (47, 85), (3, 5), (641, 639), (1281, 719),
+]
+
+
+@pytest.mark.parametrize("size", _SCALED_SIZES)
+def test_the_scaled_size_read_from_the_probe_is_the_one_scale_gives(tmp_path, size) -> None:
+    """The exclusion is decided from the probe, so it must predict ``scale`` itself.
+
+    FFmpeg scales the 640x360 canvas to the source's aspect and takes the
+    smaller of the two on each axis (``ff_scale_adjust_dimensions``).
+    """
+    workspace = tmp_path / "film"
+    workspace.mkdir()
+    source = _small_video(
+        workspace / "gray.mp4", f"color=gray:s={size[0]}x{size[1]}:r=10:d=0.1",
+        "-c:v", "mpeg4", "-pix_fmt", "yuv420p", *_BT709, "-color_range", "tv",
+    )
+    probe = ffprobe_metadata_strict(source)
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(source), "-frames:v", "1", "-vf",
+         f"scale={CANVAS[0]}:{CANVAS[1]}:force_original_aspect_ratio=decrease",
+         "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+        check=True, capture_output=True,
+    ).stdout
+    scaled_w, scaled_h = support._scaled_size(probe, *CANVAS)
+    assert scaled_w * scaled_h == len(raw), (size, (scaled_w, scaled_h), len(raw))
+    # The output's own shape, from a second pass that pads it to the canvas.
+    padded = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(source), "-frames:v", "1", "-vf",
+         f"scale={CANVAS[0]}:{CANVAS[1]}:force_original_aspect_ratio=decrease,"
+         f"pad={CANVAS[0]}:{CANVAS[1]}:(ow-iw)/2:(oh-ih)/2:color=black,format=gray",
+         "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+        check=True, capture_output=True,
+    ).stdout
+    canvas = np.frombuffer(padded, dtype=np.uint8).reshape(CANVAS[1], CANVAS[0])
+    columns = np.flatnonzero(canvas.max(axis=0) > 64)
+    rows = np.flatnonzero(canvas.max(axis=1) > 64)
+    assert columns.max() - columns.min() + 1 == scaled_w, (size, columns.min(), columns.max())
+    assert rows.max() - rows.min() + 1 == scaled_h, (size, rows.min(), rows.max())
+    assert columns.min() == (CANVAS[0] - scaled_w) // 2 and rows.min() == (CANVAS[1] - scaled_h) // 2
+    on_grid = all(value % 2 == 0 for value in (scaled_w, scaled_h, columns.min(), rows.min()))
+    assert support._centres_on_the_chroma_grid(probe, *CANVAS) is on_grid, (size, on_grid)
+
+
+def test_a_rotated_source_keeps_the_rgba_spine(tmp_path) -> None:
+    """The display rotation is applied before the graph, so the probe's size does not predict the scaled one."""
+    workspace = tmp_path / "film"
+    workspace.mkdir()
+    source = _marked_source(workspace / "upright.mp4", (1280, 720))
+    rotated = workspace / "rotated.mp4"
+    _ffmpeg("-display_rotation", "90", "-i", str(source), "-c", "copy", str(rotated))
+    assert support._is_rotated(ffprobe_metadata_strict(rotated)) is True
+    assert support._is_rotated(ffprobe_metadata_strict(source)) is False
+    request = _write_workspace(
+        workspace,
+        _timeline(_clip("marked", "bottom", duration=1.0), canvas=CANVAS),
+        _registry(workspace, ("marked", {"name": "rotated.mp4", "type": "video", "duration": 1.0})),
+    )
+    assert _verb("support", workspace, request)["features"]["yuv_spine"] is False
+
+
+def test_the_evidence_reads_the_stream_the_probe_reads(tmp_path) -> None:
+    """An attached picture is not the picture stream, as in ``astrid.core.media``."""
+    workspace = tmp_path / "film"
+    workspace.mkdir()
+    video = _source(workspace, "tv_bt709")
+    cover = workspace / "cover.png"
+    _ffmpeg("-f", "lavfi", "-i", "color=lime:s=64x36:r=10:d=1", "-frames:v", "1", str(cover))
+    song = workspace / "song.mp3"
+    _ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-i", str(cover),
+            "-map", "1:v", "-map", "0:a", "-c:a", "libmp3lame", str(song))
+    probe = ffprobe_metadata_strict(song)
+    assert support._picture_stream(probe) is None
+    assert probe.pixel_format is None
+    assert support._source_in_film_colour_state(probe) is False
+    # The same file with the real picture stream behind its cover art: the
+    # evidence is read from the picture, not from the attached picture.
+    raw = json.loads(json.dumps(probe._raw))
+    picture = json.loads(json.dumps(ffprobe_metadata_strict(video)._raw))["streams"][0]
+    raw["streams"].append(picture)
+    hybrid = replace(probe, _raw=raw, pixel_format="yuv420p", width=64, height=36)
+    assert [support._picture_stream(hybrid)["codec_name"], picture["pix_fmt"]] == ["h264", "yuv420p"]
+    assert support._source_in_film_colour_state(hybrid) is True
 
 
 # ---------------------------------------------------------------------------
@@ -328,7 +529,6 @@ def _verb(verb: str, workspace: Path, request: RenderRequest) -> dict:
 
 @pytest.fixture(scope="module")
 def real_export(tmp_path_factory) -> dict:
-    _skip_without_ffmpeg()
     out_dir = tmp_path_factory.mktemp("minkhole-colour-path")
     built = builder.build_fixture(STRUCTURE, out_dir)
     exported = builder.export_output_video(STRUCTURE, built)
@@ -393,9 +593,9 @@ def test_real_export_graph_reproduces_every_source_frame_before_the_encode(real_
     assert not differing, f"{len(differing)} of 1269 frames differ from their source (first: {differing[:12]})"
 
 
-def _decode_rgb(path: Path):
+def _decode_rgb(path: Path, width: int = WIDTH, height: int = HEIGHT):
     """Stream a file's frames as RGB24 arrays, one per exported index."""
-    frame_bytes = WIDTH * HEIGHT * 3
+    frame_bytes = width * height * 3
     process = subprocess.Popen(
         ["ffmpeg", "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
         stdout=subprocess.PIPE,
@@ -405,7 +605,7 @@ def _decode_rgb(path: Path):
         buffer = process.stdout.read(frame_bytes)
         if len(buffer) < frame_bytes:
             break
-        yield np.frombuffer(buffer, dtype=np.uint8).reshape(HEIGHT, WIDTH, 3)
+        yield np.frombuffer(buffer, dtype=np.uint8).reshape(height, width, 3)
     process.stdout.close()
     assert process.wait() == 0
 
@@ -453,8 +653,8 @@ def _encode_with(real_export: dict, crf: str, name: str) -> Path:
     return output
 
 
-def test_lossless_export_of_the_real_graph_matches_every_source_frame_within_the_bound(real_export) -> None:
-    """The card's bound on the colour path: every export index 0-1268 against its source frame.
+def test_lossless_export_matches_every_source_frame_within_the_bound_at_every_index(real_export) -> None:
+    """The ruling's acceptance (a): the lossless (crf 0) export equals the source at every index 0-1268.
 
     The source frame at each absolute index is the builder's stream-copy export
     of the projection: the placeholder frame inside a segment, black in the two
@@ -475,35 +675,37 @@ def test_lossless_export_of_the_real_graph_matches_every_source_frame_within_the
     assert not [index for index, row in enumerate(rows) if row["outside"]], "every frame is exact"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "TS-19b: with the real crf 20 encode the export is still outside the "
-        "0.1% bound on every segment frame, and the encoder alone is why: the "
-        "lossless test above shows the colour path is exact, and encoding each "
-        "placeholder with the renderer's encoder settings and nothing else "
-        "puts 1971-7170 pixels of a 640x360 frame above 2/255. The bound needs "
-        "a ruling on the encode (TS19B-REPORT.md)."
-    ),
-)
-def test_real_export_matches_every_source_frame_within_the_viewing_parity_bound(real_export) -> None:
-    """The card's acceptance on the real export (crf 20): not met, see the marker."""
+def test_real_export_of_every_source_frame_is_within_46_db_at_every_index(real_export) -> None:
+    """The ruling's acceptance (c) on the real crf 20 export: PSNR >= 46 dB at every index 0-1268."""
     segments = [(start, end) for _occurrence, start, end in builder.projection_spans(STRUCTURE)]
     gaps = [(start, end) for start, end in builder.projection_gaps(STRUCTURE)]
-    rows = _against_sources(
-        real_export["workspace"] / "outputs" / "out.mp4",
-        _decode_rgb(Path(real_export["exported"]["export_path"])),
-    )
+    rows = _real_export_rows(real_export)
     assert len(rows) == 1269
-    _segment_summary(rows, gaps, "GAP")
-    _segment_summary(rows, segments, "SEGMENT")
-    over = [index for index, row in enumerate(rows) if row["outside"] > MAX_OUTSIDE_FRACTION * FRAME_PIXELS]
-    assert not over, (
-        f"{len(over)} of {len(rows)} frames exceed the bound of "
-        f"{MAX_OUTSIDE_FRACTION * FRAME_PIXELS:.0f} pixels above {CHANNEL_ERROR}/255 "
-        f"(worst: index {max(over, key=lambda index: rows[index]['outside'])}, "
-        f"{max(rows[index]['outside'] for index in over)} pixels)"
+    _segment_summary(rows, gaps, "CRF20_GAP")
+    _segment_summary(rows, segments, "CRF20_SEGMENT")
+    lowest = min(range(len(rows)), key=lambda index: rows[index]["psnr"])
+    message = (
+        f"lowest PSNR {rows[lowest]['psnr']:.2f} dB at index {lowest}; "
+        f"{sum(rows[index]['psnr'] < MIN_REAL_EXPORT_PSNR_DB for index in range(len(rows)))} of {len(rows)} "
+        f"indices under {MIN_REAL_EXPORT_PSNR_DB} dB"
     )
+    print(f"TS19B_CRF20_PSNR {message}")
+    for index in range(len(rows)):
+        assert rows[index]["psnr"] >= MIN_REAL_EXPORT_PSNR_DB, (
+            f"index {index}: PSNR {rows[index]['psnr']:.2f} dB, "
+            f"{rows[index]['outside']} pixels above {CHANNEL_ERROR}/255, "
+            f"max error {rows[index]['max_error']}; {message}"
+        )
+
+
+def _real_export_rows(real_export: dict) -> list[dict]:
+    """The real crf 20 export against its source frame, per export index (cached per module)."""
+    if "rows" not in real_export:
+        real_export["rows"] = _against_sources(
+            real_export["workspace"] / "outputs" / "out.mp4",
+            _decode_rgb(Path(real_export["exported"]["export_path"])),
+        )
+    return real_export["rows"]
 
 
 def test_the_crf20_reencode_alone_also_exceeds_the_bound(real_export) -> None:
@@ -517,10 +719,7 @@ def test_the_crf20_reencode_alone_also_exceeds_the_bound(real_export) -> None:
     argv = real_export["argv"]
     preset, crf = argv[argv.index("-preset") + 1], argv[argv.index("-crf") + 1]
     bound = MAX_OUTSIDE_FRACTION * FRAME_PIXELS
-    rows = _against_sources(
-        real_export["workspace"] / "outputs" / "out.mp4",
-        _decode_rgb(Path(real_export["exported"]["export_path"])),
-    )
+    rows = _real_export_rows(real_export)
     for occurrence, start, end in builder.projection_spans(STRUCTURE):
         source = real_export["built"]["out_dir"] / builder.placeholder_relpath(
             occurrence["object_id"], occurrence["duration_s"]
@@ -537,6 +736,8 @@ def test_the_crf20_reencode_alone_also_exceeds_the_bound(real_export) -> None:
             f"encode-only {min(encode_outside)}-{max(encode_outside)}"
         )
         # The encoder alone puts more of the frame outside the bound than the
-        # whole bound allows, for every source.
+        # whole bound allows, for every frame of every source.
         assert len(encode_only) == end - start
-        assert max(encode_outside) > bound, (occurrence["clip_id"], max(encode_outside))
+        assert all(count > bound for count in encode_outside), (
+            occurrence["clip_id"], min(encode_outside), max(encode_outside)
+        )
