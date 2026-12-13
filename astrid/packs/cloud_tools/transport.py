@@ -167,7 +167,7 @@ def wait_for_terminal(
 # provider.
 
 DEPLOYMENT_FIELDS = frozenset({
-    "app", "environment", "function", "image_id", "cache_volume",
+    "app", "environment", "function", "image_id", "cache_volume", "gpu",
     "max_run_seconds", "usd_micros_per_second", "setup_usd_micros",
     "storage_usd_micros", "transfer_usd_micros",
 })
@@ -232,7 +232,7 @@ def check_deployment(deployment: Mapping[str, Any]) -> None:
     """Refuse a pin record that does not name one complete worker deployment."""
     if set(deployment) != DEPLOYMENT_FIELDS:
         raise ValueError("the modal deployment pin must declare exactly " + ", ".join(sorted(DEPLOYMENT_FIELDS)))
-    for name in ("app", "environment", "function", "cache_volume"):
+    for name in ("app", "environment", "function", "cache_volume", "gpu"):
         if not isinstance(deployment[name], str) or not deployment[name].strip():
             raise ValueError(f"the modal deployment pin lacks {name}")
     if (isinstance(deployment["max_run_seconds"], bool)

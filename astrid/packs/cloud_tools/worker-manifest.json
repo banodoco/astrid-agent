@@ -8,10 +8,41 @@
     },
     {
       "path": "worker.py",
-      "sha256": "0a5069d44276c678eddc8f676cb934c2b95ad5c1491baa1911e9f9432e30e2f3",
-      "size": 7139
+      "sha256": "cc9dfe58824dea6afe0d435e71e17213fcd14642c7837c061619c0249144fdd7",
+      "size": 7651
     }
   ],
+  "image": {
+    "apt": [
+      "git",
+      "ffmpeg"
+    ],
+    "base_python": "3.12",
+    "comfyui": {
+      "repository": "https://github.com/Comfy-Org/ComfyUI.git",
+      "revision": "6bfaacc67c2103481e5f0c84d75257cd0581d86a"
+    },
+    "custom_nodes": [
+      {
+        "name": "ComfyUI-H3-Motion-Context-MultiRef",
+        "repository": "https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git",
+        "revision": "361624fb406b63eb6694442eac6c895fc1533a70"
+      },
+      {
+        "name": "ComfyUI-VideoHelperSuite",
+        "repository": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git",
+        "revision": "4ee72c065db22c9d96c2427954dc69e7b908444b"
+      }
+    ],
+    "torch": {
+      "index_url": "https://download.pytorch.org/whl/cu128",
+      "packages": [
+        "torchvision==0.25.0",
+        "torchaudio==2.10.0"
+      ],
+      "version": "2.10.0"
+    }
+  },
   "python_requires": ">=3.11",
   "schema": "astrid.cloud_tools.worker/v1"
 }
