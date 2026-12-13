@@ -1,0 +1,12 @@
+schema_version: 3
+pack_api: "2.0"
+id: curve_points_toolkit
+name: Curve points toolkit
+version: 0.1.0
+status: experimental
+description: Test fixture toolkit that ships one normalized points document for the NKD curve action's existing points input.
+dependencies:
+  packs: [h3_av, h3_nkd_steering]
+documentation: {kind: none, reason: Data-only test fixture; the points file is its only resource.}
+resources:
+  - {kind: profile, path: points/rise-and-settle.json}

@@ -1,0 +1,10 @@
+schema_version: 3
+pack_api: "2.0"
+id: curve_recipe_toolkit
+name: Curve recipe toolkit
+version: 0.1.0
+status: experimental
+description: Test fixture toolkit with one H3 recipe that consumes an Event Curve WAV as an ordinary audio guide on a continuation.
+dependencies:
+  packs: [h3_av, h3_nkd_steering]
+documentation: {kind: skill, path: docs/SKILL.md}

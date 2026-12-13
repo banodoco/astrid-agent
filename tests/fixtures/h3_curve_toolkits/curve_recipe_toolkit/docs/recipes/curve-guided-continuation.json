@@ -1,0 +1,68 @@
+{
+  "template": {
+    "namespace": "curve_recipe_toolkit",
+    "name": "curve-guided-continuation",
+    "purpose": "Continue a placed clip with an Event Curve WAV as an ordinary audio guide in the generated span. Prepare the WAV with the admitted h3_nkd_steering.media_curve action from a points document shipped by an installed points toolkit; this recipe installs nothing. The keep-prefix shape is h3:continuation, unchanged.",
+    "holes": [
+      {
+        "name": "duration",
+        "type": "number",
+        "help": "Total output seconds, including the placed prefix.",
+        "source": {"set": "duration"}
+      },
+      {
+        "name": "prompt",
+        "type": "string",
+        "help": "Describe the new action and sound; the cue is not the final soundtrack.",
+        "source": {"set": "prompt"}
+      },
+      {
+        "name": "source",
+        "type": "string",
+        "help": "Asset-map key for the source video.",
+        "source": {"shot": "inputs[use=source].media"}
+      },
+      {
+        "name": "source_range",
+        "type": "array",
+        "help": "Bounded source range starting at its origin, shorter than the output.",
+        "source": {"shot": "inputs[use=source].range"}
+      },
+      {
+        "name": "cue",
+        "type": "string",
+        "help": "Managed WAV returned by h3_nkd_steering.media_curve from its points input.",
+        "source": {"shot": "inputs[use=layout].media"}
+      },
+      {
+        "name": "cue_frame",
+        "type": "integer",
+        "help": "Output frame where the cue starts, inside the generated span.",
+        "source": {"shot": "inputs[use=layout].at"}
+      }
+    ]
+  },
+  "request": {
+    "version": 2,
+    "duration": {"$hole": "duration"},
+    "prompt": {"$hole": "prompt"},
+    "media": [
+      {
+        "asset": {"$hole": "source"},
+        "role": "timeline",
+        "modality": "video",
+        "at": {"frame": 0},
+        "range": {"$hole": "source_range"}
+      },
+      {
+        "id": "cue",
+        "asset": {"$hole": "cue"},
+        "role": "guide",
+        "modality": "audio",
+        "at": {"frame": {"$hole": "cue_frame"}},
+        "phase": [0, 0.2]
+      }
+    ],
+    "settings": {}
+  }
+}
