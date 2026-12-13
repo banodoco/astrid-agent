@@ -191,18 +191,22 @@ def test_unchanged_selected_known_params_use_only_consumed_retained_schema(
         key: options[key] for key in ("realm_id", "schema_inputs")})
 
 
-# SWN-1: in the shared fixture both uses (occ-a, occ-b) place the same shot whose
-# retained child ends at 7s (clip-b at 5 + hold 2). Shortening the second use to
-# exactly that end passes; one ms short -- or a 500 ms cut below it -- is refused
-# today as a half-open-bounds violation, although only the placement changed.
-# SWN-3 separates a placement-window cut from a child edit and flips these rows.
+# SWN-1 recorded the boundary; SWN-3 saves the chosen window: in the shared
+# fixture both uses (occ-a, occ-b) place the same shot whose retained child
+# ends at 7s (clip-b at 5 + hold 2). Shortening a use to exactly that end, one
+# ms short of it, or 500 ms below it all pass, although the retained child
+# overruns the new bound, because only the placement window changed. A window
+# ending at the retained clip's start (5000 ms) or before it (4000 ms) passes
+# too, provided duration_ms stays positive.
 @pytest.mark.parametrize(("occurrence_id", "duration_ms", "accepted"), [
     ("occ-b", 7000, True),
-    ("occ-b", 6999, False),
-    ("occ-b", 6500, False),
+    ("occ-b", 6999, True),
+    ("occ-b", 6500, True),
+    ("occ-b", 5000, True),
+    ("occ-b", 4000, True),
     # Wrong-use control: the first use is bounded by the same retained child end.
     ("occ-a", 7000, True),
-    ("occ-a", 6500, False),
+    ("occ-a", 6500, True),
 ])
 def test_second_use_cut_records_retained_child_end_boundary(occurrence_id, duration_ms, accepted):
     baseline = shared_candidate()
@@ -216,14 +220,14 @@ def test_second_use_cut_records_retained_child_end_boundary(occurrence_id, durat
             validate_final_candidate(value, baseline=baseline)
     assert value == before
     other = "occ-a" if occurrence_id == "occ-b" else "occ-b"
-    assert _placement(value, other)["duration_ms"] == 10000
+    assert _placement(value, other) == _placement(baseline, other)
     assert value["shots"] == baseline["shots"]
 
 
-@pytest.mark.parametrize(("hold", "accepted"), [(1.5, True), (2, False)])
+@pytest.mark.parametrize(("hold", "accepted"), [(1.5, True), (2, True)])
 def test_second_use_cut_boundary_tracks_retained_child_end(hold, accepted):
     # Fixed 6500 ms cut (the 3000 -> 2500 shape): accepted when the retained
-    # child ends at 6500, refused when it ends at 7000.
+    # child ends at 6500 and when it ends at 7000 alike.
     baseline = shared_candidate()
     for clip in _shared_child_clips(baseline):
         if clip["id"] == "clip-b":
@@ -237,7 +241,18 @@ def test_second_use_cut_boundary_tracks_retained_child_end(hold, accepted):
         with pytest.raises(AuthoringBundleError, match="half-open bounds"):
             validate_final_candidate(value, baseline=baseline)
     assert value == before
-    assert _placement(value, "occ-a")["duration_ms"] == 10000
+    assert _placement(value, "occ-a") == _placement(baseline, "occ-a")
+    assert value["shots"] == baseline["shots"]
+
+
+def test_fractional_duration_ms_is_refused():
+    baseline = shared_candidate()
+    value = copy.deepcopy(baseline)
+    _placement(value, "occ-b")["duration_ms"] = 2500.5
+    before = copy.deepcopy(value)
+    with pytest.raises(AuthoringBundleError, match="must be an integer"):
+        validate_final_candidate(value, baseline=baseline)
+    assert value == before
 
 
 def test_newly_overlong_child_is_refused_even_at_the_exact_boundary():
