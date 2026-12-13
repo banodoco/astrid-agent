@@ -150,7 +150,9 @@ def _create(argv, capsys):
 def test_create_slug_names_the_new_timeline(capsys) -> None:
     rc, calls, _ = _create(["create", "--project", "p", "--slug", "intro"], capsys)
     assert rc == 0 and calls[0]["timeline_id"] == "intro" and calls[0]["project"] == "p"
-    assert "tracks" not in calls[0]["config"]
+    # ee3b4aef5: the CLI's two-field canvas config carries tracks: [] as its
+    # default/no-preference projection; remote.py:607-622 inherits bootstrap tracks for it.
+    assert calls[0]["config"]["tracks"] == []
     assert calls[0]["config"]["theme_overrides"]["visual"]["canvas"] == {
         "width": 1920, "height": 1080, "fps": 30,
     }
