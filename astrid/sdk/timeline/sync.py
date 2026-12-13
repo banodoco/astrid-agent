@@ -964,7 +964,7 @@ class TimelineSession:
                     or body.get('dry_run', False) != dry_run or body['source'] != {'via': via}
                     or not matches(body)):
                 raise TimelineEditError('idempotency key belongs to another edit; use a fresh key for new intent')
-            return self.flush(idempotency_key=key, dry_run=dry_run, via=via)
+            return self.flush(idempotency_key=key, dry_run=dry_run, via=via, expected_flight=flight)
         body = json.loads(flight['body'])
         logical_key = flight.get('logical_key', flight['key'])
         if (flight['path'] != self.path or logical_key != key
@@ -1067,10 +1067,11 @@ class TimelineSession:
             self.outbox.write(state)
         return self.flush(idempotency_key=idempotency_key, dry_run=dry_run, via=via)
 
-    def flush(self, *, idempotency_key=None, dry_run=False, via="python", release_conflict=True):
+    def flush(self, *, idempotency_key=None, dry_run=False, via="python", release_conflict=True,
+              expected_flight=None):
         """Send/retry exactly one prefix; leave newer local commands untouched."""
         return self._flush(idempotency_key=idempotency_key, dry_run=dry_run, via=via,
-                           release_conflict=release_conflict)
+                           release_conflict=release_conflict, expected_flight=expected_flight)
 
     def save_interrupted(self, commands, *, base, label, steps, merge, reads, key, evaluation,
                          failure=None, release_flight=None, release_dry_run=False,

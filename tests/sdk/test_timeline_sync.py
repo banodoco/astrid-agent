@@ -1951,3 +1951,37 @@ def test_reserved_id_message_names_ids():
     two = {"conflicts": [{"ref": "parent/clip:x"}, {"ref": "parent/clip:y"}]}
     assert "'x', 'y'" in sync._reserved_id_message(two)
     assert "A created id" in sync._reserved_id_message({})
+
+
+def test_retry_refuses_flight_swapped_between_validation_and_flush(connected, monkeypatch):
+    session = open_session(connected)
+    _, generated, path = connected
+    is_move = lambda body: len(body["commands"]) == 1 and body["commands"][0]["op"] == "clip.move"
+
+    # A normal retry still sends the exact flight it validated.
+    generated.lose_ack = True
+    with pytest.raises(CommitOutcomeUnknown):
+        session.move("parent/clip:a", 5, idempotency_key="retry-normal")
+    calls_after_loss = list(generated.calls)
+    replayed = session.retry("retry-normal", matches=is_move)
+    assert replayed is not None
+    assert generated.calls == calls_after_loss + [calls_after_loss[-1]]
+
+    # If the stored flight is settled and replaced after retry validated its
+    # copy but before flush reads it, retry must refuse rather than send it.
+    generated.lose_ack = True
+    with pytest.raises(CommitOutcomeUnknown):
+        session.move("parent/clip:a", 7, idempotency_key="retry-raced")
+    calls_after_second_loss = list(generated.calls)
+    real_flush = session.flush
+
+    def racing_flush(*args, **kwargs):
+        with session.outbox.locked():
+            state = session._state()
+            state["flight"]["key"] = "swapped-key"
+            session.outbox.write(state)
+        return real_flush(*args, **kwargs)
+
+    monkeypatch.setattr(session, "flush", racing_flush)
+    assert session.retry("retry-raced", matches=is_move) is None
+    assert generated.calls == calls_after_second_loss
