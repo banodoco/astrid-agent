@@ -1287,7 +1287,10 @@ class Timeline(Checkout):
                 else:
                     return self._accepted(result)
             if conflict.get("details", {}).get("status") != "conflict":
-                error = CommitConflict(conflict, pending_id=pending_id, clash=clash)
+                error = CommitConflict(conflict, pending_id=pending_id, clash=clash,
+                                       timeline_id=self.session.timeline_id,
+                                       project_id=self.session.project_id,
+                                       via=getattr(self, '_commit_via', 'python'))
                 if function:
                     error.retry_fn = function
                 raise error
@@ -1295,7 +1298,8 @@ class Timeline(Checkout):
                 error = CommitConflict(conflict, attempts=count if function and count >= 3 else None,
                                        label=commit_label, timeline_id=self.session.timeline_id,
                                        project_id=self.session.project_id,
-                                       pending_id=pending_id, clash=clash)
+                                       pending_id=pending_id, clash=clash,
+                                       via=getattr(self, '_commit_via', 'python'))
                 if function and count >= 3:
                     error.retry_fn = function
                 raise error
@@ -1421,7 +1425,8 @@ class Timeline(Checkout):
                                                    timeline_id=self.session.timeline_id,
                                                    project_id=self.session.project_id,
                                                    pending_id=getattr(exc, "pending_id", None),
-                                                   clash=getattr(exc, "clash", None))
+                                                   clash=getattr(exc, "clash", None),
+                                                   via=getattr(self, '_commit_via', 'python'))
                         exhausted.retry_fn = function
                         self._retry_functions[exhausted.pending_id] = function
                         raise exhausted from exc
@@ -1539,7 +1544,8 @@ class Timeline(Checkout):
                     raise TimelineEditError("session base changed; reopen before committing")
                 raise self.session.save_interrupted(commands, base=self._basis, label=label,
                                                     steps=steps, merge=merge, reads=list_reads,
-                                                    key=idempotency_key, evaluation={"kind": "list"})
+                                                    key=idempotency_key, evaluation={"kind": "list"},
+                                                    via=getattr(self, '_commit_via', 'python'))
             result = self.session.submit(commands, label=label, steps=steps, merge=merge, reads=list_reads,
                                          idempotency_key=idempotency_key, dry_run=dry_run,
                                          expected_state=state, base=state["base"],
@@ -1550,7 +1556,8 @@ class Timeline(Checkout):
                 raise
             raise self.session.save_interrupted(commands, base=self._basis, label=label,
                                                 steps=steps, merge=merge, reads=list_reads,
-                                                key=idempotency_key, evaluation={"kind": "list"})
+                                                key=idempotency_key, evaluation={"kind": "list"},
+                                                via=getattr(self, '_commit_via', 'python'))
         except CommitConflict as exc:
             if exc.failure.get("code") == "local_outbox_changed":
                 raise
@@ -1559,7 +1566,8 @@ class Timeline(Checkout):
                                      timeline_id=self.session.timeline_id,
                                      project_id=self.session.project_id,
                                      pending_id=getattr(exc, "pending_id", None),
-                                     clash=getattr(exc, "clash", None)) from exc
+                                     clash=getattr(exc, "clash", None),
+                                     via=getattr(self, '_commit_via', 'python')) from exc
             raise
         if not result.get("imports"):
             imports = _imports_in_commands(commands)
