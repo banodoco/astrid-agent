@@ -12211,7 +12211,14 @@ class GenericPackHost:
             local_engine_admitted = self._admit_local_engine(data)
             owns_attempt = self._handoff_begin_direct_attempt()
             if exact_attempt and exact_fence is not None:
-                terminal["root"] = self._allocate_attempt_root(str(data["id"]), str(exact_attempt), retry=True)
+                try:
+                    terminal["root"] = self._allocate_attempt_root(str(data["id"]), str(exact_attempt))
+                except HostError as exc:
+                    # A fresh host re-running the same attempt asks for a sibling spool; only
+                    # that case passes retry, so the ordinary call keeps its two-argument shape.
+                    if not str(exc).startswith("attempt-base allocation already exists"):
+                        raise
+                    terminal["root"] = self._allocate_attempt_root(str(data["id"]), str(exact_attempt), retry=True)
                 if data.get("capability") == "rendering.render":
                     ack_path = terminal["root"] / NOTICE_ACK_NAME
                     try:
