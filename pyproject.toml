@@ -202,6 +202,9 @@ astrid = [
     # keep these exact directories/files narrow so no unrelated media enters
     # the wheel.
     "packs/rendering/actions/timeline_visualize/motion/element_motion.mjs",
+    # The worlds guide's build route for an installed package
+    # (node .../worlds/lantern-valley/build.mjs) needs its .mjs tooling in the wheel.
+    "packs/rendering/worlds/**/*.mjs",
     "packs/local/rendering/elements/effects/end-codex-transform/assets/*.png",
     "packs/local/rendering/elements/effects/end-codex-transform/assets/plate.mp4",
     "packs/local/rendering/elements/effects/end-mid-combined/assets/*.png",
