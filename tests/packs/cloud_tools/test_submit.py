@@ -59,6 +59,12 @@ class Stub:
     def __init__(self):
         self.calls = []
         self.image_id = "im-approved"
+        # The deployed function's own limits (M6), as a compliant deployment states them.
+        self.timeout_secs = 100  # timeout: the provider-side deadline of a call
+        self.min_containers = 0
+        self.max_containers = 1
+        self.retries = 0
+        self.scaledown_window = 60
         self.deployment = True
         self.cache = True
         self.lose_inputs = False
@@ -88,20 +94,26 @@ class Stub:
         if not self.deployment:
             raise modal.exception.NotFoundError("Lookup failed for Function")
         function = pb.Function(image_id=self.image_id)
+        if self.retries:
+            function.retry_policy.retries = self.retries
+        scaler = pb.AutoscalerSettings(min_containers=self.min_containers, max_containers=self.max_containers,
+                                       scaledown_window=self.scaledown_window)
         return pb.FunctionGetResponse(
             function_id="fu-1", handle_metadata=pb.FunctionHandleMetadata(app_id="ap-1"),
-            function=pb.FunctionData(ranked_functions=[pb.FunctionData.RankedFunction(function=function)]))
+            function=pb.FunctionData(ranked_functions=[pb.FunctionData.RankedFunction(function=function)],
+                                     timeout_secs=self.timeout_secs, autoscaler_settings=scaler))
 
     def _FunctionGetById(self, _request):
         return pb.FunctionGetByIdResponse(function=pb.FunctionData(ranked_functions=[
-            pb.FunctionData.RankedFunction(function=pb.Function(image_id=self.image_id))]))
+            pb.FunctionData.RankedFunction(function=pb.Function(image_id=self.image_id))],
+            timeout_secs=self.timeout_secs))
 
     def _VolumeGetOrCreate(self, _request):
         if not self.cache:
             raise modal.exception.NotFoundError("Lookup failed for Volume")
         return pb.VolumeGetOrCreateResponse(volume_id="vo-1")
 
-    def _FunctionMap(self, _request):
+    def _FunctionMap(self, request):
         if self.on_map is not None:
             self.on_map()
         return pb.FunctionMapResponse(function_call_id="fc-1")
@@ -161,7 +173,8 @@ def setup(tmp_path, monkeypatch, stub, pin):
         task_id="t", attempt_id="a", approval_sha256="a" * 64, fence=7)
     reference = approver.issue(provider_binding=attempt.provider_binding)
     policy = {"kind": "modal", "engine": "comfyui", "machine_ref": "cloud_tools.modal",
-              "pack_digest": "d" * 64, "lifecycle": "per_call", "paid": True, "approval_ref": reference}
+              "pack_digest": "d" * 64, "lifecycle": "per_call", "paid": True, "approval_ref": reference,
+              "max_lifetime_s": PRICED["max_run_seconds"]}
     job = MachineJob(entry="vibecomfy.run", mode="t2i", policy=policy, inputs={},
                      invocation_id="i", task_id="t", attempt_id="a", scratch=tmp_path / "scratch",
                      progress_path=tmp_path / "progress.json", attempt=attempt,
@@ -226,7 +239,8 @@ def test_intent_is_journaled_before_the_spawn_and_the_attempt_maps_to_the_call_i
     assert [row["call_id"] for row in seen] == [None]
     assert (seen[0]["identity"], seen[0]["fence"]) == (s.attempt.idempotency_key, s.attempt.fence)
     assert s.journal.call_id(s.attempt) == "fc-1"
-    assert stub.calls[:5] == [*LOOKUPS, "FunctionMap", "FunctionPutInputs"]
+    # The lifetime check reads the deployed function's own limits once more; no app lookup.
+    assert stub.calls[:6] == [*LOOKUPS, "FunctionGet", "FunctionMap", "FunctionPutInputs"]
     assert stub.spawns == 1 and stub.uploads == []
 
 
