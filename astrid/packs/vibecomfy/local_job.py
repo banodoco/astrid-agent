@@ -142,7 +142,11 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
         staged_assets = None
         staged_assets_digest = None
         if expected_execution_inputs is not None:
-            from astrid.packs.vibecomfy.asset_manifest import execution_asset_identity, read_archive_bytes, resolve_inputs
+            from astrid.packs.vibecomfy.asset_manifest import (
+                execution_asset_identity,
+                read_archive_bytes,
+                resolve_inputs,
+            )
 
             if expected_execution_identity is None:
                 raise JobInputError("admitted execution inputs require an execution member identity")
@@ -433,6 +437,7 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
             hooks["build"], local_native_bindings=bindings or {})}}
     elif named == "h3" and execution_context is not None and files.get("managed_assets"):
         from functools import partial
+
         from astrid.packs.vibecomfy.asset_manifest import read_archive
 
         archive = read_archive(files["managed_assets"])
