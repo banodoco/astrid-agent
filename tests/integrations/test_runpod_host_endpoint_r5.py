@@ -278,7 +278,7 @@ def test_runtime_claim_binds_one_endpoint_and_delivers(retained, comfy, tmp_path
                     f"{remote_placement.source_digest(c.placement.source_root)}/ok")
     c.context.deadline = time.monotonic() + 180
     monkeypatch.setattr(target_selection, "resolve_runtime_data_root", lambda: tmp_path / "machine")
-    monkeypatch.setattr(target_selection, "read_runpod_preferences", lambda: c.prefs)
+    monkeypatch.setattr(target_selection, "read_runpod_preferences", lambda **_kwargs: c.prefs)
     monkeypatch.setattr('astrid.packs.runpod.managed_sources.ensure_managed_sources', lambda: Path(c.placement.source_root))
     # This synthetic node has no model-loader role; the route must not bypass
     # the ordinary ambiguity gate for a fictitious loader.
