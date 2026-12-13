@@ -14,6 +14,13 @@ def _installed_pack_ids() -> frozenset[str]:
     return installed_pack_ids()
 
 
+def _is_missing_runtime_protocol(exc: BaseException) -> bool:
+    if not isinstance(exc, ModuleNotFoundError):
+        return False
+    name = exc.name or ""
+    return name == "runtime_protocol" or name.startswith("runtime_protocol.")
+
+
 def _dispatch(raw: list[str]) -> int:
     from . import _print_entrypoint_help
 
@@ -140,7 +147,9 @@ def _dispatch_status(args: list[str]) -> int:
             mode="shared" if parsed.shared else "local",
             command="status",
         )
-    except (RuntimeCLIError, ValueError) as exc:
+    except (RuntimeCLIError, ValueError, ModuleNotFoundError) as exc:
+        if isinstance(exc, ModuleNotFoundError) and not _is_missing_runtime_protocol(exc):
+            raise
         payload = {
             "ok": False,
             "problem_code": getattr(exc, "code", "runtime_unavailable"),
@@ -323,7 +332,9 @@ def _dispatch_doctor(args: list[str]) -> int:
         from astrid.core.gateway.diagnostics import redact_for_shared
         report = dict(redact_for_shared(dict(observed.data))) if parsed.shared and observed else (dict(observed.data) if observed else {"ok": False})
         result_code = observed.returncode if observed else 1
-    except (RuntimeCLIError, ValueError) as exc:
+    except (RuntimeCLIError, ValueError, ModuleNotFoundError) as exc:
+        if isinstance(exc, ModuleNotFoundError) and not _is_missing_runtime_protocol(exc):
+            raise
         payload = {
             "ok": False,
             "problem_code": getattr(exc, "code", "runtime_unavailable"),
@@ -342,6 +353,10 @@ def _dispatch_doctor(args: list[str]) -> int:
             if support_root is None:
                 try:
                     support_root = resolve_runtime_data_root()
+                except ModuleNotFoundError as bundle_exc:
+                    if not _is_missing_runtime_protocol(bundle_exc):
+                        raise
+                    support_root = None
                 except ValueError:
                     support_root = None
             destination = write_bundle(Path(parsed.bundle), payload, Path(support_root) if support_root else None)
