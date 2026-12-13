@@ -840,3 +840,210 @@ def test_export_timeline_refuses_a_selection_edited_after_preview(monkeypatch, t
     with pytest.raises(ValueError, match="plan returned by export_plan"):
         export_timeline(client, "slug", "main", destination, selection=plan["selection"])
     assert destination.read_bytes() == b"previous archive"
+
+
+# --- ARC-4 (Plan 137): respect extension fields ----------------------------
+# ARC-1 membership repeated with extension/opaque authored data alongside
+# the declared timeline: same-name transcriptReferences, clips, element
+# references, source/media keys, and media selectors inside extension data
+# are preserved verbatim and never interpreted. Declared copy membership
+# (transcripts, media, elements in the manifest) is exactly the declared
+# timeline: no phantom packs, no undeclared media, no silent losses, and
+# no workstation paths copied from declared slots. A machine path in
+# extension data is unsupported ambiguity: export refuses naming the
+# field and preserves the original destination.
+
+_OPAQUE_PARENT = {
+    "transcriptReferences": {"schema": "media.transcript.references/v1", "associations": [
+        {"documentId": "doc-draft"}, {"documentId": "transcript:missing-opaque"}]},
+    "clips": [{"clipType": "phantom-effect", "elementRef": {
+        "packId": "phantom_pack", "kind": "effect", "id": "phantom-effect",
+        "revision": "sha256:" + "9" * 64},
+        "transition": {"packId": "phantom_pack", "kind": "transition", "id": "phantom-wipe"}}],
+    "future": {"clipType": "phantom-title", "animations": [{"id": "phantom-anim"}]},
+    "source": "relative/ext-source.mp4",
+    "media": "relative/ext-media.wav",
+    "nested": {"media_id": _ARC1_UNRELATED},
+}
+_OPAQUE_SHOT = {
+    "transcriptReferences": {"associations": [{"documentId": "transcript:opaque-only"}]},
+    "clips": [{"clipType": "phantom-shot"}],
+}
+_APP_FUTURE = {
+    "transcriptReferences": {"associations": [{"documentId": "transcript:app-missing"}]},
+    "clips": [{"clipType": "phantom-app"}],
+}
+_PHANTOM_IDS = {"phantom-effect", "phantom-wipe", "phantom-title", "phantom-anim", "phantom-shot", "phantom-app"}
+
+
+def _arc4_bundle(*, media=_ARC1_MEDIA):
+    references = [{"documentId": "doc-production", "mediaId": media, "sourceId": "production"}]
+    bundle = _arc1_bundle(references)
+    bundle["parent"]["config"]["source"] = "/Users/alice/movie.mp4"
+    bundle["parent"]["config"]["bundle"]["slots"] = {"music": {"kind": "audio", "media": "/Users/alice/music.wav"}}
+    bundle["parent"]["registry"] = {"assets": {"a": {
+        "media_id": "http://127.0.0.1:17340/v1/objects/sha256%3A" + media.removeprefix("sha256:")}}}
+    bundle["parent"]["clips"] = [{"clipType": "am-callout", "elementRef": {
+        "packId": "astrid_motion", "kind": "effect", "id": "am-callout",
+        "revision": "sha256:" + "a" * 64}}]
+    bundle["parent"]["opaque_authoring"] = copy.deepcopy(_OPAQUE_PARENT)
+    bundle["parent"]["config"]["app"] = {"future": copy.deepcopy(_APP_FUTURE)}
+    bundle["shots"] = {"s1": {
+        "payload": {"opaque": copy.deepcopy(_OPAQUE_SHOT)},
+        "internal_timeline": {"tracks": [], "clips": [{"clipType": "am-title"}]},
+    }}
+    return bundle
+
+
+def test_export_plan_respects_extension_fields_alongside_real_association(monkeypatch, tmp_path):
+    _arc1_compile(monkeypatch)
+    transport = _Arc1Transport(_arc1_documents())
+    client = _arc1_client(_arc4_bundle(), transport, [])
+
+    # Referenced selection: only the declared association selects a
+    # transcript. The extension associations (doc-draft, missing-opaque,
+    # opaque-only, app-missing) neither add the draft body nor fail.
+    plan = export_plan(client, "slug", "main", selection={"mode": "referenced"})
+    assert set(plan["transcripts"]) == {_ARC1_PRODUCTION_ENTRY}
+    assert plan["selection"]["referenced"] == ["doc-production"]
+    assert plan["selection"]["excluded"] == ["doc-draft"]
+
+    # ARC-1 membership unchanged without a selection: a complete backup
+    # still carries every matching transcript for the declared media.
+    backup = export_plan(client, "slug", "main")
+    assert set(backup["transcripts"]) == {_ARC1_DRAFT_ENTRY, _ARC1_PRODUCTION_ENTRY}
+    assert backup["selection"]["mode"] == "backup"
+    assert backup["selection"]["referenced"] == ["doc-production"]
+
+    # Declared copy membership: manifest media/elements are exactly the
+    # declared timeline. Extension clips/refs create no phantom packs and
+    # the extension media selector adds no undeclared media.
+    assert [item["sha256"] for item in plan["media"]] == [_ARC1_MEDIA_DIGEST]
+    assert plan["manifest"]["media"] == plan["media"]
+    assert {(row["kind"], row["id"]) for row in plan["manifest"]["elements"]} == {
+        ("effect", "am-callout"), ("effect", "am-title")}
+    assert all(row["packId"] != "phantom_pack" for row in plan["manifest"]["elements"])
+    assert {row["id"] for row in plan["manifest"]["elements"]}.isdisjoint(_PHANTOM_IDS)
+    assert next(row for row in plan["manifest"]["elements"] if row["id"] == "am-callout") == {
+        "packId": "astrid_motion", "kind": "effect", "id": "am-callout",
+        "revision": "sha256:" + "a" * 64, "pinned": True}
+
+    # Declared workstation paths are stripped/normalized, never copied.
+    timeline = plan["timeline"]
+    assert "source" not in timeline["parent"]["config"]
+    assert timeline["parent"]["config"]["bundle"]["slots"] == {"music": {"kind": "audio"}}
+    assert timeline["parent"]["registry"]["assets"]["a"]["media_id"] == _ARC1_MEDIA
+    assert "/Users/alice" not in json.dumps(timeline)
+    assert "127.0.0.1" not in json.dumps(timeline)
+
+    # No silent losses: extension data round-trips verbatim into the plan.
+    assert timeline["parent"]["opaque_authoring"] == _OPAQUE_PARENT
+    assert timeline["shots"]["s1"]["payload"]["opaque"] == _OPAQUE_SHOT
+    assert timeline["parent"]["config"]["app"]["future"] == _APP_FUTURE
+
+    # The archive holds exactly the declared membership, with the
+    # extension data preserved inside timeline.json. (The ARC-3 fixture
+    # media streams the bytes its digest names, so the writer verifies.)
+    _arc3_compile(monkeypatch)
+    arc3_client = _arc1_client(_arc4_bundle(media=_ARC3_MEDIA), _Arc1Transport(_arc3_documents()), [])
+    arc3_plan = export_plan(arc3_client, "slug", "main", selection={"mode": "referenced"})
+    assert set(arc3_plan["transcripts"]) == {_ARC3_PRODUCTION_ENTRY}
+    path = tmp_path / "film.astrid"
+    export_timeline(arc3_client, "slug", "main", path, selection=arc3_plan)
+    bodies = _arc3_archive(arc3_plan, path)
+    assert set(bodies) == {"manifest.json", "timeline.json", _ARC3_PRODUCTION_ENTRY,
+                           "media/" + _ARC3_MEDIA.removeprefix("sha256:")}
+    manifest = json.loads(bodies["manifest.json"])
+    assert {row["id"] for row in manifest["elements"]}.isdisjoint(_PHANTOM_IDS)
+    assert json.loads(bodies["timeline.json"])["parent"]["opaque_authoring"] == _OPAQUE_PARENT
+
+
+def test_strip_machine_paths_strips_declared_slots_and_preserves_extension_verbatim():
+    loopback = "http://127.0.0.1:17340/v1/objects/sha256%3A" + "a" * 64
+    value = {"parent": {"config": {"source": "/Users/alice/movie.mp4", "bundle": {
+        "slots": {"music": {"media": "/Users/alice/music.wav"}}}},
+        "registry": {"assets": {"a": {"media_id": loopback, "source": "/Users/alice/clip.wav"}}},
+        "opaque_authoring": copy.deepcopy(_OPAQUE_PARENT)}}
+    original = copy.deepcopy(value)
+
+    cleaned = _strip_machine_paths(value)
+
+    assert value == original
+    assert "source" not in cleaned["parent"]["config"]
+    assert "media" not in cleaned["parent"]["config"]["bundle"]["slots"]["music"]
+    assert cleaned["parent"]["registry"]["assets"]["a"] == {"media_id": "sha256:" + "a" * 64}
+    assert cleaned["parent"]["opaque_authoring"] == _OPAQUE_PARENT
+
+
+@pytest.mark.parametrize("value,pointer", [
+    ({"parent": {"opaque_authoring": {"source": "/Users/alice/ext.mp4"}}},
+     "/parent/opaque_authoring/source"),
+    ({"parent": {"opaque_authoring": {"assets": {"a": {
+        "media_id": "http://127.0.0.1:17340/v1/objects/sha256%3A" + "a" * 64}}}}},
+     "/parent/opaque_authoring/assets/a/media_id"),
+    ({"parent": {"config": {"app": {"future": {"media": "file:///Users/alice/ext.wav"}}}}},
+     "/parent/config/app/future/media"),
+])
+def test_strip_machine_paths_refuses_extension_machine_values_by_field_and_preserves_original(value, pointer):
+    original = copy.deepcopy(value)
+    with pytest.raises(ValueError, match="unsupported field " + "'" + pointer + "'"):
+        _strip_machine_paths(value)
+    # Refusing preserves the original authored value; nothing was
+    # silently deleted, rewritten, or copied.
+    assert value == original
+
+
+def test_export_refuses_workstation_path_in_extension_and_preserves_destination(monkeypatch, tmp_path):
+    _arc1_compile(monkeypatch)
+    bundle = _arc4_bundle()
+    bundle["parent"]["opaque_authoring"]["source"] = "/Users/alice/ext.mp4"
+    transport = _Arc1Transport(_arc1_documents())
+    client = _arc1_client(bundle, transport, [])
+    destination = tmp_path / "out" / "film.astrid"
+    destination.parent.mkdir()
+    destination.write_bytes(b"previous archive")
+
+    with pytest.raises(ValueError, match="unsupported field '/parent/opaque_authoring/source'"):
+        export_timeline(client, "slug", "main", destination)
+    assert destination.read_bytes() == b"previous archive"
+    assert [entry.name for entry in destination.parent.iterdir()] == ["film.astrid"]
+
+
+def test_inventory_reads_only_declared_clip_containers():
+    timeline = {
+        "parent": {
+            "clips": [{"clipType": "am-callout", "elementRef": {
+                "packId": "astrid_motion", "kind": "effect", "id": "am-callout",
+                "revision": "sha256:" + "a" * 64}}],
+            "opaque_authoring": {
+                "clips": [{"clipType": "phantom-effect", "elementRef": {
+                    "packId": "phantom_pack", "kind": "effect", "id": "phantom-effect",
+                    "revision": "sha256:" + "9" * 64}}],
+                "bad": {"clipType": "phantom-bad", "elementRef": "not-an-object"},
+            },
+            "config": {"app": {"future": {"clips": [{"clipType": "phantom-app"}]}}},
+        },
+        "base_parent_payload": {"clips": [{"clipType": "phantom-base-parent"}]},
+        "shots": {"s": {
+            "internal_timeline": {
+                "tracks": [{"id": "t", "clips": [{"clipType": "am-title"}]}],
+                "clips": [],
+                "opaque_timeline": {"clips": [{"clipType": "phantom-internal"}]},
+            },
+            "base_internal_timeline": {"clips": [{"clipType": "phantom-base"}]},
+            "payload": {"opaque": {"clips": [{"clipType": "phantom-shot"}]}},
+        }},
+    }
+
+    rows = inventory_elements(timeline, elements=[])
+
+    # Only the declared parent clip and the declared track clip count;
+    # extension, app-extension, and baseline copies are not clips, and a
+    # malformed extension elementRef does not refuse the timeline.
+    assert {(row["kind"], row["id"]) for row in rows} == {("effect", "am-callout"), ("effect", "am-title")}
+    assert all(row["packId"] != "phantom_pack" for row in rows)
+
+    # The same malformed shape in a declared clip still fails by name.
+    declared_bad = {"parent": {"clips": [{"clipType": "am-shimmer", "elementRef": "not-an-object"}]}}
+    with pytest.raises(ValueError, match="am-shimmer.*malformed elementRef"):
+        inventory_elements(declared_bad, elements=[])

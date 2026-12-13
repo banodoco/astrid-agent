@@ -48,29 +48,90 @@ def _data(result: Any, what: str) -> Mapping[str, Any]:
     return value
 
 
-def _strip_machine_paths(value: Any, *, key: str = "") -> Any:
-    """Remove workstation-specific source/slot paths and normalize object URLs."""
+_SELECTOR_KEYS = {"asset", "asset_id", "media_id", "mediaId", "object_id", "content_digest", "digest"}
+
+
+def _is_machine_path(value: str) -> bool:
+    return Path(value).is_absolute() or value.startswith("file://") or bool(re.match(r"^[A-Za-z]:[\\/]", value))
+
+
+def _field_pointer(path: tuple[Any, ...]) -> str:
+    return "/" + "/".join(str(segment) for segment in path)
+
+
+def _in_extension(path: tuple[Any, ...]) -> bool:
+    """True when an ancestor is an opaque/extension subtree of the authored value.
+
+    Extension fields are authored data outside the declared timeline
+    vocabulary: they round-trip verbatim and are never interpreted as slots,
+    media selectors, clips, or transcript references by export.
+    """
+    return any(
+        isinstance(segment, str) and (segment == "extension_fields" or segment.startswith("opaque"))
+        for segment in path[:-1]
+    )
+
+
+def _is_declared_machine_slot(path: tuple[Any, ...]) -> bool:
+    """True for the declared workstation slots whose paths export removes.
+
+    The declared slots are ``parent.config.source``, film slots
+    (``...slots.<id>.media``), registry asset sources
+    (``...assets.<id>.source``), and clip sources (``clips.<i>.source``).
+    A machine path anywhere else is unsupported ambiguity, not a slot:
+    copying it would leak a workstation path and deleting it would
+    silently lose authored extension data, so export refuses by name.
+    """
+    if _in_extension(path):
+        return False
+    key = str(path[-1]).lower()
+    if key == "source" and len(path) >= 2 and path[-2] == "config":
+        return True
+    if key == "source" and len(path) >= 3 and path[-3] == "assets":
+        return True
+    if key == "source" and len(path) >= 3 and path[-3] == "clips" and isinstance(path[-2], int):
+        return True
+    return key == "media" and len(path) >= 3 and path[-3] == "slots"
+
+
+def _strip_machine_paths(value: Any, *, key: str = "", _path: tuple[Any, ...] = ()) -> Any:
+    """Remove workstation paths from declared slots; preserve extension fields.
+
+    Declared source/slot paths are removed and loopback object URLs at
+    declared media selectors are normalized to ``sha256:`` identities.
+    Extension/opaque subtrees round-trip verbatim. A machine path or
+    loopback object URL outside a declared slot/selector is unsupported
+    ambiguity: raise naming the field, leaving the original value (and,
+    at the export boundary, the destination archive) untouched rather
+    than silently deleting or copying it.
+    """
     if isinstance(value, Mapping):
         out: dict[str, Any] = {}
         for raw_key, child in value.items():
             child_key = str(raw_key)
-            if child_key.lower() == "source" and isinstance(child, str) and (
-                Path(child).is_absolute() or child.startswith("file://") or re.match(r"^[A-Za-z]:[\\/]", child)
-            ):
-                continue
-            if child_key == "media" and isinstance(child, str) and (
-                Path(child).is_absolute() or child.startswith("file://") or re.match(r"^[A-Za-z]:[\\/]", child)
-            ):
-                continue
-            out[child_key] = _strip_machine_paths(child, key=child_key)
+            child_path = _path + (child_key,)
+            if child_key.lower() == "source" or child_key == "media":
+                if isinstance(child, str) and _is_machine_path(child):
+                    if _is_declared_machine_slot(child_path):
+                        continue
+                    raise ValueError(
+                        f"export refuses a workstation path in unsupported field "
+                        f"{_field_pointer(child_path)!r}; move or remove it and export again"
+                    )
+            out[child_key] = _strip_machine_paths(child, key=child_key, _path=child_path)
         return out
     if isinstance(value, list):
-        return [_strip_machine_paths(item, key=key) for item in value]
+        return [_strip_machine_paths(item, key=key, _path=_path + (index,)) for index, item in enumerate(value)]
     if isinstance(value, str):
         match = _OBJECT_URL.match(value)
         if match:
-            object_id = unquote(match.group(1))
-            return object_id if object_id.startswith("sha256:") else "sha256:" + object_id
+            if key in _SELECTOR_KEYS and not _in_extension(_path):
+                object_id = unquote(match.group(1))
+                return object_id if object_id.startswith("sha256:") else "sha256:" + object_id
+            raise ValueError(
+                f"export refuses a loopback object URL in unsupported field "
+                f"{_field_pointer(_path)!r}; move or remove it and export again"
+            )
     return value
 
 
@@ -118,7 +179,18 @@ def _catalog_descriptors(elements: Any = None) -> dict[tuple[str, str, str], Map
 
 
 def inventory_elements(timeline_bundle: Mapping[str, Any], *, elements: Any = None) -> list[dict[str, Any]]:
-    """Inventory every effect-like clip/reference/pin in parent and child timelines."""
+    """Inventory effect-like clips/references/pins in declared timeline containers.
+
+    Only the declared clip containers are read: the parent clips (and their
+    legacy ``config.clips`` mirror) and each child timeline's clips,
+    including clips carried on its tracks. Everything else -- baseline
+    copies (``base_*``, ``source_mapping``) and extension/opaque authored
+    data wherever it sits -- is preserved by export verbatim and never
+    interpreted here, so same-name clips, element references, animations,
+    or transitions in extension data create no phantom packs and their
+    malformed shapes cannot refuse an otherwise declared timeline. A
+    malformed reference in a declared clip still fails by element name.
+    """
     catalog = _catalog_descriptors(elements)
     found: dict[tuple[str, str, str], dict[str, Any]] = {}
 
@@ -190,20 +262,73 @@ def inventory_elements(timeline_bundle: Mapping[str, Any], *, elements: Any = No
         elif isinstance(transition, str) and transition:
             add({"kind": "transition", "id": transition})
 
-    def walk(value: Any) -> None:
-        if isinstance(value, Mapping):
-            if "clipType" in value or "elementRef" in value or "element_ref" in value:
-                visit_clip(value)
-            for field in ("entrance", "exit", "continuous", "animations", "transition"):
-                if field in value and not any(key in value for key in ("clipType", "elementRef", "element_ref")):
-                    visit_clip({field: value[field]})
-            for child in value.values():
-                walk(child)
-        elif isinstance(value, list):
-            for child in value:
-                walk(child)
+    def visit_standalone(value: Mapping[str, Any]) -> None:
+        # A declared timeline/track mapping carrying only animation or
+        # transition fields (no clip identity of its own).
+        if any(key in value for key in ("clipType", "elementRef", "element_ref")):
+            visit_clip(value)
+            return
+        for field in ("entrance", "exit", "continuous", "animations", "transition"):
+            if field in value:
+                visit_clip({field: value[field]})
 
-    walk(timeline_bundle)
+    def visit_clip_list(value: Any) -> None:
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, Mapping):
+                    visit_clip(item)
+
+    def visit_internal(internal: Any) -> None:
+        if not isinstance(internal, Mapping):
+            return
+        visit_clip_list(internal.get("clips"))
+        tracks = internal.get("tracks")
+        if isinstance(tracks, list):
+            for track in tracks:
+                if isinstance(track, Mapping):
+                    visit_clip_list(track.get("clips"))
+                    visit_standalone(track)
+        visit_standalone(internal)
+
+    def visit_shot(shot: Any) -> None:
+        if not isinstance(shot, Mapping):
+            return
+        visit_clip_list(shot.get("clips"))
+        internal = shot.get("internal_timeline")
+        if isinstance(internal, Mapping):
+            visit_internal(internal)
+        elif "clips" in shot or "tracks" in shot:
+            # A loose child timeline carried directly on the shot row.
+            visit_standalone(shot)
+
+    def visit_bundle(bundle: Any) -> None:
+        if not isinstance(bundle, Mapping):
+            return
+        stored = bundle.get("structure_base")
+        if isinstance(stored, Mapping):
+            visit_bundle(stored)
+        parent = bundle.get("parent")
+        if isinstance(parent, Mapping):
+            visit_clip_list(parent.get("clips"))
+            config = parent.get("config")
+            if isinstance(config, Mapping):
+                visit_clip_list(config.get("clips"))
+            visit_standalone(parent)
+        shots = bundle.get("shots")
+        if isinstance(shots, Mapping):
+            for shot in shots.values():
+                visit_shot(shot)
+        elif isinstance(shots, list):
+            for shot in shots:
+                visit_shot(shot)
+        # Loose inputs: a bundle that is itself a parent/internal timeline,
+        # or a single declared clip row.
+        visit_clip_list(bundle.get("clips"))
+        if "tracks" in bundle or "clips" in bundle or "internal_timeline" in bundle:
+            visit_internal(bundle.get("internal_timeline") if "internal_timeline" in bundle else bundle)
+        visit_standalone(bundle)
+
+    visit_bundle(timeline_bundle)
     return sorted(found.values(), key=lambda row: (row["packId"], row["kind"], row["id"]))
 
 
