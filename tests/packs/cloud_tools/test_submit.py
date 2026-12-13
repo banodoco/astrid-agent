@@ -342,3 +342,14 @@ def test_missing_sdk_and_credentials_are_reported(setup, monkeypatch):
                               credentials=lambda name: "id" if name == "MODAL_TOKEN_ID" else None)
     with pytest.raises(ValueError, match="MODAL_TOKEN_SECRET"):
         half.get(kind="modal", engine="comfyui", preferences={}, job=None)
+
+
+def test_the_shipped_unpinned_deployment_refuses_and_names_the_missing_pin():
+    """No default image or prices ship: the unpinned record refuses, naming the deployment pin."""
+    entry = load_machine()
+    module = sys.modules[type(entry._entry).__module__]
+    assert module.DEPLOYMENT["image_id"] is None
+    assert all(module.DEPLOYMENT[key] is None for key in (
+        "usd_micros_per_second", "setup_usd_micros", "storage_usd_micros", "transfer_usd_micros"))
+    with pytest.raises(module.UnknownPriceError, match="modal deployment pin has no complete price card"):
+        module.conservative_ceiling(module.DEPLOYMENT)
