@@ -1170,7 +1170,17 @@ def _visualize_format_argument(value: str) -> str:
     return ",".join(values)
 
 
+class _VisualizeHelpFormatter(argparse.RawDescriptionHelpFormatter):
+    """Keep the hand-laid example block in the description; still wrap single-paragraph text."""
+
+    def _fill_text(self, text: str, width: int, indent: str) -> str:
+        if "\n" in text:
+            return "".join(indent + line for line in text.splitlines(keepends=True))
+        return super(argparse.RawDescriptionHelpFormatter, self)._fill_text(text, width, indent)
+
+
 def _configure_visualize(subparser: argparse.ArgumentParser) -> None:
+    subparser.formatter_class = _VisualizeHelpFormatter
     subparser.description = (
         "Look at a timeline as pictures, with no render. Common cases first:\n\n"
         "  One clean frame: timelines visualize T --project P --at 6.5 --out DIR.\n"
@@ -1180,7 +1190,7 @@ def _configure_visualize(subparser: argparse.ArgumentParser) -> None:
         "  Review page: timelines visualize T --project P --range 10..14.\n"
         "    Or one shot: timelines visualize T --project P --shot NAME.\n"
         "  Render-free look: timelines visualize T --project P --plan.\n"
-        "    Resolves the view, window and frame count without capturing a picture.\n"
+        "    --plan resolves the view, window and frame count without capturing a picture.\n"
         "  Before/after: timelines visualize T --project P --preset compare --from REV.\n"
         "\n"
         "The flags below are grouped by outcome: what to look at, the page preset,\n"
@@ -1239,7 +1249,8 @@ def _configure_visualize(subparser: argparse.ArgumentParser) -> None:
     )
     strips.add_argument(
         "--hide", action="append", default=None, metavar="COMPONENT[,COMPONENT...]",
-        help="Hide information strips: audio, words, or tracks. This removes only the strips; "
+        help="Hide information strips: audio, words, or tracks, unless --layer/--highlight are used. "
+             "This removes only the strips; "
              "the page chrome stays. For one clean composed frame, export with --out and take "
              "frames/<frame>.png from the export instead.",
     )
