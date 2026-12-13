@@ -177,6 +177,67 @@ def test_diff_reports_a_roll_edit_in_timeline_seconds():
     assert render_diff(diff_bundles(before, before)).startswith("No clip changes")
 
 
+def _parent_clip(**overrides) -> dict:
+    clip = {"id": "r6-sfx-wah-clip", "track": "sfx", "clipType": "media",
+            "asset": "wah.wav", "at": 1.0, "hold": 0.5}
+    clip.update(overrides)
+    return clip
+
+
+def _place_parent_clip(bundle: dict, clip: dict | None, *, shape: str) -> dict:
+    rows = [copy.deepcopy(clip)] if clip else []
+    if shape == "clips":
+        bundle["parent"]["clips"] = rows
+    else:
+        bundle["parent"].setdefault("config", {})["clips"] = rows
+    return bundle
+
+
+@pytest.mark.parametrize("shape", ["clips", "config.clips"])
+def test_diff_reports_an_added_parent_clip(shape):
+    before = _place_parent_clip(_bundle(), None, shape=shape)
+    after = _place_parent_clip(copy.deepcopy(before), _parent_clip(), shape=shape)
+    # A shot-clip change alongside must still be reported exactly as before.
+    for clip in after["shots"]["outro"]["internal_timeline"]["clips"]:
+        if clip["id"] == "c04-plate":
+            clip["asset"] = "P-09"
+    diff = diff_bundles(before, after)
+    by_id = {change["clip_id"]: change for change in diff["changes"]}
+    added = by_id["r6-sfx-wah-clip"]
+    assert added["kind"] == "added" and added["shot"] == "parent"
+    assert added["before"] is None and added["after"] == [1.0, 1.5]
+    assert by_id["c04-plate"]["fields"] == ["asset"]
+    text = render_diff(diff)
+    assert "r6-sfx-wah-clip" in text and "added" in text and "c04-plate" in text
+    assert not text.startswith("No clip changes")
+
+
+def test_diff_reports_changed_and_removed_parent_clips():
+    before = _place_parent_clip(_bundle(), _parent_clip(), shape="clips")
+    after = _place_parent_clip(copy.deepcopy(before), _parent_clip(asset="wah2.wav", at=1.5), shape="clips")
+    [changed] = diff_bundles(before, after)["changes"]
+    assert changed["clip_id"] == "r6-sfx-wah-clip" and changed["kind"] == "changed"
+    assert "asset" in changed["fields"] and "start" in changed["fields"]
+    assert "r6-sfx-wah-clip" in render_diff(diff_bundles(before, after))
+
+    removed_from = _place_parent_clip(copy.deepcopy(before), None, shape="clips")
+    [removed] = diff_bundles(before, removed_from)["changes"]
+    assert removed["clip_id"] == "r6-sfx-wah-clip" and removed["kind"] == "removed"
+    assert removed["after"] is None and removed["before"] == [1.0, 1.5]
+
+
+def test_diff_mirrored_parent_clip_lists_report_one_change():
+    before = _place_parent_clip(_bundle(), _parent_clip(), shape="clips")
+    before["parent"]["config"]["clips"] = copy.deepcopy(before["parent"]["clips"])
+    assert diff_bundles(before, copy.deepcopy(before))["changes"] == []
+    assert render_diff(diff_bundles(before, copy.deepcopy(before))).startswith("No clip changes")
+
+    after = _place_parent_clip(copy.deepcopy(before), None, shape="clips")
+    after["parent"]["config"]["clips"] = []
+    [removed] = diff_bundles(before, after)["changes"]
+    assert removed["clip_id"] == "r6-sfx-wah-clip" and removed["kind"] == "removed"
+
+
 def test_base_bundle_reads_the_pinned_side_of_a_checkout():
     after = _bundle()
     candidate = copy.deepcopy(after)
