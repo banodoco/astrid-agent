@@ -200,12 +200,17 @@ def test_mismatched_historical_object_fails_before_mutation(
     monkeypatch.delenv("ASTRID_RELEASE0_AGENT_REPO", raising=False)
     monkeypatch.delenv("ASTRID_RELEASE0_RUNTIME_REPO", raising=False)
     required = failure.RELEASE0_REFS["runtime"]
+    agent_ref = failure.RELEASE0_REFS["agent"]
     repository = tmp_path / "mismatched-runtime"
     repository.mkdir()
 
     def fake_git_output(_repository: Path, *args: str) -> str:
         if args == ("rev-parse", "--show-toplevel"):
             return str(repository)
+        if args == ("rev-parse", f"{agent_ref}^{{commit}}"):
+            return failure.RELEASE0_REFS["agent"]
+        if args == ("cat-file", "-t", agent_ref):
+            return "commit"
         if args == ("rev-parse", f"{required}^{{commit}}"):
             return "f" * 40
         if args == ("cat-file", "-t", required):
