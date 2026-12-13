@@ -288,8 +288,61 @@ def _transport(client: Any) -> Any:
     return transport
 
 
-def export_plan(client: Any, project: str | None, timeline: str) -> dict[str, Any]:
-    """Build metadata and exact media closure for the saved current head."""
+def _canonical(value: Any) -> bytes:
+    """Serialize exactly as the archive writer stores a JSON entry."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _dependency_snapshot(timeline: Any, transcripts: Mapping[str, Any]) -> dict[str, Any]:
+    """Digest the saved timeline and every selected transcript body as written."""
+    return {
+        "timeline": hashlib.sha256(_canonical(timeline)).hexdigest(),
+        "transcripts": {name: hashlib.sha256(_canonical(row["content"])).hexdigest()
+                        for name, row in sorted(transcripts.items())},
+    }
+
+
+def _selection_choice(selection: Any) -> tuple[str, set[str]]:
+    """Read the transcript choice: every matching document, or the referenced ones plus picks."""
+    if selection is None:
+        return "backup", set()
+    if not isinstance(selection, Mapping):
+        raise ValueError("export selection must be a mapping")
+    mode = selection.get("mode", "referenced")
+    if mode not in ("referenced", "backup"):
+        raise ValueError(f"unknown export selection mode {mode!r}; use 'referenced' or 'backup'")
+    extra = selection.get("extra") or ()
+    if not isinstance(extra, (list, tuple)) or not all(isinstance(item, str) and item for item in extra):
+        raise ValueError("export selection 'extra' must list transcript document ids")
+    if mode == "backup" and extra:
+        raise ValueError("a complete backup selects every matching transcript; remove 'extra'")
+    return mode, set(extra)
+
+
+def _stale_selection(reviewed: Any, current: Mapping[str, Any]) -> ValueError:
+    """Name what changed since preview: the saved timeline, or transcript entries."""
+    before = reviewed if isinstance(reviewed, Mapping) else {}
+    changed = []
+    if before.get("timeline") != current["timeline"]:
+        changed.append("timeline")
+    old = before.get("transcripts") if isinstance(before.get("transcripts"), Mapping) else {}
+    changed += [f"transcript {name}" for name in sorted(set(old) | set(current["transcripts"]))
+                if old.get(name) != current["transcripts"].get(name)]
+    return ValueError("export selection is stale: " + ", ".join(changed)
+                     + " changed since it was previewed; preview the export again to choose what to share")
+
+
+def export_plan(client: Any, project: str | None, timeline: str, *, selection: Any = None) -> dict[str, Any]:
+    """Build metadata and exact media closure for the saved current head.
+
+    ``selection`` chooses which matching transcripts travel. ``None`` keeps every
+    matching transcript. ``{"mode": "backup"}`` is the complete-backup route and
+    does the same. ``{"mode": "referenced", "extra": [document ids]}`` shares the
+    transcripts the timeline references plus the additional matching documents the
+    user picked. The plan's ``selection`` block records that choice, the matching
+    documents left out, and a snapshot of the timeline and transcript bodies. Pass
+    that block back as ``selection`` to refuse a plan whose dependencies changed.
+    """
     opened = _data(client.timelines.open_bundle(project, timeline), "saved timeline bundle")
     bundle = opened.get("bundle")
     export_project_id = opened.get("project_id")
@@ -358,9 +411,18 @@ def export_plan(client: Any, project: str | None, timeline: str) -> dict[str, An
         safe_source = quote(source, safe="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") or "source"
         entry = f"transcripts/{digest}.{safe_source}.json"
         transcript_docs[entry] = {"document_id": document_id, "kind": "media.transcript", "content": _plain(content)}
-    missing_refs = refs - {row["document_id"] for row in transcript_docs.values()}
+    matching = {row["document_id"] for row in transcript_docs.values()}
+    mode, extra = _selection_choice(selection)
+    if mode == "referenced":
+        wanted = refs | extra
+        transcript_docs = {entry: row for entry, row in transcript_docs.items() if row["document_id"] in wanted}
+    selected = {row["document_id"] for row in transcript_docs.values()}
+    missing_refs = refs - selected
     if missing_refs:
         raise ValueError("timeline references transcript document(s) that could not be exported: " + ", ".join(sorted(missing_refs)))
+    missing_extra = extra - selected
+    if missing_extra:
+        raise ValueError("selection includes transcript document(s) that could not be exported: " + ", ".join(sorted(missing_extra)))
 
     clean_bundle = _strip_machine_paths(bundle)
     manifest = {
@@ -373,7 +435,12 @@ def export_plan(client: Any, project: str | None, timeline: str) -> dict[str, An
         "elements": elements,
         "transcripts": sorted(transcript_docs),
     }
-    return {"manifest": manifest, "timeline": clean_bundle, "transcripts": transcript_docs, "media": media}
+    snapshot = _dependency_snapshot(clean_bundle, transcript_docs)
+    carried = selection.get("snapshot") if isinstance(selection, Mapping) else None
+    if carried is not None and carried != snapshot:
+        raise _stale_selection(carried, snapshot)
+    return {"manifest": manifest, "timeline": clean_bundle, "transcripts": transcript_docs, "media": media,
+            "selection": {"mode": mode, "extra": sorted(extra), "excluded": sorted(matching - selected), "snapshot": snapshot}}
 
 
 def _write_object_stream(client: Any, object_id: str, output: Any, expected_size: int, expected_digest: str) -> None:
@@ -403,9 +470,38 @@ def _write_object_stream(client: Any, object_id: str, output: Any, expected_size
         raise ValueError(f"media object {object_id} digest mismatch: expected {expected_digest}, received {actual}")
 
 
-def export_timeline(client: Any, project: str, timeline: str, out_path: str | os.PathLike[str]) -> dict[str, Any]:
-    """Write stored ZIP64 entries using bounded response chunks and atomic replace."""
-    plan = export_plan(client, project, timeline)
+def _written(plan: Mapping[str, Any]) -> bytes:
+    """Everything the writer stores from a plan, except the export timestamp."""
+    manifest = {key: value for key, value in plan["manifest"].items() if key != "exported_at"}
+    return _canonical([manifest, plan["timeline"], plan["transcripts"], plan["media"]])
+
+
+def _reviewed_plan(client: Any, project: str, timeline: str, selection: Any) -> Mapping[str, Any]:
+    """Return the reviewed plan unchanged, or refuse it without touching any file."""
+    if not (isinstance(selection, Mapping) and isinstance(selection.get("manifest"), Mapping)
+            and all(isinstance(selection.get(key), Mapping) for key in ("timeline", "transcripts", "selection"))):
+        raise ValueError("selection must be a plan returned by export_plan")
+    current = export_plan(client, project, timeline, selection=selection["selection"])
+    if _written(current) != _written(selection):
+        raise ValueError("export selection is stale: it no longer matches what was previewed; "
+                         "preview the export again to choose what to share")
+    return selection
+
+
+def export_timeline(client: Any, project: str, timeline: str, out_path: str | os.PathLike[str], *,
+                     selection: Any = None) -> dict[str, Any]:
+    """Write stored ZIP64 entries using bounded response chunks and atomic replace.
+
+    Without ``selection`` the plan is built and written in one step. With the
+    reviewed plan from :func:`export_plan` as ``selection``, the saved head and
+    transcripts are read again first: if they no longer match the review, nothing
+    is written and the caller previews again; otherwise exactly the reviewed bytes
+    are written and the destination is replaced only after every entry is stored.
+    """
+    if selection is None:
+        plan = export_plan(client, project, timeline)
+    else:
+        plan = _reviewed_plan(client, project, timeline, selection)
     destination = Path(out_path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent)
@@ -414,11 +510,9 @@ def export_timeline(client: Any, project: str, timeline: str, out_path: str | os
     try:
         with ZipFile(temp_name, "w", compression=ZIP_STORED, allowZip64=True) as archive:
             for name, value in (("manifest.json", plan["manifest"]), ("timeline.json", plan["timeline"])):
-                body = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-                archive.writestr(name, body, compress_type=ZIP_STORED)
+                archive.writestr(name, _canonical(value), compress_type=ZIP_STORED)
             for name, value in sorted(plan["transcripts"].items()):
-                body = json.dumps(value["content"], ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-                archive.writestr(name, body, compress_type=ZIP_STORED)
+                archive.writestr(name, _canonical(value["content"]), compress_type=ZIP_STORED)
             for item in plan["media"]:
                 digest = item["sha256"]
                 object_id = "sha256:" + digest

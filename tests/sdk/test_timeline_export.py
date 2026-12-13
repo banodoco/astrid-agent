@@ -344,12 +344,12 @@ def test_zip64_writer_streams_media_above_four_gib_into_sparse_archive(tmp_path,
 
 
 # --- ARC-1 (Plan 137): capture archive membership -------------------------
-# Characterization only; no behavior change. Current rule in export_plan:
+# Characterization of the rule in export_plan when no selection is carried:
 # every media.transcript document whose content.media_id is in the compiler
 # media closure is exported, referenced or not. transcriptReferences only
-# gate the missing-reference failure. The D1 referenced-only sharing default
-# is not implemented yet (ARC-3 owns binding the selection), so rows that
-# need a carried selection stay held until that path exists.
+# gate the missing-reference failure. ARC-3 (below) adds the carried
+# selection: referenced transcripts plus the user's picks, or a complete
+# backup, bound to the preview before anything is written.
 
 _ARC1_MEDIA = "sha256:" + "1" * 64
 _ARC1_MEDIA_DIGEST = "1" * 64
@@ -396,12 +396,16 @@ def _arc1_bundle(references=None):
 class _Arc1Transport:
     """Fake Runtime transport recording the exact SDK read arguments."""
 
-    def __init__(self, documents, *, pages=None):
+    def __init__(self, documents, *, pages=None, media_bytes=b"abc"):
         self.documents = documents
         self.pages = pages
+        self.name = "Fixture"
         self.list_documents_calls = []
         self.list_timelines_calls = []
         self.location_calls = []
+        # Every object streams the same bytes; their size is the 3 the
+        # location metadata above reports.
+        self._generated = SimpleNamespace(_request=lambda *_args, expected, response_reader: response_reader(io.BytesIO(media_bytes)))
 
     def list_documents(self, project_id, *, cursor=None, limit=50, kind=None):
         self.list_documents_calls.append((project_id, cursor, limit, kind))
@@ -413,7 +417,7 @@ class _Arc1Transport:
 
     def list_timelines(self, project_id, *, cursor=None, limit=50):
         self.list_timelines_calls.append((project_id, cursor, limit))
-        return [{"timeline_id": "main", "name": "Fixture"}], None
+        return [{"timeline_id": "main", "name": self.name}], None
 
     def get_project_object_location(self, project_id, object_id):
         self.location_calls.append((project_id, object_id))
@@ -492,12 +496,16 @@ def test_export_plan_transcript_membership_with_one_explicit_reference(monkeypat
     references = [{"documentId": "doc-production", "mediaId": _ARC1_MEDIA, "sourceId": "production"}]
     client = _arc1_client(_arc1_bundle(references), transport, opened)
 
-    plan = export_plan(client, "slug", "main")
+    plan = export_plan(client, "slug", "main", selection={"mode": "referenced"})
 
-    # Pinning one document does not narrow membership today: the draft body
-    # for the same media is still exported (ARC-3 must change this).
-    assert set(plan["transcripts"]) == {_ARC1_DRAFT_ENTRY, _ARC1_PRODUCTION_ENTRY}
+    # ARC-3: the carried selection narrows membership to the referenced
+    # document; the draft body for the same media is disclosed as left out.
+    assert set(plan["transcripts"]) == {_ARC1_PRODUCTION_ENTRY}
     assert plan["transcripts"][_ARC1_PRODUCTION_ENTRY]["document_id"] == "doc-production"
+    assert plan["manifest"]["transcripts"] == [_ARC1_PRODUCTION_ENTRY]
+    assert plan["selection"]["mode"] == "referenced"
+    assert plan["selection"]["extra"] == []
+    assert plan["selection"]["excluded"] == ["doc-draft"]
 
 
 @pytest.mark.parametrize("missing_id", ["doc-missing", "doc-unrelated"])
@@ -538,9 +546,9 @@ def test_export_action_replans_transcript_change_at_fixed_head(tmp_path, monkeyp
     from astrid.packs.rendering.actions.timeline_export_plan.run import build_export_plan_artifacts
 
     _arc1_compile(monkeypatch)
-    # Hold: neither the SDK planner nor the action request can carry an
-    # approved selection or a pinned head today (ARC-3 owns that binding).
-    assert list(inspect.signature(export_plan).parameters) == ["client", "project", "timeline"]
+    # ARC-3: the SDK planner carries a selection; the action request does
+    # not carry one yet (ARC-3a owns that).
+    assert list(inspect.signature(export_plan).parameters) == ["client", "project", "timeline", "selection"]
     assert list(inspect.signature(build_export_plan_artifacts).parameters) == [
         "client", "project", "timeline", "out_dir",
     ]
@@ -577,8 +585,179 @@ def test_export_action_replans_transcript_change_at_fixed_head(tmp_path, monkeyp
     assert second == {**first, "transcript_count": 1}
     second_plan = json.loads((second_root / "plan.json").read_text(encoding="utf-8"))
     assert set(second_plan["transcripts"]) == {_ARC1_DRAFT_ENTRY}
-    # Same saved head, different membership: the re-plan silently follows
-    # the sidecar change instead of exporting a reviewed selection.
+    # Same saved head, different membership: without a carried selection the
+    # re-plan follows the sidecar change (see the ARC-3 rows below for the
+    # reviewed selection, which refuses this instead).
     assert second_plan["timeline"] == first_plan["timeline"]
     assert [(project, ref) for project, ref, _bundle in opened] == [("slug", "main"), ("slug", "main")]
     assert opened[0][2] == opened[1][2]
+
+
+# --- ARC-3 (Plan 137): bind the archive selection --------------------------
+# A selection shared by default carries the referenced transcripts; the user
+# adds matching documents themselves; {"mode": "backup"} keeps every matching
+# transcript. The writer takes the reviewed plan and writes exactly its bytes,
+# or refuses with nothing written when the saved head or a selected transcript
+# moved on after the preview.
+
+_ARC3_MEDIA = "sha256:" + hashlib.sha256(b"abc").hexdigest()
+_ARC3_PRODUCTION_ENTRY = "transcripts/" + _ARC3_MEDIA.removeprefix("sha256:") + ".production.json"
+_ARC3_DRAFT_ENTRY = "transcripts/" + _ARC3_MEDIA.removeprefix("sha256:") + ".draft.json"
+
+
+def _arc3_compile(monkeypatch):
+    monkeypatch.setattr(timeline_export, "compile_authoring_candidate", lambda _bundle: SimpleNamespace(publication={
+        "dependency_manifest": {"media": [{"media_id": _ARC3_MEDIA}]},
+    }))
+
+
+def _arc3_documents():
+    return [
+        _arc1_transcript_doc("doc-draft", _ARC3_MEDIA, "draft", "draft-body"),
+        _arc1_transcript_doc("doc-production", _ARC3_MEDIA, "production", "production-body"),
+    ]
+
+
+def _arc3_export(monkeypatch, references, choice):
+    """Preview with a choice, then write the reviewed plan as the CLI would."""
+    _arc3_compile(monkeypatch)
+    transport = _Arc1Transport(_arc3_documents())
+    client = _arc1_client(_arc1_bundle(references), transport, [])
+    plan = export_plan(client, "slug", "main", selection=choice)
+    return transport, client, plan
+
+
+def _arc3_archive(plan, path):
+    """Read back every stored entry of a written plan."""
+    with zipfile.ZipFile(path) as archive:
+        bodies = {name: archive.read(name) for name in archive.namelist()}
+    expected = {
+        "manifest.json": json.dumps(plan["manifest"], ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8"),
+        "timeline.json": json.dumps(plan["timeline"], ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8"),
+        **{name: json.dumps(row["content"], ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+           for name, row in plan["transcripts"].items()},
+        **{"media/" + item["sha256"]: b"abc" for item in plan["media"]},
+    }
+    assert bodies == expected
+    return bodies
+
+
+def test_export_timeline_writes_the_reviewed_selection_exactly(monkeypatch, tmp_path):
+    references = [{"documentId": "doc-production", "mediaId": _ARC3_MEDIA, "sourceId": "production"}]
+    # Referenced by default, plus one additional matching document the user picked.
+    transport, client, plan = _arc3_export(monkeypatch, references, {"extra": ["doc-draft"]})
+
+    # (3) The disclosure lists exactly what will be written.
+    assert set(plan["transcripts"]) == {_ARC3_DRAFT_ENTRY, _ARC3_PRODUCTION_ENTRY}
+    assert plan["manifest"]["transcripts"] == sorted(plan["transcripts"])
+    assert [item["sha256"] for item in plan["media"]] == [_ARC3_MEDIA.removeprefix("sha256:")]
+    assert plan["manifest"]["media"] == plan["media"]
+    assert plan["selection"] == {
+        "mode": "referenced", "extra": ["doc-draft"], "excluded": [],
+        "snapshot": {
+            "timeline": hashlib.sha256(json.dumps(plan["timeline"], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+            "transcripts": {name: hashlib.sha256(json.dumps(row["content"], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                            for name, row in plan["transcripts"].items()},
+        },
+    }
+    assert plan["selection"]["snapshot"]["timeline"] != plan["selection"]["snapshot"]["transcripts"][_ARC3_DRAFT_ENTRY]
+
+    # The reviewed plan reaches the writer as stored JSON, as an artifact would.
+    path = tmp_path / "film.astrid"
+    receipt = export_timeline(client, "slug", "main", path, selection=json.loads(json.dumps(plan)))
+    bodies = _arc3_archive(plan, path)
+    assert list(bodies) == ["manifest.json", "timeline.json", _ARC3_DRAFT_ENTRY, _ARC3_PRODUCTION_ENTRY, "media/" + _ARC3_MEDIA.removeprefix("sha256:")]
+    assert json.loads(bodies[_ARC3_PRODUCTION_ENTRY])["marker"] == "production-body"
+    assert json.loads(bodies[_ARC3_DRAFT_ENTRY])["marker"] == "draft-body"
+    assert receipt == {"path": str(path), "name": "Fixture", "media_count": 1, "media_bytes": 3,
+                      "archive_bytes": path.stat().st_size}
+    # Preview, binding read and write: the head was opened for each step.
+    assert transport.location_calls == [("project-1", _ARC3_MEDIA), ("project-1", _ARC3_MEDIA)]
+
+
+def test_export_timeline_refuses_a_stale_selection_without_replacing_the_destination(monkeypatch, tmp_path):
+    previous = b"previous archive"
+    references = [{"documentId": "doc-production"}]
+    for change, moved in (("head", "timeline"), ("sidecar", "transcript " + _ARC3_PRODUCTION_ENTRY)):
+        transport, client, plan = _arc3_export(monkeypatch, references, {})
+        destination = tmp_path / change / "film.astrid"
+        destination.parent.mkdir()
+        destination.write_bytes(previous)
+        if change == "head":
+            # A competing save lands after the preview; it keeps the same
+            # transcript reference, so only the saved timeline differs.
+            saved = _arc1_bundle(references)
+            saved["parent"]["revision_id"] = "parent-2"
+            client.timelines.open_bundle = lambda project, ref: SimpleNamespace(ok=True, data={
+                "bundle": copy.deepcopy(saved), "project_id": "project-1", "timeline_id": "main",
+            })
+        else:
+            # The saved head holds; a selected transcript changes on its own.
+            next(row for row in transport.documents if row["document_id"] == "doc-production")["content"]["marker"] = "edited-body"
+
+        with pytest.raises(ValueError, match="stale: " + moved + " changed since it was previewed; preview the export again"):
+            export_timeline(client, "slug", "main", destination, selection=plan)
+        assert destination.read_bytes() == previous
+        assert [entry.name for entry in destination.parent.iterdir()] == ["film.astrid"]
+
+
+def test_export_timeline_keeps_the_reviewed_bytes_when_an_unselected_transcript_changes(monkeypatch, tmp_path):
+    transport, client, plan = _arc3_export(monkeypatch, [{"documentId": "doc-production"}], {})
+    assert set(plan["transcripts"]) == {_ARC3_PRODUCTION_ENTRY}
+    # Excluded draft body edited, and a new matching document appears: neither
+    # is part of the reviewed bytes, so they do not force a new preview.
+    transport.documents[0]["content"]["marker"] = "edited-draft"
+    transport.documents.append(_arc1_transcript_doc("doc-new", _ARC3_MEDIA, "new", "new-body"))
+    path = tmp_path / "film.astrid"
+
+    export_timeline(client, "slug", "main", path, selection=plan)
+
+    assert set(_arc3_archive(plan, path)) == {"manifest.json", "timeline.json", _ARC3_PRODUCTION_ENTRY, "media/" + _ARC3_MEDIA.removeprefix("sha256:")}
+    assert json.loads(_arc3_archive(plan, path)[_ARC3_PRODUCTION_ENTRY])["marker"] == "production-body"
+
+
+def test_export_timeline_complete_backup_writes_every_matching_transcript(monkeypatch, tmp_path):
+    transport, client, plan = _arc3_export(monkeypatch, None, {"mode": "backup"})
+    transport.documents.append(_arc1_transcript_doc("doc-unrelated", _ARC1_UNRELATED, "production", "unrelated-body"))
+
+    assert set(plan["transcripts"]) == {_ARC3_DRAFT_ENTRY, _ARC3_PRODUCTION_ENTRY}
+    assert plan["selection"]["mode"] == "backup"
+    assert plan["selection"]["excluded"] == []
+    export_timeline(client, "slug", "main", tmp_path / "backup.astrid", selection=plan)
+    bodies = _arc3_archive(plan, tmp_path / "backup.astrid")
+    assert {json.loads(bodies[name])["marker"] for name in (_ARC3_DRAFT_ENTRY, _ARC3_PRODUCTION_ENTRY)} == {"draft-body", "production-body"}
+    assert all(b"unrelated-body" not in body for body in bodies.values())
+
+
+@pytest.mark.parametrize("extra,missing", [
+    (["doc-missing"], "doc-missing"),
+    (["doc-unrelated"], "doc-unrelated"),
+])
+def test_export_plan_refuses_selected_transcripts_that_cannot_be_exported(monkeypatch, extra, missing):
+    _arc3_compile(monkeypatch)
+    transport = _Arc1Transport(_arc1_documents())
+    client = _arc1_client(_arc1_bundle(None), transport, [])
+    # An absent document and a document outside the media closure are both
+    # named and refused; a backup takes no picks.
+    with pytest.raises(ValueError, match="could not be exported: " + missing):
+        export_plan(client, "slug", "main", selection={"extra": extra})
+    with pytest.raises(ValueError, match="complete backup selects every matching transcript"):
+        export_plan(client, "slug", "main", selection={"mode": "backup", "extra": ["doc-draft"]})
+    with pytest.raises(ValueError, match="unknown export selection mode"):
+        export_plan(client, "slug", "main", selection={"mode": "everything"})
+
+
+def test_export_timeline_refuses_a_selection_edited_after_preview(monkeypatch, tmp_path):
+    transport, client, plan = _arc3_export(monkeypatch, [{"documentId": "doc-production"}], {})
+    destination = tmp_path / "film.astrid"
+    destination.write_bytes(b"previous archive")
+    # The saved head and transcripts still match the snapshot, but the plan
+    # handed to the writer no longer holds the previewed transcript body.
+    plan["transcripts"][_ARC3_PRODUCTION_ENTRY]["content"]["marker"] = "smuggled-body"
+
+    with pytest.raises(ValueError, match="stale"):
+        export_timeline(client, "slug", "main", destination, selection=plan)
+    assert destination.read_bytes() == b"previous archive"
+    with pytest.raises(ValueError, match="plan returned by export_plan"):
+        export_timeline(client, "slug", "main", destination, selection=plan["selection"])
+    assert destination.read_bytes() == b"previous archive"
