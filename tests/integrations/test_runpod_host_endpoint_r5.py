@@ -264,7 +264,7 @@ def host_route(retained_host, request):
 
 
 def test_runtime_claim_binds_one_endpoint_and_delivers(retained, comfy, tmp_path, monkeypatch, real_runtime, tuple_sources):
-    from runpod_lifecycle import https
+    from runpod_lifecycle import graphql, https
     from astrid.packs.runpod import remote_placement
 
     c = retained
@@ -318,6 +318,12 @@ def test_runtime_claim_binds_one_endpoint_and_delivers(retained, comfy, tmp_path
 
     monkeypatch.setattr(https.HttpsPodTransport, "enable_engine_proxy", enable, raising=False)
     monkeypatch.setattr(https.HttpsPodTransport, "relay_engine", relay, raising=False)
+    def fake_get_pod(pod_id, api_key=None):
+        # Sibling fake fields (MachineProviderHTTP, test_remote_machine_cpu.py:177):
+        # the local pod reports gpuCount 1 and costPerHr 1.0 to the rate gate.
+        pod = next((row for row in c.pods if row["id"] == pod_id), None)
+        return None if pod is None else {**pod, "gpuCount": 1, "costPerHr": 1.0}
+    monkeypatch.setattr(graphql, "get_pod", fake_get_pod)
     daemon = real_runtime()
     host = None
     worker_thread = None
@@ -355,13 +361,15 @@ def test_runtime_claim_binds_one_endpoint_and_delivers(retained, comfy, tmp_path
 
         worker_thread = threading.Thread(target=serve, daemon=True)
         worker_thread.start()
-        quote = GenerationFacade().describe(placement="runpod", client=client, max_hourly_usd=1, fresh_claim=True)
+        quote = GenerationFacade().describe(placement="runpod", client=client)
         retained_owner = host._target_bindings.provider.lease_owner
-        deadline = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+        # cause 889312e1f; ruling: machines 11:55 Sat
+        # Paid authority belongs to the claim; generation uses that live machine.
+        # Copied from tests/integrations/test_runpod_cpu_path.py:304-308.
         consent = target_selection.PaidRunConsent(
-            invocation_id="r5-claim-1", offer_digest=None, max_usd=1.5,
-            deadline=deadline, consent=("paid",), preparation_seconds=0, execution_seconds=0,
-            idle_seconds=1800, policy_digest=quote["waiting_policy"]["policy_digest"], max_hourly_usd=1)
+            invocation_id="cpu-http-claim", offer_digest=quote["offer_digest"], max_usd=1.5,
+            deadline=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+            consent=("paid",), preparation_seconds=0, execution_seconds=0, idle_seconds=1800)
         claimed = GenerationFacade().claim(consent=consent, requested_idle_seconds=1800, client=client, wait=True)
         assert claimed.ok, claimed.to_dict()
         result = GenerationFacade().workflow(workflow=comfy.workflow, placement="runpod", client=client,
