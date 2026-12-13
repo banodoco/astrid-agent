@@ -1,25 +1,30 @@
-"""PG-3: late output is checked against provider receipts (stage-copy identity).
+"""PG-3 at this base: stage-copy identity on the element-window cache seam.
 
-The providers pinned by PG-1 are the existing Agent paths for the Plan 128
-clip-copy seam (CR-3/3d/5) and the Plan 125 adapter seam (EA-2f/g/h): the
-FFmpeg element-pass window identity (``window_cache_key`` plus the cache
-records ``resolve_element_clips`` returns), the staged project-element render
-key (``project_elements.render_key``), and the source digests
-(``python_source_digest`` / ``element_source_digest``).  A finished copy is
-current only for the exact identity it was rendered under: revision,
-parameters, inputs and profile.  Finishing revision A after B must not
-promote A over B, and a cancelled/failed render keeps the last approved copy.
+What this file tests is the seam that exists at this Agent base, not the
+Plan 128/125 provider receipts PG-1 pins for PG-3.  The PG-1 interfaces
+(``lookup_clip_copy``, ``_clip_identity``, ``execute_clip_task``,
+``freeze_clip_render_request``; CR-3/3d/5, EA-2f/g/h) are not on this lineage
+until the Plan 128/125 join lands; ``ProviderReceiptInterfacesPendingJoin``
+fails loudly the day they arrive so the receipt tests get written then.
 
-No new cache, completion hook or scheduler is introduced or assumed: every
-assertion runs against the existing element-window cache and renderer
-digests.  Provider defects belong to their owner (128/125); this file only
-pins the receipts those providers already issue.
+Tested here: the FFmpeg element-window cache (``window_cache_key`` and the
+records/registry ``resolve_element_clips`` returns), the staged project-element
+render key (``project_elements.render_key``) and the source digests
+(``python_source_digest`` / ``element_source_digest``), driven end to end with
+the ``py_fixture`` adapter test fixture (a fixture pack written into a
+temporary directory, not an installed example).  A finished copy is current
+only for the exact identity it was rendered under: revision, parameters,
+inputs and profile.  Finishing revision A after B must leave B's bytes and
+file untouched, and a failed render keeps the last approved copy.
+
+No new cache, completion hook or scheduler is introduced or assumed.
 """
 
 from __future__ import annotations
 
 import copy
 import hashlib
+import importlib
 import json
 import shutil
 import subprocess
@@ -65,7 +70,7 @@ def _key(sub, **overrides):
     return elements.window_cache_key(sub, **common)
 
 
-def test_only_the_matching_identity_is_current():
+def test_window_cache_key_only_matches_the_full_identity():
     sub = _sub_timeline()
     current = _key(sub)
     # Identical revision, parameters, inputs and profile: the same receipt.
@@ -95,7 +100,7 @@ def test_only_the_matching_identity_is_current():
     assert _key(profiled) != current
 
 
-def test_adapter_is_part_of_the_stage_copy_identity():
+def test_window_cache_key_binds_the_adapter_renderer_digest():
     sub = _sub_timeline()
     keys = {
         _key(sub, renderer_digest=digest)
@@ -159,7 +164,7 @@ def test_element_source_digest_binds_every_pixel_input(tmp_path):
     assert elements.element_source_digest(root) != first
 
 
-# -- Python provider fixture (mirrors test_python_element_adapter) -----------
+# -- py_fixture adapter test fixture (mirrors test_python_element_adapter) ----
 
 
 PACK_YAML = {
@@ -176,6 +181,8 @@ PACK_YAML = {
 ENTRY = textwrap.dedent('''
     def render(params, *, width, height, fps, frames, assets, media):
         size = int(params.get("size", 20))
+        if size == 99:
+            raise RuntimeError("boom from the fixture element: rejected size")
         for t in range(frames):
             buf = bytearray(width * height * 4)
             for y in range(10, 10 + size):
@@ -276,7 +283,7 @@ def _assets() -> dict:
                                 "fps": FPS, "resolution": f"{W}x{H}"}}}
 
 
-def _resolve(ws: Path, timeline: dict):
+def _resolve(ws: Path, timeline: dict, config: dict | None = None):
     (ws / "timeline.json").write_text(json.dumps(timeline))
     (ws / "assets.json").write_text(json.dumps(_assets()))
     request = RenderRequest(
@@ -285,7 +292,13 @@ def _resolve(ws: Path, timeline: dict):
         backend_config={ffmpeg_run.BACKEND_ID: {}},
     )
     return elements.resolve_element_clips(
-        request, workspace=ws, timeline_data=timeline, assets=_assets(), config={})
+        request, workspace=ws, timeline_data=timeline, assets=_assets(), config=config or {})
+
+
+def _window_file(resolved) -> Path:
+    """The cached copy the resolved request actually composes (window 0)."""
+    registry = json.loads(Path(resolved.assets_registry_path).read_text())
+    return Path(registry["assets"][f"{elements.INTERMEDIATE_PREFIX}0"]["file"])
 
 
 def _cached_mov(ws: Path, key: str) -> Path:
@@ -315,24 +328,69 @@ def test_python_source_digest_binds_entry_and_runtime(py_pack):
 
 
 @needs_ffmpeg
-def test_revision_a_finishing_after_b_never_replaces_b(py_pack, workspace):
-    """B renders first; A finishes late. Each copy is current only for its own identity."""
-    _, records_b = _resolve(workspace, _timeline(_clip("a", size=24)))
-    _, records_a = _resolve(workspace, _timeline(_clip("a", size=20)))
+def test_window_cache_revision_a_finishing_after_b_leaves_b_bytes_current(py_pack, workspace):
+    """B finishes first; A (other parameters) finishes late.  B's file is untouched."""
+    resolved_b, records_b = _resolve(workspace, _timeline(_clip("a", size=24)))
+    b_file = _window_file(resolved_b)
+    assert b_file == _cached_mov(workspace, records_b[0]["cache_key"])
+    b_sha, b_size = _sha(b_file), b_file.stat().st_size
+    b_mtime = b_file.stat().st_mtime_ns
+
+    # The late completion of revision A.
+    resolved_a, records_a = _resolve(workspace, _timeline(_clip("a", size=20)))
+    a_file = _window_file(resolved_a)
+    assert records_a[0]["cache_hit"] is False
     assert records_a[0]["cache_key"] != records_b[0]["cache_key"]
     assert records_a[0]["clip_ids"] == records_b[0]["clip_ids"] == ["a"]
+    # A's output sits in its own file; B's file is byte-identical and unmodified.
+    assert a_file != b_file
+    assert a_file.is_file() and b_file.is_file()
+    assert _sha(a_file) != b_sha
+    assert _sha(b_file) == b_sha
+    assert b_file.stat().st_size == b_size and b_file.stat().st_mtime_ns == b_mtime
+    a_sha = _sha(a_file)
 
-    # The late A copy did not promote itself over B: B is still a cache hit
-    # under B's receipt, and A only answers to A's receipt.
-    _, again_b = _resolve(workspace, _timeline(_clip("a", size=24)))
-    _, again_a = _resolve(workspace, _timeline(_clip("a", size=20)))
-    assert again_b[0]["cache_hit"] is True and again_b[0]["cache_key"] == records_b[0]["cache_key"]
-    assert again_a[0]["cache_hit"] is True and again_a[0]["cache_key"] == records_a[0]["cache_key"]
+    # A lookup for B's identity still hits B's bytes; A's identity hits A's.
+    again_b, hit_b = _resolve(workspace, _timeline(_clip("a", size=24)))
+    assert hit_b[0]["cache_hit"] is True and hit_b[0]["cache_key"] == records_b[0]["cache_key"]
+    assert _window_file(again_b) == b_file and _sha(_window_file(again_b)) == b_sha
+    again_a, hit_a = _resolve(workspace, _timeline(_clip("a", size=20)))
+    assert hit_a[0]["cache_hit"] is True and hit_a[0]["cache_key"] == records_a[0]["cache_key"]
+    assert _window_file(again_a) == a_file and _sha(_window_file(again_a)) == a_sha
 
 
 @needs_ffmpeg
-def test_cancellation_keeps_the_last_approved_copy(py_pack, workspace):
-    """A failed/cancelled render of new parameters leaves the approved copy intact."""
+def test_window_cache_key_follows_the_profile_end_to_end(py_pack, workspace, tmp_path, monkeypatch):
+    """resolve_element_clips itself derives a new key when renderer, theme or canvas change."""
+    theme = tmp_path / "theme.json"
+    theme.write_text('{"name": "theme-v1"}')
+    _, base = _resolve(workspace, _timeline(_clip("a", size=20)), {"theme_path": str(theme)})
+    keys = {base[0]["cache_key"]}
+
+    theme.write_text('{"name": "theme-v2"}')
+    _, themed = _resolve(workspace, _timeline(_clip("a", size=20)), {"theme_path": str(theme)})
+    theme.write_text('{"name": "theme-v1"}')
+    keys.add(themed[0]["cache_key"])
+
+    wider = _timeline(_clip("a", size=20))
+    wider["theme_overrides"]["visual"]["canvas"]["width"] = W * 2
+    _, canvas = _resolve(workspace, wider, {"theme_path": str(theme)})
+    keys.add(canvas[0]["cache_key"])
+
+    with monkeypatch.context() as patched:
+        patched.setattr(python_adapter, "renderer_digest", lambda: "other-python-profile")
+        _, renderer = _resolve(workspace, _timeline(_clip("a", size=20)), {"theme_path": str(theme)})
+    keys.add(renderer[0]["cache_key"])
+    assert len(keys) == 4
+
+    # Back on the original profile, the original copy is current again.
+    _, again = _resolve(workspace, _timeline(_clip("a", size=20)), {"theme_path": str(theme)})
+    assert again[0]["cache_hit"] is True and again[0]["cache_key"] == base[0]["cache_key"]
+
+
+@needs_ffmpeg
+def test_crashing_render_of_another_element_keeps_the_first_approved_copy(py_pack, workspace):
+    """A crashing render of a different element (py-crash) caches nothing and leaves the copy."""
     _, approved = _resolve(workspace, _timeline(_clip("a", size=20)))
     approved_file = _cached_mov(workspace, approved[0]["cache_key"])
     assert approved_file.is_file()
@@ -341,12 +399,55 @@ def test_cancellation_keeps_the_last_approved_copy(py_pack, workspace):
     with pytest.raises(python_adapter.PythonAdapterError, match="boom"):
         _resolve(workspace, _timeline(_clip("a", "py-crash", size=99)))
 
-    # No new copy was cached and the approved bytes are untouched.
     cached = sorted((workspace.parent / "cache").glob("*.mov"))
     assert cached == [approved_file]
     assert _sha(approved_file) == approved_sha
-
-    # The approved copy is still current for its matching identity.
     _, again = _resolve(workspace, _timeline(_clip("a", size=20)))
     assert again[0]["cache_hit"] is True
     assert again[0]["cache_key"] == approved[0]["cache_key"]
+
+
+@needs_ffmpeg
+def test_failed_render_of_the_same_element_keeps_the_last_approved_copy(py_pack, workspace):
+    """py-square approved at size 20, then 24; a failed size-99 render of it keeps 24's copy."""
+    _resolve(workspace, _timeline(_clip("a", size=20)))
+    resolved, last = _resolve(workspace, _timeline(_clip("a", size=24)))
+    last_file = _window_file(resolved)
+    before = {path: _sha(path) for path in (workspace.parent / "cache").glob("*.mov")}
+    assert len(before) == 2
+
+    with pytest.raises(python_adapter.PythonAdapterError, match="rejected size"):
+        _resolve(workspace, _timeline(_clip("a", size=99)))
+
+    after = {path: _sha(path) for path in (workspace.parent / "cache").glob("*.mov")}
+    assert after == before
+    again, hit = _resolve(workspace, _timeline(_clip("a", size=24)))
+    assert hit[0]["cache_hit"] is True and hit[0]["cache_key"] == last[0]["cache_key"]
+    assert _window_file(again) == last_file and _sha(last_file) == before[last_file]
+
+
+# -- PG-1 provider-receipt interfaces: not on this base until the join ----------
+
+
+PG1_RECEIPT_MODULES = (
+    "astrid.sdk.invocation",
+    "astrid.packs.rendering.actions.render.task_adapter",
+    "astrid.packs.rendering.rendering.renderers.ffmpeg.elements",
+)
+PG1_RECEIPT_INTERFACES = (
+    "lookup_clip_copy", "_clip_identity", "execute_clip_task", "freeze_clip_render_request",
+)
+
+
+class ProviderReceiptInterfacesPendingJoin:
+    __test__ = True
+
+    def test_pg1_receipt_interfaces_are_absent_until_the_join(self):
+        modules = [importlib.import_module(name) for name in PG1_RECEIPT_MODULES]
+        for interface in PG1_RECEIPT_INTERFACES:
+            for module in modules:
+                assert not hasattr(module, interface), (
+                    f"{module.__name__}.{interface} now exists. PG-3 provider-receipt cases "
+                    "(CR-3/3d/5, EA-2f/g/h) wait for the Plan 128/125 join; replace this "
+                    "guard with the receipt tests"
+                )
