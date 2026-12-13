@@ -91,8 +91,15 @@ def _candidate_observation_evidence(observation: Mapping[str, Any] | None) -> di
     return evidence
 
 
-def _descendant_identity_evidence(pid: int, birth: str, observations, cause) -> dict[str, Any]:
-    """Cheap identity facts already observed for one failed capture; no new I/O."""
+def _descendant_identity_evidence(pid: int, birth: str, observations, failure_commands) -> dict[str, Any]:
+    """Cheap identity facts already observed for one failed capture; no new I/O.
+
+    Executable/argv are copied only from correlation-proved command evidence
+    (classification MATCHED_PRE_POST_CENSUS_METADATA over a BRACKETED_METADATA
+    observation); uncorrelated raw metadata never contributes argv. Accepts a
+    correlated failure-command-observations mapping or an exception carrying
+    one under ``failure_command_observations``.
+    """
     name = None
     if isinstance(observations, Mapping):
         for key in ("pre", "post"):
@@ -108,13 +115,18 @@ def _descendant_identity_evidence(pid: int, birth: str, observations, cause) -> 
     executable_path = None
     argv = None
     classification = None
-    commands = getattr(cause, "failure_command_observations", None)
-    target = commands.get("target") if isinstance(commands, Mapping) else None
+    if isinstance(failure_commands, Mapping):
+        target = failure_commands.get("target")
+    else:
+        raw_commands = getattr(failure_commands, "failure_command_observations", None)
+        target = raw_commands.get("target") if isinstance(raw_commands, Mapping) else None
     if isinstance(target, Mapping):
         if isinstance(target.get("classification"), str):
             classification = target["classification"]
-        observation = target.get("observation") if isinstance(target.get("observation"), Mapping) else target
-        if observation.get("outcome") == "BRACKETED_METADATA":
+        observation = target.get("observation")
+        if (classification == "MATCHED_PRE_POST_CENSUS_METADATA"
+                and isinstance(observation, Mapping)
+                and observation.get("outcome") == "BRACKETED_METADATA"):
             metadata = observation.get("metadata_first")
             if isinstance(metadata, Mapping):
                 if isinstance(metadata.get("executable"), str):
@@ -3736,7 +3748,8 @@ class ProcessCustody:
                             "classification": "UNPROVED", "authority": "NONE",
                             "error_type": type(diagnostic_error).__name__,
                         }
-                diagnostic["descendant_identity"] = _descendant_identity_evidence(pid, birth, observations, cause)
+                diagnostic["descendant_identity"] = _descendant_identity_evidence(
+                    pid, birth, observations, diagnostic.get("failure_command_observations"))
                 self._capture_failure_observations = getattr(self, "_capture_failure_observations", []) + [diagnostic]
                 try:
                     self._write_observed_containment()
@@ -3879,6 +3892,7 @@ class ProcessCustody:
                             for attempt in range(1, 4):
                                 if attempt > 1:
                                     time.sleep(0.05 * (attempt - 1))
+                                prior_failures = len(getattr(self, "_capture_failure_observations", []))
                                 try:
                                     self._register_census_candidate(pid, birth, census=fresh,
                                         root_pid=root_pid, root_handle=root_handle, actor=actor,
@@ -3889,10 +3903,13 @@ class ProcessCustody:
                                     next_cause = retry_capture_error.__cause__
                                     next_capture = getattr(next_cause, "capture_failure", None)
                                     next_observations = getattr(next_cause, "candidate_observations", None)
+                                    attempt_failures = getattr(self, "_capture_failure_observations", [])[prior_failures:]
+                                    inner = attempt_failures[-1] if attempt_failures else None
+                                    inner_commands = inner.get("failure_command_observations") if isinstance(inner, Mapping) else None
                                     decision["attempts"].append({
                                         "attempt": attempt, "outcome": "CAPTURE_FAILED",
                                         "capture_failure": dict(next_capture) if isinstance(next_capture, Mapping) else None,
-                                        "descendant_identity": _descendant_identity_evidence(pid, birth, next_observations, next_cause),
+                                        "descendant_identity": _descendant_identity_evidence(pid, birth, next_observations, inner_commands),
                                     })
                                     if attempt < 3 and _transient_capture_failure(retry_capture_error, next_capture, next_observations):
                                         # Skip remaining attempts when the next

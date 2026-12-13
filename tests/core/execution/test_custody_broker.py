@@ -2497,6 +2497,35 @@ def test_failed_candidate_diagnostics_bypass_saturated_history_and_preserve_reda
         owner.signal(103, birth, signal.SIGTERM)
 
 
+def test_descendant_identity_argv_sourced_from_correlated_command_match(observed_descendant, monkeypatch):
+    owner, census, birth, _ = _failed_command_fixture(observed_descendant, monkeypatch)
+    diagnostic, _, _ = _observe_failed_command(owner, census, birth)
+    failure = json.loads((owner.root / "observed-containment.json").read_text())["capture_failures"][0]
+    assert diagnostic["target"]["classification"] == "MATCHED_PRE_POST_CENSUS_METADATA"
+    assert failure["descendant_identity"]["classification"] == "MATCHED_PRE_POST_CENSUS_METADATA"
+    assert failure["descendant_identity"]["argv"] == \
+        diagnostic["target"]["observation"]["metadata_first"]["argv"]
+
+
+def test_descendant_identity_argv_omitted_without_correlated_command_match(observed_descendant, monkeypatch):
+    owner, census, birth, original = _failed_command_fixture(observed_descendant, monkeypatch)
+    def command(pid):
+        result = original(pid)
+        if pid == 103:
+            result["native_before"]["start_sec"] += 1
+            result["native_after"]["start_sec"] += 1
+        return result
+    monkeypatch.setattr(custody, "_command_observation", command)
+    diagnostic, _, _ = _observe_failed_command(owner, census, birth)
+    failure = json.loads((owner.root / "observed-containment.json").read_text())["capture_failures"][0]
+    assert diagnostic["target"]["classification"] == "UNPROVED"
+    # Raw bracketed argv exists in the observation but is uncorrelated.
+    assert diagnostic["target"]["observation"]["metadata_first"]["argv"]
+    assert failure["descendant_identity"]["argv"] is None
+    assert failure["descendant_identity"]["executable"] is None
+    assert failure["descendant_identity"]["classification"] == "UNPROVED"
+
+
 @pytest.mark.parametrize("member,field", [(member, field) for member in (103, 100)
                                         for field in ("pid", "uid", "parent_pid", "pgid", "start_sec", "start_usec")])
 def test_failed_candidate_command_metadata_identity_mismatch_remains_unproved(observed_descendant, monkeypatch, member, field):
@@ -3319,11 +3348,13 @@ def test_descendant_identity_copies_argv_only_for_bracketed_metadata():
         return cause
 
     observations = {"pre": {"executable_observation": {"name": "chrome-headless"}}}
+    # Raw bracketed metadata is uncorrelated: BRACKETED_METADATA only means
+    # the two reads matched each other, so argv/executable must not be copied.
     bracketed = cause_with({"outcome": "BRACKETED_METADATA", "metadata_first": metadata,
                             "metadata_second": dict(metadata)})
     evidence = custody._descendant_identity_evidence(103, "birth", observations, bracketed)
-    assert evidence["executable"] == "/opt/chrome"
-    assert evidence["argv"] == ["/opt/chrome", "--headless"]
+    assert evidence["executable"] is None and evidence["argv"] is None
+    assert evidence["classification"] is None
     changed = cause_with({"outcome": "CHANGED_DURING_OBSERVATION", "metadata_first": metadata})
     evidence = custody._descendant_identity_evidence(103, "birth", observations, changed)
     assert evidence["executable"] is None and evidence["argv"] is None
@@ -3331,7 +3362,13 @@ def test_descendant_identity_copies_argv_only_for_bracketed_metadata():
                           "observation": {"outcome": "BRACKETED_METADATA", "metadata_first": metadata}})
     evidence = custody._descendant_identity_evidence(103, "birth", observations, wrapped)
     assert evidence["classification"] == "MATCHED_PRE_POST_CENSUS_METADATA"
+    assert evidence["executable"] == "/opt/chrome"
     assert evidence["argv"] == ["/opt/chrome", "--headless"]
+    unproved = cause_with({"classification": "UNPROVED",
+                           "observation": {"outcome": "BRACKETED_METADATA", "metadata_first": metadata}})
+    evidence = custody._descendant_identity_evidence(103, "birth", observations, unproved)
+    assert evidence["classification"] == "UNPROVED"
+    assert evidence["executable"] is None and evidence["argv"] is None
 
 
 def test_transient_capture_retry_skips_attempts_without_backoff_budget(observed_descendant, monkeypatch):
