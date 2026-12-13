@@ -760,13 +760,40 @@ class ManagedRenderSnapshot:
         return result
 
 
+def _validate_remotion_package_containment(snapshot: ManagedRenderSnapshot, config: Mapping[str, Any]) -> None:
+    """Refuse a Remotion-required timeline before enqueue when its package escapes.
+
+    The renderer raises the same escape problem only after admission, when
+    the queued job starts.  Checking containment here turns that late
+    failure into an immediate admission refusal.  Timelines FFmpeg can
+    render whole never consult the Remotion project, and a merely missing
+    package stays the renderer's later diagnosis.
+    """
+
+    from astrid.core.rendering.routing import remotion_routing_reasons
+
+    if not remotion_routing_reasons(config):
+        return
+    from astrid.core.rendering._remotion_package import composition_package_escape_problem
+    from astrid.core.rendering.remotion_runtime import resolve_remotion_project_dir
+
+    escape = composition_package_escape_problem(resolve_remotion_project_dir())
+    if escape is not None:
+        raise ValueError(
+            f"canonical timeline {snapshot.timeline_slug!r} is not renderable: {escape}; "
+            "repair the Remotion install inside its project, then retry"
+        )
+
+
 def validate_managed_render_snapshot(snapshot: ManagedRenderSnapshot) -> None:
     """Validate deterministic render requirements before kernel admission.
 
     Canonical timeline documents intentionally remain permissive authoring
     drafts.  Rendering is a stricter transition: once a managed ref is pinned,
     reject a malformed timeline/registry before materializing execution inputs
-    or creating a run.  Backend runtime readiness remains the renderer's job.
+    or creating a run.  Backend runtime readiness remains the renderer's job,
+    except Remotion package containment, which admission checks so an
+    escaping install refuses before the job is queued.
     """
 
     config = _normalize_pinned_element_references(snapshot.config)
@@ -824,6 +851,7 @@ def validate_managed_render_snapshot(snapshot: ManagedRenderSnapshot) -> None:
             recovery="Provide a valid authored/render clock and runtime-admitted tail source, then retry.",
             validator="managed_render_clock",
         ) from exc
+    _validate_remotion_package_containment(snapshot, config)
 
 
 def _exact_revision_reader(client: Any) -> Any:
