@@ -400,8 +400,15 @@ def load_default_registry(
     project_root: str | Path = REPO_ROOT,
     include_missing_roots: bool = False,
     extra_pack_roots: tuple[str, ...] = (),
+    blocking: bool = False,
 ) -> ElementRegistry:
-    """Return an independently mutable registry from the published corpus."""
+    """Return an independently mutable registry from the published corpus.
+
+    With ``blocking``, a stale snapshot waits for the serialized publication
+    instead of serving the old corpus while a peer refreshes: bounded
+    same-process discovery for membership and renderer snapshots (#1564).
+    Plain loads keep the non-blocking fast path.
+    """
     resolved = _resolved_lookup_root.get()
     if resolved is not None and project_root == resolved[0]:
         _resolved_lookup_root.set(None)
@@ -417,6 +424,8 @@ def load_default_registry(
     state = _root_state(roots)
     if (roots, state) == entry[:2]:
         return deepcopy(entry[2])
+    if blocking:
+        return _publish(key)
     # Stale snapshot: refresh inline when no peer is already publishing.
     # While a peer refresh is in flight, serve the snapshot now;
     # lookup_default_registry still blocks in _publish for a fresh answer.

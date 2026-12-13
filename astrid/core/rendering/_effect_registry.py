@@ -47,7 +47,7 @@ console.log(JSON.stringify({
   transitions: Object.keys(registries.transitions ?? {}),
 }));
 '''
-_PUBLIC_REGISTRY_CACHE: dict[tuple[str, str], dict[str, frozenset[str]]] = {}
+_PUBLIC_REGISTRY_CACHE: dict[tuple[str, str, int, int, int], dict[str, frozenset[str]]] = {}
 
 
 @dataclass(frozen=True)
@@ -188,7 +188,12 @@ def _public_registry_ids() -> dict[str, frozenset[str]]:
             "is available for Composition's public registry API"
         )
     node_path = str(Path(node).resolve())
-    cache_key = (str(project), node_path)
+    # An in-place package update rewrites the manifest (#1564): key the cache
+    # on its identity so membership is rediscovered without a restart.
+    manifest_stamp = manifest.stat()
+    package_stamp = package.stat()
+    cache_key = (str(project), node_path, manifest_stamp.st_size,
+                 manifest_stamp.st_mtime_ns, package_stamp.st_mtime_ns)
     cached = _PUBLIC_REGISTRY_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -261,7 +266,9 @@ def _import_path(plugin: PluginRecord) -> str:
 
 
 def _element_registry() -> ElementRegistry:
-    return load_default_registry(project_root=TOOLS_DIR)
+    # Default renderer snapshots must notice packs installed after startup
+    # (#1564); callers passing an explicit registry keep their snapshot.
+    return load_default_registry(project_root=TOOLS_DIR, blocking=True)
 
 
 def _plugin_from_element(element: ElementDefinition) -> PluginRecord:
