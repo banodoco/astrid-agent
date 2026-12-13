@@ -25,6 +25,25 @@ def _create_fixture(service, project, document, selection, *, authorize):
     from astrid.sdk.timeline.commit import bundle_from_document, document_from_bundle
     from astrid.sdk.timeline.native_occurrence_create import capture_occurrence_create
 
+    # The commit-time reader check requires a complete output
+    # (resolution, numeric fps, file) on every authored fixture document.
+    document = copy.deepcopy(document)
+
+    def complete_output(payload):
+        output = payload.get('output')
+        if isinstance(output, dict):
+            output.setdefault('resolution', '1920x1080')
+            output.setdefault('file', 'output.mp4')
+            fps = output.get('fps')
+            if isinstance(fps, dict) and fps.get('denominator'):
+                output['fps'] = fps['numerator'] / fps['denominator']
+
+    for revision in document['internal_timeline_revisions']:
+        complete_output(revision['payload'])
+    parent_config = document['parent_revision']['payload'].get('config')
+    if isinstance(parent_config, dict):
+        complete_output(parent_config)
+
     head = service.get_project_timeline(project, 'film')
     parent = service.get_project_parent_composition_revision(
         project, 'film', head['head_revision_id'])
@@ -89,16 +108,19 @@ def _create_fixture(service, project, document, selection, *, authorize):
     before = closure.payload(closure.resolve('shot:chapter-shot'))
     shot = copy.deepcopy(document['shot_revisions'][0]['payload'])
     # The compiler supplies the new shot's managed link; it is not authored state.
-    shot.pop('internal_timeline_revision_id')
+    shot['internal_timeline_revision_id'] = before['internal_timeline_revision_id']
     patch('shot:chapter-shot', before, shot)
     current = document_from_bundle(bundle)
     before = current['parent_revision']['payload']['occurrences'][0]
     occurrence = {**copy.deepcopy(occurrences[0]),
                   'shot_revision_id': before['shot_revision_id']}
     patch('parent', before, occurrence, ('occurrences', 'occurrence_id:occ-a'))
-    submit(calls, 'popup-baseline')
-    result = submit([{'schema_version': 1, 'op': 'occurrence.place-shared', 'version': '1',
-                      'select': OWNER, 'args': {'occurrence_id': 'occ-b', 'on': 10}}], 'popup-sibling')
+    baseline = submit(calls, 'popup-baseline')
+    from astrid.sdk.timeline.native_occurrence_shared import capture_occurrence_place_shared
+
+    bundle = bundle_from_document(baseline['data']['canonical_document'])
+    result = submit([capture_occurrence_place_shared(bundle, OWNER, 'occ-b', on=10)],
+                    'popup-sibling')
     actual = result['data']['canonical_document']
     expected_parent = copy.deepcopy(document['parent_revision']['payload'])
     actual_shot, = actual['shot_revisions']
@@ -195,12 +217,14 @@ def editing(request, tmp_path, monkeypatch, operation, media_owner, source_bytes
         internal = document['internal_timeline_revisions'][0]
         internal['payload'].pop('source_window')
         internal['timeline_id'] = 'film'
-        internal['payload']['output']['fps'] = 24
+        internal['payload']['output'].update(
+            fps=24, resolution='1920x1080', file='output.mp4')
         internal['payload']['registry']['assets']['picture'].update(type=kind)
         if kind == 'video':
             internal['payload']['clips'][0].update({'from': 2, 'to': 6, 'hold': 4, 'speed': 2})
         parent = document['parent_revision']['payload']
-        parent['config']['output']['fps'] = 24
+        parent['config']['output'].update(
+            fps=24, resolution='1920x1080', file='output.mp4')
         if media_owner == 'parent':
             parent['registry']['assets']['picture']['type'] = kind
             for rows in (parent['clips'], parent['config']['clips']):
@@ -265,6 +289,11 @@ def editing(request, tmp_path, monkeypatch, operation, media_owner, source_bytes
         monkeypatch.setattr(RequestCommitPort, 'revision_closure', revision_closure)
         monkeypatch.setattr(RequestCommitPort, 'accept', accept)
         monkeypatch.setattr(RequestCommitPort, 'preview', preview)
+        # Fingerprint inputs recorded during settlement predate the managed
+        # associations the pins carry; re-observe the genuine selections.
+        fingerprint_inputs.clear()
+        for pin in (old, new):
+            service.get_project_verified_media(project, pin, authorize=authorize)
         yield state
     finally:
         if 'state' in locals():
@@ -287,18 +316,43 @@ def operation(request):
     return request.param
 
 
+def _head_bundle(editing):
+    from astrid.sdk.timeline.commit import bundle_from_document
+
+    if editing.closures:
+        return bundle_from_document(editing.closures[-1])
+    head = editing.service.get_project_timeline(editing.project, 'film')
+    commits, _coordinator = editing.service._timeline_commits()
+    document = commits.revision_closure(
+        editing.project, 'film', head['head_revision_id'])
+    return bundle_from_document(document)
+
+
+def _verified_media(editing, *pins):
+    return [editing.service.get_project_verified_media(
+        editing.project, pin, authorize=editing.authorize) for pin in pins]
+
+
 def raw_command(editing):
+    """The operation as a locally captured command, as the provider executes it."""
+    from astrid.sdk.timeline.native_occurrence_media_commands import (
+        capture_occurrence_add_media,
+        capture_occurrence_swap_media,
+    )
+
+    bundle = _head_bundle(editing)
     if editing.operation == 'swap':
-        return {'schema_version': 1, 'op': 'occurrence.swap-media', 'version': '1',
-                'select': TARGET, 'args': {'old_media': editing.old, 'media': editing.new},
-                'intent': {'ownership': 'occurrence'}}
-    return {'schema_version': 1, 'op': 'occurrence.add-media', 'version': '1',
-            'select': OWNER, 'args': {'media': editing.new, 'row': {
-                'id': 'reserved-child', 'clipType': editing.kind, 'track': 'picture',
-                'asset': editing.new['asset'], 'at': .125, 'hold': 4 if editing.kind == 'video' else 1.25,
-                'params': None, 'opaque': [None, False, {}],
-                **({'from': 2, 'to': 6, 'speed': 2} if editing.kind == 'video' else {})}},
-            'intent': {'ownership': 'occurrence'}}
+        return capture_occurrence_swap_media(
+            bundle, TARGET, editing.old, editing.new,
+            verified_media=_verified_media(editing, editing.old, editing.new))
+    row = {
+        'id': 'reserved-child', 'clipType': editing.kind, 'track': 'picture',
+        'asset': editing.new['asset'], 'at': .125, 'hold': 4 if editing.kind == 'video' else 1.25,
+        'params': None, 'opaque': [None, False, {}],
+        **({'from': 2, 'to': 6, 'speed': 2} if editing.kind == 'video' else {})}
+    return capture_occurrence_add_media(
+        bundle, OWNER, row, editing.new,
+        verified_media=_verified_media(editing, editing.new))
 
 
 def body(editing, commands=None, *, dry_run=False):
@@ -455,7 +509,9 @@ def test_source_metadata_is_part_of_the_exact_selection_fingerprint(editing):
                                if source['variant_id'] == pin['variant_id'])
     metadata = editing.service.get_generation(pin['generation_id'])['metadata']
     assert source['generation']['metadata'] == metadata
-    assert fingerprint == pin['catalog_digest'] == digest(source)
+    # The pin catalog digest covers identity and entry only; generation
+    # metadata lives in the legacy whole-record fingerprint observed here.
+    assert fingerprint == digest(source)
     # Corrupt only the source metadata in an observed hash input. The resulting
     # bad request pin must never authorize a different snapshot or any write.
     changed = copy.deepcopy(source)
