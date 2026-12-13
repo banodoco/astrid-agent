@@ -816,8 +816,11 @@ def _registered_host_status(state: Mapping[str, Any]) -> str:
     if pid <= 1 or not birth:
         return "reused"
     if sys.platform.startswith("linux"):
-        from astrid.core.execution.process_group import linux_birth_scope
-        if linux_birth_scope(birth) is None:
+        from astrid.core.execution.process_group import adopt_release17_linux_birth
+        outcome, birth = adopt_release17_linux_birth(pid, birth)
+        if outcome == "ended":
+            return "gone"  # registered under another boot
+        if birth is None:
             raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only; retirement blocked")
     if sys.platform == "win32":
         # Windows has no POSIX process-group census. Runtime binds identity to
@@ -1080,8 +1083,11 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
     if pgid <= 1 or pgid == platform.process_group(os.getpid()):
         raise PackHostBootstrapError("refusing to signal an unsafe process group")
     if sys.platform.startswith("linux"):
-        from astrid.core.execution.process_group import linux_birth_scope
-        if linux_birth_scope(leader_birth) is None:
+        from astrid.core.execution.process_group import adopt_release17_linux_birth
+        outcome, leader_birth = adopt_release17_linux_birth(pgid, leader_birth)
+        if outcome == "ended":
+            return False  # registered under another boot: nothing to stop
+        if leader_birth is None:
             raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only")
     grace = _GROUP_GRACE_SECONDS if grace is None else grace
     forced = False
@@ -1208,8 +1214,11 @@ def _terminate_old_host(state: Mapping[str, Any], *, foreground: bool = False,
                         attach_reason: str | None = None) -> bool:
     """Stop the registered host group and return whether shutdown sent SIGKILL."""
     if sys.platform.startswith("linux"):
-        from astrid.core.execution.process_group import linux_birth_scope
-        if linux_birth_scope(state.get("process_birth_id")) is None:
+        from astrid.core.execution.process_group import adopt_release17_linux_birth
+        outcome, _ = adopt_release17_linux_birth(state.get("pid"), state.get("process_birth_id"))
+        if outcome == "ended":
+            return False  # registered under another boot: never signalled
+        if outcome != "scoped":
             raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only; retirement blocked")
     status = _registered_host_status(state) if status is None else status
     if status == "foreign":

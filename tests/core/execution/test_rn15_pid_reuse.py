@@ -250,10 +250,26 @@ def test_legacy_group_journal_never_authorizes_signal(monkeypatch, legacy):
     from astrid.core.execution import platform_helpers
 
     monkeypatch.setattr(groups.sys, "platform", "linux")
+    # The observer is in boot "boot"; the journalled leader 1234 is not
+    # observable there, so no Release 14-17 adoption can apply.
+    me = {"pid": os.getpid(), "uid": 1000, "birth_id": "proc-start-ticks:1;boot:boot;pidns:7"}
+    monkeypatch.setattr(groups.platform, "process_identity", lambda pid: dict(me) if pid == me["pid"] else None)
     monkeypatch.setattr(groups.platform, "signal_process", lambda *_a: pytest.fail("legacy journal signalled"))
     monkeypatch.setattr(groups, "_process_snapshot", lambda: pytest.fail("legacy journal reached census"))
     with pytest.raises(OSError, match="legacy or unscoped"):
         platform_helpers._signal_linux_observed_group(1234, 15, legacy)
+
+
+def test_release17_group_journal_from_an_ended_boot_never_signals_or_observes(monkeypatch):
+    from astrid.core.execution import platform_helpers
+
+    monkeypatch.setattr(groups.sys, "platform", "linux")
+    me = {"pid": os.getpid(), "uid": 1000, "birth_id": "proc-start-ticks:1;boot:boot;pidns:7"}
+    monkeypatch.setattr(groups.platform, "process_identity",
+                        lambda pid: dict(me) if pid == me["pid"] else pytest.fail("observed an ended boot's PID"))
+    monkeypatch.setattr(groups.platform, "signal_process", lambda *_a: pytest.fail("legacy journal signalled"))
+    monkeypatch.setattr(groups, "_process_snapshot", lambda: pytest.fail("legacy journal reached census"))
+    assert platform_helpers._signal_linux_observed_group(1234, 15, "earlier-boot:77") is None
 
 
 @pytest.mark.parametrize("fault", ["old-live", "old-clock-missing", "new-clock-missing",

@@ -159,6 +159,37 @@ def linux_birth_scope(birth: Any) -> tuple[str, str, str] | None:
     return match.groups() if match is not None else None
 
 
+def adopt_release17_linux_birth(pid: Any, birth: Any) -> tuple[str, str | None]:
+    """Bounded upgrade rule for a Release 14-17 ``<boot_id>:<start_ticks>`` journal.
+
+    Returns ``("scoped", birth)`` for a complete birth, unchanged, or for an
+    adopted one; ``("ended", None)`` when the record names another boot, whose
+    processes cannot exist now; and ``("diagnostic", None)`` otherwise. A same
+    boot record is adopted only from a live process with the recorded start
+    ticks, in the observer's PID namespace, owned by the observer's UID. The
+    record lacks namespace and owner, so absence or a mismatch proves nothing.
+    """
+    if linux_birth_scope(birth) is not None:
+        return "scoped", birth
+    legacy = re.fullmatch(r"([^\s:;]+):([0-9]+)", birth) if isinstance(birth, str) else None
+    if legacy is None or type(pid) is not int or pid <= 1:
+        return "diagnostic", None
+    try:
+        observer = scoped_linux_identity(os.getpid())
+        if observer is None:
+            return "diagnostic", None
+        _, boot, pidns = linux_birth_scope(observer["birth_id"])
+        if legacy.group(1) != boot:
+            return "ended", None
+        identity = scoped_linux_identity(pid)
+    except OSError:
+        return "diagnostic", None
+    if (identity is None or linux_birth_scope(identity["birth_id"]) != (legacy.group(2), boot, pidns)
+            or type(identity.get("uid")) is not int or identity["uid"] != observer.get("uid")):
+        return "diagnostic", None
+    return "scoped", identity["birth_id"]
+
+
 def scoped_linux_identity(pid: int) -> Mapping[str, Any] | None:
     """Runtime observation with the complete scope required by Agent custody."""
     try:

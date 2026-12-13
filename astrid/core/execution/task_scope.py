@@ -152,6 +152,11 @@ def reap_orphans(path: Path | str) -> list[str]:
     for entry in entries if isinstance(entries, list) else []:
         try:
             pid, pgid, start = int(entry["pid"]), int(entry["pgid"]), entry.get("start")
+            if sys.platform.startswith("linux"):
+                outcome, adopted = pg.adopt_release17_linux_birth(pid, start)
+                if outcome == "ended":
+                    continue  # recorded under another boot: the group cannot exist now
+                start = adopted or start  # an unadopted record still cannot authorize a signal
             census = pg._process_snapshot()
             if not census:
                 remaining.append(entry)

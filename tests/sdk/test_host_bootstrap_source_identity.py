@@ -1228,6 +1228,11 @@ def test_execution_profile_defaults_to_installed_for_wheel_and_installer(monkeyp
 @pytest.mark.parametrize("legacy", ["123", "boot:123", "proc-start-ticks:123;boot:boot"])
 def test_linux_legacy_host_journal_blocks_retirement(monkeypatch, legacy):
     monkeypatch.setattr(host_bootstrap.sys, "platform", "linux")
+    # The observer is in boot "boot"; registered PID 12345 is not observable
+    # there, so no Release 14-17 adoption can apply.
+    me = {"pid": os.getpid(), "uid": 1000, "birth_id": "proc-start-ticks:1;boot:boot;pidns:7"}
+    monkeypatch.setattr(host_bootstrap.platform, "process_identity",
+                        lambda pid: dict(me) if pid == me["pid"] else None)
     monkeypatch.setattr(host_bootstrap, "_stop_group", lambda *_a, **_k: pytest.fail("legacy host signalled"))
     state = {"pid": 12345, "process_birth_id": legacy}
     with pytest.raises(host_bootstrap.PackHostBootstrapError, match="diagnostic only"):
