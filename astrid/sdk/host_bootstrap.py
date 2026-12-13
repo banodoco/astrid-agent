@@ -567,10 +567,55 @@ def _provision_render_runtime_env(
             child_env[ASTRID_NODE_EXECUTABLE] = str(Path(node).resolve())
 
 
-# Retained Popen handles of *parked* hosts (the activation flow, which launches and
-# verifies a host inside one process).  The ordinary pack host is never gated on
-# who launched it: it is identified by its registration (generic-host.json).
+# Retained Popen handles of hosts this process launched: the activation flow's
+# parked hosts and the ordinary POSIX pack host.  A handle is authority only in
+# the launching process; the registration (generic-host.json) never grants it.
 _RETAINED_HOSTS: dict[tuple[int, str], Any] = {}
+
+
+def _matching_retained_host(pid: Any, birth: Any, support_root: Any = None) -> Any | None:
+    """The retained launch handle matching *pid* and *birth*, if this process holds it.
+
+    A numeric pid or a marker is never authority.  The handle must have been
+    retained by this process at launch, and when a support root is given it must
+    be the root the handle was launched for, so a registration copied from
+    another root cannot borrow it.
+    """
+    try:
+        key = (int(pid), str(birth or ""))
+    except (TypeError, ValueError):
+        return None
+    process = _RETAINED_HOSTS.get(key)
+    if process is None:
+        return None
+    root = getattr(process, "_astrid_host_support_root", None)
+    if support_root is not None and root is not None:
+        try:
+            same = (os.path.normcase(os.path.abspath(str(root)))
+                    == os.path.normcase(os.path.abspath(str(support_root))))
+        except (OSError, ValueError):
+            return None
+        if not same:
+            return None
+    return process
+
+
+def _retained_census_complete(pid: Any, birth: Any, snapshot: Any) -> bool:
+    """Whether a matching retained launch's scoped census covers *pid*'s tree.
+
+    Only the narrower retained-tree rule is accepted here.  Without a matching
+    retained handle the caller keeps requiring a complete system-wide census.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    retained = _matching_retained_host(pid, birth)
+    if retained is None:
+        return False
+    row = snapshot.get(int(pid)) if hasattr(snapshot, "get") else None
+    if row is not None and str(row.birth) != str(birth):
+        return False  # The pid now names another incarnation.
+    from astrid.core.execution.process_group import _tree_census_complete
+    return _tree_census_complete(retained, snapshot)
 
 _HOST_MODULE = "astrid.core.execution.generic_host"
 _IDLE_CHECKS = 3
@@ -587,7 +632,9 @@ def _descendant_snapshot(pid: int) -> dict[int, tuple[str, int]]:
     if sys.platform.startswith("linux"):
         from astrid.core.execution.process_group import _census_complete
         if not _census_complete(snapshot):
-            raise PackHostBootstrapError("host descendant census incomplete")
+            info = snapshot.get(pid)
+            if not _retained_census_complete(pid, str(info.birth) if info is not None else None, snapshot):
+                raise PackHostBootstrapError("host descendant census incomplete")
     descendants: dict[int, tuple[str, int]] = {}
     frontier = [pid]
     while frontier:
@@ -697,7 +744,9 @@ def _registered_host_status(state: Mapping[str, Any]) -> str:
         info = snapshot.get(pid)
         if sys.platform.startswith("linux") and info is None:
             from astrid.core.execution.process_group import _census_complete
-            if not _census_complete(snapshot) and getattr(snapshot, "exited", {}).get(pid) != birth:
+            if (not _census_complete(snapshot)
+                    and getattr(snapshot, "exited", {}).get(pid) != birth
+                    and not _retained_census_complete(pid, birth, snapshot)):
                 raise PackHostBootstrapError("host absence unproved by incomplete census")
     except CleanupUncertainError as exc:
         raise PackHostBootstrapError("process census unavailable; field=registered_host") from exc
@@ -853,7 +902,7 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None) -> list[int]
         from astrid.core.execution.process_group import _census_complete, linux_birth_scope
         if leader_birth is not None and linux_birth_scope(leader_birth) is None:
             raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only")
-        if not _census_complete(census):
+        if not _census_complete(census) and not _retained_census_complete(pgid, leader_birth, census):
             raise PackHostBootstrapError("process group census incomplete")
     leader = census.get(pgid)
     observed_leader_birth = (str(leader.birth) if leader is not None else
@@ -913,7 +962,8 @@ def _is_native_custody_refusal(error: BaseException) -> bool:
     return bool(refusals) and isinstance(error, tuple(refusals))
 
 
-def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | None = None) -> bool:
+def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | None = None,
+                support_root: str | None = None) -> bool:
     """TERM, wait, KILL the anchored group; return whether SIGKILL was sent.
 
     The leader started its own session, so the group id equals the registered pid.
@@ -933,6 +983,17 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
         from astrid.core.execution.process_group import linux_birth_scope
         if linux_birth_scope(leader_birth) is None:
             raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only")
+    if (sys.platform == "darwin" and leader_birth
+            and _darwin_group_leader_gone(pgid, leader_birth)):
+        # A retained handle does not create the missing original waiter.
+        raise PackHostBootstrapError(_DARWIN_ORPHAN_REFUSAL)
+    retained = _matching_retained_host(pgid, leader_birth, support_root)
+    if retained is not None:
+        try:
+            terminate_group(retained, grace_seconds=_GROUP_GRACE_SECONDS if grace is None else grace)
+        except CleanupUncertainError as exc:
+            raise PackHostBootstrapError("registered host cleanup is unproved; retirement blocked") from exc
+        return False
     grace = _GROUP_GRACE_SECONDS if grace is None else grace
     forced = False
     for sig, wait in ((platform.TERM, grace), (platform.KILL, 3.0)):
@@ -1076,6 +1137,20 @@ def _terminate_old_host(state: Mapping[str, Any], *, foreground: bool = False,
     status = _registered_host_status(state) if status is None else status
     if status == "foreign":
         raise PackHostBootstrapError("registered pid is not this Astrid pack host; not signalled")
+    retained = (None if status == "reused" else
+                _matching_retained_host(state.get("pid"), state.get("process_birth_id"),
+                                        state.get("support_root")))
+    if retained is not None:
+        # Only this process's retained launch handle is authority.  The
+        # registration and its numeric pid are not; a copied marker cannot
+        # borrow a handle launched for another support root.
+        try:
+            terminate_group(retained)
+        except CleanupUncertainError as exc:
+            raise PackHostBootstrapError(
+                "registered host cleanup is unproved; retirement blocked"
+            ) from exc
+        return False
     if sys.platform == "win32":
         # Windows tree termination is authorized by a retained Job handle, not
         # the numeric process ID. Only the process that launched the host can
@@ -1123,7 +1198,8 @@ def _terminate_old_host(state: Mapping[str, Any], *, foreground: bool = False,
             "registered Windows host has no retained Job custody; retirement blocked" + f" ({detail})"
         )
     if status != "reused":
-        return _stop_group(int(state["pid"]), leader_birth=str(state.get("process_birth_id") or "") or None)
+        return _stop_group(int(state["pid"]), leader_birth=str(state.get("process_birth_id") or "") or None,
+                           support_root=str(state.get("support_root") or "") or None)
     return False
 
 
@@ -1596,6 +1672,7 @@ class _ParkedPackHostPreparer:
         finally:
             child.close()
         setattr(process, "_astrid_host_launch_argv", tuple(argv))
+        process._astrid_host_support_root = str(reference.support_root)
         state = {
             "launch_argv_sha256": launch_digest,
             "pid": process.pid, "process_birth_id": _host_birth_identity(process.pid),
@@ -2589,7 +2666,10 @@ def ensure_pack_host(
                     raise primary from cleanup
                 raise
             process_state["process_image"] = image
-            _RETAINED_HOSTS[(process.pid, process_state["process_birth_id"])] = process
+        # Retain the POSIX launch handle too: a later retirement in this same
+        # process can then settle the host's tree through its retained custody.
+        process._astrid_host_support_root = str(runtime_support)
+        _RETAINED_HOSTS[(process.pid, process_state["process_birth_id"])] = process
         # Register at once: if this CLI dies before the host is ready, the next
         # Astrid process finds the registration and retires the orphan.
         _write_object(state_path, process_state)

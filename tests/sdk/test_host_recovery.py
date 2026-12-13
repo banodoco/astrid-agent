@@ -15,7 +15,7 @@ import pytest
 
 from astrid.core.product_resources import product_resource
 from astrid.core._shared.boot_manifest import load_boot_manifest_hash
-from astrid.core.execution import generic_host
+from astrid.core.execution import generic_host, process_group
 from astrid.core.execution.generic_host import (
     source_checkout_closure_digest,
     source_checkout_digest,
@@ -1431,3 +1431,383 @@ def test_no_supervisor_and_no_registration_keeps_the_launch_path(harness, monkey
 
     assert result["host_status"] == "ready"
     assert len(h.launches) == 1
+
+
+# --- 38-L10: real owned launches with retained handles -----------------------
+#
+# The ``harness`` above fakes the launch (FAKE_PID, hand-written markers).  The
+# ``owned_harness`` below keeps the real product launch: ``popen_owned_group``
+# starts a small stub host in its own session, the stub publishes its own ready
+# record, busy counts and environment, and the product retains the real handle.
+# No test below calls ``register()`` or writes a marker by hand.
+
+OWNED_STUB = r"""
+import json, os, sys, time
+from pathlib import Path
+
+sys.path.insert(0, os.environ["ASTRID_STUB_REPO"])
+from astrid.core.execution.process_group import process_birth_identity
+
+BUSY_NAME = "generic-host.busy.json"
+
+
+def arg(name):
+    return sys.argv[sys.argv.index(name) + 1]
+
+
+def busy(support, delta):
+    path = support / BUSY_NAME
+    prior = 0
+    try:
+        prior = json.loads(path.read_text(encoding="utf-8")).get("active", 0)
+    except (OSError, ValueError):
+        pass
+    record = {"pid": os.getpid(), "active": max(0, prior + delta)}
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(record), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+support = Path(arg("--support-root"))
+ready = Path(arg("--ready-file"))
+pid = os.getpid()
+birth = process_birth_identity(pid)
+record = {
+    "status": "ready",
+    "pid": pid,
+    "process_birth_id": birth,
+    "python_executable": arg("--stub-python-executable"),
+    "endpoint": arg("--runtime-endpoint"),
+    "executor_id": arg("--executor-id"),
+    "ready_file": arg("--ready-file"),
+    "credential_file": arg("--credential-file"),
+    "support_root": arg("--support-root"),
+    "source_checkout": arg("--source-checkout"),
+    "source_checkout_digest": arg("--source-checkout-digest"),
+    "source_closure_digest": arg("--source-closure-digest"),
+    "source_inventory_identity": arg("--source-inventory-identity"),
+    "boot_manifest_path": arg("--boot-manifest-path"),
+    "boot_manifest_hash": arg("--boot-manifest-hash"),
+    "runtime_instance_id": arg("--runtime-instance-id"),
+    "runtime_epoch": arg("--stub-runtime-epoch"),
+    "schema_digest": arg("--stub-schema-digest"),
+    "source_epoch": arg("--stub-source-epoch"),
+    "registration": json.loads(arg("--stub-registration")),
+    "ready_capabilities": [],
+}
+temporary = ready.with_name(ready.name + ".tmp")
+temporary.write_text(json.dumps(record), encoding="utf-8")
+os.chmod(temporary, 0o600)
+os.replace(temporary, ready)
+env_path = support / "stub-env.json"
+env_path.write_text(json.dumps(dict(os.environ)), encoding="utf-8")
+for line in sys.stdin:
+    line = line.strip()
+    if line == "env":
+        env_path.write_text(json.dumps(dict(os.environ)), encoding="utf-8")
+    elif line.startswith("busy "):
+        busy(support, int(line.split()[1]))
+    elif line.startswith("child"):
+        import subprocess
+        child = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(300)"])
+        (support / "stub-child.pid").write_text(str(child.pid), encoding="utf-8")
+    elif line == "exit":
+        break
+while True:
+    time.sleep(60)
+"""
+
+
+class OwnedHarness(Harness):
+    """A Harness whose pack-host launches are real, owned and retained.
+
+    ``launches`` holds the real Popen handles in launch order.  The product
+    retains the same handles, so a later retirement in this process can settle
+    the host's tree through its retained custody.
+    """
+
+    def __init__(self, tmp_path: Path, monkeypatch) -> None:
+        super().__init__(tmp_path, monkeypatch)
+        self.launches: list[subprocess.Popen] = []
+        self.launch_records: list[dict] = []
+        self.handles: list[subprocess.Popen] = []
+
+    def _popen(self, argv, **kwargs):
+        stub_argv = [
+            argv[0], "-X", "utf8", "-c", OWNED_STUB, "-m", "astrid.core.execution.generic_host",
+            *argv[argv.index("-m") + 2:],
+            "--stub-python-executable", argv[0],
+            "--stub-runtime-epoch", str(self.value["runtime_epoch"]),
+            "--stub-schema-digest", str(self.value["schema_digest"]),
+            "--stub-source-epoch", "source-epoch-1",
+            "--stub-registration", json.dumps({
+                "source_epoch": "source-epoch-1",
+                "source_digest": "source-digest-1",
+                "dependency_digest": "dependency-digest-1",
+            }),
+        ]
+        env = dict(kwargs["env"])
+        env["ASTRID_STUB_REPO"] = str(Path(__file__).resolve().parents[2])
+        self.launch_records.append({"argv": list(argv), "env": env})
+        process = process_group.popen_owned_group(
+            stub_argv, **{**kwargs, "env": env, "stdin": subprocess.PIPE})
+        self.launches.append(process)
+        self.handles.append(process)
+        self.procs.append(process)
+        return process
+
+    def command(self, process: subprocess.Popen, line: str) -> None:
+        process.stdin.write((line + "\n").encode("utf-8"))
+        process.stdin.flush()
+
+    def set_busy(self, process: subprocess.Popen, delta: int) -> None:
+        self.command(process, f"busy {delta:+d}")
+        time.sleep(0.05)
+
+    def child(self, process: subprocess.Popen) -> int:
+        """Start one same-group helper and wait until custody has admitted it."""
+        self.command(process, "child")
+        path = self.support / "stub-child.pid"
+        deadline = time.monotonic() + 10
+        while not path.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert path.exists(), "the stub host did not publish its child"
+        pid = int(path.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 10
+        while pid not in getattr(process, "_astrid_tree_members", {}) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert pid in getattr(process, "_astrid_tree_members", {}), "custody did not admit the child"
+        return pid
+
+    def env_dump(self) -> dict:
+        return json.loads((self.support / "stub-env.json").read_text(encoding="utf-8"))
+
+    def cleanup_owned(self) -> None:
+        for process in self.handles:
+            try:
+                if process.stdin is not None:
+                    process.stdin.close()
+            except OSError:
+                pass
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            try:
+                process.wait(timeout=5)
+            except Exception:
+                pass
+        for key, process in list(host_bootstrap._RETAINED_HOSTS.items()):
+            if getattr(process, "_astrid_host_support_root", None) == str(self.support):
+                host_bootstrap._RETAINED_HOSTS.pop(key, None)
+
+
+@pytest.fixture
+def owned_harness(tmp_path, monkeypatch):
+    h = OwnedHarness(tmp_path, monkeypatch)
+    try:
+        h.ensure()
+        h.first = h.handles[0]
+        h.launches.clear()
+        yield h
+    finally:
+        h.cleanup_owned()
+
+
+def _stale_owned_source(harness) -> None:
+    (harness.source / "astrid" / "core" / "execution" / "generic_host.py").write_text(
+        "# source changed to require a host replacement\n", encoding="utf-8")
+
+
+def test_owned_dead_leader_with_surviving_member_is_killed_then_dropped(owned_harness):
+    harness = owned_harness
+    proc = harness.first
+    member = harness.child(proc)
+    proc.send_signal(signal.SIGKILL)
+    proc.wait()
+    assert not _gone(member, 0.2), "the orphan must be alive before recovery"
+    harness.ensure()
+    assert _gone(member), "orphan in the dead host's group must be killed"
+    assert len(harness.launches) == 1 and harness.marker()["pid"] == harness.launches[-1].pid
+
+
+def test_owned_live_host_with_stale_source_is_retired_by_registration_when_idle(owned_harness):
+    harness = owned_harness
+    proc = harness.first
+    _stale_owned_source(harness)
+    harness.ensure()
+    assert proc.wait(timeout=10) is not None
+    assert len(harness.launches) == 1 and harness.marker()["pid"] == harness.launches[-1].pid
+
+
+def test_owned_spawn_env_excludes_job_lease(owned_harness, monkeypatch):
+    harness = owned_harness
+    monkeypatch.setenv("OTTO_HEAVY_LEASE", "lease-123")
+    monkeypatch.setenv("KEEP_ME", "1")
+    _stale_owned_source(harness)
+    harness.ensure()
+    env = harness.env_dump()
+    assert "OTTO_HEAVY_LEASE" not in env and env["KEEP_ME"] == "1"
+
+
+def test_owned_host_helper_in_its_own_group_is_not_work(owned_harness):
+    harness = owned_harness
+    proc = harness.first
+    harness.child(proc)
+    (harness.support / "generic-host.busy.json").unlink(missing_ok=True)
+    _stale_owned_source(harness)
+    harness.ensure()
+    assert proc.wait(timeout=10) is not None and len(harness.launches) == 1
+
+
+def test_owned_published_busy_record_decides(owned_harness):
+    harness = owned_harness
+    proc = harness.first
+    _stale_owned_source(harness)
+    harness.set_busy(proc, +1)
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="busy"):
+        harness.ensure()
+    assert proc.poll() is None
+    harness.set_busy(proc, -1)
+    harness.ensure()
+    assert proc.wait(timeout=10) is not None and len(harness.launches) == 1
+
+
+def test_owned_runtime_shutdown_retires_the_registered_host_synchronously(owned_harness):
+    from astrid.services import prepare_pack_host_shutdown
+
+    harness = owned_harness
+    process = harness.first
+    state = harness.marker()
+    stop = prepare_pack_host_shutdown(support_root=harness.support, source_checkout=harness.source,
+                                     runtime_instance_id=state["runtime_instance_id"])
+    stop()
+    assert process.poll() is not None
+    assert not (harness.support / "generic-host.json").exists()
+    assert not (harness.support / "generic-host.ready.json").exists()
+
+
+@pytest.mark.posix_native  # POSIX-only process-group API
+def test_owned_stop_group_signals_anchored_group_and_refuses_a_reused_leader(owned_process_groups, tmp_path):
+    from astrid.core.execution.process_group import process_birth_identity
+
+    code = ("import subprocess,sys,time;"
+            "subprocess.Popen([sys.executable,'-c','import time;time.sleep(300)']);time.sleep(300)")
+    proc = process_group.popen_owned_group(
+        [sys.executable, "-c", code], stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, detached=True, close_fds=True)
+    owned_process_groups.record(proc)
+    birth = process_birth_identity(proc.pid)
+    host_bootstrap._RETAINED_HOSTS[(proc.pid, birth)] = proc
+    proc._astrid_host_support_root = str(tmp_path)
+    # A wrong birth must still carry the complete Linux scope, or the refusal
+    # names the unscoped journal instead of the reused leader.
+    start_ticks, _, birth_scope = birth.partition(";")
+    wrong_birth = f"proc-start-ticks:{int(start_ticks.split(':')[1]) + 1};{birth_scope}"
+    try:
+        deadline = time.monotonic() + 15
+        while (len(host_bootstrap._group_survivors(proc.pid, leader_birth=birth)) < 2
+               and time.monotonic() < deadline):
+            time.sleep(0.05)
+        assert birth and len(host_bootstrap._group_survivors(proc.pid, leader_birth=birth)) == 2
+        with pytest.raises(host_bootstrap.PackHostBootstrapError, match="reused"):
+            host_bootstrap._stop_group(proc.pid, leader_birth=wrong_birth)
+        assert proc.poll() is None
+        host_bootstrap._stop_group(proc.pid, grace=2.0, leader_birth=birth)
+        proc.wait(timeout=10)
+        assert not host_bootstrap._group_survivors(proc.pid, leader_birth=birth)
+    finally:
+        host_bootstrap._RETAINED_HOSTS.pop((proc.pid, birth), None)
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+# The launcher runs in a child process so that its retained handle dies with it;
+# the host must keep running because the launch is detached.
+OWNED_LAUNCHER = r"""
+import json, sys
+from pathlib import Path
+import pytest
+sys.path.insert(0, sys.argv[1])
+from tests.sdk.test_host_recovery import OwnedHarness
+
+root = Path(sys.argv[2])
+monkeypatch = pytest.MonkeyPatch()
+harness = OwnedHarness(root, monkeypatch)
+harness.ensure()
+print(json.dumps({"pid": harness.launches[-1].pid,
+                  "birth": harness.marker()["process_birth_id"],
+                  "support": str(harness.support)}))
+monkeypatch.undo()
+"""
+
+
+def _launch_detached_host(tmp_path: Path) -> dict:
+    root = tmp_path / "launcher"
+    root.mkdir()
+    result = subprocess.run(
+        [sys.executable, "-c", OWNED_LAUNCHER, str(Path(__file__).resolve().parents[2]), str(root)],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+def test_launcher_exit_leaves_host_running(tmp_path):
+    launched = _launch_detached_host(tmp_path)
+    support = Path(launched["support"])
+    try:
+        marker = json.loads((support / "generic-host.json").read_text(encoding="utf-8"))
+        ready = json.loads((support / "generic-host.ready.json").read_text(encoding="utf-8"))
+        assert marker["pid"] == launched["pid"]
+        assert marker["process_birth_id"] == launched["birth"]
+        assert ready["pid"] == launched["pid"] and ready["process_birth_id"] == launched["birth"]
+        assert host_bootstrap._host_pid_alive(launched["pid"])
+    finally:
+        if host_bootstrap._host_pid_alive(launched["pid"]):
+            try:
+                os.killpg(launched["pid"], signal.SIGKILL)
+            except OSError:
+                pass
+        assert _gone(launched["pid"], 10)
+
+
+@pytest.mark.darwin_native
+def test_later_ordinary_down_from_separate_process(tmp_path):
+    """A later process holds no retained handle; without the L12 request channel down must refuse.
+
+    The success branch (host exit plus fresh, complete, independent coverage)
+    is not implemented: it needs the 38-L11/L12 internal request channel.
+    """
+    launched = _launch_detached_host(tmp_path)
+    support = Path(launched["support"])
+    state = json.loads((support / "generic-host.json").read_text(encoding="utf-8"))
+    code = f"""
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
+from astrid.services import prepare_pack_host_shutdown
+stop = prepare_pack_host_shutdown(
+    support_root=Path({str(support)!r}),
+    source_checkout=Path({state["source_checkout"]!r}),
+    runtime_instance_id={state["runtime_instance_id"]!r})
+try:
+    stop()
+except Exception as error:
+    print(type(error).__name__)
+    raise
+print("SUCCESS")
+"""
+    try:
+        result = subprocess.run([sys.executable, "-c", code], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=60)
+        assert "SUCCESS" not in result.stdout, "a later process signalled a launcher-exited host"
+        assert "PackHostBootstrapError" in result.stdout
+    finally:
+        if host_bootstrap._host_pid_alive(launched["pid"]):
+            try:
+                os.killpg(launched["pid"], signal.SIGKILL)
+            except OSError:
+                pass
+        assert _gone(launched["pid"], 10)
