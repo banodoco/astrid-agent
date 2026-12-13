@@ -537,7 +537,18 @@ class _LookupMixin:
             start = _row_start(row) / 1000.0
             if start - 1e-6 <= t < start + _num(row.get("duration_ms")) / 1000.0 - 1e-6:
                 return sid
-        raise TimelineEditError(f"{t:.3f} s is outside every shot (the timeline is {self.duration:.3f} s)")
+        message = f"{t:.3f} s is outside every shot (the timeline is {self.duration:.3f} s)"
+        has_parent_clips = False
+        if self._shot_ids():
+            try:
+                has_parent_clips = bool(self._parent_clips())
+            except TimelineEditError:
+                has_parent_clips = False
+        if not self._shot_ids() or has_parent_clips:
+            message += ("; use the parent-level route instead: t.add(...) inside "
+                        "Timeline.commit(fn) adds a clip outside shots, and several rows "
+                        "can be batched in one tl.commit(fn)")
+        raise TimelineEditError(message)
 
     def _cut_at(self, t: float) -> int | str:
         for cut in self.cuts:
