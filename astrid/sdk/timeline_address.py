@@ -279,6 +279,10 @@ def _nothing(tl: Any, raw: str) -> str:
 _SCHEMA_LOCK = Lock()
 _SCHEMAS: dict[str, Any] = {}
 _SCHEMA_BINDINGS: dict[str, tuple[str, Path, Path, tuple[int, int, int, int], tuple[int, int, int, int]]] = {}
+# Installed-packs stamp for entries resolved through a clip-type alias, keyed by the alias name.
+# An exact element installed later must shadow the cached alias, so these entries are only
+# current while the stamp is unchanged; exact entries need no stamp and keep the fast path.
+_SCHEMA_ALIAS_FINGERPRINTS: dict[str, Any] = {}
 # Preserve just the last selected pack id so repeated writes can still classify a now
 # malformed provider after the schema and registry corpus have both been invalidated.
 _SCHEMA_PROVIDER_HINTS: dict[str, str] = {}
@@ -289,6 +293,7 @@ def clear_schema_cache() -> None:
     with _SCHEMA_LOCK:
         _SCHEMAS.clear()
         _SCHEMA_BINDINGS.clear()
+        _SCHEMA_ALIAS_FINGERPRINTS.clear()
 
 
 def _file_identity(path: Path) -> tuple[int, int, int, int] | None:
@@ -324,6 +329,21 @@ def _cached_schema_is_current(binding: tuple) -> bool:
                      if (element_root / name).is_file()), element_root / "element.yaml")
     return (_file_identity(pack_manifest) == pack_identity
             and _file_identity(manifest) == element_identity)
+
+
+def _installed_packs_fingerprint() -> Any:
+    """The registry's own cheap stamp of the installed packs: its roots and their mtimes.
+
+    No discovery runs; a changed stamp (a pack installed or removed) is what invalidates a
+    warm alias-resolved schema so alias resolution runs again and an exact element can win.
+    """
+    try:
+        from astrid.core.element import registry as registry_module
+
+        roots = registry_module._pack_roots(registry_module.REPO_ROOT, ())
+        return roots, registry_module._root_state(roots)
+    except Exception:  # noqa: BLE001 - an unreadable stamp never matches; re-resolution reports why
+        return None
 
 # A media clip (footage or audio file) is not an element: it has no element manifest, and the only
 # params it carries are its audio fades (``MEDIA_PARAMS``).
@@ -482,17 +502,22 @@ def _element_schema_once(element: str) -> dict[str, Any] | None:
     with _SCHEMA_LOCK:
         cached = _SCHEMAS.get(element)
         binding = _SCHEMA_BINDINGS.get(element)
+        alias_fingerprint = _SCHEMA_ALIAS_FINGERPRINTS.get(element)
         provider_hint = (binding or (None,))[0] or _SCHEMA_PROVIDER_HINTS.get(element)
     if cached is not None:
         # Private callers may seed a core-only schema without a binding.
         if binding is None or _cached_schema_is_current(binding):
-            return cached
-        # The selected provider changed on disk. Rediscover its replacement.
+            # An alias-resolved entry stays current only while the installed packs do:
+            # a newly installed exact element must shadow the cached alias.
+            if alias_fingerprint is None or _installed_packs_fingerprint() == alias_fingerprint:
+                return cached
+        # The selected provider or the installed packs changed on disk. Rediscover.
         from astrid.core.element.registry import clear_default_registry_cache
 
         clear_default_registry_cache()
     if element == MEDIA_CLIP_TYPE:
         return {}
+    fingerprint = _installed_packs_fingerprint()
     from astrid.core.element.registry import lookup_default_registry
     from astrid.core.element.schema import ELEMENT_MANIFEST_NAMES
 
@@ -536,6 +561,10 @@ def _element_schema_once(element: str) -> dict[str, Any] | None:
         if binding is not None:
             _SCHEMAS[element] = found
             _SCHEMA_BINDINGS[element] = binding
+            if definition.id != element and fingerprint is not None:
+                _SCHEMA_ALIAS_FINGERPRINTS[element] = fingerprint
+            else:
+                _SCHEMA_ALIAS_FINGERPRINTS.pop(element, None)
     return found
 
 

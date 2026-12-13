@@ -122,6 +122,65 @@ class ElementRegistryTest(unittest.TestCase):
 
         self.assertEqual(alias_schema["properties"], {"from_alias": {"type": "boolean"}})
 
+    def test_warm_cached_alias_yields_to_a_newly_installed_exact_element(self) -> None:
+        """A newly installed exact element shadows a warm cached alias; no install, no rescan."""
+        from unittest import mock
+
+        from astrid.core.element import catalog
+        from astrid.core.element import registry as registry_module
+        from astrid.core.element.registry import clear_default_registry_cache
+        from astrid.sdk import timeline_address
+
+        with tempfile.TemporaryDirectory() as tmp:
+            packs = Path(tmp) / "packs"
+            alias_id = "warm-alias-provider"
+            exact_id = "warm-shared-clip-name"
+            first = write_pack_element(
+                packs / "first", "effects", alias_id, pack_id="first", label="Alias",
+            )
+            (first / "element.yaml").write_text(json.dumps({
+                "id": alias_id, "kind": "effect", "pack_id": "first",
+                "metadata": {"label": "Alias", "clipTypeAliases": [exact_id]},
+                "schema": {"type": "object", "properties": {"from_alias": {"type": "boolean"}}},
+                "defaults": {"from_alias": True},
+            }), encoding="utf-8")
+            finalize_v3_pack(packs / "first", [("effects", alias_id)])
+            for store in (timeline_address._SCHEMAS, timeline_address._SCHEMA_BINDINGS,
+                          timeline_address._SCHEMA_PROVIDER_HINTS):
+                store.pop(exact_id, None)
+            getattr(timeline_address, "_SCHEMA_ALIAS_FINGERPRINTS", {}).pop(exact_id, None)
+            with mock.patch.dict("os.environ", {"ASTRID_PACKS_PATH": str(packs)}):
+                clear_default_registry_cache()
+                try:
+                    alias_schema = timeline_address.element_schema(exact_id)
+                    self.assertEqual(alias_schema["properties"], {"from_alias": {"type": "boolean"}})
+                    # No install: the warm alias is reused without rescanning discovery.
+                    with mock.patch.object(registry_module, "discover_packs",
+                                           wraps=registry_module.discover_packs) as discover:
+                        self.assertIs(timeline_address.element_schema(exact_id), alias_schema)
+                        self.assertEqual(discover.call_count, 0)
+                    # Install an exact element with the alias's name in a new pack.
+                    second = write_pack_element(
+                        packs / "second", "effects", exact_id, pack_id="second", label="Exact",
+                    )
+                    (second / "element.yaml").write_text(json.dumps({
+                        "id": exact_id, "kind": "effect", "pack_id": "second",
+                        "metadata": {"label": "Exact"},
+                        "schema": {"type": "object", "properties": {"from_exact": {"type": "string"}}},
+                        "defaults": {},
+                    }), encoding="utf-8")
+                    finalize_v3_pack(packs / "second", [("effects", exact_id)])
+                    exact_schema = timeline_address.element_schema(exact_id)
+                finally:
+                    for store in (timeline_address._SCHEMAS, timeline_address._SCHEMA_BINDINGS,
+                                  timeline_address._SCHEMA_PROVIDER_HINTS):
+                        store.pop(exact_id, None)
+                    getattr(timeline_address, "_SCHEMA_ALIAS_FINGERPRINTS", {}).pop(exact_id, None)
+                    clear_default_registry_cache()
+                    catalog._clear_registry_cache()
+
+        self.assertEqual(exact_schema["properties"], {"from_exact": {"type": "string"}})
+
     def test_schema_lookup_uses_the_selected_definition_during_provider_exchange(self) -> None:
         from unittest import mock
 
