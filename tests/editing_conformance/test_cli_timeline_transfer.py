@@ -325,3 +325,24 @@ def test_cli_export_refuses_a_stale_selection_without_replacing_the_destination(
     assert transport.list_calls == 2
     assert destination.read_bytes() == b"previous archive"
     assert [entry.name for entry in destination.parent.iterdir()] == ['film.astrid']
+
+
+def test_cli_export_refuses_an_unknown_extra_transcript_without_replacing_the_destination(
+    _cli_export_media, tmp_path, capsys,
+):
+    client = _cli_export_client(_CliExportTransport(_cli_export_documents()))
+    destination = tmp_path / 'out' / 'film.astrid'
+    destination.parent.mkdir()
+    destination.write_bytes(b"previous archive")
+
+    code, refused = _cli_export_invoke(
+        client, capsys, 'export', 'main', '--include-transcript', 'nope', '--out', str(destination),
+    )
+
+    assert code == 1 and not refused['ok'], refused
+    assert refused['error']['code'] == 'validation_error'
+    assert refused['error']['message'] == (
+        "selection includes transcript document(s) that could not be exported: nope"
+    )
+    assert destination.read_bytes() == b"previous archive"
+    assert [entry.name for entry in destination.parent.iterdir()] == ['film.astrid']

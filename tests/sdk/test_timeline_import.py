@@ -303,15 +303,21 @@ def test_export_cli_uses_selected_project_when_option_is_omitted(tmp_path, monke
     parsed = parser.parse_args(["export", "main", "--out", str(tmp_path / "empty.astrid")])
     assert parsed.project is None
     monkeypatch.setattr(timeline_import, "prepare_import", lambda *_args, **_kwargs: {})
-    from astrid.sdk import timeline_export
-    monkeypatch.setattr(timeline_export, "export_plan", lambda _client, project, _timeline: (
+    from astrid.sdk import timeline_export, timeline_transfer
+    # The CLI previews the selection (timeline_transfer.export_plan), then
+    # export_timeline re-reads it (timeline_export.export_plan) before writing:
+    # both reads must resolve the selected project from an omitted option.
+    stub = lambda _client, project, _timeline, *, selection=None: (  # noqa: E731
         timeline_export._resolve_project(_client, project) and {
             "manifest": {"format": "astrid.timeline/1", "name": "Fixture", "media": [], "transcripts": []},
             "timeline": {}, "transcripts": {}, "media": [],
+            "selection": {"mode": "referenced", "referenced": [], "extra": [], "excluded": []},
         }
-    ))
+    )
+    monkeypatch.setattr(timeline_export, "export_plan", stub)
+    monkeypatch.setattr(timeline_transfer, "export_plan", stub)
     assert parsed.handler(parsed) == 0
-    assert client.selected == [None]
+    assert client.selected == [None, None]
 
 
 def test_remote_media_import_file_streams_path_and_keeps_thumbnail_path(tmp_path, monkeypatch):
