@@ -34,7 +34,7 @@ from astrid.core.execution.custody_broker import (
 )
 from astrid.core.execution.platform_helpers import (
     _eligible_linux_clock, _linux_private_selectors, _read_linux_clock,
-    _scoped_linux_census_complete, _scoped_linux_rows_excludable,
+    _linux_record_launch_ancestors, _scoped_linux_census_complete, _scoped_linux_rows_excludable,
 )
 
 
@@ -505,6 +505,7 @@ def _tree_census_complete(process, snapshot) -> bool:
     return _scoped_linux_census_complete(
         snapshot, births, getattr(custody, "_linux_birth_clocks", {}),
         groups=groups, sessions=sessions,
+        launch_ancestors=getattr(process, "_astrid_launch_ancestors", None),
     )
 
 
@@ -717,6 +718,17 @@ def launch_exit_witnessed(process: subprocess.Popen, birth: str) -> bool:
     return bool(birth) and getattr(process, "_astrid_census_exited", {}).get(process.pid) == birth
 
 
+def _record_launch_ancestors() -> dict | None:
+    """The launcher's validated ancestor chain, or None (young rows then refuse)."""
+    try:
+        snapshot = _resampled(
+            _process_snapshot(),
+            lambda sample: _linux_record_launch_ancestors(sample) is not None, None)
+        return _linux_record_launch_ancestors(snapshot)
+    except (CleanupUncertainError, OSError, ValueError):
+        return None
+
+
 def popen_owned_process(argv: list[str], **kwargs: Any) -> subprocess.Popen:
     """Launch with retained custody while preserving the requested session."""
     options = dict(kwargs)
@@ -733,12 +745,15 @@ def popen_owned_process(argv: list[str], **kwargs: Any) -> subprocess.Popen:
         options["start_new_session"] = False  # The Darwin custody wrapper creates it.
     else:
         options["start_new_session"] = new_session
+    # Before the tree exists no orphan of it can exist: record who can adopt one.
+    launch_ancestors = _record_launch_ancestors() if sys.platform.startswith("linux") else None
     try:
         process = platform.spawn_tree(wrapped, detached=detached, **options)
     except BaseException:
         custody.cleanup_failed_launch(signum=platform.TERM)
         raise
     process._astrid_custody = custody
+    process._astrid_launch_ancestors = launch_ancestors
     if new_session:
         process._astrid_process_group_id = process.pid
     try:

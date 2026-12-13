@@ -1007,6 +1007,8 @@ L4_SUBREAPER = (200, 1, 200, 200, 100)     # an ancestor of this process (e.g. s
 L4_AGENT = (150, 1, 150, 150, 50)          # another user's daemon, not an ancestor
 L4_LAUNCHER = (LAUNCHER, 200, LAUNCHER, LAUNCHER, 500)
 L4_ROOT = (ROOT, LAUNCHER, ROOT, ROOT, LAUNCH_TICKS)
+# The launcher's chain as recorded before the launch: launcher -> subreaper -> init.
+L4_RECORDED = {"scope": (L4_BOOT, L4_PIDNS), "chain": ((LAUNCHER, 500), (200, 100), (1, 2))}
 
 
 @pytest.fixture
@@ -1020,12 +1022,12 @@ def l4(monkeypatch):
     births = {(ROOT, _l4_birth(LAUNCH_TICKS))}
     clocks = {(ROOT, _l4_birth(LAUNCH_TICKS)): dict(L4_CLOCK)}
 
-    def complete(*classified, live=(), edges=()):
+    def complete(*classified, live=(), edges=(), recorded=L4_RECORDED):
         census = _l4_census(live=[L4_LAUNCHER, L4_ROOT, *live],
                             classified=[L4_INIT, L4_KTHREADD, L4_SUBREAPER, L4_AGENT, *classified],
                             edges=edges)
         return platform_helpers._scoped_linux_census_complete(
-            census, births, clocks, groups={ROOT}, sessions={ROOT})
+            census, births, clocks, groups={ROOT}, sessions={ROOT}, launch_ancestors=recorded)
 
     complete.module = platform_helpers
     return complete
@@ -1101,7 +1103,7 @@ def test_observer_scope_classification_does_not_use_launch_ancestry(l4):
     births = {(ROOT, _l4_birth(LAUNCH_TICKS))}
     clocks = {(ROOT, _l4_birth(LAUNCH_TICKS)): dict(L4_CLOCK)}
     assert not platform_helpers._scoped_linux_rows_excludable(census, births, clocks, {901})
-    assert platform_helpers._scoped_linux_rows_excludable(census, births, clocks, {901}, ancestry=True)
+    assert platform_helpers._scoped_linux_rows_excludable(census, births, clocks, {901}, ancestry=L4_RECORDED)
 
 
 @pytest.mark.parametrize("case", [
@@ -1132,16 +1134,158 @@ def test_launch_coverage_refuses_unproven_intermediate_links(monkeypatch, case):
         live = [(961, 150, ROOT, 961, 2050)]
     census = _l4_census(live=[L4_LAUNCHER, L4_ROOT, *live],
                         classified=[L4_INIT, L4_KTHREADD, subreaper, L4_AGENT, *classified])
-    if case == "intermediate-live-row-disagrees":
-        census.topology[961]["parent_pid"] = 1  # its own two records contradict each other
+    if case == "intermediate-live-row-disagrees":  # live says init (an adopter), topology says a daemon
+        census[961] = process_group._ProcessInfo(961, 1, 961, _l4_birth(2050), uid=1000, session=961)
     elif case == "intermediate-live-row-without-session":
         del census.topology[961]
         census[961] = process_group._ProcessInfo(961, 150, 961, _l4_birth(2050), uid=1000, session=None)
     clocks = {pair: dict(L4_CLOCK) for pair in births}
     assert not platform_helpers._scoped_linux_census_complete(
-        census, births, clocks, groups={ROOT}, sessions={ROOT})
+        census, births, clocks, groups={ROOT}, sessions={ROOT}, launch_ancestors=L4_RECORDED)
     if case in {"intermediate-live-row-disagrees", "intermediate-live-row-without-session"}:
         census = _l4_census(live=[L4_LAUNCHER, L4_ROOT, (961, 150, 961, 961, 2050)],
                             classified=[L4_INIT, L4_KTHREADD, subreaper, L4_AGENT, *classified])
         assert platform_helpers._scoped_linux_census_complete(  # the same chain, consistently recorded
-            census, births, clocks, groups={ROOT}, sessions={ROOT})
+            census, births, clocks, groups={ROOT}, sessions={ROOT}, launch_ancestors=L4_RECORDED)
+
+
+# Reviewer break cases (38-LR4 review, findings 1 and 2), ported as regressions.
+
+def _l4_complete(census, recorded=L4_RECORDED):
+    from astrid.core.execution import platform_helpers
+
+    births = {(ROOT, _l4_birth(LAUNCH_TICKS))}
+    return platform_helpers._scoped_linux_census_complete(
+        census, births, {(ROOT, _l4_birth(LAUNCH_TICKS)): dict(L4_CLOCK)},
+        groups={ROOT}, sessions={ROOT}, launch_ancestors=recorded)
+
+
+def test_l4_break_control_orphan_at_subreaper_ancestor_refuses(l4):
+    census = _l4_census(live=[L4_LAUNCHER, L4_ROOT],
+                        classified=[L4_INIT, L4_SUBREAPER, (911, 200, 911, 911, 2011)])
+    assert not _l4_complete(census)
+
+
+def test_l4_break_pid_reuse_in_launcher_chain_drops_real_adopter(l4):
+    # The launcher's parent (250) died mid-census, the launcher went to 200 and
+    # pid 250 was reused by a younger process; 911 is a tree orphan held by 200.
+    census = _l4_census(live=[(LAUNCHER, 250, LAUNCHER, LAUNCHER, 500), L4_ROOT, (250, 1, 250, 250, 1500)],
+                        classified=[L4_INIT, L4_SUBREAPER, (911, 200, 911, 911, 2011)])
+    census.unverified_parents = frozenset({LAUNCHER})
+    census.status = "partial"
+    assert not _l4_complete(census)
+    # Even with 200 absent from the record, the younger link alone leaves the adopter set unproven.
+    assert not _l4_complete(census, recorded={"scope": (L4_BOOT, L4_PIDNS), "chain": ((LAUNCHER, 500), (1, 2))})
+
+
+def test_l4_break_subreaper_flag_cleared_after_adoption(l4):
+    # 200 adopted tree orphan 911, then stopped being a subreaper; the launcher
+    # was later reparented to init. Only the chain recorded at launch still names 200.
+    census = _l4_census(live=[(LAUNCHER, 1, LAUNCHER, LAUNCHER, 500), L4_ROOT],
+                        classified=[L4_INIT, L4_SUBREAPER, (911, 200, 911, 911, 2011)])
+    assert not _l4_complete(census)
+
+
+@pytest.mark.parametrize("recorded", [
+    None,
+    {"scope": ("another-boot", L4_PIDNS), "chain": L4_RECORDED["chain"]},
+    {"scope": (L4_BOOT, L4_PIDNS), "chain": ()},
+    {"scope": (L4_BOOT, L4_PIDNS), "chain": [(LAUNCHER, 500)]},
+])
+def test_l4_missing_or_foreign_launch_record_refuses_young_rows(l4, recorded):
+    census = _l4_census(live=[L4_LAUNCHER, L4_ROOT],
+                        classified=[L4_INIT, L4_KTHREADD, L4_SUBREAPER, L4_AGENT, (901, 150, 150, 150, 2001)])
+    assert _l4_complete(census)
+    assert not _l4_complete(census, recorded=recorded)
+
+
+def test_l4_recorded_ancestor_counts_only_as_the_same_incarnation(l4):
+    # The agent (150) was an ancestor at launch with start 50; a reused pid 150 is another process.
+    recorded = {"scope": (L4_BOOT, L4_PIDNS), "chain": ((LAUNCHER, 500), (150, 50), (200, 100), (1, 2))}
+    held = _l4_census(live=[L4_LAUNCHER, L4_ROOT],
+                      classified=[L4_INIT, L4_SUBREAPER, L4_AGENT, (901, 150, 901, 901, 2001)])
+    assert not _l4_complete(held, recorded=recorded)  # same incarnation: a possible adopter
+    reused = _l4_census(live=[L4_LAUNCHER, L4_ROOT],
+                        classified=[L4_INIT, L4_SUBREAPER, (150, 1, 150, 150, 60), (901, 150, 901, 901, 2001)])
+    assert _l4_complete(reused, recorded=recorded)  # another incarnation holds nothing of ours
+
+
+@pytest.mark.parametrize("case", ["cycle", "unknown-link", "missing-link"])
+def test_l4_unproven_current_launcher_chain_refuses(l4, case):
+    census = _l4_census(live=[L4_LAUNCHER, L4_ROOT],
+                        classified=[L4_INIT, L4_KTHREADD, L4_SUBREAPER, L4_AGENT, (901, 150, 150, 150, 2001)])
+    if case == "cycle":  # 200 -> 300 -> 200, each link "older" by a contradictory record
+        census.topology[200] = {"pid": 200, "parent_pid": LAUNCHER, "process_group": 200,
+                                "session_id": 200, "start_ticks": "100", "kind": "live"}
+        census[LAUNCHER] = process_group._ProcessInfo(LAUNCHER, 200, LAUNCHER, _l4_birth(50),
+                                                      uid=1000, session=LAUNCHER)
+        census.topology[LAUNCHER]["start_ticks"] = "50"
+    elif case == "unknown-link":
+        census.unknown = {200: "Linux process incarnation or topology changed across census"}
+        census.status = "partial"
+    elif case == "missing-link":
+        del census.topology[200]
+        del census.identity_unavailable[200]
+    assert not _l4_complete(census)
+
+
+def test_l4_launch_records_the_real_launcher_chain_before_spawning():
+    if not sys.platform.startswith("linux"):
+        assert process_group._record_launch_ancestors is not None
+        return
+    recorded = process_group._record_launch_ancestors()
+    if recorded is not None:  # a partial host census may leave it unproven, which only refuses more
+        assert recorded["chain"][0][0] == os.getpid() and recorded["chain"][-1][0] == 1
+
+
+def test_l4_tree_coverage_reads_the_record_from_the_launch(monkeypatch):
+    seen = {}
+    custody = object.__new__(custody_broker.ProcessCustody)
+    process = SimpleNamespace(pid=ROOT, _astrid_process_birth=_l4_birth(LAUNCH_TICKS),
+                              _astrid_custody=custody, _astrid_launch_ancestors=L4_RECORDED)
+    custody.process, custody._handles = process, {ROOT: (_l4_birth(LAUNCH_TICKS), object())}
+    monkeypatch.setattr(process_group, "_scoped_linux_census_complete",
+                        lambda *args, **kwargs: seen.update(kwargs) or False)
+    census = _l4_census(live=[L4_LAUNCHER, L4_ROOT], classified=[L4_INIT, (901, 150, 150, 150, 2001)])
+    assert not process_group._tree_census_complete(process, census)
+    assert seen["launch_ancestors"] is L4_RECORDED
+
+
+def test_l4_current_chain_and_init_are_adopters_even_when_unrecorded(l4):
+    orphan = [L4_INIT, L4_SUBREAPER, (911, 200, 911, 911, 2011)]
+    census = _l4_census(live=[L4_LAUNCHER, L4_ROOT], classified=orphan)
+    assert not _l4_complete(census, recorded={"scope": (L4_BOOT, L4_PIDNS), "chain": ((LAUNCHER, 500),)})
+    # A launcher chain ending outside the namespace (200 -> 0): init still adopts.
+    census = _l4_census(live=[L4_LAUNCHER, L4_ROOT],
+                        classified=[L4_INIT, (200, 0, 200, 200, 100), (912, 1, 912, 912, 2012)])
+    assert not _l4_complete(census, recorded={"scope": (L4_BOOT, L4_PIDNS),
+                                              "chain": ((LAUNCHER, 500), (200, 100))})
+
+
+def test_l4_launch_record_needs_the_census_scope(l4):
+    from astrid.core.execution import platform_helpers
+
+    census = _l4_census(live=[L4_LAUNCHER, L4_ROOT], classified=[L4_INIT, L4_SUBREAPER])
+    assert platform_helpers._linux_record_launch_ancestors(census) == L4_RECORDED
+    census.topology_scope = None
+    assert platform_helpers._linux_record_launch_ancestors(census) is None
+
+
+def test_l4_owned_launch_records_its_adopters_before_the_tree_exists(monkeypatch):
+    events = []
+    monkeypatch.setattr(process_group, "_record_launch_ancestors",
+                        lambda: events.append("recorded") or L4_RECORDED)
+    spawn = process_group.platform.spawn_tree
+
+    def spawning(*args, **kwargs):
+        events.append("spawned")
+        return spawn(*args, **kwargs)
+
+    monkeypatch.setattr(process_group.platform, "spawn_tree", spawning)
+    process = process_group.popen_owned_group([sys.executable, "-c", "pass"], _delegate_inventory=False)
+    try:
+        assert process._astrid_launch_ancestors is (L4_RECORDED if sys.platform.startswith("linux") else None)
+        assert events[:2] == (["recorded", "spawned"] if sys.platform.startswith("linux") else ["spawned"])
+    finally:
+        process.wait(timeout=10)
+        process._astrid_custody.release_pidfds()

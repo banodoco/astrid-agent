@@ -1053,7 +1053,8 @@ def _ps_command(pid: int) -> str:
     return probe.stdout.strip()
 
 
-def _group_survivors(pgid: int, *, leader_birth: str | None = None) -> list[int]:
+def _group_survivors(pgid: int, *, leader_birth: str | None = None,
+                     deadline: float | None = None) -> list[int]:
     """Live members of *pgid* (this process excluded)."""
     try:
         census = _process_snapshot()
@@ -1069,7 +1070,7 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None) -> list[int]
             return _census_complete(sample) or _census_complete_for(sample, anchor_birth=leader_birth, group=pgid)
 
         try:  # A raced row (e.g. a member appearing mid-census) gets a bounded re-sample.
-            census = _resampled(census, answered, None)
+            census = _resampled(census, answered, deadline)
         except CleanupUncertainError as exc:
             raise PackHostBootstrapError("process census unavailable; field=process_group") from exc
         if not answered(census):
@@ -1127,7 +1128,8 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
         except OSError as exc:
             raise PackHostBootstrapError("prior host group cannot be signalled safely") from exc
         deadline = time.monotonic() + wait
-        while time.monotonic() < deadline and _group_survivors(pgid, leader_birth=leader_birth):
+        while time.monotonic() < deadline and _group_survivors(pgid, leader_birth=leader_birth,
+                                                               deadline=deadline):
             time.sleep(0.05)
     if _group_survivors(pgid, leader_birth=leader_birth):
         raise PackHostBootstrapError("prior host group survived SIGKILL; replacement blocked")

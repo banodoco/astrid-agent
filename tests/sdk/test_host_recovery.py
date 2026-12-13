@@ -520,7 +520,7 @@ def test_stop_group_reports_sigkill_escalation_without_live_processes(monkeypatc
     state = {"alive": True}
     calls = []
 
-    def survivors(_pgid, *, leader_birth=None):
+    def survivors(_pgid, *, leader_birth=None, deadline=None):
         if leader_birth is not None:
             assert leader_birth == CURRENT_BIRTH
         return [4321] if state["alive"] else []
@@ -603,7 +603,7 @@ def test_stop_group_adopts_a_release17_leader_birth_before_any_signal(monkeypatc
     seen, calls = [], []
     state = {"alive": True}
 
-    def survivors(_pgid, *, leader_birth=None):
+    def survivors(_pgid, *, leader_birth=None, deadline=None):
         seen.append(leader_birth)
         return [4321] if state["alive"] else []
 
@@ -1666,3 +1666,23 @@ def test_group_survivors_resamples_a_raced_row_then_refuses_if_unsettled(monkeyp
     with pytest.raises(host_bootstrap.PackHostBootstrapError, match="process group census incomplete"):
         host_bootstrap._group_survivors(leader, leader_birth=birth(1000))
     assert len(taken) == 1 + pg._CENSUS_RESAMPLES
+    taken.clear()
+    samples.extend(census(True) for _ in range(3))
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="process group census incomplete"):
+        host_bootstrap._group_survivors(leader, leader_birth=birth(1000), deadline=pg.time.monotonic() - 1)
+    assert len(taken) == 1  # a spent poll deadline takes no further sample
+
+
+def test_stop_group_grace_poll_passes_its_deadline_to_the_census(monkeypatch):
+    polls = []
+
+    def survivors(pgid, *, leader_birth=None, deadline=None):
+        polls.append(deadline)
+        return [] if len(polls) > 2 else [pgid + 1]
+
+    monkeypatch.setattr(host_bootstrap, "_group_survivors", survivors)
+    monkeypatch.setattr(host_bootstrap, "signal_observed_group", lambda *_a, **_k: None)
+    monkeypatch.setattr(host_bootstrap.platform, "process_group", lambda _pid: 1)
+    monkeypatch.setattr(host_bootstrap, "sys", SimpleNamespace(**{**vars(sys), "platform": "darwin"}))
+    host_bootstrap._stop_group(4321, grace=5.0, leader_birth="birth")
+    assert polls[0] is None and isinstance(polls[2], float)  # the grace loop's own deadline
