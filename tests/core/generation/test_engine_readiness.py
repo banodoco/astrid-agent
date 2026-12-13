@@ -243,8 +243,8 @@ def installation(tmp_path_factory, request):
     exec(_TINY_RECIPE, namespace)
     recipe, lock = namespace["recipe"], namespace["lock"]
     from astrid.core.generation import engine_recipe
-    mp.setattr(engine_recipe, "load_recipe", lambda engine, platform: recipe)
-    mp.setattr(engine_recipe, "load_model_lock", lambda ref: lock)
+    mp.setattr(engine_recipe, "load_recipe", lambda engine, platform, *, registry=None: recipe)
+    mp.setattr(engine_recipe, "load_model_lock", lambda ref, *, registry=None: lock)
     program = ("import sys,json\nTINY=sys.argv[3]\n" + _TINY_RECIPE
                + "from astrid.core.generation.engine_custody import _serve\n"
                + "_serve(json.loads(sys.argv[1]),recipe,int(sys.argv[2]),sys.argv[5])\n")
@@ -254,16 +254,18 @@ def installation(tmp_path_factory, request):
     identity = dict(root=str(root), engine=engine, platform=PLATFORM, recipe_sha256=recipe_digest(recipe),
                     helper_sha256=_sha(helper_manifest(recipe)))
     client = custody.LinuxEngineServiceClient(**identity)
-    from astrid.core.generation.engine_platforms import LinuxPlatformAdapter
-    # The engine env (pycache prefix included) comes from the adapter, as the runner builds it.
-    bound = LinuxPlatformAdapter(PLATFORM).start_request(recipe, str(root), deadline=time.monotonic() + 5)
-    launch = {"argv": tiny["argv"], "cwd": str(comfy),
-              "env": {**dict(bound.env), "CUDA_VISIBLE_DEVICES": "2" if a04_source else os.environ.get("CUDA_VISIBLE_DEVICES")}}
-    payload = {**identity, "schema": custody._SCHEMA, "launch": launch, "owner_id": None,
-               "timeout_seconds": recipe.health.timeout_seconds,
-               "poll_interval_seconds": recipe.health.poll_interval_seconds}
-    facts = client.call("start", payload, deadline=time.monotonic() + 30)
     try:
+        # The start request runs under the finally below, so a refused start
+        # stops the supervisor and never leaves these doubles installed.
+        from astrid.core.generation.engine_platforms import LinuxPlatformAdapter
+        # The engine env (pycache prefix included) comes from the adapter, as the runner builds it.
+        bound = LinuxPlatformAdapter(PLATFORM).start_request(recipe, str(root), deadline=time.monotonic() + 5)
+        launch = {"argv": tiny["argv"], "cwd": str(comfy),
+                  "env": {**dict(bound.env), "CUDA_VISIBLE_DEVICES": "2" if a04_source else os.environ.get("CUDA_VISIBLE_DEVICES")}}
+        payload = {**identity, "schema": custody._SCHEMA, "launch": launch, "owner_id": None,
+                   "timeout_seconds": recipe.health.timeout_seconds,
+                   "poll_interval_seconds": recipe.health.poll_interval_seconds}
+        facts = client.call("start", payload, deadline=time.monotonic() + 30)
         from astrid.core.generation.engine_runner import plan_install
         plan = plan_install(recipe, root=str(root), placement="local")
         stamp = "2026-10-28T00:30:00+00:00"
