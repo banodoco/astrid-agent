@@ -63,7 +63,10 @@ def test_description_projects_table_with_worker_pins():
 def test_adapter_continuation_conflict_names_both_features_and_fix():
     request = _request()
     request["settings"]["adapter"] = {"id": "character_swap_v1"}
-    request["continuation"] = True
+    # A typed prefix continuation whose end-relative range the adapter cannot
+    # bound before preparation replaces the retired continuation switch.
+    request["media"].insert(0, {"asset": "clip.mp4", "role": "timeline", "modality": "video",
+                                "at": {"frame": 0}, "range": [0, "end"]})
     request["media"].append({"asset": "reference.mp4", "role": "reference", "modality": "video"})
     conflict = LIMITS["LoRA"]["conflicts"][0]
     with pytest.raises(H3RequestError) as exc:
@@ -71,11 +74,13 @@ def test_adapter_continuation_conflict_names_both_features_and_fix():
     for feature in conflict["features"]:
         assert feature in str(exc.value)
     assert conflict["fix"] in str(exc.value)
+    _assert_retired_switch_refused(request)
 
 
 def test_continuation_prefix_edit_is_refused_with_two_job_fix():
     request = _request()
-    request.update(duration=5, continuation=True)
+    # A typed continuation: the clip is placed at frame zero for 3 s of 5 s.
+    request.update(duration=5)
     request["media"] = [{"asset": "clip.mp4", "role": "timeline", "modality": "video",
                          "at": {"frame": 0}, "range": [0, 3],
                          "edit": [{"stream": "video", "during": [1, 2],
@@ -83,9 +88,10 @@ def test_continuation_prefix_edit_is_refused_with_two_job_fix():
     conflict = LIMITS["place"]["conflicts"][0]
     with pytest.raises(H3RequestError) as exc:
         normalize_request(request)
-    assert "continuation=true" in str(exc.value)
+    assert "continuation prefix" in str(exc.value)
     assert "media[0].edit[0]" in str(exc.value)
     assert conflict["fix"] in str(exc.value)
+    _assert_retired_switch_refused(request)
     # A full-length placement has no continuation suffix.
     request["media"][0]["range"] = [0, 5]
     assert normalize_request(request)
@@ -95,14 +101,16 @@ def test_continuation_prefix_edit_is_refused_with_two_job_fix():
 def test_continuation_prefix_edit_with_control_refuses_before_build(control, value):
     cases = json.loads((Path(__file__).parent / "fixtures/edit_binding.json").read_text())
     request = cases[2]["v2"]
-    request.update(duration=5, continuation=True)
+    # A typed continuation: the source is placed at frame zero for 4 s of 5 s.
+    request.update(duration=5)
     request["media"][0]["edit"][0][control] = value
     conflict = LIMITS["place"]["conflicts"][0]
     with pytest.raises(H3RequestError) as exc:
         normalize_request(request)
-    assert "continuation=true" in str(exc.value)
+    assert "continuation prefix" in str(exc.value)
     assert "media[0].edit[0]" in str(exc.value)
     assert conflict["fix"] in str(exc.value)
+    _assert_retired_switch_refused(request)
 
 
 def test_prefix_check_uses_half_open_intervals_and_requires_continuation():
@@ -957,7 +965,6 @@ def test_public_sdk_and_cli_refuse_before_build(feature, tmp_path, monkeypatch, 
         document["settings"]["adapter"] = {"id": "character_swap_v1", "phase": "late"}
         label = "settings.adapter.phase"
     else:
-        document["continuation"] = True
         document["media"] = [{"asset": "clip.mp4", "role": "timeline", "modality": "video",
                               "at": {"frame": 0}, "range": [0, 3],
                               "edit": [{"stream": "video", "during": [1, 2], "mask": {"full_frame": True}}]}]

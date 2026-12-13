@@ -562,7 +562,7 @@ def test_continuation_resource_estimate_uses_actual_raw_extension(monkeypatch):
     from fractions import Fraction
     from astrid.packs.h3_av.shared.timing import plan_continuation
     request = normalize_v2({
-        "version": 2, "prompt": "Continue the source clip.", "duration": 8, "continuation": True,
+        "version": 2, "prompt": "Continue the source clip.", "duration": 8,
         "media": [{"id": "source", "asset": "clip", "role": "timeline", "modality": "video",
                    "at": {"frame": 0}, "range": [0, 5]}],
     })
