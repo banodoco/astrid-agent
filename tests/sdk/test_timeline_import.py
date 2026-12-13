@@ -1057,3 +1057,136 @@ def test_arc6_rejects_undeclared_media_before_upload(tmp_path):
         timeline_import.import_timeline(client, declared, _ARC6_DST)
     assert uploads == []
     assert commits == []
+
+
+# --- ARC-4c (Plan 137): tolerate legacy opaque-count manifests on import ---
+# Before export stopped walking authored extension data, it counted the
+# fixture's opaque `transition`/`clipType` twins (in `extension_fields` and
+# the URI-named `extensions` namespace) as element rows. Such a manifest
+# still imports, but those rows are no dependency (fields.md P3): they are
+# never reported missing, never pinned, and never refuse the import.
+
+_ARC4C_OPAQUE_ROWS = [
+    {"packId": "", "kind": "effect", "id": "note-only-clip", "revision": "", "pinned": False},
+    {"packId": "", "kind": "transition", "id": "crossfade", "revision": "", "pinned": False},
+]
+_ARC4C_LEGACY = _ARC4C_OPAQUE_ROWS + _ARC6_ELEMENTS
+
+
+def _arc4c_with_elements(path, out, rows):
+    return _arc6_rewrite(path, out, manifest=lambda row_manifest: row_manifest.update(
+        elements=copy.deepcopy(rows)))
+
+
+def _arc4c_import(path):
+    client, uploads, commits = _arc6_target()
+    receipt = timeline_import.import_timeline(client, path, _ARC6_DST)
+    assert len(commits) == 1
+    return receipt, commits[0][1], uploads
+
+
+def _arc4c_comparable(body):
+    # The fresh target timeline id (and the revision ids derived from it) is
+    # random per import; compare everything else.
+    publication = body["publication"]
+    for occurrence in publication["parent_composition"].get("occurrences", []):
+        occurrence.pop("shot_revision_id", None)
+    comparable = {"transcripts": body["transcripts"], "differences": body["differences"],
+                  "parent": publication["parent_composition"],
+                  "media": publication["dependency_manifest"]["media"],
+                  "internal": [row["payload"] for row in publication["internal_timeline_revisions"]]}
+    return json.loads(json.dumps(comparable, sort_keys=True).replace(body["timeline_id"], "<target>"))
+
+
+@pytest.mark.parametrize("selection", [
+    {"mode": "referenced", "extra": [_ARC6_DOCS["arc2-extra"][0]]},
+    None,
+], ids=["selected", "unselected"])
+def test_arc4c_legacy_opaque_count_manifest_imports_like_the_strict_one(tmp_path, selection):
+    bundle = _arc6_bundle()
+    client, _transport = _arc6_source(bundle)
+    strict_path = tmp_path / "strict.astrid"
+    plan = export_plan(client, _ARC6_SRC, "main", selection=selection) if selection else None
+    export_timeline(client, _ARC6_SRC, "main", strict_path, selection=plan)
+    with zipfile.ZipFile(strict_path) as archive:
+        assert json.loads(archive.read("manifest.json"))["elements"] == _ARC6_ELEMENTS
+    legacy_path = _arc4c_with_elements(strict_path, tmp_path / "legacy.astrid", _ARC4C_LEGACY)
+
+    strict_receipt, strict_body, strict_uploads = _arc4c_import(strict_path)
+    legacy_receipt, legacy_body, legacy_uploads = _arc4c_import(legacy_path)
+
+    # The current (strict) archive imports exactly as before.
+    assert strict_receipt["missing_effects"] == _ARC6_ELEMENTS
+    assert strict_body["differences"] == {"missing_effects": _ARC6_ELEMENTS, "different_effects": []}
+    # The legacy archive imports to the same commit, with no phantom effects
+    # from the opaque subtrees.
+    assert legacy_receipt["missing_effects"] == _ARC6_ELEMENTS
+    assert legacy_receipt["different_effects"] == []
+    assert _arc4c_comparable(legacy_body) == _arc4c_comparable(strict_body)
+    assert [raw for _kwargs, raw in legacy_uploads] == [raw for _kwargs, raw in strict_uploads] == [_ARC6_BYTES]
+    parent = legacy_body["publication"]["parent_composition"]
+    assert parent["extension_fields"] == {_ARC6_NS: _ARC6_OPAQUE}
+
+
+def test_arc4c_legacy_manifest_accepts_only_the_exact_legacy_count(tmp_path):
+    selection = {"mode": "referenced", "extra": [_ARC6_DOCS["arc2-extra"][0]]}
+    path, _plan, _transport = _arc6_export(tmp_path, _arc6_bundle(), selection)
+    legacy = _arc4c_with_elements(path, tmp_path / "legacy.astrid", _ARC4C_LEGACY)
+    receipt, _body, _uploads = _arc4c_import(legacy)
+    assert receipt["missing_effects"] == _ARC6_ELEMENTS
+
+    extra = {"packId": "", "kind": "effect", "id": "phantom-extra", "revision": "", "pinned": False}
+    renamed = [{**row, "id": "crossfade-renamed"} if row["id"] == "crossfade" else row for row in _ARC4C_LEGACY]
+    wrong = {
+        "legacy-plus-one": _ARC4C_LEGACY + [extra],
+        "legacy-minus-one": [row for row in _ARC4C_LEGACY if row["id"] != "crossfade"],
+        "changed-id": renamed,
+        "strict-plus-subset": _ARC6_ELEMENTS + [_ARC4C_OPAQUE_ROWS[0]],
+    }
+    for name, rows in wrong.items():
+        tampered = _arc4c_with_elements(path, tmp_path / (name + ".astrid"), rows)
+        client, uploads, commits = _arc6_target()
+        with pytest.raises(Exception, match="inventory does not match timeline.json"):
+            timeline_import.import_timeline(client, tampered, _ARC6_DST)
+        assert uploads == [], name
+        assert commits == [], name
+
+
+def test_arc4c_opaque_pack_pin_is_no_dependency_but_a_strict_one_still_is(tmp_path):
+    gone = {"packId": "gone.opaque-pack", "id": "opaque-fx", "revision": "sha256:" + "1" * 64}
+    bundle = _arc6_bundle()
+    for holder in (bundle["parent"]["extension_fields"], bundle["extensions"]):
+        holder[_ARC6_NS]["transition"] = dict(gone)
+    opaque_rows = [
+        {"packId": "", "kind": "effect", "id": "note-only-clip", "revision": "", "pinned": False},
+        {"packId": "gone.opaque-pack", "kind": "transition", "id": "opaque-fx",
+         "revision": gone["revision"], "pinned": True},
+    ]
+    selection = {"mode": "referenced", "extra": [_ARC6_DOCS["arc2-extra"][0]]}
+    path, plan, _transport = _arc6_export(tmp_path, bundle, selection)
+    assert plan["manifest"]["elements"] == _ARC6_ELEMENTS
+    legacy = _arc4c_with_elements(path, tmp_path / "legacy.astrid", opaque_rows + _ARC6_ELEMENTS)
+    receipt, body, uploads = _arc4c_import(legacy)
+    # A pin on a pack this installation lacks, found only in opaque data,
+    # neither refuses nor shows up as a missing effect.
+    assert receipt["missing_effects"] == _ARC6_ELEMENTS
+    assert receipt["different_effects"] == []
+    assert body["differences"] == {"missing_effects": _ARC6_ELEMENTS, "different_effects": []}
+    assert [raw for _kwargs, raw in uploads] == [_ARC6_BYTES]
+
+    # The same pin on the strict (real) transition still refuses, legacy or not.
+    pinned_bundle = _arc6_bundle()
+    for holder in ("internal_timeline", "base_internal_timeline"):
+        pinned_bundle["shots"]["A"][holder]["clips"][0]["transition"]["revision"] = gone["revision"]
+    strict_pin = {**_ARC6_ELEMENTS[0], "revision": gone["revision"], "pinned": True}
+    (tmp_path / "pinned").mkdir()
+    pinned_path, pinned_plan, _transport = _arc6_export(tmp_path / "pinned", pinned_bundle, selection)
+    assert pinned_plan["manifest"]["elements"] == [strict_pin]
+    pinned_legacy = _arc4c_with_elements(pinned_path, tmp_path / "pinned-legacy.astrid",
+                                          _ARC4C_OPAQUE_ROWS + [strict_pin])
+    for archive_path in (pinned_path, pinned_legacy):
+        client, uploads, commits = _arc6_target()
+        with pytest.raises(Exception, match="pins effect-arc2-real at a revision this Astrid installation cannot provide"):
+            timeline_import.import_timeline(client, archive_path, _ARC6_DST)
+        assert uploads == []
+        assert commits == []

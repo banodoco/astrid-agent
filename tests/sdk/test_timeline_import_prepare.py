@@ -565,3 +565,86 @@ def test_prepare_import_ignores_opaque_transcript_references_without_declared_sl
     parent = result["publication"]["parent_composition"]
     assert parent["opaque_authoring"]["transcriptReferences"] == opaque
     assert result["transcripts"] == []
+
+
+_ARC4C_BASE = [{"packId": "", "kind": "effect", "id": "am-snap-plate", "revision": "", "pinned": False}]
+
+
+def _arc4c_legacy_source() -> tuple[dict, list[dict], list[dict]]:
+    """A source with one real transition and opaque twins a legacy export counted."""
+    source = _source_bundle()
+    clip = {"id": "real", "clipType": "media", "track": "v1", "at": 0, "hold": 1,
+            "transition": {"packId": "arc4c.pack", "id": "real-transition", "revision": ""}}
+    source["parent"]["clips"] = [clip]
+    source["parent"]["config"]["clips"] = [copy.deepcopy(clip)]
+    opaque = {"transition": {"packId": "gone.opaque-pack", "id": "opaque-fx", "revision": "sha256:" + "1" * 64},
+              "clipType": "note-only-clip"}
+    source["parent"]["extension_fields"] = {"urn:arc4c:opaque": copy.deepcopy(opaque)}
+    source["extensions"] = {"urn:arc4c:opaque": copy.deepcopy(opaque)}
+    # The empty fixture's own clips contribute their rows; the real transition is ours.
+    strict = sorted(_ARC4C_BASE + [
+        {"packId": "arc4c.pack", "kind": "transition", "id": "real-transition", "revision": "", "pinned": False},
+    ], key=lambda row: (row["packId"], row["kind"], row["id"]))
+    opaque_rows = [
+        {"packId": "", "kind": "effect", "id": "note-only-clip", "revision": "", "pinned": False},
+        {"packId": "gone.opaque-pack", "kind": "transition", "id": "opaque-fx",
+         "revision": "sha256:" + "1" * 64, "pinned": True},
+    ]
+    return source, strict, opaque_rows
+
+
+def test_legacy_manifest_crosscheck_returns_the_strict_inventory_and_dependencies():
+    from astrid.sdk.timeline_export import inventory_elements
+    from astrid.sdk.timeline_import_prepare import _crosscheck_inventory
+
+    source, strict, opaque_rows = _arc4c_legacy_source()
+    assert inventory_elements(source, elements=[]) == strict
+    legacy = {"format": "astrid.timeline/1", "name": "Legacy", "elements": opaque_rows + strict}
+    current = {"format": "astrid.timeline/1", "name": "Current", "elements": copy.deepcopy(strict)}
+
+    # Accepted, and the inventory it returns is the strict one, not the recount.
+    assert _crosscheck_inventory(source, legacy, elements=[]) == strict
+    assert _crosscheck_inventory(source, current, elements=[]) == strict
+
+    # The dependency list prepare_import reports is the strict one too: the
+    # opaque pin on a pack this installation lacks neither refuses nor appears.
+    legacy_result = prepare_import(source, legacy, {}, "target", elements=[], timeline_id="target-timeline")
+    current_result = prepare_import(source, current, {}, "target", elements=[], timeline_id="target-timeline")
+    assert legacy_result["differences"] == {"missing_effects": strict, "different_effects": []}
+    assert legacy_result["differences"] == current_result["differences"]
+    assert legacy_result["publication"] == current_result["publication"]
+
+    # Wrong counts still refuse, before any candidate is built.
+    for rows in (opaque_rows + strict + [{"packId": "", "kind": "effect", "id": "extra", "revision": "", "pinned": False}],
+                 opaque_rows[1:] + strict,
+                 [{**opaque_rows[0], "id": "renamed"}] + opaque_rows[1:] + strict):
+        with pytest.raises(TimelineEditError, match="inventory does not match"):
+            _crosscheck_inventory(source, {**legacy, "elements": rows}, elements=[])
+        with pytest.raises(TimelineEditError):
+            prepare_import(source, {**legacy, "elements": rows}, {}, "target", elements=[], timeline_id="target-timeline")
+
+
+def test_legacy_manifest_strict_rows_keep_installation_checks():
+    from astrid.sdk.timeline_import_prepare import import_differences
+
+    source, strict, opaque_rows = _arc4c_legacy_source()
+    real = next(row for row in strict if row["id"] == "real-transition")
+    installed = {"packId": "arc4c.pack", "kind": "transition", "id": "real-transition", "revision": "sha256:new"}
+    legacy = {"format": "astrid.timeline/1",
+              "elements": opaque_rows + _ARC4C_BASE + [{**real, "revision": "sha256:old"}]}
+    # The strict rows are checked against the installation as before (here a
+    # newer unpinned revision, and a missing unpinned effect); the opaque rows are not.
+    assert import_differences(source, legacy, elements=[installed]) == {
+        "missing_effects": _ARC4C_BASE, "different_effects": [{**real, "revision": "sha256:old"}]}
+
+    # A strict pin this installation cannot provide still refuses.
+    pinned_clip = source["parent"]["clips"][0]
+    for clip in (pinned_clip, source["parent"]["config"]["clips"][0]):
+        clip["transition"]["revision"] = "sha256:" + "2" * 64
+    strict_pin = {**real, "revision": "sha256:" + "2" * 64, "pinned": True}
+    for rows in (opaque_rows + _ARC4C_BASE + [strict_pin], _ARC4C_BASE + [strict_pin]):
+        with pytest.raises(TimelineEditError, match="pins real-transition at a revision"):
+            import_differences(source, {"format": "astrid.timeline/1", "elements": rows}, elements=[])
+        with pytest.raises(TimelineEditError, match="pins real-transition at a revision"):
+            prepare_import(source, {"format": "astrid.timeline/1", "elements": rows}, {}, "target",
+                           elements=[], timeline_id="target-timeline")
