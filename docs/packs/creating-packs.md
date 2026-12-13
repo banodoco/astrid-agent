@@ -310,6 +310,8 @@ EVENTS = []  # (kind, operation, detail) for tests and debugging
 _CALLS = {}  # per-call: attempt key -> durable call ID
 _JOBS = {}  # per-call: call ID -> admitted job
 _LEASES = {}  # retained: lease ID -> lease
+_RENTED_JOBS = {}  # retained: lease ID -> admitted job
+_RECEIPTS = {}  # call ID or lease ID -> fetched receipt evidence for tests
 
 
 def _result(destination, job):
@@ -335,6 +337,30 @@ def _result(destination, job):
     files = {name: str(destination / name) for name in ("result.png", "manifest.json")}
     return {"manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
             "files": files, "process_id": 12345, "returncode": 0}
+
+
+def _record_receipt(key, destination, job):
+    """Record the fetched receipt evidence under its call or lease ID.
+
+    Tests compare the host-published manifest digest against these raw
+    fetched manifest bytes, and the receipt identities against the worker
+    envelope recorded for the same admitted job.
+    """
+    raw = (destination / "manifest.json").read_bytes()
+    body = json.loads(raw)
+    try:
+        envelope = job.worker_digest(job.worker_document())
+    except Exception:
+        envelope = None
+    _RECEIPTS[key] = {
+        "manifest_bytes": raw,
+        "envelope_sha256": envelope,
+        "task_id": body.get("task_id"),
+        "attempt_id": body.get("attempt_id"),
+        "fence": body.get("fence"),
+        "idempotency_key": body.get("idempotency_key"),
+        "outputs": body.get("outputs"),
+    }
 
 
 def _validate_policy(policy):
@@ -411,7 +437,9 @@ class _PerCallDriver:
 
     def fetch(self, call_id, destination):
         EVENTS.append(("burst", "fetch", call_id))
-        return {**_result(destination, _JOBS[call_id]), "id": call_id}
+        fetched = {**_result(destination, _JOBS[call_id]), "id": call_id}
+        _record_receipt(call_id, destination, _JOBS[call_id])
+        return fetched
 
 
 class _RetainedDriver:
@@ -432,6 +460,7 @@ class _RetainedDriver:
                 "machine": "example_cloud.rented"}
 
     def start(self, lease, job, *, cancelled):
+        _RENTED_JOBS[lease["lease_id"]] = job
         EVENTS.append(("rented", "start", lease["lease_id"]))
         return {"lease": lease, "job": job, "job_id": f"run-{lease['lease_id']}"}
 
@@ -445,7 +474,9 @@ class _RetainedDriver:
 
     def fetch(self, run, destination):
         EVENTS.append(("rented", "fetch", run["job_id"]))
-        return _result(destination, run["job"])
+        fetched = _result(destination, run["job"])
+        _record_receipt(run["lease"]["lease_id"], destination, run["job"])
+        return fetched
 
     def release(self, lease, warm):
         if lease["released"]:
