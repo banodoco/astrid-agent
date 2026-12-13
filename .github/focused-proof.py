@@ -19,6 +19,9 @@ OFFLINE_CPU_INTEGRATION_FILES = frozenset({
     'tests/integrations/test_remote_machine_cpu.py',
     'tests/integrations/test_workflow_file_placements_cpu.py',
 })
+# Files that run in their own hosted job: a very long file whose pytest process the runner has lost
+# mid-file (astrid-dev#4565), so a loss shows up on its own job and not on the other selectors.
+OWN_JOB_FILES = ('tests/integrations/test_remote_machine_cpu.py',)
 
 if KIND == "python":
     SIMPLE = r"tests/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.py(?:::[A-Za-z0-9_][A-Za-z0-9_]*(?:\[[A-Za-z0-9_.-]+\])?)*"
@@ -103,6 +106,13 @@ def pytest_command(selector, report, deselect=()):
     marker = ['-m', override] if override else []
     return [*pytest, '-q', '-rA', *marker, selector, *(arg for node in deselect for arg in ('--deselect', node)), f'--junitxml={report}']
 
+def for_part(chosen, part):
+    """The selectors a job runs: PART 'main' skips the own-job files, 'remote' runs only them, '' runs all."""
+    if part not in ('main', 'remote'):
+        return chosen
+    own = [selector for selector in chosen if selector.split('::', 1)[0] in OWN_JOB_FILES]
+    return own if part == 'remote' else [selector for selector in chosen if selector not in own]
+
 def trailer(message):
     # git's trailer parser excludes lookalikes in the body and handles the final block.
     p = subprocess.run(['git', 'interpret-trailers', '--parse'], input=message, text=True, capture_output=True, check=True)
@@ -119,6 +129,11 @@ def run():
     message = subprocess.check_output(['git', 'show', '-s', '--format=%B', 'HEAD'], text=True)
     chosen = selectors(explicit if explicit.strip() else trailer(message))
     deselect = deselections(os.environ.get('PROOF_DESELECT', ''))
+    part = os.environ.get('FOCUSED_PART', '')
+    chosen = for_part(chosen, part)
+    if not chosen:
+        print(f'focused proof: no selector for part {part!r}; nothing to run', flush=True)
+        return 0
     reports = Path(os.environ['REPORT_DIR'])
     reports.mkdir(parents=True, exist_ok=True)
     if any(uses_h3_engine(selector) for selector in chosen):
@@ -177,6 +192,16 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(command[:3], [sys.executable, '-m', 'pytest'])
         for value in ('-k x', 'tests/test_a.py\n--deselect=x', 'scripts/test_a.py::t[x]'):
             with self.subTest(value=value), self.assertRaises(ValueError): deselections(value)
+    def test_own_job_files_split_by_part(self):
+        own = 'tests/integrations/test_remote_machine_cpu.py'
+        chosen = ['tests/a/test_x.py', own, f'{own}::test_y[p]', 'tests/b/test_z.py']
+        self.assertEqual(for_part(chosen, ''), chosen)
+        self.assertEqual(for_part(chosen, 'remote'), [own, f'{own}::test_y[p]'])
+        self.assertEqual(for_part(chosen, 'main'), ['tests/a/test_x.py', 'tests/b/test_z.py'])
+        self.assertEqual(for_part(['tests/a/test_x.py'], 'remote'), [])
+        self.assertEqual(for_part([own], 'main'), [])
+        self.assertEqual(for_part(chosen, 'other'), chosen)
+
     def test_trailer(self):
         self.assertEqual(trailer('Subject\n\nProof: one two\n'), 'one two')
         for message in ('Subject\n\nbody Proof: nope\n', 'Subject\n\nProof: a\nProof: b\n'):

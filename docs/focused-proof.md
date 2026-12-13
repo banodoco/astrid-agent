@@ -20,3 +20,7 @@ tests/packs/h3_av/test_generation.py tests/packs/h3_av/test_native_v2_contract.p
 ```
 
 The run uploads JUnit XML per selector, including failures when a report is produced. This workflow uses the repository's normal unit-test setup and default lane exclusions.
+
+## Own-job files
+
+The workflow runs as two jobs from one definition (`strategy.matrix.part`: `main` and `remote`). The `remote` job runs only the files listed in `OWN_JOB_FILES` in `.github/focused-proof.py` (today `tests/integrations/test_remote_machine_cpu.py`, whose pytest process the hosted runner has lost mid-file, see astrid-dev#4565); the `main` job runs every other selector. A job with no selector of its own passes without running anything, so the run's conclusion is the conclusion of both jobs. Selectors and the commit's Proof trailer are unchanged.
