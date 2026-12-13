@@ -291,6 +291,20 @@ def without_fingerprints() -> Iterator[None]:
         _FINGERPRINTS_ENABLED = previous
 
 
+_READ_DIGESTS: dict[str, str] | None = None
+
+
+@contextmanager
+def recording_read_digests() -> Iterator[dict[str, str]]:
+    """Record the sha256 of each element file's bytes as fingerprinting reads them."""
+    global _READ_DIGESTS
+    previous, _READ_DIGESTS = _READ_DIGESTS, {}
+    try:
+        yield _READ_DIGESTS
+    finally:
+        _READ_DIGESTS = previous
+
+
 def _fingerprint_element(element: ElementDefinition) -> str:
     if not _FINGERPRINTS_ENABLED:
         return ""
@@ -326,7 +340,12 @@ def _fingerprint_element(element: ElementDefinition) -> str:
     for key in sorted(files):
         digest.update(key.encode("utf-8"))
         digest.update(b"\0")
-        digest.update(files[key].read_bytes())
+        content = files[key].read_bytes()
+        if _READ_DIGESTS is not None:
+            path, content_digest = str(files[key].resolve()), hashlib.sha256(content).hexdigest()
+            # A file read twice with different bytes changed during discovery.
+            _READ_DIGESTS[path] = content_digest if _READ_DIGESTS.get(path, content_digest) == content_digest else ""
+        digest.update(content)
         digest.update(b"\0")
     return digest.hexdigest()
 
