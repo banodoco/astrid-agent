@@ -1168,6 +1168,23 @@ def _prepare_timeline_revision_diff(*, project: str, timeline_ref: str,
             "project_id": scope[0], "timeline_id": scope[1], **sides}
 
 
+def _render_streaming_memory_budget_bytes() -> int:
+    """Return the owner streaming allocation the Remotion renderer reads.
+
+    The renderer streams frames only when this allocation is supplied, so
+    admission must charge the same streamed estimate instead of reserving
+    the disk frame sequence for a render that will never write one.
+    """
+
+    raw = os.environ.get("ASTRID_REMOTION_STREAM_MEMORY_BUDGET_BYTES", "0")
+    try:
+        return int(raw)
+    except (TypeError, ValueError) as exc:
+        raise CapabilityValidationError(
+            "invalid owner streaming memory allocation"
+        ) from exc
+
+
 def _assert_render_disk_preflight(
     storage_estimate: Mapping[str, Any],
     *,
@@ -1200,12 +1217,68 @@ def _assert_render_disk_preflight(
         options = "this is already a review render; render a shorter timeline or free disk space"
     else:
         options = "for a preview, render a review (640x360); or render a shorter timeline"
-    raise CapabilityPreconditionError(
+    breakdown: dict[str, int] = {}
+    for key in (
+        "estimated_scratch_bytes",
+        "estimated_output_bytes",
+        "estimated_total_bytes",
+        "managed_input_bytes",
+        "managed_entry_bytes",
+        "effect_asset_bytes",
+        "snapshot_bytes",
+        "audio_pcm_working_bytes",
+        "inline_audio_mix_working_bytes",
+        "frame_sequence_bytes",
+        "alpha_frame_working_bytes",
+        "encoded_working_copy_bytes",
+        "staged_output_bytes",
+        "phase_working_bytes",
+        "base_bytes",
+        "peak_before_guard_bytes",
+        "operational_guard_bytes",
+        "remotion_runtime_workspace_bytes",
+        "streaming_memory_budget_bytes",
+        "streaming_memory_required_bytes",
+    ):
+        if key not in storage_estimate:
+            continue
+        value = storage_estimate[key]
+        if isinstance(value, bool):
+            continue
+        if not isinstance(value, int):
+            try:
+                value = int(value)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                continue
+        breakdown[key] = int(value)
+    breakdown.setdefault("estimated_scratch_bytes", scratch_bytes)
+    breakdown.setdefault("estimated_output_bytes", output_bytes)
+    breakdown.setdefault("estimated_total_bytes", required)
+    breakdown_text = ", ".join(
+        f"{key}={value}" for key, value in breakdown.items()
+    )
+    error = CapabilityPreconditionError(
         f"rendering.render needs about {required / _GIB:.2f} GiB of scratch and output for "
         f"{frames} frames at {width}x{height}, but only {free / _GIB:.2f} GiB is free on "
-        f"{target}. Options: {options}; or free disk space, or point TMPDIR at a larger "
+        f"{target}. Breakdown (bytes): {breakdown_text}. "
+        f"Options: {options}; or free disk space, or point TMPDIR at a larger "
         "volume before the pack host starts."
     )
+    details: dict[str, Any] = {
+        "breakdown": dict(breakdown),
+        "storage_estimate_breakdown": dict(breakdown),
+        **breakdown,
+        "required_bytes": required,
+        "free_bytes": free,
+        "scratch_bytes": scratch_bytes,
+        "output_bytes": output_bytes,
+    }
+    if "streams_frames" in storage_estimate:
+        details["streams_frames"] = bool(storage_estimate["streams_frames"])
+    if "frame_scratch_mode" in storage_estimate:
+        details["frame_scratch_mode"] = str(storage_estimate["frame_scratch_mode"])
+    error.details = details  # type: ignore[attr-defined]
+    raise error
 
 
 def _render_reuse_toolchain_digest() -> str | None:
@@ -4911,6 +4984,7 @@ def invoke(
                         requested_profile=(inputs or {}).get("profile"),
                         review_render=bool((inputs or {}).get("review")),
                         window=(inputs or {}).get("render_window"),
+                        streaming_memory_budget_bytes=_render_streaming_memory_budget_bytes(),
                     )
                 except StorageEstimateError as exc:
                     raise CapabilityValidationError(str(exc)) from exc
