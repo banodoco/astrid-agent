@@ -512,3 +512,56 @@ def test_prepare_import_requires_every_transcript_reference(monkeypatch):
     _inventory(monkeypatch, [])
     with pytest.raises(TimelineEditError, match="no carried transcript"):
         prepare_import(source, {"format": "astrid.timeline/1", "elements": []}, {}, "target", timeline_id=str(uuid.uuid4()))
+
+
+def test_prepare_import_remaps_only_declared_transcript_references(monkeypatch):
+    # ARC-4b (Plan 137, fields.md P1): the declared association at
+    # /parent/config/bundle/transcriptReferences is remapped into the new
+    # project; same-name opaque controls are preserved verbatim.
+    source = _chapter_bundle()
+    source_project = source["project_id"]
+    shot_id = source["placements"][-1]["shot_id"]
+    media_id = next(iter(source["shots"][shot_id]["internal_timeline"]["registry"]["assets"].values()))["media_id"]
+    source_document_id = _document_id(source_project, media_id, "default")
+    row = {"assetId": "asset-arc2-a", "documentId": source_document_id}
+    opaque_parent = {"schema": "media.transcript.references/v1", "associations": [dict(row)]}
+    opaque_shot = {"associations": [{"documentId": "transcript:opaque-only"}]}
+    source["parent"]["config"]["bundle"]["transcriptReferences"] = {
+        "schema": "media.transcript.references/v1",
+        "associations": [dict(row)],
+    }
+    source["parent"]["opaque_authoring"] = {"transcriptReferences": copy.deepcopy(opaque_parent)}
+    source["shots"][shot_id]["payload"]["opaque"] = {"transcriptReferences": copy.deepcopy(opaque_shot)}
+    _inventory(monkeypatch, [])
+    content = {"schema": "media.transcript/v1", "media_id": media_id, "source_id": "default", "segments": []}
+    result = prepare_import(
+        source,
+        {"format": "astrid.timeline/1", "name": "Opaque twin", "elements": []},
+        {"transcripts/source.json": {"document_id": source_document_id, "kind": "media.transcript", "content": content}},
+        "target-project",
+        timeline_id="target-timeline",
+    )
+    new_document_id = _document_id("target-project", media_id, "default")
+    assert new_document_id != source_document_id
+    parent = result["publication"]["parent_composition"]
+    assert parent["config"]["bundle"]["transcriptReferences"]["associations"] == [
+        {"assetId": "asset-arc2-a", "documentId": new_document_id}
+    ]
+    assert parent["opaque_authoring"]["transcriptReferences"] == opaque_parent
+    copied_opaque = next(row for row in result["publication"]["shot_revisions"] if "opaque" in row["payload"])
+    assert copied_opaque["payload"]["opaque"] == {"transcriptReferences": opaque_shot}
+    assert [row["document_id"] for row in result["transcripts"]] == [new_document_id]
+
+
+def test_prepare_import_ignores_opaque_transcript_references_without_declared_slot(monkeypatch):
+    # Without a declared association, opaque same-name data selects nothing:
+    # its missing document and absent schema must not refuse the import.
+    source = _source_bundle()
+    opaque = {"associations": [{"documentId": "transcript:missing-opaque"}]}
+    source["parent"]["opaque_authoring"] = {"transcriptReferences": copy.deepcopy(opaque)}
+    _inventory(monkeypatch, [])
+    result = prepare_import(source, {"format": "astrid.timeline/1", "elements": []}, {}, "target-project",
+                            elements=[], timeline_id="target-timeline")
+    parent = result["publication"]["parent_composition"]
+    assert parent["opaque_authoring"]["transcriptReferences"] == opaque
+    assert result["transcripts"] == []

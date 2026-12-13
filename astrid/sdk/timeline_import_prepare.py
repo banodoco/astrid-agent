@@ -189,31 +189,36 @@ def _transcript_documents(transcripts: Any, source_project: str) -> dict[str, di
 
 def _rewrite_transcript_references(value: Any, source_docs: Mapping[str, Mapping[str, Any]], target_project: str,
                                    target_docs: dict[str, dict[str, Any]], seen_refs: set[str]) -> None:
-    if isinstance(value, dict):
-        references = value.get("transcriptReferences")
-        if isinstance(references, dict):
-            if references.get("schema") != TRANSCRIPT_REFERENCES_SCHEMA:
-                _fail("timeline contains unsupported transcriptReferences schema")
-            associations = references.get("associations")
-            if not isinstance(associations, list):
-                _fail("timeline transcriptReferences.associations must be an array")
-            for association in associations:
-                if not isinstance(association, dict) or not isinstance(association.get("documentId"), str):
-                    _fail("timeline contains a malformed transcript association")
-                source_id = association["documentId"]
-                document = source_docs.get(source_id)
-                if document is None:
-                    _fail(f"timeline transcript reference {source_id!r} has no carried transcript")
-                content = document["content"]
-                new_id = _document_id(target_project, str(content["media_id"]), str(content["source_id"]))
-                association["documentId"] = new_id
-                seen_refs.add(source_id)
-                target_docs[new_id] = {"document_id": new_id, "kind": "media.transcript", "content": copy.deepcopy(content)}
-        for child in value.values():
-            _rewrite_transcript_references(child, source_docs, target_project, target_docs, seen_refs)
-    elif isinstance(value, list):
-        for child in value:
-            _rewrite_transcript_references(child, source_docs, target_project, target_docs, seen_refs)
+    """Remap only the declared associations at /parent/config/bundle/transcriptReferences.
+
+    Same-name transcriptReferences data anywhere else is opaque authored
+    data: preserve it verbatim, and neither validate nor rewrite it here.
+    Unsupported shapes at the declared slot still fail closed; export is
+    expected to have refused them already.
+    """
+    parent = value.get("parent") if isinstance(value, dict) else None
+    config = parent.get("config") if isinstance(parent, dict) else None
+    bundle = config.get("bundle") if isinstance(config, dict) else None
+    if not isinstance(bundle, dict) or "transcriptReferences" not in bundle:
+        return
+    references = bundle["transcriptReferences"]
+    if not isinstance(references, dict) or references.get("schema") != TRANSCRIPT_REFERENCES_SCHEMA:
+        _fail("timeline contains unsupported transcriptReferences schema")
+    associations = references.get("associations")
+    if not isinstance(associations, list):
+        _fail("timeline transcriptReferences.associations must be an array")
+    for association in associations:
+        if not isinstance(association, dict) or not isinstance(association.get("documentId"), str):
+            _fail("timeline contains a malformed transcript association")
+        source_id = association["documentId"]
+        document = source_docs.get(source_id)
+        if document is None:
+            _fail(f"timeline transcript reference {source_id!r} has no carried transcript")
+        content = document["content"]
+        new_id = _document_id(target_project, str(content["media_id"]), str(content["source_id"]))
+        association["documentId"] = new_id
+        seen_refs.add(source_id)
+        target_docs[new_id] = {"document_id": new_id, "kind": "media.transcript", "content": copy.deepcopy(content)}
 
 
 def _retarget_text_bindings(source: Mapping[str, Any], copied: dict[str, Any], target_project: str,
