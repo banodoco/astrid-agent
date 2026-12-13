@@ -38,13 +38,12 @@ from astrid.core.pack.validate import validate_pack
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKS_DIR = REPO_ROOT / "astrid" / "packs"
 
+# iteration, youtube and moirae moved to poms_packs (D10:
+# config/astrid-beta-capabilities.json) and are no longer shipped here.
 PORTFOLIO_PACK_IDS = [
     "rendering",
     "training",
-    "iteration",
-    "youtube",
     "vibecomfy",
-    "moirae",
     "runpod",
 ]
 
@@ -55,10 +54,7 @@ PORTFOLIO_PACK_IDS = [
 REPRESENTATIVE_EXECUTORS: dict[str, str] = {
     "rendering": "rendering.render",
     "training": "training.search_loras",
-    "iteration": "iteration.assemble",
-    "youtube": "youtube.youtube_audio",
     "vibecomfy": "vibecomfy.validate",
-    "moirae": "moirae.moirae",
     "runpod": "runpod.session",
 }
 
@@ -191,8 +187,6 @@ def test_representative_executor_dispatches_external(pack_id: str) -> None:
         if not port.required:
             continue
         inputs[port.name] = inputs.get(port.name, "x")
-    if executor_id == "youtube.youtube_audio":
-        inputs["query"] = "x"
     request = ExecutorRunRequest(
         executor_id=executor_id,
         out=Path(tempfile.mkdtemp()),
