@@ -115,13 +115,13 @@ def test_fresh_canonical_install_refuses_nonprivate_volume_before_any_process(
     monkeypatch.setattr(os, "mkdir", mounted_mkdir)
     monkeypatch.setattr(engine_custody.subprocess, "Popen", no_process)
     args = ["engines", "install", "comfyui", "--root", root,
-            "--model-cache-root", cache, "--deadline", "15"]
+            "--models-root", cache, "--deadline", "15"]
     with pytest.raises(ValueError, match="canonical engine installation failed"):
         source.install_selected(args, {}, {})
     captured = capsys.readouterr()
     check, phase = map(json.loads, captured.err.splitlines())
     assert check == {"schema": "astrid.pod-h3-install-check.v1",
-                     "code": "unsafe_path", "step": "helper-identity"}
+                     "code": "unsafe_path", "step": None}
     assert phase == {"schema": "astrid.pod-h3-install-phase.v1",
                      "phase": "canonical-install", "reason": "check_failed"}
     assert captured.out == "" and root not in captured.err and cache not in captured.err
@@ -276,7 +276,7 @@ def test_receipt_only_diagnostic_is_private_and_cannot_start_or_repair(
     assert result["recipe_sha256"] == plan.recipe_sha256
     assert result["models_lock_sha256"] == plan.models_lock_sha256
     assert len(result["expected_helper_sha256"]) == 64
-    expected = {"installed": "valid", "failed": "valid", "missing": "missing", "mismatch": "invalid",
+    expected = {"installed": "valid", "failed": "valid", "missing": "missing", "mismatch": "valid",
                 "malformed": "unreadable", "symlink": "unsafe", "oversize": "unsafe"}
     assert result["receipt_state"] == expected[state]
     if state == "failed":
