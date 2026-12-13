@@ -1194,6 +1194,25 @@ def test_runtime_shutdown_refuses_foreign_owner_before_effects(harness, field, v
     assert process.poll() is None and h.marker() == state
 
 
+def test_runtime_shutdown_retires_predecessor_registration(harness):
+    """A consistent registration pair bound to the previous Runtime instance
+    (same support root and source) is handed over on down, not refused."""
+    from astrid.services import prepare_pack_host_shutdown
+    h = harness
+    process, _ = h.host()
+    h.register(process.pid)
+    for name in ("generic-host.json", "generic-host.ready.json"):
+        data = h.marker(name)
+        data["runtime_instance_id"] = "previous-instance"
+        (h.support / name).write_text(json.dumps(data), encoding="utf-8")
+    stop = prepare_pack_host_shutdown(support_root=h.support, source_checkout=h.source,
+                                      runtime_instance_id="instance-1")
+    stop()
+    assert process.poll() is not None
+    assert not (h.support / "generic-host.json").exists()
+    assert not (h.support / "generic-host.ready.json").exists()
+
+
 def test_runtime_shutdown_preserves_unscoped_absence(harness):
     from astrid.services import prepare_pack_host_shutdown
     h = harness

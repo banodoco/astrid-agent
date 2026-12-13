@@ -34,8 +34,22 @@ def prepare_pack_host_shutdown(*, support_root: Path, source_checkout: Path,
     state = read_state()
     kernel_host = None
     managed = bool(state and state.get("runtime_service_launch_id"))
+    # A consistent registration/ready pair bound to the previous Runtime
+    # instance in this same support root and source checkout is a predecessor
+    # hand-over after a restart, not a foreign owner: the selected owner may
+    # retire it below. An inconsistent pair (or any root/source difference)
+    # still refuses before effects.
+    ready = hosts._read_object(support_root / "generic-host.ready.json") if state is not None else None
+    predecessor = bool(
+        state is not None and runtime_instance_id
+        and state.get("runtime_instance_id") != runtime_instance_id
+        and ready is not None
+        and ready.get("runtime_instance_id") == state.get("runtime_instance_id")
+        and str(ready.get("pid")) == str(state.get("pid"))
+        and str(ready.get("process_birth_id")) == str(state.get("process_birth_id")))
     if state is not None:
-        if (not runtime_instance_id or state.get("runtime_instance_id") != runtime_instance_id
+        if (not runtime_instance_id
+                or (state.get("runtime_instance_id") != runtime_instance_id and not predecessor)
                 or state.get("support_root") != str(support_root)
                 or state.get("source_checkout") != str(source_checkout.resolve())):
             raise hosts.PackHostBootstrapError("pack host registration differs from the selected Runtime owner")
@@ -74,7 +88,7 @@ def prepare_pack_host_shutdown(*, support_root: Path, source_checkout: Path,
             if state is not None:
                 if hosts._registered_host_status(state) == "foreign":
                     raise hosts.PackHostBootstrapError("registered process changed during Runtime shutdown")
-                if managed:
+                if managed and not predecessor:
                     # Runtime owns the supervised Job. Its next foreground
                     # service owns consumption of the existing drain receipt.
                     verify_exit()
