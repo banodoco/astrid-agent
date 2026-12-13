@@ -19,7 +19,7 @@ from astrid_runtime_client.contract_metadata import SCHEMA_DIGEST
 
 def test_launcher_wait_outlasts_runtime_admission(monkeypatch):
     monkeypatch.delenv("ASTRID_RUNTIME_ADMISSION_TIMEOUT_SECONDS", raising=False)
-    assert autobootstrap._launcher_timeout() == 135.0
+    assert autobootstrap._launcher_timeout() == 615.0
     monkeypatch.setenv("ASTRID_RUNTIME_ADMISSION_TIMEOUT_SECONDS", "300")
     assert autobootstrap._launcher_timeout() == 315.0
 
