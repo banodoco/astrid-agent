@@ -104,6 +104,8 @@ def _failed_census(reason: str) -> _Census:
 
 def _census_message(message: str, census: Mapping[int, _ProcessInfo]) -> str:
     reason = getattr(census, "failure", None)
+    detail = getattr(census, "coverage_detail", None)  # launch-coverage diagnostic only
+    reason = "; ".join(part for part in (reason, detail and f"coverage: {detail}") if part)
     return f"{message}: {reason}" if reason else message
 
 
@@ -494,17 +496,26 @@ def _linux_coverage_births(process):
     return custody, births
 
 
+def _coverage_refused(snapshot, why: str) -> bool:
+    """Diagnostic only: name why launch coverage could not even be checked."""
+    try:
+        snapshot.coverage_detail = why
+    except AttributeError:
+        pass
+    return False
+
+
 def _tree_census_complete(process, snapshot) -> bool:
     if _census_complete(snapshot):
         return True
     custody, births = _linux_coverage_births(process)
     root_birth = getattr(process, "_astrid_process_birth", None)
     if not isinstance(custody, ProcessCustody) or custody.process is not process:
-        return False
+        return _coverage_refused(snapshot, "no retained ProcessCustody for this launch")
     root_entry = custody._handles.get(process.pid)
     if (linux_birth_scope(root_birth) is None or root_entry is None
             or root_entry[0] != root_birth or root_entry[1] is None):
-        return False
+        return _coverage_refused(snapshot, "launch root custody entry absent, changed or released")
     groups, sessions = _linux_private_selectors(process)
     return _scoped_linux_census_complete(
         snapshot, births, getattr(custody, "_linux_birth_clocks", {}),

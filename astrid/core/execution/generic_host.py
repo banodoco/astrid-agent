@@ -17539,6 +17539,10 @@ class _NativeEngineGraph:
         argv = [profile["engine_executable"], str(adapter_path), json.dumps(payload, sort_keys=True, separators=(",", ":"))]
         env = {key: value for key, value in filesystem.environ.items() if key in {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "PYTHONPATH", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "COMFYUI_PATH"}}
         env.update(self.engine.child_environment(argv, start_new_session=True))
+        from astrid.core.execution.process_group import _record_launch_ancestors
+
+        # Before the tree exists no orphan of it can exist: record who can adopt one.
+        launch_ancestors = _record_launch_ancestors() if sys.platform.startswith("linux") else None
         with (root / "daemon.log").open("xb") as log:
             self._engine_spawn_started = True
             self.process = platform.spawn_tree(
@@ -17547,6 +17551,7 @@ class _NativeEngineGraph:
                 stdout=subprocess.DEVNULL, stderr=log, close_fds=True,
             )
         self.process._astrid_custody = self.custody
+        self.process._astrid_launch_ancestors = launch_ancestors
         self.process._astrid_process_group_id = self.process.pid
         self.custody._launch_broker = self.engine
         self.custody.bind_launch(self.process)

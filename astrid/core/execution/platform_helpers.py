@@ -196,25 +196,39 @@ def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessio
     if not unresolved:
         return False  # An unexplained partial result cannot be excluded.
     return _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved,
-                                         groups=groups, sessions=sessions, ancestry=launch_ancestors)
+                                         groups=groups, sessions=sessions, ancestry=launch_ancestors,
+                                         explain=True)
 
 
 def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, groups=(), sessions=(),
-                                  ancestry=None) -> bool:
-    """Check specified unresolved rows; this alone never certifies a census."""
+                                  ancestry=None, explain=False) -> bool:
+    """Check specified unresolved rows; this alone never certifies a census.
+
+    For launch coverage (``explain``), the first refusal is recorded on the
+    snapshot as a diagnostic (``coverage_detail``) for the refusal message;
+    it decides nothing.
+    """
     from .process_group import _clock_for_birth, linux_birth_scope
+
+    def refuse(why: str) -> bool:
+        if explain:
+            try:
+                snapshot.coverage_detail = why[:400]
+            except AttributeError:
+                pass
+        return False
 
     if (not sys.platform.startswith("linux") or not snapshot
             or getattr(snapshot, "status", None) not in {"partial", "complete"}):
-        return False
+        return refuse("census status unusable")
     clock = _eligible_linux_clock(getattr(snapshot, "topology_clock", None))
     if clock is None or not births or getattr(snapshot, "topology_scope", None) != {
         "boot_id": clock["boot_id"], "pidns_inode": clock["pidns_inode"],
     }:
-        return False
+        return refuse("census clock or topology scope unusable")
     if any(_clock_for_birth(birth, clocks.get((pid, birth))) != clock
            for pid, birth in births):
-        return False
+        return refuse("launch birth clock differs from census clock")
     oldest = min(int(linux_birth_scope(birth)[0]) for _, birth in births)
     owned = {pid for pid, _ in births}
     topology = getattr(snapshot, "topology", {})
@@ -225,33 +239,51 @@ def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, group
                 | set(getattr(snapshot, "identity_unavailable", {}))):
         row = topology.get(pid)
         if not isinstance(row, Mapping) or pid in owned:
-            return False
+            return refuse(f"row {pid}: no topology ({getattr(snapshot, 'unknown', {}).get(pid, 'unclassified')}) or owned")
         if (type(pid) is not int or pid <= 0 or type(row.get("pid")) is not int or row["pid"] != pid
                 or any(type(row.get(key)) is not int or row[key] < 0
                        for key in ("parent_pid", "process_group", "session_id"))
                 or row.get("kind") not in {"live", "exited"}):
-            return False
+            return refuse(f"row {pid}: malformed topology {row}")
         tick = row.get("start_ticks")
         if (not isinstance(tick, str) or not tick.isascii() or not tick.isdigit()
                 or row["parent_pid"] in owned
                 or row["process_group"] in groups or row["session_id"] in sessions):
-            return False
+            return refuse(f"row {pid}: owned parent, private group/session or bad ticks {row}")
         live = snapshot.get(pid)
         if live is not None:
             scope = linux_birth_scope(live.birth)
             if (scope is None or scope[0] != tick or row["kind"] != "live"
                     or (live.ppid, live.pgid, live.session) !=
                     (row["parent_pid"], row["process_group"], row["session_id"])):
-                return False
+                return refuse(f"row {pid}: live row disagrees with topology")
         witness = getattr(snapshot, "exited", {}).get(pid)
         if witness is not None:
             scope = linux_birth_scope(witness)
             if scope is None or scope[0] != tick or row["kind"] != "exited":
-                return False
+                return refuse(f"row {pid}: zombie witness disagrees with topology")
         if int(tick) >= oldest and not (adopters is not None and _linux_outside_launch_proven(
                 snapshot, pid, oldest, owned, groups, sessions, adopters)):
-            return False
+            return refuse(f"row {pid} {row} started at/after launch ticks {oldest}: "
+                          + _linux_walk_detail(snapshot, pid, adopters))
     return True
+
+
+def _linux_walk_detail(snapshot, pid, adopters) -> str:
+    """Diagnostic only: the recorded parent chain of a refused row."""
+    if adopters is None:
+        return "launcher adopter chain unknown (no launch record or unproven chain)"
+    hops, node = [], pid
+    for _ in range(8):
+        record = _linux_chain_record(snapshot, node)
+        if record is None:
+            hops.append(f"{node}:?")
+            break
+        hops.append(f"{node}<-{record[0]}@{record[1]}")
+        if record[0] in (0, 1):
+            break
+        node = record[0]
+    return "chain " + " ".join(hops) + f"; adopters {sorted(adopters)[:8]}"
 
 
 def _linux_chain_record(snapshot, pid):
