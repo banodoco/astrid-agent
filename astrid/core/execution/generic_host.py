@@ -4283,22 +4283,18 @@ def _task_executed_remotely(task_data: Mapping[str, Any]) -> bool:
 
     Settlement re-derives placement from the immutable task spec (the same
     ``placement_policy`` run_task dispatches on), so a finished remote job is
-    not re-judged against this host's free-space reserve. Unreadable or
-    absent placement stays local and keeps the guard.
+    not re-judged against this host's free-space reserve. Only the
+    materialized ``spec["inputs"]["placement_policy"]`` counts; unreadable
+    or absent placement stays local and keeps the guard.
     """
     try:
         spec = _admitted_task_spec(task_data)
     except Exception:  # noqa: BLE001 - guard must fail closed to local
         return False
-    raw = None
-    for section in ("inputs", "params"):
-        values = spec.get(section) if isinstance(spec, Mapping) else None
-        if isinstance(values, Mapping) and values.get("placement_policy") is not None:
-            raw = values.get("placement_policy")
-            break
-    if raw is None and isinstance(spec, Mapping):
-        raw = spec.get("placement_policy")
-    policy = raw
+    inputs = spec.get("inputs") if isinstance(spec, Mapping) else None
+    if not isinstance(inputs, Mapping):
+        return False
+    policy = inputs.get("placement_policy")
     if isinstance(policy, str):
         try:
             policy = json.loads(policy)
@@ -4382,14 +4378,13 @@ def _task_storage_envelope(
     staged_outputs: list[Mapping[str, Any]],
     *,
     storage_floor_exempt: bool = False,
-    remote_placement: bool = False,
 ) -> dict[str, int] | None:
     """Measure usage before CAS upload and enforce bounded non-render packs."""
     if storage_floor_exempt:
         return None
     _assert_live_storage_envelope(
         None, root, root / "outputs",
-        remote_placement=remote_placement or _task_executed_remotely(task_data),
+        remote_placement=_task_executed_remotely(task_data),
     )
     estimate = _task_storage_estimate(task_data)
     if estimate is None:
