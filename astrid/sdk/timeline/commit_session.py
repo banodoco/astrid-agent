@@ -403,6 +403,7 @@ class _AddedShotClip(_Clip):
         tl.bundle = copy.deepcopy(self._before_birth)
         tl._command_bundle = copy.deepcopy(self._before_birth)
         tl._append([command], label="Add media", capture=True)
+        tl._deferred_shot_overruns.pop((self.shot_id, row_id), None)
         self.data = next(row for row in tl.bundle['shots'][self.shot_id]['internal_timeline']['clips']
                          if row['id'] == row_id)
         return self
@@ -541,6 +542,7 @@ class Timeline(Checkout):
         self._command_bundle = copy.deepcopy(self.bundle)
         self._commands: list[dict[str, Any]] = []
         self._steps: list[dict[str, Any]] = []
+        self._deferred_shot_overruns = {}
         self._free_edits = False
         self._occurrence_timing_writes: list[dict[str, Any]] = []
         self._journal.clear()
@@ -719,6 +721,7 @@ class Timeline(Checkout):
         length = requested_duration if requested_duration is not None else number(
             verified.get("duration_seconds") or 1.0, "hold", positive=True)
         shot_limit = None
+        deferred_overrun_ms = None
         if shot is not None:
             occurrence = next(row for row in self.bundle['placements'] if row['occurrence_id'] == shot.occurrence_id)
             shot_limit = occurrence['duration_ms'] / 1000
@@ -740,8 +743,16 @@ class Timeline(Checkout):
                 if overrun <= _decimal(0.5 / self.fps) + _decimal(1e-12):
                     length = _fit_within(on, shot_limit)
                 else:
-                    raise TimelineEditError(
-                        f"media ends {float(overrun) * 1000:.3f} ms after its shot")
+                    # Defer refusal to commit capture: a later .trim() in this
+                    # commit can still shorten the child. Stage the birth
+                    # clamped to the shot so capture accepts it; commit still
+                    # refuses with this overrun if no later edit fixes it.
+                    fitted = _fit_within(on, shot_limit)
+                    if fitted <= 0:
+                        raise TimelineEditError(
+                            f"media ends {float(overrun) * 1000:.3f} ms after its shot")
+                    length = fitted
+                    deferred_overrun_ms = float(overrun) * 1000
 
         if shot is None and track is not None and kind != "audio":
             # A new track is created at the bottom; media added to it would hide under the picture.
@@ -801,6 +812,13 @@ class Timeline(Checkout):
         added = next((candidate for candidate in rows if candidate.get("id") == identity), None)
         if added is None:
             raise TimelineEditError("media capture did not create the requested clip")
+        if deferred_overrun_ms is not None and shot is not None:
+            self._deferred_shot_overruns[(shot.shot_id, added["id"])] = {
+                "overrun_ms": deferred_overrun_ms,
+                "staged": (added.get("at"), added.get("hold"), added.get("from"), added.get("to")),
+                "occurrence_id": shot.occurrence_id,
+                "image": kind == "image",
+            }
         if shot is not None:
             return _AddedShotClip(self, shot.shot_id, added, before_birth, len(self._commands) - 1)
         return Clip(self, PARENT_SHOT, added)
@@ -999,6 +1017,30 @@ class Timeline(Checkout):
                              hydrate_retained=hydrate_retained)
             self._verified_media = preview_media
             self._free_edits = True
+
+    def _validate_deferred_shot_overruns(self):
+        """Refuse shot children staged clamped at add whose overrun no later edit fixed."""
+        for (shot_id, clip_id), mark in self._deferred_shot_overruns.items():
+            clips = self.bundle.get('shots', {}).get(shot_id, {}).get('internal_timeline', {}).get('clips', [])
+            row = next((candidate for candidate in clips if candidate.get('id') == clip_id), None)
+            if row is None:
+                continue
+            if (row.get('at'), row.get('hold'), row.get('from'), row.get('to')) == mark['staged']:
+                raise TimelineEditError(
+                    f"media ends {mark['overrun_ms']:.3f} ms after its shot")
+            occurrence = next((candidate for candidate in self.bundle.get('placements', [])
+                               if candidate.get('occurrence_id') == mark['occurrence_id']), None)
+            if occurrence is None:
+                continue
+            at = row.get('at')
+            if mark['image']:
+                from .capture import occurrence_start
+
+                at = float(at) - occurrence_start(occurrence)
+            overrun = _decimal(at) + _decimal(row.get('hold')) - _decimal(occurrence['duration_ms'] / 1000)
+            if overrun > _decimal(0.5 / self.fps) + _decimal(1e-12):
+                raise TimelineEditError(
+                    f"media ends {float(overrun) * 1000:.3f} ms after its shot")
 
     def _submission_batch(self):
         """Complete media admission against the final candidate and preserve step boundaries."""
@@ -1323,6 +1365,7 @@ class Timeline(Checkout):
             else:
                 working = self
             working._capture_free_edits()
+            working._validate_deferred_shot_overruns()
             if not working._commands:
                 raise TimelineEditError("no pending timeline edits")
             commands, steps = working._submission_batch()
