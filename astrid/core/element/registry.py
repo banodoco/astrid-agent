@@ -42,6 +42,18 @@ class ElementRegistryError(ElementValidationError):
     """Raised when element registry state is inconsistent."""
 
 
+def _snapshot_kind_registry(
+    registry: ElementKindRegistry,
+) -> ElementKindRegistry:
+    """Return a private copy of a kind catalog.
+
+    A published snapshot must never retain the process-global catalog:
+    registering a kind through any other registry would otherwise mutate
+    the snapshot without the publication lock (#1588).
+    """
+    return deepcopy(registry)
+
+
 _LOGGER = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class ElementSource:
@@ -108,7 +120,9 @@ class ElementRegistry(CapabilityRegistry[tuple[str, str], ElementDefinition]):
         diagnostics: Iterable[SkippedElement] = (),
     ) -> None:
         super().__init__(alias_resolver=alias_resolver)
-        self.element_kind_registry = element_kind_registry or ELEMENT_KIND_REGISTRY
+        self.element_kind_registry = _snapshot_kind_registry(
+            element_kind_registry or ELEMENT_KIND_REGISTRY
+        )
         self.diagnostics: tuple[SkippedElement, ...] = tuple(diagnostics)
         for element in elements:
             self.register(element)
@@ -451,7 +465,7 @@ def load_source_elements(
     from .schema import ELEMENT_MANIFEST_NAMES
 
     elements: list[ElementDefinition] = []
-    registry = element_kind_registry or ELEMENT_KIND_REGISTRY
+    registry = _snapshot_kind_registry(element_kind_registry or ELEMENT_KIND_REGISTRY)
     for kind in registry.canonical_kinds():
         kind_root = source.root / kind
         if not kind_root.is_dir():
@@ -507,7 +521,7 @@ def _element_kind_registry_for_packs(
                     "one pack's extensions.elements.kinds"
                 )
     if not descriptors:
-        return ELEMENT_KIND_REGISTRY
+        return _snapshot_kind_registry(ELEMENT_KIND_REGISTRY)
     try:
         return ElementKindRegistry(descriptors=descriptors)
     except ValueError as exc:
