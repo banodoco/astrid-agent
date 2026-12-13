@@ -11,7 +11,7 @@ The default single-clip command ran on 13 Dec 2026 ([report](https://github.com/
 - **Time:** about 20 s cold start and 64 s of generation.
 - **Cost:** USD 0.14 billed in total.
 
-The `batch` command ran on 13 Dec 2026 with two prompts (a fox in snow, a man at a microphone): both clips played, 3.05 s each with audio. The two containers ran in parallel, with about 31 s of cold start and 62 to 64 s of generation each, and the whole batch took about 2 min. It cost about USD 0.08 billed for both clips.
+The `batch` command ran on 13 Dec 2026 with two prompts (a fox in snow, a man at a microphone): both clips played, 3.05 s each with audio. The two containers ran in parallel, with about 31 s of cold start and 62 to 64 s of generation each, and the whole batch took about 2 min. It cost USD 0.14 billed for both clips, once the billing report had settled.
 
 **Not yet run live:** the `--width`, `--height`, `--length` and `--steps` options. Other sizes and lengths have not been tried on H3.
 
@@ -62,7 +62,7 @@ modal run scripts/modal_smoke/h3_av_smoke.py::batch --prompts-file prompts.txt -
 
 Each line starts its own GPU container at the same time. Clip *i* uses seed `seed + i` and is written as `takes/clip_000.mp4` and so on. A failed clip prints its error and the others carry on. For several takes of one prompt, repeat the line.
 
-**Cost and time:** each clip is its own container, at roughly USD 0.04 to 0.10 for a 3 s clip including the cold start (measured: about USD 0.08 for two). 20 lines means 20 GPUs at once for a couple of minutes. Modal's own limits on your account still apply.
+**Cost and time:** each clip is its own container, at roughly USD 0.07 to 0.10 for a 3 s clip including the cold start (measured: USD 0.14 for two, settled). 20 lines means 20 GPUs at once for a couple of minutes. Modal's own limits on your account still apply.
 
 ## Nothing keeps running
 
