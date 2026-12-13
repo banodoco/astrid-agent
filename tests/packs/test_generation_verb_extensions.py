@@ -104,6 +104,7 @@ def _write_v3_pack(root: Path, pack_id: str, verbs: list[dict[str, str]]) -> Pat
         yaml.safe_dump(
             {
                 "schema_version": 3,
+                "pack_api": "2.3",
                 "id": pack_id,
                 "name": pack_id,
                 "version": "1.0.0",

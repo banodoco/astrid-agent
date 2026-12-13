@@ -1466,11 +1466,11 @@ resources:
         root = self.make_pack_root() / "packs"
         root.mkdir()
         _mirror_first_party_packs_root(root)
-        shutil.rmtree(root / "blender")
+        shutil.rmtree(root / "runpod")
         _write(
-            root / "blender" / "pack.yaml",
-            """id: blender
-name: Blender
+            root / "runpod" / "pack.yaml",
+            """id: runpod
+name: Astrid RunPod
 version: 0.1.0
 agent:
   purpose: Broken test fixture
@@ -1491,7 +1491,7 @@ agent:
         )
         self.assertTrue(
             any(
-                line.startswith("[layout] blender: pack.yaml: missing required field schema_version")
+                line.startswith("[layout] runpod: pack.yaml: missing required field schema_version")
                 for line in errors[1:]
             ),
             errors,

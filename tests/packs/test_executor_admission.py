@@ -34,18 +34,20 @@ def _pack(description: str) -> Path:
     root.mkdir()
     _write(
         root / "pack.yaml",
-        """schema_version: 2
+        """schema_version: 3
+pack_api: "2.3"
 id: test_pack
 name: Test Pack
 version: 0.1.0
 description: A test pack.
-content:
-  executors: executors
+documentation:
+  kind: skill
+  path: docs/SKILL.md
 agent:
   purpose: Testing
 """,
     )
-    _write(root / "skill" / "SKILL.md", "# Test Pack\n\nAgent guide.")
+    _write(root / "docs" / "SKILL.md", "# Test Pack\n\nAgent guide.")
     comp = root / "executors" / "long"
     _write(
         comp / "executor.yaml",
