@@ -423,11 +423,13 @@ def _swn5_base(*, loose_audio=False):
               "at": 0, "hold": 6, "asset": "score-source"}]
     assets = {"score-source": {"type": "audio", "file": "score.wav"}}
     if loose_audio:
-        # The loose lane's 0.5 level sits on its track row, so its definition
-        # differs from both child lanes and merges with neither (V8c).
-        tracks.append({"id": "audio", "kind": "audio", "volume": 0.5})
+        # Audio.md V8c exactly: a plain parent track ``audio`` and a loose
+        # clip carrying the settings (mute false, gain 0.5), gain spelled
+        # ``volume``. The parent row then reads equal to a plain child row.
+        tracks.append({"id": "audio", "kind": "audio"})
         clips.append({"id": "loose-220", "clipType": "media", "track": "audio",
-                      "at": 0, "hold": 6, "asset": "loose-source"})
+                      "at": 0, "hold": 6, "asset": "loose-source",
+                      "volume": 0.5, "muted": False})
         assets["loose-source"] = {"type": "audio", "file": "loose.wav"}
     return {
         "output": {"fps": 24, "resolution": "1280x720"},
@@ -645,16 +647,27 @@ def test_swn5_v8_guide_child_track_keeps_its_status(reverse):
     assert _swn5_peak(first_clip, first_track) == pytest.approx(0.10)
 
 
-def test_swn5_v8_parent_loose_audio_lane_collides_with_nothing():
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("cafe_gain_on", ["track", "clip"])
+def test_swn5_v8_parent_loose_audio_lane_collides_with_nothing(reverse, cafe_gain_on):
     # Audio.md V8c: a parent loose track also id "audio" merges nothing;
     # child instances read as V1 while the parent stem keeps its own clip.
-    projected = project_shot_composition(
-        _swn5_graph(), base_config=_swn5_base(loose_audio=True))
+    # Bar's plain child row equals the plain parent row, and with Cafe's 0.2
+    # on its clip so does Cafe's: equality never merges into a parent lane.
+    graph_kwargs = {"reverse": reverse}
+    if cafe_gain_on == "clip":
+        graph_kwargs.update(cafe_track_volume=None, cafe_clip_extra={"volume": 0.2})
+    base = _swn5_base(loose_audio=True)
+    projected = project_shot_composition(_swn5_graph(**graph_kwargs), base_config=base)
     tracks = {track["id"]: track for track in projected.config["tracks"]}
     loose = next(item for item in projected.config["clips"] if item["id"] == "loose-220")
     assert loose["track"] == "audio"
-    assert tracks["audio"]["volume"] == pytest.approx(0.5)
+    assert tracks["audio"] == {"id": "audio", "kind": "audio"}
+    assert loose["volume"] == pytest.approx(0.5)
     assert _swn5_peak(loose, tracks["audio"]) == pytest.approx(0.25)
+    assert (clip_start_frame(loose, 24), clip_end_frame(loose, 24)) == (0, 144)
+    assert [item["id"] for item in projected.config["clips"]
+            if item["track"] == "audio"] == ["loose-220"]
     first_clip, first_track = _swn5_audio(projected, "occ-1", "cafe-audio")
     second_clip, second_track = _swn5_audio(projected, "occ-2", "bar-audio")
     assert first_clip["track"] != "audio"
@@ -662,6 +675,29 @@ def test_swn5_v8_parent_loose_audio_lane_collides_with_nothing():
     assert first_clip["track"] != second_clip["track"]
     assert _swn5_peak(first_clip, first_track) == pytest.approx(0.10)
     assert _swn5_peak(second_clip, second_track) == pytest.approx(0.50)
+    assert (clip_start_frame(first_clip, 24), clip_end_frame(first_clip, 24)) == (0, 72)
+    assert (clip_start_frame(second_clip, 24), clip_end_frame(second_clip, 24)) == (72, 144)
+    assert first_clip["asset"] == "tone-a" and second_clip["asset"] == "tone-b"
+
+
+@pytest.mark.parametrize(("child_extra", "expected"), [
+    ({"volume": 0.2, "gain": 0.9}, 0.2),
+    ({"gain": 0.9}, 1.0),
+])
+@pytest.mark.parametrize("occurrence_gain", [1, 0.5])
+def test_swn5_rs16_child_gain_is_spelled_volume_only(child_extra, expected, occurrence_gain):
+    # RS1.6 (Lead decision): child gain is spelled ``volume`` only. A child
+    # clip ``gain`` is never read: with ``volume`` present it is ignored, and
+    # with no ``volume`` the clip reads the unity default. Occurrence ``gain``
+    # still multiplies.
+    authored = _swn5_graph(
+        same_revision=True, cafe_track_volume=None, cafe_clip_extra=child_extra)
+    authored["occurrences"] = authored["occurrences"][:1]
+    authored["occurrences"][0]["gain"] = occurrence_gain
+    projected = project_shot_composition(authored, base_config=_swn5_base())
+    clip, track = _swn5_audio(projected, "occ-1", "cafe-audio")
+    assert float(clip.get("volume", 1)) == pytest.approx(expected * occurrence_gain)
+    assert _swn5_peak(clip, track) == pytest.approx(0.5 * expected * occurrence_gain)
 
 
 def test_swn5_rs16_child_volume_times_occurrence_gain_reads_peak_010():

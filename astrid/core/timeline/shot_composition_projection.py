@@ -393,6 +393,12 @@ def _build_track_group(
     occurrence_status = occurrence.get("status")
     if not isinstance(occurrence_status, str) or not occurrence_status:
         occurrence_status = None
+    # Parent lanes holding loose (non-occurrence) clips; projected child
+    # clips always carry ``shot_occurrence_id``.
+    loose_lanes = {
+        clip.get("track") for clip in config.get("clips", [])
+        if isinstance(clip, Mapping) and not clip.get("shot_occurrence_id")
+    }
 
     def stamp_status(row: dict[str, Any]) -> None:
         # Effective status resolves clip > track > occurrence (126 RS1.3):
@@ -434,13 +440,16 @@ def _build_track_group(
         else:
             # One instance per occurrence and child track (Plan 136 SWN-5):
             # a bare audio id is shared only when the existing row already
-            # carries this child definition and effective status. Identical
-            # definitions keep the pinned shared-lane behaviour; differing
-            # settings, a colliding parent lane, or a per-occurrence status
-            # split into this occurrence's own instance beside the bare row.
+            # carries this child definition and effective status and holds no
+            # loose parent clip. A parent lane holding loose sound is never
+            # shared, even when its row reads equal (audio.md V8c: the
+            # collision merges nothing); differing settings or a
+            # per-occurrence status also split into this occurrence's own
+            # instance beside the bare row.
             existing = by_id[track_id]
             effective_status = track.get("status") or occurrence_status
-            if dict(existing) == dict(track) and existing.get("status") == effective_status:
+            if (track_id not in loose_lanes and dict(existing) == dict(track)
+                    and existing.get("status") == effective_status):
                 continue
             projected_id = f"{occurrence['occurrence_id']}~{track_id}"
             if projected_id in by_id:
@@ -577,11 +586,12 @@ def _project_clip(
         "source_clip_id": original_id,
     }
     gain = occurrence.get("gain", 1)
-    # Child gain spelling is ``volume`` (Plan 136 RS1.6); ``gain`` remains an
-    # accepted authored alias when no volume is present, matching the App
-    # reader. Track volume stays on the per-occurrence track row and the
-    # renderers multiply track by clip gain, so it is not folded in here.
-    child_volume = clip.get("volume", clip.get("gain"))
+    # Child gain is spelled ``volume`` only (Plan 136 RS1.6); a child clip
+    # ``gain`` is not read, so a clip without ``volume`` reads unity. Only the
+    # occurrence carries ``gain``. Track volume stays on the per-occurrence
+    # track row and the renderers multiply track by clip gain, so it is not
+    # folded in here.
+    child_volume = clip.get("volume")
     if muted:
         clip["volume"] = 0
     elif isinstance(gain, (int, float)) and not isinstance(gain, bool) and (
