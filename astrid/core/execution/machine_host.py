@@ -62,6 +62,17 @@ class _PaidCallJournal(SQLiteMachineAttemptJournal):
     def reserve_submit(self, attempt):
         from astrid.core.generation.placement import PaidCallApproval
 
+        def current_approval():
+            # Read the host-held record again each time: the account file can
+            # be replaced and the clock can pass expiry while we wait.
+            try:
+                approval = PaidCallApproval.read(self._approval_ref)
+            except ValueError as exc:
+                raise HostError(str(exc)) from exc
+            if (approval.account_id, approval.project_id, approval.provider_binding) != attempt.key[:3]:
+                raise HostError("paid execution differs from the approved account, project or provider")
+            return approval
+
         # Commit the grant before the ordinary submit intent. A crash between
         # them leaves only this same attempt eligible for the insert race.
         with self._transaction(attempt) as db:
@@ -76,17 +87,12 @@ class _PaidCallJournal(SQLiteMachineAttemptJournal):
                              (self._approval_ref,)).fetchone()
             if row is None or tuple(row) != binding:
                 raise HostError("paid approval is already bound to another attempt, request or fence")
-            try:
-                approval = PaidCallApproval.read(self._approval_ref)
-            except ValueError as exc:
-                raise HostError(str(exc)) from exc
+            current_approval()
         winner = super().reserve_submit(attempt)
         if winner:
-            # A competing writer can delay the submit transaction past expiry.
-            try:
-                approval.check_bounds()
-            except ValueError as exc:
-                raise HostError(str(exc)) from exc
+            # A competing writer can delay the submit transaction past expiry
+            # or an account replacement. Never check the earlier object.
+            current_approval()
         return winner
 
 

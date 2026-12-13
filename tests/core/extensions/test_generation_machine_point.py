@@ -1602,14 +1602,14 @@ def paid_job(durable_call, machines, tmp_path, monkeypatch):
 
     monkeypatch.setattr(c.provider, "submit", transport)
 
-    def execute(task_id="t", attempt_id="a", fence=7):
+    def execute(task_id="t", attempt_id="a", fence=7, cancelled=lambda: False):
         build = build_commitment.retain_context(authority, task_id=task_id, attempt_id=attempt_id)
         inputs = build_commitment._prepare_build_execution(
             build, {**execution, **{k: str(path) for k, path in files.items()}})
         terminal = {"machine_input_baseline": ExecutionGuardPolicy().immutable_input_baseline(source)}
         result = generic_host.GenericPackHost._run_machine_job_in_scope(
             SimpleNamespace(pack_roots=(pack,)), SimpleNamespace(id="vibecomfy.run"), task, policy,
-            (c.owner, selected), inputs, root=root, output_root=c.output, cancelled=lambda: False,
+            (c.owner, selected), inputs, root=root, output_root=c.output, cancelled=cancelled,
             cancel_signal=None, task_id=task_id, attempt_id=attempt_id, fence=fence, terminal=terminal)
         _check_host_process(result, terminal, attempt_id, fence)
         return terminal["machine"]
@@ -1830,6 +1830,65 @@ def test_paid_host_rechecks_before_transport(paid_job, change, monkeypatch):
         p.policy.update(approval_ref="f" * 64, consent=["paid"], max_usd_micros=1000)
     with pytest.raises(HostError, match="paid execution"):
         p.execute()
+    assert p.transfers == []
+    assert not any(event[0] in {"submit", "recover"} for event in p.events)
+
+
+@pytest.mark.parametrize("change", ["expiry", "account", "request"])
+@pytest.mark.parametrize("boundary", ["reservation", "cancellation_callback"])
+def test_paid_host_rechecks_after_the_last_delay_before_transport(paid_job, monkeypatch, change, boundary):
+    from astrid.core.execution.host_errors import HostError
+    from astrid.core.execution.machine_attempts import (
+        SQLiteMachineAttemptJournal,
+        paid_submission_pending,
+    )
+
+    p = paid_job
+    (account,) = p.approver.directory.glob("*.account.json")
+    pack_digest = p.policy["pack_digest"]
+    delays = []
+
+    def delay():
+        # Exactly one fake-clock step or account replacement at the boundary.
+        delays.append(boundary)
+        if change == "expiry":
+            p.approver.now += 60
+        elif change == "account":
+            p.approver.write(account.name, {"account_id": "replaced"})
+        else:
+            # The host's policy mapping is the job's: the transported request would change.
+            p.policy["pack_digest"] = "a" * 64
+
+    def cancelled():
+        # The final callback before transport may perform Runtime I/O.
+        if boundary == "cancellation_callback" and not delays:
+            delay()
+        return False
+
+    if boundary == "reservation":
+        reserve = SQLiteMachineAttemptJournal.reserve_submit
+
+        def delayed_reservation(journal, attempt):
+            winner = reserve(journal, attempt)
+            assert winner
+            delay()
+            return winner
+
+        monkeypatch.setattr(SQLiteMachineAttemptJournal, "reserve_submit", delayed_reservation)
+    with pytest.raises(HostError, match="paid execution"):
+        p.execute(cancelled=cancelled)
+    assert delays == [boundary]
+    assert p.transfers == []
+    assert not any(event[0] in {"submit", "recover"} for event in p.events)
+    # A refusal before transport is not an outstanding provider call.
+    assert not paid_submission_pending(p.policy["approval_ref"])
+
+    # Restoring the clock and account cannot fund a second attempt from the same budget.
+    p.approver.now = 10_000
+    p.approver.write(account.name, {"account_id": p.approver.account_id})
+    p.policy["pack_digest"] = pack_digest
+    with pytest.raises(HostError, match="already bound"):
+        p.execute(attempt_id="second", cancelled=lambda: False)
     assert p.transfers == []
     assert not any(event[0] in {"submit", "recover"} for event in p.events)
 
