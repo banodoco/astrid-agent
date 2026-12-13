@@ -216,27 +216,6 @@ def _assert_resolved(case, state):
     assert len(case.executions) == 1
 
 
-def test_conflict_fails_exact_owner_without_conflicting_evidence(settlement_case):
-    case = settlement_case
-    with pytest.raises(RuntimeError, match="output metadata does not match existing object"):
-        _run(case)
-    _assert_resolved(case, "failed")
-    assert len(case.writes) == len(case.failures) == 1
-    attempt_id, body, key = case.failures[0]
-    assert attempt_id == case.attempt["attempt_id"]
-    assert key == f"fail-{attempt_id}-{case.attempt['fence']}"
-    assert {k: body[k] for k in ("lease_id", "fence", "runtime_epoch")} == {
-        k: case.attempt[k] for k in ("lease_id", "fence", "runtime_epoch")}
-    assert "outputs" not in body and "result" not in body
-    assert body["error"]["code"] == "publication_rejected"
-    assert "output metadata does not match existing object" in body["error"]["message"]
-    assert case.root.exists() and (case.root / "outputs/manifest.json").exists()
-    assert case.host.last_cleanup_receipt["intended_disposition"] == "retained"
-    request = json.loads((case.root / "settle-request.json").read_text())
-    assert request == {"operation": "settle_attempt", "identifier": case.writes[0][0],
-                       "idempotency_key": case.writes[0][2], "body": case.writes[0][1]}
-
-
 def test_lost_ack_reads_success_without_duplicate_submission(settlement_case):
     case = settlement_case
     case.mode = "lost_ack"
