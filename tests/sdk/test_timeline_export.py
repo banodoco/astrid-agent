@@ -562,11 +562,10 @@ def test_export_action_replans_transcript_change_at_fixed_head(tmp_path, monkeyp
     from astrid.packs.rendering.actions.timeline_export_plan.run import build_export_plan_artifacts
 
     _arc1_compile(monkeypatch)
-    # ARC-3: the SDK planner carries a selection; the action request does
-    # not carry one yet (ARC-3a owns that).
+    # ARC-3a: the action request carries the SDK planner's selection.
     assert list(inspect.signature(export_plan).parameters) == ["client", "project", "timeline", "selection"]
     assert list(inspect.signature(build_export_plan_artifacts).parameters) == [
-        "client", "project", "timeline", "out_dir",
+        "client", "project", "timeline", "out_dir", "selection",
     ]
 
     transport = _Arc1Transport(_arc1_documents())
