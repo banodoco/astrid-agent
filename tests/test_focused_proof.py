@@ -304,3 +304,90 @@ def test_split_groups_partition_the_unsplit_run(tmp_path, monkeypatch):
     assert any(
         command[i:i + 2] == ["--splits", "3"] for command in commands for i in range(len(command) - 1)
     )
+
+
+def test_split_selector_that_selects_nothing_fails_every_group(tmp_path, monkeypatch, capfd):
+    wrapper = Path(__file__).resolve().parents[1] / ".github" / "focused-proof.py"
+    run = runpy.run_path(str(wrapper))["run"]
+    monkeypatch.setitem(
+        run.__globals__, "subprocess",
+        SimpleNamespace(run=subprocess.run, check_output=lambda *args, **kwargs: ""),
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    monkeypatch.delenv("PROOF_DESELECT", raising=False)
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\naddopts = --strict-markers -m 'not integration'\n"
+        "markers = integration: synthetic integration case\n", encoding="utf-8"
+    )
+    (tmp_path / "tests").mkdir()
+    file = "tests/test_allint.py"
+    (tmp_path / file).write_text(
+        "import pytest\n"
+        "@pytest.mark.integration\n"
+        "def test_one():\n    pass\n"
+        "@pytest.mark.integration\n"
+        "def test_two():\n    pass\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PROOF_SELECTORS", file)
+    monkeypatch.setenv("PROOF_SPLITS", "2")
+    for group in (1, 2):
+        monkeypatch.setenv("REPORT_DIR", str(tmp_path / f"group-{group}"))
+        monkeypatch.setenv("PROOF_GROUP", str(group))
+        assert run() == 1
+        assert f"{file}: no test ran" in capfd.readouterr().err
+
+
+def test_split_deselect_all_fails_every_group(tmp_path, monkeypatch, capfd):
+    wrapper = Path(__file__).resolve().parents[1] / ".github" / "focused-proof.py"
+    run = runpy.run_path(str(wrapper))["run"]
+    monkeypatch.setitem(
+        run.__globals__, "subprocess",
+        SimpleNamespace(run=subprocess.run, check_output=lambda *args, **kwargs: ""),
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    file = "tests/test_example.py"
+    (tmp_path / file).write_text("def test_only():\n    pass\n", encoding="utf-8")
+    monkeypatch.setenv("PROOF_SELECTORS", file)
+    monkeypatch.setenv("PROOF_DESELECT", f"{file}::test_only")
+    monkeypatch.setenv("PROOF_SPLITS", "2")
+    for group in (1, 2):
+        monkeypatch.setenv("REPORT_DIR", str(tmp_path / f"group-{group}"))
+        monkeypatch.setenv("PROOF_GROUP", str(group))
+        assert run() == 1
+        assert f"{file}: no test ran" in capfd.readouterr().err
+
+
+def test_split_one_test_eight_groups_runs_it_once(tmp_path, monkeypatch):
+    wrapper = Path(__file__).resolve().parents[1] / ".github" / "focused-proof.py"
+    run = runpy.run_path(str(wrapper))["run"]
+    monkeypatch.setitem(
+        run.__globals__, "subprocess",
+        SimpleNamespace(run=subprocess.run, check_output=lambda *args, **kwargs: ""),
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    monkeypatch.delenv("PROOF_DESELECT", raising=False)
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    file = "tests/test_single.py"
+    (tmp_path / file).write_text("def test_only():\n    pass\n", encoding="utf-8")
+    monkeypatch.setenv("PROOF_SELECTORS", file)
+    monkeypatch.setenv("PROOF_SPLITS", "8")
+    grouped = []
+    for group in range(1, 9):
+        reports = tmp_path / f"group-{group}"
+        monkeypatch.setenv("REPORT_DIR", str(reports))
+        monkeypatch.setenv("PROOF_GROUP", str(group))
+        assert run() == 0
+        names = {
+            case.attrib["name"]
+            for case in ET.parse(reports / "proof-1.xml").findall(".//testcase")
+        }
+        grouped.append(names)
+    assert set().union(*grouped) == {"test_only"}
+    assert sum(len(names) for names in grouped) == 1

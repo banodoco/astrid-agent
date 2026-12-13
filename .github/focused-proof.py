@@ -71,26 +71,32 @@ def split_selection(value, group_value=None):
 def _pytest_prefix(selector):
     return [*H3_ENGINE_LANE, 'run'] if uses_h3_engine(selector) else [sys.executable, '-m', 'pytest']
 
-def _selection_args(selector, deselect, splits, group, exact_node_marker_override):
-    # An explicit node id overrides a marker filter in pytest config/-addopts;
-    # a file selector keeps that filter, so it still runs only its lane's tests.
-    override = ['-m', ''] if exact_node_marker_override and '::' in selector else []
+def _selection_args(selector, deselect, splits, group):
     split_args = ['--splits', str(splits), '--group', str(group),
                   '--durations-path', 'tests/.test_durations'] if splits > 1 else []
-    return override, [selector, *(arg for node in deselect for arg in ('--deselect', node)), *split_args]
+    return [selector, *(arg for node in deselect for arg in ('--deselect', node)), *split_args]
 
-def pytest_command(selector, report, deselect=(), splits=1, group=1, exact_node_marker_override=True):
+def pytest_command(selector, report, deselect=(), splits=1, group=1):
     splits, group = split_selection(str(splits), str(group))
-    override, rest = _selection_args(selector, deselect, splits, group, exact_node_marker_override)
-    return [*_pytest_prefix(selector), '-q', '-rA', *override, *rest, f'--junitxml={report}']
+    rest = _selection_args(selector, deselect, splits, group)
+    return [*_pytest_prefix(selector), '-q', '-rA', *rest, f'--junitxml={report}']
 
-def _group_has_no_cases(selector, deselect, splits, group, exact_node_marker_override):
-    """True when pytest-split assigns this selector nothing in this group."""
-    override, rest = _selection_args(selector, deselect, splits, group, exact_node_marker_override)
-    command = [*_pytest_prefix(selector), '--collect-only', '-q', *override, *rest]
-    result = subprocess.run(command, capture_output=True, text=True)
-    collected = sum('::' in line for line in result.stdout.splitlines())
-    return result.returncode == 5 and collected == 0
+def _group_has_no_cases(selector, deselect, splits, group):
+    """True only when pytest-split assigns this selector nothing in this group.
+
+    The unsplit selection must be non-empty: a selector that selects nothing
+    at all (marker filter or deselect removes every case) fails in every group.
+    """
+    def collect(args):
+        result = subprocess.run([*_pytest_prefix(selector), '--collect-only', '-q', *args],
+                                capture_output=True, text=True)
+        return result.returncode, sum('::' in line for line in result.stdout.splitlines())
+    unsplit_rest = _selection_args(selector, deselect, 1, 1)
+    unsplit_code, unsplit_cases = collect(unsplit_rest)
+    if unsplit_code != 0 or unsplit_cases < 1:
+        return False
+    split_code, split_cases = collect(_selection_args(selector, deselect, splits, group))
+    return split_code == 5 and split_cases == 0
 
 def trailer(message):
     # git's trailer parser excludes lookalikes in the body and handles the final block.
@@ -103,7 +109,7 @@ def trailer(message):
 def uses_h3_engine(selector):
     return selector.split('::', 1)[0] == H3_ENGINE_TEST
 
-def run(exact_node_marker_override=True):
+def run():
     explicit = os.environ.get('PROOF_SELECTORS', '')
     message = subprocess.check_output(['git', 'show', '-s', '--format=%B', 'HEAD'], text=True)
     chosen = selectors(explicit if explicit.strip() else trailer(message))
@@ -117,8 +123,7 @@ def run(exact_node_marker_override=True):
     for index, selector in enumerate(chosen):
         report = reports / f'proof-{index + 1}.xml'
         if KIND == 'python':
-            command = pytest_command(selector, report, deselect, splits=splits, group=group,
-                                     exact_node_marker_override=exact_node_marker_override)
+            command = pytest_command(selector, report, deselect, splits=splits, group=group)
             env = os.environ.copy()
         else:
             env = dict(os.environ, FOCUSED_PROOF_FILE=selector)
@@ -135,8 +140,7 @@ def run(exact_node_marker_override=True):
                 # other empty result still fails here, in every group.
                 assigned = (splits > 1 and KIND == 'python'
                             and result.returncode in (0, 5)
-                            and _group_has_no_cases(selector, deselect, splits, group,
-                                                    exact_node_marker_override))
+                            and _group_has_no_cases(selector, deselect, splits, group))
                 if not assigned:
                     print(f'{selector}: no test ran', file=sys.stderr)
                     failed = True
