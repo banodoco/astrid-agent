@@ -187,7 +187,10 @@ def project_words(bundle: Mapping[str, Any], transcripts: Mapping[str, Mapping[s
     A word is kept when ``from <= t < to`` for its clip; its timeline time is
     ``owner_start + max(0, clip.at) + (t - from) / speed``. ``media="audio"`` takes clips on audio
     tracks; ``media="any"`` takes every clip with a managed media digest (a video clip with embedded
-    audio included). Rows are sorted by timeline time and
+    audio included). Muted or volume-0 clips are silent in both modes. In ``"any"`` mode a word on a
+    non-audio clip is dropped only when an audible audio clip of the same media carries that same
+    source word at that same timeline position in the same holder occurrence (linked A/V).
+    Rows are sorted by timeline time and
     carry an ``address`` (``<line>:<k>``: the clip's line id, or its own id, and the word's
     index in that line) plus the stored ``word_id``, media, source, document version, clip,
     occurrence, shot, timeline time and source time.
@@ -195,27 +198,51 @@ def project_words(bundle: Mapping[str, Any], transcripts: Mapping[str, Mapping[s
     order = tuple(sources) if sources is not None else default_source_order()
     refs = transcript_references(bundle) if references is None else references
     occurrences = _occurrences(bundle, scope)
-    # Linked A/V (a video clip and its audio clip on one media): the audio track carries the speech,
-    # so a non-audio clip of that media adds nothing in "any" mode.
-    audio_media = {_clip_media_id(occ["holder"], clip) for occ in occurrences
-                   for clip in _holder_clips(occ["holder"])
-                   if _track_is_audio(_holder_tracks(occ["holder"]), clip)}
-    rows: list[dict[str, Any]] = []
+    # Linked A/V carriers, per holder occurrence: (media, source in, source out, timeline start,
+    # timeline end) of each audible audio-track clip. A non-audio clip's word is a duplicate only
+    # when a carrier in the same occurrence covers that source word at that timeline position;
+    # a muted, disjoint-window or elsewhere-in-time audio clip does not hide the picture.
+    carriers_by_occurrence: list[list[tuple[str, float, float, float, float]]] = []
     for occ in occurrences:
+        carriers: list[tuple[str, float, float, float, float]] = []
+        if media == "any":
+            holder = occ["holder"]
+            tracks = _holder_tracks(holder)
+            for clip in _holder_clips(holder):
+                if _is_silent(clip) or not _track_is_audio(tracks, clip):
+                    continue
+                carrier_media = _clip_media_id(holder, clip)
+                if carrier_media is None:
+                    continue
+                try:
+                    car_in, car_out, car_speed = _source_window(clip)
+                except ValueError:
+                    continue
+                car_at = max(0.0, float(clip.get("at") or 0))
+                carriers.append((carrier_media, car_in, car_out, car_at,
+                                 car_at + (car_out - car_in) / car_speed))
+        carriers_by_occurrence.append(carriers)
+
+    def _carried(carriers: list[tuple[str, float, float, float, float]],
+                 clip_media: str | None, source_start: float | None, rel_start: float) -> bool:
+        return clip_media is not None and any(
+            car_media == clip_media and car_start - _EPS <= rel_start < car_end - _EPS
+            and (source_start is None or car_in - _EPS <= source_start < car_out - _EPS)
+            for car_media, car_in, car_out, car_start, car_end in carriers)
+
+    rows: list[dict[str, Any]] = []
+    for occ_index, occ in enumerate(occurrences):
         holder, owner, length = occ["holder"], occ["owner"], occ["length"]
         tracks = _holder_tracks(holder)
         for clip in _holder_clips(holder):
             clip_media = _clip_media_id(holder, clip)
             audio_track = _track_is_audio(tracks, clip)
+            if _is_silent(clip):
+                continue  # muted or volume 0: nothing is heard from it, in either mode
             if media == "audio" and not audio_track:
                 continue
-            if media == "any":
-                if clip_media is None and not intent.words(clip):
-                    continue
-                if _is_silent(clip):
-                    continue  # muted or volume 0: nothing is heard from it
-                if not audio_track and clip_media in audio_media:
-                    continue  # its audio track is the one that carries the speech
+            if media == "any" and clip_media is None and not intent.words(clip):
+                continue
             segment = intent.line(clip) or str(clip.get("id") or "")
             clip_at = max(0.0, float(clip.get("at") or 0))  # a clip never starts before its placement
             chosen = choose_document(transcripts.get(clip_media) or {}, refs, order) if clip_media else None
@@ -227,6 +254,10 @@ def project_words(bundle: Mapping[str, Any], transcripts: Mapping[str, Mapping[s
                 for word_id, s, e, text in _document_words(doc["content"]):
                     if not (src_in - _EPS <= s < src_out - _EPS):
                         continue
+                    if (media == "any" and not audio_track
+                            and _carried(carriers_by_occurrence[occ_index], clip_media, s,
+                                         clip_at + (s - src_in) / speed)):
+                        continue  # its audio track already carries this word here
                     t0 = owner + clip_at + (s - src_in) / speed
                     if t0 >= owner + length - _EPS:
                         continue
@@ -239,6 +270,10 @@ def project_words(bundle: Mapping[str, Any], transcripts: Mapping[str, Mapping[s
             else:
                 # No stored transcript used for this clip's media: keep its clip-local words.
                 for s, e, text in _read_words({"words": intent.words(clip)}, relative=True):
+                    if (media == "any" and not audio_track
+                            and _carried(carriers_by_occurrence[occ_index], clip_media, None,
+                                         clip_at + s)):
+                        continue  # its audio track already carries speech at this position
                     t0 = owner + clip_at + s
                     if t0 >= owner + length - _EPS:
                         continue
