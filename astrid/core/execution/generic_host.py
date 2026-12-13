@@ -6399,6 +6399,9 @@ def _align_admission(task: Mapping[str, Any]) -> dict[str, str]:
 class GenericPackHost:
     """Discover, register, preflight, and execute pack capabilities."""
 
+    #: The host's machine reaper thread while this host serves (Plan 133 M8).
+    _machine_reaper = None
+
     def __init__(
         self,
         *,
@@ -14701,8 +14704,33 @@ class GenericPackHost:
                     self._record_recovery_blocked(path, message)
         self._publish_ready_registration(self._ready_marker_context.get("registration"))
 
+    def _start_machine_reaper(self) -> None:
+        """Start the reaper thread: every registered provider's reaper now and every ten minutes."""
+        from astrid.core.execution.machine_reaper import MachineReapScheduler
+
+        if self._machine_reaper is None:
+            self._machine_reaper = MachineReapScheduler(self)
+        self._machine_reaper.start()
+
+    def _stop_machine_reaper(self) -> None:
+        """Stop the reaper thread this host started; a host that never served has none."""
+        reaper, self._machine_reaper = self._machine_reaper, None
+        if reaper is not None:
+            reaper.stop()
+
     def run(self, *, once: bool = False, poll_seconds: float = 1.0, max_tasks: int | None = None) -> list[Mapping[str, Any]]:
-        """Run the bounded worker claim loop; ``once`` is the test-friendly form."""
+        """Run the bounded worker claim loop; ``once`` is the test-friendly form.
+
+        A serving host also reaps machines: the reaper starts here and stops when the loop ends.
+        """
+        if not once:
+            self._start_machine_reaper()
+        try:
+            return self._run_claim_loop(once=once, poll_seconds=poll_seconds, max_tasks=max_tasks)
+        finally:
+            self._stop_machine_reaper()
+
+    def _run_claim_loop(self, *, once: bool, poll_seconds: float, max_tasks: int | None) -> list[Mapping[str, Any]]:
         self._recover_terminal_requests()
         if not once and self.max_concurrency > 1:
             return self._run_claim_slots(poll_seconds=poll_seconds, max_tasks=max_tasks)
