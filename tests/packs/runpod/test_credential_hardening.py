@@ -63,3 +63,22 @@ def test_api_key_value_never_appears_in_results_or_error_records(tmp_path, monke
     assert seen, "expected at least one recorded result"
     for text in seen:
         assert SECRET not in text
+
+
+def test_missing_credential_message_names_reference_and_restart_recovery():
+    # Runtime started without the key in its environment: the refusal must name
+    # the credential reference and the restart recovery, not a bare dead end.
+    cases = [_raw("env:RUNPOD_API_KEY"),
+             {key: value for key, value in _raw("env:RUNPOD_API_KEY").items() if key != "credential_ref"}]
+    for preferences in cases:
+        holds = WarmHolds()
+        try:
+            with pytest.raises(PaidSelectionError) as caught:
+                build_host_adapter(preferences=preferences, engine="comfyui", holds=holds,
+                                   quiesce=lambda *a, **k: None, credentials=lambda name: None, environ={})
+        finally:
+            holds.close()
+        message = str(caught.value)
+        assert "env:RUNPOD_API_KEY" in message
+        assert "RUNPOD_API_KEY" in message
+        assert "astrid-runtime restart" in message
