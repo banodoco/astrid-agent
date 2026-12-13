@@ -4,9 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from astrid.sdk import invocation
 import astrid.core.rendering.storage as storage_module
 from astrid.core.rendering.storage import estimate_managed_render_storage
+from astrid.sdk import invocation
 from astrid.sdk.exceptions import CapabilityPreconditionError
 
 
@@ -19,6 +19,25 @@ def _timeline() -> dict:
         "clips": [
             {"id": "picture", "track": "video", "at": 0, "hold": 75},
             {"id": "sound", "track": "audio", "at": 0, "hold": 75},
+        ],
+        "theme_overrides": {
+            "visual": {"canvas": {"width": 1920, "height": 1080, "fps": 30}}
+        },
+    }
+
+
+def _element_timeline() -> dict:
+    return {
+        "tracks": [
+            {"id": "titles", "kind": "visual", "label": "Titles"},
+            {"id": "video", "kind": "visual", "label": "Video"},
+            {"id": "music", "kind": "audio", "label": "Music"},
+        ],
+        "clips": [
+            {"id": "base", "track": "video", "clipType": "media", "asset": "base",
+             "at": 0, "from": 0, "to": 6, "volume": 0},
+            {"id": "a", "track": "titles", "clipType": "chapter-card", "at": 1, "hold": 1,
+             "params": {"titleLines": ["Hello"]}},
         ],
         "theme_overrides": {
             "visual": {"canvas": {"width": 1920, "height": 1080, "fps": 30}}
@@ -159,3 +178,108 @@ def test_too_large_streamed_render_is_still_refused_with_byte_breakdown(monkeypa
         estimate["estimated_scratch_bytes"] + estimate["estimated_output_bytes"]
     )
     assert details.get("free_bytes") == estimate["estimated_total_bytes"] - 1
+    assert "frame_scratch_mode=streaming" in message
+    assert "storage_estimate_breakdown" not in details
+    assert "estimated_total_bytes" not in details
+
+
+def test_ffmpeg_element_pass_render_is_charged_the_full_frame_sequence(monkeypatch) -> None:
+    monkeypatch.setenv("ASTRID_REMOTION_STREAM_MEMORY_BUDGET_BYTES", str(8 * 1024**3))
+    timeline = _element_timeline()
+    registry = {"assets": {}}
+    disk = estimate_managed_render_storage(
+        timeline=timeline, registry=registry, object_sizes={},
+    )
+    assert disk["streams_frames"] is False
+    assert disk["frame_sequence_bytes"] > 0
+
+    capability = SimpleNamespace(
+        id="rendering.render",
+        capability_type="executor",
+        native_kind="built_in",
+        inputs=(),
+        definition={"id": "rendering.render", "metadata": {}},
+    )
+    executor_definition = SimpleNamespace(to_dict=lambda: {"id": "rendering.render"})
+    fake_sdk = SimpleNamespace(
+        _load_registries=lambda **_: ({"rendering.render": executor_definition}, None, None),
+        get_capability=lambda *_, **__: capability,
+    )
+    monkeypatch.setattr(invocation, "_sdk_module", lambda: fake_sdk)
+
+    snapshot = {
+        "timeline_id": "timeline-1",
+        "project_id": "project-1",
+        "config_version": 2,
+        "config": timeline,
+        "registry": registry,
+    }
+    prepared = {
+        "timeline_ref": "timeline-1",
+        "timeline_snapshot": snapshot,
+        "timeline_authority": {"timeline_id": "timeline-1", "config_version": 2},
+    }
+    monkeypatch.setattr(
+        invocation,
+        "_prepare_managed_render_inputs",
+        lambda inputs, **_: (prepared, {"timeline_id": "timeline-1"}),
+    )
+    monkeypatch.setattr(storage_module, "used_effect_asset_sizes", lambda *_: {})
+
+    captured: dict[str, object] = {}
+
+    def fake_kernel(capability, **kwargs):
+        captured.update(kwargs)
+        return "run-1", "task-1", "attempt-1", None, {"ok": True}, True, None
+
+    monkeypatch.setattr(invocation, "_kernel_invoke", fake_kernel)
+    _free(monkeypatch, disk["estimated_total_bytes"] + 1)
+
+    client = SimpleNamespace(
+        media=SimpleNamespace(list=lambda *_args, **_kwargs: [[], None])
+    )
+    result = invocation.invoke(
+        "rendering.render",
+        kind="executor",
+        project="project-1",
+        inputs={"timeline_ref": "timeline-1"},
+        client=client,
+    )
+
+    assert result.ok, result.error
+    estimate = captured["admission_metadata"]["storage_estimate"]
+    assert estimate["streams_frames"] is False
+    assert estimate["frame_scratch_mode"] == "disk_fallback"
+    assert estimate["streaming_memory_budget_bytes"] == 0
+    assert estimate["estimated_total_bytes"] == disk["estimated_total_bytes"]
+
+
+def test_explicit_smaller_profile_threshold_uses_capture_canvas() -> None:
+    from dataclasses import replace
+
+    from astrid.core.rendering.profile import resolve_render_profile
+
+    timeline = _timeline()
+    small = replace(
+        resolve_render_profile(timeline, {"assets": {}}), width=640, height=360
+    )
+    profile_threshold = 640 * 360 * 1000 + 2 * 1024**3
+    canvas_threshold = 1920 * 1080 * 1000 + 2 * 1024**3
+    budget = (profile_threshold + canvas_threshold) // 2
+    assert profile_threshold < budget < canvas_threshold
+
+    estimate = estimate_managed_render_storage(
+        timeline=timeline, registry={"assets": {}}, object_sizes={},
+        requested_profile=small, streaming_memory_budget_bytes=budget,
+    )
+    assert estimate["streaming_memory_required_bytes"] == canvas_threshold
+    assert estimate["streams_frames"] is False
+    assert estimate["frame_scratch_mode"] == "disk_fallback"
+
+    # An implicit review render still streams on the scaled size.
+    review = estimate_managed_render_storage(
+        timeline=timeline, registry={"assets": {}}, object_sizes={},
+        review_render=True, streaming_memory_budget_bytes=budget,
+    )
+    assert review["streaming_memory_required_bytes"] == profile_threshold
+    assert review["streams_frames"] is True

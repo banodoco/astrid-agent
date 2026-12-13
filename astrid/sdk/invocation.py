@@ -1257,17 +1257,11 @@ def _assert_render_disk_preflight(
     breakdown_text = ", ".join(
         f"{key}={value}" for key, value in breakdown.items()
     )
-    error = CapabilityPreconditionError(
-        f"rendering.render needs about {required / _GIB:.2f} GiB of scratch and output for "
-        f"{frames} frames at {width}x{height}, but only {free / _GIB:.2f} GiB is free on "
-        f"{target}. Breakdown (bytes): {breakdown_text}. "
-        f"Options: {options}; or free disk space, or point TMPDIR at a larger "
-        "volume before the pack host starts."
-    )
+    mode_suffix = ""
+    if "frame_scratch_mode" in storage_estimate:
+        mode_suffix = f" frame_scratch_mode={storage_estimate['frame_scratch_mode']}."
     details: dict[str, Any] = {
         "breakdown": dict(breakdown),
-        "storage_estimate_breakdown": dict(breakdown),
-        **breakdown,
         "required_bytes": required,
         "free_bytes": free,
         "scratch_bytes": scratch_bytes,
@@ -1277,8 +1271,14 @@ def _assert_render_disk_preflight(
         details["streams_frames"] = bool(storage_estimate["streams_frames"])
     if "frame_scratch_mode" in storage_estimate:
         details["frame_scratch_mode"] = str(storage_estimate["frame_scratch_mode"])
-    error.details = details  # type: ignore[attr-defined]
-    raise error
+    raise CapabilityPreconditionError(
+        f"rendering.render needs about {required / _GIB:.2f} GiB of scratch and output for "
+        f"{frames} frames at {width}x{height}, but only {free / _GIB:.2f} GiB is free on "
+        f"{target}.{mode_suffix} Breakdown (bytes): {breakdown_text}. "
+        f"Options: {options}; or free disk space, or point TMPDIR at a larger "
+        "volume before the pack host starts.",
+        details=details,
+    )
 
 
 def _render_reuse_toolchain_digest() -> str | None:
@@ -4960,6 +4960,7 @@ def invoke(
                     raise CapabilityInvocationError(
                         "managed render storage estimation requires the expanded canonical snapshot"
                     )
+                from astrid.core.rendering.routing import choose_renderer
                 from astrid.core.rendering.storage import (
                     StorageEstimateError,
                     estimate_managed_render_storage,
@@ -4973,6 +4974,31 @@ def invoke(
                     raise CapabilityInvocationError(
                         "runtime media listing is unavailable for exact render storage estimation"
                     )
+                # Only a whole-timeline Remotion render streams frames. The
+                # FFmpeg route renders element clips as alpha windows, which
+                # never stream, so it keeps the full frame charge. Alpha
+                # timelines (metadata.astrid_layer.alpha, as the storage
+                # estimate reads them) never stream either. A routing
+                # failure falls back to the full charge, never an undercharge.
+                try:
+                    routed_to_remotion = (
+                        choose_renderer(snapshot_config, remotion_ok=True)[0]
+                        == "rendering.remotion"
+                    )
+                except (ImportError, TypeError, ValueError, KeyError, AttributeError):
+                    routed_to_remotion = False
+                layer_metadata = snapshot_config.get("metadata")
+                layer = (
+                    layer_metadata.get("astrid_layer")
+                    if isinstance(layer_metadata, Mapping)
+                    else None
+                )
+                is_alpha = isinstance(layer, Mapping) and layer.get("alpha") is True
+                streaming_budget = (
+                    _render_streaming_memory_budget_bytes()
+                    if routed_to_remotion and not is_alpha
+                    else 0
+                )
                 try:
                     exact_object_sizes = managed_object_sizes(snapshot_registry, media_rows)
                     effect_sizes = used_effect_asset_sizes(snapshot_config)
@@ -4984,7 +5010,7 @@ def invoke(
                         requested_profile=(inputs or {}).get("profile"),
                         review_render=bool((inputs or {}).get("review")),
                         window=(inputs or {}).get("render_window"),
-                        streaming_memory_budget_bytes=_render_streaming_memory_budget_bytes(),
+                        streaming_memory_budget_bytes=streaming_budget,
                     )
                 except StorageEstimateError as exc:
                     raise CapabilityValidationError(str(exc)) from exc
