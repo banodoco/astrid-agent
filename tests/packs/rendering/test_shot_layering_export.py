@@ -135,8 +135,9 @@ def test_real_export_shot_covers_lower_clip_and_empty_areas_reveal_it(
     with tarfile.open(REMOTION / dependency.removeprefix("file:")) as archive:
         pinned = json.load(archive.extractfile("package/package.json"))
     installed = json.loads((REMOTION / "node_modules/@banodoco/timeline-composition/package.json").read_text())
-    for manifest in (pinned, installed):
-        assert (manifest["name"], manifest["version"]) == ("@banodoco/timeline-composition", "0.0.17")
+    # Pinned by e4f3d13ec ("Pin shared placement package", 16 Nov 2026).
+    assert (pinned["name"], pinned["version"]) == ("@banodoco/timeline-composition", "0.0.19")
+    assert (installed["name"], installed["version"]) == (pinned["name"], pinned["version"])
 
     timeline_path = tmp_path / "projected.timeline.json"
     assets_path = tmp_path / "projected.assets.json"
