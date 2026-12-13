@@ -502,6 +502,17 @@ def admit_placement(placement: Placement, *, repo: str | Path | None = None,
                           f"{f' (ended: {ended})' if ended else ''}; "
                           f"live leases: {', '.join(live) or 'none'}", field_name="machine", options=live,
                           fix="omit machine to acquire a new one, or name a live lease")
+    elif placement.machine:
+        # No host journal lists another provider's retained machines. Only the
+        # admitted entry's own validator can refuse an unknown selector, here
+        # and again before its claim.
+        try:
+            admission.check_policy({"kind": placement.kind, **admission.identity, "machine": placement.machine})
+        except AstridError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a provider refusal refuses the placement
+            raise _refuse(f"{placement.kind} refused machine {placement.machine!r}: {exc}",
+                          field_name="machine") from exc
     return admission
 
 
