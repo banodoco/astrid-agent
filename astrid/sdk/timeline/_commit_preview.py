@@ -199,8 +199,11 @@ def edit_scope(prepared):
         if identity and identity not in bucket:
             bucket.append(identity)
 
-    def collection(ref, path, before, after):
+    def collection(ref, path, before, after, presence_changed=False):
         changed, ok = _collection_changes(before, after)
+        if presence_changed:
+            # absent <-> present([]) changes no rows but is still a write.
+            scalar(ref, path)
         for identity in changed:
             add(targets, identity)
         if not ok:
@@ -229,7 +232,10 @@ def edit_scope(prepared):
                 add(unattributed, _raw_site(ref, path))
             return
         if op == "set" and _is_collection_path(path):
-            collection(ref, path, _state_value(change.get("before")), change.get("value"))
+            before = change.get("before")
+            was_present = isinstance(before, dict) and before.get("state") == "present"
+            collection(ref, path, _state_value(before), change.get("value"),
+                       presence_changed=not was_present)
             return
         scalar(ref, path)
 
@@ -238,8 +244,11 @@ def edit_scope(prepared):
             return
         path = write.get("path") or []
         if _is_collection_path(path):
+            states = [(w.get("state") if isinstance(w, dict) else None)
+                      for w in (write.get("before"), write.get("after"))]
             collection(write.get("ref"), path,
-                       _state_value(write.get("before")), _state_value(write.get("after")))
+                       _state_value(write.get("before")), _state_value(write.get("after")),
+                       presence_changed=states[0] != states[1])
             return
         scalar(write.get("ref"), path)
 

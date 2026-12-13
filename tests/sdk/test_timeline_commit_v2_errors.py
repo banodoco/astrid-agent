@@ -374,3 +374,25 @@ def test_preview_scope_summary_is_capped_but_scope_is_full():
         "selections": [{"members": ids}]}]}})
     assert data["scope"]["assertions"] == ids
     assert len(data["scope_summary"]) < 400
+
+
+def _absent_vs_empty(ref, path, before, after):
+    write = {"ref": ref, "path": path, "before": before, "after": after}
+    return _scope_of(write=write)
+
+
+def test_preview_scope_absent_to_empty_collection_on_entity_ref_targets_owner():
+    scope = _absent_vs_empty("shot:s1", ["items"], {"state": "absent"}, present([]))
+    assert scope["targets"] == ["s1"]
+
+
+def test_preview_scope_empty_to_absent_collection_on_entity_ref_targets_owner():
+    scope = _absent_vs_empty("shot:s1", ["items"], present([]), {"state": "absent"})
+    assert scope["targets"] == ["s1"]
+
+
+def test_preview_scope_absent_vs_empty_on_parent_ref_is_unattributed():
+    for before, after in (({"state": "absent"}, present([])), (present([]), {"state": "absent"})):
+        scope = _absent_vs_empty("parent", ["config", "clips"], before, after)
+        assert scope["complete"] is False
+        assert scope["unattributed"]
