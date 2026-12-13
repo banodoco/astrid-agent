@@ -280,16 +280,23 @@ def test_runtime_claim_binds_one_endpoint_and_delivers(retained, comfy, tmp_path
     monkeypatch.setattr(target_selection, "resolve_runtime_data_root", lambda: tmp_path / "machine")
     monkeypatch.setattr(target_selection, "read_runpod_preferences", lambda **_kwargs: c.prefs)
     monkeypatch.setattr('astrid.packs.runpod.managed_sources.ensure_managed_sources', lambda: Path(c.placement.source_root))
-    # This synthetic node has no model-loader role; the route must not bypass
-    # the ordinary ambiguity gate for a fictitious loader.
-    del comfy.schema["SeedImage"]["input"]["required"]["asset"]
-    index_path = tmp_path / "node_index.json"
-    index = json.loads(index_path.read_text())
-    del next(row for row in index if row["class_type"] == "SeedImage")["inputs"]["asset"]
-    index_path.write_text(json.dumps(index))
+    # WS-0g (81bf6c83f, 9bbbf9c90): a deferred runpod placement refuses an active
+    # node with no known providing pack, and the synthetic SeedImage has none.
+    # The core EmptyImage source has no model-loader role, so the route still
+    # must not bypass the ordinary ambiguity gate for a fictitious loader.
+    # Graph, widget values and schema: tests/integrations/test_managed_host_preparation.py:26-30, :44.
     workflow = json.loads(comfy.workflow.read_text())
-    workflow["nodes"][0]["widgets_values"] = [42]
+    workflow["nodes"][0].update(type="EmptyImage", widgets_values=[16, 16, 1, 0],
+                                properties={"Node name for S&R": "EmptyImage"})
     comfy.workflow.write_text(json.dumps(workflow))
+    del comfy.schema["SeedImage"]
+    comfy.schema["EmptyImage"] = {"input": {"required": {
+        "width": ["INT", {"default": 16}], "height": ["INT", {"default": 16}],
+        "batch_size": ["INT", {"default": 1}], "color": ["INT", {"default": 0}]}},
+        "output": ["IMAGE"], "output_name": ["IMAGE"], "output_node": False, "python_module": "nodes"}
+    index_path = tmp_path / "node_index.json"
+    index = [row for row in json.loads(index_path.read_text()) if row["class_type"] != "SeedImage"]
+    index_path.write_text(json.dumps(index))
     for name in ("UNETLoader", "VAELoader"):
         comfy.schema[name] = {"input": {"required": {}}, "output": [], "output_node": False}
     bridge_events = []
@@ -324,6 +331,18 @@ def test_runtime_claim_binds_one_endpoint_and_delivers(retained, comfy, tmp_path
         pod = next((row for row in c.pods if row["id"] == pod_id), None)
         return None if pod is None else {**pod, "gpuCount": 1, "costPerHr": 1.0}
     monkeypatch.setattr(graphql, "get_pod", fake_get_pod)
+
+    def fake_get_pod_mounts(pod_id, api_key=None):
+        # The host's job-time claim pins the saved volume from a typed exact-pod
+        # observation before any install. Answer the sibling fake's podMounts shape
+        # (tests/integrations/test_remote_machine_cpu.py:184-189) with the saved
+        # volume and mount path of the retained fixture's own observation
+        # (tests/packs/runpod/test_generation_preparation.py:274-278).
+        pod = next((row for row in c.pods if row["id"] == pod_id), None)
+        return None if pod is None else {"id": pod_id, "volumeMounts": [
+            {"volumeId": c.prefs.volume_id, "volumeType": "NETWORK_VOLUME",
+             "mountPath": c.prefs.mount_path, "readOnly": False}]}
+    monkeypatch.setattr(graphql, "get_pod_mounts", fake_get_pod_mounts)
     daemon = real_runtime()
     host = None
     worker_thread = None
