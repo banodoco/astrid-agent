@@ -422,6 +422,56 @@ def test_discard_preserves_unknown_assembly_admission_for_exact_retry(tmp_path):
     assert calls[0] == calls[1]
 
 
+def _discard_session(sync_connection, generated):
+    from astrid.sdk.timeline.outbox import Outbox
+    from astrid.sdk.timeline.sync import TimelineSession
+
+    client, _, _ = sync_connection
+    return TimelineSession(client, Outbox(generated.path),
+                           {"realm_id": "realm", "actor_id": "actor"}, "p", "t")
+
+
+def test_discard_confirms_unknown_outcome_before_clearing(command, sync_connection, capsys):
+    run, generated = command
+    generated.refusal = ConnectionError("runtime unreachable")
+    assert run("edit", "t", "--project", "p", "--clip", "a", "--on", "5",
+               "--idempotency-key", "cli-lost-ack") == 1
+    capsys.readouterr()
+    assert json.loads(generated.path.read_bytes())["flight"] is not None
+    assert generated.accepted == {}
+    before = generated.path.read_bytes()
+    # Absent from history does not prove the flight cannot still land, so
+    # confirmation retains it byte-for-byte instead of clearing it.
+    assert _discard_session(sync_connection, generated).discard_in_flight(via="cli") == "in_flight"
+    assert generated.path.read_bytes() == before
+    assert run("discard", "t", "--project", "p") == 0
+    capsys.readouterr()
+    assert generated.path.read_bytes() == before
+    assert generated.accepted == {}
+
+
+def test_discard_confirms_unknown_outcome_committed(command, sync_connection, capsys):
+    run, generated = command
+    generated.lose_ack = True
+    assert run("edit", "t", "--project", "p", "--clip", "a", "--on", "5",
+               "--idempotency-key", "cli-lost-ack-committed") == 1
+    capsys.readouterr()
+    before = json.loads(generated.path.read_bytes())
+    calls = list(generated.calls)
+    assert _discard_session(sync_connection, generated).discard_in_flight(via="cli") == "committed"
+    assert json.loads(generated.path.read_bytes())["flight"] == before["flight"]
+    assert run("discard", "t", "--project", "p") == 0
+    capsys.readouterr()
+    state = json.loads(generated.path.read_bytes())
+    assert state["flight"] == before["flight"] and state["pending"] == before["pending"]
+    assert state["base"] == before["base"]
+    assert generated.calls == calls and len(generated.accepted) == 1
+    assert run("edit", "t", "--project", "p", "--clip", "a", "--on", "5",
+               "--idempotency-key", "cli-lost-ack-committed") == 0
+    capsys.readouterr()
+    assert generated.calls[-1] == calls[-1] and len(generated.accepted) == 1
+
+
 def test_discard_clears_unsent_connected_commands(command, capsys):
     run, generated = command
     # Establish the connected outbox through the real session path, then

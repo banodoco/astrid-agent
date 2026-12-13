@@ -197,7 +197,7 @@ class CommitTooLarge(TimelineEditError, WorkspaceClientError):
                          f"{limit:,} bytes); nothing was committed")
         self.detail = ("The request was rejected before it was read, so the edit was not applied. "
                        "It was not saved for retry and later commits on this timeline are not blocked.")
-        self.fix = ("Make the edit smaller. Inline data such as a world's html is carried in the commit; "
+        self.fix = ("Split the edit into smaller commits. Inline data such as a world's html is carried in the commit; "
                     "for a world, rebuild with --minify or trim the bundle.")
         self.cause = {"code": getattr(cause, "code", "payload_too_large"),
                       "message": str(getattr(cause, "message", cause or "")),
@@ -268,6 +268,67 @@ def _release_preview(state, flight, *, refused=False):
     state.pop("conflict", None)
     for field in ("pending_close", "pending_close_path", "pending_how", "pending_part", "pending_identity"):
         state.pop(field, None)
+
+
+def _flight_committed(session, flight, body):
+    """Whether Runtime history reports this exact flight as committed.
+
+    Returns True when one verified history receipt matches the flight's key
+    and request hash. Returns None when the outcome stays unknown and the
+    flight must be retained: history cannot be verified, a receipt carrying
+    the flight's key fails any verification check (hash, status, publisher,
+    revision or result shape), or no receipt carries the key yet the flight
+    could still land. Absence from history alone is never proof of
+    non-commit, because the Runtime may still be processing the flight and
+    land it afterwards as accepted, merged or rebased. Returns False only
+    when the flight provably cannot land any more: a guarded body
+    (``merge`` is False, so it commits only on its exact base) whose base
+    the verified head has already moved past.
+    """
+    from .clash import _history
+
+    try:
+        base = {"revision_id": body["base_revision_id"],
+                "publication_id": body["base_publication_id"]}
+        head, entries = _history(session, base)
+        invocation = {"operation": "commitTimeline", "path": flight["path"],
+                      "publisher": session.identity["actor_id"], "request": body}
+        digest = hashlib.sha256(canonical_json(invocation).encode()).hexdigest()
+        key = flight["key"]
+    except Exception:  # noqa: BLE001 - unverifiable history keeps the flight
+        return None
+    matches = []
+    for entry in entries:
+        receipt = entry.get("receipt") if isinstance(entry, dict) else None
+        carries_key = isinstance(receipt, dict) and receipt.get("idempotency_key") == key
+        verified = False
+        if carries_key:
+            try:
+                result = receipt.get("result")
+                verified = (isinstance(result, dict)
+                            and receipt.get("request_hash") == digest
+                            and receipt.get("command_kind") == "timeline.commit"
+                            and receipt.get("project_id") == session.project_id
+                            and receipt.get("receipt_id") == entry.get("publication_id")
+                            and entry.get("publication_id") and entry.get("revision_id")
+                            and entry["revision_id"] == result.get("accepted_revision_id")
+                            and entry.get("publisher") == session.identity["actor_id"]
+                            and result.get("publisher") == session.identity["actor_id"]
+                            and result.get("status") in {"accepted", "merged", "rebased"})
+            except (KeyError, TypeError, ValueError, AttributeError):
+                verified = False
+            if not verified:
+                # The flight's own key came back unverified: contradictory
+                # evidence, so retain the flight instead of discarding it.
+                return None
+            matches.append(entry)
+    if len(matches) == 1:
+        return True
+    if matches:
+        return None
+    if body.get("merge") is False and head != base:
+        return False
+    return None
 
 
 def _flight_kind(flight):
@@ -1073,6 +1134,66 @@ class TimelineSession:
         return self._flush(idempotency_key=idempotency_key, dry_run=dry_run, via=via,
                            release_conflict=release_conflict, expected_flight=expected_flight)
 
+    def discard_in_flight(self, *, via="python"):
+        """Confirm an unknown-outcome flight, then discard it only if provably unlandable.
+
+        Confirmation reads verified Runtime history for the flight's
+        idempotency key and request hash; it sends nothing. A flight the
+        Runtime reports as committed is retained byte-for-byte for exact
+        retry or settlement and is never discarded. Absence from history
+        is not proof of non-commit (the Runtime may still be processing
+        the flight and land it later), and a receipt carrying the flight's
+        key that fails verification is contradictory evidence, so both
+        retain the flight. Only a flight that provably cannot land any
+        more (a guarded ``merge`` is False body whose base the verified
+        head has moved past) is dropped with its unsent suffix. When
+        history cannot be verified the flight is retained.
+        Returns "committed", "not_committed", "in_flight", "invalid",
+        "clear", or "cleared_preview".
+        """
+        with self.outbox.locked():
+            flight = copy.deepcopy(self._state().get("flight"))
+        if flight is None:
+            return "clear"
+        if _flight_kind(flight) == "assembly-admission":
+            return "in_flight"
+        try:
+            body = json.loads(flight["body"])
+        except (KeyError, TypeError, ValueError):
+            return "invalid"
+        if not isinstance(body, dict):
+            return "invalid"
+        if body.get("dry_run") is True:
+            with self.outbox.locked():
+                state = self._state()
+                if state.get("flight") != flight:
+                    return "in_flight"
+                self._flight_body(state, flight, None, True)
+                _release_preview(state, flight)
+                state["pending"] = []
+                for field in ("commit_options", "evaluation", "rationale", "group_id",
+                              "media_input", "media_imports", "rejected"):
+                    state.pop(field, None)
+                self.outbox.write(state)
+            return "cleared_preview"
+        committed = _flight_committed(self, flight, body)
+        if committed is True:
+            return "committed"
+        if committed is None:
+            return "in_flight"
+        try:
+            with self.outbox.locked():
+                state = self._state()
+                if state.get("flight") != flight:
+                    return "in_flight"
+                self._flight_body(state, flight, None, False)
+                _release_oversize(state, flight)
+                state["pending"] = []
+                self.outbox.write(state)
+        except TimelineEditError:
+            return "invalid"
+        return "not_committed"
+
     def save_interrupted(self, commands, *, base, label, steps, merge, reads, key, evaluation,
                          failure=None, release_flight=None, release_dry_run=False,
                          pending_id=None, pending_path=None, pending_part=None, pending_identity=None,
@@ -1293,6 +1414,15 @@ class TimelineSession:
             if "fence" not in flight:  # Preserve requests persisted before fencing was added.
                 flight["fence"] = uuid.uuid4().hex
                 self.outbox.write(state)
+            size = len(request_bytes(body))
+            if size > TIMELINE_COMMIT_BODY_LIMIT:
+                # Refuse before sending: an oversized body may break the
+                # connection with no answer, stranding an unknown-outcome
+                # flight that blocks every later commit. Release it here,
+                # exactly as a definite Runtime refusal would.
+                _release_oversize(state, flight)
+                self.outbox.write(state)
+                raise CommitTooLarge(size=size, limit=TIMELINE_COMMIT_BODY_LIMIT)
             flight = copy.deepcopy(flight)
         try:
             result = _response(self.client.timelines.commit(

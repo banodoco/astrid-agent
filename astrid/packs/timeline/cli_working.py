@@ -1006,18 +1006,30 @@ def _cmd_discard(parsed: argparse.Namespace) -> int:
     # A scope mismatch is not recoverable local intent: do not let discard
     # mutate an outbox that belongs to another realm, actor, project, or
     # timeline.  The status path reports it as invalid instead.
+    confirm_outcome = None
     try:
-        discard_result = (
-            "invalid"
-            if session_status and session_status.get("status") == "invalid"
-            else _discard_recoverable_outbox(outbox, scope, return_kept_count=True)
-        )
+        if session_status and session_status.get("status") == "invalid":
+            discard_result = "invalid"
+        else:
+            if (outbox is not None and scope is not None and session_status
+                    and session_status.get("status") == "in_flight"
+                    and not session_status.get("dry_run")
+                    and getattr(parsed, "client", None) is not None):
+                from astrid.sdk.timeline.sync import TimelineSession
+
+                confirm_session = TimelineSession(
+                    parsed.client, outbox,
+                    {"realm_id": scope["realm_id"], "actor_id": scope["actor_id"]},
+                    project_id, timeline_id,
+                )
+                confirm_outcome = confirm_session.discard_in_flight(via="cli")
+            discard_result = _discard_recoverable_outbox(outbox, scope, return_kept_count=True)
     except OSError as exc:
         raise VerbError(f"connected-session discard could not be confirmed: {exc}; check status before retrying") from exc
     discard_state, kept_count = discard_result if isinstance(discard_result, tuple) else (discard_result, 0)
-    retained_flight = discard_state == "in_flight"
+    retained_flight = discard_state == "in_flight" or confirm_outcome == "in_flight"
     kept_count_known = discard_state not in {"invalid", "unavailable"}
-    invalid_outbox = discard_state == "invalid" or bool(
+    invalid_outbox = discard_state == "invalid" or confirm_outcome == "invalid" or bool(
         session_status and session_status.get("status") == "invalid"
     )
     cleared_preview = discard_state == "cleared_preview"
@@ -1028,7 +1040,11 @@ def _cmd_discard(parsed: argparse.Namespace) -> int:
         print(f"no working copy \"{name}\" to discard")
         if cleared_preview:
             print("cleared an unanswered dry run: a preview commits nothing, so there was nothing to keep")
-        if cleared_session:
+        if confirm_outcome == "committed":
+            print("confirmed with the Runtime that the unknown request was committed; retained it for exact retry instead of discarding it")
+        elif confirm_outcome == "not_committed":
+            print("confirmed with the Runtime that the unknown request was not committed; discarded it")
+        elif cleared_session:
             print("discarded recoverable connected-session commands")
         if retained_flight:
             print("connected-session request retained for exact retry: its commit outcome is unknown; discard did not undo it")
@@ -1043,7 +1059,11 @@ def _cmd_discard(parsed: argparse.Namespace) -> int:
     print(f'discarded working copy "{name}" of {parsed.ref} ({clips_changed(dropped)}, dropped)')
     if cleared_preview:
         print("cleared an unanswered dry run: a preview commits nothing, so there was nothing to keep")
-    if cleared_session:
+    if confirm_outcome == "committed":
+        print("confirmed with the Runtime that the unknown request was committed; retained it for exact retry instead of discarding it")
+    elif confirm_outcome == "not_committed":
+        print("confirmed with the Runtime that the unknown request was not committed; discarded it")
+    elif cleared_session:
         print("discarded recoverable connected-session commands")
     if retained_flight:
         print("connected-session request retained for exact retry: its commit outcome is unknown; discard did not undo it")
@@ -1127,8 +1147,10 @@ def _configure_restructure(subparser: argparse.ArgumentParser) -> None:
 def _configure_discard(subparser: argparse.ArgumentParser) -> None:
     subparser.description = (
         "Drop the working copy and recoverable unsent session intent. A request with an unknown commit outcome "
-        "is retained; discard does not undo a possibly accepted commit. An unanswered dry run is cleared, "
-        "since a preview commits nothing."
+        "is first confirmed with the Runtime under its original key: a committed request is retained for "
+        "exact retry, one that provably cannot land any more is discarded, and one that still cannot be "
+        "confirmed is retained. "
+        "An unanswered dry run is cleared, since a preview commits nothing."
     )
     _timeline_args(subparser, project_required=False)
     subparser.set_defaults(handler=_cmd_discard)
