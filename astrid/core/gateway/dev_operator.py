@@ -633,6 +633,64 @@ def _reclaim_command(parsed: Any, resolve_runtime_data_root: Any) -> int:
     return 0
 
 
+@contextmanager
+def _open_task_ledger() -> Iterator[Callable[[str], str | None]]:
+    """A read-only Runtime task-state lookup; it never starts the Runtime.
+
+    When the selected Runtime is not running, every lookup answers ``None``
+    (unknown), so every root is kept.
+    """
+    try:
+        from astrid.sdk.client import AstridClient
+
+        context = AstridClient.open_existing_from_launcher()
+        client = context.__enter__()
+    except Exception:
+        yield lambda task_id: None
+        return
+
+    def state(task_id: str) -> str | None:
+        result = client.tasks.show(task_id)
+        data = result.data if getattr(result, "ok", False) else None
+        if not isinstance(data, Mapping):
+            return None
+        value = data.get("state") or data.get("status")
+        return value if isinstance(value, str) else None
+
+    try:
+        yield state
+    finally:
+        context.__exit__(None, None, None)
+
+
+def _reclaim_attempts_command(parsed: Any) -> int:
+    """`astrid dev reclaim-attempts [--yes]`: explicit reclaim of failed/cancelled attempt scratch."""
+    import sys
+
+    from astrid.sdk.storage_ownership import default_attempts_root, reclaim_failed_attempts
+
+    try:
+        attempts_root = default_attempts_root()
+        with _open_task_ledger() as task_state:
+            report = reclaim_failed_attempts(attempts_root, task_state=task_state, apply=bool(parsed.yes))
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2) if parsed.json
+              else f"Astrid dev reclaim-attempts: {exc}", file=sys.stderr)
+        return 1
+    if parsed.json:
+        print(json.dumps({"ok": True, **report}, indent=2, sort_keys=True))
+        return 0
+    mode = "removing eligible roots" if parsed.yes else "dry run: nothing removed; add --yes to remove eligible roots"
+    print(f"Astrid dev reclaim-attempts ({mode})")
+    print(f"attempt scratch: {report['attempts_root']}")
+    for row in report["roots"]:
+        action = "removed" if row["removed"] else ("reclaimable" if row["eligible"] else "kept")
+        print(f"{row['path']}: task={row['task_id'] or '?'} ledger={row['ledger_state'] or 'unknown'} "
+              f"{row['bytes']} bytes -> {action} ({row['reason']})")
+    print(f"reclaimable: {report['reclaimable_bytes']} bytes; reclaimed: {report['reclaimed_bytes']} bytes")
+    return 0
+
+
 def render_human(payload: Mapping[str, Any]) -> list[str]:
     """Plain-text lines for a status or promote result."""
     if "dev" in payload and "pair" in payload and payload.get("state") == "reported":
@@ -695,13 +753,10 @@ def _dev_cache_prune(parsed: Any) -> int:
     return 0
 
 
-def main(args: list[str]) -> int:
+def build_parser() -> Any:
+    """The ``astrid dev`` parser (every verb runs only when named)."""
     import argparse
 
-    from astrid.sdk.storage_root import resolve_runtime_data_root
-    if args and args[0] == "journey":
-        from astrid.core.dev.journey import main as journey_main
-        return journey_main(args[1:])
     parser = argparse.ArgumentParser(prog="astrid dev", description="Read source/served identity; promote only through retained owner custody.")
     sub = parser.add_subparsers(dest="command", required=True)
     status = sub.add_parser("status"); status.add_argument("--json", action="store_true")
@@ -716,10 +771,28 @@ def main(args: list[str]) -> int:
     reclaim_cmd = sub.add_parser("reclaim", help="report and expire registered disposable roots")
     reclaim_cmd.add_argument("--dry-run", action="store_true", help="report only; do not delete expired roots")
     reclaim_cmd.add_argument("--json", action="store_true")
+    attempts_cmd = sub.add_parser(
+        "reclaim-attempts",
+        help="list scratch left by failed or cancelled task attempts; --yes removes it",
+        description="List private attempt scratch with its task id, Runtime ledger state and size. "
+                    "Without --yes nothing is removed. With --yes only roots whose task the Runtime "
+                    "reports failed or cancelled, that are not fresh and carry no unresolved marker, are removed.")
+    attempts_cmd.add_argument("--yes", action="store_true", help="remove the roots listed as eligible")
+    attempts_cmd.add_argument("--json", action="store_true")
     sub.add_parser("journey", help="Real-film merge gate in a disposable realm (--tier smoke|full; see 'astrid dev journey --help').")
-    parsed = parser.parse_args(args)
+    return parser
+
+
+def main(args: list[str]) -> int:
+    from astrid.sdk.storage_root import resolve_runtime_data_root
+    if args and args[0] == "journey":
+        from astrid.core.dev.journey import main as journey_main
+        return journey_main(args[1:])
+    parsed = build_parser().parse_args(args)
     if parsed.command == "reclaim":
         return _reclaim_command(parsed, resolve_runtime_data_root)
+    if parsed.command == "reclaim-attempts":
+        return _reclaim_attempts_command(parsed)
     if parsed.command == "cache":
         return _dev_cache_prune(parsed)
     try:

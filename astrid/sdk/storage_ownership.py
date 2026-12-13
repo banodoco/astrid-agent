@@ -328,4 +328,152 @@ def reclaim(data_root: Path, *, dry_run: bool = False, now: float | None = None,
     return {"dry_run": dry_run, "roots": results, "bytes": sum(row["bytes"] for row in results), "count": sum(row["count"] for row in results), "reclaimable_bytes": expired_total + lru_reclaimable, "reclaimed_bytes": sum(row["reclaimed_bytes"] for row in results) + sum(row.get("lru_reclaimed_bytes", 0) for row in results)}
 
 
-__all__ = ["RootPolicy", "reclaim", "register_owned_root", "registered_roots"]
+# The one explicit route that removes failed/cancelled attempt scratch. The
+# Runtime's storage refusal names this same command; nothing calls it for you.
+FAILED_ATTEMPT_RECLAIM_COMMAND = "astrid dev reclaim-attempts"
+_RECLAIMABLE_TASK_STATES = frozenset({"failed", "cancelled", "canceled"})
+_LIVE_TASK_STATES = frozenset({"queued", "pending", "claimed", "running", "cancel_requested"})
+# A just-failed attempt can still be settling its receipt; leave it alone.
+FRESH_ATTEMPT_SECONDS = 15 * 60
+_RECEIPT_MAX_BYTES = 16 * 1024 * 1024
+
+
+def default_attempts_root() -> Path:
+    """The private attempt spool the generic host allocates under.
+
+    Mirrors the host's default attempt base selection: the configured data
+    root, else the XDG runtime root, else ``~/.cache/astrid``; then ``attempts``.
+    """
+    from astrid.sdk.storage_root import resolve_runtime_data_root, resolve_xdg_runtime_root
+
+    private = resolve_runtime_data_root(fallback=False)
+    if private is None:
+        private = resolve_xdg_runtime_root() or Path.home() / ".cache" / "astrid"
+    return Path(private) / "attempts"
+
+
+def _attempt_receipt_identity(root: Path) -> tuple[str | None, str | None]:
+    """(task_id, attempt_id) from the host's ``result.json``; unknown otherwise."""
+    receipt = root / "result.json"
+    try:
+        metadata = receipt.lstat()
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > _RECEIPT_MAX_BYTES:
+            return None, None
+        payload = json.loads(receipt.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None, None
+    if not isinstance(payload, dict):
+        return None, None
+    task_id, attempt_id = payload.get("task_id"), payload.get("attempt_id")
+    return (task_id if isinstance(task_id, str) and task_id else None,
+            attempt_id if isinstance(attempt_id, str) and attempt_id else None)
+
+
+def _newest_mtime(*paths: Path) -> float | None:
+    times = []
+    for path in paths:
+        try:
+            times.append(path.lstat().st_mtime)
+        except OSError:
+            continue
+    return max(times) if times else None
+
+
+def reclaim_failed_attempts(attempts_root: Path, *, task_state: Callable[[str], str | None],
+                            apply: bool = False, now: float | None = None) -> dict:
+    """List private attempt roots and, only with ``apply``, remove the eligible ones.
+
+    A root is eligible only when its receipt names a task, the Runtime ledger
+    (``task_state``) answers that the task is failed or cancelled, it is older
+    than ``FRESH_ATTEMPT_SECONDS``, and neither it, its attempt base, the spool
+    nor a short runtime folder carries an unresolved marker
+    (``_reclaimable_attempt_root``). Everything else is kept and reported.
+    """
+    clock = time.time() if now is None else float(now)
+    attempts_root = Path(attempts_root)
+    states: dict[str, str | None] = {}
+
+    def ledger(task_id: str) -> str | None:
+        if task_id not in states:
+            try:
+                answer = task_state(task_id)
+            except Exception:
+                answer = None
+            states[task_id] = answer.strip().lower() if isinstance(answer, str) and answer.strip() else None
+        return states[task_id]
+
+    found: list[tuple[Path, bool]] = []
+    if os.path.lexists(attempts_root) and not attempts_root.is_symlink() and attempts_root.is_dir():
+        spool_ok = _reclaimable_attempt_root(attempts_root)
+        try:
+            bases = sorted(p for p in attempts_root.iterdir() if re.fullmatch(r"[0-9a-f]{16}", p.name))
+        except OSError:
+            bases = []
+        for base in bases:
+            if base.is_symlink() or not base.is_dir():
+                continue
+            base_ok = spool_ok and _reclaimable_attempt_root(base)
+            try:
+                found.extend((root, base_ok) for root in sorted(base.glob(ATTEMPT_ROOT_PREFIX + "*")))
+            except OSError:
+                continue
+
+    rows = []
+    for root, parents_ok in found:
+        if root.is_symlink() or not root.is_dir():
+            continue
+        task_id, attempt_id = _attempt_receipt_identity(root)
+        short_runtime = None
+        marked = not parents_ok or not _reclaimable_attempt_root(root)
+        if not marked:
+            from astrid.core.generation.vibecomfy_runtime_root import vibecomfy_runtime_root
+
+            runtime_root = Path(vibecomfy_runtime_root(root / "outputs"))
+            if not runtime_root.is_relative_to(root):
+                if ((os.path.lexists(runtime_root.parent) and not _reclaimable_attempt_root(runtime_root.parent))
+                        or (os.path.lexists(runtime_root) and not _reclaimable_attempt_root(runtime_root))):
+                    marked = True
+                else:
+                    short_runtime = runtime_root
+        size = _tree_bytes(root) + (_tree_bytes(short_runtime) if short_runtime is not None else 0)
+        newest = _newest_mtime(root, root / "result.json")
+        age = None if newest is None else max(0, int(clock - newest))
+        state = ledger(task_id) if task_id is not None and not marked else None
+        if marked:
+            decision, reason = "marked", "unresolved marker or unowned path; evidence kept"
+        elif task_id is None:
+            decision, reason = "unknown", "no readable receipt names this attempt's task"
+        elif state is None:
+            decision, reason = "unknown", "the Runtime ledger did not answer for this task"
+        elif state in _LIVE_TASK_STATES:
+            decision, reason = "running", f"task is {state}"
+        elif state not in _RECLAIMABLE_TASK_STATES:
+            decision, reason = "not_failed", f"task is {state}, not failed or cancelled"
+        elif newest is None or clock - newest < FRESH_ATTEMPT_SECONDS:
+            decision, reason = "fresh", f"changed less than {FRESH_ATTEMPT_SECONDS // 60} minutes ago"
+        else:
+            decision, reason = "reclaim", f"task is {state}"
+        eligible = decision == "reclaim"
+        removed = False
+        if eligible and apply and _reclaimable_attempt_root(root):
+            from astrid.core.generation.vibecomfy_runtime_root import remove_windows_runtime_root
+
+            try:
+                remove_windows_runtime_root(root / "outputs")
+                if short_runtime is not None and os.path.lexists(short_runtime):
+                    raise OSError("short runtime cleanup was not verified")
+                shutil.rmtree(root)
+                removed = not os.path.lexists(root)
+            except OSError:
+                removed = False
+        rows.append({"path": str(root), "task_id": task_id, "attempt_id": attempt_id, "ledger_state": state,
+                     "bytes": size, "age_seconds": age, "eligible": eligible, "decision": decision,
+                     "reason": reason, "removed": removed})
+    return {"dry_run": not apply, "attempts_root": str(attempts_root), "roots": rows,
+            "count": len(rows), "bytes": sum(row["bytes"] for row in rows),
+            "reclaimable_bytes": sum(row["bytes"] for row in rows if row["eligible"]),
+            "reclaimed_bytes": sum(row["bytes"] for row in rows if row["removed"])}
+
+
+__all__ = ["FAILED_ATTEMPT_RECLAIM_COMMAND", "RootPolicy", "default_attempts_root", "reclaim",
+           "reclaim_failed_attempts", "register_owned_root", "registered_roots"]
