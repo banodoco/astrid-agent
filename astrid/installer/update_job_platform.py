@@ -19,6 +19,35 @@ class UpdateJobLaunchError(RuntimeError):
     """The OS manager definitively rejected registration or start."""
 
 
+class UpdateJobPathUnsupported(ValueError):
+    """A worker argv value that cannot be passed to systemd literally (a line break)."""
+
+
+# systemd-run before 254 cannot turn off ExecStart variable expansion, and from 254 it is still on by default:
+# the manager turns $$ into $ and expands $NAME / ${NAME} in every argument when it starts the command.
+# The ExecStart path itself is never expanded, and systemd-run resolves it on the client, so it cannot be
+# escaped. An interpreter path holding a $ therefore runs through /bin/sh, whose script and operands are
+# escaped arguments: sh receives the literal path as $0 and execs it with the literal arguments.
+_SH_EXEC = 'exec "$$0" "$$@"'
+
+
+def systemd_exec_argv(command: list[str]) -> list[str]:
+    """The argv systemd-run receives for a logical worker argv; systemd's expansion gives back ``command``.
+
+    Descriptors and binding digests keep the logical argv; only the manager boundary (launch and the
+    registered-command comparison) uses this form.
+    """
+    command = _argv(command)
+    if any("\n" in part or "\r" in part for part in command):
+        raise UpdateJobPathUnsupported(
+            "The update worker path contains a line break, which systemd cannot run literally; "
+            "run the update command from a terminal instead.")
+    escaped = [part.replace("$", "$$") for part in command]
+    if "$" in command[0]:
+        return ["/bin/sh", "-c", _SH_EXEC, *escaped]
+    return [command[0], *escaped[1:]]
+
+
 def _system(system: str | None) -> str:
     value = system or sys.platform
     if value.startswith("linux"):
@@ -282,18 +311,17 @@ def launch(descriptor: dict, command: list[str], log_path: str | os.PathLike,
     if actual == "linux":
         if descriptor.get("user") != str(os.getuid()):
             raise ValueError("The systemd update job belongs to another user.")
-        # No --expand-environment=no: systemd before 254 rejects it, and without it the manager expands
-        # $VAR, ${VAR} and $$ in ExecStart. The worker argv is only the interpreter and its owner-only job
-        # file; all data lives inside that file, which is never expanded. Refuse a $ that would be.
-        if any("$" in part for part in command):
-            raise ValueError("The systemd update job argv contains '$', which the service manager would expand.")
+        # No --expand-environment=no: systemd before 254 rejects it. The worker argv is only the
+        # interpreter and its owner-only job file (all data lives inside that file, which is never
+        # expanded), and systemd_exec_argv escapes any $ in those two paths.
+        native = systemd_exec_argv(command)
         args = ["systemd-run", "--user", "--no-block",
                 f"--unit={name}", "--collect", "--property=Type=oneshot",
                 "--property=Restart=no",
                 f"--setenv=HOME={descriptor['home']}",
                 f"--property=StandardOutput=append:{_systemd_path(log)}",
                 f"--property=StandardError=append:{_systemd_path(log)}",
-                "--", *command]
+                "--", *native]
         result = _run(args)
     elif actual == "darwin":
         if descriptor.get("user") != str(os.getuid()):
@@ -567,13 +595,19 @@ def is_registered(descriptor: dict, command: list[str], system: str | None = Non
             argc_value = int(argc)
             native_command = tail[:argc_value]
             remaining = tail[argc_value:]
-            if (argc_value != len(command) or len(native_command) != argc_value
+            if (len(native_command) != argc_value
                     or len(remaining) != 8 or remaining[0] not in {"true", "false"}
                     or any(not item.isdecimal() for item in remaining[1:])):
                 raise ValueError("unexpected ExecStart struct")
         except (ValueError, IndexError) as failure:
             raise RuntimeError("The systemd update unit command is ambiguous.") from failure
-        if executable != command[0] or native_command != command:
+        # A unit launched before UR-15 (with --expand-environment=no, -c argv) stores the literal argv.
+        accepted = [command] if command[5:6] == ["-c"] else []
+        try:
+            accepted.append(systemd_exec_argv(command))
+        except UpdateJobPathUnsupported:
+            pass
+        if not any(executable == form[0] and native_command == form for form in accepted):
             raise RuntimeError("The systemd update unit command does not match its accepted operation.")
         return True
     if actual == "darwin":

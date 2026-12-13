@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import shlex
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -77,14 +78,102 @@ def test_linux_launch_exact_transient_argv_and_log_redirection(tmp_path, monkeyp
                       "--", *command]]
 
 
-@pytest.mark.parametrize("part", ["/opt/$HOME/python", "/opt/${HOME}/python", "/opt/$$/job.py"])
-def test_linux_launch_refuses_a_dollar_the_manager_would_expand(tmp_path, monkeypatch, part):
-    # Without --expand-environment=no, systemd expands $VAR, ${VAR} and $$ in ExecStart (probe on 249).
+def systemd_expand(native, env):
+    """systemd.service(5) ExecStart expansion at exec time: the path is literal; in each argument "$$" is a
+    literal "$", "${NAME}" is replaced inside a word, and an argument that is exactly "$NAME" becomes the
+    variable's whitespace-split words. Anything else stays as written. Returns (path, argv)."""
+    import re as regex
+    argv = []
+    for arg in native:
+        whole = regex.fullmatch(r"\$([A-Za-z_][A-Za-z0-9_]*)", arg)
+        if whole:
+            argv.extend(env.get(whole.group(1), "").split())
+            continue
+        argv.append(regex.sub(r"\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)\}",
+                              lambda m: "$" if m.group(0) == "$$" else env.get(m.group(1), ""), arg))
+    return native[0], argv
+
+
+def effective_command(native, env):
+    """What actually runs: systemd's expansion, then (for the /bin/sh form) sh's exec "$0" "$@"."""
+    path, argv = systemd_expand(native, env)
+    if path == "/bin/sh":
+        assert argv[1:3] == ["-c", 'exec "$0" "$@"']
+        return argv[3:]
+    assert path == argv[0]
+    return argv
+
+
+ODD_PATHS = [
+    "/opt/Astrid $HOME/python",
+    "/opt/${HOME} and $$ and $/python",
+    "/opt/50% %h %% O'Brien \"雪\" spaced/python",
+    "/opt/plain/python",
+]
+
+
+@pytest.mark.parametrize("interpreter", ODD_PATHS)
+@pytest.mark.parametrize("job_file", ["/data/in $HOME ${HOME} $$ %h 'q\" s/worker.py", "/data/plain/worker.py"])
+def test_linux_launch_escapes_dollar_so_systemd_runs_the_exact_paths(tmp_path, monkeypatch, interpreter, job_file):
+    # Without --expand-environment=no (absent before 254, and off by default after), systemd expands
+    # $NAME, ${NAME} and $$ in ExecStart arguments (probe on 249); every $ is passed as $$ instead.
     record = job(tmp_path)
-    command = ["/opt/python", "-B", "-X", "utf8", "-I", part]
+    command = [interpreter, "-B", "-X", "utf8", "-I", job_file]
     descriptor = platform.describe(record, command, system="linux")
-    monkeypatch.setattr(platform, "_run", lambda args: pytest.fail("a $ argv must never reach systemd-run"))
-    with pytest.raises(ValueError, match="would expand"):
+    assert descriptor["command"] == command  # descriptors (and digests) keep the logical argv
+    calls = []
+    monkeypatch.setattr(platform, "_run", lambda args: calls.append(args) or completed(args))
+    platform.launch(descriptor, command, record["log_path"], system="linux")
+    native = calls[-1][calls[-1].index("--") + 1:]
+    assert "--expand-environment=no" not in calls[-1]
+    assert native == platform.systemd_exec_argv(command)
+    env = {"HOME": "/home/runner", "PATH": "/usr/bin:/bin"}
+    assert effective_command(native, env) == command
+    if "$" not in interpreter and "$" not in job_file:
+        assert native == command
+
+    # The registered unit stores the native argv unexpanded; it is recognised as this command.
+    exec_start = " ".join(shlex.quote(item) for item in [
+        "a(sasbttttuii)", "1", native[0], str(len(native)), *native,
+        "false", "0", "0", "0", "0", "0", "0", "0"]) + "\n"
+    monkeypatch.setattr(platform, "_run", lambda args: completed(
+        args, stdout="loaded\n" if "--property=LoadState" in args else exec_start))
+    assert platform.is_registered(descriptor, command, system="linux") is True
+    if "$" in interpreter or "$" in job_file:
+        literal = " ".join(shlex.quote(item) for item in [
+            "a(sasbttttuii)", "1", command[0], str(len(command)), *command,
+            "false", "0", "0", "0", "0", "0", "0", "0"]) + "\n"
+        monkeypatch.setattr(platform, "_run", lambda args: completed(
+            args, stdout="loaded\n" if "--property=LoadState" in args else literal))
+        with pytest.raises(RuntimeError, match="does not match"):  # an unescaped unit would run another path
+            platform.is_registered(descriptor, command, system="linux")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs /bin/sh as systemd would")
+def test_linux_escaped_argv_really_runs_an_interpreter_whose_path_has_dollar(tmp_path):
+    odd = tmp_path / "py $HOME ${HOME} $$ %h 'q\" s"
+    odd.mkdir()
+    interpreter = odd / "python"
+    interpreter.symlink_to(sys.executable)
+    worker = tmp_path / "job $HOME %h" / "worker.py"
+    worker.parent.mkdir()
+    worker.write_text("import json, sys\nprint(json.dumps(sys.argv))\n", encoding="utf-8")
+    command = [str(interpreter), "-B", "-X", "utf8", "-I", str(worker)]
+    native = platform.systemd_exec_argv(command)
+    assert native[0] == "/bin/sh"
+    path, argv = systemd_expand(native, {"HOME": "/home/runner"})
+    ran = subprocess.run(argv, executable=path, capture_output=True, text=True, timeout=60)
+    assert ran.returncode == 0, ran.stderr
+    assert json.loads(ran.stdout) == [str(worker)]
+
+
+@pytest.mark.parametrize("bad", ["/opt/line\nbreak/python", "/opt/carriage\rreturn/python"])
+def test_linux_launch_refuses_a_line_break_with_a_typed_error(tmp_path, monkeypatch, bad):
+    record = job(tmp_path)
+    command = [bad, "-B", "-X", "utf8", "-I", "/data/worker.py"]
+    descriptor = platform.describe(record, command, system="linux")
+    monkeypatch.setattr(platform, "_run", lambda args: pytest.fail("must not reach systemd-run"))
+    with pytest.raises(platform.UpdateJobPathUnsupported, match="line break"):
         platform.launch(descriptor, command, record["log_path"], system="linux")
 
 
@@ -431,11 +520,31 @@ def test_linux_worker_exit_record_reports_a_failed_worker_for_its_attempt(tmp_pa
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the systemd job file runs under a POSIX owner")
-def test_linux_worker_refuses_a_dollar_in_its_own_paths(tmp_path, monkeypatch):
+def test_linux_worker_runs_from_a_dollar_path_and_refuses_only_a_line_break(tmp_path, monkeypatch):
     monkeypatch.setattr(update_job, "sys", SimpleNamespace(platform="linux"))
-    job, old, _, _ = _linux_worker_fixture(tmp_path / "with $HOME", "    return {}\n")
-    with pytest.raises(ValueError, match="would expand"):
+    job, old, private, _ = _linux_worker_fixture(tmp_path / "with $HOME $$ ${HOME}", "    return {}\n")
+    command = update_job._worker_command(old, job)
+    assert command == [sys.executable, "-B", "-X", "utf8", "-I",
+                       str(private / f"worker-{job['operation_id']}-2-{'b' * 32}.py")]
+    assert effective_command(platform.systemd_exec_argv(command), {"HOME": "/home/runner"}) == command
+
+    job, old, _, _ = _linux_worker_fixture(tmp_path / "with\nbreak", "    return {}\n")
+    with pytest.raises(platform.UpdateJobPathUnsupported, match="line break"):
         update_job._worker_command(old, job)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the systemd job file runs under a POSIX owner")
+def test_linux_worker_exit_record_write_failure_never_changes_a_successful_exit(tmp_path, monkeypatch):
+    monkeypatch.setattr(update_job, "sys", SimpleNamespace(platform="linux"))
+    job, old, _, log = _linux_worker_fixture(tmp_path, "    return {'ok': True}\n")
+    command = update_job._worker_command(old, job)
+    # A directory where the record belongs makes the final replace fail with an OSError.
+    platform.worker_exit_record_path(log, job["operation_id"]).mkdir()
+    ran = subprocess.run(command, env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=60)
+    assert ran.returncode == 0, ran.stderr
+    text = log.read_text(encoding="utf-8")
+    assert '{"ok": true}' in text
+    assert "Could not write the update worker exit record" in text
 
 
 def test_windows_worker_command_runs_private_utf8_script_with_complex_values(tmp_path, monkeypatch):

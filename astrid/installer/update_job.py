@@ -1524,12 +1524,19 @@ def _worker_file_source(old: Version, job: dict) -> str:
         f"    _record = {record!r}; _partial = _record + '.partial'\n"
         f"    _data = _json.dumps({{'format': 'astrid-update-worker-exit/v1', 'operation_id': {job['operation_id']!r}, "
         f"'epoch': {epoch!r}, 'nonce': {nonce!r}, 'exit_code': _code, 'started_at': _started}}).encode('utf-8')\n"
-        "    _fd = _os.open(_partial, _os.O_WRONLY | _os.O_CREAT | _os.O_TRUNC | getattr(_os, 'O_NOFOLLOW', 0), 0o600)\n"
+        # A record that cannot be written is only missing evidence; it never changes the worker's exit.
         "    try:\n"
-        "        _os.fchmod(_fd, 0o600); _os.write(_fd, _data); _os.fsync(_fd)\n"
-        "    finally:\n"
-        "        _os.close(_fd)\n"
-        "    _os.replace(_partial, _record)"
+        "        _fd = _os.open(_partial, _os.O_WRONLY | _os.O_CREAT | _os.O_TRUNC | getattr(_os, 'O_NOFOLLOW', 0), 0o600)\n"
+        "        try:\n"
+        "            _os.fchmod(_fd, 0o600); _os.write(_fd, _data); _os.fsync(_fd)\n"
+        "        finally:\n"
+        "            _os.close(_fd)\n"
+        "        _os.replace(_partial, _record)\n"
+        "    except OSError as _error:\n"
+        "        try:\n"
+        "            print(f'Could not write the update worker exit record: {_error}', file=__import__('sys').stderr, flush=True)\n"
+        "        except Exception:\n"
+        "            pass"
     )
 
 
@@ -1591,9 +1598,10 @@ def _worker_command(old: Version, job: dict, *, inactive_reconciliation: bool = 
         if (not directory.is_dir() or directory.is_symlink()
                 or not platform.is_owner_only(directory, directory=True)):
             raise ValueError("The accepted update worker directory is not private.")
-        if sys.platform != "win32" and "$" in f"{old.python}{worker_script}":
-            raise ValueError("The update worker path contains '$', which systemd would expand; "
-                             "run the update command from a terminal instead.")
+        if sys.platform != "win32":
+            # Refuse here, before any registration, what systemd cannot run literally.
+            from .update_job_platform import systemd_exec_argv
+            systemd_exec_argv([str(old.python), "-B", "-X", "utf8", "-I", str(worker_script)])
         expected_bytes = (_worker_file_source(old, job) + "\n").encode("utf-8")
         if worker_script.is_symlink():
             raise ValueError("The private update worker script already exists as a link.")
