@@ -209,7 +209,9 @@ replace_process([python, "-X", "utf8", "-I", "-m", "astrid.omp_agent", *sys.argv
 def publish_continuation(root: Path) -> Path:
     """Publish the ordinary terminal entry before accepting deferred intent."""
     import inspect
+
     from runtime_protocol import platform
+
     from .core import absolute
     from .deferred import launch_continuation
 

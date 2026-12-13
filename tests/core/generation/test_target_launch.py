@@ -643,3 +643,20 @@ def test_native_listener_requires_socket_owner_not_http_or_pid_alone(fake_proc):
     assert observer.listeners("http://127.0.0.1:8200", deadline=1) == ()
     with pytest.raises(TimeoutError):
         observer.listeners("http://127.0.0.1:8200", deadline=0)
+
+
+def test_listener_scan_treats_an_unobservable_identity_as_inaccessible(monkeypatch, tmp_path):
+    """38-LR5: another user's process has no observable identity scope; the scan
+    skips it like its unreadable descriptors, and an unaccounted listener still
+    leaves ownership unknown."""
+    from pathlib import Path
+    from astrid.core.execution import process_group
+
+    def unobservable(pid):
+        raise OSError("Linux process identity scope unavailable")
+
+    monkeypatch.setattr(process_group, "scoped_linux_identity", unobservable)
+    observer = launch.ProcLaunchObserver.__new__(launch.ProcLaunchObserver)
+    with pytest.raises(PermissionError, match="identity is not observable"):
+        observer._birth(Path("/proc/4321"))
+    assert issubclass(PermissionError, OSError)  # callers that catch OSError see no change

@@ -67,6 +67,18 @@ from astrid.core.execution.execution_contract_helpers import (
 )
 from astrid.core.execution.host_errors import HostError
 from astrid.core.execution.host_matrix import load_matrix as _load_host_matrix
+from astrid.core.execution.host_render_support import (
+    _command_visualize_lease,
+    _defer_readiness,
+    _invoke_visualize_lease,
+    _network_admission,
+    _prepare_action_environment,
+    _recompute_render_selection,
+    _refresh_render_record,
+    _remotion_selected,
+    _render_preflight,
+    _route_omitted_selector,
+)
 from astrid.core.execution.pipe_io import PipeReader, PipeWriter, close_pipe_workers
 from astrid.core.execution.platform_helpers import (
     PROCESS_CONTROL_SUPPORT_ENV,
@@ -75,12 +87,6 @@ from astrid.core.execution.platform_helpers import (
     process_control_support,
 )
 from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
-from astrid.core.execution.host_render_support import (
-    _route_omitted_selector, _defer_readiness, _command_visualize_lease,
-    _invoke_visualize_lease, _render_preflight, _remotion_selected,
-    _refresh_render_record, _recompute_render_selection,
-    _prepare_action_environment, _network_admission,
-)
 from astrid.core.execution.worker_admission import (
     _capability_digest,
     _source_digest_for_roots,
@@ -253,7 +259,9 @@ from astrid.core.execution.thumbnails import (
     extract_thumbnail,
     is_visual_media_type,
 )
-from astrid.core.execution.vibecomfy_engine_adapter import selected_birth_matches as _selected_birth_matches
+from astrid.core.execution.vibecomfy_engine_adapter import (
+    selected_birth_matches as _selected_birth_matches,
+)
 from astrid.core.execution.warm_hold import DEFAULT_IDLE_SECONDS, WarmHolds, WarmLease, idle_seconds
 from astrid.core.foundation.hash import sha256_file
 from astrid.core.generation.engine_local_endpoint import LOCAL_ENGINE_HOST_ENV

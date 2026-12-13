@@ -133,7 +133,13 @@ class ProcLaunchObserver:
     def _birth(self, folder):
         from astrid.core.execution.process_group import scoped_linux_identity
 
-        identity = scoped_linux_identity(int(folder.name))
+        try:
+            identity = scoped_linux_identity(int(folder.name))
+        except OSError as exc:
+            # Another user's process: its identity scope is not observable here.
+            # Like its unreadable descriptors, that makes it inaccessible, never
+            # absent; a listener it owns still leaves ownership unknown.
+            raise PermissionError(f"{exc} (process {folder.name} identity is not observable)") from exc
         if identity is None:
             return None
         birth = identity["birth_id"]

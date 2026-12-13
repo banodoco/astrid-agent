@@ -1104,7 +1104,10 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
     if pgid <= 1 or pgid == platform.process_group(os.getpid()):
         raise PackHostBootstrapError("refusing to signal an unsafe process group")
     if sys.platform.startswith("linux"):
-        from astrid.core.execution.process_group import adopt_release17_linux_birth, release17_refusal_hint
+        from astrid.core.execution.process_group import (
+            adopt_release17_linux_birth,
+            release17_refusal_hint,
+        )
         outcome, adopted = adopt_release17_linux_birth(pgid, leader_birth)
         if outcome == "ended":
             return False  # registered under another boot: nothing to stop

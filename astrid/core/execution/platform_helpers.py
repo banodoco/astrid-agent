@@ -532,8 +532,13 @@ def _linux_leaderless_members_proven(snapshot, pgid: int, leader_birth: str, mem
 
 
 def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str) -> None:
-    from .process_group import (_census_complete, _process_snapshot, adopt_release17_linux_birth,
-                                release17_refusal_hint, scoped_linux_identity)
+    from .process_group import (
+        _census_complete,
+        _process_snapshot,
+        adopt_release17_linux_birth,
+        release17_refusal_hint,
+        scoped_linux_identity,
+    )
 
     outcome, adopted = adopt_release17_linux_birth(pgid, leader_birth)
     if outcome == "ended":
