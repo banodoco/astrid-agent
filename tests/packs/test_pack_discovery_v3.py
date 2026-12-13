@@ -9,6 +9,7 @@ import yaml
 
 from astrid.core.pack import PackValidationError, discover_packs, load_pack_manifest
 from astrid.core.pack.canonical import validate_canonical_pack
+from astrid.core.pack.loader import scan_packs
 from astrid.core.pack.discovery import (
     DiscoveredPack,
     discover_canonical_pack_metadata,
@@ -29,7 +30,8 @@ def write_pack(parent: Path, pack_id: str = "demo", *, version: int = 3,
         path.write_text(text, encoding="utf-8")
     manifest = {"schema_version": version, "id": pack_id, "name": "Demo", "version": "1.0.0",
                 **({"capabilities": ["testing"]} if version == 2 else
-                   {"documents": {"note": {"format_version": 1, "schema": {"type": "object"}}}}),
+                   {"pack_api": "2.0",
+                    "documents": {"note": {"format_version": 1, "schema": {"type": "object"}}}}),
                 **sections}
     (root / "pack.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
     return root
@@ -87,14 +89,22 @@ def test_v2_and_v3_discover_one_declared_skill(tmp_path: Path, version: int) -> 
     path = "skill/SKILL.md" if version == 2 else "docs/SKILL.md"
     root = write_pack(tmp_path, version=version, files={path: SKILL},
                       documentation={"kind": "skill", "path": path})
+    if version == 2:
+        # Schema v1/v2 manifests are retired (D5 support line): the loader
+        # refuses them with a 'Migrate to v3' quarantine and discovers nothing.
+        scan = scan_packs(tmp_path, strict=False)
+        assert scan.packs == ()
+        assert discover_packs(tmp_path) == ()
+        [record] = scan.quarantined
+        assert record.pack_id == root.name
+        assert "Migrate to v3" in record.error
+        return
     pack, = discover_packs(tmp_path)
     assert pack.schema_version == str(version)
     assert pack.documentation == {"kind": "skill", "path": path}
     discovered = DiscoveredPack(pack, "source", 0)
     assert discovered.documentation_path == root / path
     assert discovered.skill_roots() == ((root / path).parent,)
-    if version == 2:
-        assert pack.actions == pack.ui == pack.rendering == pack.documents == {}
 
 
 @pytest.mark.parametrize("pointer,files,expected", [

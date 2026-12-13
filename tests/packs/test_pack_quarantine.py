@@ -39,10 +39,14 @@ from astrid.core.pack.validate import validate_pack
 from astrid.sdk.discovery import _resolve_capability
 from astrid.sdk.exceptions import CapabilityNotFoundError, CapabilityUnavailableError
 
-GOOD = "schema_version: 2\nid: goodpack\nname: Good\nversion: 1.0.0\ncapabilities: [echo]\n"
+GOOD = (
+    "schema_version: 3\npack_api: '2.0'\nid: goodpack\nname: Good\nversion: 1.0.0\n"
+    "capabilities: [echo]\ndocumentation: {kind: none, reason: 'Fixture pack.'}\n"
+)
 BAD = (
-    "schema_version: 2\nid: badpack\nname: Bad\nversion: 1.0.0\n"
+    "schema_version: 3\npack_api: '2.0'\nid: badpack\nname: Bad\nversion: 1.0.0\n"
     "keywords: [pixel, 'pixel art']\ncapabilities: [snap]\n"
+    "documentation: {kind: none, reason: 'Fixture pack.'}\n"
 )
 
 

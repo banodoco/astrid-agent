@@ -17,28 +17,34 @@ from astrid.core.rendering import registry
 def _write_pack(parent: Path, pack_id: str, *, duplicate: bool = False, **fields) -> Path:
     root = parent / pack_id
     root.mkdir(parents=True)
-    names = ["a.yaml", "b.yaml"] if duplicate else ["a.yaml"]
-    manifest = {
-        "schema_version": 2,
-        "id": pack_id,
-        "name": pack_id,
-        "version": "1.0.0",
-        "extensions": {"rendering": {"renderers": names}},
-        "aliases": [{"kind": "renderer", "alias": f"{pack_id}.alias",
-                     "canonical_id": f"{pack_id}.renderer"}],
-        **fields,
-    }
-    (root / "pack.yaml").write_text(json.dumps(manifest), encoding="utf-8")
-    for name in names:
-        (root / name).write_text(json.dumps({
+    keys = ["renderer", "renderer2"] if duplicate else ["renderer"]
+    rendering = {}
+    for key in keys:
+        rel = f"rendering/{key}.yaml"
+        rendering[key] = {"type": "renderer", "path": rel}
+        descriptor = root / rel
+        descriptor.parent.mkdir(parents=True, exist_ok=True)
+        descriptor.write_text(json.dumps({
             "schema_version": 1,
-            "id": f"{pack_id}.renderer",
-            "name": name,
+            "id": f"{pack_id}.{key}",
+            "name": f"{key}.yaml",
             "version": "1.0.0",
             "protocol_version": 1,
             "command": ["python3", "backend.py"],
             "operations": ["render", "support"],
         }), encoding="utf-8")
+    manifest = {
+        "schema_version": 3,
+        "pack_api": "2.0",
+        "id": pack_id,
+        "name": pack_id,
+        "version": "1.0.0",
+        "rendering": rendering,
+        "aliases": [{"kind": "renderer", "alias": f"{pack_id}.alias",
+                     "canonical_id": f"{pack_id}.renderer"}],
+        **fields,
+    }
+    (root / "pack.yaml").write_text(json.dumps(manifest), encoding="utf-8")
     return root
 
 
@@ -110,7 +116,7 @@ def test_same_authority_reuses_full_scan_only_with_builtin_scanner(
     ]
     for alias in ("alpha.alias", "local.alias", "zeta.alias"):
         assert renderers.resolve_evidence(alias) == expected_registries[0].resolve_evidence(alias)
-    assert renderers.get("alpha.alias").manifest.name == "a.yaml"
+    assert renderers.get("alpha.alias").manifest.name == "renderer.yaml"
 
 
 def test_different_roots_keep_project_scan_and_do_not_leak_source_local(
@@ -149,7 +155,8 @@ def test_injected_scanner_keeps_argument_specific_authority_even_with_equal_root
     scanner = mock.Mock(side_effect=[(alpha, local), ()])
     rows = discover_pack_metadata(project_root=project, discover_packs_fn=scanner)
     assert scanner.call_args_list == [mock.call(), mock.call(packs)]
-    assert [r.id for r in rows] == ["alpha"]
+    # The runtime-owned hivemind pack is admitted first (discovery.py:736-747).
+    assert [(r.id, r.source_kind) for r in rows] == [("hivemind", "source"), ("alpha", "source")]
 
 
 @pytest.mark.parametrize("local_kind", ["absent", "manifestless", "hidden"])
@@ -165,7 +172,8 @@ def test_local_eligibility_is_observational(
     monkeypatch.setattr(loader, "packs_root", lambda: packs)
     rows = discover_pack_metadata(project_root=tmp_path)
     assert rows == discover_pack_metadata(project_root=tmp_path, discover_packs_fn=_two_call_scanner)
-    assert [r.id for r in rows] == ["alpha"]
+    # The runtime-owned hivemind pack is admitted first (discovery.py:736-747).
+    assert [r.id for r in rows] == ["hivemind", "alpha"]
     if local_kind != "hidden":
         assert not (packs / "local/pack.yaml").exists()
 
@@ -187,7 +195,7 @@ def test_scan_reuse_preserves_strict_manifest_and_path_guards(
     elif invalid == "path":
         _write_pack(packs, "escape", documentation={"kind": "agents", "path": "../local/a.yaml"})
     else:
-        (local / "linked.yaml").symlink_to(broken / "a.yaml")
+        (local / "linked.yaml").symlink_to(broken / "rendering" / "renderer.yaml")
     monkeypatch.setattr(loader, "packs_root", lambda: packs)
     with pytest.raises(PackValidationError) as expected:
         discover_pack_metadata(project_root=tmp_path, discover_packs_fn=_two_call_scanner)
@@ -206,7 +214,8 @@ def test_managed_identity_guard_is_unchanged(tmp_path: Path, monkeypatch: pytest
     ))
     rows = discover_pack_metadata(project_root=tmp_path)
     assert rows == discover_pack_metadata(project_root=tmp_path, discover_packs_fn=_two_call_scanner)
-    assert [(r.id, r.source_kind) for r in rows] == [("local", "local")]
+    # The runtime-owned hivemind pack is admitted first (discovery.py:736-747).
+    assert [(r.id, r.source_kind) for r in rows] == [("hivemind", "source"), ("local", "local")]
 
 
 def test_discovery_observes_edits_on_every_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -221,8 +230,11 @@ def test_discovery_observes_edits_on_every_call(tmp_path: Path, monkeypatch: pyt
         path.write_text(json.dumps(manifest), encoding="utf-8")
         after = discover_pack_metadata(project_root=tmp_path)
         assert scans.call_count == 2
-    assert before[0].pack.description == "before"
-    assert after[0].pack.description == "after"
+    # The runtime-owned hivemind pack is admitted first (discovery.py:736-747).
+    assert before[0].id == "hivemind"
+    assert after[0].id == "hivemind"
+    assert before[1].pack.description == "before"
+    assert after[1].pack.description == "after"
 
 
 def test_production_support_caller_uses_single_scan_without_a_backend_process(tmp_path: Path) -> None:
