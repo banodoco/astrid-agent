@@ -1905,6 +1905,115 @@ def test_admitted_retained_job_checks_the_same_manifest_before_warm_release(mach
     assert provider.released == [not corrupt]
 
 
+# Plan 32 R1.7. An admitted API 2 retained job leaves its warm lease only on
+# a successful poll and a fetch carrying successful process evidence.
+class _AdmittedRetained(_Retained):
+    """A retained API 2 provider whose poll statuses and fetch result a test controls."""
+
+    def __init__(self, statuses=(), *, fetch_change=None) -> None:
+        super().__init__()
+        self.statuses = iter(statuses) if statuses else None
+        self.fetch_change = fetch_change
+        self.collector = _DurableCall()
+
+    def poll(self, run):
+        status = super().poll(run)
+        return next(self.statuses, status) if self.statuses is not None else status
+
+    def fetch(self, run, destination):
+        self.collector.job = run["job"]
+        result = self.collector.fetch("retained", destination)
+        return self.fetch_change(result) if self.fetch_change is not None else result
+
+
+def _admitted_retained(machines, tmp_path, provider):
+    machine = _bind_retained(machine_run.resolve_machine("test", machines(
+        test=(2, provider, "lifecycle: retained\npaid: false"))))
+    return machine, replace(_job(tmp_path), attempt=_attempt())
+
+
+@pytest.mark.parametrize("status", [
+    {"state": "exited", "exit_code": 1}, {"state": "exited", "exit_code": -9},
+    {"state": "exited", "exit_code": True}, {"state": "exited", "exit_code": 0.0},
+    {"state": "exited", "exit_code": "0"}, {"state": "exited", "exit_code": None},
+])
+def test_admitted_retained_rejects_a_failed_exit_before_a_successful_fetch(machines, tmp_path, status):
+    provider = _AdmittedRetained([{"state": "running"}, status])
+    machine, job = _admitted_retained(machines, tmp_path, provider)
+    output = tmp_path / "outputs"
+    sleeps = []
+    with pytest.raises(MachineRunError, match="exited unsuccessfully"):
+        run_on_machine(machine, job, destination=output, cancelled=lambda: False, sleep=sleeps.append)
+    assert [event[0] for event in provider.events] == ["claim", "start", "poll", "poll", "release"]
+    assert len(sleeps) == 1 and not output.exists()
+    assert provider.released == [False]
+
+
+@pytest.mark.parametrize("status", [
+    {"state": "failed"}, {"state": "expired"}, {"state": "unknown"}, {}, {"state": None},
+])
+def test_admitted_retained_rejects_a_failed_terminal_state_instead_of_polling(machines, tmp_path, status):
+    provider = _AdmittedRetained([status])
+    machine, job = _admitted_retained(machines, tmp_path, provider)
+    output = tmp_path / "outputs"
+    sleeps = []
+    failures = []
+    with pytest.raises(MachineRunError, match="remote job is") as error:
+        run_on_machine(machine, job, destination=output, cancelled=lambda: False, sleep=sleeps.append,
+                       on_failure=failures.append)
+    assert sleeps == [] and not output.exists()
+    assert [event[0] for event in provider.events] == ["claim", "start", "poll", "release"]
+    assert provider.released == [False]
+    assert [(f["stage"], f["failure"]) for f in failures] == [("poll", error.value)]
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("process_id", None), ("process_id", True), ("process_id", 0), ("process_id", -1),
+    ("process_id", "7913"), ("process_id", 7.5), ("returncode", None), ("returncode", False),
+    ("returncode", 0.0), ("returncode", 1),
+])
+def test_admitted_retained_requires_successful_process_evidence_before_install(machines, tmp_path, field, value):
+    def change(result):
+        if value is None:
+            del result[field]
+        else:
+            result[field] = value
+        return result
+
+    provider = _AdmittedRetained(fetch_change=change)
+    machine, job = _admitted_retained(machines, tmp_path, provider)
+    output = tmp_path / "outputs"
+    with pytest.raises(MachineRunError, match="process evidence|exit code"):
+        run_on_machine(machine, job, destination=output, cancelled=lambda: False, sleep=lambda _: None)
+    assert not output.exists()
+    assert [event[0] for event in provider.events] == ["claim", "start", "poll", "poll", "release"]
+    assert provider.collector.events == [("fetch", "retained")]
+    assert provider.released == [False]
+
+
+def test_admitted_retained_accepts_an_exact_zero_exit_status(machines, tmp_path):
+    provider = _AdmittedRetained([{"state": "exited", "exit_code": 0}])
+    machine, job = _admitted_retained(machines, tmp_path, provider)
+    output = tmp_path / "outputs"
+    result = run_on_machine(machine, job, destination=output, cancelled=lambda: False, sleep=lambda _: None)
+    assert result["files"]["clip.mp4"] == str(output / "clip.mp4")
+    assert provider.released == [True]
+
+
+def test_unadmitted_jobs_keep_the_api_one_poll_statuses(tmp_path) -> None:
+    class Provider(RentedDirMachine):
+        def poll(self, run):
+            return {"state": "pending"} if super().poll(run)["state"] == "running" else {
+                "state": "exited", "exit_code": None}
+
+    machine = Provider()
+    fetched = run_on_machine(machine, _job(tmp_path), destination=tmp_path / "outputs",
+                             cancelled=lambda: False, sleep=lambda _: None)
+    assert fetched["files"] == {"out.txt": str(tmp_path / "outputs" / "out.txt")}
+    assert [e[0] for e in machine.events] == ["claim", "start", "poll", "poll", "fetch", "release"]
+    assert machine.released == [True]
+
+
 # Plan 32 F3: replay the v3 example_cloud pack documented in
 # docs/packs/creating-packs.md byte for byte. The core tests pin its
 # references and refusal/recovery controls; the integration test drives the

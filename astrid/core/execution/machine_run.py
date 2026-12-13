@@ -253,6 +253,7 @@ def run_on_machine(machine: Any, job: MachineJob, *, destination: Path,
         start_parameters = inspect.signature(machine.start).parameters
         run = (machine.start(lease, job, cancelled=cancelled) if "cancelled" in start_parameters
                else machine.start(lease, job))
+        admitted = job.attempt is not None and getattr(machine, "lifecycle", None) == "retained"
         delay = min(1.0, poll_seconds)
         while True:
             stage = "poll"
@@ -267,13 +268,20 @@ def run_on_machine(machine: Any, job: MachineJob, *, destination: Path,
                 raise MachineRunCancelled("generation cancelled; the remote job was stopped")
             state = status.get("state")
             if state == "exited":
+                # An admitted job's poll may omit the exit code; whenever the
+                # provider states one it must be an exact success.
+                if admitted and "exit_code" in status:
+                    exit_code = status["exit_code"]
+                    if type(exit_code) is not int or exit_code != 0:
+                        raise MachineRunError("remote job exited unsuccessfully")
                 break
-            if state in {"cancelled", "missing"}:
+            if (state in {"cancelled", "missing"}
+                    or admitted and state not in {"queued", "pending", "running", "starting"}):
                 raise MachineRunError(f"remote job is {state}")
             sleep(delay)
             delay = min(delay * 1.5, poll_seconds)
         stage = "fetch"
-        if getattr(machine, "lifecycle", None) == "retained" and job.attempt is not None:
+        if admitted:
             from .machine_attempts import fetch_retained
 
             fetched = fetch_retained(machine, run, job, destination, cancelled)

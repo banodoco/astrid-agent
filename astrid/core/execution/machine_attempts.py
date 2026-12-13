@@ -327,7 +327,7 @@ def _verified_files(directory: Path, manifest_sha256: str, attempt: MachineAttem
 
 def _fetch_verified(machine, handle, staging, attempt):
     fetched = machine.fetch(handle, staging)
-    if fetched.get("returncode", 0) != 0:
+    if fetched.get("returncode") != 0:
         raise MachineRunError("machine result has a nonzero exit code")
     if fetched.get("files") != _verified_files(staging, fetched.get("manifest_sha256"), attempt):
         raise MachineRunError("machine files differ from the verified result manifest")
@@ -346,6 +346,8 @@ def fetch_retained(machine, run, job, destination, cancelled):
     with TemporaryDirectory(dir=destination.parent) as temp:
         staging = Path(temp)
         fetched = _fetch_verified(machine, run, staging, job.require_attempt())
+        # Only this fetch's verified successful process evidence installs output or releases warm.
+        _ProcessEvidence(fetched.get("process_id"), fetched.get("returncode"))
         if cancelled():
             raise MachineRunCancelled("generation cancelled after the remote job exited")
         _check_destination(job, destination)
