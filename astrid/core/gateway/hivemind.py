@@ -268,18 +268,42 @@ def _item(parsed: argparse.Namespace, spec: PackCommandSpec) -> int:
         return print_result(_error_result(exc), as_json=getattr(parsed, "json", False))
 
 
+# Pack names that are also the singular of a product command family. A
+# singular invocation (``astrid timeline visualize``) falls through to the
+# pack dispatcher, so the no-command message must point at the plural family.
+_FAMILY_HINTS = {
+    "timeline": "timelines",
+    "project": "projects",
+    "task": "tasks",
+    "run": "runs",
+    "document": "documents",
+}
+
+
+def _family_hint(pack: str, args: list[str]) -> str:
+    family = _FAMILY_HINTS.get(pack)
+    if family is None:
+        return ""
+    hint = f"astrid {family}"
+    if args and not args[0].startswith("-"):
+        hint += f" {args[0]}"
+    return f" Did you mean `{hint}`?"
+
+
 def dispatch(pack: str, args: list[str]) -> int:
     specs = tuple(spec for spec in PACK_COMMANDS if spec.pack == pack)
     if not specs and (not args or any(token in {"-h", "--help"} for token in args)):
         print(
             f"astrid {pack}: installed pack has no declared CLI commands yet. "
             "Use `astrid agent` for capability routing; its declared capabilities remain available."
+            f"{_family_hint(pack, args)}"
         )
         return 0
     if not specs:
         print(
             f"astrid {pack}: installed pack has no declared CLI commands yet. "
-            "Use `astrid agent` for capability routing; its declared capabilities remain available.",
+            "Use `astrid agent` for capability routing; its declared capabilities remain available."
+            f"{_family_hint(pack, args)}",
             file=sys.stderr,
         )
         return 2
