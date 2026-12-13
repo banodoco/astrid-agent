@@ -430,9 +430,22 @@ def _dispatch_doctor(args: list[str]) -> int:
             }
             # Report-only: Codex is one optional image backend, so its
             # absence is surfaced with the paths checked, never a doctor fail.
+            # Its own guard keeps an unreadable CODEX_HOME (for example a
+            # PermissionError from Path.is_file) from skipping the
+            # service-health, renderer-node and Remotion checks below.
             from astrid.core.generation.backends.codex import codex_readiness
 
-            report["codex"] = codex_readiness()
+            try:
+                report["codex"] = codex_readiness()
+            except (OSError, ValueError) as codex_exc:
+                report["codex"] = {
+                    "status": "error", "ok": False,
+                    "binary": "unknown", "binary_source": "PATH",
+                    "binary_present": False,
+                    "auth_file": "unknown", "auth_home": "unknown",
+                    "auth_present": False,
+                    "detail": str(codex_exc), "fix": "",
+                }
             service_rows = (report.get("runtime_health") or {}).get("services", [])
             if isinstance(service_rows, list):
                 for service in service_rows:

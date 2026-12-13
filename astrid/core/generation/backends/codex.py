@@ -105,7 +105,11 @@ def codex_unavailable_reason(
         return str(exc)
     if shutil.which(codex_bin) is None:
         return "`codex` binary not found on PATH"
-    if not resolved_auth.is_file():
+    try:
+        auth_present = resolved_auth.is_file()
+    except OSError as exc:
+        return f"Codex auth file unreadable: {resolved_auth} ({exc})"
+    if not auth_present:
         return f"Codex auth file missing: {resolved_auth}"
     return None
 
@@ -127,16 +131,30 @@ def codex_readiness(
     try:
         resolved_binary = _codex_binary(codex_bin)
     except ValueError as exc:
+        try:
+            invalid_auth_present = resolved_auth.is_file()
+        except OSError:
+            invalid_auth_present = False
         return {
             "status": "invalid_binary_override", "ok": False,
             "binary": override or codex_bin, "binary_source": binary_source,
             "binary_present": False,
             "auth_file": str(resolved_auth), "auth_home": str(resolved_auth.parent),
-            "auth_present": resolved_auth.is_file(),
+            "auth_present": invalid_auth_present,
             "detail": str(exc), "fix": "Set ASTRID_CODEX_BIN to an absolute Codex path.",
         }
     binary_present = shutil.which(resolved_binary) is not None
-    auth_present = resolved_auth.is_file()
+    try:
+        auth_present = resolved_auth.is_file()
+    except OSError as exc:
+        return {
+            "status": "error", "ok": False,
+            "binary": resolved_binary, "binary_source": binary_source,
+            "binary_present": binary_present,
+            "auth_file": str(resolved_auth), "auth_home": str(resolved_auth.parent),
+            "auth_present": False,
+            "detail": str(exc), "fix": "Check that CODEX_HOME is readable.",
+        }
     if not binary_present:
         status, detail = "missing_binary", f"`codex` binary not found: {resolved_binary}"
         fix = "Install Codex, or set ASTRID_CODEX_BIN to its absolute path."

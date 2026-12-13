@@ -159,7 +159,7 @@ def test_managed_codex_entrypoint_names_searched_auth_path(tmp_path, monkeypatch
     assert "codex login" in message
 
 
-def _patch_doctor_support(monkeypatch, root: Path) -> None:
+def _patch_doctor_support(monkeypatch, root: Path, *, services=None) -> None:
     from astrid.runtime_cli import RuntimeResult
     from astrid_runtime_client.contract_metadata import PROTOCOL, SCHEMA_DIGEST
 
@@ -171,6 +171,8 @@ def _patch_doctor_support(monkeypatch, root: Path) -> None:
             if command == "doctor":
                 return RuntimeResult(("runtime", "doctor"), 0, {"ok": True, "healthy": True, "issues": []})
             health = {"status": "ok", "protocol": PROTOCOL, "schema_digest": SCHEMA_DIGEST}
+            if services is not None:
+                health["services"] = services
             return RuntimeResult(("runtime", "status"), 0, {"ok": True, "health": health})
 
     monkeypatch.setattr("astrid.runtime_cli.RuntimeCLI", lambda: _HealthyRuntime())
@@ -206,16 +208,77 @@ def test_doctor_json_reports_codex_readiness(tmp_path, monkeypatch, capsys):
     assert report["healthy"] is True
 
 
+def test_doctor_json_missing_codex_auth_stays_healthy(tmp_path, monkeypatch, capsys):
+    from astrid.core.gateway import main
+
+    root = tmp_path.resolve()
+    _patch_doctor_support(monkeypatch, root)
+    binary = _fake_binary(tmp_path)
+    codex_home = tmp_path / "doctor-codex-home"
+    codex_home.mkdir()
+    monkeypatch.setenv("ASTRID_CODEX_BIN", str(binary))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    assert main(["doctor", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+
+    assert report["codex"]["status"] == "missing_auth"
+    # Codex is one optional backend; its absence must not fail doctor.
+    assert report["healthy"] is True
+
+
+def test_doctor_codex_permission_error_does_not_skip_service_health(
+    tmp_path, monkeypatch, capsys
+):
+    from astrid.core.gateway import main
+
+    root = tmp_path.resolve()
+    _patch_doctor_support(
+        monkeypatch,
+        root,
+        services=[
+            {"name": "pack-host", "state": "restarting", "reason": "ready file timed out"}
+        ],
+    )
+    binary = _fake_binary(tmp_path)
+    codex_home = tmp_path / "doctor-codex-home"
+    codex_home.mkdir()
+    monkeypatch.setenv("ASTRID_CODEX_BIN", str(binary))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    original_is_file = Path.is_file
+
+    def _raising_is_file(self):
+        if self.name == "auth.json" and str(codex_home) in str(self):
+            raise PermissionError("CODEX_HOME cannot be read")
+        return original_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", _raising_is_file)
+
+    assert main(["doctor", "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+
+    assert report["codex"]["status"] == "error"
+    assert report["healthy"] is False
+    assert report["ok"] is False
+    assert any(
+        "service pack-host" in issue and "ready file timed out" in issue
+        for issue in report["issues"]
+    )
+
+
 def test_doctor_text_reports_codex_section(tmp_path, monkeypatch, capsys):
     from astrid.core.gateway import main
 
     root = tmp_path.resolve()
     _patch_doctor_support(monkeypatch, root)
+    binary = _fake_binary(tmp_path)
     codex_home = tmp_path / "doctor-codex-home"
+    monkeypatch.setenv("ASTRID_CODEX_BIN", str(binary))
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
 
-    main(["doctor"])
+    assert main(["doctor"]) == 0
 
     out = capsys.readouterr().out
-    assert "codex:" in out
+    assert "codex: missing_auth" in out
     assert str(codex_home / "auth.json") in out
