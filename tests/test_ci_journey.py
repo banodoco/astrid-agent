@@ -934,6 +934,10 @@ def test_macos_cleanup_receipt_fails_if_r1_service_remains(tmp_path, monkeypatch
     args = argparse.Namespace(run_root=run_root, root=root, data_root=data,
                               leg="fresh-install", shell="sh", retain_for_next_leg=False)
     monkeypatch.setattr(journey.sys, "platform", "darwin")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    for key, value in {"ASTRID_CI_EXPECTED_RUNNER": "macos-15", "RUNNER_OS": "macOS",
+                       "ImageOS": "macos15", "ImageVersion": "20261028.1"}.items():
+        monkeypatch.setenv(key, value)
     monkeypatch.setattr(journey.os, "getuid", lambda: 501)
     monkeypatch.setattr(journey, "assert_host_available", lambda *a, **kw: None)
     monkeypatch.setattr(journey, "runtime_processes", lambda *a: [])
@@ -1261,6 +1265,10 @@ def test_windows_release0_failure_retains_raw_bootstrap_and_exit_through_cleanup
                               leg="release9-then-install", shell="powershell.exe", retain_for_next_leg=False)
     raw = b"first product error\r\n\xff\x00" + b"x" * (journey.EVIDENCE_LOG_LIMIT + 31)
     monkeypatch.setattr(journey.sys, "platform", "win32")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    for key, value in {"ASTRID_CI_EXPECTED_RUNNER": "windows-2022", "RUNNER_OS": "Windows",
+                       "ImageOS": "windows2022", "ImageVersion": "20261028.1"}.items():
+        monkeypatch.setenv(key, value)
     monkeypatch.setattr(journey, "assert_host_available", lambda *unused: None)
     monkeypatch.setattr(journey, "capture_manager_state", lambda *unused: None)
     monkeypatch.setattr(journey, "capture_runtime_service_logs", lambda *unused: None)
