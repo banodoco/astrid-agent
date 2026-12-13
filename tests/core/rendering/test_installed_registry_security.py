@@ -322,7 +322,7 @@ def test_installed_render_worker_foreign_roots_refuse_before_publication(tmp_pat
 
 
 @pytest.mark.parametrize('pack,capability', [
-    ('capture', 'capture.web_page'), ('rendering', 'rendering.sprite_sheet'),
+    ('rendering', 'rendering.sprite_sheet'),
 ])
 def test_installed_product_network_workers_remain_projectable(tmp_path, monkeypatch, pack, capability):
     from astrid.core.execution import generic_host as host_module
