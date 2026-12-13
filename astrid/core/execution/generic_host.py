@@ -13775,7 +13775,26 @@ class GenericPackHost:
             _terminal.update(settled=True, settlement=settlement, effect=effect)
             return settlement
         except HostCancelled:
-            handle_guard_abort()
+            try:
+                handle_guard_abort()
+            except _TerminalEvidenceNotRecorded:
+                # A retained machine lease is reset for reuse only once its
+                # attempt's terminal state is recorded. The owner's cancellation
+                # can settle the task before this host reports its confirmed
+                # stop; the fenced report then has no live attempt left to
+                # record. The cancellation the Runtime already holds for this
+                # exact attempt is that settlement; evidence gathered for the
+                # refused report stays local.
+                snapshot = _terminal["task_snapshot"]()
+                resource = snapshot["resource"]
+                held = _claim_field(resource, "result")
+                if (machine_policy is None or snapshot["status"] != "cancelled"
+                        or not isinstance(held, Mapping) or held.get("attempt_id") != attempt_id):
+                    raise
+                _terminal.pop("evidence_pending", None)
+                with _terminal["completion_lock"]:
+                    _terminal.update(recorded=True, completion={"task": resource}, settled=False,
+                                     settlement={"task": resource}, retain_spool=True)
             if deadline_failed:
                 return {"task_id": task_id, "status": "failed", "deadline_exceeded": True}
             cancelled_attempt = True
