@@ -17,8 +17,8 @@ It exits 1 (and says why) on any of:
   lost id         an id that passed in the baseline and did not run in the candidate (deleted, skipped,
                   deselected, uncollected).
   bad job         an expected job that is absent from the archive, whose log has no final pytest result line
-                  (cancelled, timed out, truncated), whose FAILED/ERROR rows do not equal its result line, or
-                  that ran zero tests.
+                  (cancelled, timed out, truncated), whose FAILED/ERROR or PASSED/XFAIL/XPASS summary rows do
+                  not equal its result line, or that ran zero tests.
   ceiling growth  with --base-ceiling: an entry in the ceiling that the base does not have.
   new xfail       an id that passed on the baseline and now reports XFAIL (a marker added to hide a failure).
 Always pass the BASE branch's ceiling, baseline and moving-groups files (for example `git show <base>:ci/agent-ceiling.tsv`),
@@ -31,7 +31,10 @@ Parsing follows evidence/cluster_failures.py of Plan 91 (AG-0): an id ends at th
 "<nodeid> SUBFAILED(<params>)"; the last "short test summary info" section before the final result
 line of each of the job's own runs is read, so pytest output that a test prints from an inner run is not counted, and
 a job with several sequential runs (several pytest steps, or a dispatch repeat loop) has every run read (see
-top_level_runs).
+top_level_runs). A summary row's message may wrap onto following lines; they are part of its message. A run with
+no summary section (a `-q` step with no `-rA`, a `-rP` step) contributes its result-line counts and no rows: a
+failure count there still fails the FAILED/ERROR row check, and a passed count is checked only where a summary
+section exists to hold the rows.
 """
 from __future__ import annotations
 
@@ -66,7 +69,8 @@ def split_nodeid(rest: str):
 
 
 def read_lines(path: Path):
-    return [STAMP.sub("", raw.rstrip("\r\n")) for raw in path.read_text(errors="replace").splitlines()]
+    # A BOM at a line's start (a concatenated log chunk) would otherwise hide that line's row.
+    return [STAMP.sub("", raw.lstrip("\ufeff").rstrip("\r\n")) for raw in path.read_text(errors="replace").splitlines()]
 
 
 HEADER = re.compile(r"^=+ test session starts =+$")
@@ -76,6 +80,8 @@ CANCELLED = re.compile(r"^##\[error\]The operation was cancell?ed\.")
 
 
 SECTION = re.compile(r"^=+ (FAILURES|ERRORS|PASSES|warnings summary) =+$")
+CAPTURED = re.compile(r"^-+ Captured .* -+$")
+ENTRY = re.compile(r"^_+ .* _+$")
 
 
 def plain_runs(lines, offset=0):
@@ -85,29 +91,70 @@ def plain_runs(lines, offset=0):
     its own "short test summary info" heading. Output printed in a report section is a test's captured output, so a
     session or result line there is an inner run and is skipped. A result line outside every report section with no
     open session ends a header-less (pytest -q) run. So sequential runs, with headers or not, are each read, and an
-    inner run never is. A session that is still open at the end is truncated."""
+    inner run never is. A session that is still open at the end is truncated.
+
+    Captured stdout/stderr/log blocks (the "----- Captured ... -----" headings inside a report entry) are printed
+    test output: while one is open, session, section, entry and final lines are inner-run output and are skipped.
+    A "short test summary info" heading inside a captured block is the outer run's own only when no captured, entry
+    or summary heading follows its final result line before the next session header (an inner run's output continues
+    with its captured stderr block or the next outer entry). A final line inside a report section with no later
+    summary heading in this piece ends the run instead: that is a header-less run whose report is a PASSES/FAILURES
+    section with no short summary (pytest -rP), not an inner run."""
     runs, problems = [], []
-    root = {"start": offset, "summary": None, "section": False}
+    root = {"start": offset, "summary": None, "section": False, "captured": False}
     stack = []
+
+    def close(frame, end):
+        """Record a finished run unless it is an inner session's frame; return True when recorded."""
+        if "inner" in frame and frame["inner"]:
+            return False
+        runs.append((frame["start"], frame["summary"], end))
+        return True
+
+    def summary_is_inner(at):
+        """Whether the summary heading at lines[at] (inside a captured block) belongs to an inner run: a captured,
+        entry or summary heading after its final result line, before the next session header, means the block (and
+        that inner run) continues; a session header or the end of the piece means the run ended there."""
+        after_final = False
+        for later in lines[at - offset + 1:]:
+            if not after_final:
+                if FINAL.match(later):
+                    after_final = True
+            elif HEADER.match(later):
+                return False
+            elif CAPTURED.match(later) or ENTRY.match(later) or SUMMARY_START.match(later):
+                return True
+        return False
+
+    def finish(end):
+        """Close the top frame (or the root) at a final result line, resetting the root when a run was recorded."""
+        nonlocal root
+        frame = stack.pop() if stack else root
+        if close(frame, end):
+            root = {"start": end + 1, "summary": None, "section": False, "captured": False}
+
     for i, line in enumerate(lines, offset):
         top = stack[-1] if stack else root
+        if CAPTURED.match(line):
+            top["captured"] = True
+            continue
+        if top["captured"]:
+            if SUMMARY_START.match(line) and not summary_is_inner(i):
+                top["captured"], top["section"], top["summary"] = False, False, i
+            elif FINAL.match(line) and not any(SUMMARY_START.match(later) for later in lines[i - offset + 1:]):
+                finish(i)  # a -rP run with no summary: this final line is its own, not an inner run's
+            continue
         if HEADER.match(line):
-            stack.append({"start": i, "summary": None, "section": False, "inner": top["section"] or bool(stack)})
+            stack.append({"start": i, "summary": None, "section": False, "captured": False,
+                          "inner": top["section"] or bool(stack)})
         elif SECTION.match(line):
             top["section"] = True
         elif SUMMARY_START.match(line):
             top["section"], top["summary"] = False, i
         elif FINAL.match(line):
-            if top["section"]:
-                continue  # a header-less inner run printed in a report section
-            if stack:
-                frame = stack.pop()
-                if not frame["inner"]:
-                    runs.append((frame["start"], frame["summary"], i))
-                    root = {"start": i + 1, "summary": None, "section": False}
-            else:
-                runs.append((root["start"], root["summary"], i))
-                root = {"start": i + 1, "summary": None, "section": False}
+            if top["section"] and any(SUMMARY_START.match(later) for later in lines[i - offset + 1:]):
+                continue  # an inner run's final line; the outer run's summary is still ahead
+            finish(i)
     if stack:
         problems.append(f"a pytest session from line {stack[0]['start'] + 1} has no final result line (truncated)")
     elif root["summary"] is not None:
@@ -155,11 +202,18 @@ def parse_job_log(lines):
         counts = (number("failed"), number("errors?"), number("passed"))
         run_rows = []
         if summary is not None:
+            previous = None  # index into run_rows that a wrapped continuation line extends
             for line in lines[summary + 1:end]:
                 match = ROW.match(line)
                 if match and "::" in match.group(2):
                     nodeid, message = split_nodeid(match.group(2))
                     run_rows.append((match.group(1), nodeid.strip(), message.strip()))
+                    previous = len(run_rows) - 1
+                elif match or line.startswith(("SKIPPED", "SUBFAILED", "DESELECTED")):
+                    previous = None
+                elif previous is not None and line.strip():
+                    status, nodeid, message = run_rows[previous]
+                    run_rows[previous] = (status, nodeid, (message + " " + line.strip()).strip())
         seen = set()
         for line in lines[begin:end]:
             match = SUBFAILED.match(line)
@@ -172,6 +226,14 @@ def parse_job_log(lines):
         if got != counts[:2]:
             problems.append(f"a run ending at line {end + 1}: result line says {counts[0]} failed, {counts[1]} errors; "
                             f"summary rows are {got[0]} FAILED, {got[1]} ERROR (truncated or misread summary)")
+        if summary is not None:
+            passing = (sum(1 for r in run_rows if r[0] == "PASSED"), sum(1 for r in run_rows if r[0] == "XFAIL"),
+                       sum(1 for r in run_rows if r[0] == "XPASS"))
+            wanted = (counts[2], number("xfailed"), number("xpassed"))
+            if passing != wanted:
+                problems.append(f"a run ending at line {end + 1}: result line says {wanted[0]} passed, {wanted[1]} xfailed, "
+                                f"{wanted[2]} xpassed; summary rows are {passing[0]} PASSED, {passing[1]} XFAIL, "
+                                f"{passing[2]} XPASS (truncated or misread summary)")
         total = [x + y for x, y in zip(total, counts)]
         rows += run_rows
     return tuple(total), rows, problems

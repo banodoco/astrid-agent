@@ -367,3 +367,180 @@ def test_an_inner_run_printed_outside_report_sections_fails_closed(files, capsys
     (archive / "0_opt-in.txt").write_text(_stamp(log))
     code, out = run(files, archive, capsys, "--expect-jobs", "opt-in")
     assert code == 1 and "tests/inner.py::test_printed" in out, out
+
+
+def _optin_archive(files, name, rows, final):
+    archive = files["tmp"] / name
+    archive.mkdir()
+    (archive / "0_opt-in.txt").write_text(_stamp(_session(rows, final)))
+    return archive
+
+
+def test_an_inner_run_in_captured_stdout_is_not_a_run(files, capsys):
+    # Unit shard 7 at f7efe996: tests/test_focused_proof.py's inner runs print in a failure's Captured stdout
+    # block, with no session header of their own, and must not close (or add a pass to) the outer run.
+    _two_run_files(files, False)
+    tsv(files["ceiling"], ("job", "id"), [("opt-in", "tests/z.py::test_outer")])
+    archive = files["tmp"] / "cand"
+    archive.mkdir()
+    log = ("============================= test session starts ==============================\n"
+           "tests/x.py::test_progress PASSED\n"
+           "=================================== FAILURES ===================================\n"
+           "____ test_outer ____\n"
+           "E AssertionError\n"
+           "----------------------------- Captured stdout call -----------------------------\n"
+           "Running tests/test_example.py\n"
+           "1 deselected in 0.01s\n"
+           ". [100%]\n"
+           "==================================== PASSES ====================================\n"
+           "=========================== short test summary info ============================\n"
+           "PASSED tests/test_example.py::test_plain\n"
+           "1 passed, 3 deselected in 0.01s\n"
+           "----------------------------- Captured stderr call -----------------------------\n"
+           "tests/test_example.py::test_marked: no test ran\n"
+           "____ test_next ____\n"
+           "E AssertionError\n"
+           "=========================== short test summary info ============================\n"
+           "PASSED tests/a.py::test_one\nPASSED tests/a.py::test_two\nPASSED tests/b.py::test_three\n"
+           "FAILED tests/z.py::test_outer - boom\n"
+           "= 1 failed, 3 passed in 0.30s =\n")
+    (archive / "0_opt-in.txt").write_text(_stamp(log))
+    code, out = run(files, archive, capsys, "--expect-jobs", "opt-in")
+    assert code == 0, out
+    assert "1 failed, 0 errors, 3 passed" in out and "bad jobs: 0" in out
+    assert "test_plain" not in out
+
+
+def test_a_bom_prefixed_passed_summary_row_is_counted(files, capsys):
+    _two_run_files(files, False)
+    archive = files["tmp"] / "cand"
+    archive.mkdir()
+    rows = ["PASSED tests/a.py::test_one", "PASSED tests/a.py::test_two", "PASSED tests/b.py::test_three"]
+    stamped = _stamp(_session(rows, "= 3 passed in 0.10s ="))
+    lines = [("\ufeff" + line) if line.endswith("PASSED tests/a.py::test_two") else line
+             for line in stamped.splitlines()]
+    (archive / "0_opt-in.txt").write_text("\n".join(lines) + "\n")
+    code, out = run(files, archive, capsys, "--expect-jobs", "opt-in")
+    assert code == 0, out
+
+
+def test_a_wrapped_summary_message_extends_the_row_message(files, capsys):
+    _two_run_files(files, False)
+    tsv(files["baseline"], ("job", "id"), [("opt-in", "tests/a.py::test_one")])
+    rows = ["PASSED tests/a.py::test_one",
+            "FAILED tests/m.py::test_member - AssertionError: Regex pattern did not match.",
+            "  Expected regex: 'timeline not found'",
+            "  Actual message: 'listener owner'",
+            "SKIPPED [1] tests/m.py:9: skipped thing",
+            "A skip must come from a lane"]
+    archive = _optin_archive(files, "cand", rows, "= 1 failed, 1 passed in 0.10s =")
+    code, out = run(files, archive, capsys, "--expect-jobs", "opt-in", "--moving", str(moving_file(files)))
+    assert code == 0, out
+    assert "moving opt-in | tests/m.py::test_member | moving group flaky" in out
+
+
+def test_a_passes_section_run_without_a_summary_is_read(files, capsys):
+    # A header-less -rP step (the Windows step at f7efe996): a PASSES section, then its final result line, and
+    # no short summary. The run counts; a failure count with no summary rows is a bad job, never a pass.
+    tsv(files["baseline"], ("job", "id"), [])
+    tsv(files["ceiling"], ("job", "id"), [])
+
+    def archive_for(name, final):
+        archive = files["tmp"] / name
+        archive.mkdir()
+        log = ("..................... [100%]\n"
+               "==================================== PASSES ====================================\n"
+               "____ test_x ____\n"
+               "----------------------------- Captured stdout call -----------------------------\n"
+               "hello\n" + final + "\n")
+        (archive / "0_opt-in.txt").write_text(_stamp(log))
+        return archive
+
+    code, out = run(files, archive_for("ok", "21 passed in 28.39s"), capsys, "--expect-jobs", "opt-in")
+    assert code == 0, out
+    assert "0 failed, 0 errors, 21 passed" in out
+    code, out = run(files, archive_for("bad", "1 failed, 20 passed in 28.39s"), capsys, "--expect-jobs", "opt-in")
+    assert code == 1
+    assert "truncated or misread summary" in out
+
+
+def test_a_run_without_summary_rows_is_counted_by_its_result_line(files, capsys):
+    # The installed-wheel shape: a -q run with no -rA, so no per-test rows. Its result line is read (a failure
+    # count fails closed below); there is no summary section whose rows a passed count could be checked against.
+    tsv(files["baseline"], ("job", "id"), [])
+    tsv(files["ceiling"], ("job", "id"), [])
+
+    def archive_for(name, final):
+        archive = files["tmp"] / name
+        archive.mkdir()
+        (archive / "0_opt-in.txt").write_text(_stamp("... [100%]\n" + final + "\n"))
+        return archive
+
+    code, out = run(files, archive_for("ok", "3 passed, 56 deselected in 2.61s"), capsys, "--expect-jobs", "opt-in")
+    assert code == 0, out
+    assert "0 failed, 0 errors, 3 passed" in out
+    code, out = run(files, archive_for("bad", "1 failed, 2 passed in 2.61s"), capsys, "--expect-jobs", "opt-in")
+    assert code == 1
+    assert "truncated or misread summary" in out
+
+
+def test_a_dropped_passed_row_fails_closed(files, capsys):
+    _two_run_files(files, False)
+    rows = ["PASSED tests/a.py::test_one", "PASSED tests/b.py::test_three"]  # test_two's row is gone, count kept
+    archive = _optin_archive(files, "cand", rows, "= 3 passed in 0.10s =")
+    code, out = run(files, archive, capsys, "--expect-jobs", "opt-in")
+    assert code == 1
+    assert "truncated or misread summary" in out
+    assert "FAIL opt-in | tests/a.py::test_two" in out
+
+
+def test_injected_new_failure_with_consistent_result_lines_fails(files, capsys):
+    _two_run_files(files, False)
+    rows = ["PASSED tests/a.py::test_one", "FAILED tests/a.py::test_two - boom", "PASSED tests/b.py::test_three"]
+    archive = _optin_archive(files, "cand", rows, "= 1 failed, 2 passed in 0.10s =")
+    code, out = run(files, archive, capsys, "--expect-jobs", "opt-in")
+    assert code == 1
+    assert "bad jobs: 0" in out and "new failures: 1" in out
+    assert "FAIL opt-in | tests/a.py::test_two | boom" in out
+
+
+def test_injected_lost_id_with_consistent_result_lines_fails(files, capsys):
+    _two_run_files(files, False)
+    rows = ["PASSED tests/a.py::test_one", "PASSED tests/b.py::test_three"]  # test_two deleted, count adjusted
+    archive = _optin_archive(files, "cand", rows, "= 2 passed in 0.10s =")
+    code, out = run(files, archive, capsys, "--expect-jobs", "opt-in")
+    assert code == 1
+    assert "bad jobs: 0" in out and "lost ids (passed on the baseline, did not run): 1" in out
+    assert "FAIL opt-in | tests/a.py::test_two" in out
+
+
+def test_injected_truncated_job_without_a_result_line_fails(files, capsys):
+    _two_run_files(files, False)
+    rows = ["PASSED tests/a.py::test_one"]
+    archive = _optin_archive(files, "cand", rows, "")  # the log ends before its result line
+    code, out = run(files, archive, capsys, "--expect-jobs", "opt-in")
+    assert code == 1
+    assert "no final pytest result line" in out
+
+
+def test_injected_ceiling_growth_over_the_base_fails(files, capsys):
+    _two_run_files(files, False)
+    rows = ["PASSED tests/a.py::test_one", "PASSED tests/a.py::test_two", "PASSED tests/b.py::test_three"]
+    archive = _optin_archive(files, "cand", rows, "= 3 passed in 0.10s =")
+    grown = files["tmp"] / "grown.tsv"
+    grown.write_text(files["ceiling"].read_text() + "opt-in\ttests/gone.py::test_x\n")
+    code = cmp.main([str(archive), "--ceiling", str(grown), "--baseline", str(files["baseline"]),
+                     "--expect-jobs", "opt-in", "--base-ceiling", str(files["ceiling"])])
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "ceiling entries added over the base: 1" in out
+
+
+def test_injected_xfail_with_consistent_result_lines_fails(files, capsys):
+    _two_run_files(files, False)
+    rows = ["PASSED tests/a.py::test_one", "XFAIL tests/a.py::test_two - hidden", "PASSED tests/b.py::test_three"]
+    archive = _optin_archive(files, "cand", rows, "= 2 passed, 1 xfailed in 0.10s =")
+    code, out = run(files, archive, capsys, "--expect-jobs", "opt-in")
+    assert code == 1
+    assert "bad jobs: 0" in out
+    assert "tests/a.py::test_two | passed on the baseline, now XFAIL (an xfail marker was added)" in out
