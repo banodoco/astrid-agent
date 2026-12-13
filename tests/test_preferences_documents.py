@@ -141,11 +141,11 @@ def test_recast_checklist_concurrent_create_converges_without_duplicate(client):
     first = c.documents.create(project="slug-a", kind="h3_av.recast-checklist", content=content)
     second = c.documents.create(project="slug-a", kind="h3_av.recast-checklist", content=content)
     assert first.ok and first.data["kind"] == "h3_av.recast-checklist"
+    assert second.ok
+    assert second.data["document_id"] == first.data["document_id"]
     rows = _recast_rows(r)
     assert len(rows) == 1
     assert rows[0]["document_id"] == first.data["document_id"]
-    if second.ok:
-        assert second.data["document_id"] == first.data["document_id"]
 
 
 def test_recast_checklist_different_scenes_both_preserved(client):
@@ -170,6 +170,56 @@ def test_recast_checklist_lost_create_response_retry_converges(client):
     rows = _recast_rows(r)
     assert len(rows) == 1
     assert rows[0]["document_id"] == retry.data["document_id"]
+
+
+@pytest.mark.parametrize("scene,timeline", [
+    ("", ""),
+    ("", "timeline-1"),
+    ("Kitchen recast", ""),
+])
+def test_recast_checklist_empty_header_is_validation_error(client, scene, timeline):
+    c, r = client
+    result = c.documents.create(project="slug-a", kind="h3_av.recast-checklist",
+                                content=_recast_content(scene, timeline=timeline))
+    assert not result.ok
+    assert result.error.code == "validation_error"
+    assert _recast_rows(r) == []
+
+
+def test_recast_checklist_missing_header_is_validation_error(client):
+    c, r = client
+    result = c.documents.create(project="slug-a", kind="h3_av.recast-checklist",
+                                content="# Retake checklist\n\nNo header table yet.\n")
+    assert not result.ok
+    assert result.error.code == "validation_error"
+    assert _recast_rows(r) == []
+
+
+def test_recast_checklist_header_case_variants_converge(client):
+    c, r = client
+    first = c.documents.create(project="slug-a", kind="h3_av.recast-checklist",
+                               content=_recast_content("Kitchen Recast", timeline="Timeline-1"))
+    second = c.documents.create(project="slug-a", kind="h3_av.recast-checklist",
+                                content=_recast_content("KITCHEN RECAST", timeline="TIMELINE-1"))
+    assert first.ok and second.ok
+    assert second.data["document_id"] == first.data["document_id"]
+    assert len(_recast_rows(r)) == 1
+
+
+def test_recast_checklist_same_scene_different_timelines_both_preserved(client):
+    c, r = client
+    first_timeline = c.documents.create(project="slug-a", kind="h3_av.recast-checklist",
+                                        content=_recast_content("Kitchen recast", timeline="timeline-1"))
+    second_timeline = c.documents.create(project="slug-a", kind="h3_av.recast-checklist",
+                                         content=_recast_content("Kitchen recast", timeline="timeline-2"))
+    assert first_timeline.ok and second_timeline.ok
+    assert first_timeline.data["document_id"] != second_timeline.data["document_id"]
+    rows = _recast_rows(r)
+    assert len(rows) == 2
+    assert {row["content"] for row in rows} == {
+        _recast_content("Kitchen recast", timeline="timeline-1"),
+        _recast_content("Kitchen recast", timeline="timeline-2"),
+    }
 
 
 def test_existing_checkout_refused(client, tmp_path):

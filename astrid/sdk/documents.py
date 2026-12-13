@@ -38,7 +38,7 @@ def recast_checklist_document_id(project_id: str, timeline: str, scene: str) -> 
     """Stable ID for one scene's recast checklist in one project and timeline."""
     if any(not isinstance(v, str) or not v.strip() for v in (timeline, scene)):
         raise ValueError("timeline and scene must be nonempty strings")
-    name = timeline.strip() + "\n" + scene.strip().casefold()
+    name = timeline.strip().casefold() + "\n" + scene.strip().casefold()
     return stable_document_id(project_id, RECAST_CHECKLIST_KIND, name)
 
 
@@ -324,10 +324,11 @@ class Documents(_DocumentFamily):
                                                            for name in ("media_id", "source_id")):
                 return _failure("validation_error", "media.transcript content needs media_id and source_id")
             document_id = transcript_document_id(str(resolved.data), content["media_id"], content["source_id"])
-        if kind == RECAST_CHECKLIST_KIND and document_id is None and isinstance(content, str):
-            identity = _recast_checklist_identity(content)
-            if identity is not None:
-                document_id = recast_checklist_document_id(str(resolved.data), identity[0], identity[1])
+        if kind == RECAST_CHECKLIST_KIND and document_id is None:
+            identity = _recast_checklist_identity(content) if isinstance(content, str) else None
+            if identity is None:
+                return _failure("validation_error", "h3_av.recast-checklist content needs filled Scene and Timeline header cells before creation; fill the header first, create once, and on conflict reopen the matching document")
+            document_id = recast_checklist_document_id(str(resolved.data), identity[0], identity[1])
         key = idempotency_key or uuid.uuid4().hex
         return self._typed("create_document", resolved.data, document_id or "document:" + str(uuid.uuid5(uuid.NAMESPACE_URL, key)), kind, content, key=key, idempotency_key=key)
 
