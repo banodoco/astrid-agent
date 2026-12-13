@@ -549,6 +549,7 @@ def _runtime_snapshot_registry(
     client: Any,
     config: Mapping[str, Any] | None = None,
     drop_redundant_object_routes: bool = True,
+    prune_unused_invalid: bool = False,
 ) -> dict[str, Any]:
     """Validate runtime-admitted media identities without replacing locators.
 
@@ -590,6 +591,23 @@ def _runtime_snapshot_registry(
             )
         seen_media[media_id] = digest
     seen_media.clear()
+    if prune_unused_invalid and config is not None:
+        _used_keys = {
+            str(clip.get("asset"))
+            for clip in (config.get("clips") or [])
+            if isinstance(clip, Mapping) and clip.get("asset") is not None
+        }
+        for _stale_key in list(raw_assets):
+            if str(_stale_key) in _used_keys:
+                continue
+            try:
+                _runtime_snapshot_registry(
+                    {"assets": {_stale_key: raw_assets[_stale_key]}},
+                    project_ref=project_ref, client=client, config=config,
+                    drop_redundant_object_routes=drop_redundant_object_routes,
+                )
+            except ManagedRenderValidationError:
+                del raw_assets[_stale_key]
     for key in list(raw_assets):
         entry = raw_assets[key]
         if not isinstance(entry, dict):
