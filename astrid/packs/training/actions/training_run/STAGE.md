@@ -11,48 +11,17 @@ directly.
 
 ## Dry Run
 
-Use dry-run before any live operation. It validates the config, reports missing
-declared secrets, writes the normalized manifest, builds the ai-toolkit config,
-writes `planned_cost.json`, and persists local planning state. It performs no
-RunPod, network, or GPU calls.
-
-```python
-import astrid.sdk as sdk
-result = sdk.invoke(
-    "training.training_run",
-    kind="action",
-    project="demo",
-    orchestrator_args=("--config", "configs/training-run.json"),
-    dry_run=True,
-)
-```
+Dry-run is unavailable: `training.training_run` refuses with
+`generation_action_unavailable` until checkpoint review sampling exists
+(`training.checkpoint_review_sampler` is declared unavailable in
+`astrid/packs/training/pack.yaml`). Do not run dry-run; it produces no local
+planning output while the refusal stands.
 
 ## Smoke
 
-Smoke mode performs the same local-only artifact generation as dry-run, with a
-state mode that distinguishes CI/smoke validation from an operator dry-run.
-
-```python
-import astrid.sdk as sdk
-result = sdk.invoke(
-    "training.training_run",
-    kind="action",
-    project="demo",
-    orchestrator_args=("--config", "configs/training-run.json", "--smoke"),
-)
-```
-
-Equivalent SDK call:
-
-```python
-import astrid.sdk as sdk
-result = sdk.invoke(
-    "training.training_run",
-    kind="action",
-    project="demo",
-    orchestrator_args=('--config', 'configs/training-run.json', '--dry-run'),
-)
-```
+Smoke mode is unavailable for the same reason as dry-run: the action refuses
+with `generation_action_unavailable` until checkpoint review sampling exists.
+Do not run smoke mode while the refusal stands.
 
 ## Seinfeld Example
 
@@ -63,39 +32,17 @@ action and explicit example config.
 
 ## Live Run
 
-Live mode fails closed before provisioning if any environment variable declared
-in `secrets.required_env` is missing. Use `--confirm-spend` only after reviewing
-dry-run output and spend limits in the config. After successful training and
-local sample download, live mode pauses at the checkpoint review gate and keeps
-the pod teardown guard in state for resume or explicit follow-up.
-
-```python
-# requires RUNPOD_API_KEY, HF_TOKEN
-import astrid.sdk as sdk
-result = sdk.invoke(
-    "training.training_run",
-        kind="action", project="demo",
-    orchestrator_args=("--config", "configs/training-run.json", "--confirm-spend"),
-)
-```
+Live mode is unavailable: `training.training_run` refuses with
+`generation_action_unavailable` before loading the config or provisioning,
+until checkpoint review sampling exists. Do not run live mode, and do not pass
+`--confirm-spend`, while the refusal stands.
 
 ## Resume
 
-Resume uses the training run directory's persisted state and continues from a
-paused checkpoint-review gate. It validates `--pick` against
-`checkpoint_manifest.json`, registers the selected checkpoint locally before
-teardown, and records the final registration metadata. Use `--skip-teardown`
-only when you intentionally want to keep the pod alive after registration.
-
-```python
-import astrid.sdk as sdk
-result = sdk.invoke(
-    "training.training_run",
-    kind="action",
-    project="demo",
-    orchestrator_args=('resume', '--out', 'runs/training/my-run', '--pick', 'final', '--notes', 'best checkpoint'),
-)
-```
+Resume is unavailable for new runs: the run modes refuse with
+`generation_action_unavailable` until checkpoint review sampling exists, so no
+run can reach the paused checkpoint-review state that resume continues from.
+Do not run resume while the refusal stands.
 
 ## Outputs
 

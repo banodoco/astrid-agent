@@ -12,7 +12,6 @@ import yaml
 from astrid.packs.training.shared.interfaces import ArtifactPullResult, CostEstimate, ProviderCapabilities, RemoteExecResult, RunPodHandle
 from astrid.packs.training.actions.training_run.defaults import AI_TOOLKIT_LTX_DEFAULTS, RUNPOD_LTX_DEFAULTS
 import astrid.packs.training.actions.training_run.run as training_run_module
-from astrid.packs.training.actions.training_run.run import main as training_run_main
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE_CONFIG = REPO_ROOT / "examples" / "configs" / "training" / "seinfeld-training.yaml"
@@ -146,94 +145,3 @@ def test_seinfeld_example_config_preserves_legacy_defaults_without_wrapper() -> 
     assert lora["sample_every"] == AI_TOOLKIT_LTX_DEFAULTS["sample_every"]
     assert not (REPO_ROOT / "astrid" / "packs" / "seinfeld" / "training_run").exists()
     assert not (REPO_ROOT / "astrid" / "packs" / "seinfeld" / "builtin_training_run").exists()
-
-
-def test_seinfeld_config_dry_run_emits_equivalent_ai_toolkit_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    compute = SeinfeldMockCompute(tmp_path)
-    remote = SeinfeldMockRemote()
-    _install_mock_backends(monkeypatch, compute, remote)
-    clip, caption = _clip_fixture(tmp_path)
-    manifest = _flat_manifest(tmp_path / "ai-toolkit-ltx.manifest.json", clip, caption)
-    run_dir = tmp_path / "seinfeld-lora"
-    config_path = _write_temp_config(tmp_path, manifest, run_dir)
-
-    rc = training_run_main(["--config", str(config_path), "--dry-run", "--json"])
-
-    assert rc == 0
-    assert compute.provision_calls == []
-    assert compute.teardown_calls == []
-    assert remote.exec_calls == []
-    assert remote.pull_calls == []
-    state = json.loads((run_dir / "last_run.json").read_text(encoding="utf-8"))
-    trainer_config_path = Path(state["artifacts"]["trainer_config_path"])
-    generated = yaml.safe_load(trainer_config_path.read_text(encoding="utf-8"))
-    process = generated["config"]["process"][0]
-    payload = _example_payload()
-
-    assert process["trigger_word"] == "seinfeld scene"
-    assert process["network"] == {
-        "type": "lora",
-        "linear": AI_TOOLKIT_LTX_DEFAULTS["rank"],
-        "linear_alpha": AI_TOOLKIT_LTX_DEFAULTS["rank"],
-    }
-    assert process["save"]["save_every"] == AI_TOOLKIT_LTX_DEFAULTS["save_every"]
-    assert process["datasets"][0]["folder_path"] == "/workspace/dataset"
-    assert process["datasets"][0]["resolution"] == [AI_TOOLKIT_LTX_DEFAULTS["resolution"], 768]
-    assert process["datasets"][0]["num_frames"] == AI_TOOLKIT_LTX_DEFAULTS["num_frames"]
-    assert process["datasets"][0]["fps"] == AI_TOOLKIT_LTX_DEFAULTS["fps"]
-    assert process["train"]["batch_size"] == AI_TOOLKIT_LTX_DEFAULTS["batch_size"]
-    assert process["train"]["steps"] == AI_TOOLKIT_LTX_DEFAULTS["steps_default"]
-    assert process["train"]["gradient_accumulation_steps"] == AI_TOOLKIT_LTX_DEFAULTS["gradient_accumulation_steps"]
-    assert process["train"]["lr"] == AI_TOOLKIT_LTX_DEFAULTS["learning_rate"]
-    assert process["train"]["seed"] == AI_TOOLKIT_LTX_DEFAULTS["seed_default"]
-    assert process["model"]["name_or_path"] == AI_TOOLKIT_LTX_DEFAULTS["base_model_default"]
-    assert process["model"]["is_ltx"] is True
-    assert process["sample"]["sample_every"] == AI_TOOLKIT_LTX_DEFAULTS["sample_every"]
-    assert process["sample"]["width"] == AI_TOOLKIT_LTX_DEFAULTS["resolution"]
-    assert process["sample"]["height"] == 768
-    assert process["sample"]["num_frames"] == AI_TOOLKIT_LTX_DEFAULTS["num_frames"]
-    assert process["sample"]["fps"] == AI_TOOLKIT_LTX_DEFAULTS["fps"]
-    assert process["sample"]["prompts"] == payload["checkpoint"]["sample_prompts"]
-    assert generated["meta"]["name"] == "seinfeld-scene-v1"
-    assert generated["meta"]["review_labels"] == payload["checkpoint"]["review_labels"]
-    assert json.loads((run_dir / "planned_cost.json").read_text(encoding="utf-8"))["within_budget"] is True
-
-
-def test_seinfeld_config_live_pause_and_resume_registration_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    compute = SeinfeldMockCompute(tmp_path)
-    remote = SeinfeldMockRemote()
-    _install_mock_backends(monkeypatch, compute, remote)
-    monkeypatch.setenv("RUNPOD_API_KEY", "present")
-    monkeypatch.setenv("HF_TOKEN", "present")
-    clip, caption = _clip_fixture(tmp_path)
-    manifest = _flat_manifest(tmp_path / "ai-toolkit-ltx.manifest.json", clip, caption)
-    run_dir = tmp_path / "seinfeld-live"
-    config_path = _write_temp_config(tmp_path, manifest, run_dir)
-
-    live_rc = training_run_main(["--config", str(config_path), "--confirm-spend", "--json"])
-
-    assert live_rc == 0
-    paused = json.loads((run_dir / "last_run.json").read_text(encoding="utf-8"))
-    assert paused["status"] == "PAUSED"
-    assert paused["phase"] == "review_ready"
-    assert paused["review"]["human_gate"] == "checkpoint_review"
-    assert "resume --out" in paused["review"]["resume_command"]
-    assert paused["pod"]["id"] == "pod-seinfeld"
-    assert paused["recoverability"]["teardown_guard"]["required"] is True
-    checkpoint_manifest = json.loads(Path(paused["artifacts"]["checkpoint_manifest_path"]).read_text(encoding="utf-8"))
-    assert checkpoint_manifest["checkpoints"][0]["remote_path"] == "/workspace/output/seinfeld-scene-v1-final.safetensors"
-
-    register_rc = training_run_main(["resume", "--out", str(run_dir), "--pick", "final", "--notes", "parity pick", "--json"])
-
-    assert register_rc == 0
-    registered = json.loads((run_dir / "last_run.json").read_text(encoding="utf-8"))
-    assert registered["status"] == "REGISTERED"
-    assert registered["phase"] == "completed"
-    assert registered["registration"]["chosen_checkpoint"]["remote_path"] == "/workspace/output/seinfeld-scene-v1-final.safetensors"
-    assert registered["registration"]["metadata"]["lora_id"] == "seinfeld-scene-v1"
-    assert registered["registration"]["notes"] == "parity pick"
-    assert Path(registered["registration"]["registered_lora_path"]).is_file()
-    metadata = json.loads(Path(registered["registration"]["metadata_path"]).read_text(encoding="utf-8"))
-    assert metadata["lora_id"] == "seinfeld-scene-v1"
-    assert registered["teardown"] == {"skipped": False, "completed": True, "pod_id": "pod-seinfeld"}
-    assert compute.teardown_calls and compute.teardown_calls[-1].pod_id == "pod-seinfeld"
