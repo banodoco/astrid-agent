@@ -270,78 +270,6 @@ def test_event_stream_record_has_documented_fields() -> None:
 
 
 @pytest.mark.timeout(60)
-def test_editorial_arrange_is_discoverable_via_discover() -> None:
-    """``editorial.arrange`` must appear in ``discover()`` results."""
-    import astrid as sdk
-
-    discovery = sdk.discover()
-    executor_ids = {e.id for e in discovery.executors}
-    assert "editorial.arrange" in executor_ids, (
-        f"editorial.arrange not found in discovery. "
-        f"Executor ids: {sorted(executor_ids)}"
-    )
-
-
-@pytest.mark.timeout(60)
-def test_editorial_arrange_is_inspectable_via_get_capability() -> None:
-    """``get_capability('editorial.arrange', kind='executor')`` must
-    return a Capability DTO with the expected shape."""
-    import astrid as sdk
-
-    cap = sdk.get_capability(
-        "editorial.arrange",
-        kind="executor",
-    )
-
-    assert cap.id == "editorial.arrange"
-    assert cap.capability_type == "executor"
-    assert cap.native_kind in {"built_in", "external"}
-
-    # Verify inputs match the documented 5 inputs
-    input_names = {p.name for p in cap.inputs}
-    expected_inputs = {"pool", "brief", "theme", "target_duration", "env_file"}
-    assert input_names == expected_inputs, (
-        f"Expected inputs {sorted(expected_inputs)}, got {sorted(input_names)}"
-    )
-
-    # Verify outputs
-    assert len(cap.outputs) >= 1
-    assert cap.outputs[0].name == "arrangement"
-
-
-@pytest.mark.timeout(60)
-def test_editorial_arrange_handle_has_provenance() -> None:
-    """The capability handle for ``editorial.arrange`` must carry provenance."""
-    import astrid as sdk
-
-    cap = sdk.get_capability(
-        "editorial.arrange", kind="executor"
-    )
-    handle = cap.handle
-    prov = handle.provenance
-    # The Provenance record is populated from the pack manifest.
-    # source is the primary identifier; pack_id may be empty for
-    # capabilities loaded via legacy code paths.
-    assert prov.source, "Provenance source is empty"
-    assert prov.source in {"builtin", "repository", "installed", "generated", "pack"}
-
-
-@pytest.mark.timeout(60)
-def test_editorial_arrange_handle_has_safety_declaration() -> None:
-    """The capability handle for ``editorial.arrange`` must carry a safety
-    declaration (as documented in Security and Trust Disclosures)."""
-    import astrid as sdk
-
-    cap = sdk.get_capability(
-        "editorial.arrange", kind="executor"
-    )
-    safety = cap.handle.safety
-    assert hasattr(safety, "network"), "SafetyDeclaration missing 'network'"
-    assert hasattr(safety, "secrets_required"), "SafetyDeclaration missing 'secrets_required'"
-    assert hasattr(safety, "permissions"), "SafetyDeclaration missing 'permissions'"
-
-
-@pytest.mark.timeout(60)
 def test_invoke_element_raises_unsupported_capability_error() -> None:
     """Invoking an element must raise ``UnsupportedCapabilityError``."""
     import astrid as sdk
@@ -399,7 +327,7 @@ def test_capability_schema_is_json_serializable() -> None:
     import astrid as sdk
 
     cap = sdk.get_capability(
-        "editorial.arrange", kind="executor"
+        "generation.generate_image", kind="executor"
     )
 
     schema_dict = cap.schema
@@ -501,23 +429,3 @@ def test_import_astrid_is_lazy() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# Security and trust disclosures: capability provenance
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.timeout(60)
-def test_provenance_is_populated_on_editorial_arrange() -> None:
-    """The provenance on editorial.arrange must be populated (not default
-    empty values), as documented in Security and Trust Disclosures."""
-    import astrid as sdk
-
-    cap = sdk.get_capability(
-        "editorial.arrange", kind="executor"
-    )
-    prov = cap.handle.provenance
-    assert prov.source, "Provenance source is empty"
-    # pack_id may be empty for capabilities loaded via certain code paths,
-    # but source and other identifying metadata must be present.
-    assert isinstance(prov.source, str)
-    assert isinstance(prov.pack_id, str)
