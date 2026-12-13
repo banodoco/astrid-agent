@@ -553,8 +553,6 @@ def _validate_remotion_worker_environment(environment: Mapping[str, str]) -> Non
 
 def _registry_context(environment: Mapping[str, str], *, generator: bool) -> dict[str, str]:
     from astrid.core.subprocess_env import _SAFE_BASE_ENV, _WINDOWS_BASE_ENV
-    if _installed_registry_profile(environment) and any(environment.get(name) for name in ('PYTHONPATH', ASTRID_PACKS_PATH)):
-        raise RemotionValidationError('installed registry discovery refuses explicit import or pack roots')
     keys = set(_SAFE_BASE_ENV) | {'ASTRID_HOST_EXECUTION_PROFILE', 'ASTRID_PACKS_PATH',
                                   TIMELINE_SCHEMA_PYTHONPATH_ENV, NODE_EXECUTABLE_ENV}
     if sys.platform == 'win32':
@@ -577,7 +575,13 @@ def _registry_context(environment: Mapping[str, str], *, generator: bool) -> dic
             raise RemotionValidationError(f'{name} must be an absolute launch-known path')
     if context.get('PYTHONPATH') and any(not raw or not Path(raw).is_absolute() for raw in context['PYTHONPATH'].split(os.pathsep)):
         raise RemotionValidationError('PYTHONPATH must contain absolute paths; remove empty or relative entries')
-    return _normalize_registry_selectors(context)
+    context = _normalize_registry_selectors(context)
+    # Installed discovery refuses only roots that survive normalization:
+    # spellings that restate the selected tree or built-in/managed packs
+    # select the same corpus as their absence (see _normalize_registry_selectors).
+    if _installed_registry_profile(environment) and any(context.get(name) for name in ('PYTHONPATH', ASTRID_PACKS_PATH)):
+        raise RemotionValidationError('installed registry discovery refuses explicit import or pack roots')
+    return context
 
 
 def _resolved_path_text(raw: str) -> str:
@@ -875,6 +879,9 @@ def _registry_probe(environment: Mapping[str, str], python: str, *, generator: b
                     installed_source: tuple[str, str] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     from astrid.packs.rendering.rendering.renderers.remotion import run
     installed = installed_source is not None or _installed_registry_profile(environment)
+    # Same collapse as _registry_context: restatements of the selected tree
+    # or built-in/managed packs are not explicit foreign roots.
+    environment = _normalize_registry_selectors(dict(environment))
     if installed and environment.get('PYTHONPATH'):
         raise RemotionValidationError('installed registry discovery refuses PYTHONPATH')
     if installed and environment.get(ASTRID_PACKS_PATH):
