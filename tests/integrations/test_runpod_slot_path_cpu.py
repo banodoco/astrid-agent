@@ -430,58 +430,59 @@ def _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, extra_class
     host.register()
     worker = threading.Thread(target=host.run, kwargs={"poll_seconds": 0.02}, daemon=True)
     worker.start()
+    # Opened engines are closed in the finally, after host.shutdown() has returned.
+    stack = contextlib.ExitStack()
     try:
-        with contextlib.ExitStack() as stack:
-            managed_records = None
-            if target_kind == "runpod":
-                if execute_uploaded_job:
-                    from tests.integrations._pinned_source import owned_cpu_peer
-                    stack.enter_context(owned_cpu_peer(provider, pinned_install, monkeypatch))
-                    from astrid.core.generation.engine_local_server import ensure_local_engine_server
-                    worker_root = Path(pinned_install[3]).resolve()
-                    assert Path(os.environ["ASTRID_ENGINE_ROOT"]).resolve() == worker_root
-                    # `owned_cpu_peer` stops the install fixture's starter before
-                    # replacing tiny_http.py with the test peer. Re-establish the
-                    # supervised owner on this worker-only root, as the managed
-                    # CPU engine harness does, before the uploaded job prepares.
-                    ensure_local_engine_server("comfyui")
-                setup = client.invoke_result("runpod.setup", kind="action", project=None,
-                    inputs={"placement_policy": json.dumps({"kind": "runpod", "engine": "comfyui", "preferences": preferences})},
-                    wait=True, timeout_seconds=90, poll_seconds=0.02, read_managed_outputs=False)
-                assert setup.ok
-                claim_machine(client)
-                controls = dict(placement="runpod", client=client, project=project_id, wait=True)
-            elif target_kind == "attached":
-                # A human's ComfyUI already holds the models its engines' install receipts list (as a
-                # provisioned pod does after its install); the RunPod setup never ran against it.
-                from astrid.core.generation import entries
-                files = [path for engine in dict.fromkeys(("comfyui", *entries.runpod_engines()))
-                         for path in receipt_files(provider._receipt_for(engine))]
-                provider.comfy.installed_files = lambda: files
-                url = stack.enter_context(_attached_comfy(provider.comfy))
-                controls = dict(placement=url, client=client, project=project_id, wait=True)
-            else:
-                managed_records = stack.enter_context(_managed_local_engine(provider, tmp_path, monkeypatch))
-                controls = dict(placement="managed", client=client, project=project_id, wait=True)
-            if trusted_inventory:
-                # Trust exercises execution with unverified declarations, rather than real weights.
-                # Give the stand-in ComfyUI its declared loader names so /prompt can execute;
-                # focused trust tests separately cover an incomplete advertised inventory.
-                from astrid.core.generation import entries
-                from vibecomfy.model_assets import _referenced_model_values
-                declared = []
-                for identifier in SLOT_DEFAULTS[slot]:
-                    workflow = entries._load_entry_workflow(entries.find_entry(identifier))
-                    for reference in _referenced_model_values(workflow):
-                        declared.extend((reference['value'], reference['subdir'] + '/' + reference['value']))
-                installed = provider.comfy.installed_files
-                provider.comfy.installed_files = lambda: [*installed(), *declared]
-                if managed_records is not None:
-                    write_peer_inventory(provider, managed_records)
-            result = call(GenerationFacade(), controls, tmp_path)
+        managed_records = None
+        if target_kind == "runpod":
+            if execute_uploaded_job:
+                from tests.integrations._pinned_source import owned_cpu_peer
+                stack.enter_context(owned_cpu_peer(provider, pinned_install, monkeypatch))
+                from astrid.core.generation.engine_local_server import ensure_local_engine_server
+                worker_root = Path(pinned_install[3]).resolve()
+                assert Path(os.environ["ASTRID_ENGINE_ROOT"]).resolve() == worker_root
+                # `owned_cpu_peer` stops the install fixture's starter before
+                # replacing tiny_http.py with the test peer. Re-establish the
+                # supervised owner on this worker-only root, as the managed
+                # CPU engine harness does, before the uploaded job prepares.
+                ensure_local_engine_server("comfyui")
+            setup = client.invoke_result("runpod.setup", kind="action", project=None,
+                inputs={"placement_policy": json.dumps({"kind": "runpod", "engine": "comfyui", "preferences": preferences})},
+                wait=True, timeout_seconds=90, poll_seconds=0.02, read_managed_outputs=False)
+            assert setup.ok
+            claim_machine(client)
+            controls = dict(placement="runpod", client=client, project=project_id, wait=True)
+        elif target_kind == "attached":
+            # A human's ComfyUI already holds the models its engines' install receipts list (as a
+            # provisioned pod does after its install); the RunPod setup never ran against it.
+            from astrid.core.generation import entries
+            files = [path for engine in dict.fromkeys(("comfyui", *entries.runpod_engines()))
+                     for path in receipt_files(provider._receipt_for(engine))]
+            provider.comfy.installed_files = lambda: files
+            url = stack.enter_context(_attached_comfy(provider.comfy))
+            controls = dict(placement=url, client=client, project=project_id, wait=True)
+        else:
+            managed_records = stack.enter_context(_managed_local_engine(provider, tmp_path, monkeypatch))
+            controls = dict(placement="managed", client=client, project=project_id, wait=True)
+        if trusted_inventory:
+            # Trust exercises execution with unverified declarations, rather than real weights.
+            # Give the stand-in ComfyUI its declared loader names so /prompt can execute;
+            # focused trust tests separately cover an incomplete advertised inventory.
+            from astrid.core.generation import entries
+            from vibecomfy.model_assets import _referenced_model_values
+            declared = []
+            for identifier in SLOT_DEFAULTS[slot]:
+                workflow = entries._load_entry_workflow(entries.find_entry(identifier))
+                for reference in _referenced_model_values(workflow):
+                    declared.extend((reference['value'], reference['subdir'] + '/' + reference['value']))
+            installed = provider.comfy.installed_files
+            provider.comfy.installed_files = lambda: [*installed(), *declared]
             if managed_records is not None:
-                read_peer_events(provider, managed_records)
-            yield client, project_id, provider, result
+                write_peer_inventory(provider, managed_records)
+        result = call(GenerationFacade(), controls, tmp_path)
+        if managed_records is not None:
+            read_peer_events(provider, managed_records)
+        yield client, project_id, provider, result
     finally:
         (tmp_path / "provider-http-events.json").write_text(json.dumps(
             {"events": provider.events, "commands": provider.commands,
@@ -491,7 +492,13 @@ def _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, extra_class
             executor.shutdown(wait=True, cancel_futures=True)
         host._shutdown.set()
         worker.join(timeout=35)
-        host.shutdown()
+        try:
+            host.shutdown()
+        finally:
+            # The engines a host was attached to outlive it, as a production ComfyUI does: the
+            # shutdown fences cancel each slot's accepted prompts against the live endpoint. Stopping
+            # the attached stand-in first left the prompt journal reading accepted and raised (#4533).
+            stack.close()
         daemon.stop()
         if agent_server is not None:
             agent_server.shutdown()
