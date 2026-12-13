@@ -80,7 +80,7 @@ dev = [
     # pin ruling. The cloud_tools `modal` machine imports it inside its
     # admitted entry, refuses with setup instructions when it is absent, and
     # is exercised against the intercepted SDK by tests/packs/cloud_tools.
-    "modal==1.7.0",
+    "modal[api-proxy-support]==1.7.0",
     "mypy==1.17.0",
     "pytest==9.0.2",
     "pytest-cov==7.1.0",
