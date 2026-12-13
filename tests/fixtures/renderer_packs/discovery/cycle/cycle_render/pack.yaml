@@ -1,7 +1,8 @@
-schema_version: 2
+schema_version: 3
 id: cycle_render
 name: Alias Cycle Fixture
 version: 1.0.0
+pack_api: "2.0"
 capabilities: [rendering]
 aliases:
   - kind: renderer
@@ -10,3 +11,7 @@ aliases:
   - kind: renderer
     alias: cycle_render.second
     canonical_id: cycle_render.first
+rendering:
+  renderer:
+    type: renderer
+    path: rendering/renderer.yaml

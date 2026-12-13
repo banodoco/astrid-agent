@@ -1,11 +1,12 @@
-schema_version: 2
+schema_version: 3
 id: extra_render
 name: Extra Root Renderer Fixture
 version: 1.0.0
+pack_api: "2.0"
 permissions:
   - id: subprocess
     reason: Run the fixture backend command.
-extensions:
-  rendering:
-    renderers:
-      - renderer.yaml
+rendering:
+  renderer:
+    type: renderer
+    path: rendering/renderer.yaml

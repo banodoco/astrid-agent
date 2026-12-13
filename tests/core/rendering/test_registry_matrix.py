@@ -73,34 +73,45 @@ def _write_renderer_pack(
     duplicate_name: str | None = None,
 ) -> Path:
     pack_root = packs_root / pack_id
-    manifests = pack_root / "manifests"
+    manifests = pack_root / "rendering"
     manifests.mkdir(parents=True)
     manifest_names = ["a.renderer.yaml"]
     if duplicate_name is not None:
         manifest_names.append("b.renderer.yaml")
+    capability_id = renderer_id or f"{pack_id}.renderer"
+    # V3 descriptor identity is {pack_id}.{key}; derive the rendering map
+    # key from the capability id suffix when the pack owns the id.
+    if capability_id.startswith(f"{pack_id}."):
+        render_key = capability_id[len(pack_id) + 1 :]
+    else:
+        render_key = capability_id.rsplit(".", 1)[-1]
+    render_keys = [render_key]
+    if duplicate_name is not None:
+        render_keys.append(f"{render_key}2")
     permission_lines = "".join(
         f"  - id: {permission}\n    reason: Fixture permission.\n"
         for permission in declared_permissions
     )
     pack_lines = [
-        "schema_version: 2",
+        "schema_version: 3",
         f"id: {pack_id}",
         f"name: {pack_id}",
         "version: 1.0.0",
+        'pack_api: "2.0"',
     ]
     if permission_lines:
         pack_lines.append("permissions:\n" + permission_lines.rstrip())
-    pack_lines.extend(
-        [
-            "extensions:",
-            "  rendering:",
-            "    renderers:",
-            *(f"      - manifests/{name}" for name in manifest_names),
-        ]
-    )
+    pack_lines.append("rendering:")
+    for render_key, manifest_name in zip(render_keys, manifest_names):
+        pack_lines.extend(
+            [
+                f"  {render_key}:",
+                "    type: renderer",
+                f"    path: rendering/{manifest_name}",
+            ]
+        )
     (pack_root / "pack.yaml").write_text("\n".join(pack_lines) + "\n", encoding="utf-8")
 
-    capability_id = renderer_id or f"{pack_id}.renderer"
     names = [renderer_name, duplicate_name]
     for index, manifest_name in enumerate(manifest_names):
         required = ", ".join(required_permissions)
@@ -419,8 +430,8 @@ def _write_alias_to_absent_pack(packs_root: Path) -> Path:
         "    alias: alias_missing.legacy",
         "    canonical_id: other.abstract.renderer",
     ]
-    # insert aliases before extensions
-    idx = next(i for i, line in enumerate(lines) if line.startswith("extensions:"))
+    # insert aliases before the v3 rendering map
+    idx = next(i for i, line in enumerate(lines) if line.startswith("rendering:"))
     lines[idx:idx] = alias_block
     pack_yaml.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return pack_root
@@ -555,7 +566,7 @@ def test_resolve_evidence_records_canonical_selection_and_eligibility(
     assert evidence["resolved_id"] == "rendering.remotion"
     assert evidence["alias_chain"] == []
     assert evidence["override"] is None
-    assert evidence["priority"] == 0
+    assert evidence["priority"] == 1
     assert evidence["manifest_digest"]
     assert len(evidence["manifest_digest"]) == 64
     assert evidence["eligible"] is True

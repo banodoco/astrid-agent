@@ -1,0 +1,7 @@
+schema_version: 1
+id: cycle_render.renderer
+name: Alias Cycle Fixture Renderer
+version: 1.0.0
+protocol_version: 1
+command: [python3, backend_should_not_import.py]
+operations: [render]

@@ -1,7 +1,8 @@
-schema_version: 2
+schema_version: 3
 id: rendering
 name: Trusted Rendering Fixture
 version: 1.0.0
+pack_api: "2.0"
 permissions:
   - id: project_files
     reason: Read fixture project files.
@@ -14,10 +15,13 @@ aliases:
   - kind: renderer
     alias: rendering.compat
     canonical_id: rendering.remotion
-extensions:
-  rendering:
-    renderers:
-      - manifests/remotion.renderer.yaml
-      - manifests/ffmpeg.renderer.yaml
-    finalizers:
-      - manifests/ffmpeg.finalizer.yaml
+rendering:
+  remotion:
+    type: renderer
+    path: rendering/remotion.renderer.yaml
+  ffmpeg:
+    type: renderer
+    path: rendering/ffmpeg.renderer.yaml
+  ffmpeg-finalizer:
+    type: finalizer
+    path: rendering/ffmpeg.finalizer.yaml
