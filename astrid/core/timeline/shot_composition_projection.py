@@ -540,7 +540,10 @@ def _project_clip(
     elif "to" in clip:
         clip["to"] = source_from + visible_duration * effective_speed
     clip["at"] = absolute_at
-    source_offset = 0.0 if is_audio else _source_offset_seconds(occurrence, path=path)
+    # Linked audio takes the occurrence source offset on the source clock, as
+    # picture does (Plan 136 SWN-5, audio.md rule 1 and V5; audio compile
+    # contract decision 3). Occurrence speed stays metadata for audio.
+    source_offset = _source_offset_seconds(occurrence, path=path)
     if "from" in clip or "to" in clip or source_offset:
         clip["from"] = source_from + source_offset
     if "to" in clip:

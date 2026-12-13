@@ -551,63 +551,97 @@ def test_swn5_v6_free_score_invariant_under_trim_and_move():
     )
 
 
-def test_swn5_v5_clap_shift_is_exact_at_rational_fps():
+CLAP_SOURCE_SAMPLE = 240240  # first sample of source frame 150 at 30000/1001 fps, 48 kHz
+
+
+def _swn5_clap_graph(u2_source_offset_ms):
+    # Audio.md clap fixture: one shared revision; the child clip covers source
+    # [0,300) (10.01 s) with the clap at source sample 240,240. u1 timeline
+    # [0,120) source [60,180); u2 timeline [120,240) source [60,180), or
+    # [90,210) after the in-point move. The only delta is u2's source offset.
     source = graph()
     beta = next(r for r in source["shot_revisions"] if r["shot_id"] == "shot-beta")
     template = next(
         item for item in source["shot_revisions"]
         if item["shot_id"] == "shot-alpha" and item["revision_id"] == "rev-a"
     )
-
-    def revision(revision_id, clap_at_ms):
-        row = copy.deepcopy(template)
-        row["shot_id"] = "shot-clap"
-        row["revision_id"] = revision_id
-        row["internal_timeline_revision"]["revision_id"] = f"internal-{revision_id}"
-        timeline = row["internal_timeline_revision"]["timeline"]
-        timeline["tracks"] = [
-            {"id": "video", "kind": "visual"}, {"id": "audio", "kind": "audio"}]
-        timeline["clips"] = [
-            {"id": "clap-picture", "clip_type": "media", "track": "video",
-             "at_ms": 0, "duration_ms": 5005, "asset_id": "alpha-image"},
-            {"id": "clap", "clip_type": "media", "track": "audio",
-             "at_ms": clap_at_ms, "hold": 1001 / 30000, "asset_id": "clap-source"},
-        ]
-        return row
-
-    # u2 source in-point raised 30 frames (1001 ms): its authored clap clip
-    # starts 1001 ms earlier in child time, window [4004, 8008) ms unchanged.
-    source["shot_revisions"] = [beta, revision("rev-a", 3003), revision("rev-b", 2002)]
+    clap = copy.deepcopy(template)
+    clap["shot_id"] = "shot-clap"
+    clap["revision_id"] = "rev-a"
+    clap["internal_timeline_revision"]["revision_id"] = "internal-clap-rev-a"
+    timeline = clap["internal_timeline_revision"]["timeline"]
+    timeline["tracks"] = [
+        {"id": "video", "kind": "visual"}, {"id": "audio", "kind": "audio"}]
+    timeline["clips"] = [
+        {"id": "clap-picture", "clip_type": "media", "track": "video",
+         "at": 0, "from": 0, "to": 10.01, "asset_id": "alpha-image"},
+        {"id": "clap", "clip_type": "media", "track": "audio",
+         "at": 0, "from": 0, "to": 10.01, "asset_id": "clap-source",
+         "volume": 1.0, "muted": False},
+    ]
+    source["shot_revisions"] = [beta, clap]
     originals = {row["occurrence_id"]: row for row in source["occurrences"]}
     rows = []
-    for occurrence_id, revision_id, at_ms in (
-        ("occ-1", "rev-a", 0), ("occ-2", "rev-b", 4004)):
+    for occurrence_id, at_ms, source_offset_ms in (
+        ("occ-1", 0, 2002), ("occ-2", 4004, u2_source_offset_ms)):
         row = copy.deepcopy(originals[occurrence_id])
         row.update({
-            "shot_id": "shot-clap", "revision_id": revision_id,
-            "at_ms": at_ms, "duration_ms": 4004, "track": "picture",
+            "shot_id": "shot-clap", "revision_id": "rev-a", "at_ms": at_ms,
+            "duration_ms": 4004, "track": "picture", "source_offset": source_offset_ms,
         })
         row["stable_deep_link"] = stable_occurrence_deep_link(
-            "project-001", "document-primary", "shot-clap", revision_id, occurrence_id)
+            "project-001", "document-primary", "shot-clap", "rev-a", occurrence_id)
         row["output_identity"] = stable_output_identity(
             "project-001", "document-primary", occurrence_id)
         rows.append(row)
     for index, row in enumerate(rows):
         row["ordinal"] = index
     source["occurrences"] = rows
+    return source
+
+
+def _swn5_clap_peak(clip):
+    # Timeline index of the clap: the clip's timeline start plus the clap's
+    # distance from the clip's source in-point, in 48 kHz samples. The clap
+    # must lie inside the played span or the vector reads silence.
+    start = round(clip["at"] * 48000)
+    source_from = round(clip["from"] * 48000)
+    end = start + round((clip["to"] - clip["from"]) * 48000)
+    peak = start + CLAP_SOURCE_SAMPLE - source_from
+    assert source_from <= CLAP_SOURCE_SAMPLE and start <= peak < end
+    return peak
+
+
+def test_swn5_v5_clap_shift_is_exact_at_rational_fps():
+    # Audio.md V5: raise u2's source in-point by 30 frames (2002 -> 3003 ms)
+    # on the one shared revision; the window [120,240) is unchanged. Linked
+    # audio takes the occurrence source offset on the source clock, so u2's
+    # clap follows the picture frame it was recorded with.
     base = _swn5_base()
     base["clips"] = [{"id": "score", "clipType": "media", "track": "score",
                       "at": 0, "hold": 8.008, "asset": "score-source"}]
-    projected = project_shot_composition(source, base_config=base)
+    before = project_shot_composition(_swn5_clap_graph(2002), base_config=base)
+    after = project_shot_composition(_swn5_clap_graph(3003), base_config=base)
     fps = 30000 / 1001
-    first, _ = _swn5_audio(projected, "occ-1", "clap")
-    second, _ = _swn5_audio(projected, "occ-2", "clap")
-    assert round(first["at"] * 48000) == 144144
-    assert round(second["at"] * 48000) == 288288
-    assert round(second["at"] * 48000) - 336336 == -48048
-    assert clip_start_frame(first, fps) == 90
-    assert clip_start_frame(second, fps) == 180
-    assert _swn5_score(projected) == base["clips"][0]
+    u1_before, _ = _swn5_audio(before, "occ-1", "clap")
+    u2_before, _ = _swn5_audio(before, "occ-2", "clap")
+    u1_after, _ = _swn5_audio(after, "occ-1", "clap")
+    u2_after, _ = _swn5_audio(after, "occ-2", "clap")
+    assert _swn5_clap_peak(u1_before) == 144144
+    assert _swn5_clap_peak(u2_before) == 336336
+    assert _swn5_clap_peak(u1_after) == 144144
+    assert _swn5_clap_peak(u2_after) == 288288
+    assert _swn5_clap_peak(u2_before) - _swn5_clap_peak(u2_after) == 48048
+    # Frames 90 and 180 at 30000/1001 fps, both picture label 150.
+    assert _swn5_clap_peak(u1_after) * fps / 48000 == pytest.approx(90)
+    assert _swn5_clap_peak(u2_after) * fps / 48000 == pytest.approx(180)
+    # Fixed times: windows unchanged, u1 untouched, score identical.
+    assert (clip_start_frame(u2_after, fps), clip_end_frame(u2_after, fps)) == (120, 240)
+    assert (clip_start_frame(u1_after, fps), clip_end_frame(u1_after, fps)) == (0, 120)
+    assert u1_after == u1_before
+    assert u2_after["from"] == pytest.approx(3.003)
+    assert u2_before["from"] == pytest.approx(2.002)
+    assert _swn5_score(after) == _swn5_score(before) == base["clips"][0]
 
 
 @pytest.mark.parametrize("reverse", [False, True])
