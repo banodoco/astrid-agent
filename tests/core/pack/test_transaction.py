@@ -3054,6 +3054,57 @@ def test_failed_swap_back_names_the_generation_holding_the_late_write(
     assert str(holder) in str(caught.value)
 
 
+def test_failed_directory_sync_after_swap_back_names_the_kept_generation(
+        repo: Repository, packs_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A directory-sync failure after a swapped-back publication kept a
+    modified generation: the GroupCommitError must name where it is kept."""
+    from astrid.core.pack import transaction
+
+    run = _seed_personal_and_operation(repo, packs_root, "update")
+    late = b"raced the exchange\n"
+    window = b"written into the new generation before the swap-back\n"
+    original_publish = transaction._publish
+    original_verify = transaction._verify_retained_collection
+    original_sync = transaction._sync_directory
+    calls = 0
+    window_hits: list[Path] = []
+    sync_failed: list[bool] = []
+
+    def racing_publish(stage: Path, destination: Path) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            (packs_root / "personal" / "late.txt").write_bytes(late)
+        original_publish(stage, destination)
+
+    def verify(live: Path, changed, copied) -> None:
+        if ".astrid-retired" in Path(live).parts and not window_hits:
+            window_hits.append(Path(live))
+            (packs_root / "personal" / "window.txt").write_bytes(window)
+        original_verify(live, changed, copied)
+
+    def failing_sync(path: Path) -> None:
+        target = Path(path)
+        if (not sync_failed and target.name == ".astrid-retired" and target.is_dir()
+                and [p for p in target.iterdir() if p.name.startswith("refused-")]):
+            sync_failed.append(True)
+            raise OSError("simulated directory sync failure")
+        original_sync(path)
+
+    monkeypatch.setattr(transaction, "_publish", racing_publish)
+    monkeypatch.setattr(transaction, "_verify_retained_collection", verify)
+    monkeypatch.setattr(transaction, "_sync_directory", failing_sync)
+    with pytest.raises(transaction.GroupCommitError) as caught:
+        run()
+    assert sync_failed
+    kept = [p for p in (packs_root.parent / ".astrid-retired").iterdir()
+            if p.name.startswith("refused-")]
+    assert len(kept) == 1
+    assert (kept[0] / "personal" / "window.txt").read_bytes() == window
+    assert str(kept[0]) in str(caught.value)
+    assert getattr(caught.value, "retained_root", None) == kept[0]
+
+
 def test_personal_pack_writers_take_exclusive_collection_custody(
         packs_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The core personal-effect writer serializes with group transactions."""

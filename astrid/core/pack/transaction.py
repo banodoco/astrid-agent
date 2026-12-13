@@ -90,17 +90,22 @@ class GroupCommitError(RuntimeError):
     Recovery must sync the current collection before notifying. Never roll
     back individual packs or claim that the old group is still installed.
     """
-    def __init__(self, transaction_id: str, revision: int, late_write_root: Path | None = None):
+    def __init__(self, transaction_id: str, revision: int, late_write_root: Path | None = None,
+                 retained_root: Path | None = None):
         message = "Group publication needs recovery; sync the collection and retry refresh."
         if late_write_root is not None:
             # LB-TXN r2 R2-1: a reversed exchange failed; the generation that
             # held a concurrent write is the retired one, not the live one.
             message += (f" A write made to the collection during this transaction may exist only in {late_write_root};"
                         " copy it back before discarding that generation.")
+        if retained_root is not None:
+            message += (f" A retained generation from this transaction is kept at {retained_root};"
+                        " recover any write it holds before discarding it.")
         super().__init__(message)
         self.transaction_id = transaction_id
         self.revision = revision
         self.late_write_root = late_write_root
+        self.retained_root = retained_root
 
 
 def _json(value: Any) -> bytes:
@@ -932,7 +937,7 @@ def _publish_and_verify_external_roots(candidate: Path, root: Path, facts: Mappi
             _sync_directory(retired)
             _sync_directory(root.parent)
         except OSError as exc:
-            raise GroupCommitError(transaction_id, revision) from exc
+            raise GroupCommitError(transaction_id, revision, retained_root=kept) from exc
         if kept is not None:
             raise PackInstallError(
                 refused.code,
