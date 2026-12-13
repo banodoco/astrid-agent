@@ -59,6 +59,10 @@ class RenderCommandInputs:
     # Set (by the caller, who owns the file) to stream-copy a conformant cut
     # list through this ffconcat list instead of running the filter graph.
     concat_list_path: Path | None = None
+    # Probe-derived evidence from strict support: every picture source is
+    # opaque 8-bit 4:2:0 YUV in the film's colour state, so the layered spine
+    # can stay in YUV instead of RGBA (never trust registry metadata alone).
+    yuv_spine: bool = False
 
 
 def timeline_canvas(timeline_data: Mapping[str, Any]) -> tuple[int, int, int]:
@@ -293,7 +297,20 @@ def build_filter_graph(
     layered_spine = copy_video_input is None and not legacy
     if copy_video_input is None and not legacy:
         duration = max(clip_end_frame(c, fps) for c in all_visual) / fps
-        filters.append(f"color=c=black:s={width}x{height}:r={fps}:d={duration:.6f},format=rgba[layer0]")
+        # With probe evidence that every clip is opaque 8-bit 4:2:0 YUV already
+        # in the film's colour state, the black base and the clips stay in YUV
+        # and overlay blends in YUV: format=yuva420p copies their planes, where
+        # format=rgba would convert every limited-range source to RGB and back.
+        # The base declares the film's colour state because overlay hands the
+        # main input's colour properties to its output, and the final scale must
+        # read the spine as BT.709 limited to pass it through unchanged.
+        # A clip that would not land whole on the chroma grid (an odd scaled
+        # size or offset) does not get that evidence and keeps the RGBA spine.
+        spine_format = "yuva420p" if inputs.yuv_spine else "rgba"
+        base = f"color=c=black:s={width}x{height}:r={fps}:d={duration:.6f},format={spine_format}"
+        if inputs.yuv_spine:
+            base += f",{_COLOUR_FRAMES}"
+        filters.append(f"{base}[layer0]")
         spine = "layer0"
         layer = 0
         # The first authored track is topmost, matching Remotion.
@@ -312,7 +329,7 @@ def build_filter_graph(
                 end = (clip_end_frame(clip, fps) - 0.5) / fps
                 filters.append(
                     f"[{inp}:v]trim=start={start:.6f}:duration={clip_source_duration(clip):.6f},"
-                    f"setpts=PTS-STARTPTS,format=rgba,scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                    f"setpts=PTS-STARTPTS,format={spine_format},scale={width}:{height}:force_original_aspect_ratio=decrease,"
                     f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black@0,"
                     f"fps={fps},tpad=stop_mode=clone:stop_duration=1,trim=end_frame={frames},"
                     f"setpts=PTS-STARTPTS+{start_frame}/{fps}/TB[clip{layer}]"
@@ -493,7 +510,8 @@ _COLOUR_SCALE = "out_color_matrix=bt709:out_range=tv"
 # options (only the matrix survives the scale above), so the frames carry the whole description too.
 _COLOUR_FRAMES = "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
 # The layered spine is RGBA: convert it to BT.709 limited range explicitly, as the single-spine
-# path's scale does, or the encoder's own conversion uses BT.601 under BT.709 tags.
+# path's scale does, or the encoder's own conversion uses BT.601 under BT.709 tags.  A YUV spine
+# already carries that conversion's result, so the same scale passes it through.
 _RGB_TO_TV_709 = f"scale={_COLOUR_SCALE}"
 _COLOUR_TAGS = ("-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv")
 
@@ -608,13 +626,22 @@ def build_render_command(
             and not text_overlays
             and scratch_dir is not None
         )
+        # Text overlays are RGBA with a fade alpha; they blend in RGB, so a
+        # timeline with them keeps the RGBA spine.
+        yuv_spine = (
+            report.supported
+            and bool(report.features.get("yuv_spine"))
+            and not text_overlays
+        )
     except Exception:
         stream_copy_allowed = False
         concat_copy = False
+        yuv_spine = False
     inputs = replace(
         inputs,
         stream_copy_allowed=stream_copy_allowed,
         text_overlays=text_overlays,
+        yuv_spine=yuv_spine,
     )
     if concat_copy:
         list_path = Path(scratch_dir) / "cut-list.ffconcat"

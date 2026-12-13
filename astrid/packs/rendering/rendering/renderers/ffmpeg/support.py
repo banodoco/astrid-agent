@@ -970,6 +970,148 @@ def _whole_media_cut_list(
     return ordered
 
 
+_UNDECLARED_COLOUR_VALUES = frozenset({None, "", "unknown", "unspecified"})
+
+
+def _source_in_film_colour_state(probe: MediaProbe) -> bool:
+    """An opaque 8-bit 4:2:0 YUV source that declares the film's BT.709 matrix.
+
+    A range the source does not declare needs no conversion: FFmpeg reads an
+    undeclared YUV range as limited, which is the film's range.  Everything
+    else keeps the RGBA spine as before, because the RGBA path does more than
+    re-quantise it: an undeclared matrix is read as BT.601 and converted to
+    BT.709, a full-range source is expanded, and an alpha plane, RGB, another
+    depth or chroma layout needs a real conversion.
+    """
+
+    # ``format=yuva420p`` copies this one pixel format plane for plane.
+    if (probe.pixel_format or "") != "yuv420p":
+        return False
+    video = _picture_stream(probe)
+    if video is None:
+        return False
+    range_name = video.get("color_range")
+    if range_name != "tv" and range_name not in _UNDECLARED_COLOUR_VALUES:
+        return False
+    return video.get("color_space") == "bt709"
+
+
+def _picture_stream(probe: MediaProbe) -> Mapping[str, Any] | None:
+    """The stream the probe's own video fields come from.
+
+    The same choice ``astrid.core.media`` makes for ``pixel_format`` and the
+    dimensions: the first video stream that is not an attached picture.
+    """
+    streams = probe._raw.get("streams") if isinstance(probe._raw, Mapping) else None
+    return next(
+        (
+            stream
+            for stream in streams or ()
+            if isinstance(stream, Mapping)
+            and stream.get("codec_type") == "video"
+            and not (
+                isinstance(stream.get("disposition"), Mapping)
+                and stream["disposition"].get("attached_pic") in {1, True, "1"}
+            )
+        ),
+        None,
+    )
+
+
+def _av_rescale(value: int, numerator: int, denominator: int) -> int:
+    """libavutil ``av_rescale`` (nearest, halves away from zero) on positives."""
+    return (value * numerator + denominator // 2) // denominator
+
+
+def _scaled_size(probe: MediaProbe, width: int, height: int) -> tuple[int, int]:
+    """The size ``scale=WIDTH:HEIGHT:force_original_aspect_ratio=decrease`` gives a source.
+
+    ``ff_scale_adjust_dimensions``: the two axes are scaled to fit and each
+    takes the smaller of its own and the canvas size.  The aspect ratio it
+    keeps is the sample grid's, not the display aspect ratio.
+    """
+    scaled_w = min(_av_rescale(height, probe.width, probe.height), width)
+    scaled_h = min(_av_rescale(width, probe.height, probe.width), height)
+    return scaled_w, scaled_h
+
+
+def _centres_on_the_chroma_grid(probe: MediaProbe, width: int, height: int) -> bool:
+    """Whether ``pad`` on ``yuva420p`` keeps the whole scaled picture where it goes.
+
+    ``pad`` rounds the input size and the x and y offset down to the chroma
+    grid of its format.  On an odd scaled size or at an odd centring offset
+    that drops the picture's last column or row and shifts it by a pixel,
+    where the RGBA spine (no chroma grid) keeps all of it.  Such a clip keeps
+    the RGBA spine.
+    """
+    if probe.width is None or probe.height is None:
+        return False
+    scaled_w, scaled_h = _scaled_size(probe, width, height)
+    offsets = ((width - scaled_w) // 2, (height - scaled_h) // 2)
+    return all(value % 2 == 0 for value in (scaled_w, scaled_h, *offsets))
+
+
+def _is_rotated(probe: MediaProbe) -> bool:
+    """A display rotation is applied before the graph, so the probe's size is not the scaled one."""
+    video = _picture_stream(probe)
+    for side_data in (video or {}).get("side_data_list") or []:
+        if isinstance(side_data, Mapping) and "rotation" in side_data:
+            try:
+                return float(side_data["rotation"]) != 0.0
+            except (TypeError, ValueError):
+                return True
+    return False
+
+
+def _yuv_spine(
+    timeline_data: Mapping[str, Any],
+    assets: Mapping[str, Any],
+    probes: Mapping[str, MediaProbe],
+) -> bool:
+    """Whether every picture clip's source lets the layered spine stay in YUV.
+
+    The layered graph overlays each clip on a black base.  With this evidence
+    the base and the clips are ``yuva420p`` and blend in YUV, so no limited-
+    range source is converted to RGB and back before the BT.709 conversion at
+    the end of the graph.  One clip without it keeps the whole spine RGBA.
+
+    A clip also needs to land whole on the canvas's chroma grid (see
+    ``_centres_on_the_chroma_grid``): an odd scaled size or offset, or a
+    rotated source whose scaled size this does not predict, keeps RGBA.
+    """
+
+    table = _assets_table(assets)
+    if table is None:
+        return False
+    tracks = {
+        track.get("id"): track
+        for track in timeline_data.get("tracks", [])
+        if isinstance(track, Mapping)
+    }
+    picture_clips = [
+        clip
+        for clip in timeline_data.get("clips", [])
+        if isinstance(clip, Mapping)
+        and is_media_clip(clip, tracks.get(clip.get("track"), {}))
+        and tracks.get(clip.get("track"), {}).get("kind") == "visual"
+    ]
+    if not picture_clips:
+        return False
+    try:
+        width, height, _fps = _canvas(timeline_data)
+    except ValueError:
+        return False
+    for clip in picture_clips:
+        probe = probes.get(str(clip.get("asset")))
+        if probe is None or not probe.has_video_stream:
+            return False
+        if not _source_in_film_colour_state(probe):
+            return False
+        if _is_rotated(probe) or not _centres_on_the_chroma_grid(probe, width, height):
+            return False
+    return True
+
+
 def _probe_time_base_matches(
     probe: MediaProbe, expected: tuple[int, int]
 ) -> bool:
@@ -1376,6 +1518,7 @@ def support(
         else None
     )
     concat_copy = cut_list is not None and len(cut_list) > 1
+    yuv_spine = _yuv_spine(timeline_data, assets, probes)
     features: dict[str, bool | str] = {
         "media_only": not specialization and not has_text_overlay and not elements,
         "full_timeline": True,
@@ -1390,6 +1533,7 @@ def support(
         "concat_copy": concat_copy,
         "static_image_overlay": bool(static_overlay_clips),
         "element_pass": bool(elements),
+        "yuv_spine": yuv_spine,
         "audio_ownership": ownership.value,
     }
     if specialization:
