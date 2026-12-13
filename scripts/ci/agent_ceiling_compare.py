@@ -3,22 +3,34 @@
 
   python3 -I scripts/ci/agent_ceiling_compare.py LOGDIR [LOGDIR ...] \
       --ceiling ci/agent-ceiling.tsv --baseline ci/agent-baseline-passed.tsv \
+      [--baseline-counts ci/agent-baseline-counts.tsv] \
       [--base-ceiling BASE_CEILING.tsv] [--moving ci/agent-moving-groups.tsv] \
-      [--expect-jobs "unit:8,integration:4,darwin native,opt-in,installed wheel"] [--out DIR]
+      [--expect-jobs "unit:8,integration:4,darwin native,opt-in,installed wheel,windows-native-and-installer,fast checks,boundary,release wheel _ Python 3.11,release wheel _ Python 3.12"] [--out DIR]
 
 Each LOGDIR is a run's log archive, unpacked (give the CI run's and the Lanes run's): one `<N>_<job name>.txt` per job at its top level (the per-step
 sub-directories are ignored). Every line may carry GitHub's timestamp. Jobs are keyed by family, never by shard:
 `unit shard 3 / 8` is the family `unit`, `integration shard 2 / 4` is `integration`, and any other job is its name
 with the archive's leading `N_` index removed. A test that moves between shards is the same entry.
 
+Every job in the archive that runs pytest is gated, expected or not: a job missing, cancelled, truncated, or
+whose summary rows do not match its result line is a bad job. Expected jobs (see --expect-jobs) must also be
+present, shard-complete where counted; the expected non-pytest jobs (boundary, the release wheel jobs) must be
+present, not cancelled, and have no step that completed with a non-zero exit code. The aggregate `unit` job runs
+no tests and is not expected.
+
 It exits 1 (and says why) on any of:
   new failure     a (family, id) failing that is not on the ceiling, and not a member of a moving group failing
-                  with that group's message. A member of a moving group failing with another message is new.
+                  with that group's message in every run. A member of a moving group failing with another message
+                  in any run is new. Moving groups name a job family and exact ids; the message is a regex.
   lost id         an id that passed in the baseline and did not run in the candidate (deleted, skipped,
                   deselected, uncollected).
-  bad job         an expected job that is absent from the archive, whose log has no final pytest result line
+  bad job         an expected job absent from the archive, a gated job whose log has no final pytest result line
                   (cancelled, timed out, truncated), whose FAILED/ERROR or PASSED/XFAIL/XPASS summary rows do
-                  not equal its result line, or that ran zero tests.
+                  not equal its result line, that ran zero tests, whose pytest invocation without summary rows
+                  has result-line counts worse than the baseline counts (more failed/errors/skipped/xfailed/
+                  xpassed, or fewer passed), whose pytest invocation exited non-zero with no failing rows and no
+                  matching baseline session failure, or whose session-failure lines (the thread/file-descriptor
+                  leak guards' "ERROR: the test session leaked ..." reports) differ from the baseline's.
   ceiling growth  with --base-ceiling: an entry in the ceiling that the base does not have.
   new xfail       an id that passed on the baseline and now reports XFAIL (a marker added to hide a failure).
 Always pass the BASE branch's ceiling, baseline and moving-groups files (for example `git show <base>:ci/agent-ceiling.tsv`),
@@ -26,20 +38,28 @@ never the candidate's: a candidate that edits them would otherwise approve itsel
 Ceiling entries that now pass are "ratchet candidates": reported, written to RATCHET.tsv, and not a failure.
 Exit 2 is bad input.
 
+Without --baseline-counts (and no agent-baseline-counts.tsv beside --baseline), a run without summary rows must
+report no skipped/xfailed/xpassed tests (its failed/error counts already fail the row check); with baseline
+counts, its counts are compared with the baseline's per invocation. Dispatch repeat loops (a "===== selection"
+line in the job) keep every message per id but skip the counts comparison, which is defined against the
+repeat=1 baseline.
+
 Parsing follows evidence/cluster_failures.py of Plan 91 (AG-0): an id ends at the first " - " outside its
 [parameters]; a failed subtest has no summary row, so it is read from its SUBFAILED(...) progress line and keyed
 "<nodeid> SUBFAILED(<params>)"; the last "short test summary info" section before the final result
 line of each of the job's own runs is read, so pytest output that a test prints from an inner run is not counted, and
 a job with several sequential runs (several pytest steps, or a dispatch repeat loop) has every run read (see
-top_level_runs). A summary row's message may wrap onto following lines; they are part of its message. A run with
+top_level_runs). A run opened by a "test session starts" banner closes only at a final result line after its own
+summary (or outside every report section), never at an inner run's result line inside a report section or a
+captured block: a shard killed right after nested inner output is truncated, a bad job. A summary row's message
+may wrap onto following lines; they are part of its message. A run with
 no summary section (a `-q` step with no `-rA`, a `-rP` step) contributes its result-line counts and no rows: a
 failure count there still fails the FAILED/ERROR row check, and a passed count is checked only where a summary
-section exists to hold the rows.
+section exists to hold the rows (otherwise the baseline counts check above holds it).
 """
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import re
 import sys
 from pathlib import Path
@@ -50,9 +70,14 @@ SUBFAILED = re.compile(r"^(\S+::\S+) SUBFAILED(\(.*?\))\s+\[\s*\d+%\]$")
 SUMMARY_START = re.compile(r"^=+ short test summary info =+$")
 ROW = re.compile(r"^(PASSED|FAILED|ERROR|XFAIL|XPASS) (.+)$")
 PASSING = {"PASSED", "XFAIL", "XPASS"}
-DEFAULT_EXPECT = "unit:8,integration:4,darwin native,opt-in,installed wheel"
+DEFAULT_EXPECT = ("unit:8,integration:4,darwin native,opt-in,installed wheel,windows-native-and-installer,"
+                  "fast checks,boundary,release wheel _ Python 3.11,release wheel _ Python 3.12")
 CEILING_HEADER = ("job", "id", "note")
 PASSED_HEADER = ("job", "id")
+COUNTS_HEADER = ("job", "job name", "invocation", "summary", "passed", "failed", "errors", "skipped",
+                 "xfailed", "xpassed", "deselected", "exit", "session")
+EXIT_CODE = re.compile(r"^##\[error\]Process completed with exit code (\d+)\.?$")
+SESSION_FAIL = re.compile(r"^ERROR: the test session leaked .*$")
 
 
 def split_nodeid(rest: str):
@@ -95,26 +120,36 @@ def plain_runs(lines, offset=0):
 
     Captured stdout/stderr/log blocks (the "----- Captured ... -----" headings inside a report entry) are printed
     test output: while one is open, session, section, entry and final lines are inner-run output and are skipped.
-    A "short test summary info" heading inside a captured block is the outer run's own only when no captured, entry
-    or summary heading follows its final result line before the next session header (an inner run's output continues
-    with its captured stderr block or the next outer entry). A final line inside a report section with no later
-    summary heading in this piece ends the run instead: that is a header-less run whose report is a PASSES/FAILURES
-    section with no short summary (pytest -rP), not an inner run."""
+    A "short test
+    summary info" heading inside a captured block is the outer run's own only when no captured, entry or summary
+    heading follows its final result line before the next session header (an inner run's output continues with its
+    captured stderr block or the next outer entry), and the piece continues after that final line; a shard killed
+    right after the inner final line has neither, so the heading stays inner and the open session is truncated. A
+    final line inside a report section with no later summary heading in this piece ends a header-less run instead:
+    that is a header-less run whose report is a PASSES/FAILURES section with no short summary (pytest -rP), not an
+    inner run. A run opened by a session banner never ends at a final line inside a report section or a captured
+    block before its own summary: that final line is an inner run's, and the still-open session is truncated."""
     runs, problems = [], []
-    root = {"start": offset, "summary": None, "section": False, "captured": False}
+    root = {"start": offset, "summary": None, "section": False, "captured": False, "header": False,
+            "entry_in_captured": False}
     stack = []
 
     def close(frame, end):
         """Record a finished run unless it is an inner session's frame; return True when recorded."""
         if "inner" in frame and frame["inner"]:
             return False
-        runs.append((frame["start"], frame["summary"], end))
+        runs.append((frame["start"], frame["summary"], end, frame["header"]))
         return True
 
-    def summary_is_inner(at):
+    def summary_is_inner(at, header=False, entry_seen=False):
         """Whether the summary heading at lines[at] (inside a captured block) belongs to an inner run: a captured,
         entry or summary heading after its final result line, before the next session header, means the block (and
-        that inner run) continues; a session header or the end of the piece means the run ended there."""
+        that inner run) continues; a session header, or any further line of this piece after the final line, means
+        the run ended there; the piece ending right at that final line (a shard killed inside captured output)
+        means the captured block never ended, so the heading is inner -- but only for a banner-opened session with
+        no report entry since the captured block opened: a header-less run's step may legitimately end at its
+        final line (the next step's group line is the bound), and an outer summary after a further entry is the
+        run's own even at the piece end."""
         after_final = False
         for later in lines[at - offset + 1:]:
             if not after_final:
@@ -124,34 +159,41 @@ def plain_runs(lines, offset=0):
                 return False
             elif CAPTURED.match(later) or ENTRY.match(later) or SUMMARY_START.match(later):
                 return True
-        return False
+            elif later.strip():
+                return False
+        return after_final and header and not entry_seen
 
     def finish(end):
         """Close the top frame (or the root) at a final result line, resetting the root when a run was recorded."""
         nonlocal root
         frame = stack.pop() if stack else root
         if close(frame, end):
-            root = {"start": end + 1, "summary": None, "section": False, "captured": False}
+            root = {"start": end + 1, "summary": None, "section": False, "captured": False, "header": False,
+                    "entry_in_captured": False}
 
     for i, line in enumerate(lines, offset):
         top = stack[-1] if stack else root
         if CAPTURED.match(line):
-            top["captured"] = True
+            top["captured"], top["entry_in_captured"] = True, False
             continue
         if top["captured"]:
-            if SUMMARY_START.match(line) and not summary_is_inner(i):
+            if ENTRY.match(line):
+                top["entry_in_captured"] = True
+            elif SUMMARY_START.match(line) and not summary_is_inner(i, top["header"], top["entry_in_captured"]):
                 top["captured"], top["section"], top["summary"] = False, False, i
-            elif FINAL.match(line) and not any(SUMMARY_START.match(later) for later in lines[i - offset + 1:]):
-                finish(i)  # a -rP run with no summary: this final line is its own, not an inner run's
+            elif FINAL.match(line) and not top["header"] and not any(SUMMARY_START.match(later) for later in lines[i - offset + 1:]):
+                finish(i)  # a header-less -rP run with no summary: this final line is its own, not an inner run's
             continue
         if HEADER.match(line):
-            stack.append({"start": i, "summary": None, "section": False, "captured": False,
-                          "inner": top["section"] or bool(stack)})
+            stack.append({"start": i, "summary": None, "section": False, "captured": False, "header": True,
+                          "entry_in_captured": False, "inner": top["section"] or bool(stack)})
         elif SECTION.match(line):
             top["section"] = True
         elif SUMMARY_START.match(line):
             top["section"], top["summary"] = False, i
         elif FINAL.match(line):
+            if top["header"] and top["section"] and top["summary"] is None:
+                continue  # an inner run's final line inside a report section; this session has no own summary yet
             if top["section"] and any(SUMMARY_START.match(later) for later in lines[i - offset + 1:]):
                 continue  # an inner run's final line; the outer run's summary is still ahead
             finish(i)
@@ -185,14 +227,50 @@ def top_level_runs(lines):
     return found, problems + more
 
 
+def normalize_session(message):
+    """A session-failure line with its numbers collapsed: leak counts vary between runs of unchanged code."""
+    return re.sub(r"\d+", "#", message.strip())
+
+
 def parse_job_log(lines):
-    """Return (counts, rows, problems). counts is the (failed, errors, passed) sum of the job's own runs' result
-    lines, or None when it has none. rows is [(status, id, message)] over those runs, including failed subtests."""
+    """Return a job dict's parse: (counts, rows, problems, invocations, has_pytest, repeat, exit_codes).
+
+    counts is the (failed, errors, passed) sum of the job's own runs' result lines, or None when it has none.
+    rows is [(status, id, message)] over those runs, including failed subtests. invocations is one dict per
+    pytest run (index, summary flag, passed/failed/errors/skipped/xfailed/xpassed/deselected counts, the exit
+    code GitHub printed for its step or None, and its normalized session-failure lines). exit_codes holds every
+    "Process completed with exit code N" line in the log. has_pytest says a step ran pytest (a run, a session
+    banner, a "Run ... pytest" step line, or a dispatch selection line); repeat says a dispatch selection line
+    is present."""
     runs, problems = top_level_runs(lines)
+    bounds = sorted({i for i, line in enumerate(lines) if STEP.match(line) or SELECTION.match(line)})
+
+    def piece_of(index):
+        owner = 0
+        for bound in bounds:
+            if bound > index:
+                break
+            owner = bound
+        return owner
+
+    exit_codes = []
+    exits_at = {}
+    for i, line in enumerate(lines):
+        match = EXIT_CODE.match(line)
+        if match:
+            code = int(match.group(1))
+            exit_codes.append(code)
+            exits_at.setdefault(piece_of(i), []).append((i, code))
+    has_pytest = bool(runs) or any(HEADER.match(line) or SUMMARY_START.match(line) or SESSION_FAIL.match(line)
+                                   for line in lines) \
+        or any(STEP.match(line) and "pytest" in line for line in lines) \
+        or any(SELECTION.match(line) for line in lines)
+    repeat = any(SELECTION.match(line) for line in lines)
     if not runs:
-        return None, [], problems
+        return None, [], problems, [], has_pytest, repeat, exit_codes
+    invocations = []
     total, rows = [0, 0, 0], []
-    for begin, summary, end in runs:
+    for index, (begin, summary, end, _header) in enumerate(runs):
         text = FINAL.match(lines[end]).group(1)
 
         def number(word):
@@ -236,7 +314,23 @@ def parse_job_log(lines):
                                 f"{passing[2]} XPASS (truncated or misread summary)")
         total = [x + y for x, y in zip(total, counts)]
         rows += run_rows
-    return tuple(total), rows, problems
+        piece = piece_of(begin)
+        step_exit = None
+        for at, code in exits_at.get(piece, []):
+            if at > end:
+                step_exit = code
+        sessions = []
+        next_begin = runs[index + 1][0] if index + 1 < len(runs) else len(lines)
+        for at in range(begin, min(len(lines), next_begin)):
+            if SESSION_FAIL.match(lines[at]):
+                sessions.append(normalize_session(lines[at]))
+        invocations.append({
+            "index": index, "summary": summary is not None, "passed": counts[2], "failed": counts[0],
+            "errors": counts[1], "skipped": number("skipped"), "xfailed": number("xfailed"),
+            "xpassed": number("xpassed"), "deselected": number("deselected"), "exit": step_exit,
+            "session": sessions,
+        })
+    return tuple(total), rows, problems, invocations, has_pytest, repeat, exit_codes
 
 
 def job_family(name: str):
@@ -270,15 +364,17 @@ def load_jobs(logdirs):
     for path in sorted(p for d in logdirs for p in d.glob("*.txt")):
         name = re.sub(r"^\d+_", "", path.stem)
         family, shard = job_family(name)
-        counts, rows, problems = parse_job_log(read_lines(path))
-        families.setdefault(family, []).append({"name": name, "shard": shard, "counts": counts, "rows": rows,
-                                                "problems": problems})
+        counts, rows, problems, invocations, has_pytest, repeat, exit_codes = parse_job_log(read_lines(path))
+        families.setdefault(family, []).append({"name": name, "family": family, "shard": shard, "counts": counts,
+                                                "rows": rows, "problems": problems, "invocations": invocations,
+                                                "has_pytest": has_pytest, "repeat": repeat,
+                                                "exit_codes": exit_codes})
     return families
 
 
-def check_jobs(families, expect):
-    """Problems for each expected job, as strings."""
-    problems = []
+def check_jobs(families, expect, baseline_counts=None):
+    """Problems for the expected jobs and for every other job in the archive that ran pytest, as strings."""
+    problems, checked = [], set()
     for family, shards in expect.items():
         jobs = families.get(family, [])
         if shards is not None:
@@ -299,18 +395,76 @@ def check_jobs(families, expect):
         elif len(jobs) > 1:
             problems.append(f"{family}: {len(jobs)} logs for one job")
         for job in jobs:
-            problems.extend(check_one(job))
+            checked.add(id(job))
+            problems.extend(check_one(job, True, baseline_counts))
+    for family, jobs in sorted(families.items()):
+        for job in jobs:
+            if id(job) not in checked:
+                problems.extend(check_one(job, False, baseline_counts))
     return problems
 
 
-def check_one(job):
+def invocation_problems(job, baseline_counts):
+    """Per-invocation problems: result-line counts for runs without summary rows, exit codes, session failures."""
+    name, out = job["name"], []
+    base = baseline_counts.get((job["family"], name)) if baseline_counts is not None else None
+    if baseline_counts is not None and not job["repeat"]:
+        bare = [r for r in job["invocations"] if not r["summary"]]
+        base_bare = [b for b in (base or []) if not b["summary"]]
+        if len(bare) != len(base_bare):
+            out.append(f"{name}: {len(bare)} pytest run(s) without summary rows, baseline has {len(base_bare)}")
+        for run, brow in zip(bare, base_bare):
+            worse = [f"{k} {run[k]} > baseline {brow[k]}" for k in ("failed", "errors", "skipped", "xfailed", "xpassed")
+                     if run[k] > brow[k]]
+            if run["passed"] < brow["passed"]:
+                worse.append(f"passed {run['passed']} < baseline {brow['passed']}")
+            if worse:
+                out.append(f"{name}: run {run['index'] + 1} without summary rows: " + ", ".join(worse)
+                           + " (result-line counts vs baseline)")
+    elif not job["repeat"]:
+        for run in job["invocations"]:
+            if not run["summary"]:
+                extra = [f"{k} {run[k]}" for k in ("skipped", "xfailed", "xpassed") if run[k]]
+                if extra:
+                    out.append(f"{name}: run {run['index'] + 1} without summary rows reports " + ", ".join(extra)
+                               + " and no baseline counts were given to compare them with")
+    for run in job["invocations"]:
+        brow = base[run["index"]] if base is not None and not job["repeat"] and run["index"] < len(base) else None
+        if baseline_counts is not None and not job["repeat"]:
+            if set(run["session"]) != set(brow["session"] if brow else []):
+                out.append(f"{name}: run {run['index'] + 1}: session failures {sorted(set(run['session']))} "
+                           f"differ from the baseline {sorted(set(brow['session'] if brow else []))}")
+        elif baseline_counts is not None:
+            known = {s for b in (base or []) for s in b["session"]}
+            fresh = sorted(set(run["session"]) - known)
+            if fresh:
+                out.append(f"{name}: run {run['index'] + 1}: session failures {fresh} are not in the baseline")
+        elif run["session"] and run["failed"] == 0 and run["errors"] == 0:
+            out.append(f"{name}: run {run['index'] + 1}: session failures {sorted(set(run['session']))} "
+                       f"with no failing rows and no baseline counts to match them against")
+        if run["exit"] not in (None, 0) and run["failed"] == 0 and run["errors"] == 0:
+            explained = brow is not None and brow["exit"] not in (None, 0) and brow["failed"] == 0 \
+                and brow["errors"] == 0 and set(run["session"]) == set(brow["session"]) and bool(run["session"])
+            if not explained:
+                out.append(f"{name}: run {run['index'] + 1}: pytest exited {run['exit']} with no failing rows "
+                           f"and no matching baseline session failure ({sorted(set(run['session']))})")
+    return out
+
+
+def check_one(job, expected, baseline_counts=None):
     name, counts = job["name"], job["counts"]
     out = [f"{name}: {p}" for p in job["problems"]]
+    if not job["has_pytest"]:
+        if expected:
+            for code in job["exit_codes"]:
+                if code != 0:
+                    out.append(f"{name}: a step completed with exit code {code}")
+        return out
     if counts is None:
         return out + [f"{name}: no final pytest result line (cancelled, timed out or truncated)"]
     if sum(counts) == 0:
         out.append(f"{name}: zero tests ran")
-    return out
+    return out + invocation_problems(job, baseline_counts)
 
 
 def read_tsv(path: Path, header):
@@ -329,7 +483,7 @@ def read_tsv(path: Path, header):
 
 
 def read_moving(path: Path):
-    """[(group, pattern, message substring)]."""
+    """[(group, job family, exact id, compiled message regex)]. An id pattern holding a glob is rejected."""
     rows = []
     for number, raw in enumerate(path.read_text().splitlines(), 1):
         if not raw.strip() or raw.startswith("#"):
@@ -337,22 +491,65 @@ def read_moving(path: Path):
         cols = raw.split("\t")
         if cols[0] == "group":
             continue
-        if len(cols) < 3 or not all(cols[:3]):
-            raise ValueError(f"{path}:{number}: expected group<TAB>id pattern<TAB>message substring, got {raw!r}")
-        rows.append((cols[0], cols[1], cols[2]))
+        if len(cols) < 4 or not all(cols[:4]):
+            raise ValueError(f"{path}:{number}: expected group<TAB>job family<TAB>exact id<TAB>message regex, got {raw!r}")
+        if any(char in cols[2] for char in "*?"):
+            raise ValueError(f"{path}:{number}: moving-group id must be exact, got a pattern {cols[2]!r}")
+        try:
+            pattern = re.compile(cols[3])
+        except re.error as error:
+            raise ValueError(f"{path}:{number}: bad message regex {cols[3]!r}: {error}") from error
+        rows.append((cols[0], cols[1], cols[2], pattern))
     return rows
 
 
-def moving_verdict(nodeid, message, moving):
-    """None if nodeid is in no moving group; else (group, True) when it fails with that group's message, or
-    (groups, False) when it is a member but the message differs."""
-    members = [(g, sub) for g, pattern, sub in moving if fnmatch.fnmatchcase(nodeid, pattern)]
+def moving_verdict(family, nodeid, messages, moving):
+    """None if (family, nodeid) is in no moving group; else (group, True) when every failing message matches
+    one of that group's regexes, or (groups, False) when it is a member but some message differs."""
+    members = [(group, pattern) for group, fam, exact, pattern in moving if fam == family and exact == nodeid]
     if not members:
         return None
-    for group, sub in members:
-        if sub in message:
+    for group in sorted({g for g, _ in members}):
+        patterns = [p for g, p in members if g == group]
+        if all(any(p.search(message) for p in patterns) for message in messages):
             return group, True
     return ",".join(sorted({g for g, _ in members})), False
+
+
+def read_counts(path: Path):
+    """{(family, job name): [invocation dicts by index]} from a baseline counts TSV."""
+    out = {}
+    for number, raw in enumerate(path.read_text().splitlines(), 1):
+        if not raw.strip() or raw.startswith("#"):
+            continue
+        cols = (raw.split("\t") + [""] * len(COUNTS_HEADER))[:len(COUNTS_HEADER)]
+        if tuple(cols[:len(COUNTS_HEADER)]) == COUNTS_HEADER or cols[0] == "job":
+            continue
+        try:
+            run = {"index": int(cols[2]), "summary": cols[3] == "1", "passed": int(cols[4]), "failed": int(cols[5]),
+                   "errors": int(cols[6]), "skipped": int(cols[7]), "xfailed": int(cols[8]),
+                   "xpassed": int(cols[9]), "deselected": int(cols[10]),
+                   "exit": int(cols[11]) if cols[11] else None,
+                   "session": [s.strip() for s in cols[12].split(";") if s.strip()]}
+        except ValueError as error:
+            raise ValueError(f"{path}:{number}: bad baseline counts row {raw!r}: {error}") from error
+        out.setdefault((cols[0], cols[1]), []).append(run)
+    for runs in out.values():
+        runs.sort(key=lambda r: r["index"])
+    return out
+
+
+def counts_rows(families):
+    """Baseline counts rows for every pytest invocation of every job in the archive."""
+    rows = []
+    for family, jobs in sorted(families.items()):
+        for job in sorted(jobs, key=lambda j: j["name"]):
+            for run in job["invocations"]:
+                rows.append((family, job["name"], str(run["index"]), "1" if run["summary"] else "0",
+                             str(run["passed"]), str(run["failed"]), str(run["errors"]), str(run["skipped"]),
+                             str(run["xfailed"]), str(run["xpassed"]), str(run["deselected"]),
+                             "" if run["exit"] is None else str(run["exit"]), ";".join(run["session"])))
+    return rows
 
 
 def classify(families, expect, ceiling, baseline_passed, moving):
@@ -368,19 +565,19 @@ def classify(families, expect, ceiling, baseline_passed, moving):
                         ran_xfail.add(key)
                 else:
                     ran_failed[key] = status
-                    messages.setdefault(key, message)
+                    messages.setdefault(key, []).append(message)
     ran_passed -= set(ran_failed)  # a teardown error after a pass is a failure
     result = {"new": [], "moving": [], "lost": [], "ratchet": [], "known": 0}
     for key in sorted(ran_failed):
-        verdict = moving_verdict(key[1], messages[key], moving)
+        verdict = moving_verdict(key[0], key[1], messages[key], moving)
         if verdict is not None:
             group, matched = verdict
             (result["moving"] if matched else result["new"]).append(
-                key + ((f"moving group {group}",) if matched else (f"member of moving group {group} failed with another message: {messages[key][:120]!r}",)))
+                key + ((f"moving group {group}",) if matched else (f"member of moving group {group} failed with another message: {messages[key][0][:120]!r}",)))
         elif key in ceiling:
             result["known"] += 1
         else:
-            result["new"].append(key + (messages[key][:120],))
+            result["new"].append(key + (messages[key][0][:120],))
     for key in sorted((ran_xfail - set(ran_failed)) & baseline_passed):
         # It passed on the baseline and is now expected to fail: an xfail marker added to hide a failure.
         result["new"].append(key + ("passed on the baseline, now XFAIL (an xfail marker was added)",))
@@ -404,11 +601,17 @@ def main(argv=None):
     ap.add_argument("--ceiling", required=True, help="ci/agent-ceiling.tsv: job<TAB>id[<TAB>note]")
     ap.add_argument("--baseline", help="ci/agent-baseline-passed.tsv: job<TAB>id of tests that passed on the baseline run")
     ap.add_argument("--base-ceiling", help="the base branch's ceiling; any entry the ceiling has and this lacks fails")
-    ap.add_argument("--moving", help="ci/agent-moving-groups.tsv: group<TAB>id glob<TAB>required message substring")
+    ap.add_argument("--moving", help="ci/agent-moving-groups.tsv: group<TAB>job family<TAB>exact id<TAB>message regex")
+    ap.add_argument("--baseline-counts", metavar="FILE",
+                    help="ci/agent-baseline-counts.tsv: per-invocation result-line counts of the baseline run "
+                         "(default: agent-baseline-counts.tsv beside --baseline, when it exists)")
     ap.add_argument("--expect-jobs", default=DEFAULT_EXPECT,
-                    help=f"families that must be present and sound; NAME:N is N shards (default: {DEFAULT_EXPECT})")
+                    help=f"families that must be present and sound; NAME:N is N shards (default: {DEFAULT_EXPECT}). "
+                         "Every other job in the archive that ran pytest is gated too")
     ap.add_argument("--out", help="directory for report.txt, new.tsv, lost.tsv and RATCHET.tsv")
     ap.add_argument("--write-passed", metavar="FILE", help="write the passed list of these logs (a baseline) and exit")
+    ap.add_argument("--write-counts", metavar="FILE",
+                    help="with --write-passed, also write per-invocation baseline counts to this file")
     a = ap.parse_args(argv)
     logdirs = [Path(d) for d in a.logdir]
     try:
@@ -418,16 +621,25 @@ def main(argv=None):
         families = load_jobs(logdirs)
         expect = parse_expect(a.expect_jobs)
         if a.write_passed:
-            gated = {f: jobs for f, jobs in families.items() if f in expect}  # other jobs run several pytest steps
-            failing = {(f, n) for f, jobs in gated.items() for j in jobs for s, n, _ in j["rows"] if s not in PASSING}
-            passed = sorted({(f, n) for f, jobs in gated.items() for j in jobs for s, n, _ in j["rows"]
+            failing = {(f, n) for f, jobs in families.items() for j in jobs for s, n, _ in j["rows"] if s not in PASSING}
+            passed = sorted({(f, n) for f, jobs in families.items() for j in jobs for s, n, _ in j["rows"]
                              if s == "PASSED" and (f, n) not in failing})
             write_tsv(Path(a.write_passed), PASSED_HEADER, passed)
             print(f"wrote {len(passed)} passed ids to {a.write_passed}")
+            if a.write_counts:
+                rows = counts_rows(families)
+                write_tsv(Path(a.write_counts), COUNTS_HEADER, rows)
+                print(f"wrote {len(rows)} invocation counts to {a.write_counts}")
             return 0
         ceiling_rows = read_tsv(Path(a.ceiling), CEILING_HEADER)
         ceiling = {(r[0], r[1]) for r in ceiling_rows}
         baseline = {(r[0], r[1]) for r in read_tsv(Path(a.baseline), PASSED_HEADER)} if a.baseline else set()
+        counts_path = Path(a.baseline_counts) if a.baseline_counts else None
+        if counts_path is None and a.baseline:
+            sibling = Path(a.baseline).parent / Path(a.baseline).name.replace("passed", "counts")
+            if sibling.name != Path(a.baseline).name and sibling.is_file():
+                counts_path = sibling
+        baseline_counts = read_counts(counts_path) if counts_path else None
         base_ceiling = ({(r[0], r[1]) for r in read_tsv(Path(a.base_ceiling), CEILING_HEADER)}
                         if a.base_ceiling else None)
         moving = read_moving(Path(a.moving)) if a.moving else []
@@ -436,16 +648,19 @@ def main(argv=None):
         return 2
     if not a.baseline:
         print("agent-ceiling-compare: no --baseline given; lost ids are NOT checked", file=sys.stderr)
+    if baseline_counts is None:
+        print("agent-ceiling-compare: no baseline counts given; runs without summary rows must report "
+              "no skipped/xfailed/xpassed tests", file=sys.stderr)
 
     out = []
     out.append("expected jobs: " + ", ".join(f"{f} ({n} shards)" if n else f for f, n in expect.items()))
     for family, jobs in sorted(families.items()):
-        gated = "gated" if family in expect else "not gated"
         for job in sorted(jobs, key=lambda j: j["name"]):
+            gated = "gated" if family in expect or job["has_pytest"] else "not gated"
             c = job["counts"]
             line = "NO RESULT LINE" if c is None else f"{c[0]} failed, {c[1]} errors, {c[2]} passed; {len(job['rows'])} rows"
             out.append(f"  {family} | {job['name']} | {gated} | {line}")
-    problems = check_jobs(families, expect)
+    problems = check_jobs(families, expect, baseline_counts)
     result = classify(families, expect, ceiling, baseline, moving)
     grown = sorted(ceiling - base_ceiling) if base_ceiling is not None else []
 

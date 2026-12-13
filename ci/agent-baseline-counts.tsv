@@ -1,0 +1,23 @@
+# Baseline counts: per-invocation result-line counts of the f7efe996 runs (CI run and Lanes run), one row per pytest invocation of every job that runs pytest. Columns: job family, job name, invocation index in its job, summary (1 when the run printed a short test summary), passed, failed, errors, skipped, xfailed, xpassed, deselected, GitHub exit code (empty when the step succeeded), session failures (normalized leak-guard reports, numbers collapsed). Written by agent_ceiling_compare.py LOGDIR --write-passed ci/agent-baseline-passed.tsv --write-counts FILE. Unit shard 6's baseline session failure is its file-descriptor leak report. A candidate run without summary rows is held to these counts per invocation.
+job	job name	invocation	summary	passed	failed	errors	skipped	xfailed	xpassed	deselected	exit	session
+darwin native	darwin native	0	1	49	13	0	0	0	0	37325	1	
+fast checks	fast checks	0	1	157	0	0	0	0	0	1		
+fast checks	fast checks	1	1	1	0	0	0	0	0	0		
+installed wheel	installed wheel	0	0	3	0	0	0	0	0	56		
+integration	integration shard 1 _ 4	0	1	523	37	0	0	0	0	38344	1	
+integration	integration shard 2 _ 4	0	1	131	124	305	0	0	0	38344	1	
+integration	integration shard 3 _ 4	0	1	328	121	110	1	0	0	38344	1	
+integration	integration shard 4 _ 4	0	1	422	109	26	0	0	0	38347	1	
+opt-in	opt-in	0	1	19	12	0	0	0	0	37357	1	
+unit	unit shard 1 _ 8 (ubuntu-latest)	0	1	5929	36	54	3	0	0	31598	1	
+unit	unit shard 2 _ 8 (ubuntu-latest)	0	1	4918	77	51	19	0	0	32555	1	
+unit	unit shard 3 _ 8 (ubuntu-latest)	0	1	2273	28	0	0	0	0	35319	1	
+unit	unit shard 4 _ 8 (ubuntu-latest)	0	1	2857	27	19	0	0	0	34717	1	
+unit	unit shard 5 _ 8 (ubuntu-latest)	0	1	3408	26	33	0	0	0	34153	1	
+unit	unit shard 6 _ 8 (ubuntu-latest)	0	1	5286	243	7	6	0	0	32111	1	ERROR: the test session leaked # file descriptors (# -> #)
+unit	unit shard 7 _ 8 (ubuntu-latest)	0	1	6693	236	161	19	0	0	30511	1	
+unit	unit shard 8 _ 8 (ubuntu-latest)	0	1	4271	74	1	8	0	0	33266	1	
+windows-native-and-installer	windows-native-and-installer	0	1	15	0	0	0	0	0	0		
+windows-native-and-installer	windows-native-and-installer	1	1	40	0	0	0	0	0	48		
+windows-native-and-installer	windows-native-and-installer	2	1	42	0	0	0	0	0	0		
+windows-native-and-installer	windows-native-and-installer	3	0	21	0	0	0	0	0	0		

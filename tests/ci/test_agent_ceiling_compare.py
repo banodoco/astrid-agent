@@ -195,8 +195,8 @@ def test_ratchet_candidates_are_reported_and_written_but_do_not_fail(files, caps
 
 
 def moving_file(files):
-    return tsv(files["tmp"] / "moving.tsv", ("group", "id pattern", "message substring"),
-               [("flaky", "tests/m.py::*", "listener owner")], comment="# moving\n")
+    return tsv(files["tmp"] / "moving.tsv", ("group", "job family", "id", "message regex"),
+               [("flaky", "opt-in", "tests/m.py::test_member", "listener owner")], comment="# moving\n")
 
 
 def test_a_moving_group_member_with_its_message_is_moving_not_new(files, capsys):
@@ -464,9 +464,15 @@ def test_a_passes_section_run_without_a_summary_is_read(files, capsys):
     assert "truncated or misread summary" in out
 
 
+def counts_file(files, rows):
+    return tsv(files["tmp"] / "counts.tsv", cmp.COUNTS_HEADER, rows)
+
+
 def test_a_run_without_summary_rows_is_counted_by_its_result_line(files, capsys):
-    # The installed-wheel shape: a -q run with no -rA, so no per-test rows. Its result line is read (a failure
-    # count fails closed below); there is no summary section whose rows a passed count could be checked against.
+    # The installed-wheel shape: a -q run with no -rA, so no per-test rows. Its result line is read and held to
+    # the baseline counts: a failure count fails the row check, a new skipped/xfailed count fails either with
+    # baseline counts (more than the baseline) or without them (any at all), and fewer passed than the baseline
+    # fails with baseline counts.
     tsv(files["baseline"], ("job", "id"), [])
     tsv(files["ceiling"], ("job", "id"), [])
 
@@ -476,12 +482,24 @@ def test_a_run_without_summary_rows_is_counted_by_its_result_line(files, capsys)
         (archive / "0_opt-in.txt").write_text(_stamp("... [100%]\n" + final + "\n"))
         return archive
 
-    code, out = run(files, archive_for("ok", "3 passed, 56 deselected in 2.61s"), capsys, "--expect-jobs", "opt-in")
+    code, out = run(files, archive_for("ok", "= 3 passed, 56 deselected in 2.61s ="), capsys, "--expect-jobs", "opt-in")
     assert code == 0, out
     assert "0 failed, 0 errors, 3 passed" in out
-    code, out = run(files, archive_for("bad", "1 failed, 2 passed in 2.61s"), capsys, "--expect-jobs", "opt-in")
+    code, out = run(files, archive_for("bad", "= 1 failed, 2 passed in 2.61s ="), capsys, "--expect-jobs", "opt-in")
     assert code == 1
     assert "truncated or misread summary" in out
+    code, out = run(files, archive_for("skip", "= 2 passed, 1 skipped, 56 deselected in 2.61s ="), capsys,
+                    "--expect-jobs", "opt-in")
+    assert code == 1
+    assert "without summary rows reports skipped 1" in out
+    counts = counts_file(files, [("opt-in", "opt-in", "0", "0", "3", "0", "0", "0", "0", "0", "56", "", "")])
+    code, out = run(files, archive_for("ok2", "= 3 passed, 56 deselected in 2.61s ="), capsys,
+                    "--expect-jobs", "opt-in", "--baseline-counts", str(counts))
+    assert code == 0, out
+    code, out = run(files, archive_for("fewer", "= 2 passed, 57 deselected in 2.61s ="), capsys,
+                    "--expect-jobs", "opt-in", "--baseline-counts", str(counts))
+    assert code == 1
+    assert "passed 2 < baseline 3" in out and "result-line counts vs baseline" in out
 
 
 def test_a_dropped_passed_row_fails_closed(files, capsys):
@@ -544,3 +562,195 @@ def test_injected_xfail_with_consistent_result_lines_fails(files, capsys):
     assert code == 1
     assert "bad jobs: 0" in out
     assert "tests/a.py::test_two | passed on the baseline, now XFAIL (an xfail marker was added)" in out
+
+
+def test_a_pytest_job_outside_the_expect_list_is_gated_too(files, capsys):
+    _two_run_files(files, False)
+    rows = ["PASSED tests/a.py::test_one", "PASSED tests/a.py::test_two", "PASSED tests/b.py::test_three"]
+    archive = _optin_archive(files, "cand", rows, "= 3 passed in 0.10s =")
+    (archive / "1_windows-native-and-installer.txt").write_text(
+        _stamp(_session(["PASSED tests/w.py::test_one"], "")))  # truncated: no final result line
+    code, out = run(files, archive, capsys, "--expect-jobs", "opt-in")
+    assert code == 1
+    assert "no final pytest result line" in out and "windows-native-and-installer" in out
+    (archive / "1_windows-native-and-installer.txt").write_text(
+        _stamp(_session(["PASSED tests/w.py::test_one"], "= 1 passed in 0.10s =")))
+    code, out = run(files, archive, capsys, "--expect-jobs", "opt-in")
+    assert code == 0, out
+
+
+def test_an_expected_non_pytest_job_missing_from_the_archive_fails(files, capsys):
+    _two_run_files(files, False)
+    archive = _optin_archive(files, "cand", ["PASSED tests/a.py::test_one", "PASSED tests/a.py::test_two",
+                                             "PASSED tests/b.py::test_three"], "= 3 passed in 0.10s =")
+    code, out = run(files, archive, capsys, "--expect-jobs", "opt-in,boundary")
+    assert code == 1
+    assert "boundary: absent from the archive" in out
+    (archive / "2_boundary.txt").write_text(_stamp("ok runtime.lock.json (matches producer manifest)\n"))
+    code, out = run(files, archive, capsys, "--expect-jobs", "opt-in,boundary")
+    assert code == 0, out
+
+
+def test_write_passed_includes_every_pytest_job(files, capsys):
+    _two_run_files(files, False)
+    archive = _optin_archive(files, "cand", ["PASSED tests/a.py::test_one", "PASSED tests/a.py::test_two",
+                                             "PASSED tests/b.py::test_three"], "= 3 passed in 0.10s =")
+    (archive / "1_windows-native-and-installer.txt").write_text(
+        _stamp(_session(["PASSED tests/w.py::test_one"], "= 1 passed in 0.10s =")))
+    (archive / "2_fast checks.txt").write_text(_stamp(_session(["PASSED tests/f.py::test_one"], "= 1 passed in 0.10s =")))
+    (archive / "3_boundary.txt").write_text(_stamp("ok\n"))
+    target = files["tmp"] / "passed.tsv"
+    assert cmp.main([str(archive), "--ceiling", str(files["ceiling"]), "--expect-jobs", "opt-in",
+                     "--write-passed", str(target)]) == 0
+    rows = target.read_text().splitlines()
+    assert "windows-native-and-installer\ttests/w.py::test_one" in rows
+    assert "fast checks\ttests/f.py::test_one" in rows and "opt-in\ttests/a.py::test_one" in rows
+
+
+def test_a_readiness_id_failing_with_model_unavailable_is_a_new_failure(files, capsys):
+    # The whole readiness-under-load group is dropped: its members all passed at f7efe996, so a readiness
+    # failure carrying only "unavailable" in its message is new, never moving.
+    _two_run_files(files, False)
+    moving = tsv(files["tmp"] / "moving.tsv", ("group", "job family", "id", "message regex"),
+                 [("shared-redo-archive", "integration",
+                   "tests/editing_conformance/test_historical_shared_redo_authority.py::test_shared_redo_rechecks_source_archive_at_acceptance",
+                   "history_unavailable")], comment="# moving\n")
+    ready = "tests/core/generation/test_readiness_missing_models.py::test_defaults_is_ready_once_the_files_are_listed"
+    rows = ["PASSED tests/a.py::test_one", "PASSED tests/a.py::test_two", "PASSED tests/b.py::test_three",
+            f"FAILED {ready} - AssertionError: model unavailable"]
+    archive = _optin_archive(files, "cand", rows, "= 1 failed, 3 passed in 0.10s =")
+    code, out = run(files, archive, capsys, "--expect-jobs", "opt-in", "--moving", str(moving))
+    assert code == 1
+    assert f"FAIL opt-in | {ready} | AssertionError: model unavailable" in out
+
+
+def test_a_moving_group_requires_the_named_family(files, capsys):
+    failed = {**BASE_FAILED}
+    failed["unit shard 1 _ 2 (ubuntu-latest)"] = BASE_FAILED["unit shard 1 _ 2 (ubuntu-latest)"] + [
+        ("tests/m.py::test_member", "AdapterError: not the listener owner")]
+    code, out = run(files, write_archive(files["tmp"] / "cand", failed=failed), capsys,
+                    "--moving", str(moving_file(files)))
+    assert code == 1
+    assert "member of moving group" not in out
+    assert "FAIL unit | tests/m.py::test_member | AdapterError: not the listener owner" in out
+
+
+def test_a_shard_killed_right_after_an_inner_result_line_is_a_bad_job(files, capsys):
+    # The unit shard 7 shape at f7efe996: tests/test_focused_proof.py's inner run prints inside a failure's
+    # Captured stdout block; the log ends right after the inner final line. The outer session never closed.
+    _two_run_files(files, False)
+    archive = files["tmp"] / "cand"
+    archive.mkdir()
+    log = ("============================= test session starts ==============================\n"
+           "tests/x.py::test_progress PASSED\n"
+           "=================================== FAILURES ===================================\n"
+           "____ test_outer ____\n"
+           "E AssertionError\n"
+           "----------------------------- Captured stdout call -----------------------------\n"
+           "Running tests/test_example.py\n"
+           "==================================== PASSES ====================================\n"
+           "=========================== short test summary info ============================\n"
+           "PASSED tests/test_example.py::test_plain\n"
+           "1 passed, 3 deselected in 0.01s\n")
+    (archive / "0_opt-in.txt").write_text(_stamp(log))
+    code, out = run(files, archive, capsys, "--expect-jobs", "opt-in")
+    assert code == 1
+    assert "truncated" in out or "no final pytest result line" in out, out
+
+
+def _leak_archive(files, name, leak_line, exit_code):
+    rows = ["PASSED tests/a.py::test_one", "PASSED tests/a.py::test_two", "PASSED tests/b.py::test_three"]
+    log = ("============================= test session starts ==============================\n"
+           "tests/x.py::test_progress PASSED\n")
+    if leak_line:
+        log += leak_line + "\n"
+    log += ("=========================== short test summary info ============================\n"
+            + "".join(r + "\n" for r in rows) + "= 3 passed in 0.10s =\n")
+    if exit_code:
+        log += f"##[error]Process completed with exit code {exit_code}.\n"
+    archive = files["tmp"] / name
+    archive.mkdir()
+    (archive / "0_opt-in.txt").write_text(_stamp(log))
+    return archive
+
+
+def test_a_nonzero_pytest_exit_with_no_failing_rows_is_a_bad_job(files, capsys):
+    _two_run_files(files, False)
+    code, out = run(files, _leak_archive(files, "cand", "", 1), capsys, "--expect-jobs", "opt-in")
+    assert code == 1
+    assert "pytest exited 1 with no failing rows" in out
+    leak = "ERROR: the test session leaked 85 file descriptors (12 -> 97)"
+    code, out = run(files, _leak_archive(files, "cand2", leak, 0), capsys, "--expect-jobs", "opt-in")
+    assert code == 1
+    assert "session failures" in out and "with no failing rows" in out
+
+
+def test_a_session_failure_matching_the_baseline_counts_is_not_a_bad_job(files, capsys):
+    # Unit shard 6 at f7efe996 has 243 failing rows and this leak; here the same leak is the baseline's own
+    # session failure, so a non-zero exit with no failing rows is explained by it and by nothing else.
+    _two_run_files(files, False)
+    leak = "ERROR: the test session leaked 85 file descriptors (12 -> 97)"
+    normalized = "ERROR: the test session leaked # file descriptors (# -> #)"
+    counts = counts_file(files, [("opt-in", "opt-in", "0", "1", "3", "0", "0", "0", "0", "0", "0", "1", normalized)])
+    code, out = run(files, _leak_archive(files, "ok", leak, 1), capsys, "--expect-jobs", "opt-in",
+                    "--baseline-counts", str(counts))
+    assert code == 0, out
+    other = "ERROR: the test session leaked non-daemon threads: Thread-1"
+    code, out = run(files, _leak_archive(files, "bad", other, 1), capsys, "--expect-jobs", "opt-in",
+                    "--baseline-counts", str(counts))
+    assert code == 1
+    assert "session failures" in out and "pytest exited 1 with no failing rows" in out
+
+
+def test_the_committed_baseline_counts_name_the_unit_shard_6_leak(files):
+    path = ROOT / "ci" / "agent-baseline-counts.tsv"
+    rows = [r.split("\t") for r in path.read_text().splitlines()
+            if r and not r.startswith("#") and not r.startswith("job\t")]
+    shard6 = [r for r in rows if r[0] == "unit" and "shard 6" in r[1]]
+    assert shard6 and any("the test session leaked" in r[12] for r in shard6), shard6
+
+
+def test_a_repeat_member_is_moving_only_if_every_iteration_matches(files, capsys):
+    _two_run_files(files, False)
+
+    def repeat_archive(name, second_message):
+        archive = files["tmp"] / name
+        archive.mkdir()
+        rows1 = ["PASSED tests/a.py::test_one", "PASSED tests/a.py::test_two",
+                 "FAILED tests/m.py::test_member - AdapterError: not the listener owner",
+                 "PASSED tests/b.py::test_three"]
+        rows2 = ["PASSED tests/a.py::test_one", "PASSED tests/a.py::test_two",
+                 f"FAILED tests/m.py::test_member - {second_message}", "PASSED tests/b.py::test_three"]
+        log = ("##[group]Run set +e\n"
+               "===== selection 1 of 2: tests='tests/a.py' =====\n"
+               + _session(rows1, "= 1 failed, 3 passed in 0.10s =")
+               + "===== selection 2 of 2: tests='tests/a.py' =====\n"
+               + _session(rows2, "= 1 failed, 3 passed in 0.10s ="))
+        (archive / "0_opt-in.txt").write_text(_stamp(log))
+        return archive
+
+    code, out = run(files, repeat_archive("mixed", "KeyError: something else"), capsys,
+                    "--expect-jobs", "opt-in", "--moving", str(moving_file(files)))
+    assert code == 1
+    assert "member of moving group flaky failed with another message" in out
+    code, out = run(files, repeat_archive("same", "AdapterError: not the listener owner"), capsys,
+                    "--expect-jobs", "opt-in", "--moving", str(moving_file(files)))
+    assert code == 0, out
+    assert "moving opt-in | tests/m.py::test_member | moving group flaky" in out
+
+
+def test_dispatch_blocks_reject_options_and_fail_when_nothing_is_selected():
+    for name in ("ci.yml", "lanes.yml"):
+        text = (ROOT / ".github" / "workflows" / name).read_text()
+        assert text.count('case "$tok" in') == 2, name
+        assert "accepts only test node ids or paths" in text, name
+        assert "is not a failure" not in text, name
+        assert text.count("rc=5") == 2, name
+
+
+def test_counted_jobs_emit_summary_rows():
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    lanes = (ROOT / ".github" / "workflows" / "lanes.yml").read_text()
+    assert "-rP" not in ci
+    assert ci.count("python -m pytest -q -rA tests/test_installer_windows_tasks.py") == 1
+    assert '"$RUNNER_TEMP/installed-venv/bin/pytest" -q -rA -m installed' in lanes

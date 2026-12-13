@@ -280,6 +280,13 @@ jobs:
             ''|*[!0-9]*|0) echo "::error::repeat must be a positive integer, got '$repeat'"; exit 2 ;;
           esac
           if [ "$repeat" -gt 100 ]; then echo "::error::repeat is at most 100, got $repeat"; exit 2; fi
+          set -f
+          for tok in $INPUT_TESTS; do
+            case "$tok" in
+              -*) echo "::error::tests input accepts only test node ids or paths, got option '$tok'" >&2; exit 2 ;;
+            esac
+          done
+          set +f
           status=0
           i=1
           while [ "$i" -le "$repeat" ]; do
@@ -289,8 +296,8 @@ jobs:
             rc=$?
             set +f
             if [ "$rc" -eq 5 ] && [ -n "$INPUT_TESTS" ]; then
-              echo "No tests were selected in this job from '${INPUT_TESTS}' under its marker expression and shard. Nothing ran here; this is not a failure."
-              rc=0
+              echo "::error::No tests were selected in this job from '${INPUT_TESTS}' under its marker expression and shard."
+              rc=5
             fi
             if [ "$rc" -ne 0 ] && [ "$status" -eq 0 ]; then status=$rc; fi
             i=$((i + 1))
@@ -421,6 +428,13 @@ jobs:
             ''|*[!0-9]*|0) echo "::error::repeat must be a positive integer, got '$repeat'"; exit 2 ;;
           esac
           if [ "$repeat" -gt 100 ]; then echo "::error::repeat is at most 100, got $repeat"; exit 2; fi
+          set -f
+          for tok in $INPUT_TESTS; do
+            case "$tok" in
+              -*) echo "::error::tests input accepts only test node ids or paths, got option '$tok'" >&2; exit 2 ;;
+            esac
+          done
+          set +f
           status=0
           i=1
           while [ "$i" -le "$repeat" ]; do
@@ -430,8 +444,8 @@ jobs:
             rc=$?
             set +f
             if [ "$rc" -eq 5 ] && [ -n "$INPUT_TESTS" ]; then
-              echo "No tests were selected in this job from '${INPUT_TESTS}' under its marker expression and shard. Nothing ran here; this is not a failure."
-              rc=0
+              echo "::error::No tests were selected in this job from '${INPUT_TESTS}' under its marker expression and shard."
+              rc=5
             fi
             if [ "$rc" -ne 0 ] && [ "$status" -eq 0 ]; then status=$rc; fi
             i=$((i + 1))
@@ -582,7 +596,7 @@ jobs:
         id: selector
         run: >-
           set -o pipefail; set +e;
-          "$RUNNER_TEMP/installed-venv/bin/pytest" -q -m installed --import-mode=importlib
+          "$RUNNER_TEMP/installed-venv/bin/pytest" -q -rA -m installed --import-mode=importlib
           --junitxml="$ASTRID_INSTALLED_RECEIPT_DIR/selector.junit.xml"
           tests/packs/h3_av/test_character_swap_cpu_boundary.py 2>&1 |
           tee "$ASTRID_INSTALLED_RECEIPT_DIR/selector.log";
