@@ -106,9 +106,10 @@ def test_every_layer_and_same_size_manifest_edits_are_observed(corpus, tmp_path,
     kwargs = {"project_root": tmp_path, "extra_pack_roots": (str(tmp_path / "extra"),)}
     with discovery.pack_discovery_scope():
         rows = discovery.discover_pack_metadata(**kwargs)
-        assert [(row.id, row.source_kind) for row in rows
-                if row.id in {"bundled", "local", "extra", "external"}] == [
-            ("bundled", "source"), ("local", "local"), ("extra", "extra"), ("external", "env")]
+        # Runtime hivemind pack is admitted first (discovery.py:736-747, edaa8e7c1).
+        assert [(row.id, row.source_kind) for row in rows] == [
+            ("hivemind", "source"), ("bundled", "source"), ("local", "local"),
+            ("extra", "extra"), ("external", "env")]
         for manifest in manifests:
             original = manifest.stat()
             manifest.write_text(manifest.read_text().replace('"Before"', '"After!"'))
@@ -194,10 +195,8 @@ def test_literal_project_root_does_not_alias_expanded_home(corpus, tmp_path, mon
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     _pack(tmp_path / "~/project/astrid/packs", "local")
     with discovery.pack_discovery_scope():
-        assert [row.id for row in discovery.discover_pack_metadata(project_root="~/project")
-                if row.id == "local"] == ["local"]
-        assert [row.id for row in discovery.discover_pack_metadata(project_root=Path.home() / "project")
-                if row.id == "local"] == []
+        assert [row.id for row in discovery.discover_pack_metadata(project_root="~/project")] == ["hivemind", "local"]
+        assert [row.id for row in discovery.discover_pack_metadata(project_root=Path.home() / "project")] == ["hivemind"]
 
 
 def test_changes_during_admission_do_not_publish_a_snapshot(corpus, tmp_path, monkeypatch):
