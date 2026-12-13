@@ -230,7 +230,7 @@ def run_machine_job_in_scope(host, record, task_data, policy, target_context, in
         try:
             with journal._transaction(job.attempt) as db:
                 row = journal._row(db, job.attempt)
-        except Exception:
+        except Exception:  # noqa: BLE001 - an unreadable or missing row means no sibling publication
             return None
         if row["destination"] is None or row["destination"] == canonical_json_digest(str(output_root)):
             return None
