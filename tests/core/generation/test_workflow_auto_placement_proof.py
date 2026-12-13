@@ -14,17 +14,39 @@ from scripts.gen_capability_index import _in_repo_packs_only
 @pytest.fixture(scope="module")
 def catalog_snapshot():
     with _in_repo_packs_only():
-        return (ModelRegistry.load_default(), listing.catalog_rows(), listing.discover(),
-                entries.contributed_entries())
+        registry = ModelRegistry.load_default()
+        captured = {}
+        real_ready, real_actions = entries.ready_entries, entries.action_entries
+
+        def capture_ready():
+            captured["ready"] = real_ready()
+            return captured["ready"]
+
+        def capture_actions(*args, **kwargs):
+            captured["actions"] = real_actions(*args, **kwargs)
+            return captured["actions"]
+
+        entries.ready_entries, entries.action_entries = capture_ready, capture_actions
+        try:
+            rows = listing.catalog_rows()
+        finally:
+            entries.ready_entries, entries.action_entries = real_ready, real_actions
+        shared_discovery = entries._EntryDiscovery(load_registry=lambda: registry)
+        shared_discovery.ready_candidates()
+        return (registry, rows, listing.discover(), entries.contributed_entries(),
+                captured["ready"], captured["actions"], shared_discovery)
 
 
 @pytest.fixture(autouse=True)
 def isolated_catalog(monkeypatch, catalog_snapshot):
-    registry, rows, discovery, contributed = catalog_snapshot
+    registry, rows, discovery, contributed, ready, actions, shared_discovery = catalog_snapshot
     monkeypatch.setattr(ModelRegistry, "load_default", classmethod(lambda cls, **_kwargs: registry))
     monkeypatch.setattr(listing, "catalog_rows", lambda: rows)
     monkeypatch.setattr(listing, "discover", lambda: discovery)
     monkeypatch.setattr(entries, "user_entries", lambda: contributed)
+    monkeypatch.setattr(entries, "ready_entries", lambda: ready)
+    monkeypatch.setattr(entries, "action_entries", lambda *args, **kwargs: actions)
+    monkeypatch.setattr(entries, "_EntryDiscovery", lambda *args, **kwargs: shared_discovery)
 
 
 # Measured 115 seconds when run alone.

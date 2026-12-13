@@ -8,8 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from astrid.core.generation import asset_gaps, cli, defaults, listing, settings
+from astrid.core.generation import asset_gaps, cli, defaults, entries, listing, settings
 from astrid.core.generation.backends.comfy_target import ComfyTarget, ComfyTargetClient
+from astrid.core.model_catalog.registry import ModelRegistry
 from astrid.packs.vibecomfy import local
 from tests.core.generation.backends.test_comfy_model_resolution import target_info
 
@@ -76,6 +77,56 @@ def server(monkeypatch, tmp_path, generation_settings_store):
     yield fake
     fake.shutdown()
     fake.server_close()
+
+
+@pytest.fixture(scope="module")
+def catalog_snapshot():
+    """The unchanging pack and catalog state, discovered once for the module.
+
+    Readiness verdicts are not frozen: ``generation_rows`` still runs live
+    against each test's fake server.
+    """
+    from astrid.core.extensions.registry import ExtensionRegistry
+
+    registry = ModelRegistry.load_default()
+    captured = {}
+    real = {name: getattr(entries, name) for name in ("user_entries", "ready_entries", "action_entries")}
+
+    def capturing(name):
+        def wrapper(*args, **kwargs):
+            captured[name] = real[name](*args, **kwargs)
+            return captured[name]
+        return wrapper
+
+    real_load_default = ModelRegistry.load_default
+    for name in real:
+        setattr(entries, name, capturing(name))
+    ModelRegistry.load_default = classmethod(lambda cls, **_kwargs: registry)
+    try:
+        rows = listing.catalog_rows()
+        for name, value in captured.items():
+            setattr(entries, name, lambda *args, _value=value, **kwargs: _value)
+        extension_registry = ExtensionRegistry().load()
+        candidates = defaults.pack_candidates(extension_registry)
+        known = defaults.known_entries(extension_registry, candidates=candidates)
+    finally:
+        for name, fn in real.items():
+            setattr(entries, name, fn)
+        ModelRegistry.load_default = real_load_default
+    return (registry, rows, captured["user_entries"], captured["ready_entries"],
+            captured["action_entries"], candidates, known)
+
+
+@pytest.fixture(autouse=True)
+def frozen_catalog(monkeypatch, catalog_snapshot):
+    registry, rows, user, ready, actions, candidates, known = catalog_snapshot
+    monkeypatch.setattr(ModelRegistry, "load_default", classmethod(lambda cls, **_kwargs: registry))
+    monkeypatch.setattr(listing, "catalog_rows", lambda: list(rows))
+    monkeypatch.setattr(entries, "user_entries", lambda: list(user))
+    monkeypatch.setattr(entries, "ready_entries", lambda: list(ready))
+    monkeypatch.setattr(entries, "action_entries", lambda *args, **kwargs: list(actions))
+    monkeypatch.setattr(defaults, "pack_candidates", lambda registry=None, *args, **kwargs: list(candidates))
+    monkeypatch.setattr(defaults, "known_entries", lambda registry=None, *args, **kwargs: known)
 
 
 def _slot():
