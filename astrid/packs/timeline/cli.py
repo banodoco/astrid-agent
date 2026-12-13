@@ -1446,7 +1446,7 @@ def _cmd_elements(parsed: argparse.Namespace) -> int:
     if not opened.ok or not isinstance(opened.data,Mapping):return print_result(opened,as_json=parsed.json)
     data=opened.data
     try:
-        authoring=timeline_element_authoring(parsed.realm or configured_realm(),str(data['project_id']),str(data['timeline_id']),data['bundle'],client=parsed.client)
+        authoring=timeline_element_authoring(parsed.realm or configured_realm(client=parsed.client),str(data['project_id']),str(data['timeline_id']),data['bundle'],client=parsed.client)
         return print_result(DomainResult.success(authoring),as_json=parsed.json)
     except (ValueError,OSError) as exc:
         from astrid.sdk.contracts import ErrorObject

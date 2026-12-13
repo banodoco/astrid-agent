@@ -569,7 +569,7 @@ def _configure_edit(subparser: argparse.ArgumentParser) -> None:
 def _configure_elements(subparser: argparse.ArgumentParser) -> None:
     _add_project_arg(subparser)
     subparser.add_argument('ref',help='Exact target timeline ID or slug.')
-    subparser.add_argument('--realm',help='Canonical realm; defaults to configured launcher discovery.')
+    subparser.add_argument('--realm',help='Canonical realm; defaults to the connected Runtime realm.')
     _add_json_flag(subparser)
     subparser.set_defaults(handler=_cmd_elements)
 
