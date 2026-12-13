@@ -305,16 +305,34 @@ _RGBA_LAYOUTS = frozenset({(637, 360), (642, 358), (641, 361), (640, 358)})
 def _marked_source(path: Path, size: tuple[int, int]) -> Path:
     """A tv BT.709 white clip with a blue top-left and a red bottom-right 8x8 mark.
 
-    ``mpeg4`` keeps an odd size; libx264 and the lavfi source round it.
+    ``mpeg4`` keeps an odd size; libx264 and the lavfi source round it.  An
+    even size, which is every case that takes the YUV spine, is encoded with
+    libx264 like ``_SOURCES``: that recipe has carried the BT.709 tags into
+    the probe on every FFmpeg the tests have run on, which an ``mpeg4``
+    stream has not.  ``-crf 0`` is lossless, so the marks stay sharp.
     """
     width, height = size
-    return _small_video(
-        path,
+    lavfi = (
         f"color=white:s={width}x{height}:r=10:d=1,format=rgb24,"
         "drawbox=x=0:y=0:w=8:h=8:color=blue:t=fill,"
-        "drawbox=x=iw-8:y=ih-8:w=8:h=8:color=red:t=fill",
-        "-c:v", "mpeg4", "-q:v", "1", "-pix_fmt", "yuv420p", *_BT709, "-color_range", "tv",
+        "drawbox=x=iw-8:y=ih-8:w=8:h=8:color=red:t=fill"
     )
+    tags = ("-pix_fmt", "yuv420p", *_BT709, "-color_range", "tv")
+    if width % 2 == 0 and height % 2 == 0:
+        return _small_video(path, lavfi, "-c:v", "libx264", "-crf", "0", *tags)
+    return _small_video(path, lavfi, "-c:v", "mpeg4", "-q:v", "1", *tags)
+
+
+_COLOUR_FIELDS = ("codec_name", "pix_fmt", "color_space", "color_range", "color_primaries", "color_transfer")
+
+
+def _ffprobe_colour(path: Path) -> dict[str, str | None]:
+    """The colour fields ffprobe reports for a source's picture stream.
+
+    It goes into assertion messages, so a gate that rejects a source shows why.
+    """
+    video = support._picture_stream(ffprobe_metadata_strict(path))
+    return {field: video.get(field) for field in _COLOUR_FIELDS}
 
 
 def _render_marked(workspace: Path, size: tuple[int, int]) -> dict:
@@ -338,7 +356,7 @@ def _render_marked(workspace: Path, size: tuple[int, int]) -> dict:
     subprocess.run([*argv[:-1], str(workspace / "outputs" / "out.mp4")], check=True, capture_output=True)
     frames = list(_decode_rgb(workspace / "outputs" / "out.mp4", *CANVAS))
     assert len(frames) == 20
-    return {"report": report, "graph": argv[argv.index("-filter_complex") + 1], "frame": frames[0]}
+    return {"report": report, "graph": argv[argv.index("-filter_complex") + 1], "frame": frames[0], "source": source}
 
 
 def _assert_whole_picture(frame: np.ndarray, size: tuple[int, int]) -> None:
@@ -374,7 +392,7 @@ def test_an_odd_scaled_size_or_centring_offset_keeps_the_rgba_spine_and_the_whol
     workspace = tmp_path / "film"
     workspace.mkdir()
     rendered = _render_marked(workspace, size)
-    assert rendered["report"]["features"]["yuv_spine"] is False
+    assert rendered["report"]["features"]["yuv_spine"] is False, (rendered["report"], _ffprobe_colour(rendered["source"]))
     assert rendered["graph"].startswith(
         f"color=c=black:s={CANVAS[0]}x{CANVAS[1]}:r=10:d=2.000000,format=rgba[layer0]"
     )
@@ -383,13 +401,23 @@ def test_an_odd_scaled_size_or_centring_offset_keeps_the_rgba_spine_and_the_whol
     _assert_whole_picture(rendered["frame"], size)
 
 
+def test_an_even_size_marked_source_declares_the_film_colour_tags(tmp_path) -> None:
+    """The YUV-spine cases depend on the source's tags; a tool that drops them fails here first."""
+    for size in sorted(set(_LAYOUTS) - _RGBA_LAYOUTS):
+        colour = _ffprobe_colour(_marked_source(tmp_path / f"marked-{size[0]}x{size[1]}.mp4", size))
+        declared = {field: colour[field] for field in _COLOUR_FIELDS[2:]}
+        assert colour["pix_fmt"] == "yuv420p" and declared == {
+            "color_space": "bt709", "color_range": "tv", "color_primaries": "bt709", "color_transfer": "bt709",
+        }, (size, colour)
+
+
 @pytest.mark.parametrize("size", sorted(set(_LAYOUTS) - _RGBA_LAYOUTS))
 def test_an_even_scaled_size_at_an_even_offset_takes_the_yuv_spine(tmp_path, size) -> None:
     """The exclusion is only for odd sizes and offsets: these still blend in YUV."""
     workspace = tmp_path / "film"
     workspace.mkdir()
     rendered = _render_marked(workspace, size)
-    assert rendered["report"]["features"]["yuv_spine"] is True, rendered["report"]
+    assert rendered["report"]["features"]["yuv_spine"] is True, (rendered["report"], _ffprobe_colour(rendered["source"]))
     assert rendered["graph"].startswith(
         f"color=c=black:s={CANVAS[0]}x{CANVAS[1]}:r=10:d=2.000000,format=yuva420p,{command._COLOUR_FRAMES}[layer0]"
     )
