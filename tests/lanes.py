@@ -135,6 +135,7 @@ LANES: dict[str, Lane] = {
     "darwin_native": Lane("platform", "needs native macOS APIs", lambda: sys.platform == "darwin", (DARWIN,), default_off=True),
     "ffmpeg": Lane("dependency", "needs ffmpeg and ffprobe on PATH", has_media_tools, (UBUNTU,), provision="ffmpeg"),
     "node": Lane("dependency", "needs Node on PATH", lambda: bool(shutil.which("node")), (UBUNTU,), provision="setup-node"),
+    "ripgrep": Lane("dependency", "needs ripgrep on PATH", lambda: bool(shutil.which("rg")), (UBUNTU,), provision="ripgrep"),
     "font": Lane("dependency", "needs a system TTF font (DejaVu Sans on Linux, Arial on macOS)", has_font, (UBUNTU,), provision="fonts-dejavu-core"),
     "chrome": Lane(
         "dependency", "needs the provisioned Remotion headless Chromium (npx remotion browser ensure)", has_chrome,

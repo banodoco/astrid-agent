@@ -209,7 +209,9 @@ def test_import_preserves_created_parent_mirrors(runtime_create_case, connected,
     path.write_bytes(encode(prepared()))
     result = import_prepared_scene('project-slug', 'timeline-slug', path, at=29.625, client=client)
     body, response = next(iter(generated.accepted.values()))
-    assert [cmd['op'] for cmd in json.loads(body)['commands']] == ['clip.add']
+    commands = json.loads(body)['commands']
+    assert [cmd['op'] for cmd in commands] == ['clip.add']
+    assert commands[0]['created'] == [f"parent/clip:{result['clip_id']}"]
     updated = response['data']['canonical_document']['parent_revision']['payload']
     assert updated['clips'] == updated['config']['clips']
     assert [row['id'] for row in updated['clips']] == (['existing'] if with_media else []) + [result['clip_id']]

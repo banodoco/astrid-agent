@@ -4,6 +4,8 @@ from __future__ import annotations
 import copy
 import io
 import json
+import os
+import re
 import subprocess
 import time
 import wave
@@ -11,12 +13,16 @@ from pathlib import Path
 
 import pytest
 
-from tests.helpers.runtime import runtime_checkout, vendored_runtime_commit
+from tests.helpers.runtime import assert_runtime_origin, runtime_checkout, vendored_runtime_commit
 
 RUNTIME_CHECKOUT = str(runtime_checkout())
-# Use the Runtime revision shipped by this Agent's authenticated lock.
-# Keep the independent checkout-HEAD assertion in editing_case below.
-RUNTIME_COMMIT = vendored_runtime_commit()
+# Stock proof uses the authenticated lock. The hosted source-binding workflow
+# may name an explicit expected peer; never derive it from the actual checkout.
+# Keep both independent HEAD and import-origin assertions in editing_case.
+STOCK_RUNTIME_COMMIT = vendored_runtime_commit()
+RUNTIME_COMMIT = os.environ.get("ASTRID_TEST_RUNTIME_COMMIT", STOCK_RUNTIME_COMMIT)
+if not re.fullmatch(r"[0-9a-f]{40}", RUNTIME_COMMIT):
+    raise ValueError("ASTRID_TEST_RUNTIME_COMMIT must be an exact Runtime commit")
 
 
 @pytest.fixture
@@ -30,7 +36,7 @@ def editing_case(tmp_path, monkeypatch, real_runtime):
     assert actual == RUNTIME_COMMIT
     from runtime_protocol import timeline_commit_store
 
-    assert Path(timeline_commit_store.__file__).resolve() == runtime / "runtime_protocol/timeline_commit_store.py"
+    assert_runtime_origin(timeline_commit_store.__file__, runtime, RUNTIME_COMMIT)
 
     daemon = real_runtime(authoring_profile="astrid")
     project = daemon.service.create_project({"slug": "e14-acceptance", "name": "E14 acceptance"})["id"]
