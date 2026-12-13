@@ -324,92 +324,337 @@ def test_adapter_minimum_reference_counts():
         assert str(exc.value), row["source_ref"]
 
 
-def test_continuation_reference_limits_and_one_past():
-    from astrid.packs.h3_av.shared.prepare import PreparationError, _admit_conditioning
-
-    row = LIMITS["place"]["limits"]["continuation_references"]
-    for modality in ("image", "video", "audio"):
-        limit = row["value"][modality]
-        def request_with(count):
-            request = _request()
-            request["continuation"] = True
-            request["media"] = [{"asset": f"ref-{n}", "role": "reference", "modality": modality} for n in range(count)]
-            return normalize_request(request)
-        assert len(_admit_conditioning(request_with(limit), [])) == limit, row["source_ref"]
-        with pytest.raises(PreparationError, match="continuation references") as exc:
-            _admit_conditioning(request_with(limit + 1), [])
-        assert str(exc.value), row["source_ref"]
+def _assert_retired_switch_refused(raw):
+    """The public route refuses the retired continuation switch for both values before admission."""
+    for flag in (True, False):
+        with pytest.raises(H3RequestError) as exc:
+            normalize_request({**raw, "continuation": flag})
+        assert str(exc.value) == "request contains unsupported field(s): continuation"
 
 
-@pytest.mark.parametrize("modality", ["image", "video", "audio"])
-def test_cc8_join_reference_only_legacy_one_past_by_modality(modality):
-    from astrid.packs.h3_av.shared.prepare import PreparationError, _admit_conditioning
-
-    limit = LIMITS["place"]["limits"]["continuation_references"]["value"][modality]
-    raw = _request()
-    raw["continuation"] = True
-    raw["media"] = [{"asset": f"ref-{index}", "role": "reference", "modality": modality}
-                    for index in range(limit + 1)]
-    with pytest.raises(PreparationError, match="continuation references"):
-        _admit_conditioning(normalize_request(raw), [])
+def _has_warning(prepared, limit, message):
+    return any(row["limit"] == limit and message in row["message"] for row in prepared["warnings"])
 
 
-@pytest.mark.parametrize("flag", [None, True])
-@pytest.mark.parametrize("modality", ["image", "video", "audio"])
-def test_cc8_join_native_prefix_keeps_reference_capacity(tmp_path, flag, modality):
-    """Real native prefixes keep capacity above each captured-route limit."""
+def _write_reference(path, modality, index=0, seconds=2):
+    """Real typed media: a still, an ffv1 clip with a pcm soundtrack, or a 48 kHz pcm clip."""
     import subprocess
     import wave
 
     from PIL import Image
+
+    if modality == "image":
+        Image.new("RGB", (64, 32), (32 + index * 20, 64, 128)).save(path)
+    elif modality == "video":
+        frames = int(seconds * 24)
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=64x32:r=24",
+                        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-frames:v", str(frames),
+                        "-t", f"{frames / 24:.6f}", "-c:v", "ffv1", "-c:a", "pcm_s16le", str(path)],
+                       check=True, capture_output=True)
+    else:
+        with wave.open(str(path), "wb") as audio:
+            audio.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+            audio.writeframes(b"\0\0" * int(seconds * 48000))
+
+
+_SUFFIX = {"image": "png", "video": "mkv", "audio": "wav"}
+
+
+def _typed_reference(tmp_path, modality, name, index=0, seconds=2, span=2, audio=False):
+    """One declared reference bound to its own real file; span=None leaves the clip untrimmed."""
+    path = tmp_path / f"{name}.{_SUFFIX[modality]}"
+    _write_reference(path, modality, index, seconds)
+    item = {"id": name, "asset": name, "role": "reference", "modality": modality}
+    if modality != "image" and span is not None:
+        item["range"] = [0, span]
+    if modality == "video":
+        item["audio"] = audio
+    return item, str(path)
+
+
+def _reference_only_request(media):
+    return {"version": 2, "prompt": "Use every declared reference.", "duration": 6, "media": media}
+
+
+def _prefix_extension_request(media):
+    """A public frame-zero prefix from 0 to 39/24, extended to 63/24; no retired switch."""
+    prefix = {"id": "prefix", "asset": "prefix", "role": "timeline", "modality": "video",
+              "at": {"frame": 0}, "range": [0, "39/24"]}
+    return {"version": 2, "prompt": "Continue with every declared reference.", "duration": "63/24",
+            "output": {"size": [64, 32]}, "media": [prefix, *media]}
+
+
+def _prefix_files(tmp_path):
+    """The prefix source is a real ffv1 file with its own pcm soundtrack."""
+    _write_reference(tmp_path / "prefix.mkv", "video")
+    return {"prefix": str(tmp_path / "prefix.mkv")}
+
+
+def _compiled_api(prepared, out_dir):
     from vibecomfy.cli_loader import load_workflow_any
 
     from astrid.packs.h3_av.shared.compile import compile_preparation
-    from astrid.packs.h3_av.shared.prepare import prepare_request
 
-    source = tmp_path / "prefix.mkv"
-    subprocess.run([
-        "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=64x32:r=24",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-frames:v", "48",
-        "-t", "2", "-c:v", "ffv1", "-c:a", "pcm_s16le", str(source),
-    ], check=True, capture_output=True)
-    count = LIMITS["place"]["limits"]["continuation_references"]["value"][modality] + 1
-    files = {"prefix": str(source)}
-    media = [{"id": "prefix", "asset": "prefix", "role": "timeline", "modality": "video",
-              "at": {"frame": 0}, "range": [0, "39/24"]}]
-    for index in range(count):
-        name = f"ref-{index}"
-        reference = {"id": name, "asset": name, "role": "reference", "modality": modality}
-        if modality == "image":
-            path = tmp_path / f"{name}.png"
-            Image.new("RGB", (64, 32), (32 + index * 64, 64, 128)).save(path)
-        elif modality == "video":
-            path = source
-            reference.update(range=[0, 2], audio=False)
-        else:
-            path = tmp_path / f"{name}.wav"
-            with wave.open(str(path), "wb") as audio:
-                audio.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
-                audio.writeframes(b"\0\0" * 96000)
-        files[name] = str(path)
-        media.append(reference)
-    raw = {"version": 2, "prompt": "Continue with every declared reference.",
-           "duration": "63/24", "output": {"size": [64, 32]}, "media": media}
-    if flag is not None:
-        raw["continuation"] = flag
-    prepared = prepare_request(normalize_request(raw), asset_map=files)
-    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    compiled = compile_preparation(prepared, out_dir=out_dir)
     api = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile(
         "api", run_inputs=compiled["workflow_inputs"])
+    return compiled, api
+
+
+def _assert_slots_bind_declared_order(api, compiled, modality, names):
+    """Slot i of the target node loads the i-th declared reference, in declaration order."""
+    plural = {"image": "images", "video": "videos", "audio": "audios"}[modality]
+    kind = {"image": "reference", "video": "video_reference", "audio": "audio_reference"}[modality]
+    for index, name in enumerate(names):
+        node, output = api["target"]["inputs"][f"ref_{plural}.ref_{modality}_{index}"]
+        assert output == 0
+        bound = compiled["workflow_inputs"][f"{kind}_{index}"]
+        assert bound in api[node]["inputs"].values() or [f"{kind}_{index}", 0] in api[node]["inputs"].values()
+        assert bound.endswith(f"-{name}.{_SUFFIX[modality]}")
+
+
+@pytest.mark.parametrize("modality", ["image", "video", "audio"])
+def test_public_reference_only_limit_and_one_past_by_modality(tmp_path, modality):
+    """Replaces test_cc8_join_reference_only_legacy_one_past_by_modality; the limit is the builder slot count."""
+    from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request
+
+    limit = LIMITS["reference"]["limits"]["builder_slots"]["value"][modality]
+    files, media = {}, []
+    for index in range(limit + 1):
+        item, path = _typed_reference(tmp_path, modality, f"ref-{index}", index)
+        files[item["asset"]] = path
+        media.append(item)
+    prepared = prepare_request(normalize_request(_reference_only_request(media[:limit])), asset_map=files)
+    rows = prepared["conditioning_measurements"]
+    plural = {"image": "images", "video": "videos", "audio": "audios"}[modality]
+    label = {"image": "Picture", "video": "Video", "audio": "Audio"}[modality]
+    assert [row["slot"] for row in rows] == [f"ref_{plural}.ref_{modality}_{index}" for index in range(limit)]
+    assert [row["tag"] for row in rows] == [f"<{label} {index + 1}>" for index in range(limit)]
+    with pytest.raises(PreparationError,
+                       match=rf"builder slots .*{modality} has {limit + 1} references \(limit {limit}\)"):
+        prepare_request(normalize_request(_reference_only_request(media)), asset_map=files, out_dir=tmp_path / "refused")
+    assert not list((tmp_path / "refused").rglob("workflow.py"))
+    _assert_retired_switch_refused(_reference_only_request(media))
+
+
+def test_public_reference_only_combined_limit_and_one_past(tmp_path):
+    """Replaces test_continuation_reference_limits_and_one_past: 12 conditioning files admitted, 13 refused."""
+    from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request
+
+    limits = LIMITS["reference"]["limits"]
+    file_limit = limits["conditioning_files"]["value"]
+    files, groups = {}, []
+    for modality, count in (("image", limits["builder_slots"]["value"]["image"]),
+                            ("audio", limits["builder_slots"]["value"]["audio"]), ("video", 1)):
+        group = []
+        for index in range(count):
+            item, path = _typed_reference(tmp_path, modality, f"{modality}-{index}", index)
+            files[item["asset"]] = path
+            group.append(item)
+        groups.append(group)
+    images, audios, videos = groups
+    combined = images + audios
+    assert len(combined) == file_limit
+    prepared = prepare_request(normalize_request(_reference_only_request(combined)), asset_map=files)
+    assert len(prepared["conditioning_measurements"]) == file_limit
+    assert _has_warning(prepared, "conditioning_files", "at the 12-file limit")
+    with pytest.raises(PreparationError, match=f"conditioning files {file_limit}"):
+        prepare_request(normalize_request(_reference_only_request(combined + videos)), asset_map=files,
+                        out_dir=tmp_path / "refused")
+    assert not list((tmp_path / "refused").rglob("workflow.py"))
+    _assert_retired_switch_refused(_reference_only_request(combined))
+
+
+@pytest.mark.parametrize("modality", ["image", "video", "audio"])
+def test_public_prefix_extension_keeps_reference_capacity(tmp_path, modality):
+    """Real native prefixes keep capacity at the builder limit, one modality at a time.
+
+    Replaces the ``True`` arm of test_cc8_join_native_prefix_keeps_reference_capacity and keeps the valid
+    assertions of its ``None`` arm; the count now comes from the builder slots, not the retired 2/0/0 row.
+    """
+    from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request
+
+    files = _prefix_files(tmp_path)
+    count = LIMITS["reference"]["limits"]["builder_slots"]["value"][modality]
+    media = []
+    for index in range(count + 1):
+        item, path = _typed_reference(tmp_path, modality, f"ref-{index}", index)
+        files[item["asset"]] = path
+        media.append(item)
+    raw = _prefix_extension_request(media[:count])
+    prepared = prepare_request(normalize_request(raw), asset_map=files)
+    compiled, api = _compiled_api(prepared, tmp_path / "compiled")
     assert [row["modality"] for row in prepared["conditioning_measurements"]] == [modality] * count
     plural = {"image": "images", "video": "videos", "audio": "audios"}[modality]
     slots = {key: value for key, value in api["target"]["inputs"].items()
              if key.startswith(f"ref_{plural}.ref_{modality}_")}
     assert set(slots) == {f"ref_{plural}.ref_{modality}_{index}" for index in range(count)}
     assert len({tuple(value) for value in slots.values()}) == count
+    _assert_slots_bind_declared_order(api, compiled, modality, [f"ref-{index}" for index in range(count)])
     assert api["prefix_context"]["inputs"]["insert_frame"] == 0
     assert api["prefix_context"]["inputs"]["latent"] == ["target", 1]
     assert compiled["continuation_timing"]["expected_graph_output_frames"] == 63
+    assert "continuation" not in prepared["job"]
+    assert compiled["contribution_snapshot_digest"] == prepared["job"]["contribution_snapshot"]["digest"]
+    with pytest.raises(PreparationError,
+                       match=rf"builder slots .*{modality} has {count + 1} references \(limit {count}\)"):
+        prepare_request(normalize_request(_prefix_extension_request(media)), asset_map=files,
+                        out_dir=tmp_path / "refused")
+    assert not list((tmp_path / "refused").rglob("workflow.py"))
+    _assert_retired_switch_refused(raw)
+
+
+def test_public_prefix_extension_combined_limit_and_one_past(tmp_path):
+    """A prefix extension admits 12 conditioning references with a warning and refuses a 13th before build."""
+    from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request
+
+    limits = LIMITS["reference"]["limits"]
+    file_limit = limits["conditioning_files"]["value"]
+    files = _prefix_files(tmp_path)
+    images, audios, videos = [], [], []
+    for modality, count, group in (("image", limits["builder_slots"]["value"]["image"], images),
+                                    ("audio", limits["builder_slots"]["value"]["audio"], audios), ("video", 1, videos)):
+        for index in range(count):
+            item, path = _typed_reference(tmp_path, modality, f"{modality}-{index}", index)
+            files[item["asset"]] = path
+            group.append(item)
+    combined = images + audios
+    assert len(combined) == file_limit
+    prepared = prepare_request(normalize_request(_prefix_extension_request(combined)), asset_map=files)
+    assert len(prepared["conditioning_measurements"]) == file_limit
+    assert _has_warning(prepared, "conditioning_files", "at the 12-file limit")
+    compiled, api = _compiled_api(prepared, tmp_path / "compiled")
+    assert compiled["capabilities"]["reference_modality_counts"] == {"image": len(images), "video": 0, "audio": len(audios)}
+    _assert_slots_bind_declared_order(api, compiled, "image", [item["id"] for item in images])
+    _assert_slots_bind_declared_order(api, compiled, "audio", [item["id"] for item in audios])
+    assert compiled["continuation_timing"]["expected_graph_output_frames"] == 63
+    with pytest.raises(PreparationError, match=f"conditioning files {file_limit}"):
+        prepare_request(normalize_request(_prefix_extension_request(combined + videos)), asset_map=files,
+                        out_dir=tmp_path / "refused")
+    assert not list((tmp_path / "refused").rglob("workflow.py"))
+    _assert_retired_switch_refused(_prefix_extension_request(combined))
+
+
+@pytest.mark.parametrize("modality", ["video", "audio"])
+def test_public_prefix_extension_clip_endpoints_and_one_past(tmp_path, modality):
+    """Reference clips of 2 s and 15 s are admitted; one frame or one sample beyond either end is refused."""
+    from fractions import Fraction
+
+    from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request
+
+    row = LIMITS["reference"]["limits"]["clip_seconds"]
+    unit = Fraction(1, 24) if modality == "video" else Fraction(1, 48000)
+    files = _prefix_files(tmp_path)
+    accepted = None
+    for index, (span, admitted) in enumerate(((Fraction(row["value"][0]), True), (Fraction(row["value"][0]) - unit, False),
+                                              (Fraction(row["value"][1]), True), (Fraction(row["value"][1]) + unit, False))):
+        item, path = _typed_reference(tmp_path, modality, f"clip-{index}", index,
+                                      seconds=Fraction(row["value"][1]) + 2 * unit, span=span, audio=False)
+        files[item["asset"]] = path
+        raw = _prefix_extension_request([item])
+        if admitted:
+            prepared = prepare_request(normalize_request(raw), asset_map=files)
+            assert len(prepared["conditioning_measurements"]) == 1
+            assert _has_warning(prepared, "clip_seconds", f"selects {float(span):.3f}s near the clip duration limit")
+            accepted = raw
+        else:
+            with pytest.raises(PreparationError, match="conditioning clip") as exc:
+                prepare_request(normalize_request(raw), asset_map=files)
+            assert str(exc.value), row["source_ref"]
+    assert accepted is not None
+    _assert_retired_switch_refused(accepted)
+
+
+@pytest.mark.parametrize("modality", ["video", "audio"])
+def test_public_prefix_extension_modality_total_limit(tmp_path, modality):
+    """Each modality selects at most 15 s in total: exactly 15 s is admitted, one frame or sample more is refused."""
+    from fractions import Fraction
+
+    from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request
+
+    row = LIMITS["reference"]["limits"]["modality_seconds"]
+    total = Fraction(str(row["value"]))
+    unit = Fraction(1, 24) if modality == "video" else Fraction(1, 48000)
+    files = _prefix_files(tmp_path)
+    item, path = _typed_reference(tmp_path, modality, "first", 0, seconds=total, span=Fraction(7), audio=False)
+    files[item["asset"]] = path
+    first = item
+    accepted = None
+    cases = ((total - 7, total - 7, True), (total - 7 + unit, None, False),
+             (None, total - 7, True), (None, total - 7 + 2 * unit, False))
+    for index, (span, length, admitted) in enumerate(cases):
+        item, path = _typed_reference(tmp_path, modality, f"second-{index}", index + 1, seconds=length or total,
+                                      span=span, audio=False)
+        files[item["asset"]] = path
+        raw = _prefix_extension_request([first, item])
+        if admitted:
+            prepared = prepare_request(normalize_request(raw), asset_map=files)
+            assert len(prepared["conditioning_measurements"]) == 2
+            # An untrimmed clip (span None) is counted at its measured duration and gains one frame
+            # or sample of tolerance; the untrimmed arms pin that a two-unit excess is past it.
+            assert _has_warning(prepared, "modality_seconds", f"{modality} selects 15.000s near the modality duration limit")
+            accepted = raw
+        else:
+            with pytest.raises(PreparationError, match=f"per modality total 15 seconds: {modality}") as exc:
+                prepare_request(normalize_request(raw), asset_map=files)
+            assert str(exc.value), row["source_ref"]
+    assert accepted is not None
+    _assert_retired_switch_refused(accepted)
+
+
+def test_public_prefix_extension_soundtracks_share_the_audio_total(tmp_path):
+    """Video soundtracks and standalone audio share one 15 s audio total.
+
+    The timeline prefix carries its own 2 s soundtrack, which preparation leaves out of that total.
+    """
+    from fractions import Fraction
+
+    from astrid.packs.h3_av.shared.compose import _duration, _streams
+    from astrid.packs.h3_av.shared.prepare import PreparationError, _probe_conditioning, prepare_request
+
+    unit = Fraction(1, 48000)
+    files = _prefix_files(tmp_path)
+    # The prefix source really carries a 2 s soundtrack of its own.
+    prefix_audio = _streams(_probe_conditioning(tmp_path / "prefix.mkv"), "audio")
+    prefix_probe = _probe_conditioning(tmp_path / "prefix.mkv")
+    prefix_audio = _streams(prefix_probe, "audio")
+    assert len(prefix_audio) == 1 and _duration(prefix_probe, prefix_audio[0]) == 2
+    soundtracks = []
+    for index in range(3):
+        item, path = _typed_reference(tmp_path, "video", f"clip-{index}", index, seconds=6, span=5, audio=True)
+        files[item["asset"]] = path
+        soundtracks.append(item)
+    item, path = _typed_reference(tmp_path, "audio", "voice", seconds=6, span=5)
+    files[item["asset"]] = path
+    voice = item
+
+    def prepare(media):
+        return prepare_request(normalize_request(_prefix_extension_request(media)), asset_map=files)
+
+    near = "audio selects 15.000s near the modality duration limit"
+    # Three 5 s soundtracks fill the audio total. The prefix source carries a 2 s soundtrack of its
+    # own; admission counts only role "reference" media, so counting it would make 17 s and refuse this request.
+    prepared = prepare(soundtracks)
+    rows = prepared["conditioning_measurements"]
+    assert [row["audio_tag"] for row in rows] == ["<Audio 1>", "<Audio 2>", "<Audio 3>"]
+    assert [row["audio_duration_seconds"] for row in rows] == [5.0, 5.0, 5.0]
+    assert _has_warning(prepared, "modality_seconds", near)
+    compiled, api = _compiled_api(prepared, tmp_path / "compiled")
+    assert compiled["capabilities"]["effective_audio_tags"] == ["<Audio 1>", "<Audio 2>", "<Audio 3>"]
+    assert api["target"]["inputs"]["ref_video_audios.ref_video_audio_2"] == ["video_reference_2", 2]
+
+    # A standalone clip that is valid on its own is refused one sample past only because the
+    # soundtracks share the audio total with it.
+    assert len(prepare([voice])["conditioning_measurements"]) == 1
+    prepared = prepare(soundtracks[:2] + [voice])
+    assert [row.get("audio_tag", row["tag"]) for row in prepared["conditioning_measurements"]] == [
+        "<Audio 1>", "<Audio 2>", "<Audio 3>"]
+    assert _has_warning(prepared, "modality_seconds", near)
+    item, path = _typed_reference(tmp_path, "audio", "voice-long", 1, seconds=6, span=5 + unit)
+    files[item["asset"]] = path
+    with pytest.raises(PreparationError, match="per modality total 15 seconds: audio"):
+        prepare(soundtracks[:2] + [item])
+    _assert_retired_switch_refused(_prefix_extension_request(soundtracks[:2] + [voice]))
     assert "continuation" not in prepared["job"]
     assert compiled["contribution_snapshot_digest"] == prepared["job"]["contribution_snapshot"]["digest"]
 
