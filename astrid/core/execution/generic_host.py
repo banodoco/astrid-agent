@@ -7297,11 +7297,18 @@ class GenericPackHost:
                                   cancelled, cancel_signal, task_id, attempt_id, fence, terminal):
         """Run the already selected driver inside the host's discovery scope."""
         from .machine_host import run_machine_job_in_scope
+        from .machine_run import MachineRunCancelled
 
-        return run_machine_job_in_scope(
-            self, record, task_data, policy, target_context, inputs, root=root, output_root=output_root,
-            cancelled=cancelled, cancel_signal=cancel_signal, task_id=task_id,
-            attempt_id=attempt_id, fence=fence, terminal=terminal)
+        try:
+            return run_machine_job_in_scope(
+                self, record, task_data, policy, target_context, inputs, root=root, output_root=output_root,
+                cancelled=cancelled, cancel_signal=cancel_signal, task_id=task_id,
+                attempt_id=attempt_id, fence=fence, terminal=terminal)
+        except MachineRunCancelled as exc:
+            # The machine stopped its remote job on the host's cancellation
+            # callback. Settle as the host's cancellation, never as a failure;
+            # a stop the provider did not confirm remains a MachineRunError.
+            raise HostCancelled(str(exc)) from exc
 
     def _observe_machines(self, now: float) -> None:
         """Throttle each retained owner independently, across all serving slots."""
