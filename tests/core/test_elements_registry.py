@@ -395,6 +395,88 @@ class ElementRegistryTest(unittest.TestCase):
                         store.pop(element, None)
                     clear_default_registry_cache()
 
+    def test_default_registry_ignores_writes_inside_excluded_dirs(self) -> None:
+        """Writes inside generated/vendored trees cause no rediscovery (#1497)."""
+        from unittest import mock
+
+        from astrid.core.element import registry as registry_module
+        from astrid.core.element.registry import clear_default_registry_cache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            packs = Path(tmp) / "packs"
+            write_pack_element(packs / "demo", "effects", "excluded-probe", pack_id="demo", label="Before")
+            finalize_v3_pack(packs / "demo", [("effects", "excluded-probe")])
+            pack_root = packs / "demo"
+            real_discover = registry_module.discover_packs
+            with mock.patch.dict("os.environ", {"ASTRID_PACKS_PATH": str(packs)}):
+                clear_default_registry_cache()
+                try:
+                    with mock.patch.object(registry_module, "discover_packs", wraps=real_discover) as discover:
+                        first = registry_module.load_default_registry()
+                        self.assertEqual(first.get("effects", "excluded-probe").metadata["label"], "Before")
+                        discovery_count = discover.call_count
+                        self.assertGreater(discovery_count, 0)
+                        # An unchanged root keeps serving the cached registry.
+                        registry_module.load_default_registry()
+                        self.assertEqual(discover.call_count, discovery_count)
+                        for excluded in (".venv", "venv", ".cache", ".pytest_cache", ".astrid"):
+                            junk_dir = pack_root / excluded
+                            junk_dir.mkdir(parents=True, exist_ok=True)
+                            (junk_dir / "junk.txt").write_text("junk\n", encoding="utf-8")
+                            registry_module.load_default_registry()
+                            self.assertEqual(
+                                discover.call_count, discovery_count,
+                                f"write inside {excluded}/ triggered rediscovery",
+                            )
+                finally:
+                    clear_default_registry_cache()
+
+    def test_schema_cache_invalidates_when_declared_asset_is_removed(self) -> None:
+        """A removed declared asset stops the cached schema from validating (#1497)."""
+        from unittest import mock
+
+        from astrid.core.element.registry import clear_default_registry_cache
+        from astrid.sdk import timeline_address
+
+        with tempfile.TemporaryDirectory() as tmp:
+            packs = Path(tmp) / "packs"
+            element = "asset-schema-probe"
+            element_root = write_pack_element(
+                packs / "demo", "effects", element, pack_id="demo", label="Probe")
+            (element_root / "assets").mkdir(parents=True, exist_ok=True)
+            (element_root / "assets" / "probe.txt").write_text("probe\n", encoding="utf-8")
+            (element_root / "element.yaml").write_text(
+                json.dumps({
+                    "id": element, "kind": "effect", "pack_id": "demo",
+                    "metadata": {"label": "Probe"},
+                    "schema": {"type": "object", "properties": {"old": {"type": "boolean"}}},
+                    "defaults": {},
+                    "assets": {"probe": "assets/probe.txt"},
+                }), encoding="utf-8")
+            finalize_v3_pack(packs / "demo", [("effects", element)])
+            asset = packs / "demo" / "rendering" / "elements" / "effects" / element / "assets" / "probe.txt"
+            for store in (timeline_address._SCHEMAS, timeline_address._SCHEMA_BINDINGS,
+                          timeline_address._SCHEMA_PROVIDER_HINTS):
+                store.pop(element, None)
+            with mock.patch.dict("os.environ", {"ASTRID_PACKS_PATH": str(packs)}):
+                clear_default_registry_cache()
+                try:
+                    schema = timeline_address.element_schema(element)
+                    self.assertEqual(schema["properties"], {"old": {"type": "boolean"}})
+                    asset.unlink()
+                    with self.assertRaises(timeline_address.ElementManifestInvalid):
+                        timeline_address.element_schema(element)
+                    asset.write_text("probe\n", encoding="utf-8")
+                    stamp = asset.stat()
+                    os.utime(asset, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
+                    restored = timeline_address.element_schema(element)
+                    self.assertEqual(restored["properties"], {"old": {"type": "boolean"}})
+                finally:
+                    for store in (timeline_address._SCHEMAS, timeline_address._SCHEMA_BINDINGS,
+                                  timeline_address._SCHEMA_PROVIDER_HINTS):
+                        store.pop(element, None)
+                    clear_default_registry_cache()
+
     def test_element_schema_retries_after_element_is_installed_in_same_process(self) -> None:
         from unittest import mock
 

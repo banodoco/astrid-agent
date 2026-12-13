@@ -26,6 +26,8 @@ from astrid.core.pack.alias_resolver import (
     create_shared_alias_resolver,
 )
 from astrid.core.pack.discovery import discover_pack_metadata
+from astrid.core.pack.gitignore import _ALWAYS_SKIP
+from astrid.core.pack.install import _OMIT
 from astrid.core.pack.walkers import iter_element_manifest_paths
 from astrid.core.registry import CapabilityRegistry
 
@@ -246,8 +248,12 @@ def _pack_roots(project_root, extra_pack_roots):
 
 
 # Generated/vendored trees the loader never reads; pruning them bounds the
-# fingerprint walk (#1497).
-_FINGERPRINT_EXCLUDED_DIRS = frozenset(("__pycache__", ".git", "node_modules"))
+# fingerprint walk (#1497). Reuse the install omit list and the gitignore
+# hard-coded skips so a linked source pack's .venv/.cache/etc. neither cost
+# a stat per file nor trigger rediscovery on write.
+_FINGERPRINT_EXCLUDED_DIRS = frozenset(
+    {entry.rstrip("/") for entry in _ALWAYS_SKIP if entry.endswith("/")} | set(_OMIT)
+)
 
 
 def _root_state(roots):

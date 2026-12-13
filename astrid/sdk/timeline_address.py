@@ -278,7 +278,7 @@ def _nothing(tl: Any, raw: str) -> str:
 
 _SCHEMA_LOCK = Lock()
 _SCHEMAS: dict[str, Any] = {}
-_SCHEMA_BINDINGS: dict[str, tuple[str, Path, Path, tuple[int, int, int, int], tuple[int, int, int, int], Path, tuple[int, int, int, int] | None]] = {}
+_SCHEMA_BINDINGS: dict[str, tuple[str, Path, Path, tuple[int, int, int, int], tuple[int, int, int, int], Path, tuple[int, int, int, int] | None, tuple[tuple[Path, tuple[int, int, int, int] | None], ...]]] = {}
 # Installed-packs stamp for entries resolved through a clip-type alias, keyed by the alias name.
 # An exact element installed later must shadow the cached alias, so these entries are only
 # current while the stamp is unchanged; exact entries need no stamp and keep the fast path.
@@ -306,14 +306,14 @@ def _file_identity(path: Path) -> tuple[int, int, int, int] | None:
 
 
 def _schema_binding(definition: Any, manifest: Path) -> tuple[
-    str, Path, Path, tuple[int, int, int, int], tuple[int, int, int, int], Path, tuple[int, int, int, int] | None
+    str, Path, Path, tuple[int, int, int, int], tuple[int, int, int, int], Path, tuple[int, int, int, int] | None, tuple[tuple[Path, tuple[int, int, int, int] | None], ...]
 ] | None:
     """Pack id, element root and pack/element manifest identities for a resolved schema.
 
     The executable file identity (component, or the Python entry for a
-    ``python`` adapter) joins the binding so removing a nested file in an
-    installed pack invalidates the cached schema instead of validating
-    against a stale definition (#1497).
+    ``python`` adapter) and every declared asset file's identity join the
+    binding so removing a nested file in an installed pack invalidates the
+    cached schema instead of validating against a stale definition (#1497).
     """
     element_root = Path(definition.root).resolve()
     pack_root = next((parent for parent in element_root.parents if (parent / "pack.yaml").is_file()), None)
@@ -330,21 +330,32 @@ def _schema_binding(definition: Any, manifest: Path) -> tuple[
         executable = (pack_root / entry).resolve()
     else:
         executable = element_root / "component.tsx"
+    asset_identities: list[tuple[Path, tuple[int, int, int, int] | None]] = []
+    for asset in getattr(definition, "assets", ()) or ():
+        raw_path = asset.get("path") if isinstance(asset, dict) else getattr(asset, "path", None)
+        if raw_path is None:
+            continue
+        asset_path = Path(raw_path)
+        resolved_asset = asset_path if asset_path.is_absolute() else element_root / asset_path
+        asset_identities.append((resolved_asset, _file_identity(resolved_asset)))
+    asset_identities.sort(key=lambda item: str(item[0]))
     return (pack_id, element_root, pack_manifest, pack_identity, element_identity,
-            executable, _file_identity(executable))
+            executable, _file_identity(executable), tuple(asset_identities))
 
 
 def _cached_schema_is_current(binding: tuple) -> bool:
-    if len(binding) != 7:
+    if len(binding) != 8:
         return False
-    _, element_root, pack_manifest, pack_identity, element_identity, executable, executable_identity = binding
+    (_, element_root, pack_manifest, pack_identity, element_identity, executable,
+     executable_identity, asset_identities) = binding
     from astrid.core.element.schema import ELEMENT_MANIFEST_NAMES
 
     manifest = next((element_root / name for name in ELEMENT_MANIFEST_NAMES
                      if (element_root / name).is_file()), element_root / "element.yaml")
     return (_file_identity(pack_manifest) == pack_identity
             and _file_identity(manifest) == element_identity
-            and _file_identity(executable) == executable_identity)
+            and _file_identity(executable) == executable_identity
+            and all(_file_identity(path) == identity for path, identity in asset_identities))
 
 
 def _installed_packs_fingerprint() -> Any:
