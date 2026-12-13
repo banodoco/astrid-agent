@@ -57,6 +57,7 @@ DARWIN = "darwin-native"
 INTEGRATION = "lanes-integration"  # .github/workflows/lanes.yml
 OPT_IN = "lanes-opt-in"  # .github/workflows/lanes.yml
 INSTALLED = "lanes-installed"  # .github/workflows/lanes.yml
+RELEASE_PYTHON_REAL = "release-python-real"
 
 
 def has_media_tools() -> bool:
@@ -86,6 +87,10 @@ def has_chrome() -> bool:
 
 def has_remotion() -> bool:
     return bool(shutil.which("node")) and (REPO / "remotion" / "node_modules").is_dir() and has_media_tools()
+
+
+def has_release_python_real() -> bool:
+    return os.environ.get("ASTRID_RELEASE_PYTHON_REAL") == "1"
 
 
 def has_installed_astrid() -> bool:
@@ -161,6 +166,11 @@ LANES: dict[str, Lane] = {
     "codex_cli": Lane(
         "dependency", "needs the macOS Codex CLI on PATH (npm install -g @openai/codex)", has_codex,
         (DARWIN,), default_off=True, provision="@openai/codex",
+    ),
+    "release_python_real": Lane(
+        "dependency",
+        "needs ASTRID_RELEASE_PYTHON_REAL=1: a system python3 with pip that is not 3.12.10, and the network to fetch the recipe's pinned uv and its managed CPython 3.12.10",
+        has_release_python_real, (RELEASE_PYTHON_REAL,), default_off=True, provision="ASTRID_RELEASE_PYTHON_REAL",
     ),
     "workstation": Lane("manual", "needs files only the owner's workstation holds (untracked runner scripts, local run output, saved acceptance artifacts, approved readiness profiles); no CI job", _never, default_off=True),
     "app_checkout": Lane("manual", "needs a banodoco/astrid-app checkout with npm ci done (ASTRID_APP_CHECKOUT), unpinned until the owner picks a commit; no CI job", _never, default_off=True),

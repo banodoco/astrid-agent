@@ -488,14 +488,7 @@ def test_refused_bootstrap_fails_closed(tmp_path, tools, monkeypatch, case):
 
 # ---- real recipe bootstrap and real managed CPython 3.12.10 identity ----------
 
-def _real_enabled():
-    flag = os.environ.get('ASTRID_RELEASE_PYTHON_REAL')
-    if flag is not None:
-        return flag == '1'
-    return any((REAL_OWNED / 'home/.local/share/uv/python').glob('cpython-3.12.10-linux-x86_64-*'))
-
-
-@pytest.mark.skipif(not _real_enabled(), reason='owned managed CPython 3.12.10 install not prepared (set ASTRID_RELEASE_PYTHON_REAL=1)')
+@pytest.mark.release_python_real
 def test_real_recipe_bootstrap_reaches_managed_cpython_3_12_10(tmp_path):
     """Real system python3+pip, real pinned uv 0.11.32 and real managed CPython.
 

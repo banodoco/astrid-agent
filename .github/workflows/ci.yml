@@ -684,6 +684,84 @@ jobs:
       - name: All vendored Runtime artifacts match the pinned producer
         run: python scripts/vendor_lock.py check runtime.lock.json --producer runtime-producer
 
+  # Real release-Python bootstrap (lane release_python_real, tests/lanes.py): the release loader runs the real recipe's
+  # commands with the runner's system python3 + pip, installs the recipe-pinned uv from PyPI and lets it fetch the managed
+  # CPython 3.12.10. It runs on every push to a release/<N>/main, on workflow_dispatch, and on a pull request only when
+  # the pull request changes one of the paths below (decided by release-python-real-paths).
+  release-python-real-paths:
+    name: release python real paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.paths.outputs.run }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Decide whether the real bootstrap runs
+        id: paths
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          watched='^(astrid/core/generation/(engine_release|_engine_release_entry|_engine_python_bootstrap)\.py|astrid/packs/runpod/recipe\.linux-cu130\.json|tests/core/generation/test_release_python\.py|tests/lanes\.py|\.github/workflows/ci\.yml)$'
+          case "$EVENT" in
+            workflow_dispatch) run=true ;;
+            push) case "$REF" in refs/heads/release/*/main) run=true ;; *) run=false ;; esac ;;
+            pull_request)
+              # The pull_request checkout is the merge commit: its first parent is the base, so this lists the PR's changes.
+              changed="$(git diff --name-only HEAD^1 HEAD)"
+              printf '%s\n' "$changed"
+              if printf '%s\n' "$changed" | grep -Eq "$watched"; then run=true; else run=false; fi ;;
+            *) run=false ;;
+          esac
+          echo "release_python_real runs: $run ($EVENT $REF)"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+  release-python-real:
+    name: release python real
+    needs: release-python-real-paths
+    if: needs.release-python-real-paths.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ASTRID_CI_JOB: release-python-real
+      ASTRID_RELEASE_PYTHON_REAL: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up pinned uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.32"
+
+      - name: System python3 has pip and is not CPython 3.12.10
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -m pip --version || { sudo apt-get update && sudo apt-get install -y python3-pip; /usr/bin/python3 -m pip --version; }
+          /usr/bin/python3 -c 'import sys; v = sys.version_info[:3]; print(*v); sys.exit(v == (3, 12, 10))'
+          uv --version
+
+      - name: Install package with dev extras
+        run: python -m pip install -e '.[dev]'
+
+      - name: Install the pinned Runtime and client
+        run: python scripts/ci_install_runtime.py
+
+      - name: Real recipe bootstrap reaches managed CPython 3.12.10
+        env:
+          PYTHONUNBUFFERED: 1
+        run: python -m pytest -v -rA -m release_python_real tests/core/generation/test_release_python.py::test_real_recipe_bootstrap_reaches_managed_cpython_3_12_10
+
   # A pull request into a release branch comes from a branch of that release and names what it belongs
   # to: the plan (a plan branch does so by its name) or the astrid-dev issue. See the Release skill,
   # "How a release runs".

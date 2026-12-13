@@ -28,6 +28,10 @@ def test_pull_requests_into_release_mains_run_only_the_cheap_ci_subset():
         elif name == "unit-durations":
             # Merges the shard timings on release/<N>/main pushes only; it never runs for a pull request.
             assert "github.event_name == 'push'" in job["if"], name
+        elif name == "release-python-real":
+            # Runs on a pull request only when release-python-real-paths finds a change to the bootstrap paths.
+            assert job["needs"] == "release-python-real-paths", name
+            assert job["if"] == "needs.release-python-real-paths.outputs.run == 'true'", name
         else:
             assert "if" not in job, name
     group = wf["jobs"]["unit-shard"]["strategy"]["matrix"]["group"]
