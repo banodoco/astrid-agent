@@ -44,7 +44,7 @@ from astrid.core.gateway.help import (
     _print_product_help,
     _product_help_text,
 )
-from astrid.version import ASTRID_VERSION
+from astrid.version import ASTRID_VERSION, version_line
 
 from . import dispatch as _gateway_dispatch
 
@@ -148,7 +148,7 @@ def _main_impl(raw: list[str]) -> int:
         _print_product_help()
         return 0
     if first_arg == "--version":
-        print(f"astrid/{ASTRID_VERSION}")
+        print(version_line(ASTRID_VERSION))
         return 0
     # Reserved install/status commands sit outside the long-standing seven
     # gateway families so pack discovery cannot claim them and product-family
