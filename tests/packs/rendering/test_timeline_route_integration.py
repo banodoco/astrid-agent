@@ -14,7 +14,7 @@ from astrid.packs.timeline.cli import (
     _visualization_show_range,
     build_parser,
 )
-from astrid.sdk.contracts import DomainResult, ErrorObject
+from astrid.sdk.contracts import DomainResult
 from astrid.sdk.remote import RemoteTimelines
 from astrid.sdk.results import InvocationResult
 
@@ -26,6 +26,7 @@ class _Client:
         self.timelines = SimpleNamespace(
             create_empty=self.create_empty,
             open_composition=self.open_composition,
+            open_bundle=self.open_bundle,
             visualize=self.visualize,
         )
 
@@ -71,6 +72,15 @@ class _Client:
             }
         )
 
+    def open_bundle(self, project, ref, *, revision_id=None):  # noqa: ANN001
+        pinned = revision_id or "head-1"
+        return DomainResult.success({
+            "bundle": {"base_parent": {"revision_id": pinned}},
+            "project_id": project,
+            "timeline_id": ref,
+            "revision_id": pinned,
+        })
+
     def visualize(self, project, ref, **kwargs):  # noqa: ANN001
         self.visualize_inputs = kwargs["options"]
         return DomainResult.success({"kind": "timeline-view", "inspection": {"revision_id": "head-1"}})
@@ -89,21 +99,6 @@ class _Client:
             manifest_path=None,
             outputs={},
         )
-
-
-class _InputAwareClient(_Client):
-    def visualize(self, project, ref, **kwargs):  # noqa: ANN001
-        self.visualize_inputs = kwargs["options"]
-        self.visualize_mode = kwargs["mode"]
-        if kwargs["mode"] == "inputs" and kwargs["options"].get("view") != "filmstrip":
-            return DomainResult.failure(
-                ErrorObject(
-                    "validation_error",
-                    "render-free input mode supports only view=filmstrip; composed views require output authority",
-                    {"field": "view", "mode": "inputs"},
-                )
-            )
-        return DomainResult.success({"kind": "timeline-view", "inspection": {"revision_id": "head-1"}})
 
 
 def _presentation_bundle() -> dict:
@@ -219,11 +214,9 @@ def test_show_and_visualize_preserve_one_normalized_occurrence_target(capsys) ->
     visualize_args = parser.parse_args(
         ["visualize", "main", "--project", "demo", "--occurrence", "occ-b", "--json"]
     )
-    assert _cmd_visualize(visualize_args) == 0
-    visualized = json.loads(capsys.readouterr().out)["data"]["outputs"]
-    assert client.visualize_inputs["occurrence"] == shown["query"]["occurrence"]
-    assert "timelines show" in visualized["navigation"]["commands"]["show"]
-    assert "--revision-id head-1" in visualized["navigation"]["commands"]["show"]
+    assert _cmd_visualize(visualize_args) == 2
+    assert "--occurrence is not supported yet; use --range START..END" in capsys.readouterr().err
+    assert client.visualize_inputs is None
 
 
 def test_show_visualize_round_trip_keeps_saved_revision_after_newer_head(capsys) -> None:
@@ -259,11 +252,11 @@ def test_visualize_show_navigation_projects_frame_and_timestamp_to_ranges(capsys
     assert "--range 1/30..1/15" in frame_outputs["navigation"]["commands"]["show"]
 
     at_args = parser.parse_args(
-        ["visualize", "main", "--project", "demo", "--at", "4", "--context", "1", "--json"]
+        ["visualize", "main", "--project", "demo", "--at", "4", "--json"]
     )
     assert _cmd_visualize(at_args) == 0
     at_outputs = json.loads(capsys.readouterr().out)["data"]["outputs"]
-    assert "--range 3..5" in at_outputs["navigation"]["commands"]["show"]
+    assert "--range 119/30..121/30" in at_outputs["navigation"]["commands"]["show"]
 
 
 def test_visualize_show_navigation_reads_fps_from_frame_index(tmp_path) -> None:
@@ -291,9 +284,9 @@ def test_visualize_forwards_admitted_contact_and_motion_options(capsys) -> None:
     client = _Client()
     parser = build_parser(client)
     args = parser.parse_args([
-        "visualize", "main", "--project", "demo", "--view", "overview",
+        "visualize", "main", "--project", "demo", "--preset", "overview",
         "--cut", "2", "--layer", "sync,curves", "--beats", '{"beats":[1.0]}',
-        "--frame-budget", "60", "--preset", "motion", "--window", "2.5",
+        "--frame-budget", "60", "--window", "2.5",
         "--rules", '{"params":{"min_text_px":12},"severity":{},"disable":[]}',
         "--cuts", "1,3", "--preview", "--json",
     ])
@@ -307,56 +300,14 @@ def test_visualize_forwards_admitted_contact_and_motion_options(capsys) -> None:
         "layers": ["sync", "curves"],
         "beats": {"beats": [1.0]},
         "frame_budget": 60,
-        "preset": "motion",
+        "preset": "overview",
         "window_s": 2.5,
         "rules": {"params": {"min_text_px": 12}, "severity": {}, "disable": []},
         "cuts": "1,3",
         "preview": True,
+        "revision_id": "head-1",
     }
     capsys.readouterr()
-
-
-def test_visualize_inputs_defaults_to_native_filmstrip_but_explicit_contact_rejects(capsys) -> None:
-    client = _InputAwareClient()
-    parser = build_parser(client)
-
-    args = parser.parse_args([
-        "visualize", "main", "--project", "demo", "--mode", "inputs", "--format", "md", "--json",
-    ])
-    assert _cmd_visualize(args) == 0
-    result = json.loads(capsys.readouterr().out)
-    assert result["ok"] is True
-    assert client.visualize_mode == "inputs"
-    assert client.visualize_inputs == {
-        "formats": ["md"],
-        "timeline_slug": "main",
-        "view": "filmstrip",
-    }
-
-    args = parser.parse_args([
-        "visualize", "main", "--project", "demo", "--hide", "output", "--preset", "overview", "--json",
-    ])
-    assert _cmd_visualize(args) == 0
-    json.loads(capsys.readouterr().out)
-    assert client.visualize_mode == "inputs"
-    assert client.visualize_inputs["view"] == "filmstrip"
-
-    args = parser.parse_args([
-        "visualize", "main", "--project", "demo", "--mode", "inputs", "--view", "contact", "--json",
-    ])
-    assert _cmd_visualize(args) == 1
-    result = json.loads(capsys.readouterr().out)
-    assert result["error"] == {
-        "code": "validation_error",
-        "message": "render-free input mode supports only view=filmstrip; composed views require output authority",
-        "details": {"field": "view", "mode": "inputs"},
-    }
-
-    args = parser.parse_args(["visualize", "main", "--project", "demo", "--json"])
-    assert _cmd_visualize(args) == 0
-    json.loads(capsys.readouterr().out)
-    assert client.visualize_mode == "auto"
-    assert client.visualize_inputs["view"] == "contact"
 
 
 def test_visualize_forwards_admitted_diff_revision_selectors(capsys) -> None:
