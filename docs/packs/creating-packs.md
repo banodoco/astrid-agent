@@ -441,7 +441,7 @@ class _RetainedDriver:
 
     def cancel(self, run):
         EVENTS.append(("rented", "cancel", run["job_id"]))
-        return True
+        return {"id": run["job_id"], "state": "cancelled"}
 
     def fetch(self, run, destination):
         EVENTS.append(("rented", "fetch", run["job_id"]))
@@ -541,7 +541,7 @@ The two lifecycles differ in policy and in driver calls:
 | Job start | `claim(job, *, cancelled)` then `start(lease, job, *, cancelled)` | `submit(job, *, cancelled)` once, by the journal winner |
 | Lease options | `machine`, idle and keep-warm policy keys are accepted | Refused: `machine`, `lease`, keep-warm and idle options fail in placement admission and in `validate_policy`, before any binding |
 | Uncertain submit | Not applicable | `recover(attempt)` looks up the same durable call ID by attempt; it never resubmits |
-| Cancellation | `cancel(run)` returns `True` or a receipt for the run's job ID | `cancel(call_id)` returns `True` |
+| Cancellation | `cancel(run)` returns `True`, or a receipt mapping `{"id": <job_id>, "state": "cancelled"}` (or `"exited"`) whose `id` matches the run's nonempty `job_id` string; any other reply fails and releases cold. The host reads `job_id` from the mapping `start` returned, or from a `job_id` attribute on an attribute handle | `cancel(call_id)` returns `True` |
 | End | `release(lease, warm)`, then the host's `done(lease)` hook | No lease operations and no warm finalizer |
 
 A caller selects a machine by its contribution key, with the pack root as an

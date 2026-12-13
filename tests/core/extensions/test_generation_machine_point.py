@@ -606,6 +606,7 @@ def test_running_job_cancellation_requires_api_two_acknowledgement(
     assert provider.released == [False]
 
 
+@pytest.mark.parametrize("handle", ["attribute", "mapping"])
 @pytest.mark.parametrize(("job_id", "state", "confirmed"), [
     ("job-1", "cancelled", True),
     ("job-1", "exited", True),
@@ -613,18 +614,60 @@ def test_running_job_cancellation_requires_api_two_acknowledgement(
     ("job-2", "cancelled", False),
     (None, "cancelled", False),
 ])
-def test_retained_stop_receipt_must_confirm_the_exact_job(machines, job_id, state, confirmed):
+def test_retained_stop_receipt_must_confirm_the_exact_job(machines, handle, job_id, state, confirmed):
     provider = _Retained()
     receipt = {"id": job_id, "state": state}
     provider.cancel = lambda run: receipt
     registry = machines(test=(2, provider, RETAINED))
     machine = _bind_retained(machine_run.resolve_machine("test", registry))
-    run = SimpleNamespace(job_id="job-1" if job_id else None)
+    identity = "job-1" if job_id else None
+    run = {"job_id": identity} if handle == "mapping" else SimpleNamespace(job_id=identity)
     if confirmed:
         assert machine.cancel(run) == receipt
     else:
         with pytest.raises(MachineRunError, match="cancellation was not confirmed"):
             machine.cancel(run)
+
+
+@pytest.mark.parametrize(("run", "receipt_id"), [
+    ({}, "job-1"),
+    ({"job_id": ""}, ""),
+    ({"job_id": "  "}, "  "),
+    ({"job_id": None}, None),
+    ({"job_id": 123}, 123),
+])
+def test_retained_stop_receipt_rejects_mapping_runs_without_a_nonempty_job_id(machines, run, receipt_id):
+    provider = _Retained()
+    provider.cancel = lambda run: {"id": receipt_id, "state": "cancelled"}
+    registry = machines(test=(2, provider, RETAINED))
+    machine = _bind_retained(machine_run.resolve_machine("test", registry))
+    with pytest.raises(MachineRunError, match="cancellation was not confirmed"):
+        machine.cancel(run)
+
+
+def test_documented_mapping_run_confirms_cancellation_by_receipt(machines, tmp_path):
+    class Provider(_Retained):
+        def start(self, lease, job, *, cancelled=None):
+            self.events.append(("start",))
+            return {"lease": lease, "job": job, "polls": 0, "job_id": "job-1"}
+
+        def cancel(self, run):
+            self.events.append(("cancel", run["job_id"]))
+            return {"id": run["job_id"], "state": "cancelled"}
+
+    provider = Provider()
+    registry = machines(test=(2, provider, RETAINED))
+    machine = _bind_retained(machine_run.resolve_machine("test", registry))
+    failures = []
+    with pytest.raises(MachineRunError) as error:
+        run_on_machine(machine, _job(tmp_path), destination=tmp_path / "out",
+                       cancelled=lambda: ("poll", 1) in provider.events,
+                       sleep=lambda seconds: None, on_failure=failures.append)
+    assert isinstance(error.value, MachineRunCancelled)
+    assert "remote job was stopped" in str(error.value)
+    assert [(f["stage"], f["failure"]) for f in failures] == [("cancel", error.value)]
+    assert [event[0] for event in provider.events] == ["claim", "start", "poll", "cancel", "release"]
+    assert provider.released == [False]
 
 
 def test_retained_hosts_keep_the_existing_driver_and_explicit_machine_policy(machines, tmp_path):
