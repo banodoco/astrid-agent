@@ -3081,8 +3081,8 @@ def test_pid_for_task_retries_live_incarnation_or_reconciles_observed_absence(
         "fresh-absence": [live, live, absent],
         "retry-pre-absence": [live, live, absent, absent],
         "admitted": [live] * 5,
-        "still-live": [live] * 5,
-        "second-capture-absence": [live] * 4 + [absent],
+        "still-live": [live] * 9,
+        "second-capture-absence": [live] * 9,
         "deadline": [live, live],
     }[outcome]
     observations, captures, fresh_calls = [], [], []
@@ -3133,7 +3133,7 @@ def test_pid_for_task_retries_live_incarnation_or_reconciles_observed_absence(
             assert record["exit_reap"] == record["subtree"] == "UNPROVED"
             assert record["terminal_observation_source"] == "same-transaction-later-native-absence"
     assert len(observations) == len(samples)
-    assert captures == ([103, 103] if len(samples) == 5 else [103])
+    assert captures == [103] * {"admitted": 2, "still-live": 4, "second-capture-absence": 4}.get(outcome, 1)
     evidence = json.loads((owner.root / "observed-containment.json").read_text())
     failure = evidence["capture_failures"][0]
     assert failure["observations"]["pre"]["outcome"] == failure["observations"]["post"]["outcome"] == "LIVE"
@@ -3236,6 +3236,75 @@ def test_pid_for_task_retry_rejects_precise_incarnation_drift(
     assert failure["observations"]["pre"]["outcome"] == failure["observations"]["post"]["outcome"] == "LIVE"
     assert failure["retry_decision"]["authority"] == "NONE"
     assert failure["retry_decision"]["outcome"] in {"REFUSED", "ERROR"}
+
+
+def _transient_capture_fixture(observed_descendant, monkeypatch, samples, capture):
+    owner, census, native, birth = _capture_absence_fixture(observed_descendant, monkeypatch)
+    _, _, identities, tokens = observed_descendant
+    census[103]["status"] = 2
+    identity = {"pid": 103, "uid": 501, "parent_pid": 100, "birth_id": birth}
+    identities[103] = identity
+    live = {"outcome": "LIVE", "identity": identity,
+            "native": {**native, "status": 2, "executable_name": "chrome-headless"}}
+    observations, captures = [], []
+
+    def observe(pid):
+        assert pid == 103 and len(observations) < len(samples)
+        observations.append(pid)
+        return live
+
+    def tracked_capture(pid):
+        captures.append(pid)
+        return capture(pid, len(captures))
+
+    monkeypatch.setattr(custody, "ordinary_candidate_observation", observe)
+    monkeypatch.setattr(custody, "current_process_audit_token", tracked_capture)
+    members = {pid: row["birth_id"] for pid, row in census.items()}
+    fresh = lambda: {pid: dict(row) for pid, row in census.items()}
+    return owner, census, tokens, members, fresh, observations, captures
+
+
+def _pid_for_task_failure():
+    failure = custody.NativeTokenCaptureError(
+        "controlled pid_for_task failure", substage="pid_for_task", kern_return=5, port_acquired=True,
+    )
+    failure.capture_failure["port_release_succeeded"] = True
+    return failure
+
+
+def test_transient_capture_failing_twice_then_succeeding_admits_without_abort(observed_descendant, monkeypatch):
+    owner, census, tokens, members, fresh, observations, captures = _transient_capture_fixture(
+        observed_descendant, monkeypatch, samples=[None] * 7,
+        capture=lambda pid, count: (_ for _ in ()).throw(_pid_for_task_failure()) if count < 3 else tokens[103],
+    )
+    sleeps = []
+    monkeypatch.setattr(custody.time, "sleep", sleeps.append)
+    result = owner.observe_census(members, census=census, fresh_census=fresh)
+    assert owner._uncertain is None and 103 in result and 103 in owner._handles
+    assert captures == [103, 103, 103] and len(observations) == 7
+    assert sleeps == [0.05]
+
+
+def test_always_failing_transient_capture_refuses_and_records_descendant_identity(observed_descendant, monkeypatch):
+    owner, census, tokens, members, fresh, observations, captures = _transient_capture_fixture(
+        observed_descendant, monkeypatch, samples=[None] * 9,
+        capture=lambda pid, count: (_ for _ in ()).throw(_pid_for_task_failure()),
+    )
+    monkeypatch.setattr(custody.time, "sleep", lambda seconds: None)
+    with pytest.raises(custody.CustodyError, match="controlled pid_for_task failure"):
+        owner.observe_census(members, census=census, fresh_census=fresh)
+    assert owner._uncertain is not None and 103 not in owner._handles and not owner._unadmitted_absent
+    assert captures == [103, 103, 103, 103] and len(observations) == 9
+    evidence = json.loads((owner.root / "observed-containment.json").read_text())
+    failure = evidence["capture_failures"][0]
+    decision = failure["retry_decision"]
+    assert decision["outcome"] == "ERROR" and decision["authority"] == "NONE"
+    assert decision["descendant_identity"]["pid"] == 103
+    assert decision["descendant_identity"]["executable_name"] == "chrome-headless"
+    assert decision["capture_failure"]["substage"] == "pid_for_task"
+    assert decision["capture_failure"]["kern_return"] == 5
+    assert len(decision["attempts"]) == 3
+    assert failure["descendant_identity"]["executable_name"] == "chrome-headless"
 
 
 @pytest.mark.darwin_native
@@ -3425,7 +3494,7 @@ def test_one_same_transaction_live_capture_retry_never_defers_history(observed_d
     else:
         with pytest.raises(custody.CustodyError):
             owner.observe_census({pid:row['birth_id'] for pid,row in census.items()},census=census,fresh_census=fresh)
-        assert len(captures)==(1 if outcome=='recursive-pre-replacement' else 2) and owner._uncertain is not None
+        assert len(captures)==(1 if outcome=='recursive-pre-replacement' else 4 if outcome=='second-live-failure' else 2) and owner._uncertain is not None
         assert not owner._unadmitted_absent
         if outcome=='after-admission-census-failure':
             assert 103 in owner._handles

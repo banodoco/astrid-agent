@@ -91,6 +91,68 @@ def _candidate_observation_evidence(observation: Mapping[str, Any] | None) -> di
     return evidence
 
 
+def _descendant_identity_evidence(pid: int, birth: str, observations, cause) -> dict[str, Any]:
+    """Cheap identity facts already observed for one failed capture; no new I/O."""
+    name = None
+    if isinstance(observations, Mapping):
+        for key in ("pre", "post"):
+            observed = observations.get(key)
+            if not isinstance(observed, Mapping):
+                continue
+            executable = observed.get("executable_observation")
+            if name is None and isinstance(executable, Mapping) and isinstance(executable.get("name"), str):
+                name = executable["name"]
+            native = observed.get("native")
+            if name is None and isinstance(native, Mapping) and isinstance(native.get("executable_name"), str):
+                name = native["executable_name"]
+    executable_path = None
+    argv = None
+    commands = getattr(cause, "failure_command_observations", None)
+    target = commands.get("target") if isinstance(commands, Mapping) else None
+    observation = target.get("observation") if isinstance(target, Mapping) else None
+    if isinstance(observation, Mapping):
+        metadata = observation.get("metadata_first")
+        if isinstance(metadata, Mapping):
+            if isinstance(metadata.get("executable"), str):
+                executable_path = metadata["executable"]
+            if isinstance(metadata.get("argv"), list):
+                argv = list(metadata["argv"])
+    return {"pid": pid, "birth_id": birth, "executable_name": name,
+            "executable": executable_path, "argv": argv, "authority": "NONE"}
+
+
+def _transient_capture_failure(error, capture, observations) -> bool:
+    """Qualified transient token-capture failure with the candidate LIVE both sides."""
+    if getattr(error, "registration_stage", None) != "token-capture":
+        return False
+    cause = error.__cause__
+    if type(cause) is not NativeTokenCaptureError:
+        return False
+    if getattr(cause, "port_release_error", None) is not None:
+        return False
+    if not isinstance(capture, Mapping) or not isinstance(observations, Mapping):
+        return False
+    pre, post = observations.get("pre"), observations.get("post")
+    if not (isinstance(pre, Mapping) and isinstance(post, Mapping)
+            and pre.get("outcome") == post.get("outcome") == "LIVE"):
+        return False
+    substage, kern_return = capture.get("substage"), capture.get("kern_return")
+    if type(kern_return) is not int:
+        return False
+    if substage == "task_name_for_pid":
+        return kern_return == 5 and capture.get("port_acquired") is False
+    if substage == "pid_for_task":
+        return (kern_return == 5 and capture.get("port_acquired") is True
+                and capture.get("port_release_succeeded") is True)
+    if substage == "task_info_first":
+        return (capture.get("port_acquired") is True
+                and capture.get("port_release_succeeded") is True
+                and (kern_return == 0x10000003
+                     or (kern_return == 4 and type(capture.get("count")) is int
+                         and capture["count"] == TASK_AUDIT_TOKEN_COUNT)))
+    return False
+
+
 class _PostTokenCandidateTerminal(CustodyError):
     """Successful capture followed by terminal observation; no designation."""
 
@@ -3625,6 +3687,7 @@ class ProcessCustody:
             cause = error.__cause__
             capture = getattr(cause, "capture_failure", None)
             observations = getattr(cause, "candidate_observations", None)
+            diagnostic = None
             if isinstance(cause, NativeTokenCaptureError) and observations is not None:
                 census_fields = ("pid", "uid", "birth_id", "parent_pid", "pgid", "status", "start_sec", "start_usec")
                 diagnostic = {"pid": pid, "birth_id": birth, "capture_failure": capture,
@@ -3667,46 +3730,31 @@ class ProcessCustody:
                             "classification": "UNPROVED", "authority": "NONE",
                             "error_type": type(diagnostic_error).__name__,
                         }
+                diagnostic["descendant_identity"] = _descendant_identity_evidence(pid, birth, observations, cause)
                 self._capture_failure_observations = getattr(self, "_capture_failure_observations", []) + [diagnostic]
                 try:
                     self._write_observed_containment()
                 except BaseException as persistence_error:
                     error.evidence_error_type = type(persistence_error).__name__
                     raise CustodyError("capture-failure diagnostic persistence failed") from error
-            # One synchronous retry can acquire actual authority; it never defers
-            # an uncaptured process to another census or grants numeric authority.
+            # Bounded synchronous retries can acquire actual authority; they never
+            # defer an uncaptured process to another census or grant numeric
+            # authority. A LIVE unknown process still blocks terminal disposition.
             if _capture_retry:
                 raise
             later_terminal_observation = None
             later_terminal_census = None
-            # Reacquire once under the same precise LIVE and ancestry fences.
+            # Reacquire under the same precise LIVE and ancestry fences, up to
+            # three attempts with a short backoff between them.
             # KERN_FAILURE at pid_for_task carries no identity or exit evidence.
             if (fresh_census is not None and retry_admissions is not None
-                    and getattr(error, 'registration_stage', None) == 'token-capture'
-                    and type(cause) is NativeTokenCaptureError
-                    and isinstance(capture, Mapping) and isinstance(observations, Mapping)
-                    and isinstance(observations.get('pre'), Mapping)
-                    and isinstance(observations.get('post'), Mapping)
-                    and observations['pre'].get('outcome') == observations['post'].get('outcome') == 'LIVE'
-                    and type(capture.get('kern_return')) is int
-                    and ((capture.get('substage') == 'task_info_first'
-                          and (capture['kern_return'] == 0x10000003
-                               or (capture['kern_return'] == 4
-                                   and type(capture.get('count')) is int
-                                   and capture['count'] == TASK_AUDIT_TOKEN_COUNT))
-                          and capture.get('port_acquired') is True
-                          and capture.get('port_release_succeeded') is True)
-                         or (capture.get('substage') == 'pid_for_task'
-                             and capture['kern_return'] == 5
-                             and capture.get('port_acquired') is True
-                             and capture.get('port_release_succeeded') is True)
-                         or (capture.get('substage') == 'task_name_for_pid'
-                             and capture['kern_return'] == 5
-                             and capture.get('port_acquired') is False))
-                    and getattr(cause, 'port_release_error', None) is None):
+                    and _transient_capture_failure(error, capture, observations)):
                 decision = {"version": "astrid.capture-retry-decision/v1", "authority": "NONE",
                             "stage": "initial-eligibility", "outcome": "ENTERED",
-                            "retry_registration_started": False}
+                            "retry_registration_started": False,
+                            "descendant_identity": diagnostic.get("descendant_identity") if isinstance(diagnostic, Mapping) else None,
+                            "capture_failure": dict(capture) if isinstance(capture, Mapping) else None,
+                            "attempts": []}
                 # Augment the already durable original failure, never replace
                 # its observations or infer authority from diagnostic fields.
                 diagnostic["retry_decision"] = decision
@@ -3822,10 +3870,27 @@ class ProcessCustody:
                                     or not fence('retry-pre.identity', retry_pre.get('identity') == pre.get('identity'))):
                                 raise
                             decision.update(stage='retry-registration', retry_registration_started=True)
-                            self._register_census_candidate(pid, birth, census=fresh,
-                                root_pid=root_pid, root_handle=root_handle, actor=actor,
-                                previously_admitted=previously_admitted, census_round=census_round,
-                                new_absences=new_absences, _capture_retry=True, _retry_expected=row)
+                            for attempt in range(1, 4):
+                                if attempt > 1:
+                                    time.sleep(0.05 * (attempt - 1))
+                                try:
+                                    self._register_census_candidate(pid, birth, census=fresh,
+                                        root_pid=root_pid, root_handle=root_handle, actor=actor,
+                                        previously_admitted=previously_admitted, census_round=census_round,
+                                        new_absences=new_absences, _capture_retry=True, _retry_expected=row)
+                                except CustodyError as retry_capture_error:
+                                    next_cause = retry_capture_error.__cause__
+                                    next_capture = getattr(next_cause, "capture_failure", None)
+                                    next_observations = getattr(next_cause, "candidate_observations", None)
+                                    decision["attempts"].append({
+                                        "attempt": attempt, "outcome": "CAPTURE_FAILED",
+                                        "capture_failure": dict(next_capture) if isinstance(next_capture, Mapping) else None,
+                                        "descendant_identity": _descendant_identity_evidence(pid, birth, next_observations, next_cause),
+                                    })
+                                    if attempt < 3 and _transient_capture_failure(retry_capture_error, next_capture, next_observations):
+                                        continue
+                                    raise
+                                break
                             decision['stage'] = 'post-retry-owner'
                             if (not fence('post-retry.actor', self.actor.verify() == actor)
                                     or not fence('post-retry.root-handle', self._handles.get(root_pid) == root_handle)):
@@ -3891,7 +3956,17 @@ class ProcessCustody:
                 pre, post = terminal_observations["pre"], terminal_observations["post"]
                 fields = ("pid", "uid", "start_sec", "start_usec")
                 if isinstance(post, Mapping) and post.get("outcome") == "LIVE":
-                    raise CustodyError("post-capture candidate is LIVE; terminal disposition is ineligible") from error
+                    # A LIVE unknown process still blocks terminal disposition.
+                    # Record the already-observed descendant identity and the
+                    # capture failure on the retained diagnostic before refusing.
+                    if isinstance(diagnostic, Mapping):
+                        diagnostic.setdefault("descendant_identity",
+                                              _descendant_identity_evidence(pid, birth, terminal_observations, cause))
+                        diagnostic["live_after_capture_failure"] = True
+                    live_error = CustodyError("post-capture candidate is LIVE; terminal disposition is ineligible")
+                    live_error.descendant_identity = diagnostic.get("descendant_identity") if isinstance(diagnostic, Mapping) else None
+                    live_error.capture_failure = dict(capture) if isinstance(capture, Mapping) else capture
+                    raise live_error from error
                 if (not isinstance(pre, Mapping) or pre.get("outcome") != "LIVE"
                         or not isinstance(pre.get("native"), Mapping)
                         or any(type(pre["native"].get(k)) is not int or type(row.get(k)) is not int
