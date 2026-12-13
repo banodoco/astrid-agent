@@ -122,19 +122,62 @@ def test_unscoped_registration_cannot_be_retired(tmp_path):
     assert state_path.exists()
 
 
+def _live_receipt(support_root, attempt):
+    return {"pid": os.getpid(), "process_birth_id": host_bootstrap._host_birth_identity(os.getpid()),
+            "runtime_service_launch_id": attempt, "runtime_instance_id": "instance-1",
+            "support_root": str(support_root), "pgid": os.getpid(), "sid": os.getpid()}
+
+
 def test_supervised_foreground_retirement_requires_a_current_receipt(tmp_path, monkeypatch):
-    """A Runtime-supervised foreground host is retired only against its own receipt."""
+    """A Runtime-supervised foreground host is retired only against a different live attempt."""
     monkeypatch.setenv("ASTRID_RUNTIME_SERVICE_NAME", "pack-host")
     state = {"pid": 4321, "process_birth_id": SCOPED_BIRTH, "support_root": str(tmp_path),
              "runtime_service_launch_id": "f" * 32, "runtime_instance_id": "instance-1"}
     state_path = tmp_path / "generic-host.json"
     state_path.write_text(json.dumps(state), encoding="utf-8")
     (tmp_path / "generic-host.ready.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(host_bootstrap, "_SERVICE_LAUNCH", _live_receipt(tmp_path, "f" * 32))
     monkeypatch.setattr(host_bootstrap, "_registered_host_status", lambda _state: "gone")
     monkeypatch.setattr(host_bootstrap, "_stop_group", lambda *_args, **_kwargs: False)
 
-    with pytest.raises(host_bootstrap.PackHostBootstrapError):
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="current launch receipt"):
         host_bootstrap._retire_host_locked(state, tmp_path, foreground=True,
                                            current_runtime_instance_id="instance-1")
+
+    assert state_path.exists()
+
+
+def test_supervised_foreground_retirement_accepts_a_different_live_attempt(tmp_path, monkeypatch):
+    """The receipt this live process consumed for a new attempt retires the old registration."""
+    monkeypatch.setenv("ASTRID_RUNTIME_SERVICE_NAME", "pack-host")
+    state = {"pid": 4321, "process_birth_id": SCOPED_BIRTH, "support_root": str(tmp_path),
+             "runtime_service_launch_id": "f" * 32, "runtime_instance_id": "instance-1"}
+    state_path = tmp_path / "generic-host.json"
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    (tmp_path / "generic-host.ready.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(host_bootstrap, "_SERVICE_LAUNCH", _live_receipt(tmp_path, "a" * 32))
+    monkeypatch.setattr(host_bootstrap, "_registered_host_status", lambda _state: "gone")
+    monkeypatch.setattr(host_bootstrap, "_stop_group", lambda *_args, **_kwargs: False)
+
+    host_bootstrap._retire_host_locked(state, tmp_path, foreground=True,
+                                       current_runtime_instance_id="instance-1")
+
+    assert not state_path.exists()
+
+
+def test_stop_registered_host_refuses_a_supervised_registration_without_a_receipt(tmp_path, monkeypatch):
+    """The lifecycle-lock helper cannot retire a Runtime-supervised registration receipt-free."""
+    monkeypatch.delenv("ASTRID_RUNTIME_SERVICE_NAME", raising=False)
+    state = {"pid": 4321, "process_birth_id": SCOPED_BIRTH, "support_root": str(tmp_path),
+             "runtime_service_launch_id": "f" * 32, "runtime_instance_id": "instance-1"}
+    state_path = tmp_path / "generic-host.json"
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    (tmp_path / "generic-host.ready.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(host_bootstrap, "_registered_host_status", lambda _state: "gone")
+    monkeypatch.setattr(host_bootstrap, "_stop_group",
+                        lambda *_args, **_kwargs: pytest.fail("signalled a supervised host"))
+
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="current launch receipt"):
+        host_bootstrap._stop_registered_host(state)
 
     assert state_path.exists()

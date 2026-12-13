@@ -97,6 +97,12 @@ class _Channel:
         return None
 
 
+@pytest.fixture(autouse=True)
+def _no_carried_receipt(monkeypatch):
+    """No test inherits a launch receipt consumed by an earlier test."""
+    monkeypatch.setattr(host_bootstrap, "_SERVICE_LAUNCH", None)
+
+
 @pytest.fixture
 def fresh(tmp_path, monkeypatch):
     instance = Harness(tmp_path, monkeypatch)
@@ -270,3 +276,261 @@ def test_the_landed_producer_packet_is_accepted_by_the_consumer(fresh, leader, m
     assert receipt["runtime_service_launch_id"] == ATTEMPT
     assert receipt["process_birth_id"] == leader["birth_id"]
     assert sent[0] == _canonical(json.loads(sent[0]))
+
+
+SCOPED_BIRTH = "proc-start-ticks:1000;boot:12345678-1234-4234-8234-123456789abc;pidns:5"
+
+
+def _registered(fresh, attempt, **changes):
+    state = {"pid": 4321, "process_birth_id": SCOPED_BIRTH, "support_root": str(fresh.support),
+             "runtime_instance_id": INSTANCE, "runtime_service_launch_id": attempt, **changes}
+    (fresh.support / "generic-host.json").write_text(json.dumps(state), encoding="utf-8")
+    (fresh.support / "generic-host.ready.json").write_text("{}", encoding="utf-8")
+    return state
+
+
+def _receipt(**changes):
+    receipt = {"pid": os.getpid(), "process_birth_id": host_bootstrap._host_birth_identity(os.getpid()),
+               "runtime_service_launch_id": ATTEMPT, "runtime_instance_id": INSTANCE,
+               "support_root": "/support", "pgid": os.getpid(), "sid": os.getpid(),
+               "clock": _real_clock()}
+    receipt.update(changes)
+    return receipt
+
+
+def _read(channel, fresh):
+    return host_bootstrap._read_service_launch_packet(
+        channel, support_root=fresh.support, runtime_instance_id=INSTANCE)
+
+
+def test_supervised_restart_retires_the_old_attempt_and_registers_the_new(fresh, leader, monkeypatch):
+    """A new valid packet retires the old attempt's registration and registers this attempt."""
+    _registered(fresh, "e" * 32)
+    monkeypatch.setattr(host_bootstrap, "_registered_host_status", lambda _state: "ours")
+    monkeypatch.setattr(host_bootstrap, "_host_idle", lambda *_args: True)
+    monkeypatch.setattr(host_bootstrap, "_stop_group", lambda *_args, **_kwargs: False)
+    monkeypatch.setenv("ASTRID_RUNTIME_CUSTODY_SERVICE_LAUNCH_FD", "9")
+    monkeypatch.setattr(host_bootstrap, "_open_service_launch_channel",
+                        lambda _descriptor: _Channel(_packet(fresh.support)))
+    value = dict(fresh.value)
+    value["runtime_instance_id"] = INSTANCE
+
+    with pytest.raises(host_bootstrap._ForegroundHost):
+        host_bootstrap.ensure_pack_host(value, reconfigure_action="restart Astrid", _foreground=True)
+
+    state = fresh.marker()
+    assert state["pid"] == os.getpid()
+    assert state["runtime_service_launch_id"] == ATTEMPT
+    assert state["runtime_instance_id"] == INSTANCE
+
+
+def test_foreground_retirement_requires_the_receipt_without_the_service_env(tmp_path, monkeypatch):
+    """The registration's attempt, not the caller's environment, requires the receipt."""
+    monkeypatch.delenv("ASTRID_RUNTIME_SERVICE_NAME", raising=False)
+    monkeypatch.delenv("ASTRID_RUNTIME_SERVICE_LAUNCH_ID", raising=False)
+    state = {"pid": 4321, "process_birth_id": SCOPED_BIRTH, "support_root": str(tmp_path),
+             "runtime_instance_id": INSTANCE, "runtime_service_launch_id": ATTEMPT}
+    state_path = tmp_path / "generic-host.json"
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    ready = tmp_path / "generic-host.ready.json"
+    ready.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(host_bootstrap, "_registered_host_status", lambda _state: "gone")
+    monkeypatch.setattr(host_bootstrap, "_stop_group",
+                        lambda *_args, **_kwargs: pytest.fail("signalled a supervised host"))
+
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="current launch receipt"):
+        host_bootstrap._retire_host_locked(state, tmp_path, foreground=True)
+
+    assert state_path.exists() and ready.exists()
+
+
+def test_foreground_caller_without_the_service_env_cannot_retire_a_supervised_host(fresh, monkeypatch):
+    """A hand-run Linux foreground caller is refused before it signals or deletes."""
+    monkeypatch.delenv("ASTRID_RUNTIME_SERVICE_NAME", raising=False)
+    monkeypatch.delenv("ASTRID_RUNTIME_SERVICE_LAUNCH_ID", raising=False)
+    monkeypatch.delenv("ASTRID_RUNTIME_CUSTODY_SERVICE_LAUNCH_FD", raising=False)
+    _registered(fresh, ATTEMPT)
+    monkeypatch.setattr(host_bootstrap, "_registered_host_status", lambda _state: "ours")
+    monkeypatch.setattr(host_bootstrap, "_host_idle", lambda *_args: True)
+    monkeypatch.setattr(host_bootstrap, "_stop_group",
+                        lambda *_args, **_kwargs: pytest.fail("signalled a supervised host"))
+    value = dict(fresh.value)
+    value["runtime_instance_id"] = INSTANCE
+
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="current launch receipt"):
+        host_bootstrap.ensure_pack_host(value, reconfigure_action="restart Astrid", _foreground=True)
+
+    assert fresh.marker()["runtime_service_launch_id"] == ATTEMPT
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("process_group", os.getpid() + 1), ("session_id", os.getpid() + 1),
+    ("parent_pid", os.getppid() + 1), ("uid", os.geteuid() + 1),
+])
+def test_packet_whose_live_identity_is_not_this_process_is_refused(fresh, leader, monkeypatch, field, value):
+    from runtime_protocol import process_binding
+
+    identity = {**_leader_identity(), field: value}
+    monkeypatch.setattr(process_binding, "identity", lambda _pid: dict(identity))
+
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="live private session"):
+        host_bootstrap._validate_service_launch_packet(
+            _packet(fresh.support), support_root=fresh.support, runtime_instance_id=INSTANCE)
+
+
+def test_kernel_peer_uid_must_be_this_processes_owner(fresh, leader):
+    channel = _Channel(_packet(fresh.support),
+                       peer=(os.getppid(), os.geteuid() + 1, os.getegid()))
+
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="peer is not"):
+        _read(channel, fresh)
+
+
+def test_kernel_packet_credentials_must_be_this_processes_owner(fresh, leader):
+    channel = _Channel(_packet(fresh.support),
+                       credentials=(os.getppid(), os.geteuid() + 1, os.getegid()))
+
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="not sent by"):
+        _read(channel, fresh)
+
+
+def test_kernel_peer_pid_is_checked_even_when_the_packet_credentials_match(fresh, leader):
+    channel = _Channel(_packet(fresh.support),
+                       peer=(os.getppid() + 1, os.geteuid(), os.getegid()))
+
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="peer is not"):
+        _read(channel, fresh)
+
+
+@pytest.mark.parametrize("damage", ["missing-scm", "msg_trunc", "msg_ctrunc"])
+def test_packet_without_one_complete_kernel_credential_record_is_refused(fresh, leader, damage):
+    if damage == "missing-scm":
+        channel = _Channel(_packet(fresh.support), credentials=[])
+    elif damage == "msg_trunc":
+        channel = _Channel(_packet(fresh.support), flags=socket.MSG_TRUNC)
+    else:
+        channel = _Channel(_packet(fresh.support), flags=socket.MSG_CTRUNC)
+
+    with pytest.raises(host_bootstrap.PackHostBootstrapError,
+                       match="truncated or lacks kernel credentials"):
+        _read(channel, fresh)
+
+
+@pytest.mark.parametrize(("family", "kind"), [
+    (socket.AF_UNIX, socket.SOCK_STREAM), (socket.AF_UNIX, socket.SOCK_DGRAM),
+    (socket.AF_INET, socket.SOCK_STREAM),
+])
+def test_launch_channel_that_is_not_a_unix_sequence_packet_socket_is_refused(monkeypatch, family, kind):
+    adopted = SimpleNamespace(family=family, type=kind, close=lambda: None)
+    monkeypatch.setattr(host_bootstrap.socket, "socket", lambda **_kwargs: adopted)
+
+    with pytest.raises(host_bootstrap.PackHostBootstrapError,
+                       match="not a private sequence-packet channel"):
+        host_bootstrap._open_service_launch_channel(9)
+
+
+def test_launch_channel_descriptor_that_is_not_a_socket_is_refused():
+    read_end, write_end = os.pipe()
+    try:
+        with pytest.raises(host_bootstrap.PackHostBootstrapError, match="is not a socket"):
+            host_bootstrap._open_service_launch_channel(read_end)
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+
+
+@pytest.mark.parametrize("damage", ["extra-key", "missing-key"])
+def test_launch_clock_must_have_the_exact_key_set(fresh, leader, damage):
+    packet = _packet(fresh.support)
+    clock = dict(packet["clock"])
+    if damage == "extra-key":
+        clock["stale_key"] = 0
+    else:
+        del clock["boottime_offset_ns"]
+    packet["clock"] = clock
+
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="clock is malformed"):
+        host_bootstrap._validate_service_launch_packet(
+            packet, support_root=fresh.support, runtime_instance_id=INSTANCE)
+
+
+def test_current_receipt_names_this_live_process(monkeypatch):
+    receipt = _receipt()
+    monkeypatch.setattr(host_bootstrap, "_SERVICE_LAUNCH", dict(receipt))
+
+    assert host_bootstrap._current_service_launch_receipt() == receipt
+
+
+@pytest.mark.parametrize("change", [
+    {"pid": os.getpid() + 1},
+    {"process_birth_id": "proc-start-ticks:1;boot:other;pidns:1"},
+])
+def test_current_receipt_refuses_another_pid_or_birth(monkeypatch, change):
+    monkeypatch.setattr(host_bootstrap, "_SERVICE_LAUNCH", _receipt(**change))
+
+    assert host_bootstrap._current_service_launch_receipt() is None
+
+
+def test_retirement_requires_a_receipt_for_this_support_root(tmp_path, monkeypatch):
+    state = {"pid": 4321, "process_birth_id": SCOPED_BIRTH, "support_root": str(tmp_path),
+             "runtime_instance_id": INSTANCE, "runtime_service_launch_id": "f" * 32}
+    state_path = tmp_path / "generic-host.json"
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    (tmp_path / "generic-host.ready.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(host_bootstrap, "_SERVICE_LAUNCH",
+                        _receipt(support_root=str(tmp_path / "other-support")))
+    monkeypatch.setattr(host_bootstrap, "_registered_host_status", lambda _state: "gone")
+    monkeypatch.setattr(host_bootstrap, "_stop_group", lambda *_args, **_kwargs: False)
+
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="current launch receipt"):
+        host_bootstrap._retire_host_locked(state, tmp_path, foreground=True)
+
+    assert state_path.exists()
+
+
+class _KernelFramedChannel:
+    """Real SEQPACKET framing; only the credential layer is shimmed.
+
+    This sandbox denies SO_PASSCRED and SO_PEERCRED with EPERM, so the kernel
+    cannot attach SCM_CREDENTIALS. Message boundaries and bytes are real.
+    """
+
+    def __init__(self, channel):
+        self._channel = channel
+
+    def setsockopt(self, *_args):
+        return None
+
+    def settimeout(self, value):
+        self._channel.settimeout(value)
+
+    def recvmsg(self, size, ancillary):
+        data, _credentials, flags, address = self._channel.recvmsg(size, ancillary)
+        credentials = [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS,
+                        struct.pack("3i", os.getppid(), os.geteuid(), os.getegid()))]
+        return data, credentials, flags, address
+
+    def close(self):
+        self._channel.close()
+
+
+def test_real_socketpair_frames_one_whole_canonical_packet(fresh, leader, monkeypatch):
+    """A real AF_UNIX SOCK_SEQPACKET pair carries the packet as one whole message."""
+    from runtime_protocol import platform
+
+    sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        monkeypatch.setattr(platform, "handoff_peer_pid", lambda _channel: os.getppid())
+        monkeypatch.setattr(platform, "handoff_peer_uid", lambda _channel: os.geteuid())
+        packet = _packet(fresh.support)
+        payload = _canonical(packet)
+        assert sender.sendmsg([payload]) == len(payload)
+
+        receipt = host_bootstrap._read_service_launch_packet(
+            _KernelFramedChannel(receiver), support_root=fresh.support, runtime_instance_id=INSTANCE)
+
+        assert receipt["runtime_service_launch_id"] == ATTEMPT
+        assert receipt["process_birth_id"] == leader["birth_id"]
+    finally:
+        sender.close()
+        receiver.close()

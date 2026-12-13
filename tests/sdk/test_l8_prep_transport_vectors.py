@@ -170,18 +170,35 @@ def test_ambient_launch_id_is_not_a_launch_receipt(harness, monkeypatch, tmp_pat
 
 
 def test_launch_attempt_replay_is_refused(harness, monkeypatch, tmp_path):
-    """An attempt id already registered for a live host cannot be replayed into a new launch."""
+    """An attempt id already registered for a live host cannot be replayed into a new launch.
+
+    The packet is authentic and names this live attempt, so the refusal is the
+    registered-attempt replay gate, not a missing transport descriptor.
+    """
+    from runtime_protocol import process_binding
+    from tests.sdk.test_l8_service_launch_consumer import INSTANCE, _Channel, _packet
+
     state_path = _state_path(tmp_path)
     state_path.parent.mkdir(parents=True, exist_ok=True)
     state_path.write_text(json.dumps({
         "pid": 4321, "process_birth_id": SCOPED_BIRTH, "support_root": str(state_path.parent),
-        "runtime_service_launch_id": "e" * 32, "runtime_instance_id": "instance-1",
+        "runtime_service_launch_id": "e" * 32, "runtime_instance_id": INSTANCE,
     }), encoding="utf-8")
+    identity = {"pid": os.getpid(), "uid": os.geteuid(), "parent_pid": os.getppid(),
+                "birth_id": host_bootstrap._host_birth_identity(os.getpid()),
+                "process_group": os.getpid(), "session_id": os.getpid()}
+    monkeypatch.setattr(process_binding, "identity", lambda _pid: dict(identity))
     monkeypatch.setenv("ASTRID_RUNTIME_SERVICE_NAME", "pack-host")
     monkeypatch.setenv("ASTRID_RUNTIME_SERVICE_LAUNCH_ID", "e" * 32)
+    monkeypatch.setenv("ASTRID_RUNTIME_CUSTODY_SERVICE_LAUNCH_FD", "9")
+    monkeypatch.setattr(host_bootstrap, "_open_service_launch_channel", lambda _descriptor: _Channel(
+        _packet(harness.support, runtime_instance_id=INSTANCE,
+                runtime_service_launch_id="e" * 32)))
     monkeypatch.setattr(host_bootstrap, "_registered_host_status", lambda _state: "ours")
     monkeypatch.setattr(host_bootstrap, "_host_idle", lambda *_args: True)
     monkeypatch.setattr(host_bootstrap, "_stop_group", lambda *_args, **_kwargs: False)
-    with pytest.raises(host_bootstrap.PackHostBootstrapError):
-        _foreground(harness)
+    value = _foreground_value(harness)
+    value["runtime_instance_id"] = INSTANCE
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="already registered"):
+        host_bootstrap.ensure_pack_host(value, reconfigure_action="restart Astrid", _foreground=True)
     assert json.loads(state_path.read_text(encoding="utf-8"))["runtime_service_launch_id"] == "e" * 32

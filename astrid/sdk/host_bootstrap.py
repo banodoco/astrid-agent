@@ -374,7 +374,11 @@ def _service_launch_descriptor() -> int:
 
 def _open_service_launch_channel(descriptor: int):
     """Adopt the inherited launch channel; nothing else may share its descriptor."""
-    channel = socket.socket(fileno=descriptor)
+    try:
+        channel = socket.socket(fileno=descriptor)
+    except OSError as exc:
+        raise PackHostBootstrapError(
+            "Runtime service launch channel descriptor is not a socket") from exc
     try:
         if channel.family != socket.AF_UNIX or channel.type != socket.SOCK_SEQPACKET:
             raise PackHostBootstrapError(
@@ -1299,14 +1303,18 @@ def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: 
     refusal text so the receipt names why the live host was not attached.
     """
     _check_locked_host_registration(state, support)
-    if (foreground and _linux_pack_host_service()
+    if (sys.platform.startswith("linux")
             and state.get("runtime_service_launch_id") is not None):
+        # The registration's attempt, not the caller's environment or claimed
+        # mode, decides that a current receipt is required. A Linux foreground
+        # caller without the service environment may not retire a supervised
+        # host, and neither may a lifecycle-lock helper.
         receipt = _current_service_launch_receipt()
         if (receipt is None or not _same_support_root(receipt, support)
                 or receipt.get("runtime_service_launch_id")
                 == state.get("runtime_service_launch_id")):
             raise PackHostBootstrapError(
-                "Runtime-supervised foreground host retirement requires its own current launch receipt")
+                "Runtime-supervised host retirement requires its own current launch receipt")
     status = _registered_host_status(state)
     used_receipt = (
         sys.platform == "win32" and status in {"gone", "reused"}
@@ -1329,7 +1337,11 @@ def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: 
 
 
 def _stop_registered_host(state: Mapping[str, Any]) -> None:
-    """Retire a registered host under its lifecycle lock (any Astrid process may)."""
+    """Retire a registered host under its lifecycle lock (any Astrid process may).
+
+    A Runtime-supervised registration still requires this process's own current
+    launch receipt; the lifecycle lock alone does not confer it.
+    """
     try:
         lock_path = Path(str(state.get("support_root") or "")) / "generic-host.lock"
         with lock_path.open("a+") as lock:
