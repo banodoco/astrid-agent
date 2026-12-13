@@ -172,9 +172,11 @@ def _discard_recoverable_outbox(outbox, expected_scope, *, return_kept_count=Fal
                 return "invalid"
             # Another actor's stamped flight (and the suffix queued behind it)
             # is never discarded here; the refusal names the explicit adopt route.
-            from astrid.sdk.timeline.sync import _ADOPT_DISCARD, _claim_flight
+            from astrid.sdk.timeline.sync import _ADOPT_DISCARD, _claim_flight, _claim_pending
 
             _claim_flight(state, route=_ADOPT_DISCARD)
+            # The unsent suffix queued behind the flight may be another live process's commands.
+            _claim_pending(state, route=_ADOPT_DISCARD)
             kind = flight.get("kind") if isinstance(flight, Mapping) else None
             if kind != "assembly-admission" and _is_dry_run_flight(flight):
                 # A preview cannot land: the Runtime keeps nothing for it, so
@@ -204,6 +206,10 @@ def _discard_recoverable_outbox(outbox, expected_scope, *, return_kept_count=Fal
             if changed:
                 outbox.write(state)
             return ("in_flight", kept_count) if return_kept_count else "in_flight"
+        # Queued commands of another live process (no flight covers them) are not discarded here.
+        from astrid.sdk.timeline.sync import _ADOPT_DISCARD, _claim_pending
+
+        _claim_pending(state, route=_ADOPT_DISCARD)
         changed = bool(pending or state.get("rejected") or state.get("conflict") or migrated)
         state["pending"] = []
         for key in ("conflict", "commit_options", "evaluation", "rationale", "media_input", "rejected"):
