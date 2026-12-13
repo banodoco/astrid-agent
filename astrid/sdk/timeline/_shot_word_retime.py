@@ -339,17 +339,20 @@ class ShotWordRetimeInputs:
 
 
 def _mapping(bundle, key, clip):
+    # The clip's own asset entry is not compared: an asset-only swap keeps
+    # timing, and exact binding equality below decides whether a swapped
+    # audio source still proves the same word.
     internal = bundle["shots"][key[1]]["internal_timeline"]
-    asset = internal.get("registry", {}).get("assets", {}).get(clip.get("asset"))
     internal_id = bundle["source_mapping"]["shots"][key[1]].get("internal_timeline_id")
-    return (internal_id, asset, {field: internal.get(field) for field in ("source_window", "time_map", "timeMap")})
+    return (internal_id, {field: internal.get(field) for field in ("source_window", "time_map", "timeMap")})
 
 
 def prove_shot_word_retime(candidate, baseline, key, clip, prior, field, text):
     """Return exact before/after bindings and authored intervals, or no proof."""
     if prior is None or _fps(candidate.bundle) != _fps(baseline.bundle):
         return None
-    if any(prior.get(name) != clip.get(name) for name in (prior.keys() | clip.keys()) - {"at"}):
+    if any(prior.get(name) != clip.get(name)
+           for name in (prior.keys() | clip.keys()) - {"at", "asset", "asset_id"}):
         return None
     try:
         if _mapping(baseline.bundle, key, prior) != _mapping(candidate.bundle, key, clip):
