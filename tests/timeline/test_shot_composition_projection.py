@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-
-
 import copy
 import json
 from pathlib import Path
@@ -9,10 +7,16 @@ from pathlib import Path
 import pytest
 
 from astrid.core.timeline.duration import clip_end_frame, clip_start_frame, clip_timeline_duration
-from astrid.core.timeline.shot_composition import MissingDependencyError, validate_shot_composition
+from astrid.core.timeline.shot_composition import (
+    MissingDependencyError,
+    stable_occurrence_deep_link,
+    stable_output_identity,
+    validate_shot_composition,
+)
 from astrid.core.timeline.shot_composition_projection import (
     ShotCompositionProjectionError,
     _build_track_group,
+    project_runtime_parent_composition,
     project_shot_composition,
 )
 from astrid.core.timeline.validators.meta import MetaValidationError
@@ -325,3 +329,448 @@ def test_shot_only_layer_merge_matches_chapter_render_order_and_keeps_properties
     _track_merge(config, {"tracks": shot_tracks})
     assert [track["id"] for track in config["tracks"]] == fixture["expected_order"]
     assert config["tracks"][3] == shot_tracks[2]
+
+
+# --- Plan 136 SWN-5: Agent audio vectors V1-V6, V8 and RS1.6 (audio.md) ---
+# Decoded-sample readback is TF-1; these tests pin the projection contract:
+# per-occurrence instances, clip/track settings, placement and status. The
+# peak helper mirrors the renderers' effective gain (track muted silences,
+# otherwise track volume by clip volume) with the vectors' 0.50 tone factor.
+
+def _swn5_revision(source, shot_id, revision_id, *, audio_track, audio_clip_id,
+                   audio_asset_id, audio_clip_extra=None, clip_ms=4000):
+    template = next(
+        item for item in source["shot_revisions"]
+        if item["shot_id"] == "shot-alpha" and item["revision_id"] == "rev-a"
+    )
+    revision = copy.deepcopy(template)
+    revision["shot_id"] = shot_id
+    revision["revision_id"] = revision_id
+    revision["internal_timeline_revision"]["revision_id"] = f"internal-{revision_id}"
+    timeline = revision["internal_timeline_revision"]["timeline"]
+    timeline["tracks"] = [{"id": "video", "kind": "visual"}, audio_track]
+    audio_clip = {
+        "id": audio_clip_id, "clip_type": "media", "track": "audio",
+        "at_ms": 0, "duration_ms": clip_ms, "asset_id": audio_asset_id,
+    }
+    if audio_clip_extra:
+        audio_clip.update(audio_clip_extra)
+    timeline["clips"] = [
+        {"id": f"{shot_id}-video", "clip_type": "media", "track": "video",
+         "at_ms": 0, "duration_ms": clip_ms, "asset_id": "alpha-image"},
+        audio_clip,
+    ]
+    return revision
+
+
+def _swn5_graph(*, reverse=False, same_revision=False, cafe_track_volume=0.2,
+                cafe_clip_extra=None, bar_track_extra=None, bar_clip_extra=None,
+                u2_duration_ms=3000, u2_at_ms=3000, u2_status=None):
+    source = graph()
+    beta = next(r for r in source["shot_revisions"] if r["shot_id"] == "shot-beta")
+    cafe_track = {"id": "audio", "kind": "audio"}
+    if cafe_track_volume is not None:
+        cafe_track["volume"] = cafe_track_volume
+    cafe = _swn5_revision(
+        source, "shot-cafe", "rev-a", audio_track=cafe_track,
+        audio_clip_id="cafe-audio", audio_asset_id="tone-a",
+        audio_clip_extra=cafe_clip_extra,
+    )
+    if same_revision:
+        bar = None
+        bar_specs = ("shot-cafe", "rev-a")
+    else:
+        bar_track = {"id": "audio", "kind": "audio"}
+        if bar_track_extra:
+            bar_track.update(bar_track_extra)
+        bar = _swn5_revision(
+            source, "shot-bar", "rev-b", audio_track=bar_track,
+            audio_clip_id="bar-audio", audio_asset_id="tone-b",
+            audio_clip_extra=bar_clip_extra,
+        )
+        bar_specs = ("shot-bar", "rev-b")
+    # Beta first: the cafe revision's dependency is registered in order.
+    source["shot_revisions"] = [beta, cafe] if bar is None else [beta, cafe, bar]
+    originals = {row["occurrence_id"]: row for row in source["occurrences"]}
+    rows = []
+    for occurrence_id, shot_id, revision_id, at_ms, duration_ms in (
+        ("occ-1", "shot-cafe", "rev-a", 0, 3000),
+        ("occ-2", bar_specs[0], bar_specs[1], u2_at_ms, u2_duration_ms),
+    ):
+        row = copy.deepcopy(originals[occurrence_id])
+        row.update({
+            "shot_id": shot_id, "revision_id": revision_id,
+            "at_ms": at_ms, "duration_ms": duration_ms, "track": "picture",
+        })
+        row["stable_deep_link"] = stable_occurrence_deep_link(
+            "project-001", "document-primary", shot_id, revision_id, occurrence_id)
+        row["output_identity"] = stable_output_identity(
+            "project-001", "document-primary", occurrence_id)
+        rows.append(row)
+    if u2_status is not None:
+        rows[1]["status"] = u2_status
+    if reverse:
+        rows.reverse()
+    for index, row in enumerate(rows):
+        row["ordinal"] = index
+    source["occurrences"] = rows
+    return source
+
+
+def _swn5_base(*, loose_audio=False):
+    tracks = [{"id": "picture", "kind": "visual"}, {"id": "score", "kind": "audio"}]
+    clips = [{"id": "score", "clipType": "media", "track": "score",
+              "at": 0, "hold": 6, "asset": "score-source"}]
+    assets = {"score-source": {"type": "audio", "file": "score.wav"}}
+    if loose_audio:
+        # The loose lane's 0.5 level sits on its track row, so its definition
+        # differs from both child lanes and merges with neither (V8c).
+        tracks.append({"id": "audio", "kind": "audio", "volume": 0.5})
+        clips.append({"id": "loose-220", "clipType": "media", "track": "audio",
+                      "at": 0, "hold": 6, "asset": "loose-source"})
+        assets["loose-source"] = {"type": "audio", "file": "loose.wav"}
+    return {
+        "output": {"fps": 24, "resolution": "1280x720"},
+        "tracks": tracks, "clips": clips, "registry": {"assets": assets},
+    }
+
+
+def _swn5_audio(projected, occurrence_id, source_clip_id):
+    clip = next(
+        item for item in projected.config["clips"]
+        if item.get("shot_occurrence_id") == occurrence_id
+        and item["app"]["astrid_shot_composition"]["source_clip_id"] == source_clip_id
+    )
+    tracks = {track["id"]: track for track in projected.config["tracks"]}
+    return clip, tracks[clip["track"]]
+
+
+def _swn5_peak(clip, track):
+    if track.get("muted") is True:
+        return 0.0
+    return 0.5 * float(track.get("volume", 1)) * float(clip.get("volume", 1))
+
+
+def _swn5_score(projected):
+    return next(item for item in projected.config["clips"] if item["id"] == "score")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_swn5_v1_v2_identity_reads_same_at_fixed_times(reverse):
+    # V1 forward and V2 reversed ordinals: identical readback at fixed
+    # times. Occurrence order carries no sound meaning (audio.md V1/V2).
+    projected = project_shot_composition(_swn5_graph(reverse=reverse), base_config=_swn5_base())
+    reads = {}
+    for occurrence_id, source_clip_id, asset in (
+        ("occ-1", "cafe-audio", "tone-a"),
+        ("occ-2", "bar-audio", "tone-b"),
+    ):
+        clip, track = _swn5_audio(projected, occurrence_id, source_clip_id)
+        assert clip.get("asset", clip.get("asset_id")) == asset
+        assert track["kind"] == "audio"
+        reads[occurrence_id] = (
+            _swn5_peak(clip, track),
+            clip_start_frame(clip, 24),
+            clip_end_frame(clip, 24),
+            clip["track"],
+        )
+    assert reads["occ-1"][:3] == (pytest.approx(0.10), 0, 72)
+    assert reads["occ-2"][:3] == (pytest.approx(0.50), 72, 144)
+    assert reads["occ-1"][3] != reads["occ-2"][3]
+    score = _swn5_score(projected)
+    assert score == _swn5_base()["clips"][0]
+
+
+def test_swn5_v3_mutes_only_the_u2_instance():
+    clip_muted = project_shot_composition(
+        _swn5_graph(reverse=True, bar_clip_extra={"muted": True}),
+        base_config=_swn5_base(),
+    )
+    clip, track = _swn5_audio(clip_muted, "occ-2", "bar-audio")
+    assert clip["volume"] == 0
+    assert _swn5_peak(clip, track) == 0
+    assert (clip_start_frame(clip, 24), clip_end_frame(clip, 24)) == (72, 144)
+    first_clip, first_track = _swn5_audio(clip_muted, "occ-1", "cafe-audio")
+    assert _swn5_peak(first_clip, first_track) == pytest.approx(0.10)
+
+    track_muted = project_shot_composition(
+        _swn5_graph(reverse=True, bar_track_extra={"muted": True}),
+        base_config=_swn5_base(),
+    )
+    clip, track = _swn5_audio(track_muted, "occ-2", "bar-audio")
+    assert track.get("muted") is True
+    assert _swn5_peak(clip, track) == 0
+    assert (clip_start_frame(clip, 24), clip_end_frame(clip, 24)) == (72, 144)
+    first_clip, first_track = _swn5_audio(track_muted, "occ-1", "cafe-audio")
+    assert first_track.get("muted") is not True
+    assert _swn5_peak(first_clip, first_track) == pytest.approx(0.10)
+
+
+def test_swn5_v4_trims_only_u2_at_frame_132():
+    base = _swn5_base()
+    uncut = project_shot_composition(_swn5_graph(same_revision=True), base_config=base)
+    before, _ = _swn5_audio(uncut, "occ-1", "cafe-audio")
+    cut = project_shot_composition(
+        _swn5_graph(same_revision=True, u2_duration_ms=2500), base_config=base)
+    u2, _ = _swn5_audio(cut, "occ-2", "cafe-audio")
+    assert (clip_start_frame(u2, 24), clip_end_frame(u2, 24)) == (72, 132)
+    assert u2["at"] + clip_timeline_duration(u2) == pytest.approx(5.5)
+    after, _ = _swn5_audio(cut, "occ-1", "cafe-audio")
+    assert after == before
+    assert (clip_start_frame(after, 24), clip_end_frame(after, 24)) == (0, 72)
+    assert not any(
+        item.get("shot_occurrence_id") == "occ-2"
+        and item["app"]["astrid_shot_composition"]["source_clip_id"] == "cafe-audio"
+        and item["at"] < 6.0
+        and item["at"] + clip_timeline_duration(item) > 5.5
+        for item in cut.config["clips"]
+    )
+    assert _swn5_score(cut) == _swn5_score(uncut)
+
+
+def test_swn5_v6_free_score_invariant_under_trim_and_move():
+    base = _swn5_base()
+    uncut = project_shot_composition(_swn5_graph(same_revision=True), base_config=base)
+    cut = project_shot_composition(
+        _swn5_graph(same_revision=True, u2_duration_ms=2500), base_config=base)
+    moved = project_shot_composition(
+        _swn5_graph(same_revision=True, u2_duration_ms=2500, u2_at_ms=3500),
+        base_config=base,
+    )
+    assert _swn5_score(cut) == _swn5_score(uncut) == _swn5_score(moved)
+    u2, _ = _swn5_audio(moved, "occ-2", "cafe-audio")
+    assert (clip_start_frame(u2, 24), clip_end_frame(u2, 24)) == (84, 144)
+    assert not any(
+        item.get("shot_occurrence_id") == "occ-2"
+        and item["app"]["astrid_shot_composition"]["source_clip_id"] == "cafe-audio"
+        and item["at"] < 3.5
+        and item["at"] + clip_timeline_duration(item) > 3.0
+        for item in moved.config["clips"]
+    )
+
+
+def test_swn5_v5_clap_shift_is_exact_at_rational_fps():
+    source = graph()
+    beta = next(r for r in source["shot_revisions"] if r["shot_id"] == "shot-beta")
+    template = next(
+        item for item in source["shot_revisions"]
+        if item["shot_id"] == "shot-alpha" and item["revision_id"] == "rev-a"
+    )
+
+    def revision(revision_id, clap_at_ms):
+        row = copy.deepcopy(template)
+        row["shot_id"] = "shot-clap"
+        row["revision_id"] = revision_id
+        row["internal_timeline_revision"]["revision_id"] = f"internal-{revision_id}"
+        timeline = row["internal_timeline_revision"]["timeline"]
+        timeline["tracks"] = [
+            {"id": "video", "kind": "visual"}, {"id": "audio", "kind": "audio"}]
+        timeline["clips"] = [
+            {"id": "clap-picture", "clip_type": "media", "track": "video",
+             "at_ms": 0, "duration_ms": 5005, "asset_id": "alpha-image"},
+            {"id": "clap", "clip_type": "media", "track": "audio",
+             "at_ms": clap_at_ms, "hold": 1001 / 30000, "asset_id": "clap-source"},
+        ]
+        return row
+
+    # u2 source in-point raised 30 frames (1001 ms): its authored clap clip
+    # starts 1001 ms earlier in child time, window [4004, 8008) ms unchanged.
+    source["shot_revisions"] = [beta, revision("rev-a", 3003), revision("rev-b", 2002)]
+    originals = {row["occurrence_id"]: row for row in source["occurrences"]}
+    rows = []
+    for occurrence_id, revision_id, at_ms in (
+        ("occ-1", "rev-a", 0), ("occ-2", "rev-b", 4004)):
+        row = copy.deepcopy(originals[occurrence_id])
+        row.update({
+            "shot_id": "shot-clap", "revision_id": revision_id,
+            "at_ms": at_ms, "duration_ms": 4004, "track": "picture",
+        })
+        row["stable_deep_link"] = stable_occurrence_deep_link(
+            "project-001", "document-primary", "shot-clap", revision_id, occurrence_id)
+        row["output_identity"] = stable_output_identity(
+            "project-001", "document-primary", occurrence_id)
+        rows.append(row)
+    for index, row in enumerate(rows):
+        row["ordinal"] = index
+    source["occurrences"] = rows
+    base = _swn5_base()
+    base["clips"] = [{"id": "score", "clipType": "media", "track": "score",
+                      "at": 0, "hold": 8.008, "asset": "score-source"}]
+    projected = project_shot_composition(source, base_config=base)
+    fps = 30000 / 1001
+    first, _ = _swn5_audio(projected, "occ-1", "clap")
+    second, _ = _swn5_audio(projected, "occ-2", "clap")
+    assert round(first["at"] * 48000) == 144144
+    assert round(second["at"] * 48000) == 288288
+    assert round(second["at"] * 48000) - 336336 == -48048
+    assert clip_start_frame(first, fps) == 90
+    assert clip_start_frame(second, fps) == 180
+    assert _swn5_score(projected) == base["clips"][0]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_swn5_v8_draft_occurrence_carries_status_on_its_audio_instance(reverse):
+    # 126 RS1.3 / audio.md V8a: draft occurrence status applies to its audio.
+    # The clip stays in the authored projection on an instance row carrying
+    # the draft status; the other occurrence's row is unaffected.
+    projected = project_shot_composition(
+        _swn5_graph(reverse=reverse, u2_status="draft"), base_config=_swn5_base())
+    clip, track = _swn5_audio(projected, "occ-2", "bar-audio")
+    assert track.get("status") == "draft"
+    assert (clip_start_frame(clip, 24), clip_end_frame(clip, 24)) == (72, 144)
+    first_clip, first_track = _swn5_audio(projected, "occ-1", "cafe-audio")
+    assert first_track.get("status") is None
+    assert clip["track"] != first_clip["track"]
+    assert _swn5_peak(first_clip, first_track) == pytest.approx(0.10)
+    occurrence = next(
+        row for row in projected.config["app"]["astrid_shot_composition"]["occurrences"]
+        if row["occurrence_id"] == "occ-2"
+    )
+    assert occurrence.get("status") == "draft"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_swn5_v8_guide_child_track_keeps_its_status(reverse):
+    # Audio.md V8b: guide child audio track status survives the merge.
+    projected = project_shot_composition(
+        _swn5_graph(reverse=reverse, bar_track_extra={"status": "guide"}),
+        base_config=_swn5_base(),
+    )
+    clip, track = _swn5_audio(projected, "occ-2", "bar-audio")
+    assert track.get("status") == "guide"
+    assert _swn5_peak(clip, track) == pytest.approx(0.50)
+    first_clip, first_track = _swn5_audio(projected, "occ-1", "cafe-audio")
+    assert first_track.get("status") is None
+    assert clip["track"] != first_clip["track"]
+    assert _swn5_peak(first_clip, first_track) == pytest.approx(0.10)
+
+
+def test_swn5_v8_parent_loose_audio_lane_collides_with_nothing():
+    # Audio.md V8c: a parent loose track also id "audio" merges nothing;
+    # child instances read as V1 while the parent stem keeps its own clip.
+    projected = project_shot_composition(
+        _swn5_graph(), base_config=_swn5_base(loose_audio=True))
+    tracks = {track["id"]: track for track in projected.config["tracks"]}
+    loose = next(item for item in projected.config["clips"] if item["id"] == "loose-220")
+    assert loose["track"] == "audio"
+    assert tracks["audio"]["volume"] == pytest.approx(0.5)
+    assert _swn5_peak(loose, tracks["audio"]) == pytest.approx(0.25)
+    first_clip, first_track = _swn5_audio(projected, "occ-1", "cafe-audio")
+    second_clip, second_track = _swn5_audio(projected, "occ-2", "bar-audio")
+    assert first_clip["track"] != "audio"
+    assert second_clip["track"] != "audio"
+    assert first_clip["track"] != second_clip["track"]
+    assert _swn5_peak(first_clip, first_track) == pytest.approx(0.10)
+    assert _swn5_peak(second_clip, second_track) == pytest.approx(0.50)
+
+
+def test_swn5_rs16_child_volume_times_occurrence_gain_reads_peak_010():
+    # RS1.6 shared spelling: child clip volume 0.2 by occurrence gain 0.5
+    # reads 0.10 in both projections; child clip muted reads silence.
+    authored = _swn5_graph(
+        same_revision=True, cafe_track_volume=None,
+        cafe_clip_extra={"volume": 0.2},
+    )
+    authored["occurrences"] = authored["occurrences"][:1]
+    authored["occurrences"][0]["gain"] = 0.5
+    projected = project_shot_composition(authored, base_config=_swn5_base())
+    clip, _track = _swn5_audio(projected, "occ-1", "cafe-audio")
+    assert clip["volume"] == pytest.approx(0.10)
+
+    muted = _swn5_graph(
+        same_revision=True, cafe_track_volume=None,
+        cafe_clip_extra={"volume": 0.2, "muted": True},
+    )
+    muted["occurrences"] = muted["occurrences"][:1]
+    muted["occurrences"][0]["gain"] = 0.5
+    projected = project_shot_composition(muted, base_config=_swn5_base())
+    clip, track = _swn5_audio(projected, "occ-1", "cafe-audio")
+    assert clip["volume"] == 0
+    assert clip["app"]["astrid_shot_composition"]["muted"] is True
+    assert _swn5_peak(clip, track) == 0
+
+
+def test_swn5_v4_cut_round_trip_through_detached_realm():
+    # SWN-5 round trip: submit the V4 cut (3000 -> 2500 ms on the second use)
+    # through DetachedRealm, reload the landed document and project it.
+    from astrid.sdk.timeline._command_state import present
+    from astrid.sdk.timeline.commit import _digest, _manifest
+    from tests.editing_conformance.test_doc_patch_v2 import change, patch, submit
+    from tests.sdk.test_timeline_commit_provider import DetachedRealm
+    from tests.sdk.test_timeline_commit_provider_document import document_fixture
+
+    picture_media = "sha256:" + "1" * 64
+    tone_media = "sha256:" + "3" * 64
+    document = document_fixture()
+    internal = document["internal_timeline_revisions"][0]
+    payload = internal["payload"]
+    payload["tracks"] = [
+        {"id": "picture", "kind": "visual"},
+        {"id": "audio", "kind": "audio", "volume": 0.2},
+    ]
+    payload["clips"].append({
+        "id": "tone-a", "track": "audio", "asset": "tone-a",
+        "clipType": "media", "at": 0, "hold": 3,
+    })
+    payload["registry"]["assets"]["tone-a"] = {
+        "media_id": tone_media, "type": "audio", "file": "tone-a.wav",
+    }
+    internal["content_digest"] = _digest(payload)
+    rows = document["parent_revision"]["payload"]["occurrences"]
+    for row, start_ms in zip(rows, (0, 3000)):
+        row["placement"]["start_ms"] = start_ms
+        row["duration_ms"] = 3000
+        row["source_offset"] = {"start": 0, "end": 3000}
+    document["parent_revision"]["content_digest"] = _digest(
+        document["parent_revision"]["payload"])
+    document["dependency_manifest"] = _manifest(
+        document["shot_revisions"], document["internal_timeline_revisions"],
+        [
+            {"media_id": picture_media, "content_digest": picture_media},
+            {"media_id": tone_media, "content_digest": tone_media},
+        ],
+        [],
+    )
+
+    def project(document):
+        return project_runtime_parent_composition(
+            {
+                **document["parent_revision"],
+                "project_id": document["project_id"],
+                "timeline_id": document["timeline_id"],
+            },
+            shot_revisions=document["shot_revisions"],
+            internal_timeline_revisions=document["internal_timeline_revisions"],
+        )
+
+    realm = DetachedRealm(document)
+    before_clip, _ = _swn5_audio(project(document), "occ-a", "tone-a")
+    result = submit(
+        realm,
+        patch(change(
+            ["occurrences", "occurrence_id:occ-b", "duration_ms"],
+            present(3000), 2500)),
+        reads=[],
+    )
+    assert result["data"]["status"] == "accepted"
+    reloaded = realm.documents[realm.head["revision_id"]]
+    landed = {
+        row["occurrence_id"]: row
+        for row in reloaded["parent_revision"]["payload"]["occurrences"]
+    }
+    assert landed["occ-b"]["duration_ms"] == 2500
+    assert landed["occ-a"] == {
+        row["occurrence_id"]: row for row in rows
+    }["occ-a"]
+    after = project(reloaded)
+    first_clip, first_track = _swn5_audio(after, "occ-a", "tone-a")
+    second_clip, second_track = _swn5_audio(after, "occ-b", "tone-a")
+    assert (clip_start_frame(second_clip, 24), clip_end_frame(second_clip, 24)) == (72, 132)
+    assert (clip_start_frame(first_clip, 24), clip_end_frame(first_clip, 24)) == (0, 72)
+    # Placement fields are unchanged; provenance output identity follows the
+    # landed parent revision, so it is not part of this comparison.
+    placement = ("id", "at", "hold", "track", "asset")
+    assert {key: first_clip.get(key) for key in placement} == {
+        key: before_clip.get(key) for key in placement}
+    assert _swn5_peak(first_clip, first_track) == pytest.approx(0.10)
+    assert _swn5_peak(second_clip, second_track) == pytest.approx(0.10)

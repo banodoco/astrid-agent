@@ -326,6 +326,42 @@ def _add_assets(registry: dict[str, Any], revision: Mapping[str, Any]) -> None:
         assets[asset_id] = entry
 
 
+def _track_merge(config: dict[str, Any], timeline: Mapping[str, Any]) -> None:
+    """Merge shot tracks into a film track list without occurrence grouping.
+
+    Retained for the parent layer-merge coverage that predates grouped
+    occurrence projection; grouped projection uses ``_build_track_group``.
+    """
+    tracks = config.setdefault("tracks", [])
+    by_id = {row.get("id"): row for row in tracks if isinstance(row, Mapping)}
+    shot_tracks = timeline.get("tracks", [])
+    for index, raw in enumerate(shot_tracks):
+        track = _mapping(raw, "internal_timeline_revision.timeline.tracks[]")
+        track_id = track.get("id")
+        if not isinstance(track_id, str) or not track_id:
+            raise ShotCompositionProjectionError("internal track id must be a non-empty string")
+        if track_id not in by_id:
+            # Keep shot-only layers adjacent to the nearest preceding layer
+            # shared with the film, preserving the shot's local layer order.
+            preceding = next((str(item.get("id")) for item in reversed(shot_tracks[:index])
+                              if isinstance(item, Mapping) and item.get("id") in by_id), None)
+            following = next((str(item.get("id")) for item in shot_tracks[index + 1:]
+                              if isinstance(item, Mapping) and item.get("id") in by_id), None)
+            if following is None:
+                # A shot-only suffix belongs after the film's complete track list,
+                # including unrelated film-only layers such as music.
+                insert_at = len(tracks)
+            elif preceding is not None:
+                insert_at = next(i + 1 for i, item in enumerate(tracks) if str(item.get("id")) == preceding)
+            else:
+                # With no preceding shared layer, anchor before the nearest
+                # following shared layer while retaining unrelated prefix rows.
+                insert_at = next((i for i, item in enumerate(tracks) if str(item.get("id")) == following), len(tracks))
+            merged = copy.deepcopy(dict(track))
+            tracks.insert(insert_at, merged)
+            by_id[track_id] = merged
+
+
 def _build_track_group(
     config: dict[str, Any], timeline: Mapping[str, Any], occurrence: Mapping[str, Any],
     fallback_tracks: list[dict[str, Any]],
@@ -354,6 +390,17 @@ def _build_track_group(
         app["group"] = {"id": occurrence["occurrence_id"], "sourceTrack": track_id}
         group.append(projected)
 
+    occurrence_status = occurrence.get("status")
+    if not isinstance(occurrence_status, str) or not occurrence_status:
+        occurrence_status = None
+
+    def stamp_status(row: dict[str, Any]) -> None:
+        # Effective status resolves clip > track > occurrence (126 RS1.3):
+        # a child track carrying its own status keeps it; otherwise the
+        # occurrence status travels on this audio instance row.
+        if "status" not in row and occurrence_status is not None:
+            row["status"] = occurrence_status
+
     for index, raw in enumerate(shot_tracks):
         track = _mapping(raw, "internal_timeline_revision.timeline.tracks[]")
         track_id = track.get("id")
@@ -366,6 +413,7 @@ def _build_track_group(
             track_ids[track_id] = projected_id
             projected = copy.deepcopy(dict(track))
             projected["id"] = projected_id
+            stamp_status(projected)
             tracks.append(projected)
             by_id[projected_id] = projected
         elif track_id not in by_id:
@@ -380,8 +428,30 @@ def _build_track_group(
             else:
                 insert_at = next((i for i, item in enumerate(tracks) if str(item.get("id")) == following), len(tracks))
             merged = copy.deepcopy(dict(track))
+            stamp_status(merged)
             tracks.insert(insert_at, merged)
             by_id[track_id] = merged
+        else:
+            # One instance per occurrence and child track (Plan 136 SWN-5):
+            # a bare audio id is shared only when the existing row already
+            # carries this child definition and effective status. Identical
+            # definitions keep the pinned shared-lane behaviour; differing
+            # settings, a colliding parent lane, or a per-occurrence status
+            # split into this occurrence's own instance beside the bare row.
+            existing = by_id[track_id]
+            effective_status = track.get("status") or occurrence_status
+            if dict(existing) == dict(track) and existing.get("status") == effective_status:
+                continue
+            projected_id = f"{occurrence['occurrence_id']}~{track_id}"
+            if projected_id in by_id:
+                continue
+            track_ids[track_id] = projected_id
+            projected = copy.deepcopy(dict(track))
+            projected["id"] = projected_id
+            stamp_status(projected)
+            insert_at = next(i for i, row in enumerate(tracks) if row.get("id") == track_id)
+            tracks.insert(insert_at + 1, projected)
+            by_id[projected_id] = projected
 
     declared_ids = {track.get("id") for track in shot_tracks}
     for raw in timeline.get("clips", []):
@@ -487,6 +557,10 @@ def _project_clip(
     if not isinstance(app, dict):
         app = {}
         clip["app"] = app
+    muted = bool(
+        occurrence.get("muted", occurrence.get("mute", False))
+        or clip.get("muted", clip.get("mute", False))
+    )
     app["astrid_shot_composition"] = {
         "project_id": occurrence.get("project_id"),
         "timeline_id": occurrence.get("timeline_id"),
@@ -499,16 +573,30 @@ def _project_clip(
         "source_offset": copy.deepcopy(occurrence.get("source_offset", 0)),
         "speed": occurrence_speed,
         "gain": occurrence.get("gain", 1),
-        "muted": bool(occurrence.get("muted", occurrence.get("mute", False))),
+        "muted": muted,
         "source_clip_id": original_id,
     }
     gain = occurrence.get("gain", 1)
-    # Only write volume when the clip already has one or the gain changes it;
-    # an absent volume means unity, and inventing 1.0 would unmute footage.
-    if isinstance(gain, (int, float)) and not isinstance(gain, bool) and ("volume" in clip or float(gain) != 1.0):
-        clip["volume"] = float(clip.get("volume", 1)) * float(gain)
-    if bool(occurrence.get("muted", occurrence.get("mute", False))):
+    # Child gain spelling is ``volume`` (Plan 136 RS1.6); ``gain`` remains an
+    # accepted authored alias when no volume is present, matching the App
+    # reader. Track volume stays on the per-occurrence track row and the
+    # renderers multiply track by clip gain, so it is not folded in here.
+    child_volume = clip.get("volume", clip.get("gain"))
+    if muted:
         clip["volume"] = 0
+    elif isinstance(gain, (int, float)) and not isinstance(gain, bool) and (
+        (isinstance(child_volume, (int, float)) and not isinstance(child_volume, bool))
+        or float(gain) != 1.0
+    ):
+        # Only write volume when the clip already has one or the gain
+        # changes it; an absent volume means unity, and inventing 1.0
+        # would unmute footage.
+        base = (
+            child_volume
+            if isinstance(child_volume, (int, float)) and not isinstance(child_volume, bool)
+            else 1
+        )
+        clip["volume"] = float(base) * float(gain)
     return clip
 
 
