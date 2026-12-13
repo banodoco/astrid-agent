@@ -3,6 +3,7 @@
 Each case builds a small log archive (one `<N>_<job>.txt` per job, GitHub timestamps on every line) and compares it
 with a ceiling and a baseline pass list.
 """
+import datetime as _dt
 import importlib.util
 from pathlib import Path
 
@@ -841,8 +842,6 @@ def test_counted_jobs_emit_summary_rows():
 
 
 # --- moving-group expiry (fifth column): a row is valid strictly before its expiry, then fails closed ---------
-
-import datetime as _dt
 
 NOW = _dt.datetime(2026, 6, 1, 12, 0, tzinfo=_dt.timezone.utc)
 MEMBER = "tests/m.py::test_member"
