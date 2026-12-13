@@ -2,8 +2,10 @@
 """Validate focused-proof selectors and run each separately with a JUnit report."""
 import os
 import re
+import shlex
 import subprocess
 import sys
+import tomllib
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -11,6 +13,12 @@ from pathlib import Path
 KIND = 'python'
 H3_ENGINE_TEST = 'tests/packs/h3_av/test_pack_testkit.py'
 H3_ENGINE_LANE = ['bash', 'scripts/worker-env/h3-engine-deps.sh']
+# Whole files whose integration tests are offline CPU proof; exact paths only.
+OFFLINE_CPU_INTEGRATION_FILES = frozenset({
+    'tests/integrations/test_machine_provider_contract_cpu.py',
+    'tests/integrations/test_remote_machine_cpu.py',
+    'tests/integrations/test_workflow_file_placements_cpu.py',
+})
 
 if KIND == "python":
     SIMPLE = r"tests/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.py(?:::[A-Za-z0-9_][A-Za-z0-9_]*(?:\[[A-Za-z0-9_.-]+\])?)*"
@@ -53,9 +61,47 @@ def deselections(value):
         raise ValueError("deselect is only supported for pytest")
     return chosen
 
+def _default_marker_expression():
+    """The -m filter from pyproject addopts (the single source); fail closed if unrecognized."""
+    config = Path.cwd() / 'pyproject.toml'
+    if not config.is_file():
+        raise ValueError(f'missing default pytest configuration: {config}')
+    try:
+        data = tomllib.loads(config.read_text(encoding='utf-8'))
+        addopts = data['tool']['pytest']['ini_options']['addopts']
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, KeyError, TypeError) as exc:
+        raise ValueError(f'unrecognized default pytest configuration: {config}') from exc
+    if isinstance(addopts, str):
+        words = shlex.split(addopts)
+    elif isinstance(addopts, list) and all(isinstance(word, str) for word in addopts):
+        words = [word for item in addopts for word in shlex.split(item)]
+    else:
+        raise ValueError(f'unrecognized default marker filter: {addopts!r}')
+    if words.count('-m') != 1 or words.index('-m') + 1 >= len(words):
+        raise ValueError(f'unrecognized default marker filter: {addopts!r}')
+    expression = words[words.index('-m') + 1]
+    terms = re.split(r'\s+and\s+', expression.strip())
+    names = []
+    for term in terms:
+        match = re.fullmatch(r'not\s+([A-Za-z_][A-Za-z0-9_]*)', term.strip())
+        if match is None:
+            raise ValueError(f'unrecognized default marker filter: {expression!r}')
+        names.append(match.group(1))
+    if names.count('integration') != 1 or len(set(names)) != len(names):
+        raise ValueError(f'unrecognized default marker filter: {expression!r}')
+    return ' and '.join('integration' if name == 'integration' else f'not {name}' for name in names)
+
+def marker_override(selector):
+    """Marker override for an exact listed whole file; None keeps the original argv."""
+    if KIND != 'python' or selector not in OFFLINE_CPU_INTEGRATION_FILES:
+        return None
+    return _default_marker_expression()
+
 def pytest_command(selector, report, deselect=()):
     pytest = [*H3_ENGINE_LANE, 'run'] if uses_h3_engine(selector) else [sys.executable, '-m', 'pytest']
-    return [*pytest, '-q', '-rA', selector, *(arg for node in deselect for arg in ('--deselect', node)), f'--junitxml={report}']
+    override = marker_override(selector)
+    marker = ['-m', override] if override else []
+    return [*pytest, '-q', '-rA', *marker, selector, *(arg for node in deselect for arg in ('--deselect', node)), f'--junitxml={report}']
 
 def trailer(message):
     # git's trailer parser excludes lookalikes in the body and handles the final block.
@@ -135,6 +181,14 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(trailer('Subject\n\nProof: one two\n'), 'one two')
         for message in ('Subject\n\nbody Proof: nope\n', 'Subject\n\nProof: a\nProof: b\n'):
             with self.assertRaises(ValueError): trailer(message)
+    def test_node_selector_keeps_original_argv(self):
+        for selector in ('tests/integrations/test_machine_provider_contract_cpu.py::test_x',
+                         'tests/integrations/test_remote_machine_cpu.py::TestThing::test_y[param]',
+                         'tests/test_example.py'):
+            with self.subTest(selector=selector):
+                self.assertIsNone(marker_override(selector))
+                self.assertEqual(pytest_command(selector, 'r.xml'),
+                                 [sys.executable, '-m', 'pytest', '-q', '-rA', selector, '--junitxml=r.xml'])
     def test_h3_engine_file_and_node(self):
         self.assertTrue(uses_h3_engine(H3_ENGINE_TEST))
         self.assertTrue(uses_h3_engine(f'{H3_ENGINE_TEST}::test_real_tiny_h3_one_euler_step_and_receipt'))
