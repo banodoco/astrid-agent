@@ -368,13 +368,16 @@ def _validate_linux_zombies(process, snapshot, custody, *, observed_members=(), 
 
 
 def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str) -> None:
-    from .process_group import _census_complete, _process_snapshot, adopt_release17_linux_birth, scoped_linux_identity
+    from .process_group import (_census_complete, _process_snapshot, adopt_release17_linux_birth,
+                                release17_refusal_hint, scoped_linux_identity)
 
-    outcome, leader_birth = adopt_release17_linux_birth(pgid, leader_birth)
+    outcome, adopted = adopt_release17_linux_birth(pgid, leader_birth)
     if outcome == "ended":
         return  # Recorded under another boot: no member can exist now.
-    if leader_birth is None:
-        raise OSError("legacy or unscoped process group journal cannot authorize signalling")
+    if adopted is None:
+        raise OSError("legacy or unscoped process group journal cannot authorize signalling"
+                      + release17_refusal_hint(leader_birth, pgid))
+    leader_birth = adopted
     snapshot = _process_snapshot()
     if not _census_complete(snapshot):
         raise OSError("process group census incomplete")

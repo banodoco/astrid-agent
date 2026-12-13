@@ -260,7 +260,8 @@ def test_recovered_group_refuses_member_drift_before_any_signal(agent_census_wal
 
 # Linux journals: the Agent walk over Runtime observations (38-06), with the
 # Release 14-17 ``<boot_id>:<start_ticks>`` journal kept as an upgrade vector.
-BOOT, PIDNS, OWNER = "boot", "7", 1000
+# Release 14-17 always wrote the kernel boot id: a canonical lowercase UUID.
+BOOT, EARLIER, PIDNS, OWNER = "7f1d03e2-fdcd-4efb-9579-050eb5f308ee", "0b7e6f60-2c1d-4f6a-9d0e-3a5b8c9d1e2f", "7", 1000
 
 
 def _scoped(ticks, *, boot=BOOT, pidns=PIDNS):
@@ -298,7 +299,7 @@ def test_linux_recovery_uses_runtime_walk_with_checked_leader(linux_walk):
     # namespace and owner is adopted as that leader's scoped birth.
     linux_walk.live(100, 5)
     linux_walk.live(101, 6)
-    platform_helpers.signal_observed_group(100, platform.KILL, leader_birth="boot:5")
+    platform_helpers.signal_observed_group(100, platform.KILL, leader_birth=f"{BOOT}:5")
     assert linux_walk.sent == [(101, _scoped(6), platform.KILL), (100, _scoped(5), platform.KILL)]
 
 
@@ -313,8 +314,13 @@ def test_linux_recovery_refuses_a_replaced_leader_before_any_signal(linux_walk):
     # Same boot, different start ticks: the PID was reused. Never adopted.
     linux_walk.live(100, 9)
     linux_walk.live(101, 10)
-    with pytest.raises(OSError, match="legacy or unscoped"):
-        platform_helpers.signal_observed_group(100, platform.KILL, leader_birth="boot:5")
+    with pytest.raises(OSError, match="legacy or unscoped") as refused:
+        platform_helpers.signal_observed_group(100, platform.KILL, leader_birth=f"{BOOT}:5")
+    assert str(refused.value) == (
+        "legacy or unscoped process group journal cannot authorize signalling; the task-scope journal holds "
+        "a Release 14-17 record of process group 100 that cannot be proved in this boot: reboot, or delete "
+        "that journal entry only after confirming no process of that group is alive "
+        "(check: `pgrep -g 100` prints nothing)")
     with pytest.raises(OSError, match="absent or changed"):
         platform_helpers.signal_observed_group(100, platform.KILL, leader_birth=_scoped(5))
     assert linux_walk.sent == []
@@ -329,13 +335,13 @@ def test_linux_recovery_without_its_leader_signals_no_member(linux_walk, leader_
     linux_walk.live(101, 6)
     expected = "legacy or unscoped" if leader_state == "reaped" else "absent or changed"
     with pytest.raises(OSError, match=expected):
-        platform_helpers.signal_observed_group(100, platform.TERM, leader_birth="boot:5")
+        platform_helpers.signal_observed_group(100, platform.TERM, leader_birth=f"{BOOT}:5")
     assert linux_walk.sent == []
 
 
 def test_linux_recovery_of_an_empty_group_stays_quiet(linux_walk):
     # A Release 14-17 journal from an earlier boot: its group cannot exist.
-    platform_helpers.signal_observed_group(100, platform.TERM, leader_birth="earlier-boot:5")
+    platform_helpers.signal_observed_group(100, platform.TERM, leader_birth=f"{EARLIER}:5")
     # A scoped journal whose group has no member left.
     platform_helpers.signal_observed_group(100, platform.TERM, leader_birth=_scoped(5))
     assert linux_walk.sent == []
@@ -346,7 +352,7 @@ def test_linux_recovery_of_an_earlier_boot_journal_never_observes_or_signals(lin
     linux_walk.live(100, 5)
     linux_walk.live(101, 6)
     monkeypatch.setattr(process_group, "_process_snapshot", lambda: pytest.fail("census for an ended boot"))
-    platform_helpers.signal_observed_group(100, platform.KILL, leader_birth="earlier-boot:5")
+    platform_helpers.signal_observed_group(100, platform.KILL, leader_birth=f"{EARLIER}:5")
     assert linux_walk.sent == []
 
 
@@ -355,30 +361,43 @@ def test_linux_recovery_refuses_a_release17_journal_outside_the_owner_scope(linu
     linux_walk.live(100, 5, **({"uid": OWNER + 1} if change == "uid" else {"pidns": "8"}))
     linux_walk.live(101, 6)
     with pytest.raises(OSError, match="legacy or unscoped"):
-        platform_helpers.signal_observed_group(100, platform.KILL, leader_birth="boot:5")
+        platform_helpers.signal_observed_group(100, platform.KILL, leader_birth=f"{BOOT}:5")
     assert linux_walk.sent == []
 
 
 @pytest.mark.parametrize("pid,birth,expected", [
-    (100, "boot:5", ("scoped", _scoped(5))),
+    (100, f"{BOOT}:5", ("scoped", _scoped(5))),
     (100, _scoped(5), ("scoped", _scoped(5))),
-    (100, "earlier-boot:5", ("ended", None)),
-    (100, "boot:6", ("diagnostic", None)),        # same boot, PID reused
-    (101, "boot:5", ("diagnostic", None)),        # other owner
-    (102, "boot:5", ("diagnostic", None)),        # other PID namespace
-    (103, "boot:5", ("diagnostic", None)),        # absent: its namespace is unknown
+    (100, f"{EARLIER}:5", ("ended", None)),        # a valid UUID that is not this boot
+    (100, f"{BOOT}:6", ("diagnostic", None)),      # same boot, PID reused
+    (101, f"{BOOT}:5", ("diagnostic", None)),      # other owner
+    (102, f"{BOOT}:5", ("diagnostic", None)),      # other PID namespace
+    (103, f"{BOOT}:5", ("diagnostic", None)),      # absent: its namespace is unknown
     (100, None, ("diagnostic", None)),            # missing record
     (100, "", ("diagnostic", None)),
-    (100, "boot:5:6", ("diagnostic", None)),      # contradictory or malformed record
-    (100, "boot:", ("diagnostic", None)),
+    (100, f"{BOOT}:5:6", ("diagnostic", None)),    # contradictory or malformed record
+    (100, f"{BOOT}:", ("diagnostic", None)),
     (100, ":5", ("diagnostic", None)),
-    (100, "boot:5x", ("diagnostic", None)),
-    (100, " boot:5", ("diagnostic", None)),
-    (100, "proc-start-ticks:5;boot:boot", ("diagnostic", None)),
-    (100, "boot:5;pidns:7", ("diagnostic", None)),
-    ("100", "boot:5", ("diagnostic", None)),
-    (1, "boot:5", ("diagnostic", None)),
-    (0, "earlier-boot:5", ("diagnostic", None)),
+    (100, f"{BOOT}:5x", ("diagnostic", None)),
+    (100, f" {BOOT}:5", ("diagnostic", None)),
+    (100, f"proc-start-ticks:5;boot:{BOOT}", ("diagnostic", None)),
+    (100, f"{BOOT}:5;pidns:7", ("diagnostic", None)),
+    # Only the kernel's canonical lowercase UUID is a Release 14-17 boot id;
+    # any other token is never evidence that a boot ended.
+    (100, "proc-start-ticks:123", ("diagnostic", None)),
+    (100, "garbage:5", ("diagnostic", None)),
+    (100, "boot:5", ("diagnostic", None)),
+    (100, "windows-creation:5", ("diagnostic", None)),
+    (100, f"{BOOT.upper()}:5", ("diagnostic", None)),
+    (100, f"{EARLIER.upper()}:5", ("diagnostic", None)),
+    (100, f"{BOOT.replace('-', '')}:5", ("diagnostic", None)),
+    (100, f"{{{BOOT}}}:5", ("diagnostic", None)),
+    (100, f"urn:uuid:{BOOT}:5", ("diagnostic", None)),
+    (100, f"{BOOT.replace('-', '')}----:5", ("diagnostic", None)),  # UUID() parses it; not canonical
+    (100, "-" * 36 + ":5", ("diagnostic", None)),                    # UUID() refuses it
+    ("100", f"{BOOT}:5", ("diagnostic", None)),
+    (1, f"{BOOT}:5", ("diagnostic", None)),
+    (0, f"{EARLIER}:5", ("diagnostic", None)),
 ])
 def test_release17_birth_adoption_is_bounded_and_owner_scoped(linux_walk, pid, birth, expected):
     linux_walk.live(100, 5)
@@ -394,15 +413,15 @@ def test_release17_birth_adoption_needs_a_scoped_observer(linux_walk, monkeypatc
     if observer == "denied":
         monkeypatch.setattr(platform, "process_identity", lambda pid: (_ for _ in ()).throw(PermissionError("denied")))
     elif observer == "unscoped":
-        me["birth_id"] = "boot:1"
+        me["birth_id"] = f"{BOOT}:1"
     elif observer == "absent":
         del linux_walk.identities[os.getpid()]
     else:
         del me["uid"]
         if observer == "neither-uid":  # owner scope needs a positive UID match
             del linux_walk.identities[100]["uid"]
-    assert process_group.adopt_release17_linux_birth(100, "boot:5") == ("diagnostic", None)
-    assert process_group.adopt_release17_linux_birth(100, "earlier-boot:5") == (
+    assert process_group.adopt_release17_linux_birth(100, f"{BOOT}:5") == ("diagnostic", None)
+    assert process_group.adopt_release17_linux_birth(100, f"{EARLIER}:5") == (
         ("ended", None) if observer.endswith("uid") else ("diagnostic", None))
 
 
@@ -412,10 +431,10 @@ def test_scoped_birth_needs_no_observation_to_pass_adoption(monkeypatch):
 
 
 @pytest.mark.parametrize("journal,leader,signalled", [
-    ("earlier-boot:5", True, False),   # dropped: that boot ended
-    ("earlier-boot:5", False, False),  # dropped, although this boot reused the PGID
-    ("boot:5", True, True),            # adopted: the crashed host's live group is reaped
-    ("boot:4", True, False),           # same boot, PID reused: unrelated, never signalled
+    (f"{EARLIER}:5", True, False),   # dropped: that boot ended
+    (f"{EARLIER}:5", False, False),  # dropped, although this boot reused the PGID
+    (f"{BOOT}:5", True, True),            # adopted: the crashed host's live group is reaped
+    (f"{BOOT}:4", True, False),           # same boot, PID reused: unrelated, never signalled
 ])
 def test_linux_orphan_journal_from_release17_is_adopted_or_dropped(linux_walk, monkeypatch, tmp_path,
                                                                    journal, leader, signalled):

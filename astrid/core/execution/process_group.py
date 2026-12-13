@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -159,6 +160,29 @@ def linux_birth_scope(birth: Any) -> tuple[str, str, str] | None:
     return match.groups() if match is not None else None
 
 
+def release17_linux_birth(birth: Any) -> tuple[str, str] | None:
+    """``(boot_id, start_ticks)`` of a Release 14-17 record, which always holds
+    the kernel's canonical lowercase UUID boot id; any other token is not one."""
+    legacy = re.fullmatch(r"([^\s:;]+):([0-9]+)", birth) if isinstance(birth, str) else None
+    try:
+        if legacy is None or str(uuid.UUID(legacy.group(1))) != legacy.group(1):
+            return None
+    except ValueError:
+        return None
+    return legacy.group(1), legacy.group(2)
+
+
+def release17_refusal_hint(birth: Any, pgid: Any, marker: Any = None) -> str:
+    """Operator remedy for an unadoptable Release 14-17 record; nothing is deleted."""
+    if release17_linux_birth(birth) is None:
+        return ""
+    held = f"{marker} holds" if marker else "the task-scope journal holds"
+    target = Path(marker).name if marker else "that journal entry"
+    return (f"; {held} a Release 14-17 record of process group {pgid} that cannot be proved in this boot: "
+            f"reboot, or delete {target} only after confirming no process of that group is alive "
+            f"(check: `pgrep -g {pgid}` prints nothing)")
+
+
 def adopt_release17_linux_birth(pid: Any, birth: Any) -> tuple[str, str | None]:
     """Bounded upgrade rule for a Release 14-17 ``<boot_id>:<start_ticks>`` journal.
 
@@ -168,10 +192,11 @@ def adopt_release17_linux_birth(pid: Any, birth: Any) -> tuple[str, str | None]:
     boot record is adopted only from a live process with the recorded start
     ticks, in the observer's PID namespace, owned by the observer's UID. The
     record lacks namespace and owner, so absence or a mismatch proves nothing.
+    Only a canonical UUID boot id is a Release 14-17 record.
     """
     if linux_birth_scope(birth) is not None:
         return "scoped", birth
-    legacy = re.fullmatch(r"([^\s:;]+):([0-9]+)", birth) if isinstance(birth, str) else None
+    legacy = release17_linux_birth(birth)
     if legacy is None or type(pid) is not int or pid <= 1:
         return "diagnostic", None
     try:
@@ -179,12 +204,12 @@ def adopt_release17_linux_birth(pid: Any, birth: Any) -> tuple[str, str | None]:
         if observer is None:
             return "diagnostic", None
         _, boot, pidns = linux_birth_scope(observer["birth_id"])
-        if legacy.group(1) != boot:
+        if legacy[0] != boot:
             return "ended", None
         identity = scoped_linux_identity(pid)
     except OSError:
         return "diagnostic", None
-    if (identity is None or linux_birth_scope(identity["birth_id"]) != (legacy.group(2), boot, pidns)
+    if (identity is None or linux_birth_scope(identity["birth_id"]) != (legacy[1], boot, pidns)
             or type(identity.get("uid")) is not int or identity["uid"] != observer.get("uid")):
         return "diagnostic", None
     return "scoped", identity["birth_id"]

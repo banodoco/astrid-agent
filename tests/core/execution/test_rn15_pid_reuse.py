@@ -245,14 +245,14 @@ def test_parent_replacement_after_census_never_adopts_or_signals(monkeypatch, du
             groups._signal_valid_tree_members(process, {200: child}, 15, snapshot, strict=True)
 
 
-@pytest.mark.parametrize("legacy", ["77", "boot:77", "proc-start-ticks:77;boot:boot"])
+@pytest.mark.parametrize("legacy", ["77", "boot:77", "proc-start-ticks:77;boot:boot", "7f1d03e2-fdcd-4efb-9579-050eb5f308ee:77"])
 def test_legacy_group_journal_never_authorizes_signal(monkeypatch, legacy):
     from astrid.core.execution import platform_helpers
 
     monkeypatch.setattr(groups.sys, "platform", "linux")
-    # The observer is in boot "boot"; the journalled leader 1234 is not
+    # The observer is in boot 7f1d03e2-fdcd-4efb-9579-050eb5f308ee; the journalled leader 1234 is not
     # observable there, so no Release 14-17 adoption can apply.
-    me = {"pid": os.getpid(), "uid": 1000, "birth_id": "proc-start-ticks:1;boot:boot;pidns:7"}
+    me = {"pid": os.getpid(), "uid": 1000, "birth_id": "proc-start-ticks:1;boot:7f1d03e2-fdcd-4efb-9579-050eb5f308ee;pidns:7"}
     monkeypatch.setattr(groups.platform, "process_identity", lambda pid: dict(me) if pid == me["pid"] else None)
     monkeypatch.setattr(groups.platform, "signal_process", lambda *_a: pytest.fail("legacy journal signalled"))
     monkeypatch.setattr(groups, "_process_snapshot", lambda: pytest.fail("legacy journal reached census"))
@@ -264,12 +264,12 @@ def test_release17_group_journal_from_an_ended_boot_never_signals_or_observes(mo
     from astrid.core.execution import platform_helpers
 
     monkeypatch.setattr(groups.sys, "platform", "linux")
-    me = {"pid": os.getpid(), "uid": 1000, "birth_id": "proc-start-ticks:1;boot:boot;pidns:7"}
+    me = {"pid": os.getpid(), "uid": 1000, "birth_id": "proc-start-ticks:1;boot:7f1d03e2-fdcd-4efb-9579-050eb5f308ee;pidns:7"}
     monkeypatch.setattr(groups.platform, "process_identity",
                         lambda pid: dict(me) if pid == me["pid"] else pytest.fail("observed an ended boot's PID"))
     monkeypatch.setattr(groups.platform, "signal_process", lambda *_a: pytest.fail("legacy journal signalled"))
     monkeypatch.setattr(groups, "_process_snapshot", lambda: pytest.fail("legacy journal reached census"))
-    assert platform_helpers._signal_linux_observed_group(1234, 15, "earlier-boot:77") is None
+    assert platform_helpers._signal_linux_observed_group(1234, 15, "0b7e6f60-2c1d-4f6a-9d0e-3a5b8c9d1e2f:77") is None
 
 
 @pytest.mark.parametrize("fault", ["old-live", "old-clock-missing", "new-clock-missing",

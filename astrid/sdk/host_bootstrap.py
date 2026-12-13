@@ -795,6 +795,14 @@ def _descendant_snapshot(pid: int) -> dict[int, tuple[str, int]]:
     return descendants
 
 
+def _release17_hint(state: Mapping[str, Any], birth: Any, pid: Any) -> str:
+    """Name the registration marker in an unadoptable Release 14-17 refusal."""
+    from astrid.core.execution.process_group import release17_refusal_hint
+    root = state.get("support_root")
+    marker = Path(root) / "generic-host.json" if isinstance(root, str) and root else "generic-host.json"
+    return release17_refusal_hint(birth, pid, marker)
+
+
 def _registered_host_status(state: Mapping[str, Any]) -> str:
     """Classify a host registration without any launcher-side custody.
 
@@ -817,11 +825,13 @@ def _registered_host_status(state: Mapping[str, Any]) -> str:
         return "reused"
     if sys.platform.startswith("linux"):
         from astrid.core.execution.process_group import adopt_release17_linux_birth
-        outcome, birth = adopt_release17_linux_birth(pid, birth)
+        outcome, adopted = adopt_release17_linux_birth(pid, birth)
         if outcome == "ended":
             return "gone"  # registered under another boot
-        if birth is None:
-            raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only; retirement blocked")
+        if adopted is None:
+            raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only; retirement blocked"
+                                         + _release17_hint(state, birth, pid))
+        birth = adopted
     if sys.platform == "win32":
         # Windows has no POSIX process-group census. Runtime binds identity to
         # a kernel process handle (including the creation FILETIME), so use
@@ -1083,12 +1093,14 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
     if pgid <= 1 or pgid == platform.process_group(os.getpid()):
         raise PackHostBootstrapError("refusing to signal an unsafe process group")
     if sys.platform.startswith("linux"):
-        from astrid.core.execution.process_group import adopt_release17_linux_birth
-        outcome, leader_birth = adopt_release17_linux_birth(pgid, leader_birth)
+        from astrid.core.execution.process_group import adopt_release17_linux_birth, release17_refusal_hint
+        outcome, adopted = adopt_release17_linux_birth(pgid, leader_birth)
         if outcome == "ended":
             return False  # registered under another boot: nothing to stop
-        if leader_birth is None:
-            raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only")
+        if adopted is None:
+            raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only"
+                                         + release17_refusal_hint(leader_birth, pgid, "generic-host.json"))
+        leader_birth = adopted
     grace = _GROUP_GRACE_SECONDS if grace is None else grace
     forced = False
     for sig, wait in ((platform.TERM, grace), (platform.KILL, 3.0)):
@@ -1219,7 +1231,8 @@ def _terminate_old_host(state: Mapping[str, Any], *, foreground: bool = False,
         if outcome == "ended":
             return False  # registered under another boot: never signalled
         if outcome != "scoped":
-            raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only; retirement blocked")
+            raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only; retirement blocked"
+                                         + _release17_hint(state, state.get("process_birth_id"), state.get("pid")))
     status = _registered_host_status(state) if status is None else status
     if status == "foreign":
         raise PackHostBootstrapError("registered pid is not this Astrid pack host; not signalled")
