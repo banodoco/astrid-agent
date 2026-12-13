@@ -160,6 +160,13 @@ def _placement_commands(bundle, pin, verified, *, on, duration, track, clip_id, 
     if lane is not None and not active(lane):
         suggestion = 'A1' if kind == 'audio' else 'V1'
         raise TimelineEditError(f'track {track!r} is not active; use --track {suggestion}')
+    if kind in ('video', 'audio'):
+        media_duration = verified.get('duration_seconds')
+        if (isinstance(media_duration, (int, float)) and not isinstance(media_duration, bool)
+                and media_duration > 0 and duration > media_duration
+                and round(duration * 1000) <= round(float(media_duration) * 1000)):
+            # A hold rounded up by less than a millisecond ends at the media end.
+            duration = float(media_duration)
     row = {'id': clip_id or 'clip-' + uuid.uuid4().hex,
            'clipType': 'audio' if kind == 'audio' else 'media', 'track': track,
            'asset': asset_alias or pin['asset'], 'at': on, 'hold': duration, **dict(values or {})}

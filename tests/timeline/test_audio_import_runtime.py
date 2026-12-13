@@ -199,3 +199,23 @@ def test_corrupt_wav_is_refused_before_catalog_or_timeline_write(realm, tmp_path
         session.add_media(source, on=0, duration=1)
     assert writer.list_timeline_commits(candidate['project_id'], candidate['timeline_id']) == history
     assert not writer.requests
+
+
+def test_wav_hold_a_rounding_hair_over_media_is_accepted(realm, tmp_path):  # noqa: F811
+    service, writer, candidate = realm
+    session = session_for(service, writer, candidate, tmp_path / 'outbox.json')
+    source = wav(tmp_path / 'voice.wav')  # exactly 2.0 s of audio
+    # banodoco/astrid-dev#1727: a hold rounded up by a hair (1.7917 s asked on
+    # a 1.791667 s file) was refused as exceeding the media, although the
+    # excess is below the millisecond precision clips are stored at.
+    added = session.add_media(source, on=0, duration=2.000033, clip_id='voice',
+                              idempotency_key='hair-over')
+    parent = added['data']['canonical_document']['parent_revision']['payload']
+    clip = next(row for row in parent['clips'] if row['id'] == 'voice')
+    assert clip['from'] == 0
+    assert clip['hold'] == clip['to'] - clip['from']
+    assert clip['to'] <= 2.001
+    history = writer.list_timeline_commits(candidate['project_id'], candidate['timeline_id'])
+    with pytest.raises(CommandError, match='exceeds media'):
+        session.add_media(source, on=4, duration=3, idempotency_key='too-long')
+    assert writer.list_timeline_commits(candidate['project_id'], candidate['timeline_id']) == history

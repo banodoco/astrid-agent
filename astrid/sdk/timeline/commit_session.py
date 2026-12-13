@@ -720,6 +720,14 @@ class Timeline(Checkout):
             asset_alias = self._identity_cache.setdefault(identity_key, "media-" + uuid.uuid4().hex)
         length = requested_duration if requested_duration is not None else number(
             verified.get("duration_seconds") or 1.0, "hold", positive=True)
+        if kind in ("video", "audio"):
+            media_duration = verified.get("duration_seconds")
+            if (isinstance(media_duration, (int, float)) and not isinstance(media_duration, bool)
+                    and media_duration > 0
+                    and _decimal(source_in) + _decimal(length) > _decimal(media_duration)
+                    and round((source_in + length) * 1000) <= round(float(media_duration) * 1000)):
+                # A hold rounded up by less than a millisecond ends at the media end.
+                length = _fit_within(source_in, media_duration)
         shot_limit = None
         deferred_overrun_ms = None
         if shot is not None:
