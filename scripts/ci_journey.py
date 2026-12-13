@@ -39,6 +39,7 @@ if __package__:
         M4_4A_PROVISIONAL_AGENT_REF,
         M4_4A_REQUIRED_AGENT_ANCESTORS,
         FIX17_BROWSER_LEGS,
+        FRESH_UPDATE_JOB_IDS,
         RELEASE13_WINDOWS_JOB_ID,
         RELEASE1_MODES,
         validate_job,
@@ -52,6 +53,7 @@ else:
         M4_4A_PROVISIONAL_AGENT_REF,
         M4_4A_REQUIRED_AGENT_ANCESTORS,
         FIX17_BROWSER_LEGS,
+        FRESH_UPDATE_JOB_IDS,
         RELEASE13_WINDOWS_JOB_ID,
         RELEASE1_MODES,
         validate_job,
@@ -3516,7 +3518,7 @@ def _execute_owned(args: argparse.Namespace, root: Path, data: Path,
         if not settled_sentinel["alive"]:
             raise RuntimeError("Unrelated sentinel exited before journey settlement")
         result["checks"]["unrelated_sentinel"] = "pass"
-        if (getattr(args, "job_id", None) in {"direct-linux-fresh", "direct-macos-fresh"}
+        if (getattr(args, "job_id", None) in FRESH_UPDATE_JOB_IDS
                 and args.leg == "fresh-install" and getattr(args, "mode", "direct") == "direct"):
             if __package__:
                 from . import journey_fresh_update
