@@ -6,10 +6,14 @@ Only the provider's own calls are in-memory (its driver records events and
 returns a fixed PNG); the facade, placement admission, Runtime daemon,
 generic host, machine journal and output harvest are all real.
 
-Evidence pinned here, with exact digests: the admitted request policy
+Evidence pinned here, with exact digests: the frozen consumer references
 (``machine_ref`` and ``pack_digest`` for the pinned contribution), the worker
 envelope SHA-256 the driver records at submit, and the receipt manifest
-SHA-256 the host publishes for the fetched result.
+SHA-256 the host publishes for the fetched result. Each journey cross-checks
+the admitted Runtime task, attempt and placement policy against the worker
+envelope and the fetched receipt, hashes the raw fetched manifest bytes
+against the published digest per call or lease, and requires the exact
+result association and digest, with a mismatch control per comparison.
 """
 from __future__ import annotations
 
@@ -35,6 +39,12 @@ pytestmark = pytest.mark.integration
 
 REPO = Path(__file__).resolve().parents[2]
 
+# Frozen consumer references for the documented example pack, independent
+# of the mutable guide YAML: a drift in docs/packs/creating-packs.md must
+# fail here instead of moving the expected pin on the same run.
+FROZEN_REFS = {"burst": "example_cloud.burst@1.0.0#cdc00215f835",
+               "rented": "example_cloud.rented@1.0.0#e21c79e6e26b"}
+
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -58,10 +68,14 @@ def write_documented_pack(collection: Path) -> SimpleNamespace:
             _documented_block(f"example_cloud/extensions/generation.machine/{kind}.yaml"), encoding="utf-8")
     driver = folder / "driver.py"
     driver.write_text(_documented_block("example_cloud/extensions/generation.machine/driver.py"), encoding="utf-8")
+    # Frozen independently of the guide: the written YAML must hash to
+    # these references, so a documented example drift fails instead of
+    # silently moving the pin the journeys compare against.
     refs = {kind: f"example_cloud.{kind}@1.0.0#"
             + _sha256((folder / f"{kind}.yaml").read_bytes())[:12]
             for kind in ("burst", "rented")}
-    return SimpleNamespace(pack=pack, folder=folder, driver=driver, refs=refs,
+    assert refs == FROZEN_REFS, "documented guide YAML drifted from the frozen consumer references"
+    return SimpleNamespace(pack=pack, folder=folder, driver=driver, refs=dict(FROZEN_REFS),
                            digest=pack_digest(pack))
 
 
@@ -144,6 +158,149 @@ def _task_machine(state, result):
     return shown.data["result"]["machine"]
 
 
+def _require_equal(label, expected, actual):
+    if actual != expected:
+        raise AssertionError(f"{label} mismatch: expected {expected!r}, got {actual!r}")
+
+
+def _assert_mismatch(label, expected, actual):
+    with pytest.raises(AssertionError, match="mismatch"):
+        _require_equal(label, expected, actual)
+
+
+def _runtime_task(state, result):
+    """The admitted Runtime task record and its decoded placement policy."""
+    shown_result = state.client.tasks.show(result.task_id)
+    assert shown_result.ok, shown_result.to_dict()
+    shown = shown_result.data
+    raw_policy = shown["spec"]["spec"]["inputs"]["placement_policy"]
+    policy = json.loads(raw_policy) if isinstance(raw_policy, str) else raw_policy
+    return shown, policy
+
+
+def _managed_result_rows(state, result):
+    listed = state.client.tasks.list_managed_outputs(result.task_id)
+    assert listed.ok, listed.to_dict()
+    data = listed.data
+    rows = data[0] if isinstance(data, list) and data and isinstance(data[0], list) else data
+    if isinstance(rows, dict):
+        rows = rows.get("items", [])
+    return [row for row in rows if isinstance(row, dict) and row.get("role") == "result"]
+
+
+def _check_machine_evidence(state, result, *, kind, job, receipt_key, module,
+                            recorded_envelope_sha256=None):
+    """Cross-check Runtime admission, worker envelope, fetched receipt and result.
+
+    Every comparison is exact: the envelope document the provider saved
+    must agree with the Runtime task, attempt and placement policy; the
+    fetched receipt manifest must agree with that envelope; the published
+    machine digest must hash the raw fetched manifest bytes for this call
+    or lease; and the single result row must name the exact Runtime
+    managed-output association and PNG digest.
+    """
+    from copy import deepcopy
+
+    shown, policy = _runtime_task(state, result)
+    _require_equal("runtime task_id", result.task_id, shown["task_id"])
+    _require_equal("runtime task_id", shown["task_id"], job.task_id)
+    _require_equal("runtime attempt_id", shown["attempt_id"], job.attempt_id)
+    attempt = job.attempt
+    assert attempt is not None, "admitted machine job must carry its attempt"
+    _require_equal("admitted attempt task_id", shown["task_id"], attempt.task_id)
+    _require_equal("admitted attempt attempt_id", shown["attempt_id"], attempt.attempt_id)
+    _require_equal("admitted attempt project_id", shown["project_id"], attempt.project_id)
+
+    envelope = job.worker_document()
+    admission = envelope["admission"]
+    _require_equal("envelope task_identity", shown["task_id"], envelope["task_identity"])
+    _require_equal("envelope attempt_identity", shown["attempt_id"], envelope["attempt_identity"])
+    _require_equal("envelope idempotency_key", attempt.idempotency_key, envelope["idempotency_key"])
+    _require_equal("envelope placement_class", policy["kind"], admission["placement_class"])
+    _require_equal("envelope engine_ref", policy["engine"], admission["engine_ref"])
+    _require_equal("envelope machine_ref", FROZEN_REFS[kind], admission["machine_ref"])
+    _require_equal("runtime policy machine_ref", FROZEN_REFS[kind], policy["machine_ref"])
+    _require_equal("envelope pack_digest", state.documented.digest, admission["pack_digest"])
+    _require_equal("runtime policy pack_digest", state.documented.digest, policy["pack_digest"])
+    _require_equal("envelope lifecycle", policy["lifecycle"], admission["lifecycle"])
+    _require_equal("envelope paid", policy["paid"], admission["paid"])
+    _require_equal("runtime policy lifecycle", admission["lifecycle"], policy["lifecycle"])
+    _require_equal("envelope provider_binding", attempt.provider_binding, admission["provider_binding"])
+    _require_equal("envelope approval_sha256", attempt.approval_sha256, admission["approval_sha256"])
+    _require_equal("envelope fence", attempt.fence, admission["fence"])
+    _require_equal("job policy machine_ref", FROZEN_REFS[kind], job.policy["machine_ref"])
+    _require_equal("job policy pack_digest", state.documented.digest, job.policy["pack_digest"])
+
+    envelope_digest = job.worker_digest(envelope)
+    if recorded_envelope_sha256 is not None:
+        _require_equal("recorded envelope sha256", envelope_digest, recorded_envelope_sha256)
+
+    receipt = module._RECEIPTS[receipt_key]
+    _require_equal("receipt envelope sha256", envelope_digest, receipt["envelope_sha256"])
+    _require_equal("receipt task_id", envelope["task_identity"], receipt["task_id"])
+    _require_equal("receipt attempt_id", envelope["attempt_identity"], receipt["attempt_id"])
+    _require_equal("receipt fence", admission["fence"], receipt["fence"])
+    _require_equal("receipt idempotency_key", envelope["idempotency_key"], receipt["idempotency_key"])
+    png_digest = "sha256:" + _sha256(module.RESULT_PNG)
+    _require_equal("receipt output count", 1, len(receipt["outputs"]))
+    receipt_output = receipt["outputs"][0]
+    _require_equal("receipt output content_hash", png_digest, receipt_output["content_hash"])
+    _require_equal("receipt output path", "result.png", receipt_output["path"])
+    _require_equal("receipt output role", "result", receipt_output["role"])
+    _require_equal("receipt output bytes", len(module.RESULT_PNG), receipt_output["bytes"])
+
+    machine = shown["result"]["machine"]
+    _require_equal("published machine id", receipt_key, machine["id"])
+    _require_equal("published manifest_sha256", _sha256(receipt["manifest_bytes"]),
+                   machine["manifest_sha256"])
+
+    rows = [row for row in result.to_dict()["manifest"]["outputs"] if row.get("role") == "result"]
+    _require_equal("result row count", 1, len(rows))
+    row = rows[0]
+    _require_equal("result digest", png_digest, row["digest"])
+    _require_equal("result object_id", row["digest"], row["object_id"])
+    _require_equal("result task_id", shown["task_id"], row["task_id"])
+    _require_equal("result attempt_id", shown["attempt_id"], row["attempt_id"])
+    _require_equal("result project_id", shown["project_id"], row["project_id"])
+    _require_equal("result run_id", shown["run_id"], row["run_id"])
+    _require_equal("result filename", "result.png", row["filename"])
+    assert row.get("association_id"), "result row must name its managed-output association"
+
+    managed_rows = _managed_result_rows(state, result)
+    _require_equal("managed result row count", 1, len(managed_rows))
+    managed = managed_rows[0]
+    _require_equal("result association_id", managed["association_id"], row["association_id"])
+    _require_equal("managed association task_id", row["task_id"], managed["task_id"])
+    _require_equal("managed association attempt_id", row["attempt_id"], managed["attempt_id"])
+    _require_equal("managed association digest", row["digest"], managed["digest"])
+    _require_equal("managed association object_id", row["object_id"], managed["object_id"])
+
+    return SimpleNamespace(shown=shown, policy=policy, envelope=deepcopy(envelope),
+                           admission=admission, receipt=receipt, machine=machine,
+                           row=row, managed=managed, png_digest=png_digest,
+                           runtime_task_id=shown["task_id"],
+                           runtime_attempt_id=shown["attempt_id"])
+
+
+def _machine_mismatch_controls(evidence, *, module):
+    """Each comparison above must fail on a mutated copy of its evidence."""
+    envelope = evidence.envelope
+    _assert_mismatch("envelope task_identity", evidence.runtime_task_id, "stale-task")
+    _assert_mismatch("envelope attempt_identity", evidence.runtime_attempt_id, "stale-attempt")
+    _assert_mismatch("envelope machine_ref", envelope["admission"]["machine_ref"],
+                     FROZEN_REFS["rented"] if envelope["admission"]["machine_ref"] == FROZEN_REFS["burst"]
+                     else FROZEN_REFS["burst"])
+    _assert_mismatch("envelope pack_digest", envelope["admission"]["pack_digest"], "0" * 64)
+    _assert_mismatch("receipt fence", envelope["admission"]["fence"], evidence.receipt["fence"] + 1)
+    _assert_mismatch("receipt idempotency_key", envelope["idempotency_key"], "stale-key")
+    _assert_mismatch("receipt output content_hash", evidence.png_digest,
+                     "sha256:" + _sha256(b"not the png"))
+    _assert_mismatch("published manifest_sha256", _sha256(evidence.receipt["manifest_bytes"]),
+                     "0" * 64)
+    _assert_mismatch("result digest", evidence.png_digest, "sha256:" + _sha256(b"not the png"))
+    _assert_mismatch("result association_id", evidence.managed["association_id"], "managed-output-stale")
+
+
 @pytest.mark.timeout(600)
 def test_per_call_provider_runs_through_facade_and_host(machine_journey):
     state = machine_journey
@@ -188,6 +345,10 @@ def test_per_call_provider_runs_through_facade_and_host(machine_journey):
     ops = [e[1] for e in driver_events(driver, "burst")]
     assert ops[0] == "binding"
     assert "submit" in ops and "poll" in ops and "fetch" in ops
+    evidence = _check_machine_evidence(state, result, kind="burst", job=job,
+                                       receipt_key=call_id, module=module,
+                                       recorded_envelope_sha256=envelope[0])
+    _machine_mismatch_controls(evidence, module=module)
 
 
 @pytest.mark.timeout(600)
@@ -210,6 +371,13 @@ def test_retained_provider_runs_through_facade_and_host(machine_journey):
     assert machine["placement"] == "rented"
     assert machine["machine"] == "example_cloud.rented"
     assert re.fullmatch(r"[0-9a-f]{64}", machine["manifest_sha256"])
+    # The published digest must hash the raw fetched manifest for this
+    # lease, and the envelope and receipt must agree with the admitted
+    # Runtime task, attempt and policy (see _check_machine_evidence).
+    lease_job = module._RENTED_JOBS[machine["id"]]
+    evidence = _check_machine_evidence(state, result, kind="rented", job=lease_job,
+                                       receipt_key=machine["id"], module=module)
+    _machine_mismatch_controls(evidence, module=module)
 
 
 @pytest.mark.timeout(900)
@@ -233,9 +401,22 @@ def test_same_host_alternates_per_call_and_retained_through_one_entry(machine_jo
         assert machine["placement"] == kind
         assert machine["machine"] == f"example_cloud.{kind}"
         assert re.fullmatch(r"[0-9a-f]{64}", machine["manifest_sha256"])
-        rows = [r for r in result.to_dict()["manifest"]["outputs"] if r.get("role") == "result"]
-        assert rows and any(_sha256(module.RESULT_PNG) in str(value)
-                            for row in rows for value in row.values())
+        # Exact evidence on every leg: published digest hashes the raw
+        # fetched manifest for this call or lease, the envelope and
+        # receipt agree with the admitted Runtime task, attempt and
+        # policy, and the single result row names the exact association
+        # and PNG digest (never a substring match).
+        if kind == "burst":
+            recorded = [e[2] for e in driver_events(driver, "burst") if e[1] == "envelope_sha256"][-1]
+            evidence = _check_machine_evidence(state, result, kind=kind,
+                                               job=module._JOBS[machine["id"]],
+                                               receipt_key=machine["id"], module=module,
+                                               recorded_envelope_sha256=recorded)
+        else:
+            evidence = _check_machine_evidence(state, result, kind=kind,
+                                               job=module._RENTED_JOBS[machine["id"]],
+                                               receipt_key=machine["id"], module=module)
+        _machine_mismatch_controls(evidence, module=module)
         if kind == "burst":
             call_ids.append(machine["id"])
 
