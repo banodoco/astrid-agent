@@ -6,8 +6,10 @@ authenticated the sender.  Everything else is transport and is refused.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
+import select
 import socket
 import struct
 import sys
@@ -491,8 +493,11 @@ def test_retirement_requires_a_receipt_for_this_support_root(tmp_path, monkeypat
 class _KernelFramedChannel:
     """Real SEQPACKET framing; only the credential layer is shimmed.
 
-    This sandbox denies SO_PASSCRED and SO_PEERCRED with EPERM, so the kernel
-    cannot attach SCM_CREDENTIALS. Message boundaries and bytes are real.
+    Message boundaries and bytes are real.  The credential layer itself is
+    measured by ``test_real_parent_child_kernel_credentials``, which asks the
+    kernel for SO_PASSCRED and SO_PEERCRED and skips only when the sandbox
+    refuses those options with EPERM.  This shim keeps the framing test
+    independent of that permission.
     """
 
     def __init__(self, channel):
@@ -534,3 +539,159 @@ def test_real_socketpair_frames_one_whole_canonical_packet(fresh, leader, monkey
     finally:
         sender.close()
         receiver.close()
+
+
+def _read_exact(descriptor, size):
+    chunks = bytearray()
+    while len(chunks) < size:
+        ready, _, _ = select.select([descriptor], [], [], 10.0)
+        assert ready, "child produced no credential proof within 10 seconds"
+        chunk = os.read(descriptor, size - len(chunks))
+        assert chunk, "child closed the pipe before the credential proof"
+        chunks.extend(chunk)
+    return bytes(chunks)
+
+
+def _read_to_close(descriptor):
+    chunks = bytearray()
+    while True:
+        ready, _, _ = select.select([descriptor], [], [], 10.0)
+        assert ready, "child produced no credential proof within 10 seconds"
+        chunk = os.read(descriptor, 65536)
+        if not chunk:
+            return bytes(chunks)
+        chunks.extend(chunk)
+
+
+@pytest.mark.linux_native
+@pytest.mark.kernel_credentials
+def test_real_parent_child_kernel_credentials(fresh, leader):
+    """A real parent/child SEQPACKET pair carries kernel credentials.
+
+    The forked child adopts its inherited end with ``socket.socket(fileno=
+    os.dup(fd))`` and reads the packet through the production consumer.  The
+    kernel attaches one SCM_CREDENTIALS record because SO_PASSCRED is set, and
+    SO_PEERCRED names the parent that created the pair.  The test skips only
+    when the kernel refuses those socket options with EPERM; the declared
+    ``kernel_credentials`` lane names that sandbox refusal.
+    """
+    import traceback
+
+    sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    ready_read, ready_write = os.pipe()
+    result_read, result_write = os.pipe()
+    try:
+        receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+
+        child = os.fork()
+        if child == 0:
+            status = 1
+            try:
+                os.close(sender.fileno())
+                os.close(ready_read)
+                os.close(result_read)
+                from runtime_protocol import process_binding
+
+                identity = _leader_identity()
+                process_binding.identity = lambda _pid: dict(identity)
+                adopted = socket.socket(fileno=os.dup(receiver.fileno()))
+                payload = _canonical(_packet(fresh.support))
+                os.write(ready_write, struct.pack("!I", len(payload)) + payload)
+                receipt = host_bootstrap._read_service_launch_packet(
+                    adopted, support_root=fresh.support, runtime_instance_id=INSTANCE)
+                adopted.close()
+                os.write(result_write, b"ok" + json.dumps(receipt).encode("ascii"))
+                status = 0
+            except BaseException:
+                os.write(result_write,
+                         b"err" + traceback.format_exc().encode("ascii", "replace"))
+            finally:
+                os._exit(status)
+
+        receiver.close()
+        os.close(ready_write)
+        os.close(result_write)
+        size = struct.unpack("!I", _read_exact(ready_read, 4))[0]
+        payload = _read_exact(ready_read, size)
+        assert sender.sendmsg([payload]) == len(payload)
+        _, child_status = os.waitpid(child, 0)
+        result = _read_to_close(result_read)
+        assert result.startswith(b"ok"), result[3:].decode("ascii", "replace")
+        assert child_status == 0
+        receipt = json.loads(result[3:])
+        assert receipt["runtime_service_launch_id"] == ATTEMPT
+        assert receipt["pid"] == child
+        assert receipt["support_root"] == str(fresh.support)
+    finally:
+        sender.close()
+        for descriptor in (ready_read, ready_write, result_read, result_write):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+
+
+def test_two_kernel_credential_records_are_refused(fresh, leader):
+    """Exactly one SCM_CREDENTIALS record is authority; two are not."""
+    channel = _Channel(_packet(fresh.support))
+    shimmed = channel.recvmsg
+
+    def recvmsg(size, ancillary):
+        data, _credentials, flags, address = shimmed(size, ancillary)
+        record = (socket.SOL_SOCKET, socket.SCM_CREDENTIALS,
+                  struct.pack("3i", os.getppid(), os.geteuid(), os.getegid()))
+        return data, [record, record], flags, address
+
+    channel.recvmsg = recvmsg
+
+    with pytest.raises(host_bootstrap.PackHostBootstrapError,
+                       match="truncated or lacks kernel credentials"):
+        _read(channel, fresh)
+
+
+def test_clock_with_a_boottime_offset_is_refused(fresh, leader, monkeypatch):
+    """A non-zero boottime offset is not a zero-offset clock, even when observed."""
+    from runtime_protocol import process_binding
+
+    observed = {**_real_clock(), "boottime_offset_ns": 1}
+    monkeypatch.setattr(process_binding, "observation_clock", lambda: dict(observed))
+    packet = _packet(fresh.support)
+    assert packet["clock"]["boottime_offset_ns"] == 1
+
+    with pytest.raises(host_bootstrap.PackHostBootstrapError,
+                       match="not a zero-offset clock"):
+        host_bootstrap._validate_service_launch_packet(
+            packet, support_root=fresh.support, runtime_instance_id=INSTANCE)
+
+
+def test_passcred_oserror_is_a_pack_host_bootstrap_error(fresh, leader):
+    """A refused SO_PASSCRED is a refused launch, not an escaped OSError."""
+    channel = _Channel(_packet(fresh.support))
+
+    def setsockopt(*_args):
+        raise OSError(errno.EPERM, "passcred refused")
+
+    channel.setsockopt = setsockopt
+
+    with pytest.raises(host_bootstrap.PackHostBootstrapError,
+                       match="no kernel peer credentials"):
+        _read(channel, fresh)
+
+
+def test_supervised_retirement_refusal_names_the_recovery_path(tmp_path, monkeypatch):
+    """The refusal says how to recover a dead supervised registration."""
+    state = {"pid": 4321, "process_birth_id": SCOPED_BIRTH, "support_root": str(tmp_path),
+             "runtime_instance_id": INSTANCE, "runtime_service_launch_id": ATTEMPT}
+    state_path = tmp_path / "generic-host.json"
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    (tmp_path / "generic-host.ready.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(host_bootstrap, "_registered_host_status", lambda _state: "gone")
+    monkeypatch.setattr(host_bootstrap, "_stop_group", lambda *_args, **_kwargs: False)
+
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as caught:
+        host_bootstrap._retire_host_locked(state, tmp_path, foreground=True)
+
+    message = str(caught.value)
+    assert "restart the Runtime pack-host service" in message
+    assert "remove generic-host.json" in message
+    assert state_path.exists()

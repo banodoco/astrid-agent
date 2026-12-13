@@ -33,11 +33,14 @@ ends holding more than FD_LEAK_ALLOWANCE descriptors beyond what it held at star
 from __future__ import annotations
 
 import ast
+import errno
 import importlib
 import itertools
 import os
 import re
 import shutil
+import socket
+import struct
 import sys
 import threading
 import traceback
@@ -67,6 +70,27 @@ def has_runtime() -> bool:
     from tests.helpers.runtime import locate_runtime
 
     return locate_runtime() is not None
+
+
+def has_kernel_credentials() -> bool:
+    """SO_PASSCRED and SO_PEERCRED work on an AF_UNIX SOCK_SEQPACKET pair unless a sandbox refuses them with EPERM."""
+    passcred = getattr(socket, "SO_PASSCRED", None)
+    peercred = getattr(socket, "SO_PEERCRED", None)
+    if passcred is None or peercred is None:
+        return False
+    try:
+        sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    except OSError:
+        return True  # an unusual platform runs the test and reports the real failure
+    try:
+        receiver.setsockopt(socket.SOL_SOCKET, passcred, 1)
+        receiver.getsockopt(socket.SOL_SOCKET, peercred, struct.calcsize("3i"))
+    except OSError as exc:
+        return exc.errno != errno.EPERM
+    finally:
+        sender.close()
+        receiver.close()
+    return True
 
 
 def has_codex() -> bool:
@@ -130,6 +154,7 @@ LANES: dict[str, Lane] = {
     "posix_native": Lane("platform", "needs POSIX-only process or file descriptor APIs", lambda: os.name == "posix", (UBUNTU,)),
     "non_root": Lane("platform", "needs a non-root user (chmod 000 does not block root)", lambda: not hasattr(os, "geteuid") or os.geteuid() != 0, (UBUNTU,)),
     "linux_native": Lane("platform", "needs Linux-only /proc or pidfd APIs, including the sandbox process-control fallback", lambda: sys.platform.startswith("linux"), (UBUNTU,)),
+    "kernel_credentials": Lane("platform", "needs a kernel that permits SO_PASSCRED and SO_PEERCRED on an AF_UNIX SOCK_SEQPACKET pair; EPERM is a sandbox refusal, not a platform property", has_kernel_credentials, (UBUNTU,)),
     "windows_native": Lane("platform", "needs native Windows APIs", lambda: sys.platform == "win32", ("windows-native-and-installer",)),
     "windows_installer": Lane("platform", "needs native Windows installer APIs", lambda: sys.platform == "win32", ("windows-native-and-installer",)),
     "darwin_native": Lane("platform", "needs native macOS APIs", lambda: sys.platform == "darwin", (DARWIN,), default_off=True),

@@ -1314,7 +1314,9 @@ def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: 
                 or receipt.get("runtime_service_launch_id")
                 == state.get("runtime_service_launch_id")):
             raise PackHostBootstrapError(
-                "Runtime-supervised host retirement requires its own current launch receipt")
+                "Runtime-supervised host retirement requires its own current launch receipt; "
+                "restart the Runtime pack-host service, or remove generic-host.json "
+                "to drop the stale registration")
     status = _registered_host_status(state)
     used_receipt = (
         sys.platform == "win32" and status in {"gone", "reused"}
