@@ -280,11 +280,19 @@ def test_managed_host_prepares_before_sandboxed_worker(tmp_path, monkeypatch, re
             return original_check(self)
         monkeypatch.setattr(ManagedEnginePreparation, 'check', cancel_before_start)
     receipt_written = threading.Event()
+    refusal_receipt_written = threading.Event()
     original_write = GenericPackHost._write_task_result
     def write_receipt(self, terminal):
         result = original_write(self, terminal)
         if terminal.get('status') in {'failed', 'cancelled', 'succeeded'} and (tmp_path / 'attempt/result.json').is_file():
             receipt_written.set()
+            try:
+                refused = json.loads((tmp_path / 'attempt/result.json').read_text())
+            except (OSError, ValueError):
+                refused = {}
+            error = refused.get('error') if isinstance(refused, dict) else None
+            if isinstance(error, dict) and error.get('code') == 'endpoint_ownership':
+                refusal_receipt_written.set()
         return result
     monkeypatch.setattr(GenericPackHost, '_write_task_result', write_receipt)
     worker = threading.Thread(target=host.run, kwargs={'poll_seconds': 0.02}, daemon=True)
@@ -375,7 +383,7 @@ def test_managed_host_prepares_before_sandboxed_worker(tmp_path, monkeypatch, re
                         GenerationFacade().workflow(workflow=bundle / 'workflow.py', placement='managed',
                             inputs={}, client=sdk, project=project_id, align='align', wait=True,
                             timeout_seconds=120, poll_seconds=0.05)
-                    assert receipt_written.wait(10), 'host refusal receipt did not complete after Runtime settlement'
+                    assert refusal_receipt_written.wait(10), 'host refusal receipt did not complete after Runtime settlement'
                     refused = json.loads((tmp_path / 'attempt/result.json').read_text())
                     assert refused['error']['code'] == 'endpoint_ownership'
                     assert service_launches[-2:] == ['0', '1']
