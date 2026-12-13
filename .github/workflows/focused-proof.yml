@@ -36,7 +36,16 @@ jobs:
     if: github.repository == 'banodoco/astrid-agent'
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    # Two jobs from one definition: `remote` runs only the own-job files named in
+    # .github/focused-proof.py (OWN_JOB_FILES), `main` runs every other selector.
+    # A part with no selector passes without running anything, so the run's
+    # conclusion is the conclusion of both.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [main, remote]
     env:
+      FOCUSED_PART: ${{ matrix.part }}
       ASTRID_CI_JOB: unit-shard-ubuntu-latest
       ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/astrid-runtime
       ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
@@ -386,7 +395,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: focused-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          name: focused-proof-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/focused-proof/*.xml
             ${{ runner.temp }}/focused-proof/*.json

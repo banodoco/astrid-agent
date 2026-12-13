@@ -97,6 +97,10 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(job["env"]["ASTRID_CI_JOB"], "unit-shard-ubuntu-latest")
         self.assertEqual(job["env"]["ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS"], 1)
         self.assertEqual(job["env"]["PYTEST_ADDOPTS"], "-rA")
+        # The own-job files run in a second part of the same job definition (astrid-dev#4565).
+        self.assertEqual(job["strategy"]["matrix"]["part"], ["main", "remote"])
+        self.assertFalse(job["strategy"]["fail-fast"])
+        self.assertEqual(job["env"]["FOCUSED_PART"], "${{ matrix.part }}")
         checkout = next(row for row in job["steps"] if row.get("with", {}).get("path") == "astrid-runtime")
         self.assertEqual(checkout["with"]["repository"], "banodoco/astrid-runtime")
         self.assertEqual(checkout["with"]["ref"], "${{ steps.runtime-pin.outputs.commit }}")
