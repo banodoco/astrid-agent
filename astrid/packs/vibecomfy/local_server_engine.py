@@ -141,8 +141,8 @@ def _live_preflight(bundle: Any, run_inputs: Mapping[str, Any] | None, url: str,
     # Missing classes must fail here, before ambient/on-demand authoring lookup.
     _capture_live_schemas(bundle, provider)
     api = {} if missing_nodes else bundle.workflow.compile("api", run_inputs=dict(run_inputs or {}))
-    # A blank LoadImage may be an unused workflow placeholder. Refuse it when
-    # it actually feeds an output, before sending the prompt to ComfyUI.
+    # A blank LoadImage or LoadImageMask may be an unused workflow placeholder.
+    # Refuse it when it actually feeds an output, before sending the prompt to ComfyUI.
     observed = provider.object_info()
     pending = {str(output.node_id) for output in bundle.workflow.outputs}
     pending.update(node_id for node_id, node in api.items()
@@ -156,8 +156,9 @@ def _live_preflight(bundle: Any, run_inputs: Mapping[str, Any] | None, url: str,
             continue
         reached.add(node_id)
         node = api[node_id]
-        if node.get("class_type") == "LoadImage" and not str(node.get("inputs", {}).get("image") or "").strip():
-            raise ProductionEngineError("ComfyUI workflow has a connected LoadImage without an image binding")
+        class_type = node.get("class_type")
+        if class_type in ("LoadImage", "LoadImageMask") and not str(node.get("inputs", {}).get("image") or "").strip():
+            raise ProductionEngineError(f"ComfyUI workflow has a connected {class_type} without an image binding")
         for value in node.get("inputs", {}).values():
             if (isinstance(value, list) and len(value) == 2 and isinstance(value[0], str)
                     and isinstance(value[1], int)):
