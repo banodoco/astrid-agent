@@ -293,10 +293,11 @@ def _canonical(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
-def _dependency_snapshot(timeline: Any, transcripts: Mapping[str, Any]) -> dict[str, Any]:
-    """Digest the saved timeline and every selected transcript body as written."""
+def _dependency_snapshot(timeline: Any, referenced: list[str], transcripts: Mapping[str, Any]) -> dict[str, Any]:
+    """Digest the saved timeline, its transcript references and every selected transcript body as written."""
     return {
         "timeline": hashlib.sha256(_canonical(timeline)).hexdigest(),
+        "referenced": hashlib.sha256(_canonical(referenced)).hexdigest(),
         "transcripts": {name: hashlib.sha256(_canonical(row["content"])).hexdigest()
                         for name, row in sorted(transcripts.items())},
     }
@@ -325,6 +326,8 @@ def _stale_selection(reviewed: Any, current: Mapping[str, Any]) -> ValueError:
     changed = []
     if before.get("timeline") != current["timeline"]:
         changed.append("timeline")
+    if before.get("referenced") != current["referenced"]:
+        changed.append("transcript references")
     old = before.get("transcripts") if isinstance(before.get("transcripts"), Mapping) else {}
     changed += [f"transcript {name}" for name in sorted(set(old) | set(current["transcripts"]))
                 if old.get(name) != current["transcripts"].get(name)]
@@ -339,8 +342,9 @@ def export_plan(client: Any, project: str | None, timeline: str, *, selection: A
     matching transcript. ``{"mode": "backup"}`` is the complete-backup route and
     does the same. ``{"mode": "referenced", "extra": [document ids]}`` shares the
     transcripts the timeline references plus the additional matching documents the
-    user picked. The plan's ``selection`` block records that choice, the matching
-    documents left out, and a snapshot of the timeline and transcript bodies. Pass
+    user picked. The plan's ``selection`` block records that choice, the document
+    ids the timeline references (plan-only; never written to the archive), the
+    matching documents left out, and a snapshot of the timeline and transcript bodies. Pass
     that block back as ``selection`` to refuse a plan whose dependencies changed.
     """
     opened = _data(client.timelines.open_bundle(project, timeline), "saved timeline bundle")
@@ -435,12 +439,13 @@ def export_plan(client: Any, project: str | None, timeline: str, *, selection: A
         "elements": elements,
         "transcripts": sorted(transcript_docs),
     }
-    snapshot = _dependency_snapshot(clean_bundle, transcript_docs)
+    referenced = sorted(refs)
+    snapshot = _dependency_snapshot(clean_bundle, referenced, transcript_docs)
     carried = selection.get("snapshot") if isinstance(selection, Mapping) else None
     if carried is not None and carried != snapshot:
         raise _stale_selection(carried, snapshot)
     return {"manifest": manifest, "timeline": clean_bundle, "transcripts": transcript_docs, "media": media,
-            "selection": {"mode": mode, "extra": sorted(extra), "excluded": sorted(matching - selected), "snapshot": snapshot}}
+            "selection": {"mode": mode, "referenced": referenced, "extra": sorted(extra), "excluded": sorted(matching - selected), "snapshot": snapshot}}
 
 
 def _write_object_stream(client: Any, object_id: str, output: Any, expected_size: int, expected_digest: str) -> None:
