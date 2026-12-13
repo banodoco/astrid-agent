@@ -497,6 +497,10 @@ class Clip(_Suggest):
         duration = (raw_duration if type(raw_duration) is int else _num(raw_duration)) or _store.media_seconds(
             str(self._tl.bundle.get("project_id") or ""), entry)
         if duration is None or duration <= 0:
+            if _media_kind(entry) == "image":
+                raise TimelineEditError(f"{self.address}: cannot read the source file's duration to validate this edit: "
+                                        f"still images have no intrinsic duration; set its length with hold= "
+                                        f"(e.g. clip.hold_for(2) / add(..., hold=2))")
             raise TimelineEditError(f"{self.address}: cannot read the source file's duration to validate this edit")
         return duration
 
