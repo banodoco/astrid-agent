@@ -26,6 +26,23 @@ class FakeDocuments:
         return DomainResult.failure(ErrorObject("not_found", "missing", {}))
 
 
+class RefusingDocuments:
+    """Identity carries no realm; resolution must refuse, never guess."""
+
+    def __init__(self, *, identity_raises):
+        self.identity_raises = identity_raises
+        self.show_calls = []
+
+    def _identity(self):
+        if self.identity_raises:
+            raise ValueError("Runtime identity is incomplete.")
+        return {"actor_id": "actor", "endpoint": "http://127.0.0.1:1"}
+
+    def show(self, document, *, project=None):
+        self.show_calls.append((document, project))
+        return DomainResult.failure(ErrorObject("not_found", "missing", {}))
+
+
 class FakeTimelines:
     def open_bundle(self, project, ref):
         bundle = {
@@ -60,8 +77,11 @@ def hermetic_env(tmp_path, monkeypatch):
     monkeypatch.delenv("ASTRID_WORKSPACE_DISCOVERY", raising=False)
 
 
-def _parsed(realm):
-    client = SimpleNamespace(documents=FakeDocuments(), timelines=FakeTimelines())
+def _parsed(realm, documents=None):
+    client = SimpleNamespace(
+        documents=documents if documents is not None else FakeDocuments(),
+        timelines=FakeTimelines(),
+    )
     return SimpleNamespace(client=client, project="project", ref="timeline", realm=realm, json=True)
 
 
@@ -85,3 +105,17 @@ def test_elements_with_wrong_realm_still_fails_closed(hermetic_env, capsys):
     assert code != 0
     assert payload["ok"] is False
     assert payload["error"]["code"] == "unavailable"
+    assert "realm differs from authenticated Runtime" in payload["error"]["message"]
+
+
+@pytest.mark.parametrize("identity_raises", [True, False])
+def test_elements_without_realm_refuses_when_identity_has_no_realm(
+    hermetic_env, capsys, identity_raises
+):
+    documents = RefusingDocuments(identity_raises=identity_raises)
+    code = cli._cmd_elements(_parsed(realm=None, documents=documents))
+    payload = json.loads(capsys.readouterr().out)
+    assert code != 0
+    assert payload["ok"] is False
+    assert "Pass --realm" in payload["error"]["message"]
+    assert documents.show_calls == []
