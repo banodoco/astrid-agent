@@ -318,7 +318,9 @@ def session(tmp_path, monkeypatch):
     source = root / "runtime/vibecomfy"
     source.mkdir()
     (source / "tiny.py").write_text("# immutable fixture source\n")
-    for argv in (["git", "init", "-q"], ["git", "add", "tiny.py"],
+    (source / "vibecomfy/comfy_nodes").mkdir(parents=True)
+    (source / "vibecomfy/comfy_nodes/__init__.py").write_text("# immutable fixture custom nodes\n")
+    for argv in (["git", "init", "-q"], ["git", "add", "tiny.py", "vibecomfy/comfy_nodes/__init__.py"],
                  ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
                   "commit", "-qm", "fixture"]):
         subprocess.run(argv, cwd=source, check=True, capture_output=True, timeout=5)
@@ -875,7 +877,8 @@ def test_engine_survives_two_finite_client_exits_and_uses_existing_vibe_registry
     assert config["models_root"] == str(root / "runtime/ComfyUI/models")
     assert config["output_directory"] == str(root / "runtime/ComfyUI/output")
     assert (registry / "source_revision").read_text() == next(s.pin.revision for s in recipe.sources if s.name == "vibecomfy")
-    expected = hashlib.sha256(b"tiny.py\0" + hashlib.sha256(b"# immutable fixture source\n").digest()).hexdigest()
+    expected = hashlib.sha256(b"tiny.py\0" + hashlib.sha256(b"# immutable fixture source\n").digest()
+        + b"vibecomfy/comfy_nodes/__init__.py\0" + hashlib.sha256(b"# immutable fixture custom nodes\n").digest()).hexdigest()
     assert (registry / "source_content_digest").read_text() == "sha256:" + expected
     nodes = {"MiniMaxH3ReferenceToVideo": {}, "UNETLoader": {}, "VAELoader": {}, "VHS_VideoCombine": {}, "Apply Whisper": {}}
     assert first["object_info_sha256"] == _sha(nodes)
@@ -1107,11 +1110,13 @@ def cpu_h3_install(session, monkeypatch, request):
     else:
         shutil.copytree(source / ".git", comfy / ".git")
         shutil.copy2(source / "tiny.py", comfy / "tiny.py")
+        (comfy / "vibecomfy/comfy_nodes").mkdir(parents=True)
+        shutil.copy2(source / "vibecomfy/comfy_nodes/__init__.py", comfy / "vibecomfy/comfy_nodes/__init__.py")
     # cause f0ba64407; ruling: machines 11:35 Sat
     # Like real ComfyUI, the tiny Git witness keeps mutable model/media
     # directories outside source integrity; tracked changes still refuse.
     with (comfy / ".git/info/exclude").open("a") as excluded:
-        excluded.write("\n/input/\n/output/\n/models/\n")
+        excluded.write("\n/input/\n/output/\n/models/\n/custom_nodes/\n")
     revision = next(s.pin.revision for s in original.sources if s.name == "vibecomfy")
     comfy_revision = (next(s.pin.revision for s in original.sources if s.name == "comfyui")
                       if pinned_comfy is not None else revision)
