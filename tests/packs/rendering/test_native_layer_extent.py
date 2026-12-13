@@ -311,7 +311,7 @@ def test_locked_normal_props_keep_full_extent_and_original_layer(tmp_path, monke
         if z:
             assert props["theme"]["visual"]["color"]["bg"] == "transparent"
         else:
-            assert "color" not in props["theme"]["visual"]
+            assert props["theme"]["visual"]["color"] == {"bg": "#000000"}
         assert [arg for arg in argv if arg.startswith("--frames=")] == ["--frames=150-179"]
         assert ("--codec=prores" in argv) == (z > 0)
         assert ("--audio-codec=pcm-16" in argv) == (z == 0)
