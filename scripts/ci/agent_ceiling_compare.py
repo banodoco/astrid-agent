@@ -40,9 +40,11 @@ Exit 2 is bad input.
 
 Without --baseline-counts (and no agent-baseline-counts.tsv beside --baseline), a run without summary rows must
 report no skipped/xfailed/xpassed tests (its failed/error counts already fail the row check); with baseline
-counts, its counts are compared with the baseline's per invocation. Dispatch repeat loops (a "===== selection"
-line in the job) keep every message per id but skip the counts comparison, which is defined against the
-repeat=1 baseline.
+counts, its counts are compared with the baseline's per invocation. Dispatch repeat loops (genuine
+"===== selection" lines of a dispatch step, identified by the INPUT_REPEAT/INPUT_TESTS preamble the runner
+echoes under its "##[group]Run" header) keep every message per id but skip the counts comparison, which is
+defined against the repeat=1 baseline. A selection line anywhere else (a test's captured stdout) is not a
+repeat and turns nothing off.
 
 A run is matched with the baseline counts row of its own index, and the summary flag decides what is required:
   both without rows   the candidate's result-line counts must not be worse (more failed/errors/skipped/
@@ -117,6 +119,36 @@ SELECTION = re.compile(r"^===== selection \d+ of \d+: ")
 CANCELLED = re.compile(r"^##\[error\]The operation was cancell?ed\.")
 
 
+def dispatch_selections(lines):
+    """Indices of the genuine dispatch-repeat lines: a "===== selection" line printed by a dispatch step itself.
+
+    A step is a dispatch step when the preamble the runner echoes under its "##[group]Run" header (the header
+    line and the script lines before any pytest output) references the INPUT_REPEAT or INPUT_TESTS inputs.
+    A selection line in any other step, or inside a captured block, is a test's own printed output: it bounds
+    nothing, splits no piece, and never turns the counts check off. Selection lines of later iterations follow
+    the step's own earlier runs, still under the same header."""
+    genuine, dispatch, preamble, captured = [], False, False, False
+    for index, line in enumerate(lines):
+        if STEP.match(line):
+            dispatch = "INPUT_REPEAT" in line or "INPUT_TESTS" in line
+            preamble, captured = True, False
+            continue
+        if preamble and ("INPUT_REPEAT" in line or "INPUT_TESTS" in line):
+            dispatch = True
+        if SELECTION.match(line):
+            if dispatch and not captured:
+                genuine.append(index)
+            preamble = False
+            continue
+        if CAPTURED.match(line):
+            captured, preamble = True, False
+        elif HEADER.match(line) or SUMMARY_START.match(line):
+            captured, preamble = False, False
+        elif preamble and (FINAL.match(line) or SECTION.match(line) or ENTRY.match(line)):
+            preamble = False
+    return genuine
+
+
 SECTION = re.compile(r"^=+ (FAILURES|ERRORS|PASSES|warnings summary) =+$")
 CAPTURED = re.compile(r"^-+ Captured .* -+$")
 ENTRY = re.compile(r"^_+ .* _+$")
@@ -137,14 +169,20 @@ def plain_runs(lines, offset=0):
     summary info" heading inside a captured block is the outer run's own only when no captured, entry or summary
     heading follows its final result line before the next session header (an inner run's output continues with its
     captured stderr block or the next outer entry), and the piece continues after that final line; a shard killed
-    right after the inner final line has neither, so the heading stays inner and the open session is truncated. A
+    right after the inner final line has neither, so the heading stays inner and the open session is truncated --
+    unless the piece ends at that final line with no inner report section in the captured block since its last
+    entry or captured heading: then the final line is the last pytest line of the step (a successful step prints
+    no "Process completed" line, and a dispatch iteration is followed straight by the next selection), so a
+    banner-opened run ending there is complete, whatever followed it in other pieces. A shard killed after an
+    inner run that printed its own report section in the captured block, with no outer summary after it, is
+    still truncated. A
     final line inside a report section with no later summary heading in this piece ends a header-less run instead:
     that is a header-less run whose report is a PASSES/FAILURES section with no short summary (pytest -rP), not an
     inner run. A run opened by a session banner never ends at a final line inside a report section or a captured
     block before its own summary: that final line is an inner run's, and the still-open session is truncated."""
     runs, problems = [], []
     root = {"start": offset, "summary": None, "section": False, "captured": False, "header": False,
-            "entry_in_captured": False}
+            "entry_in_captured": False, "section_in_captured": False, "inner_summary_seen": False}
     stack = []
 
     def close(frame, end):
@@ -154,15 +192,16 @@ def plain_runs(lines, offset=0):
         runs.append((frame["start"], frame["summary"], end, frame["header"]))
         return True
 
-    def summary_is_inner(at, header=False, entry_seen=False):
+    def summary_is_inner(at, header=False, entry_seen=False, section_seen=False, inner_seen=False):
         """Whether the summary heading at lines[at] (inside a captured block) belongs to an inner run: a captured,
         entry or summary heading after its final result line, before the next session header, means the block (and
         that inner run) continues; a session header, or any further line of this piece after the final line, means
-        the run ended there; the piece ending right at that final line (a shard killed inside captured output)
-        means the captured block never ended, so the heading is inner -- but only for a banner-opened session with
-        no report entry since the captured block opened: a header-less run's step may legitimately end at its
-        final line (the next step's group line is the bound), and an outer summary after a further entry is the
-        run's own even at the piece end."""
+        the run ended there; the piece ending right at that final line means the heading is inner only when the
+        captured block held an inner run's own report section since its last entry or captured heading and no
+        inner summary was already passed over in this frame (a shard killed right after that inner final line):
+        a banner-opened run whose own final line is simply the last pytest line of its step -- no exit-code line
+        after a successful step, no separator before the next dispatch selection -- ends there complete, as does
+        a header-less run (the next step's group line is its bound) and an outer summary after a further entry."""
         after_final = False
         for later in lines[at - offset + 1:]:
             if not after_final:
@@ -174,7 +213,7 @@ def plain_runs(lines, offset=0):
                 return True
             elif later.strip():
                 return False
-        return after_final and header and not entry_seen
+        return after_final and header and not entry_seen and section_seen and not inner_seen
 
     def finish(end):
         """Close the top frame (or the root) at a final result line, resetting the root when a run was recorded."""
@@ -182,24 +221,31 @@ def plain_runs(lines, offset=0):
         frame = stack.pop() if stack else root
         if close(frame, end):
             root = {"start": end + 1, "summary": None, "section": False, "captured": False, "header": False,
-                    "entry_in_captured": False}
+                    "entry_in_captured": False, "section_in_captured": False, "inner_summary_seen": False}
 
     for i, line in enumerate(lines, offset):
         top = stack[-1] if stack else root
         if CAPTURED.match(line):
-            top["captured"], top["entry_in_captured"] = True, False
+            top["captured"], top["entry_in_captured"], top["section_in_captured"] = True, False, False
             continue
         if top["captured"]:
             if ENTRY.match(line):
-                top["entry_in_captured"] = True
-            elif SUMMARY_START.match(line) and not summary_is_inner(i, top["header"], top["entry_in_captured"]):
-                top["captured"], top["section"], top["summary"] = False, False, i
+                top["entry_in_captured"], top["section_in_captured"] = True, False
+            elif SECTION.match(line):
+                top["section_in_captured"] = True  # an inner run's report section inside captured output
+            elif SUMMARY_START.match(line):
+                if summary_is_inner(i, top["header"], top["entry_in_captured"], top["section_in_captured"],
+                                    top["inner_summary_seen"]):
+                    top["inner_summary_seen"] = True
+                else:
+                    top["captured"], top["section"], top["summary"] = False, False, i
             elif FINAL.match(line) and not top["header"] and not any(SUMMARY_START.match(later) for later in lines[i - offset + 1:]):
                 finish(i)  # a header-less -rP run with no summary: this final line is its own, not an inner run's
             continue
         if HEADER.match(line):
             stack.append({"start": i, "summary": None, "section": False, "captured": False, "header": True,
-                          "entry_in_captured": False, "inner": top["section"] or bool(stack)})
+                          "entry_in_captured": False, "section_in_captured": False, "inner_summary_seen": False,
+                          "inner": top["section"] or bool(stack)})
         elif SECTION.match(line):
             top["section"] = True
         elif SUMMARY_START.match(line):
@@ -222,14 +268,15 @@ def top_level_runs(lines):
 
     A job log can hold several sequential runs (several pytest steps, or a dispatch `repeat` loop), and a test can
     print an inner run's output inside the outer one. A GitHub job log is first cut at each step's "##[group]Run"
-    line and each repeat's "===== selection i of n" line; each piece, or a plain log as a whole, is then read by
+    line and each genuine repeat line of a dispatch step (see dispatch_selections; a test's own printed
+    "===== selection" line cuts nothing); each piece, or a plain log as a whole, is then read by
     plain_runs. A GitHub "operation was canceled" line is a problem.
     """
     runs, problems = [], []
     if any(CANCELLED.match(line) for line in lines):
         problems.append("the job was cancelled or timed out (GitHub cancel line)")
     if any(STEP.match(line) for line in lines):
-        bounds = [i for i, line in enumerate(lines) if STEP.match(line) or SELECTION.match(line)]
+        bounds = sorted({i for i, line in enumerate(lines) if STEP.match(line)} | set(dispatch_selections(lines)))
         pieces = list(zip([0] + bounds, bounds + [len(lines)]))
         for a, b in pieces:
             found, more = plain_runs(lines[a:b], offset=a)
@@ -253,10 +300,11 @@ def parse_job_log(lines):
     pytest run (index, summary flag, passed/failed/errors/skipped/xfailed/xpassed/deselected counts, the exit
     code GitHub printed for its step or None, and its normalized session-failure lines). exit_codes holds every
     "Process completed with exit code N" line in the log. has_pytest says a step ran pytest (a run, a session
-    banner, a "Run ... pytest" step line, or a dispatch selection line); repeat says a dispatch selection line
-    is present."""
+    banner, a "Run ... pytest" step line, or a genuine dispatch selection line); repeat says a genuine
+    dispatch selection line is present (see dispatch_selections)."""
     runs, problems = top_level_runs(lines)
-    bounds = sorted({i for i, line in enumerate(lines) if STEP.match(line) or SELECTION.match(line)})
+    genuine = dispatch_selections(lines)
+    bounds = sorted({i for i, line in enumerate(lines) if STEP.match(line)} | set(genuine))
 
     def piece_of(index):
         owner = 0
@@ -277,8 +325,8 @@ def parse_job_log(lines):
     has_pytest = bool(runs) or any(HEADER.match(line) or SUMMARY_START.match(line) or SESSION_FAIL.match(line)
                                    for line in lines) \
         or any(STEP.match(line) and "pytest" in line for line in lines) \
-        or any(SELECTION.match(line) for line in lines)
-    repeat = any(SELECTION.match(line) for line in lines)
+        or bool(genuine)
+    repeat = bool(genuine)
     if not runs:
         return None, [], problems, [], has_pytest, repeat, exit_codes
     invocations = []

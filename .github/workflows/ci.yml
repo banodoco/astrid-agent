@@ -412,6 +412,7 @@ jobs:
           for tok in $INPUT_TESTS; do
             case "$tok" in
               -*) echo "::error::tests input accepts only test node ids or paths, got option '$tok'" >&2; exit 2 ;;
+              @*) echo "::error::tests input accepts only test node ids or paths, got option '$tok'" >&2; exit 2 ;;
             esac
           done
           set +f
@@ -584,6 +585,7 @@ jobs:
           for tok in $INPUT_TESTS; do
             case "$tok" in
               -*) echo "::error::tests input accepts only test node ids or paths, got option '$tok'" >&2; exit 2 ;;
+              @*) echo "::error::tests input accepts only test node ids or paths, got option '$tok'" >&2; exit 2 ;;
             esac
           done
           set +f
