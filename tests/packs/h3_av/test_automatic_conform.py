@@ -206,6 +206,31 @@ def test_v2_conform_and_frozen_source_follow_requested_canvas(tmp_path: Path) ->
                         out_dir=tmp_path / "wrong", frozen_source=envelope)
 
 
+@pytest.mark.ffmpeg
+def test_frozen_source_geometry_ignores_icc_side_data(tmp_path: Path) -> None:
+    from PIL import Image, ImageCms
+
+    _install_facts()
+    profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    still = tmp_path / "profile.png"
+    Image.new("RGB", (640, 480), "blue").save(still, icc_profile=profile)
+    source = tmp_path / "profile.mp4"
+    _ffmpeg("-loop", "1", "-framerate", "24", "-i", str(still),
+            "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=3", "-t", "3",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(source))
+    request = normalize_request({**_request_document(), "output": {"size": [512, 512]}})
+    prepared = prepare_request(request, asset_map={"source": str(source)}, out_dir=tmp_path / "controller")
+    derivative = tmp_path / "controller/conformed-source/source.mp4"
+    record = prepared["source_conform"]
+    digest = record["output"]["sha256"]
+    envelope = {"version": 2, "request_digest": request.digest, "asset": "source",
+                "contribution_snapshot": prepared["job"]["contribution_snapshot"],
+                "conform": record, "managed_source": {"digest": "sha256:" + digest, "sha256": digest}}
+    worker = prepare_request(request, asset_map={"source": str(derivative)},
+                             out_dir=tmp_path / "worker", frozen_source=envelope)
+    assert worker["source_conform"] == record
+
+
 def test_public_request_refuses_authored_letterbox_fit():
     from astrid.packs.h3_av.shared.request import H3RequestError
 

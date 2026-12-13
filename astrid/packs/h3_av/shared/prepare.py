@@ -1958,14 +1958,20 @@ def _validate_frozen_source(request: H3Request, source: Mapping[str, Any], path:
     try:
         probe = subprocess.run(
             [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
-             "stream=width,height", "-of", "csv=p=0:s=x", str(path)],
+             "stream=width,height", "-of", "json", str(path)],
             check=True, capture_output=True, text=True, timeout=30,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
+        # CSV includes an extra field separator when a stream carries side
+        # data such as an ICC profile. Compare the named geometry fields only.
+        stream, = json.loads(probe.stdout)["streams"]
+        width, height = stream["width"], stream["height"]
+        if type(width) is not int or type(height) is not int:
+            raise ValueError("invalid video dimensions")
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as exc:
         raise PreparationError("cannot probe prepared source geometry") from exc
-    if probe.stdout.strip() != f"{canvas[0]}x{canvas[1]}":
+    if (width, height) != canvas:
         raise PreparationError(
-            f"prepared source video dimensions {probe.stdout.strip() or 'unknown'} "
+            f"prepared source video dimensions {width}x{height} "
             f"do not match requested {canvas[0]}x{canvas[1]}"
         )
     if not isinstance(record.get("decoded_av"), Mapping):
