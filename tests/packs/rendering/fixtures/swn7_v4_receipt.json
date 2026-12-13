@@ -40,6 +40,11 @@
       }
     }
   },
+  "claims_left": [
+    "SWN-9: the ffmpeg renderer joins audio clips end to end instead of mixing them at their timeline positions (full mix 11.5 s of audio under 5.5 s of picture); Lead ruling https://github.com/banodoco/astrid-dev/issues/4341#issuecomment-7674481289, issue https://github.com/banodoco/astrid-dev/issues/4612. SWN-7 proves the cut per stem and asserts nothing about the final mix; the final-mix checks (u2 ends at frame 132, [132,144) holds the score alone, an overlap test) move to SWN-9.",
+    "SWN-8: whether the Remotion path sums clips.",
+    "TF-1: installed edit, retry and undo; TF-1 must hear the full mix on the installed build."
+  ],
   "expected": {
     "fps": 24,
     "u1_frames": [

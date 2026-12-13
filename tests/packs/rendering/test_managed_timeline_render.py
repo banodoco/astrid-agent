@@ -1087,6 +1087,21 @@ def test_visual_media_fit_is_admitted(kind):
 # frames [0, 72), u2 frames [72, 144) cut to [72, 132). A loose score clip
 # spans [0, 144) throughout. V7 is excluded (bus gain is not implemented).
 # Recipe, content hashes and expected frames live in the receipt fixture.
+# Frame 132 "black" is shown by frame_count == 132: the render ends at frame
+# 132, so that frame does not exist.
+#
+# Claims left (also in the receipt's ``claims_left``):
+# 1. The ffmpeg renderer joins audio clips end to end instead of mixing them
+#    at their timeline positions (the full mix holds 11.5 s of audio under
+#    5.5 s of picture). That defect is scheduled as SWN-9 (Lead ruling
+#    https://github.com/banodoco/astrid-dev/issues/4341#issuecomment-7674481289,
+#    issue https://github.com/banodoco/astrid-dev/issues/4612). SWN-7
+#    therefore proves the cut per stem and asserts nothing about the final
+#    mix; the final-mix checks (u2 ends at frame 132, [132, 144) holds the
+#    score alone, an overlap test) move to SWN-9.
+# 2. Whether the Remotion path sums clips is SWN-8.
+# 3. TF-1: installed edit, retry and undo; TF-1 must hear the full mix on the
+#    installed build.
 
 _SWN7_RECEIPT = Path(__file__).parent / "fixtures" / "swn7_v4_receipt.json"
 _SWN7_W, _SWN7_H, _SWN7_FPS = 160, 90, 24
