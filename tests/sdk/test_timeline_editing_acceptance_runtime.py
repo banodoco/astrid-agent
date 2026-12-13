@@ -239,9 +239,8 @@ def test_e14_picture_and_voice_on_new_tracks_one_receipt_exact_undo(editing_case
     assert len(_history(client, project)) == len(history_before) + 2
 
 
-def test_e14_twenty_ordered_media_one_receipt_exact_undo_and_timings(editing_case, tmp_path):
+def test_e14_twenty_ordered_media_one_receipt_exact_undo(editing_case, tmp_path):
     _daemon, client, project, timeline = editing_case
-    timeline_type = type(timeline)
     source = _media_file(tmp_path / "frame.png")
     before = _snapshot(timeline)
     history_before = _history(client, project)
@@ -265,6 +264,14 @@ def test_e14_twenty_ordered_media_one_receipt_exact_undo_and_timings(editing_cas
     undo = timeline.undo(publications=[result["receipt"]["receipt_id"]])
     assert undo["data"]["canonical_document"] == before
     assert len(_history(client, project)) == len(history_before) + 2
+
+
+# Slow on purpose: seeds a real 200-item timeline (10 bounded commits); measured about 100 s locally and 217 s on the Lead's machine; the suite default is 120 s.
+@pytest.mark.timeout(600)
+def test_e14_commit_timings_twenty_batch_and_two_hundred_item_edit(editing_case, tmp_path):
+    _daemon, client, project, timeline = editing_case
+    timeline_type = type(timeline)
+    source = _media_file(tmp_path / "frame.png")
 
     # Timing is observational evidence only; it is deliberately not a performance gate.
     timings = {}
@@ -327,10 +334,7 @@ def test_e14_twenty_ordered_media_one_receipt_exact_undo_and_timings(editing_cas
     assert undone["data"]["canonical_document"] == prior
     assert len(_history(client, project)) == len(timing_history) + 2
 
-    evidence = Path(
-        "/tmp/claude-0/-home-user-repo/7dc61be1-7066-52e0-a5d0-94f90e61430a"
-        "/scratchpad/orch/workers/D-E14-qualification-r6/evidence"
-    )
+    evidence = Path(os.environ.get("ASTRID_E14_EVIDENCE_DIR") or tmp_path)
     evidence.mkdir(parents=True, exist_ok=True)
     (evidence / "e14-timings.json").write_text(
         json.dumps({"runtime": RUNTIME_COMMIT,
