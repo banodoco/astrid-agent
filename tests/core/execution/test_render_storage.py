@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -95,6 +96,42 @@ def test_non_render_pack_retains_its_bounded_storage_contract(render, monkeypatc
     monkeypatch.setattr("astrid.core.execution.generic_host.shutil.disk_usage", lambda _: SimpleNamespace(free=8 * 1024**3))
     with pytest.raises(StorageEnvelopeError, match="exceed task output limit"):
         _assert_live_storage_envelope(_task_storage_limits(task), root, output)
+
+
+def _settled_generation_task(tmp_path, *, kind):
+    output = tmp_path / "outputs" / "generated_00001-audio.mp4"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    payload = b"small remote clip"
+    output.write_bytes(payload)
+    task = {
+        "capability_id": "vibecomfy.run",
+        "spec": {"spec": {"inputs": {
+            "placement_policy": json.dumps({"kind": kind, "engine": "comfyui"}),
+        }}},
+        "storage_estimate": {"scratch_bytes": 1024**3, "output_bytes": 1024**3},
+    }
+    return task, tmp_path, [{"path": str(output)}], len(payload)
+
+
+def test_remote_job_settlement_succeeds_below_local_floor(tmp_path, monkeypatch):
+    task, root, staged, size = _settled_generation_task(tmp_path, kind="runpod")
+    monkeypatch.delenv("ASTRID_RUNTIME_FREE_DISK_FLOOR_BYTES", raising=False)
+    monkeypatch.setattr("astrid.core.execution.generic_host.shutil.disk_usage",
+                        lambda _: SimpleNamespace(free=99_332_096))
+    receipt = _task_storage_envelope(task, root, staged)
+    assert receipt is not None
+    assert receipt["output_bytes"] == size
+
+
+def test_local_job_settlement_still_refused_below_local_floor(tmp_path, monkeypatch):
+    task, root, staged, _size = _settled_generation_task(tmp_path, kind="local")
+    monkeypatch.delenv("ASTRID_RUNTIME_FREE_DISK_FLOOR_BYTES", raising=False)
+    monkeypatch.setattr("astrid.core.execution.generic_host.shutil.disk_usage",
+                        lambda _: SimpleNamespace(free=99_332_096))
+    with pytest.raises(StorageEnvelopeError) as failure:
+        _task_storage_envelope(task, root, staged)
+    assert failure.value.diagnostic["guard"] == "free_disk_space"
+    assert failure.value.diagnostic["category"] == "insufficient_storage"
 
 
 @pytest.mark.parametrize("capability", ["runpod.release", "runpod.status"])

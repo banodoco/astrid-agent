@@ -4278,33 +4278,67 @@ def _collected_log_roots(output_root: Path, attempt: Path) -> tuple[Path, ...]:
     return tuple(sorted(excluded, key=str))
 
 
+def _task_executed_remotely(task_data: Mapping[str, Any]) -> bool:
+    """Whether the admitted spec placed execution on a rented machine.
+
+    Settlement re-derives placement from the immutable task spec (the same
+    ``placement_policy`` run_task dispatches on), so a finished remote job is
+    not re-judged against this host's free-space reserve. Unreadable or
+    absent placement stays local and keeps the guard.
+    """
+    try:
+        spec = _admitted_task_spec(task_data)
+    except Exception:  # noqa: BLE001 - guard must fail closed to local
+        return False
+    raw = None
+    for section in ("inputs", "params"):
+        values = spec.get(section) if isinstance(spec, Mapping) else None
+        if isinstance(values, Mapping) and values.get("placement_policy") is not None:
+            raw = values.get("placement_policy")
+            break
+    if raw is None and isinstance(spec, Mapping):
+        raw = spec.get("placement_policy")
+    policy = raw
+    if isinstance(policy, str):
+        try:
+            policy = json.loads(policy)
+        except ValueError:
+            return False
+    if not isinstance(policy, Mapping):
+        return False
+    kind = policy.get("kind")
+    return isinstance(kind, str) and kind not in {"", "local", "attached"}
+
+
 def _assert_live_storage_envelope(
     estimate: Mapping[str, int] | None,
     root: Path,
     output_root: Path,
     *,
     storage_floor_exempt: bool = False,
+    remote_placement: bool = False,
 ) -> None:
     """Guard volume space without preventing machine observation or cleanup."""
     if storage_floor_exempt:
         return
-    floor = free_disk_floor_bytes()
-    for volume_path in dict.fromkeys((root, output_root)):
-        if not volume_path.exists():
-            volume_path = root
-        available = int(shutil.disk_usage(volume_path).free)
-        if available < floor:
-            raise StorageEnvelopeError(
-                f"task storage exhausted: {available / 1e9:.2f} GB free, "
-                f"below the {floor / 1e9:.2f} GB free-space reserve. Free disk space and try again.",
-                diagnostic={
-                    "guard": "free_disk_space",
-                    "category": "insufficient_storage",
-                    "available_bytes": available,
-                    "floor_bytes": floor,
-                    **_storage_envelope_measurement(root, output_root),
-                },
-            )
+    if not remote_placement:
+        floor = free_disk_floor_bytes()
+        for volume_path in dict.fromkeys((root, output_root)):
+            if not volume_path.exists():
+                volume_path = root
+            available = int(shutil.disk_usage(volume_path).free)
+            if available < floor:
+                raise StorageEnvelopeError(
+                    f"task storage exhausted: {available / 1e9:.2f} GB free, "
+                    f"below the {floor / 1e9:.2f} GB free-space reserve. Free disk space and try again.",
+                    diagnostic={
+                        "guard": "free_disk_space",
+                        "category": "insufficient_storage",
+                        "available_bytes": available,
+                        "floor_bytes": floor,
+                        **_storage_envelope_measurement(root, output_root),
+                    },
+                )
     if estimate is None:
         return
     log_roots = _collected_log_roots(output_root, root)
@@ -4348,11 +4382,15 @@ def _task_storage_envelope(
     staged_outputs: list[Mapping[str, Any]],
     *,
     storage_floor_exempt: bool = False,
+    remote_placement: bool = False,
 ) -> dict[str, int] | None:
     """Measure usage before CAS upload and enforce bounded non-render packs."""
     if storage_floor_exempt:
         return None
-    _assert_live_storage_envelope(None, root, root / "outputs")
+    _assert_live_storage_envelope(
+        None, root, root / "outputs",
+        remote_placement=remote_placement or _task_executed_remotely(task_data),
+    )
     estimate = _task_storage_estimate(task_data)
     if estimate is None:
         return None
