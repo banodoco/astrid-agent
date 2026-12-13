@@ -29,8 +29,41 @@ from astrid.core.model_catalog.schema import ModelEntry
 
 logger = logging.getLogger(__name__)
 
-CODEX_IMAGE_DIR = Path.home() / ".codex" / "generated_images"
-CODEX_AUTH_FILE = Path.home() / ".codex" / "auth.json"
+def _real_home() -> Path:
+    """The account home from the password database, ignoring ``HOME``.
+
+    The Runtime can be restarted from a shell whose HOME is the install
+    home; ``Path.home()`` then points at ``<install>/home`` while the user
+    is logged in under the real home.
+    """
+    try:
+        import pwd
+
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except (AttributeError, ImportError, KeyError, OSError):
+        return Path.home()
+
+
+def codex_home() -> Path:
+    """Configured ``CODEX_HOME``, else ``~/.codex`` under the real home."""
+    configured = os.environ.get("CODEX_HOME")
+    if configured:
+        return Path(configured).expanduser()
+    return _real_home() / ".codex"
+
+
+def codex_auth_file() -> Path:
+    return codex_home() / "auth.json"
+
+
+def __getattr__(name: str) -> Path:
+    # Dynamic replacements for the former import-time constants, whose
+    # frozen ``Path.home()`` broke when the Runtime HOME was the install home.
+    if name == "CODEX_AUTH_FILE":
+        return codex_auth_file()
+    if name == "CODEX_IMAGE_DIR":
+        return codex_home() / "generated_images"
+    raise AttributeError(name)
 MODEL_RE = re.compile(r"^model:\s*(\S+)", re.MULTILINE)
 SESSION_RE = re.compile(r"session id:\s*([0-9a-fA-F-]{36})")
 _SECRET_KEY = re.compile(r"(authorization|access.?token|refresh.?token|api.?key|password|secret|cookie|credential)", re.I)
@@ -62,18 +95,64 @@ SubprocessRunner = Callable[..., subprocess.CompletedProcess[str]]
 def codex_unavailable_reason(
     *,
     codex_bin: str = "codex",
-    auth_file: Path = CODEX_AUTH_FILE,
+    auth_file: Path | None = None,
 ) -> str | None:
     """Return a cheap unavailable reason, or ``None`` when Codex is usable."""
+    resolved_auth = codex_auth_file() if auth_file is None else auth_file.expanduser()
     try:
         codex_bin = _codex_binary(codex_bin)
     except ValueError as exc:
         return str(exc)
     if shutil.which(codex_bin) is None:
         return "`codex` binary not found on PATH"
-    if not auth_file.expanduser().is_file():
-        return f"Codex auth file missing: {auth_file.expanduser()}"
+    if not resolved_auth.is_file():
+        return f"Codex auth file missing: {resolved_auth}"
     return None
+
+
+def codex_readiness(
+    *,
+    codex_bin: str = "codex",
+    auth_file: Path | None = None,
+) -> dict[str, Any]:
+    """Structured Codex binary/auth readiness for ``astrid doctor``.
+
+    Names the exact binary and auth paths checked so a Runtime launched
+    with the install home as HOME is diagnosable. Report-only: Codex is
+    one optional backend, so missing Codex never fails doctor by itself.
+    """
+    resolved_auth = codex_auth_file() if auth_file is None else auth_file.expanduser()
+    override = os.environ.get("ASTRID_CODEX_BIN") or None
+    binary_source = "ASTRID_CODEX_BIN" if override else "PATH"
+    try:
+        resolved_binary = _codex_binary(codex_bin)
+    except ValueError as exc:
+        return {
+            "status": "invalid_binary_override", "ok": False,
+            "binary": override or codex_bin, "binary_source": binary_source,
+            "binary_present": False,
+            "auth_file": str(resolved_auth), "auth_home": str(resolved_auth.parent),
+            "auth_present": resolved_auth.is_file(),
+            "detail": str(exc), "fix": "Set ASTRID_CODEX_BIN to an absolute Codex path.",
+        }
+    binary_present = shutil.which(resolved_binary) is not None
+    auth_present = resolved_auth.is_file()
+    if not binary_present:
+        status, detail = "missing_binary", f"`codex` binary not found: {resolved_binary}"
+        fix = "Install Codex, or set ASTRID_CODEX_BIN to its absolute path."
+    elif not auth_present:
+        status, detail = "missing_auth", f"Codex auth file missing: {resolved_auth}"
+        fix = "Run codex login."
+    else:
+        status, detail, fix = "ready", f"Codex binary at {resolved_binary}; auth at {resolved_auth}", ""
+    return {
+        "status": status, "ok": status == "ready",
+        "binary": resolved_binary, "binary_source": binary_source,
+        "binary_present": binary_present,
+        "auth_file": str(resolved_auth), "auth_home": str(resolved_auth.parent),
+        "auth_present": auth_present,
+        "detail": detail, "fix": fix,
+    }
 
 
 
@@ -123,7 +202,7 @@ class CodexBackend(BackendAdapter):
     ) -> None:
         self._runner = runner or subprocess.run
         self._codex_bin = codex_bin
-        self._generated_images_dir = generated_images_dir or CODEX_IMAGE_DIR
+        self._generated_images_dir = generated_images_dir or codex_home() / "generated_images"
         self._last_stdout = ""
         self._last_stderr = ""
         self._last_started_at = ""

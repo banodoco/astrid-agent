@@ -428,6 +428,11 @@ def _dispatch_doctor(args: list[str]) -> int:
                 "status": "missing" if remotion_problem else "ok",
                 "detail": remotion_problem or "locked Remotion packages and CLI are installed",
             }
+            # Report-only: Codex is one optional image backend, so its
+            # absence is surfaced with the paths checked, never a doctor fail.
+            from astrid.core.generation.backends.codex import codex_readiness
+
+            report["codex"] = codex_readiness()
             service_rows = (report.get("runtime_health") or {}).get("services", [])
             if isinstance(service_rows, list):
                 for service in service_rows:
@@ -476,6 +481,14 @@ def _dispatch_doctor(args: list[str]) -> int:
             print(
                 f"renderer Remotion: {renderer_remotion_section.get('status', 'unknown')} · "
                 f"{renderer_remotion_section.get('detail', '')}"
+            )
+        codex_section = report.get("codex") if isinstance(report, dict) else None
+        if codex_section:
+            print(
+                f"codex: {codex_section.get('status', 'unknown')} · "
+                f"binary {codex_section.get('binary', 'unknown')} · "
+                f"auth {codex_section.get('auth_file', 'unknown')}"
+                + (f"; fix: {codex_section['fix']}" if codex_section.get("fix") else "")
             )
         latch = ((report.get("astrid_observations") or {}).get("cleanupLatch") or {}).get("record") if isinstance(report, dict) else None
         if latch:
