@@ -794,7 +794,10 @@ def _registry_inputs(observation: Mapping[str, Any], *, digest_memo: dict | None
             if path.suffix != '.pyc' and max(path.stat().st_mtime_ns, path.stat().st_ctime_ns) > changed_after_ns:
                 raise RemotionValidationError('registry corpus changed during owned discovery')
         # Content fence (coarse timestamps): what the probe read must still be on disk.
-        for raw, read_digest in observation.get('read_digests', {}).items():
+        read_digests = observation.get('read_digests')
+        if not isinstance(read_digests, Mapping):
+            raise RemotionValidationError('registry discovery returned no read digests')
+        for raw, read_digest in read_digests.items():
             try:
                 current = hashlib.sha256(Path(raw).read_bytes()).hexdigest()
             except OSError:

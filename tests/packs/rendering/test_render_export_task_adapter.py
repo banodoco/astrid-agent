@@ -1227,7 +1227,7 @@ def _registry_settling_fixture(tmp_path, monkeypatch):
     state = {'version': 1, 'hash': 'a' * 64,
              'content_hashes': {kind: hashlib.sha256(raw.encode()).hexdigest() for kind, raw in content.items()}}
     observation = {'state': state, 'module_files': [], 'package_roots': [], 'search_paths': [],
-                   'roots': [str(corpus)], 'optional_files': [str(state_file)],
+                   'roots': [str(corpus)], 'optional_files': [str(state_file)], 'read_digests': {},
                    'lock_path': str(lock._resolved_lock_path())}
     calls = []
     def probe(environment, python, **_kwargs):
@@ -1313,6 +1313,17 @@ def test_registry_discovery_fences_component_digests_the_probe_read(tmp_path, mo
             result = remotion_runtime._settle_registries(project, {'host': environment}, sys.executable)
             assert len(calls) == 1 and len(generation) == 1
             assert next(iter(result.values()))['expected_state'] == observation['state']
+
+
+def test_registry_discovery_refuses_observation_without_read_digests(tmp_path, monkeypatch):
+    # An older carrier that omits read digests must not fall back to the timestamp-only fence.
+    from astrid.packs.rendering.rendering.renderers.remotion import lock
+    project, environment, observation, _, calls, generation, _ = _registry_settling_fixture(tmp_path, monkeypatch)
+    del observation['read_digests']
+    with lock.remotion_render_lock(), pytest.raises(remotion_runtime.RemotionValidationError,
+                                                    match='no read digests'):
+        remotion_runtime._settle_registries(project, {'host': environment}, sys.executable)
+    assert len(calls) == 1 and generation == []
 
 
 def test_element_fingerprint_records_digests_of_the_bytes_it_read(tmp_path):
