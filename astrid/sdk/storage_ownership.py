@@ -455,7 +455,9 @@ def reclaim_failed_attempts(attempts_root: Path, *, task_state: Callable[[str], 
             decision, reason = "reclaim", f"task is {state}"
         eligible = decision == "reclaim"
         removed = False
-        if eligible and apply and _reclaimable_attempt_root(root):
+        # Re-read every marker holder right before removal: spool, base, root.
+        if (eligible and apply and _reclaimable_attempt_root(attempts_root)
+                and _reclaimable_attempt_root(root.parent) and _reclaimable_attempt_root(root)):
             from astrid.core.generation.vibecomfy_runtime_root import remove_windows_runtime_root
 
             try:

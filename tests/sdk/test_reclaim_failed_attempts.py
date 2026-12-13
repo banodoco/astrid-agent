@@ -13,6 +13,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shlex
 from pathlib import Path
 
@@ -263,3 +264,131 @@ def test_reclaim_failed_attempts_is_only_reached_from_the_explicit_command() -> 
 def test_parser_namespace_has_no_implicit_yes() -> None:
     parsed = dev_operator.build_parser().parse_args(["reclaim-attempts"])
     assert isinstance(parsed, argparse.Namespace) and parsed.yes is False
+
+
+# -- deletion safety (reviewer-pinned) --------------------------------------
+
+
+def _outside(tmp_path: Path) -> Path:
+    target = tmp_path / "outside"
+    (target / "astrid-attempt-victim").mkdir(parents=True)
+    (target / "keep.bin").write_bytes(b"keep")
+    (target / "astrid-attempt-victim" / "result.json").write_text(json.dumps({"task_id": "task-failed"}))
+    (target / "astrid-attempt-victim" / "keep.bin").write_bytes(b"keep")
+    for path in (target, target / "astrid-attempt-victim"):
+        os.utime(path, (OLD, OLD))
+    return target
+
+
+def test_symlinked_spool_is_skipped_and_its_target_survives(tmp_path: Path) -> None:
+    real = tmp_path / "real-attempts"
+    root = _root(real, "failed", task_id="task-failed")
+    spool = tmp_path / "attempts"
+    spool.symlink_to(real, target_is_directory=True)
+    report = reclaim_failed_attempts(spool, task_state=_ledger({"task-failed": "failed"}), apply=True, now=NOW)
+    assert report["roots"] == []
+    assert root.is_dir() and (root / "outputs" / "scratch.bin").is_file()
+
+
+def test_symlinked_attempt_base_is_skipped_and_its_target_survives(tmp_path: Path) -> None:
+    attempts = tmp_path / "attempts"
+    attempts.mkdir()
+    outside = _outside(tmp_path)
+    (attempts / BASE).symlink_to(outside, target_is_directory=True)
+    report = reclaim_failed_attempts(attempts, task_state=_ledger({"task-failed": "failed"}), apply=True, now=NOW)
+    assert report["roots"] == []
+    assert (outside / "astrid-attempt-victim" / "keep.bin").is_file() and (outside / "keep.bin").is_file()
+
+
+def test_symlinked_attempt_root_is_skipped_and_its_outside_target_survives(tmp_path: Path) -> None:
+    attempts = tmp_path / "attempts"
+    (attempts / BASE).mkdir(parents=True)
+    outside = _outside(tmp_path)
+    link = attempts / BASE / "astrid-attempt-link"
+    link.symlink_to(outside / "astrid-attempt-victim", target_is_directory=True)
+    report = reclaim_failed_attempts(attempts, task_state=_ledger({"task-failed": "failed"}), apply=True, now=NOW)
+    assert report["roots"] == []
+    assert link.is_symlink()
+    assert (outside / "astrid-attempt-victim" / "keep.bin").is_file()
+
+
+def test_symlink_inside_an_eligible_root_is_not_followed_by_deletion(tmp_path: Path) -> None:
+    attempts = tmp_path / "attempts"
+    outside = _outside(tmp_path)
+    root = _root(attempts, "failed", task_id="task-failed")
+    (root / "outputs" / "escape").symlink_to(outside, target_is_directory=True)
+    os.utime(root, (OLD, OLD))
+    report = reclaim_failed_attempts(attempts, task_state=_ledger({"task-failed": "failed"}), apply=True, now=NOW)
+    assert _rows(report)[root.name]["removed"] is True and not os.path.lexists(root)
+    assert (outside / "keep.bin").read_bytes() == b"keep"
+    assert (outside / "astrid-attempt-victim" / "keep.bin").is_file()
+
+
+@pytest.mark.parametrize("where", ["base", "spool"])
+def test_marker_appearing_on_base_or_spool_before_deletion_keeps_the_root(tmp_path: Path, where: str) -> None:
+    attempts = tmp_path / "attempts"
+    root = _root(attempts, "failed", task_id="task-failed")
+    holder = attempts / BASE if where == "base" else attempts
+
+    def lookup(task_id: str) -> str:
+        # The marker lands after discovery, between the scan and the removal.
+        (holder / "cancel-request.json").write_text("{}")
+        return "failed"
+
+    report = reclaim_failed_attempts(attempts, task_state=lookup, apply=True, now=NOW)
+    assert root.is_dir()
+    assert _rows(report)[root.name]["removed"] is False
+
+
+def test_down_runtime_keeps_everything_with_yes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from astrid.sdk.client import AstridClient
+    from astrid.sdk.exceptions import ServiceUnavailableError
+
+    data_root = tmp_path / "data"
+    roots = [_root(data_root / "attempts", name, task_id=f"task-{name}") for name in ("a", "b")]
+
+    def down(*args, **kwargs):
+        raise ServiceUnavailableError("Runtime is not running", details={"reason": "runtime_unavailable"})
+
+    monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(data_root))
+    monkeypatch.setattr(AstridClient, "open_existing_from_launcher", classmethod(down))
+    monkeypatch.setattr(storage_ownership.time, "time", lambda: NOW)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert dev_operator.main(["reclaim-attempts", "--yes", "--json"]) == 0
+    payload = json.loads(out.getvalue())
+    assert payload["dry_run"] is False and payload["reclaimed_bytes"] == 0
+    assert [row["decision"] for row in payload["roots"]] == ["unknown", "unknown"]
+    assert all(root.is_dir() for root in roots)
+
+
+@pytest.mark.parametrize("source", ["data_root", "xdg", "home"])
+def test_default_attempts_root_matches_the_host_attempt_base_rule(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str) -> None:
+    import threading
+    from types import SimpleNamespace
+
+    from astrid.core.execution.generic_host import GenericPackHost
+    from astrid.sdk import storage_root
+
+    data_root, xdg, home = tmp_path / "rule-data", tmp_path / "rule-xdg", tmp_path / "rule-home"
+    for path in (data_root, xdg, home):
+        path.mkdir(mode=0o700)
+    real_resolve = storage_root.resolve_runtime_data_root
+    if source == "data_root":
+        monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(data_root))
+    else:
+        monkeypatch.setattr(storage_root, "resolve_runtime_data_root",
+                            lambda *, fallback=True: None if not fallback else real_resolve(fallback=fallback))
+    if source == "xdg":
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg))
+    else:
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+
+    host = SimpleNamespace(executor_id="executor-under-test", _process_lock=threading.Lock(),
+                           _ensure_private_attempt_directory=GenericPackHost._ensure_private_attempt_directory)
+    host_base = GenericPackHost._default_attempt_base(host)
+    expected = {"data_root": data_root, "xdg": xdg, "home": home / ".cache" / "astrid"}[source] / "attempts"
+    assert host_base.parent == storage_ownership.default_attempts_root() == expected
+    assert re.fullmatch(r"[0-9a-f]{16}", host_base.name)
