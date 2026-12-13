@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import copy
 import hashlib
+import inspect
 import io
 import json
 import zipfile
@@ -339,3 +341,244 @@ def test_zip64_writer_streams_media_above_four_gib_into_sparse_archive(tmp_path,
         info = archive.getinfo("media/" + "a" * 64)
         assert info.file_size == size
         assert info.compress_type == zipfile.ZIP_STORED
+
+
+# --- ARC-1 (Plan 137): capture archive membership -------------------------
+# Characterization only; no behavior change. Current rule in export_plan:
+# every media.transcript document whose content.media_id is in the compiler
+# media closure is exported, referenced or not. transcriptReferences only
+# gate the missing-reference failure. The D1 referenced-only sharing default
+# is not implemented yet (ARC-3 owns binding the selection), so rows that
+# need a carried selection stay held until that path exists.
+
+_ARC1_MEDIA = "sha256:" + "1" * 64
+_ARC1_MEDIA_DIGEST = "1" * 64
+_ARC1_UNRELATED = "sha256:" + "2" * 64
+_ARC1_DRAFT_ENTRY = "transcripts/" + _ARC1_MEDIA_DIGEST + ".draft.json"
+_ARC1_PRODUCTION_ENTRY = "transcripts/" + _ARC1_MEDIA_DIGEST + ".production.json"
+
+
+def _arc1_transcript_doc(document_id, media_id, source_id, marker, *, kind="media.transcript"):
+    return {
+        "document_id": document_id,
+        "kind": kind,
+        "content": {
+            "schema": "media.transcript/v1",
+            "media_id": media_id,
+            "source_id": source_id,
+            "marker": marker,
+        },
+    }
+
+
+def _arc1_documents():
+    return [
+        _arc1_transcript_doc("doc-draft", _ARC1_MEDIA, "draft", "draft-body"),
+        _arc1_transcript_doc("doc-production", _ARC1_MEDIA, "production", "production-body"),
+        _arc1_transcript_doc("doc-unrelated", _ARC1_UNRELATED, "production", "unrelated-body"),
+        _arc1_transcript_doc("doc-other-kind", _ARC1_MEDIA, "production", "other-kind-body", kind="media.other"),
+    ]
+
+
+def _arc1_bundle(references=None):
+    config = {}
+    if references is not None:
+        config = {"bundle": {"transcriptReferences": {
+            "schema": "media.transcript.references/v1",
+            "associations": references,
+        }}}
+    return {
+        "parent": {"revision_id": "parent-1", "config": config, "clips": []},
+        "shots": {},
+    }
+
+
+class _Arc1Transport:
+    """Fake Runtime transport recording the exact SDK read arguments."""
+
+    def __init__(self, documents, *, pages=None):
+        self.documents = documents
+        self.pages = pages
+        self.list_documents_calls = []
+        self.list_timelines_calls = []
+        self.location_calls = []
+
+    def list_documents(self, project_id, *, cursor=None, limit=50, kind=None):
+        self.list_documents_calls.append((project_id, cursor, limit, kind))
+        if self.pages is not None:
+            index = 0 if cursor is None else int(cursor)
+            next_cursor = str(index + 1) if index + 1 < len(self.pages) else None
+            return list(self.pages[index]), next_cursor
+        return list(self.documents), None
+
+    def list_timelines(self, project_id, *, cursor=None, limit=50):
+        self.list_timelines_calls.append((project_id, cursor, limit))
+        return [{"timeline_id": "main", "name": "Fixture"}], None
+
+    def get_project_object_location(self, project_id, object_id):
+        self.location_calls.append((project_id, object_id))
+        return {
+            "verified": True,
+            "object_id": object_id,
+            "digest": object_id.removeprefix("sha256:"),
+            "size": 3,
+            "media_type": "audio/wav",
+            "filename": "clip.wav",
+        }
+
+
+def _arc1_client(bundle, transport, opened):
+    def open_bundle(project, ref):
+        opened.append((project, ref, copy.deepcopy(bundle)))
+        return SimpleNamespace(ok=True, data={
+            "bundle": copy.deepcopy(bundle),
+            "project_id": "project-1",
+            "timeline_id": "main",
+        })
+
+    return SimpleNamespace(
+        _transport=transport,
+        timelines=SimpleNamespace(open_bundle=open_bundle),
+    )
+
+
+def _arc1_compile(monkeypatch):
+    monkeypatch.setattr(
+        timeline_export,
+        "compile_authoring_candidate",
+        lambda _bundle: SimpleNamespace(publication={
+            "dependency_manifest": {"media": [{"media_id": _ARC1_MEDIA}]},
+        }),
+    )
+
+
+@pytest.mark.parametrize("references", [None, []])
+def test_export_plan_transcript_membership_with_zero_references(monkeypatch, references):
+    _arc1_compile(monkeypatch)
+    transport = _Arc1Transport(_arc1_documents())
+    opened = []
+    client = _arc1_client(_arc1_bundle(references), transport, opened)
+
+    plan = export_plan(client, "slug", "main")
+
+    # Draft and production bodies for exported media are in; the unrelated
+    # media control and the other-kind control stay out.
+    assert set(plan["transcripts"]) == {_ARC1_DRAFT_ENTRY, _ARC1_PRODUCTION_ENTRY}
+    assert plan["manifest"]["transcripts"] == [_ARC1_DRAFT_ENTRY, _ARC1_PRODUCTION_ENTRY]
+    assert plan["transcripts"][_ARC1_DRAFT_ENTRY] == {
+        "document_id": "doc-draft",
+        "kind": "media.transcript",
+        "content": {
+            "schema": "media.transcript/v1",
+            "media_id": _ARC1_MEDIA,
+            "source_id": "draft",
+            "marker": "draft-body",
+        },
+    }
+    assert plan["transcripts"][_ARC1_PRODUCTION_ENTRY]["content"]["marker"] == "production-body"
+    assert all("unrelated-body" != row["content"].get("marker") for row in plan["transcripts"].values())
+    # Exact SDK arguments: caller project/ref reach open_bundle unchanged;
+    # every later read uses the project_id from the opened bundle.
+    assert [(project, ref) for project, ref, _bundle in opened] == [("slug", "main")]
+    assert transport.list_documents_calls == [("project-1", None, 100, "media.transcript")]
+    assert transport.list_timelines_calls == [("project-1", None, 50)]
+    assert transport.location_calls == [("project-1", _ARC1_MEDIA)]
+
+
+def test_export_plan_transcript_membership_with_one_explicit_reference(monkeypatch):
+    _arc1_compile(monkeypatch)
+    transport = _Arc1Transport(_arc1_documents())
+    opened = []
+    references = [{"documentId": "doc-production", "mediaId": _ARC1_MEDIA, "sourceId": "production"}]
+    client = _arc1_client(_arc1_bundle(references), transport, opened)
+
+    plan = export_plan(client, "slug", "main")
+
+    # Pinning one document does not narrow membership today: the draft body
+    # for the same media is still exported (ARC-3 must change this).
+    assert set(plan["transcripts"]) == {_ARC1_DRAFT_ENTRY, _ARC1_PRODUCTION_ENTRY}
+    assert plan["transcripts"][_ARC1_PRODUCTION_ENTRY]["document_id"] == "doc-production"
+
+
+@pytest.mark.parametrize("missing_id", ["doc-missing", "doc-unrelated"])
+def test_export_plan_missing_transcript_reference_names_document(monkeypatch, missing_id):
+    _arc1_compile(monkeypatch)
+    transport = _Arc1Transport(_arc1_documents())
+    opened = []
+    references = [{"documentId": missing_id}]
+    client = _arc1_client(_arc1_bundle(references), transport, opened)
+
+    # Absent document, and a document whose media is outside the closure,
+    # both fail closed and name the referenced documentId.
+    with pytest.raises(ValueError, match="could not be exported: " + missing_id):
+        export_plan(client, "slug", "main")
+
+
+def test_export_plan_transcript_on_second_page_is_included(monkeypatch):
+    _arc1_compile(monkeypatch)
+    fillers = [
+        _arc1_transcript_doc(f"doc-fill-{index}", _ARC1_UNRELATED, "production", f"fill-{index}")
+        for index in range(100)
+    ]
+    production = _arc1_transcript_doc("doc-production", _ARC1_MEDIA, "production", "production-body")
+    transport = _Arc1Transport([], pages=[fillers, [production]])
+    opened = []
+    client = _arc1_client(_arc1_bundle(None), transport, opened)
+
+    plan = export_plan(client, "slug", "main")
+
+    assert set(plan["transcripts"]) == {_ARC1_PRODUCTION_ENTRY}
+    assert transport.list_documents_calls == [
+        ("project-1", None, 100, "media.transcript"),
+        ("project-1", "1", 100, "media.transcript"),
+    ]
+
+
+def test_export_action_replans_transcript_change_at_fixed_head(tmp_path, monkeypatch):
+    from astrid.packs.rendering.actions.timeline_export_plan.run import build_export_plan_artifacts
+
+    _arc1_compile(monkeypatch)
+    # Hold: neither the SDK planner nor the action request can carry an
+    # approved selection or a pinned head today (ARC-3 owns that binding).
+    assert list(inspect.signature(export_plan).parameters) == ["client", "project", "timeline"]
+    assert list(inspect.signature(build_export_plan_artifacts).parameters) == [
+        "client", "project", "timeline", "out_dir",
+    ]
+
+    transport = _Arc1Transport(_arc1_documents())
+    opened = []
+    client = _arc1_client(_arc1_bundle(None), transport, opened)
+
+    first_root = tmp_path / "one"
+    first = build_export_plan_artifacts(client, "slug", "main", first_root)
+    assert first == {
+        "project": "slug",
+        "timeline": "main",
+        "name": "Fixture",
+        "media_count": 1,
+        "media_bytes": 3,
+        "transcript_count": 2,
+    }
+    first_plan = json.loads((first_root / "plan.json").read_text(encoding="utf-8"))
+    assert set(first_plan["transcripts"]) == {_ARC1_DRAFT_ENTRY, _ARC1_PRODUCTION_ENTRY}
+    assert json.loads((first_root / "result.json").read_text(encoding="utf-8")) == first
+    receipt = json.loads((first_root / "manifest.json").read_text(encoding="utf-8"))
+    assert receipt["kind"] == "rendering.timeline_export_plan"
+    assert receipt["inputs"] == {"project": "slug", "timeline": "main"}
+    assert [row["name"] for row in receipt["outputs"]] == ["plan", "result"]
+
+    # Fixed head: the opened bundle is identical, but the production
+    # transcript document changes on the server between the two requests.
+    transport.documents = [
+        row for row in transport.documents if row["document_id"] != "doc-production"
+    ]
+    second_root = tmp_path / "two"
+    second = build_export_plan_artifacts(client, "slug", "main", second_root)
+    assert second == {**first, "transcript_count": 1}
+    second_plan = json.loads((second_root / "plan.json").read_text(encoding="utf-8"))
+    assert set(second_plan["transcripts"]) == {_ARC1_DRAFT_ENTRY}
+    # Same saved head, different membership: the re-plan silently follows
+    # the sidecar change instead of exporting a reviewed selection.
+    assert second_plan["timeline"] == first_plan["timeline"]
+    assert [(project, ref) for project, ref, _bundle in opened] == [("slug", "main"), ("slug", "main")]
+    assert opened[0][2] == opened[1][2]
