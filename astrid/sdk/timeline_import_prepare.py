@@ -135,20 +135,35 @@ def _crosscheck_inventory(bundle: Mapping[str, Any], manifest: Mapping[str, Any]
                            "revision": str(row.get("revision") or "") if pinned else "", "pinned": pinned})
         return result
 
+    def matches(actual_rows: list[dict[str, Any]], declared_rows: list[dict[str, Any]]) -> bool:
+        unmatched = list(declared_rows)
+        if len(actual_rows) != len(declared_rows):
+            return False
+        for actual_row in actual_rows:
+            match = next((row for row in unmatched
+                          if row["kind"] == actual_row["kind"] and row["id"] == actual_row["id"]
+                          and row["pinned"] == actual_row["pinned"]
+                          and (not actual_row["packId"] or row["packId"] == actual_row["packId"])
+                          and (not actual_row["pinned"] or row["revision"] == actual_row["revision"])), None)
+            if match is None:
+                return False
+            unmatched.remove(match)
+        return not unmatched
+
     actual_rows, declared_rows = normalized(actual), normalized(declared)
-    unmatched = list(declared_rows)
-    valid = len(actual_rows) == len(declared_rows)
-    for actual_row in actual_rows:
-        match = next((row for row in unmatched
-                      if row["kind"] == actual_row["kind"] and row["id"] == actual_row["id"]
-                      and row["pinned"] == actual_row["pinned"]
-                      and (not actual_row["packId"] or row["packId"] == actual_row["packId"])
-                      and (not actual_row["pinned"] or row["revision"] == actual_row["revision"])), None)
-        if match is None:
-            valid = False
-            break
-        unmatched.remove(match)
-    if not valid or unmatched:
+    if matches(actual_rows, declared_rows):
+        return actual
+    # Legacy archives counted elements from opaque extension data
+    # (``extension_fields`` / URI-named ``extensions``) before export stopped:
+    # accept only an exact recount of that legacy inventory, and still
+    # return the strict inventory above as the dependency list.
+    from astrid.sdk.timeline_export import inventory_elements
+
+    try:
+        legacy_rows = normalized(inventory_elements(bundle, elements=elements, include_opaque=True))
+    except (TypeError, ValueError, TimelineEditError):
+        legacy_rows = None
+    if legacy_rows is None or not matches(legacy_rows, declared_rows):
         _fail("timeline manifest element inventory does not match timeline.json; refusing a potentially hidden or stale pin")
     return actual
 

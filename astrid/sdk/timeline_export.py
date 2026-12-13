@@ -190,12 +190,13 @@ def _catalog_descriptors(elements: Any = None) -> dict[tuple[str, str, str], Map
     return result
 
 
-def inventory_elements(timeline_bundle: Mapping[str, Any], *, elements: Any = None) -> list[dict[str, Any]]:
+def inventory_elements(timeline_bundle: Mapping[str, Any], *, elements: Any = None, include_opaque: bool = False) -> list[dict[str, Any]]:
     """Inventory every effect-like clip/reference/pin in parent and child timelines.
 
     Authored extension data (``extension_fields`` and named ``extensions``
     namespaces) is skipped: its ``clipType`` or ``transition`` keys are not
-    dependencies.
+    dependencies. With ``include_opaque`` the extension data is walked too;
+    import uses that only to recount legacy manifests that counted it.
     """
     catalog = _catalog_descriptors(elements)
     found: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -276,8 +277,9 @@ def inventory_elements(timeline_bundle: Mapping[str, Any], *, elements: Any = No
                 if field in value and not any(key in value for key in ("clipType", "elementRef", "element_ref")):
                     visit_clip({field: value[field]})
             for key, child in value.items():
-                # Authored extension data is never a dependency (no phantom packs).
-                if not _opaque(parent_key, str(key)):
+                # Authored extension data is never a dependency (no phantom packs),
+                # except in a legacy recount that includes it (see docstring).
+                if include_opaque or not _opaque(parent_key, str(key)):
                     walk(child, str(key))
         elif isinstance(value, list):
             for child in value:
