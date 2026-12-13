@@ -94,10 +94,10 @@ def runtime(tmp_path, monkeypatch, request):
     monkeypatch.setattr(
         workspace_client,
         'GeneratedWorkspaceClient',
-        lambda endpoint, credential: (
-            WorkspaceClient(endpoint, credential, transport=transport)
+        lambda endpoint, credential, **kwargs: (
+            WorkspaceClient(endpoint, credential, transport=transport, **kwargs)
             if endpoint == 'http://127.0.0.1:1'
-            else WorkspaceClient(endpoint, credential)
+            else WorkspaceClient(endpoint, credential, **kwargs)
         ),
     )
     monkeypatch.setenv('ASTRID_RUNTIME_DATA_ROOT', str(tmp_path / 'client'))

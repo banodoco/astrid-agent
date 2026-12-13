@@ -138,9 +138,9 @@ def fresh_realm(tmp_path, monkeypatch):
         return response.status, dict(response.headers), data
 
     monkeypatch.setattr(workspace_client, "GeneratedWorkspaceClient",
-                        lambda endpoint, credential: __import__(
+                        lambda endpoint, credential, **kwargs: __import__(
                             "astrid_runtime_client.generated", fromlist=["WorkspaceClient"]
-                        ).WorkspaceClient(endpoint, credential, transport=transport))
+                        ).WorkspaceClient(endpoint, credential, transport=transport, **kwargs))
     monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(tmp_path / "client"))
     token = daemon.token
 
