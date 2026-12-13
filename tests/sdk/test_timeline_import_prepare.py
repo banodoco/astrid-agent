@@ -301,6 +301,45 @@ def test_builtin_hold_clip_round_trips_through_inventory_and_prepare():
     assert prepared["publication"]["parent_composition"]["clips"] == builtins
 
 
+def test_embedded_live_scene_import_is_not_reported_missing():
+    from astrid.core.element.catalog import list_element_descriptors
+    from astrid.sdk.timeline_export import inventory_elements
+
+    source = _source_bundle()
+    clip = {"id": "scene", "clipType": "haus.astrid.liveScene", "track": "V1", "at": 0, "hold": 1,
+            "app": {"liveScene": {"html": "<canvas></canvas>"}}}
+    source["parent"]["clips"] = [clip]
+    source["parent"]["config"]["clips"] = [copy.deepcopy(clip)]
+    catalog = list_element_descriptors()
+    rows = inventory_elements(source, elements=catalog)
+    assert [row for row in rows if row["id"] == "haus.astrid.liveScene"] == [
+        {"packId": "", "kind": "effect", "id": "haus.astrid.liveScene", "revision": "", "pinned": False}
+    ]
+    manifest = {"format": "astrid.timeline/1", "name": "Scene", "elements": rows}
+    prepared = prepare_import(source, manifest, {}, "target", elements=catalog, timeline_id="restored")
+    assert prepared["differences"] == {"missing_effects": [], "different_effects": []}
+    assert prepared["publication"]["parent_composition"]["clips"] == [clip]
+
+
+def test_unknown_uninstalled_effects_are_still_reported_missing():
+    embedded = {"packId": "", "kind": "effect", "id": "haus.astrid.liveScene", "revision": "", "pinned": False}
+    unknown_pack = {"packId": "external", "kind": "effect", "id": "haus.astrid.liveScene", "revision": "", "pinned": False}
+    unknown_plain = {"packId": "external", "kind": "effect", "id": "nope-effect", "revision": "", "pinned": False}
+    result = check_import_manifest(
+        {"format": "astrid.timeline/1", "elements": [embedded, unknown_pack, unknown_plain]},
+        elements=[],
+    )
+    assert result["missing_effects"] == [unknown_pack, unknown_plain]
+    # Near-miss embedded shapes stay reported: wrong kind or a revision.
+    wrong_kind = dict(embedded, kind="animation")
+    with_revision = dict(embedded, revision="v1")
+    result = check_import_manifest(
+        {"format": "astrid.timeline/1", "elements": [wrong_kind, with_revision]},
+        elements=[],
+    )
+    assert result["missing_effects"] == [wrong_kind, with_revision]
+
+
 def test_inventory_to_prepare_reports_unknown_unpinned_transition_from_source_pack():
     from astrid.core.element.catalog import list_element_descriptors
     from astrid.sdk.timeline_export import inventory_elements
