@@ -461,10 +461,11 @@ def _read_service_launch_packet(channel: Any, *, support_root: Path,
                                 runtime_instance_id: str) -> dict[str, Any]:
     """Read the one owner packet and prove its kernel sender and single use."""
     import struct
+
     from runtime_protocol.errors import ConflictError
 
     try:
-        channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)  # type: ignore[attr-defined]  # Linux-only socket option
         peer_pid = int(platform.handoff_peer_pid(channel))
         peer_uid = int(platform.handoff_peer_uid(channel))
     except (OSError, ValueError, TypeError, ConflictError) as exc:
@@ -480,7 +481,7 @@ def _read_service_launch_packet(channel: Any, *, support_root: Path,
         raise PackHostBootstrapError(
             "Runtime service launch packet was not delivered") from exc
     credentials = [item for item in ancillary
-                   if item[0] == socket.SOL_SOCKET and item[1] == socket.SCM_CREDENTIALS]
+                   if item[0] == socket.SOL_SOCKET and item[1] == socket.SCM_CREDENTIALS]  # type: ignore[attr-defined]  # Linux-only socket option
     if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or len(credentials) != 1:
         raise PackHostBootstrapError(
             "Runtime service launch packet is truncated or lacks kernel credentials")
