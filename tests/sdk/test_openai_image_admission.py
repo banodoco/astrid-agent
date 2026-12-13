@@ -248,4 +248,4 @@ def test_unqualified_target_request_keeps_local_comfyui_route(monkeypatch):
     assert result is marker
     assert seen["execution"] is None
     assert seen["model"] is None
-    assert seen["target"] == "auto"
+    assert seen["placement"] == "auto"
