@@ -162,15 +162,24 @@ def _log_tail_lines(source: Mapping[str, Any]) -> list[str]:
     for key in _LOG_TAIL_KEYS:
         value = source.get(key)
         if isinstance(value, str) and value.strip():
-            return value.strip().splitlines()[-5:]
-        if isinstance(value, (list, tuple)):
-            lines: list[str] = []
-            for item in value:
-                text = str(item)
-                if text.strip():
-                    lines.extend(text.splitlines())
-            if lines:
-                return lines[-5:]
+            whole = value
+        elif isinstance(value, (list, tuple)):
+            parts = [str(item) for item in value if str(item).strip()]
+            if not parts:
+                continue
+            whole = "\n".join(parts)
+        else:
+            continue
+        # Redact the whole log before splitting: per-line redaction can
+        # never see a multi-line PEM block, so its body lines would leak.
+        from astrid.core._shared.log_redaction import redact_log
+
+        lines = [line for line in redact_log(whole).splitlines() if line.strip()]
+        if lines:
+            return [
+                line[:_LOG_TAIL_LINE_LIMIT] + "…" if len(line) > _LOG_TAIL_LINE_LIMIT else line
+                for line in lines[-5:]
+            ]
     return []
 
 
@@ -244,14 +253,8 @@ def _identity_summary(data: object) -> str:
                 lines.append(f"elapsed: {_duration_text(elapsed)}")
         tail = (_log_tail_lines(progress_map) or _log_tail_lines(data)) if is_task_record else []
         if tail:
-            from astrid.core._shared.log_redaction import redact_log
-
             lines.append("log tail:")
-            for line in tail:
-                redacted = redact_log(line).rstrip("\n")
-                if len(redacted) > _LOG_TAIL_LINE_LIMIT:
-                    redacted = redacted[:_LOG_TAIL_LINE_LIMIT] + "…"
-                lines.append("  " + redacted)
+            lines.extend("  " + line for line in tail)
         for key in ("progress", "summary", "counts"):
             value = data.get(key)
             if isinstance(value, Mapping):

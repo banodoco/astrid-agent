@@ -7,6 +7,7 @@ from argparse import Namespace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+from astrid.core.cli import domain_output
 from astrid.core.cli.domain_output import _identity_summary, render_envelope_json
 from astrid.core.cli.domain_tasks import _cmd_show
 from astrid.core.cli.task_progress import render_observation_line, task_observation
@@ -111,18 +112,25 @@ def _counting_show_args(task, *, progress=None, as_json=False):
     return args, calls
 
 
-def test_running_task_elapsed_line_matches_minutes_seconds_format(capsys):
+def test_running_task_elapsed_line_matches_minutes_seconds_format(capsys, monkeypatch):
+    fixed_now = datetime(2026, 10, 9, 14, 12, 30, tzinfo=timezone.utc)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now
+
+    monkeypatch.setattr(domain_output, "datetime", FrozenDateTime)
     task = {
         "task_id": "task-1",
         "state": "running",
         "capability_id": "vibecomfy.run",
-        "started_at": _created(minutes=12, seconds=30),
+        "started_at": (fixed_now - timedelta(minutes=12, seconds=30)).isoformat(),
     }
     assert _cmd_show(_show_args(task)) == 0
     out = capsys.readouterr().out
     elapsed_lines = [line for line in out.splitlines() if line.startswith("elapsed:")]
-    assert len(elapsed_lines) == 1
-    assert re.fullmatch(r"elapsed: 12m \d+s", elapsed_lines[0])
+    assert elapsed_lines == ["elapsed: 12m 30s"]
 
 
 def test_running_task_elapsed_line_seconds_only_and_hours_formats(capsys):
@@ -282,6 +290,56 @@ def test_secret_in_log_tail_is_redacted(capsys):
     out = capsys.readouterr().out
     assert "supersecretvalue" not in out
     assert "<redacted>" in out
+
+
+def test_pem_body_lines_do_not_leak_in_list_log_tail(capsys):
+    task = {
+        "task_id": "task-1",
+        "state": "running",
+        "capability_id": "vibecomfy.run",
+        "created_at": _created(),
+        "progress": {
+            "log_tail": [
+                "before the key",
+                "-----BEGIN PRIVATE KEY-----",
+                "PEM_BODY_ALPHA_9f27",
+                "PEM_BODY_BETA_41dc",
+                "-----END PRIVATE KEY-----",
+                "after the key",
+            ]
+        },
+    }
+    assert _cmd_show(_show_args(task)) == 0
+    out = capsys.readouterr().out
+    assert "PEM_BODY_ALPHA_9f27" not in out
+    assert "PEM_BODY_BETA_41dc" not in out
+    assert _tail_block(out) == ["  before the key", "  <redacted PEM>", "  after the key"]
+
+
+def test_pem_body_lines_do_not_leak_in_string_log_tail(capsys):
+    task = {
+        "task_id": "task-1",
+        "state": "running",
+        "capability_id": "vibecomfy.run",
+        "created_at": _created(),
+        "progress": {
+            "log_tail": "\n".join(
+                [
+                    "before the key",
+                    "-----BEGIN PRIVATE KEY-----",
+                    "PEM_BODY_ALPHA_9f27",
+                    "PEM_BODY_BETA_41dc",
+                    "-----END PRIVATE KEY-----",
+                    "after the key",
+                ]
+            )
+        },
+    }
+    assert _cmd_show(_show_args(task)) == 0
+    out = capsys.readouterr().out
+    assert "PEM_BODY_ALPHA_9f27" not in out
+    assert "PEM_BODY_BETA_41dc" not in out
+    assert _tail_block(out) == ["  before the key", "  <redacted PEM>", "  after the key"]
 
 
 def test_json_log_line_leaves_no_blank_line_in_tail(capsys):
