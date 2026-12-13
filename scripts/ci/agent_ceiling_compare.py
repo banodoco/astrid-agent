@@ -72,6 +72,7 @@ of the same invocation (see "A run is matched" above).
 from __future__ import annotations
 
 import argparse
+import datetime as _dt
 import re
 import sys
 from pathlib import Path
@@ -529,15 +530,16 @@ def read_tsv(path: Path, header):
 
 
 def read_moving(path: Path, now=None):
-    """[(group, job family, exact id, compiled message regex)]. An id pattern holding a glob is rejected.
-
-    An optional fifth column is an expiry (UTC, ``YYYY-MM-DDTHH:MMZ``). A row past its expiry is dropped, so
-    its members fail as new failures again (fail closed); each dropped row is reported in ``EXPIRED_MOVING``.
-    A malformed expiry is an error, never a silent forever."""
-    import datetime as _dt
-    now = now or _dt.datetime.now(_dt.timezone.utc)
-    rows = []
-    EXPIRED_MOVING.clear()
+    """(rows, expired). rows: [(group, job family, exact id, compiled message regex)]; an id holding a glob is
+    rejected. A row has 4 columns, or 5 with an expiry (UTC, exactly ``YYYY-MM-DDTHH:MMZ``). A row is valid
+    strictly before its expiry; from the expiry minute on it is dropped from rows and listed in ``expired``
+    as (group, job family, exact id, expiry), and ``classify`` then counts its member as a new failure even
+    when the id is on the ceiling (fail closed). A malformed or blank expiry, or a sixth column, is an error."""
+    if now is None:
+        now = _dt.datetime.now(_dt.timezone.utc)
+    elif now.tzinfo is None:
+        raise ValueError("read_moving: now must be timezone-aware")
+    rows, expired = [], []
     for number, raw in enumerate(path.read_text().splitlines(), 1):
         if not raw.strip() or raw.startswith("#"):
             continue
@@ -546,25 +548,26 @@ def read_moving(path: Path, now=None):
             continue
         if len(cols) < 4 or not all(cols[:4]):
             raise ValueError(f"{path}:{number}: expected group<TAB>job family<TAB>exact id<TAB>message regex, got {raw!r}")
+        if len(cols) > 5:
+            raise ValueError(f"{path}:{number}: expected 4 or 5 columns, got {len(cols)}")
         if any(char in cols[2] for char in "*?"):
             raise ValueError(f"{path}:{number}: moving-group id must be exact, got a pattern {cols[2]!r}")
         try:
             pattern = re.compile(cols[3])
         except re.error as error:
             raise ValueError(f"{path}:{number}: bad message regex {cols[3]!r}: {error}") from error
-        if len(cols) > 4 and cols[4].strip():
+        if len(cols) == 5:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z", cols[4]):
+                raise ValueError(f"{path}:{number}: bad expiry {cols[4]!r}, want YYYY-MM-DDTHH:MMZ")
             try:
-                expiry = _dt.datetime.strptime(cols[4].strip(), "%Y-%m-%dT%H:%MZ").replace(tzinfo=_dt.timezone.utc)
+                expiry = _dt.datetime.strptime(cols[4], "%Y-%m-%dT%H:%MZ").replace(tzinfo=_dt.timezone.utc)
             except ValueError as error:
                 raise ValueError(f"{path}:{number}: bad expiry {cols[4]!r}, want YYYY-MM-DDTHH:MMZ") from error
-            if now > expiry:
-                EXPIRED_MOVING.append((cols[0], cols[1], cols[2], cols[4].strip()))
+            if now >= expiry:
+                expired.append((cols[0], cols[1], cols[2], cols[4]))
                 continue
         rows.append((cols[0], cols[1], cols[2], pattern))
-    return rows
-
-
-EXPIRED_MOVING = []
+    return rows, expired
 
 
 def moving_verdict(family, nodeid, messages, moving):
@@ -616,7 +619,7 @@ def counts_rows(families):
     return rows
 
 
-def classify(families, expect, ceiling, baseline_passed, moving):
+def classify(families, expect, ceiling, baseline_passed, moving, expired=()):
     """Compare candidate results, keyed (family, id). Returns a dict of result lists."""
     ran_failed, ran_passed, ran_xfail, messages = {}, set(), set(), {}
     for family, jobs in families.items():
@@ -632,12 +635,16 @@ def classify(families, expect, ceiling, baseline_passed, moving):
                     messages.setdefault(key, []).append(message)
     ran_passed -= set(ran_failed)  # a teardown error after a pass is a failure
     result = {"new": [], "moving": [], "lost": [], "ratchet": [], "known": 0}
+    expired_keys = {(f, n): (g, e) for g, f, n, e in expired}
     for key in sorted(ran_failed):
         verdict = moving_verdict(key[0], key[1], messages[key], moving)
         if verdict is not None:
             group, matched = verdict
             (result["moving"] if matched else result["new"]).append(
                 key + ((f"moving group {group}",) if matched else (f"member of moving group {group} failed with another message: {messages[key][0][:120]!r}",)))
+        elif key in expired_keys:
+            group, until = expired_keys[key]
+            result["new"].append(key + (f"member of moving group {group} expired {until}: {messages[key][0][:120]!r}",))
         elif key in ceiling:
             result["known"] += 1
         else:
@@ -706,7 +713,7 @@ def main(argv=None):
         baseline_counts = read_counts(counts_path) if counts_path else None
         base_ceiling = ({(r[0], r[1]) for r in read_tsv(Path(a.base_ceiling), CEILING_HEADER)}
                         if a.base_ceiling else None)
-        moving = read_moving(Path(a.moving)) if a.moving else []
+        moving, expired = read_moving(Path(a.moving)) if a.moving else ([], [])
     except (OSError, ValueError) as e:
         print(f"agent-ceiling-compare: {e}", file=sys.stderr)
         return 2
@@ -726,7 +733,7 @@ def main(argv=None):
             out.append(f"  {family} | {job['name']} | {gated} | {line}")
     notes = []
     problems = check_jobs(families, expect, baseline_counts, notes)
-    result = classify(families, expect, ceiling, baseline, moving)
+    result = classify(families, expect, ceiling, baseline, moving, expired)
     grown = sorted(ceiling - base_ceiling) if base_ceiling is not None else []
 
     out.append("")
@@ -744,7 +751,7 @@ def main(argv=None):
     else:
         out.append("ceiling growth: not checked (no --base-ceiling)")
     out.append(f"failing on the ceiling (known): {result['known']}")
-    out += [f"EXPIRED moving group {g} ({f} | {n}) expired {e}: its members fail as new failures" for g, f, n, e in EXPIRED_MOVING]
+    out += [f"EXPIRED moving group {g} ({f} | {n}) expired {e}: its members fail as new failures" for g, f, n, e in sorted(set(expired))]
     out.append(f"moving-group members failing with their group's message: {len(result['moving'])}")
     out += [f"  moving {f} | {n} | {why}" for f, n, why in result["moving"]]
     out.append(f"ratchet candidates (on the ceiling, now passing): {len(result['ratchet'])}")
