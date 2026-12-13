@@ -100,10 +100,16 @@ def test_shape_diff_names_missing_extra_and_retyped_keys() -> None:
     ]
 
 
+# Census follows astrid-agent c7b5bb122 (8 Dec 2026, 'Refresh the runtime lock and client against
+# runtime 35a1cda7'; runtime.lock.json:71 source_commit 35a1cda7701f0b58f0bc012efaac2e80ffb4577b),
+# which vendors commit_conflict_409 and retired_route_410 as named in
+# tests/test_vendor_lock.py:70-82, where publish_conflict_409 is kept as a historical
+# fixture outside the lock.
 def test_every_recorded_case_is_present() -> None:
     assert CASES == [
-        "events_page_1_200", "events_page_2_200", "invalid_cursor_400", "managed_outputs_200",
-        "not_found_404", "publish_conflict_409", "task_admission_201", "task_read_200", "validation_error_422",
+        "commit_conflict_409", "events_page_1_200", "events_page_2_200", "invalid_cursor_400",
+        "managed_outputs_200", "not_found_404", "publish_conflict_409", "retired_route_410",
+        "task_admission_201", "task_read_200", "validation_error_422",
     ]
 
 
@@ -220,8 +226,8 @@ def test_validation_error_422_maps_to_validation_error() -> None:
 def test_commit_conflict_409_maps_to_conflict_and_keeps_its_details() -> None:
     """The recorded conflict is returned by the canonical timeline commit route."""
     sent_headers: list[dict[str, str]] = []
-    client, calls = _client("publish_conflict_409", sent_headers=sent_headers)
-    recorded = fixture("publish_conflict_409")
+    client, calls = _client("commit_conflict_409", sent_headers=sent_headers)
+    recorded = fixture("commit_conflict_409")
     request = _concrete(recorded["request"]["body"], project_id="project-1")
     idempotency_key = "commit-conflict-409"
     with pytest.raises(WorkspaceClientError) as raised:
@@ -230,14 +236,14 @@ def test_commit_conflict_409_maps_to_conflict_and_keeps_its_details() -> None:
     assert (error.status, error.code) == (409, "conflict")
     assert error.details == recorded["body"]["details"] and error.request_id == "<request_id>"
     assert _SERVICE_ERROR_CLASSES[error.code] is ServiceConflictError
-    _sent_the_recorded_request("publish_conflict_409", calls, exact_request=True, project_id="project-1")
+    _sent_the_recorded_request("commit_conflict_409", calls, exact_request=True, project_id="project-1")
     assert sent_headers[-1]["Idempotency-Key"] == idempotency_key
 
 
 def test_commit_conflict_409_migration_keeps_details_request_id_and_request() -> None:
     sent_headers: list[dict[str, str]] = []
-    client, calls = _client("publish_conflict_409", sent_headers=sent_headers)
-    recorded = fixture("publish_conflict_409")
+    client, calls = _client("commit_conflict_409", sent_headers=sent_headers)
+    recorded = fixture("commit_conflict_409")
     request = _concrete(recorded["request"]["body"], project_id="project-1")
     idempotency_key = "commit-conflict-409"
     with pytest.raises(WorkspaceClientError) as raised:
@@ -246,7 +252,7 @@ def test_commit_conflict_409_migration_keeps_details_request_id_and_request() ->
     assert (error.status, error.code) == (409, "conflict")
     assert error.details == recorded["body"]["details"] and error.request_id == "<request_id>"
     assert _SERVICE_ERROR_CLASSES[error.code] is ServiceConflictError
-    _sent_the_recorded_request("publish_conflict_409", calls, exact_request=True, project_id="project-1")
+    _sent_the_recorded_request("commit_conflict_409", calls, exact_request=True, project_id="project-1")
     assert sent_headers[-1]["Idempotency-Key"] == idempotency_key
 
 
