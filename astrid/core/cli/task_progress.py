@@ -88,6 +88,73 @@ def _number(value: object) -> float | None:
     return value if value >= 0 else None
 
 
+_COMPLETED_KEYS = (
+    "completed_units",
+    "completed",
+    "done",
+    "current",
+    "rendered",
+    "frames_rendered",
+    "rendered_frames",
+    "completed_frames",
+    "frames_completed",
+    "current_frame",
+)
+_TOTAL_KEYS = ("total_units", "total", "total_frames")
+_PERCENT_KEYS = ("percent", "percentage")
+
+
+def _first_number(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> float | None:
+    for key in keys:
+        value = _number(mapping.get(key))
+        if value is not None:
+            return value
+    return None
+
+
+def _format_count(value: float) -> str:
+    return str(int(value)) if float(value).is_integer() else f"{value:g}"
+
+
+def _completed_total_percent(
+    source: Mapping[str, Any],
+) -> tuple[float | None, float | None, float | None]:
+    """Resolve completed/total/percent from an observation or a raw task status.
+
+    Observations carry ``completed_units``/``total_units``/``progress_percent``;
+    raw Runtime statuses carry them nested under ``progress`` (or
+    ``result.progress``) as ``current``/``total``/``percent`` and frame-named
+    variants.  Accept either shape so the follow formatters show the frames
+    the Runtime already reported, without reading any on-disk attempt files.
+    """
+    merged: dict[str, Any] = {}
+    result = source.get("result")
+    if isinstance(result, Mapping):
+        result_progress = result.get("progress")
+        if isinstance(result_progress, Mapping):
+            merged.update(result_progress)
+    progress = source.get("progress")
+    if isinstance(progress, Mapping):
+        merged.update(progress)
+    merged.update(source)
+    completed = _first_number(merged, _COMPLETED_KEYS)
+    total = _first_number(merged, _TOTAL_KEYS)
+    explicit_percent = _first_number(merged, ("progress_percent", *_PERCENT_KEYS))
+    if explicit_percent is not None:
+        percent: float | None = min(100.0, explicit_percent)
+    elif completed is not None and total is not None and total > 0 and completed <= total:
+        percent = round(completed * 100.0 / total, 2)
+    else:
+        percent = None
+    return completed, total, percent
+
+
+def _frames_text(completed: float | None, total: float | None) -> str | None:
+    if completed is None or total is None:
+        return None
+    return f"{_format_count(completed)}/{_format_count(total)} frames"
+
+
 def _progress_view(task: Mapping[str, Any], state: str) -> dict[str, Any]:
     """Expose reported progress and calculate only dimensionally sound values."""
     raw_progress = task.get("progress")
@@ -103,14 +170,9 @@ def _progress_view(task: Mapping[str, Any], state: str) -> dict[str, Any]:
     queue_position = int(queue_position) if isinstance(queue_position, int) and queue_position >= 0 else None
     queue_reason = None if queue_position is not None else "runtime did not report queue position"
 
-    completed = _number(
-        progress.get(
-            "completed_units",
-            progress.get("completed", progress.get("done", progress.get("current"))),
-        )
-    )
-    total = _number(progress.get("total_units", progress.get("total")))
-    explicit_percent = _number(progress.get("percent", progress.get("percentage")))
+    completed = _first_number(progress, _COMPLETED_KEYS)
+    total = _first_number(progress, _TOTAL_KEYS)
+    explicit_percent = _first_number(progress, _PERCENT_KEYS)
     if explicit_percent is not None:
         percent = min(100.0, explicit_percent)
         progress_source = "runtime"
@@ -280,8 +342,16 @@ def render_observation(observation: Mapping[str, Any]) -> str:
     )
     queue_position = observation.get("queue_position")
     queue = str(queue_position) if isinstance(queue_position, int) else "unavailable"
-    progress_percent = observation.get("progress_percent")
-    progress = f"{progress_percent:g}%" if isinstance(progress_percent, (int, float)) else "unavailable"
+    completed, total, progress_percent = _completed_total_percent(observation)
+    frames = _frames_text(completed, total)
+    if isinstance(progress_percent, (int, float)) and not isinstance(progress_percent, bool):
+        progress = f"{progress_percent:g}%"
+        if frames is not None:
+            progress = f"{progress} ({frames})"
+    elif frames is not None:
+        progress = frames
+    else:
+        progress = "unavailable"
     speed = observation.get("current_speed")
     speed_text = (
         f"{speed:g} {observation.get('speed_unit')}" if isinstance(speed, (int, float)) else "unavailable"
@@ -299,7 +369,7 @@ def render_observation(observation: Mapping[str, Any]) -> str:
         if isinstance(reason, str) and reason:
             unavailable.append(f"{label}: {reason}")
     line = (
-        f"[{elapsed}] {observation.get('state', 'unknown')}"
+        f"[{elapsed}] {observation.get('state') or observation.get('status') or 'unknown'}"
         f"  phase={observation.get('phase', 'unknown')}  queue={queue}"
         f"  progress={progress}  speed={speed_text}  eta={eta}"
         f"  heartbeat={heartbeat}  attempt={attempt}  waiting={waiting}"
@@ -309,10 +379,16 @@ def render_observation(observation: Mapping[str, Any]) -> str:
 
 
 def render_observation_line(observation: Mapping[str, Any]) -> str:
-    """One line per observation for piped output: elapsed, state, progress percent, and ETA when known."""
-    parts = [f"[{_duration(observation.get('elapsed_seconds'))}]", str(observation.get("state", "unknown"))]
-    percent = observation.get("progress_percent")
-    if isinstance(percent, (int, float)):
+    """One line per observation for piped output: elapsed, state, frames, progress percent, and ETA when known."""
+    parts = [
+        f"[{_duration(observation.get('elapsed_seconds'))}]",
+        str(observation.get("state") or observation.get("status") or "unknown"),
+    ]
+    completed, total, percent = _completed_total_percent(observation)
+    frames = _frames_text(completed, total)
+    if frames is not None:
+        parts.append(frames)
+    if isinstance(percent, (int, float)) and not isinstance(percent, bool):
         parts.append(f"{percent:g}%")
     eta = observation.get("eta_seconds")
     if isinstance(eta, int):
