@@ -148,7 +148,6 @@ def test_adapter_defaults_aliases_and_legacy_replay_are_canonical_without_mutati
         "prompt": "Legacy source-free request.", "duration": 1,
         "media": [{"occurrence_id": "image", "asset": "look.png", "role": "reference", "modality": "image", "model_tag": "<Picture 1>"}],
         "settings": {"model": REF2VA_MODEL, "steps": 8, "sampler": "res_multistep", "seed": 123456789, "guidance_scale": 0.35},
-        "continuation": False,
         "model_tags": {"image": "<Picture 1>"},
     }
     payload = json.dumps(legacy, sort_keys=True, separators=(",", ":")).encode()
@@ -160,6 +159,13 @@ def test_adapter_defaults_aliases_and_legacy_replay_are_canonical_without_mutati
     assert sealed.value == legacy
     assert effective_settings(sealed)["turbo"] == {"enabled": True, "lora": "pika_flex_8step", "strength": 0.35}
     assert "turbo" not in sealed.value["settings"]
+    # A sealed replay that still carries the retired switch is refused before
+    # its bytes are verified, even when the digest matches those exact bytes.
+    retired = {**legacy, "continuation": False}
+    retired_digest = hashlib.sha256(json.dumps(retired, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    with pytest.raises(H3RequestError) as caught:
+        read_prepared_request(retired, retired_digest, require_normalized_v2=True)
+    assert str(caught.value) == "request contains unsupported field(s): continuation"
 
     # Construct the identity document from this fixture's authored intent and
     # normalized sampling defaults, independently of the identity helper.
@@ -177,7 +183,6 @@ def test_adapter_defaults_aliases_and_legacy_replay_are_canonical_without_mutati
             "cfg": 1.0, "video_shift": 12.0, "audio_shift": 3.0,
             "adapter": {"id": "character_swap_v1", "strength": 1.0},
         },
-        "continuation": False,
     }
     # Plan 59 selects the compatible default LoRA (2c58a6b21).
     identity_payload = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
@@ -187,14 +192,17 @@ def test_adapter_defaults_aliases_and_legacy_replay_are_canonical_without_mutati
     tampered_identity = copy.deepcopy(identity)
     tampered_identity["continuation"] = True
     tampered_payload = json.dumps(tampered_identity, sort_keys=True, separators=(",", ":")).encode()
+    # A faithful replay under a wrong digest is refused by that digest.
     with pytest.raises(H3RequestError, match="digest does not match"):
-        read_prepared_request(tampered_replay, "0" * 64, require_normalized_v2=True)
-    with pytest.raises(H3RequestError, match="does not support continuation"):
+        read_prepared_request(copy.deepcopy(normalized.value), "0" * 64, require_normalized_v2=True)
+    # Reinstating the retired switch is refused before its recomputed digest is read.
+    with pytest.raises(H3RequestError) as caught:
         read_prepared_request(
             tampered_replay,
             hashlib.sha256(tampered_payload).hexdigest(),
             require_normalized_v2=True,
         )
+    assert str(caught.value) == "request contains unsupported field(s): continuation"
 
 
 def test_request_document_loader_preserves_raw_v2_payload_for_child_handoff(tmp_path: Path) -> None:
