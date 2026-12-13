@@ -165,3 +165,21 @@ def test_refuses_other_file_inside_checkout(tmp_path):
     other.write_bytes(MODULE_BYTES)
     with pytest.raises(AssertionError):
         assert_runtime_origin(other, checkout, COMMIT)
+
+
+def test_refuses_checkout_uri_with_other_vcs_commit(tmp_path):
+    checkout = _checkout(tmp_path)
+    direct_url = {"url": checkout.as_uri(), "vcs_info": {"vcs": "git", "commit_id": "b" * 40}}
+    with _site_packages(tmp_path, direct_url) as site:
+        module = _install(site)
+        with pytest.raises(AssertionError, match="names commit"):
+            assert_runtime_origin(module, checkout, COMMIT)
+
+
+def test_refuses_commit_only_in_a_parent_directory_of_the_url(tmp_path):
+    checkout = _checkout(tmp_path)
+    direct_url = {"url": f"file:///cache/{COMMIT}/other.tar.gz"}
+    with _site_packages(tmp_path, direct_url) as site:
+        module = _install(site)
+        with pytest.raises(AssertionError):
+            assert_runtime_origin(module, checkout, COMMIT)

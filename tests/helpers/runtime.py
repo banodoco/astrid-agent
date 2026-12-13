@@ -127,7 +127,10 @@ def _direct_url_commit(direct_url: str) -> str | None:
     url = info.get("url")
     if not isinstance(url, str):
         return None
-    match = _HEX40.search(urlparse(url).path)
+    # A GitHub archive URL ends in ``<sha>.tar.gz`` or ``<sha>.zip``; only the final
+    # path segment may name the commit, not a directory further up.
+    last = urlparse(url).path.rsplit("/", 1)[-1]
+    match = _HEX40.search(last)
     return match.group(0) if match else None
 
 
@@ -189,7 +192,7 @@ def assert_runtime_origin(
             failures.append("the installed astrid-runtime has no direct_url.json")
             continue
         commit = _direct_url_commit(direct_url)
-        if commit != expected_commit and not _direct_url_is_checkout(direct_url, runtime):
+        if commit != expected_commit and (commit is not None or not _direct_url_is_checkout(direct_url, runtime)):
             failures.append(
                 f"astrid-runtime direct_url.json names commit {commit!r}" if commit is not None
                 else f"astrid-runtime direct_url.json neither names commit {expected_commit!r} nor points at the checkout"
