@@ -4,6 +4,8 @@ from __future__ import annotations
 import copy
 import io
 import json
+import os
+import re
 import subprocess
 import time
 import wave
@@ -14,9 +16,13 @@ import pytest
 from tests.helpers.runtime import runtime_checkout, vendored_runtime_commit
 
 RUNTIME_CHECKOUT = str(runtime_checkout())
-# Use the Runtime revision shipped by this Agent's authenticated lock.
-# Keep the independent checkout-HEAD assertion in editing_case below.
-RUNTIME_COMMIT = vendored_runtime_commit()
+# Stock proof uses the authenticated lock. The hosted source-binding workflow
+# may name an explicit expected peer; never derive it from the actual checkout.
+# Keep both independent HEAD and import-origin assertions in editing_case.
+STOCK_RUNTIME_COMMIT = vendored_runtime_commit()
+RUNTIME_COMMIT = os.environ.get("ASTRID_TEST_RUNTIME_COMMIT", STOCK_RUNTIME_COMMIT)
+if not re.fullmatch(r"[0-9a-f]{40}", RUNTIME_COMMIT):
+    raise ValueError("ASTRID_TEST_RUNTIME_COMMIT must be an exact Runtime commit")
 
 
 @pytest.fixture
