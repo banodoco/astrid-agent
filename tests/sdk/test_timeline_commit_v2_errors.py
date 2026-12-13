@@ -215,8 +215,8 @@ def test_preview_scope_list_remove_distinguishes_target_from_order_assertions():
 
     assert data["scope"]["targets"] == ["clip-b"]
     assert data["scope"]["assertions"] == ["clip-a", "clip-c"]
-    assert "This change touches exactly:" in data["scope_summary"]
-    assert "clip-b" in data["scope_summary"]
+    assert data["scope"]["complete"] is True
+    assert data["scope"]["unattributed"] == []
 
 
 def test_preview_scope_set_element_distinguishes_target_from_selection_assertions():
@@ -264,8 +264,7 @@ def test_preview_scope_set_element_distinguishes_target_from_selection_assertion
 
     assert data["scope"]["targets"] == ["picture-1"]
     assert data["scope"]["assertions"] == ["voice-1"]
-    assert "This change touches exactly:" in data["scope_summary"]
-    assert "voice-1" in data["scope_summary"]
+    assert data["scope"]["complete"] is True
 
 
 def test_preview_scope_parent_cleanup_set_targets_only_removed_clip():
@@ -300,3 +299,78 @@ def test_preview_scope_parent_cleanup_set_targets_only_removed_clip():
 
     assert data["scope"]["targets"] == ["clip-b"]
     assert data["scope"]["assertions"] == ["clip-a", "clip-c"]
+
+
+def _scope_of(change=None, write=None):
+    step = {"id": "s0", "label": "x", "intent": "", "tags": [], "command_ordinals": [0],
+            "patch": [change] if change else [], "dependencies": []}
+    command = {"command": {"op": "doc.patch", "select": None, "args": {}},
+               "writes": [write] if write else [], "derived_writes": [],
+               "reads": [], "selections": [], "created": []}
+    return _preview_scope({"records": {"label": "x", "steps": [step], "commands": [command]}})["scope"]
+
+
+def _written(scope):
+    return set(scope["targets"]) | set(scope["unattributed"])
+
+
+def _set_collection(before, after, path=("config", "clips")):
+    path = list(path)
+    return dict(
+        change={"op": "set", "ref": "parent", "path": path,
+                "before": present(before), "value": after},
+        write={"ref": "parent", "path": path,
+               "before": present(before), "after": present(after)},
+    )
+
+
+def test_preview_scope_reorder_set_is_not_dropped():
+    scope = _scope_of(**_set_collection([{"id": "a"}, {"id": "b"}], [{"id": "b"}, {"id": "a"}]))
+    assert _written(scope) >= {"a", "b"}
+    assert not set(scope["assertions"]) & _written(scope)
+
+
+def test_preview_scope_row_content_change_is_target():
+    scope = _scope_of(**_set_collection([{"id": "a", "x": 1}, {"id": "b"}],
+                                        [{"id": "a", "x": 2}, {"id": "b"}]))
+    assert scope["targets"] == ["a"]
+    assert scope["complete"] is True
+
+
+def test_preview_scope_plain_string_rows_are_not_dropped():
+    scope = _scope_of(**_set_collection(["a", "b"], ["a", "c"]))
+    assert scope["complete"] is False
+    assert scope["unattributed"]
+
+
+def test_preview_scope_scalar_write_on_shot_and_occurrence_refs():
+    for ref, expected in (("shot:s1", "s1"), ("occurrence:occ-1", "occ-1")):
+        write = {"ref": ref, "path": ["duration"], "before": present(1), "after": present(2)}
+        change = {"op": "set", "ref": ref, "path": ["duration"], "before": present(1), "value": 2}
+        scope = _scope_of(change=change, write=write)
+        assert scope["targets"] == [expected]
+        assert expected not in scope["assertions"]
+
+
+def test_preview_scope_list_change_without_id_is_not_dropped_or_asserted():
+    change = {"op": "list.reorder", "ref": "internal-revision:rev-1", "path": ["clips"],
+              "order_before": ["clip-a", "clip-b"]}
+    scope = _scope_of(change=change)
+    assert scope["unattributed"]
+    assert scope["complete"] is False
+    assert scope["assertions"] == []
+
+
+def test_preview_scope_empty_is_emitted_and_complete():
+    scope = _scope_of()
+    assert scope == {"targets": [], "assertions": [], "unattributed": [], "complete": True}
+
+
+def test_preview_scope_summary_is_capped_but_scope_is_full():
+    ids = [f"clip-{n}" for n in range(60)]
+    data = _preview_scope({"records": {"label": "x", "steps": [], "commands": [{
+        "command": {"op": "doc.patch", "select": None, "args": {}},
+        "writes": [], "derived_writes": [], "reads": [], "created": [],
+        "selections": [{"members": ids}]}]}})
+    assert data["scope"]["assertions"] == ids
+    assert len(data["scope_summary"]) < 400

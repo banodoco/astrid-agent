@@ -91,7 +91,7 @@ def capture_sequential_execution(port, context, original, plan, replay_bindings,
 
 
 _ENTITY_KINDS = {"clip", "track", "occurrence", "shot", "asset"}
-_SCOPED_KINDS = {"clip", "track", "asset"}
+_SCOPED_KINDS = {"clip", "track", "asset", "shot", "occurrence"}
 _COLLECTION_PATHS = {"clips", "tracks", "occurrences", "items", "assets", "pools", "audio", "effects"}
 
 
@@ -129,16 +129,12 @@ def _scoped_entities(ref, path):
     return result
 
 
-def _row_ids(value):
-    result = []
-    if isinstance(value, list):
-        for row in value:
-            if isinstance(row, dict):
-                for key in ("id", "item_id", "occurrence_id"):
-                    if isinstance(row.get(key), str) and row[key]:
-                        result.append(row[key])
-                        break
-    return result
+def _row_id(row):
+    if isinstance(row, dict):
+        for key in ("id", "item_id", "occurrence_id"):
+            if isinstance(row.get(key), str) and row[key]:
+                return row[key]
+    return None
 
 
 def _is_collection_path(path):
@@ -148,62 +144,104 @@ def _is_collection_path(path):
                    for token in path)
 
 
-def _collection_diff(before, after):
-    old, new = _row_ids(before), _row_ids(after)
-    changed = [identity for identity in old if identity not in new]
-    changed.extend(identity for identity in new if identity not in old)
-    return changed
+def _collection_changes(before, after):
+    """Return (changed ids, attributable) for a whole-collection rewrite.
+
+    Compares row identity, row content and row order.  ``attributable`` is
+    False when rows cannot be keyed by id, so the caller must not let the
+    write vanish.
+    """
+    if before == after:
+        return [], True
+    if not isinstance(before, list) or not isinstance(after, list):
+        return [], False
+    old_ids = [_row_id(row) for row in before]
+    new_ids = [_row_id(row) for row in after]
+    if (None in old_ids or None in new_ids
+            or len(set(old_ids)) != len(old_ids) or len(set(new_ids)) != len(new_ids)):
+        return [], False
+    changed = [i for i in old_ids if i not in new_ids]
+    changed.extend(i for i in new_ids if i not in old_ids)
+    old_rows = dict(zip(old_ids, before))
+    new_rows = dict(zip(new_ids, after))
+    common_old = [i for i in old_ids if i in new_rows]
+    common_new = [i for i in new_ids if i in old_rows]
+    for position, identity in enumerate(common_new):
+        if old_rows[identity] != new_rows[identity] or common_old[position] != identity:
+            changed.append(identity)
+    return changed, True
+
+
+def _raw_site(ref, path):
+    return "/".join(str(part) for part in [ref if isinstance(ref, str) else "?", *(path or [])])
+
+
+def _state_value(state):
+    if isinstance(state, dict) and state.get("state") == "present":
+        return state.get("value")
+    return []
 
 
 def edit_scope(prepared):
-    """Distinguish clips an edit changes from clips it only asserts about.
+    """Distinguish entities an edit writes from ones it only asserts about.
 
-    Targets come from authored writes and list-change ids; assertions come
-    from collection guards, selections, reads and ``order_before`` lists.
-    A whole-collection ``set`` targets only the ids its before/after lists
-    actually add or remove, never every id the list merely names.
+    Hard rule: a written entity is never reported as assertion-only and never
+    vanishes.  Writes that cannot be attributed to an entity id are listed in
+    ``unattributed`` (raw ref/path) and make ``complete`` false.  An empty
+    ``targets`` with ``complete`` true means nothing was touched.
     """
     records = prepared.get("records") if isinstance(prepared, dict) else None
     if not isinstance(records, dict):
-        return {"targets": [], "assertions": []}
-    targets, assertions = [], []
+        return {"targets": [], "assertions": [], "unattributed": [], "complete": True}
+    targets, assertions, unattributed = [], [], []
 
     def add(bucket, identity):
         if identity and identity not in bucket:
             bucket.append(identity)
 
+    def collection(ref, path, before, after):
+        changed, ok = _collection_changes(before, after)
+        for identity in changed:
+            add(targets, identity)
+        if not ok:
+            add(unattributed, _raw_site(ref, path))
+
+    def scalar(ref, path):
+        found = _scoped_entities(ref, path)
+        for identity in found:
+            add(targets, identity)
+        if not found:
+            add(unattributed, _raw_site(ref, path))
+
     def add_change(change):
         if not isinstance(change, dict):
             return
         path = change.get("path") or []
+        ref = change.get("ref")
         op = change.get("op")
         if isinstance(op, str) and op.startswith("list."):
-            add(targets, change.get("id") if isinstance(change.get("id"), str) else None)
-            for member in change.get("order_before") or []:
-                add(assertions, _member_id(member))
+            identity = change.get("id") if isinstance(change.get("id"), str) else None
+            if identity:
+                add(targets, identity)
+                for member in change.get("order_before") or []:
+                    add(assertions, _member_id(member))
+            else:
+                add(unattributed, _raw_site(ref, path))
             return
         if op == "set" and _is_collection_path(path):
-            before = change.get("before")
-            old = before.get("value") if isinstance(before, dict) and before.get("state") == "present" else []
-            for identity in _collection_diff(old, change.get("value")):
-                add(targets, identity)
+            collection(ref, path, _state_value(change.get("before")), change.get("value"))
             return
-        for identity in _scoped_entities(change.get("ref"), path):
-            add(targets, identity)
+        scalar(ref, path)
 
     def add_write(write):
         if not isinstance(write, dict):
             return
         path = write.get("path") or []
         if _is_collection_path(path):
-            before, after = write.get("before"), write.get("after")
-            old = before.get("value") if isinstance(before, dict) and before.get("state") == "present" else []
-            new = after.get("value") if isinstance(after, dict) and after.get("state") == "present" else []
-            for identity in _collection_diff(old, new):
-                add(targets, identity)
+            collection(write.get("ref"), path,
+                       _state_value(write.get("before")), _state_value(write.get("after")))
             return
-        for identity in _scoped_entities(write.get("ref"), path):
-            add(targets, identity)
+        scalar(write.get("ref"), path)
 
     def add_assertion_site(ref, path):
         for identity in _scoped_entities(ref, path):
@@ -243,17 +281,30 @@ def edit_scope(prepared):
                     for member in selection.get(field) or []:
                         add(assertions, _member_id(member))
     return {"targets": targets,
-            "assertions": [identity for identity in assertions if identity not in targets]}
+            "assertions": [identity for identity in assertions if identity not in targets],
+            "unattributed": unattributed,
+            "complete": not unattributed}
+
+
+_SUMMARY_LIMIT = 8
+
+
+def _capped(items):
+    shown = ", ".join(items[:_SUMMARY_LIMIT])
+    extra = len(items) - _SUMMARY_LIMIT
+    return shown + (f" and {extra} more" if extra > 0 else "")
 
 
 def scope_summary(scope):
-    """Human-readable preflight naming exact targets and wider assertions."""
+    """Short human-readable preflight; the structured ``scope`` is the contract."""
     parts = []
     if scope.get("targets"):
-        parts.append("This change touches exactly: " + ", ".join(scope["targets"]) + ".")
+        parts.append("This change touches exactly: " + _capped(scope["targets"]) + ".")
+    if scope.get("unattributed"):
+        parts.append("Also writes unattributed sites: " + _capped(scope["unattributed"]) + ".")
     if scope.get("assertions"):
-        parts.append("Wider assertions only (not changed): " + ", ".join(scope["assertions"]) + ".")
-    return " ".join(parts)
+        parts.append("Wider assertions only (not changed): " + _capped(scope["assertions"]) + ".")
+    return " ".join(parts) or "This change touches no entities."
 
 
 def complete_preview(result, prepared, request, evaluated_head):
@@ -275,9 +326,8 @@ def complete_preview(result, prepared, request, evaluated_head):
         if key in records:
             data[key] = copy.deepcopy(records[key])
     scope = edit_scope(prepared)
-    if scope["targets"] or scope["assertions"]:
-        data.setdefault("scope", scope)
-        data.setdefault("scope_summary", scope_summary(data["scope"]))
+    data.setdefault("scope", scope)
+    data.setdefault("scope_summary", scope_summary(data["scope"]))
     base = {"revision_id": request["base_revision_id"],
             "publication_id": request["base_publication_id"]}
     data.setdefault("would_status", "accepted" if evaluated_head == base else "merged")
