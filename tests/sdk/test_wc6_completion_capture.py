@@ -276,9 +276,21 @@ def test_session_calls_mounted_service_real_provider_and_port_offline(
     primary = RuntimeError("offline boundary; no source closure or live store")
 
     class OfflineStore(Store):
+        def head(self, *args: Any) -> Any:
+            calls.append("head")
+            return {"revision_id": "r0", "publication_id": "pub0"}
+
+        @property
+        def _history_read_identity(self) -> Any:
+            return (self.replay_generation, 0)
+
+        def _history_entry_view(self, *args: Any, **kwargs: Any) -> Any:
+            calls.append("_history_entry_view")
+            raise primary
+
         def revision_closure(self, *args: Any) -> Any:
             calls.append("revision_closure")
-            raise primary
+            return {}
 
         def history_entry(self, *args: Any) -> Any:
             calls.append("history_entry")
@@ -289,6 +301,7 @@ def test_session_calls_mounted_service_real_provider_and_port_offline(
     # authorization wrapper, coordinator, provider and request port execute their
     # existing bodies. No registration, daemon, socket or fixture realm is used.
     service = object.__new__(RuntimeService)
+    service.cas = SimpleNamespace()
     service.realm = {"id": "realm"}
     service.store = SimpleNamespace(
         _mutex=threading.RLock(),
@@ -320,7 +333,8 @@ def test_session_calls_mounted_service_real_provider_and_port_offline(
     try:
         with pytest.raises(WorkspaceClientError) as caught:
             session.undo(["pub1"], idempotency_key="wc6-undo")
-        assert caught.value.code == "not_ready"
+        assert caught.value.code == "timeline_outcome_unknown"
+        assert caught.value.details["cause"]["code"] == "not_ready"
         assert service_errors[0].__cause__ is primary
     finally:
         capture.stop()
