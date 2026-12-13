@@ -204,7 +204,7 @@ class ExecutorRegistrySnapshotTests(unittest.TestCase):
         registry = ExecutorRegistry()
         registry.register(_make_executor(
             "a.exec",
-            graph=GraphMetadata(depends_on=("unknown.exec",)),
+            graph=GraphMetadata(depends_on=("a.unknown",)),
             priority=30,
         ))
         with self.assertRaises(ExecutorRegistryError):
