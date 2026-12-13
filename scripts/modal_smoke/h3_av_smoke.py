@@ -92,7 +92,7 @@ def _graph(prompt: str, width: int, height: int, length: int, steps: int, seed: 
             "clip_name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors", "type": "minimax", "device": "default"}},
         "3": {"class_type": "VAELoader", "inputs": {"vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"}},
         "4": {"class_type": "VAELoader", "inputs": {"vae_name": "minimax_h3_audio_vae_fp32.safetensors"}},
-        "5": {"class_type": "ModelAttentionBackend", "inputs": {"model": ["1", 0], "backend": "comfy kitchen attention"}},
+        "5": {"class_type": "ModelAttentionBackend", "inputs": {"model": ["1", 0], "attention": "comfy kitchen attention"}},
         "6": {"class_type": "LoraLoaderModelOnly", "inputs": {
             "model": ["5", 0], "lora_name": "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
             "strength_model": 0.95}},
