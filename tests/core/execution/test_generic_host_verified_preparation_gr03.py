@@ -40,8 +40,8 @@ def retained_producer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Real model validation, fake already-prepared graph, no processes or RPCs."""
     root = tmp_path / "model-base" / "models"
     inventory = []
-    for subdir, name in (("diffusion_models", "z_image_turbo_bf16.safetensors"),
-                         ("text_encoders", "qwen_3_4b.safetensors"), ("vae", "ae.safetensors")):
+    for subdir, name in (("diffusion_models", "qwen_image_2.1_turbo_int8_convrot.safetensors"),
+                         ("text_encoders", "qwen3vl_8b_int8_convrot.safetensors"), ("vae", "qwen_image_2.1_vae_bf16.safetensors")):
         model = root / subdir / name
         model.parent.mkdir(parents=True, exist_ok=True)
         model.write_bytes(("fixture:" + name).encode())
@@ -182,19 +182,48 @@ def test_private_dispatch_freezes_real_installed_producer_recipe(retained_produc
     observed = []
     def object_info(client):
         observed.append(client.target.url)
-        return target_info(vaes=("ae.safetensors",))
+        info = target_info(unets=("qwen_image_2.1_turbo_int8_convrot.safetensors",),
+                           vaes=("qwen_image_2.1_vae_bf16.safetensors",))
+        info["CLIPLoader"]["input"]["required"]["clip_name"] = [["qwen3vl_8b_int8_convrot.safetensors"]]
+        from vibecomfy.porting.object_info import get_class
+        from vibecomfy.registry.ready import workflow_from_ready
+        for node in workflow_from_ready("image/qwen_image_2_1_turbo").runtime_nodes().values():
+            if node.class_type in info:
+                continue
+            entry = get_class(node.class_type)
+            if entry is not None:
+                info[node.class_type] = {
+                    "input": copy.deepcopy(entry["inputs"]),
+                    "input_order": copy.deepcopy(entry["input_order"]),
+                    "output": [item["type"] for item in entry["outputs"]],
+                    "output_name": [item["name"] for item in entry["outputs"]],
+                    "output_is_list": [item["is_list"] for item in entry["outputs"]],
+                }
+        def schema(required, optional, outputs, names):
+            return {"input": {"required": required, "optional": optional},
+                    "input_order": {"required": list(required), "optional": list(optional)},
+                    "output": outputs, "output_name": names, "output_is_list": [False] * len(outputs)}
+        info["TextEncodeQwenImage21"] = schema(
+            {"clip": ["CLIP"], "prompt": ["STRING"], "negative_prompt": ["STRING"], "resolution": ["INT"]},
+            {"vae": ["VAE"], "images.image_1": ["IMAGE"]},
+            ["CONDITIONING", "CONDITIONING", "LATENT"], ["positive", "negative", "latent"])
+        info["QwenImage21Cache"] = schema(
+            {"model": ["MODEL"], "device": [["auto", "gpu", "cpu", "off"]],
+             "dtype": [["default", "int8", "int4"]]}, {}, ["MODEL"], ["MODEL"])
+        return info
     def forbidden(*args, **kwargs):
         pytest.fail("private producer submitted a provider request")
     monkeypatch.setattr(ComfyTargetClient, "object_info", object_info)
     monkeypatch.setattr(ComfyTargetClient, "request_json", forbidden)
     monkeypatch.setattr(ComfyTargetClient, "submit_prompt", forbidden)
-    result = fixture.preparation.dispatch(fixture.request)
+    request = {**fixture.request, "controls": {"seed": 42, "size": "512x384", "negative_prompt": "blur"}}
+    result = fixture.preparation.dispatch(request)
     assert result["status"] == "prepared"
     raw = base64.b64decode(result["recipe_base64"], validate=True)
     assert result["recipe_digest"] == _digest(raw)
     recipe = json.loads(raw)
     assert raw == _canonical(recipe)
-    assert recipe["entry"] == "z-image"
+    assert recipe["entry"] == "qwen-image-2.1-turbo"
     assert recipe["effective_inputs"]["prompt"] == fixture.prompt
     assert recipe["resolved_randomness"] == {"seed": 42}
     assert recipe["effective_inputs"]["seed"] == 42
