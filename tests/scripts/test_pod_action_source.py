@@ -360,7 +360,7 @@ def test_receipt_diagnostic_checks_source_before_reading_and_never_creates_evide
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("ASTRID_") and not k.upper().startswith("GIT_")}
     before = set(tmp_path.iterdir())
-    done = subprocess.run([sys.executable, "-I", str(Path(source.__file__)), blob, "-",
+    done = subprocess.run([sys.executable, "-I", "-S", str(Path(source.__file__)), blob, "-",
                            "--diagnose-install"], cwd=tmp_path, env=env,
                           capture_output=True, text=True, timeout=90)
     assert done.returncode == 1 and done.stdout == ""
