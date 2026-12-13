@@ -71,6 +71,10 @@ def test_generated_static_mask_staging_and_live_preflight(tmp_path, monkeypatch,
         compiled["managed_assets"]["path"], readiness_profile=None, output_root=output_root,
     )
     bindings = resolve_inputs(staged.manifest, compiled["workflow_inputs"])
+    # Only bindings exposed as workflow inputs are runtime bindings; the
+    # manifest's custody-only entries (permission_mask_0) are not inputs.
+    bindings = {name: value for name, value in bindings.items()
+                if name in bundle.workflow.inputs}
     mask_record = next(row for row in staged.manifest["assets"] if row["binding"] == "mask_0")
     staged_name = bindings["mask_0"]
     assert staged_name == f"{mask_record['sha256'][:16]}-resolved-mask.png"

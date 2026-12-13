@@ -598,6 +598,8 @@ def _managed_import_real_sdk_media(transport):
 
 
 def _managed_import_wire_response(headers, body):
+    if hasattr(body, "read"):
+        body = body.read()
     digest = "sha256:" + hashlib.sha256(body).hexdigest()
     data = {"object_id": digest, "digest": digest, "filename": headers["X-Original-Name"]}
     receipt = {"receipt_id": "fixture-import", "command_kind": "object.ingest",
