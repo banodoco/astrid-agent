@@ -15,6 +15,7 @@ from astrid.sdk.remote import RemoteTimelines
 from astrid.sdk.timeline._common import TimelineEditError
 from astrid.sdk.timeline.commands import CommandError
 from astrid.sdk.timeline.commit import create_runtime_commit_service
+from astrid.sdk.timeline.sync import CommitConflict
 from tests.sdk.test_timeline_commit_provider import (  # noqa: F401
     CommitRejected,
     DetachedPort,
@@ -149,13 +150,25 @@ def test_public_function_rehydrates_returned_conflict_pair(public_session):
         evaluations.append((working.head, name))
         working.command(rename(before=name, value=name + " reviewed"))
 
-    result = opened.commit(suffix)
-    assert result["data"]["status"] == "accepted"
+    with pytest.raises(CommitConflict) as caught:
+        opened.commit(suffix)
+    assert caught.value.failure["details"]["reason"] == "intervening_write"
+    assert caught.value.retry_fn is suffix
+    assert caught.value.pending_id
+    saved = opened.pending_show(caught.value.pending_id)
+    assert saved["state"] == "pending"
     assert [name for _, name in evaluations] == ["Renamed Film", "Peer name"]
     assert evaluations[0][0]["publication_id"] == "bootstrap"
     assert evaluations[1][0] == {
         "revision_id": realm.entries[1]["revision_id"], "publication_id": realm.entries[1]["publication_id"]}
+    assert [body["base_publication_id"] for body in sent] == ["bootstrap"]
+
+    result = opened.retry(caught.value, overwrite=True)
+    assert result["status"] == "rebased"
+    assert [name for _, name in evaluations] == ["Renamed Film", "Peer name", "Peer name"]
+    assert evaluations[2][0] == evaluations[1][0]
     assert [body["base_publication_id"] for body in sent] == ["bootstrap", realm.entries[1]["publication_id"]]
+    assert opened.pending_show(caught.value.pending_id)["state"] == "landed"
     assert opened.bundle["parent"]["name"] == "Peer name reviewed"
     assert "_runtime_document" not in opened.bundle["source_mapping"]
 
