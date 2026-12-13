@@ -91,6 +91,52 @@ def test_preview_preserves_full_candidate_without_writes():
     assert realm.head == head and realm.entries == entries
 
 
+def test_two_distinct_shot_forks_in_one_exact_head_commit_validate():
+    realm = DetachedRealm(fork_document(distinct=True))
+    bundle = bundle_from_document(realm.documents[realm.head['revision_id']])
+    first = capture_occurrence_fork(bundle, 'occurrence:occ-0', 'shot-fork-0')
+    second = capture_occurrence_fork(bundle, 'occurrence:occ-1', 'shot-fork-1')
+    result = submit(realm, first, second, reads=[],
+                    steps=[step('fork0', 0, first), step('fork1', 1, second)])
+    assert result['data']['status'] == 'accepted'
+    rows = result['data']['canonical_document']['parent_revision']['payload']['occurrences']
+    assert [row['shot_id'] for row in rows] == ['shot-fork-0', 'shot-fork-1']
+    commands = realm.prepared[-1]['records']['commands']
+    assert commands[0]['created'] == [{'ref': 'shot:shot-fork-0', 'kind': 'shot', 'owner': None}]
+    assert commands[1]['created'] == [{'ref': 'shot:shot-fork-1', 'kind': 'shot', 'owner': None}]
+    # A later commit replays the two-fork history entry through the same checks.
+    follow = submit(realm, patch(change(['name'], present('Renamed Film'), 'Other edit')), reads=[])
+    assert follow['data']['status'] == 'accepted'
+    assert [row['shot_id'] for row in follow['data']['canonical_document']
+            ['parent_revision']['payload']['occurrences']] == ['shot-fork-0', 'shot-fork-1']
+
+
+@pytest.mark.parametrize('damage', ['revision', 'policy'])
+def test_two_fork_binding_tamper_still_refused(monkeypatch, damage):
+    from astrid.sdk.timeline import commit
+
+    realm = DetachedRealm(fork_document(distinct=True))
+    bundle = bundle_from_document(realm.documents[realm.head['revision_id']])
+    first = capture_occurrence_fork(bundle, 'occurrence:occ-0', 'shot-fork-0')
+    second = capture_occurrence_fork(bundle, 'occurrence:occ-1', 'shot-fork-1')
+    before = copy.deepcopy((realm.head, realm.entries, realm.documents, realm.prepared))
+    check = commit._check_reservations
+
+    def corrupt(port, plan, current, rejected, base, *memo):
+        binding = next(item for item in plan.records[1]['bindings'] if item['key'] == 'fork.owner')
+        if damage == 'revision':
+            binding['revision_id'] = plan.bundle['base_parent']['revision_id']
+        else:
+            binding['policy'] = 'caller'
+        return check(port, plan, current, rejected, base, *memo)
+
+    monkeypatch.setattr(commit, '_check_reservations', corrupt)
+    with pytest.raises(CommitRejected):
+        submit(realm, first, second, reads=[],
+               steps=[step('fork0', 0, first), step('fork1', 1, second)])
+    assert (realm.head, realm.entries, realm.documents, realm.prepared) == before
+
+
 def test_disjoint_head_merge_and_preview_keep_other_edit():
     realm = DetachedRealm(fork_document())
     call, base = fork(realm), copy.deepcopy(realm.head)
