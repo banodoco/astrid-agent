@@ -861,3 +861,115 @@ def test_fresh_hosts_recover_the_original_per_call_attempt(machine_journey, lost
     result = SimpleNamespace(task_id=started.kernel_task_id)
     managed = _managed_result_rows(state, result)
     assert len(managed) == 1 and managed[0]["digest"] == "sha256:" + _sha256(module.RESULT_PNG)
+
+
+def _replaced_owner(task, field):
+    """The same Runtime task read under a replacement attempt, fence or epoch, still running."""
+    import dataclasses
+    from collections.abc import Mapping
+
+    def changed(value):
+        return f"replacement-{value}" if field == "attempt_id" else int(value) + 1
+
+    if isinstance(task, Mapping):
+        if isinstance(task.get("task"), Mapping):
+            return {**task, "task": _replaced_owner(task["task"], field)}
+        assert task.get("state", task.get("status")) == "running", task
+        key = "lease_fence" if field == "fence" and "fence" not in task else field
+        return {**task, key: changed(task[key])}
+    assert getattr(task, "state", getattr(task, "status", None)) == "running", task
+    # The Runtime task read carries the lease fence as lease_fence.
+    key = "lease_fence" if field == "fence" and not hasattr(task, "fence") else field
+    return dataclasses.replace(task, **{key: changed(getattr(task, key))})
+
+
+def _stale_owner_image(state, placement, field, *, install):
+    """Run one placement whose Runtime owner is replaced while the task still reads running.
+
+    ``install(patch, module, replace)`` patches the driver; calling ``replace()``
+    from a provider call makes every later task read by the host's execution
+    thread show the replacement owner. The lease pump's own reads still show
+    the original owner, so only the machine callback can observe the change
+    before the heartbeat's next poll. Returns the host's terminal Runtime
+    calls, the provider events, the attempt spool and the live Runtime task.
+    """
+    module = driver_module(state.documented.driver)
+    mark = len(module.EVENTS)
+    calls, replaced = [], threading.Event()
+    read = state.host.client.task
+
+    def task(task_id, *args, **kwargs):
+        current = read(task_id, *args, **kwargs)
+        if replaced.is_set() and not threading.current_thread().name.startswith("astrid-heartbeat"):
+            return _replaced_owner(current, field)
+        return current
+
+    with pytest.MonkeyPatch.context() as patch:
+        _settlement_recorder(state, patch, calls)
+        patch.setattr(state.host.client, "task", task)
+        install(patch, module, replaced.set)
+        started = _image(state, placement, wait=False)
+        assert started.kernel_task_id, started.to_dict()
+        deadline, receipt, spool = time.monotonic() + 120, None, None
+        while receipt is None:
+            # A stale attempt keeps its spool and receipt; a published one is settled.
+            for path in (state.tmp / "attempts").glob(f"{started.kernel_task_id}-*/result.json"):
+                try:
+                    receipt, spool = json.loads(path.read_text()), path.parent
+                except (OSError, ValueError):
+                    continue
+            if receipt is None and state.client.tasks.show(started.kernel_task_id).data["state"] in {
+                    "succeeded", "completed", "failed", "cancelled"}:
+                break
+            assert receipt is not None or time.monotonic() < deadline, "the stale attempt never wrote its receipt"
+            time.sleep(0.05)
+    shown = state.client.tasks.show(started.kernel_task_id)
+    assert shown.ok, shown.to_dict()
+    live = shown.data
+    # The stale host published nothing; the task's real owner is untouched.
+    # Then release the test's task so the serving host stays idle.
+    if live["state"] not in {"succeeded", "completed", "failed", "cancelled"}:
+        assert state.client.tasks.cancel(started.kernel_task_id).ok
+    return calls, module.EVENTS[mark:], spool, live, receipt or {}
+
+
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("field", ["attempt_id", "fence", "runtime_epoch"])
+@pytest.mark.parametrize("window", ["per_call_submission", "per_call_installation", "retained_installation"])
+def test_replaced_runtime_owner_fences_the_machine_attempt_before_the_heartbeat(machine_journey, window, field):
+    """R1.4: a replacement attempt, fence or epoch with status still running stops stale machine work.
+
+    The machine's synchronous cancellation callback reads the Runtime owner
+    before submission and before installation. On a replaced owner the stale
+    attempt neither submits nor installs, never stops the remote job on the
+    replacement's behalf and sends Runtime no cancel, failure or settlement.
+    """
+    state = machine_journey
+    placement = RENTED if window == "retained_installation" else BURST
+    _warm_driver(state, placement)
+    cls, method = {"per_call_submission": ("_Owner", "get"),
+                   "per_call_installation": ("_PerCallDriver", "fetch"),
+                   "retained_installation": ("_RetainedDriver", "fetch")}[window]
+
+    def install(patch, module, replace):
+        def hook(original, owner, *args, **kwargs):
+            result = original(owner, *args, **kwargs)
+            replace()
+            return result
+
+        _provider_hook(patch, module, cls, method, hook)
+
+    calls, events, spool, live, receipt = _stale_owner_image(state, placement, field, install=install)
+    assert calls == []
+    assert live["state"] == "running"
+    ops = [event[1] for event in events]
+    assert "cancel" not in ops
+    assert spool is not None and not (spool / "outputs" / "result.png").exists()
+    assert receipt.get("status") != "succeeded", receipt
+    if window == "per_call_submission":
+        assert "submit" not in ops, ops
+    elif window == "per_call_installation":
+        assert ops == ["submit", "envelope_sha256", "poll", "fetch"]
+    else:
+        assert ops[:5] == ["claim", "begin", "start", "poll", "fetch"], ops
+        assert ("rented", "release", False) in events, events

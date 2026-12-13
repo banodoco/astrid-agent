@@ -11550,10 +11550,20 @@ class GenericPackHost:
                 if (type(observed) is not expected_type and not cleared_owner
                         and not (key == "runtime_epoch" and exact_epoch is None)):
                     raise HostError(f"malformed task observation {key}")
+            observed_attempt = value("attempt_id", exact_attempt)
+            observed_fence = value("fence", value("lease_fence", exact_fence))
+            observed_epoch = value("runtime_epoch", exact_epoch)
+            # The first owner field this read shows replaced, as the lease
+            # pump classifies it; None while this host's owner still holds.
+            owner_changed = ("attempt_changed" if observed_attempt is not None and observed_attempt != exact_attempt
+                             else "fence_changed" if observed_fence != exact_fence
+                             else "runtime_epoch_changed"
+                             if type(observed_epoch) is int and observed_epoch != exact_epoch else None)
             return {"resource": current, "status": state,
-                    "attempt_id": value("attempt_id", exact_attempt),
-                    "fence": value("fence", value("lease_fence", exact_fence)),
-                    "runtime_epoch": value("runtime_epoch", exact_epoch),
+                    "attempt_id": observed_attempt,
+                    "fence": observed_fence,
+                    "runtime_epoch": observed_epoch,
+                    "owner_changed": owner_changed,
                     "lease_deadline_present": lease_deadline_present,
                     "lease_expires_at": value("lease_expires_at")}
 
@@ -12684,8 +12694,9 @@ class GenericPackHost:
         model_id = "vibecomfy.run"
         template_id = "vibecomfy.run"
 
-        def current_task_state():
-            return _terminal["task_snapshot"]()["status"]
+        def current_task_state(*, owner=False):
+            snapshot = _terminal["task_snapshot"]()
+            return snapshot if owner else snapshot["status"]
 
         def cancelled():
             nonlocal deadline_exceeded, evidence_cap_exceeded
@@ -12722,12 +12733,25 @@ class GenericPackHost:
                 finally:
                     self._publish_evidence_status()
             try:
-                state = current_task_state()
+                observed = current_task_state(owner=True)
             except Exception as exc:
                 if _terminal["lease_transport_fault"]("task_read_exception", exc):
                     return False
                 _terminal["force_abort"]("lease_lost")
                 return True
+            state = observed["status"]
+            if machine_policy is not None and observed.get("owner_changed"):
+                # A replacement attempt, fence or epoch owns the task even
+                # while it still reads running. This stale attempt stops before
+                # submission or installation. It neither stops the remote job
+                # nor publishes, so nothing reaches Runtime for the new owner.
+                reason = f"Runtime task owner changed ({observed['owner_changed']}) under this machine attempt"
+                _terminal["record_lease_diagnostic"](observed["owner_changed"], current=observed,
+                                                     verdict="lease_lost")
+                with _terminal["completion_lock"]:
+                    _terminal.update(recorded=True, status="failed", settled=False, retain_spool=True,
+                                     error=HostLeaseLost(reason), disposition="authority_refused")
+                raise HostLeaseLost(reason)
             # A request contains this owned invocation; it is not a Runtime
             # terminal acknowledgement or proof of provider/session cleanup.
             if state in {"cancel_requested", "cancelled"}:
