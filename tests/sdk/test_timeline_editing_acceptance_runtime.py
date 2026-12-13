@@ -518,7 +518,7 @@ def test_e14_mixed_recut_previews_then_applies_exact_literal_list_once(editing_c
     def recut(t):
         footage = t.clip("footage").trim(1, 4).on(1)
         t.clip("cutaway").split(8, id="cutaway-right")
-        t.clip("title").set(text="Chapter one").hold_for(3).on(footage.end + 0.25)
+        t.clip("title").set(content="Chapter one").hold_for(3).on(footage.end + 0.25)
         t.track("Titles").rename("Opening")
         t.arrange(["recut-occ-1", "recut-occ-0"], at=12, gap=0.5)
         t.clip("old-intro").remove()
@@ -537,6 +537,7 @@ def test_e14_mixed_recut_previews_then_applies_exact_literal_list_once(editing_c
     assert {row["id"] for row in rows} >= {
         "footage", "cutaway", "cutaway-right", "title", "chapter-one",
     }
+    assert {row["id"]: row for row in rows}["title"]["params"]["content"] == "Chapter one"
     undone = timeline.undo(publications=[applied["receipt"]["receipt_id"]])
     assert undone["data"]["canonical_document"] == before
     assert len(_history(client, project)) == len(history_before) + 2
