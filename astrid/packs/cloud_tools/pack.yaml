@@ -1,0 +1,45 @@
+schema_version: 3
+id: cloud_tools
+name: Astrid Cloud Tools
+version: 1.0.0
+status: active
+domain: infrastructure
+stability: stable
+support: core
+visibility: visible
+permissions:
+- id: network
+  reason: Calls the Modal API to resolve the pinned worker, spawn calls, and fetch results.
+- id: environment
+  reason: Reads MODAL_TOKEN_ID and MODAL_TOKEN_SECRET for authentication.
+- id: external_services
+  reason: Runs approved generation jobs on Modal cloud infrastructure.
+description: Run approved generation jobs on an operator-deployed Modal worker as one
+  paid call per attempt, with bounded cost, durable call IDs and verified result import.
+keywords:
+- modal
+- cloud
+- gpu
+- per_call
+- generation
+dependencies:
+  packs:
+  - generation
+documentation:
+  kind: skill
+  path: docs/SKILL.md
+resources:
+- kind: implementation
+  path: transport.py
+- kind: implementation
+  path: transfer.py
+- kind: implementation
+  path: worker.py
+- kind: dependency
+  path: worker-manifest.json
+- kind: documentation
+  path: docs/SKILL.md
+- kind: extension
+  path: extensions/generation.machine/modal.yaml
+- kind: implementation
+  path: extensions/generation.machine/machine.py

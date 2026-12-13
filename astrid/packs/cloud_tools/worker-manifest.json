@@ -1,0 +1,17 @@
+{
+  "entrypoint": "worker.py",
+  "files": [
+    {
+      "path": "transfer.py",
+      "sha256": "795cb47180193de1ce8fefe44089582f11add7517480849b5f02319d83636d90",
+      "size": 12427
+    },
+    {
+      "path": "worker.py",
+      "sha256": "0a5069d44276c678eddc8f676cb934c2b95ad5c1491baa1911e9f9432e30e2f3",
+      "size": 7139
+    }
+  ],
+  "python_requires": ">=3.11",
+  "schema": "astrid.cloud_tools.worker/v1"
+}
