@@ -395,6 +395,50 @@ class ElementRegistryTest(unittest.TestCase):
                         store.pop(element, None)
                     clear_default_registry_cache()
 
+    def test_schema_cache_observes_pack_root_removal_with_files_intact(self) -> None:
+        """A pack leaving the collection roots stops its cached schema validating (#1542).
+
+        Deregistering a pack (its root leaves the collection list) keeps its
+        files on disk, so bound-file identities still match; the cached exact
+        schema must still stop validating in the running process. An unchanged
+        root list keeps serving the cached schema object.
+        """
+        from unittest import mock
+
+        from astrid.core.element.registry import clear_default_registry_cache
+        from astrid.sdk import timeline_address
+
+        with tempfile.TemporaryDirectory() as tmp:
+            packs = Path(tmp) / "packs"
+            element = "root-removed-schema-probe"
+            write_pack_element(
+                packs / "demo", "effects", element, pack_id="demo", label="Probe")
+            finalize_v3_pack(packs / "demo", [("effects", element)])
+            stores = (timeline_address._SCHEMAS, timeline_address._SCHEMA_BINDINGS,
+                      timeline_address._SCHEMA_PROVIDER_HINTS)
+            for store in stores:
+                store.pop(element, None)
+            getattr(timeline_address, "_SCHEMA_COLLECTION_STAMPS", {}).pop(element, None)
+            with mock.patch.dict("os.environ", {"ASTRID_PACKS_PATH": str(packs)}):
+                clear_default_registry_cache()
+                try:
+                    schema = timeline_address.element_schema(element)
+                    self.assertEqual(schema["path"], str(
+                        packs / "demo" / "rendering" / "elements" / "effects" / element / "element.yaml"))
+                    # Unchanged roots keep the fast path: same cached object.
+                    self.assertIs(timeline_address.element_schema(element), schema)
+                    # The pack root leaves the collection list; its files remain.
+                    self.assertTrue((packs / "demo" / "pack.yaml").is_file())
+                    with mock.patch.dict("os.environ", {}, clear=False):
+                        os.environ.pop("ASTRID_PACKS_PATH", None)
+                        with self.assertRaises(timeline_address.ElementPackNotInstalled):
+                            timeline_address.element_schema(element)
+                finally:
+                    for store in stores:
+                        store.pop(element, None)
+                    getattr(timeline_address, "_SCHEMA_COLLECTION_STAMPS", {}).pop(element, None)
+                    clear_default_registry_cache()
+
     def test_default_registry_ignores_writes_inside_excluded_dirs(self) -> None:
         """Writes inside generated/vendored trees cause no rediscovery (#1497)."""
         from unittest import mock

@@ -221,6 +221,10 @@ _default_registry_refresh_lock = Lock()
 _default_registry_cache = {}
 # Pass the resolved root through the public loader without changing its arguments.
 _resolved_lookup_root = ContextVar("resolved_lookup_root", default=None)
+# Set by load_default_registry when it serves a snapshot a peer refresh has
+# already passed: a resolution hit against that snapshot must revalidate
+# through the serialized publication instead of trusting the removal (#1542).
+_served_stale_snapshot = ContextVar("served_stale_snapshot", default=False)
 
 
 def _project_root_key(project_root):
@@ -378,19 +382,24 @@ def lookup_default_registry(lookup, *, project_root=None):
     """Resolve misses against a serialized, pre-discovery root stamp.
 
     Root mtimes cannot see in-place edits or a pack landing after the stamp
-    read until a later miss (issue #1584).
+    read until a later miss (issue #1584). A hit served from a snapshot a
+    peer refresh has already passed revalidates the same way, so a removed
+    pack stops resolving instead of validating from the stale snapshot (#1542).
     """
     root_key = _project_root_key(REPO_ROOT if project_root is None else project_root)
     key = (root_key, False, ())
     original_root = REPO_ROOT if project_root is None else project_root
     token = _resolved_lookup_root.set((original_root, root_key))
+    stale_token = _served_stale_snapshot.set(False)
     try:
         registry = (load_default_registry() if project_root is None
                     else load_default_registry(project_root=project_root))
     finally:
+        served_stale = _served_stale_snapshot.get()
+        _served_stale_snapshot.reset(stale_token)
         _resolved_lookup_root.reset(token)
     result = lookup(registry)
-    if result is not None:
+    if result is not None and not served_stale:
         return result, registry
     return _publish(key, lookup)
 
@@ -412,20 +421,25 @@ def load_default_registry(
     key = (project_root, include_missing_roots, extra_pack_roots)
     entry = _default_registry_cache.get(key)
     if entry is None:
+        _served_stale_snapshot.set(False)
         return _publish(key)
     roots = _pack_roots(key[0], key[2])
     state = _root_state(roots)
     if (roots, state) == entry[:2]:
+        _served_stale_snapshot.set(False)
         return deepcopy(entry[2])
     # Stale snapshot: refresh inline when no peer is already publishing.
-    # While a peer refresh is in flight, serve the snapshot now;
-    # lookup_default_registry still blocks in _publish for a fresh answer.
+    # While a peer refresh is in flight, serve the snapshot now and mark it
+    # stale-served, so lookup_default_registry revalidates even hits against
+    # the fresh publication in _publish instead of trusting the snapshot.
     if _default_registry_refresh_lock.acquire(blocking=False):
         try:
             with _default_registry_lock:
+                _served_stale_snapshot.set(False)
                 return _refresh_locked(key, roots, state)
         finally:
             _default_registry_refresh_lock.release()
+    _served_stale_snapshot.set(True)
     return deepcopy(entry[2])
 
 

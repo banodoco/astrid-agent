@@ -283,6 +283,11 @@ _SCHEMA_BINDINGS: dict[str, tuple[str, Path, Path, tuple[int, int, int, int], tu
 # An exact element installed later must shadow the cached alias, so these entries are only
 # current while the stamp is unchanged; exact entries need no stamp and keep the fast path.
 _SCHEMA_ALIAS_FINGERPRINTS: dict[str, Any] = {}
+# Collection-roots stamp for exact entries, keyed by the element name. Bound-file
+# identities cannot see a pack leaving the collection roots (deregistration
+# keeps its files), so an exact entry stays current only while the root list
+# is unchanged; comparing the list needs no tree walk (#1542).
+_SCHEMA_COLLECTION_STAMPS: dict[str, Any] = {}
 # Preserve just the last selected pack id so repeated writes can still classify a now
 # malformed provider after the schema and registry corpus have both been invalidated.
 _SCHEMA_PROVIDER_HINTS: dict[str, str] = {}
@@ -294,6 +299,7 @@ def clear_schema_cache() -> None:
         _SCHEMAS.clear()
         _SCHEMA_BINDINGS.clear()
         _SCHEMA_ALIAS_FINGERPRINTS.clear()
+        _SCHEMA_COLLECTION_STAMPS.clear()
 
 
 def _file_identity(path: Path) -> tuple[int, int, int, int] | None:
@@ -369,6 +375,21 @@ def _installed_packs_fingerprint() -> Any:
 
         roots = registry_module._pack_roots(registry_module.REPO_ROOT, ())
         return roots, registry_module._root_state(roots)
+    except Exception:  # noqa: BLE001 - an unreadable stamp never matches; re-resolution reports why
+        return None
+
+
+def _collection_roots_stamp() -> Any:
+    """The registry's pack-root list (no tree walk) for exact-entry validation.
+
+    A changed list (a root installed or removed) invalidates a cached exact
+    schema whose provider files still match, so a deregistered pack stops
+    validating without scanning collection roots on every lookup (#1542).
+    """
+    try:
+        from astrid.core.element import registry as registry_module
+
+        return registry_module._pack_roots(registry_module.REPO_ROOT, ())
     except Exception:  # noqa: BLE001 - an unreadable stamp never matches; re-resolution reports why
         return None
 
@@ -530,13 +551,21 @@ def _element_schema_once(element: str) -> dict[str, Any] | None:
         cached = _SCHEMAS.get(element)
         binding = _SCHEMA_BINDINGS.get(element)
         alias_fingerprint = _SCHEMA_ALIAS_FINGERPRINTS.get(element)
+        collection_stamp = _SCHEMA_COLLECTION_STAMPS.get(element)
         provider_hint = (binding or (None,))[0] or _SCHEMA_PROVIDER_HINTS.get(element)
     if cached is not None:
         # Private callers may seed a core-only schema without a binding.
         if binding is None or _cached_schema_is_current(binding):
             # An alias-resolved entry stays current only while the installed packs do:
             # a newly installed exact element must shadow the cached alias.
-            if alias_fingerprint is None or _installed_packs_fingerprint() == alias_fingerprint:
+            # An exact entry stays current only while its collection roots do:
+            # a deregistered pack keeps its files, so bound identities still
+            # match while the element is gone (#1542).
+            if alias_fingerprint is not None:
+                if _installed_packs_fingerprint() == alias_fingerprint:
+                    return cached
+            elif (binding is None or collection_stamp is None
+                    or _collection_roots_stamp() == collection_stamp):
                 return cached
         # The selected provider or the installed packs changed on disk. Rediscover.
         from astrid.core.element.registry import clear_default_registry_cache
@@ -590,8 +619,14 @@ def _element_schema_once(element: str) -> dict[str, Any] | None:
             _SCHEMA_BINDINGS[element] = binding
             if definition.id != element and fingerprint is not None:
                 _SCHEMA_ALIAS_FINGERPRINTS[element] = fingerprint
+                _SCHEMA_COLLECTION_STAMPS.pop(element, None)
             else:
                 _SCHEMA_ALIAS_FINGERPRINTS.pop(element, None)
+                stamp = fingerprint[0] if fingerprint is not None else _collection_roots_stamp()
+                if stamp is not None:
+                    _SCHEMA_COLLECTION_STAMPS[element] = stamp
+                else:
+                    _SCHEMA_COLLECTION_STAMPS.pop(element, None)
     return found
 
 
