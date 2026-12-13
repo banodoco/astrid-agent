@@ -52,10 +52,10 @@ def test_terminate_action_is_not_write_permission(tmp_path, monkeypatch):
         return Response(b'{"status":"RUNNING","actions":["stop","terminate"]}')
 
     monkeypatch.setattr(pod_watchdog, "urlopen", read)
-    assert pod_watchdog._report_identity() == "unknown"
+    assert pod_watchdog._report_identity() == "reachable"
     assert methods == ["GET"]
-    assert "termination_authorised=unknown" in log.read_text()
-    assert "watchdog=unavailable custody=host-only" in log.read_text()
+    assert "access=reachable" in log.read_text()
+    assert "delete_permission=unproven_until_used" in log.read_text()
     assert "probe_status=200" in log.read_text()
 
 

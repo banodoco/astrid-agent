@@ -141,12 +141,26 @@ def test_runpod_host_target_operations_match_manifest_metadata():
     }
     source = (RUNPOD / "adapter.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
+    # Resolve a Name comparator to the module-level policy dict it names
+    # (adapter.py compares `operation not in RETAINED_OPERATION_POLICY`).
+    policies = {}
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict)
+                and any(isinstance(target, ast.Name) and target.id == "RETAINED_OPERATION_POLICY"
+                        for target in node.targets)):
+            policies["RETAINED_OPERATION_POLICY"] = {
+                key.value for key in node.value.keys
+                if isinstance(key, ast.Constant) and isinstance(key.value, str)
+            }
     operations = set()
     for function in (node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                      and node.name == "operate"):
         for node in ast.walk(function):
             if (isinstance(node, ast.Compare) and isinstance(node.left, ast.Name)
-                    and node.left.id == "operation" and isinstance(node.ops[0], ast.NotIn)
-                    and isinstance(node.comparators[0], (ast.Set, ast.Tuple, ast.List))):
-                operations.update(item.value for item in node.comparators[0].elts if isinstance(item, ast.Constant))
+                    and node.left.id == "operation" and isinstance(node.ops[0], ast.NotIn)):
+                comparator = node.comparators[0]
+                if isinstance(comparator, ast.Name) and comparator.id in policies:
+                    operations.update(policies[comparator.id])
+                elif isinstance(comparator, (ast.Set, ast.Tuple, ast.List)):
+                    operations.update(item.value for item in comparator.elts if isinstance(item, ast.Constant))
     assert declared == operations

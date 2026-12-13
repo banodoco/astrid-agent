@@ -29,8 +29,16 @@ def _models():
 def test_every_lock_path_is_repo_relative_and_safe():
     for m in _models():
         path = m["path"]
-        assert path and not path.startswith("/"), m["name"]
-        assert ".." not in PurePosixPath(path).parts, m["name"]
+        # Two source forms (engine_recipe.py): a Hugging Face row names a
+        # repo-relative path; a web row has path null and an https url.
+        hf = all(value is not None for value in (m["repository"], m["revision"], path)) and m["url"] is None
+        web = m["repository"] is None and m["revision"] is None and path is None and m["url"] is not None
+        assert hf ^ web, m["name"]
+        if web:
+            assert m["url"].startswith("https://"), m["name"]
+        else:
+            assert path and not path.startswith("/"), m["name"]
+            assert ".." not in PurePosixPath(path).parts, m["name"]
 
 
 @pytest.mark.parametrize("repository,prefix", LOCAL_PREFIXES)
