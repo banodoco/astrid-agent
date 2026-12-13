@@ -502,6 +502,90 @@ def test_a_run_without_summary_rows_is_counted_by_its_result_line(files, capsys)
     assert "passed 2 < baseline 3" in out and "result-line counts vs baseline" in out
 
 
+def _steps_archive(files, name, *, bare_rows=False, drop_first_summary=False, drop_third=False):
+    """One GitHub job (`installed wheel` shape) with three pytest steps: a -rA step, a -q step without rows and
+    a -rP step (a PASSES section, no summary). bare_rows adds the summary rows those two steps print once they
+    gain -rA, with unchanged counts."""
+    archive = files["tmp"] / name
+    archive.mkdir()
+    rows = ["PASSED tests/a.py::test_one", "PASSED tests/a.py::test_two"]
+    summary = "=========================== short test summary info ============================\n"
+    first = "============================= test session starts ==============================\n" \
+        + ("" if drop_first_summary else summary + "".join(r + "\n" for r in rows)) + "= 2 passed in 0.10s =\n"
+    second = "... [100%]\n" + (summary + "PASSED tests/i.py::test_one\nPASSED tests/i.py::test_two\n"
+                               "PASSED tests/i.py::test_three\n" if bare_rows else "") \
+        + "= 3 passed, 56 deselected in 2.61s =\n"
+    third = ("..................... [100%]\n==================================== PASSES ====================================\n"
+             "____ test_x ____\n----------------------------- Captured stdout call -----------------------------\nhello\n"
+             + (summary + "".join(f"PASSED tests/w.py::test_{i}\n" for i in range(21)) if bare_rows else "")
+            + "21 passed in 28.39s\n")
+    log = "##[group]Run python -m pytest -q -rA\n" + first + "##[group]Run pytest -q -m installed\n" + second
+    if not drop_third:
+        log += "##[group]Run python -m pytest -q tests/w.py -rP\n" + third
+    (archive / "5_installed wheel.txt").write_text(_stamp(log))
+    return archive
+
+
+def _steps_counts(files, second=(0, 3, 0, 0, 0, 0, 56), third=(0, 21, 0, 0, 0, 0, 0)):
+    """Baseline counts of _steps_archive: the first step with rows, the other two without."""
+    rows = [("installed wheel", "installed wheel", "0", "1", "2", "0", "0", "0", "0", "0", "0", "", "")]
+    for index, (summary, passed, failed, errors, skipped, xfailed, deselected) in ((1, second), (2, third)):
+        rows.append(("installed wheel", "installed wheel", str(index), str(summary), str(passed), str(failed),
+                     str(errors), str(skipped), str(xfailed), "0", str(deselected), "", ""))
+    return counts_file(files, rows)
+
+
+def _run_steps(files, capsys, archive, counts):
+    family = "installed wheel"
+    baseline = sorted((family, f"tests/a.py::test_{n}") for n in ("one", "two"))
+    tsv(files["baseline"], ("job", "id"), baseline)
+    tsv(files["ceiling"], ("job", "id"), [])
+    code, out = run(files, archive, capsys, "--expect-jobs", "installed wheel", "--baseline-counts", str(counts))
+    return code, out
+
+
+def test_a_step_that_gains_summary_rows_passes_only_on_exactly_unchanged_counts(files, capsys):
+    # The f7efe996 logs: the installed-wheel -q step and the Windows -rP step print no rows, and both gain -rA.
+    counts = _steps_counts(files)
+    code, out = _run_steps(files, capsys, _steps_archive(files, "bare"), counts)
+    assert code == 0, out
+    assert "COUNTS-BOUND" not in out
+    code, out = _run_steps(files, capsys, _steps_archive(files, "rows", bare_rows=True), counts)
+    assert code == 0, out  # (a) rows gained, counts unchanged
+    assert "runs held to their baseline counts row (they print summary rows the baseline run did not): 2" in out
+    assert "COUNTS-BOUND installed wheel: run 2 prints summary rows the baseline run did not" in out
+    assert "COUNTS-BOUND installed wheel: run 3 prints summary rows the baseline run did not" in out
+    text = next(_steps_archive(files, "skipbase", bare_rows=True).glob("*.txt")).read_text()
+    text = text.replace("PASSED tests/i.py::test_three", "SKIPPED [1] tests/i.py:3: no wheel")
+    text = text.replace("= 3 passed, 56 deselected in 2.61s =", "= 2 passed, 1 skipped, 56 deselected in 2.61s =")
+    archive = files["tmp"] / "skip"
+    archive.mkdir()
+    (archive / "5_installed wheel.txt").write_text(text)
+    code, out = _run_steps(files, capsys, archive, counts)  # the step now skips one test (b)
+    assert code == 1
+    assert "run 2 prints summary rows the baseline run did not; its result-line counts must match the baseline exactly: "
+    assert "skipped 1 != baseline 0" in out and "passed 2 != baseline 3" in out
+    deselected = _steps_counts(files, second=(0, 3, 0, 0, 0, 0, 57))  # one more test deselected than at baseline
+    code, out = _run_steps(files, capsys, _steps_archive(files, "deselected", bare_rows=True), deselected)
+    assert code == 1
+    assert "deselected 56 != baseline 57" in out
+
+
+def test_a_step_that_had_summary_rows_and_loses_them_is_a_bad_job(files, capsys):
+    # (c) the counts are unchanged and the ids that passed are still on the baseline, but the rows are gone.
+    counts = _steps_counts(files)
+    code, out = _run_steps(files, capsys, _steps_archive(files, "lost", drop_first_summary=True), counts)
+    assert code == 1
+    assert "FAIL installed wheel: run 1 lost the summary rows the baseline run printed (its ids can no longer be checked)" in out
+
+
+def test_a_baseline_pytest_run_with_no_candidate_run_is_a_bad_job(files, capsys):
+    counts = _steps_counts(files)
+    code, out = _run_steps(files, capsys, _steps_archive(files, "gone", drop_third=True), counts)
+    assert code == 1
+    assert "FAIL installed wheel: baseline pytest run 3 has no run in the candidate (a pytest step was removed or its output is missing)" in out
+
+
 def test_a_dropped_passed_row_fails_closed(files, capsys):
     _two_run_files(files, False)
     rows = ["PASSED tests/a.py::test_one", "PASSED tests/b.py::test_three"]  # test_two's row is gone, count kept

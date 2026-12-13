@@ -44,6 +44,18 @@ counts, its counts are compared with the baseline's per invocation. Dispatch rep
 line in the job) keep every message per id but skip the counts comparison, which is defined against the
 repeat=1 baseline.
 
+A run is matched with the baseline counts row of its own index, and the summary flag decides what is required:
+  both without rows   the candidate's result-line counts must not be worse (more failed/errors/skipped/
+                      xfailed/xpassed, or fewer passed);
+  baseline rows,      the candidate lost them: a bad job, whatever its counts (its ids can no longer be
+  candidate none      checked);
+  baseline none,      the step gained summary rows (a -rA added to a -q or -rP step): the candidate's counts
+  candidate rows      must equal the baseline row exactly, passed, failed, errors, skipped, xfailed, xpassed
+                      and deselected. Those ids are not on the baseline pass list, so that counts row is the
+                      run's binding check, and the report says so under "COUNTS-BOUND". Once a real run with
+                      the rows exists, write the pass list from it so lost-id checks those ids by name.
+A baseline counts row with no candidate run is a bad job (a pytest step removed, or its output missing).
+
 Parsing follows evidence/cluster_failures.py of Plan 91 (AG-0): an id ends at the first " - " outside its
 [parameters]; a failed subtest has no summary row, so it is read from its SUBFAILED(...) progress line and keyed
 "<nodeid> SUBFAILED(<params>)"; the last "short test summary info" section before the final result
@@ -54,8 +66,8 @@ summary (or outside every report section), never at an inner run's result line i
 captured block: a shard killed right after nested inner output is truncated, a bad job. A summary row's message
 may wrap onto following lines; they are part of its message. A run with
 no summary section (a `-q` step with no `-rA`, a `-rP` step) contributes its result-line counts and no rows: a
-failure count there still fails the FAILED/ERROR row check, and a passed count is checked only where a summary
-section exists to hold the rows (otherwise the baseline counts check above holds it).
+failure count there still fails the FAILED/ERROR row check, and its counts are held to the baseline counts row
+of the same invocation (see "A run is matched" above).
 """
 from __future__ import annotations
 
@@ -372,8 +384,9 @@ def load_jobs(logdirs):
     return families
 
 
-def check_jobs(families, expect, baseline_counts=None):
-    """Problems for the expected jobs and for every other job in the archive that ran pytest, as strings."""
+def check_jobs(families, expect, baseline_counts=None, notes=None):
+    """Problems for the expected jobs and for every other job in the archive that ran pytest, as strings.
+    Notes (runs whose baseline counts row is their binding check) are appended to `notes`."""
     problems, checked = [], set()
     for family, shards in expect.items():
         jobs = families.get(family, [])
@@ -396,31 +409,64 @@ def check_jobs(families, expect, baseline_counts=None):
             problems.append(f"{family}: {len(jobs)} logs for one job")
         for job in jobs:
             checked.add(id(job))
-            problems.extend(check_one(job, True, baseline_counts))
+            problems.extend(check_one(job, True, baseline_counts, notes))
     for family, jobs in sorted(families.items()):
         for job in jobs:
             if id(job) not in checked:
-                problems.extend(check_one(job, False, baseline_counts))
+                problems.extend(check_one(job, False, baseline_counts, notes))
     return problems
 
 
-def invocation_problems(job, baseline_counts):
-    """Per-invocation problems: result-line counts for runs without summary rows, exit codes, session failures."""
+COUNT_FIELDS = ("passed", "failed", "errors", "skipped", "xfailed", "xpassed", "deselected")
+
+
+def counts_differ(run, brow):
+    """Why a run's result-line counts are not exactly the baseline run's, as strings; empty when they are equal."""
+    return [f"{k} {run[k]} != baseline {brow[k]}" for k in COUNT_FIELDS if run[k] != brow[k]]
+
+
+def invocation_problems(job, baseline_counts, notes=None):
+    """Per-invocation problems: result-line counts for runs without summary rows, exit codes, session failures.
+
+    Each candidate run is matched with the baseline counts row of its own index. A run without summary rows is
+    held to its baseline row: not worse when the baseline run had no rows either, and exactly equal when the
+    baseline run printed rows and the candidate lost them. A run that prints summary rows where the baseline run
+    had none (a step that gained -rA) must match that row exactly; its ids are not on the baseline pass list,
+    so those counts are its binding check, and a note says so. A baseline row with no candidate run is a
+    problem: a pytest step was removed, or its output is gone."""
     name, out = job["name"], []
     base = baseline_counts.get((job["family"], name)) if baseline_counts is not None else None
     if baseline_counts is not None and not job["repeat"]:
-        bare = [r for r in job["invocations"] if not r["summary"]]
-        base_bare = [b for b in (base or []) if not b["summary"]]
-        if len(bare) != len(base_bare):
-            out.append(f"{name}: {len(bare)} pytest run(s) without summary rows, baseline has {len(base_bare)}")
-        for run, brow in zip(bare, base_bare):
-            worse = [f"{k} {run[k]} > baseline {brow[k]}" for k in ("failed", "errors", "skipped", "xfailed", "xpassed")
-                     if run[k] > brow[k]]
-            if run["passed"] < brow["passed"]:
-                worse.append(f"passed {run['passed']} < baseline {brow['passed']}")
-            if worse:
-                out.append(f"{name}: run {run['index'] + 1} without summary rows: " + ", ".join(worse)
-                           + " (result-line counts vs baseline)")
+        for index, brow in enumerate(base or []):
+            if index >= len(job["invocations"]):
+                out.append(f"{name}: baseline pytest run {index + 1} has no run in the candidate "
+                           f"(a pytest step was removed or its output is missing)")
+        for run in job["invocations"]:
+            brow = base[run["index"]] if run["index"] < len(base or []) else None
+            if run["summary"]:
+                if brow is not None and not brow["summary"]:
+                    differ = counts_differ(run, brow)
+                    if differ:
+                        out.append(f"{name}: run {run['index'] + 1} prints summary rows the baseline run did not; "
+                                   f"its result-line counts must match the baseline exactly: " + ", ".join(differ))
+                    elif notes is not None:
+                        notes.append(f"{name}: run {run['index'] + 1} prints summary rows the baseline run did not; "
+                                     f"its result-line counts match the baseline row exactly and are its binding check "
+                                     f"(its ids are not on the baseline pass list)")
+                continue
+            if brow is None:
+                out.append(f"{name}: run {run['index'] + 1} without summary rows has no baseline counts row")
+            elif brow["summary"]:
+                out.append(f"{name}: run {run['index'] + 1} lost the summary rows the baseline run printed "
+                           f"(its ids can no longer be checked)")
+            else:
+                worse = [f"{k} {run[k]} > baseline {brow[k]}" for k in ("failed", "errors", "skipped", "xfailed", "xpassed")
+                         if run[k] > brow[k]]
+                if run["passed"] < brow["passed"]:
+                    worse.append(f"passed {run['passed']} < baseline {brow['passed']}")
+                if worse:
+                    out.append(f"{name}: run {run['index'] + 1} without summary rows: " + ", ".join(worse)
+                               + " (result-line counts vs baseline)")
     elif not job["repeat"]:
         for run in job["invocations"]:
             if not run["summary"]:
@@ -451,7 +497,7 @@ def invocation_problems(job, baseline_counts):
     return out
 
 
-def check_one(job, expected, baseline_counts=None):
+def check_one(job, expected, baseline_counts=None, notes=None):
     name, counts = job["name"], job["counts"]
     out = [f"{name}: {p}" for p in job["problems"]]
     if not job["has_pytest"]:
@@ -464,7 +510,7 @@ def check_one(job, expected, baseline_counts=None):
         return out + [f"{name}: no final pytest result line (cancelled, timed out or truncated)"]
     if sum(counts) == 0:
         out.append(f"{name}: zero tests ran")
-    return out + invocation_problems(job, baseline_counts)
+    return out + invocation_problems(job, baseline_counts, notes)
 
 
 def read_tsv(path: Path, header):
@@ -660,7 +706,8 @@ def main(argv=None):
             c = job["counts"]
             line = "NO RESULT LINE" if c is None else f"{c[0]} failed, {c[1]} errors, {c[2]} passed; {len(job['rows'])} rows"
             out.append(f"  {family} | {job['name']} | {gated} | {line}")
-    problems = check_jobs(families, expect, baseline_counts)
+    notes = []
+    problems = check_jobs(families, expect, baseline_counts, notes)
     result = classify(families, expect, ceiling, baseline, moving)
     grown = sorted(ceiling - base_ceiling) if base_ceiling is not None else []
 
@@ -683,6 +730,8 @@ def main(argv=None):
     out += [f"  moving {f} | {n} | {why}" for f, n, why in result["moving"]]
     out.append(f"ratchet candidates (on the ceiling, now passing): {len(result['ratchet'])}")
     out += [f"  ratchet {f} | {n}" for f, n in result["ratchet"][:50]]
+    out.append(f"runs held to their baseline counts row (they print summary rows the baseline run did not): {len(notes)}")
+    out += [f"  COUNTS-BOUND {n}" for n in notes]
     failed = bool(problems or result["new"] or result["lost"] or grown)
     out.append("")
     out.append("RESULT: FAIL" if failed else "RESULT: PASS")
