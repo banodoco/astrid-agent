@@ -61,7 +61,7 @@ def test_legacy_materialization_has_source_effect_pins_for_inverse():
                    for binding in record['bindings'])
 
 
-@pytest.mark.parametrize('before,after', [(2, 2.0), (1, True), (True, 1)])
+@pytest.mark.parametrize('before,after', [(1, True), (True, 1)])
 def test_single_inverse_keeps_endpoint_materializations_for_redo(before, after):
     document = document_fixture(shared=False)
     child = document['internal_timeline_revisions'][0]
@@ -80,6 +80,32 @@ def test_single_inverse_keeps_endpoint_materializations_for_redo(before, after):
     materializations = [binding for binding in record['bindings']
                         if binding['key'] == 'commit.materialization']
     assert len(materializations) == 2
+    redone = submit(realm, inverse([undone['receipt']['receipt_id']]), reads=[])
+    assert _json(redone['data']['canonical_document']) == _json(changed['data']['canonical_document'])
+
+
+def test_equal_numeric_write_is_document_unchanged_with_stage_only_inverse():
+    # 2 and 2.0 are JSON-equal: the write is recorded, the stored int is kept,
+    # and the inverse needs no endpoint materializations.
+    document = document_fixture(shared=False)
+    child = document['internal_timeline_revisions'][0]
+    child['payload']['clips'][0]['params'] = {'x': 2}
+    from astrid.sdk.timeline.commit import _digest, _manifest
+
+    child['content_digest'] = _digest(child['payload'])
+    document['dependency_manifest'] = _manifest(
+        document['shot_revisions'], [child], document['dependency_manifest']['media'], [])
+    realm = DetachedRealm(document)
+    changed = submit(realm, native('occurrence:occ-a/clip:clip-a', 'x', 2.0,
+                                  op='clip.set-params'), reads=[])
+    assert _json(changed['data']['canonical_document']) == _json(document)
+    undone = submit(realm, inverse([changed['receipt']['receipt_id']]), reads=[])
+    assert _json(undone['data']['canonical_document']) == _json(document)
+    record = realm.entries[-1]['records']['commands'][0]
+    materializations = [binding for binding in record['bindings']
+                        if binding['key'] == 'commit.materialization']
+    assert len(materializations) == 0
+    assert [binding['key'] for binding in record['bindings']] == ['inverse.stage']
     redone = submit(realm, inverse([undone['receipt']['receipt_id']]), reads=[])
     assert _json(redone['data']['canonical_document']) == _json(changed['data']['canonical_document'])
 
