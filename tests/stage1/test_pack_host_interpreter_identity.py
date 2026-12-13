@@ -27,6 +27,13 @@ def test_bootstrap_reuses_only_the_selected_interpreter(
     monkeypatch.delenv("ASTRID_REMOTION_PROJECT_DIR", raising=False)
     source = tmp_path / "source"
     (source / "astrid" / "packs").mkdir(parents=True)
+    # Product data is bound to the selected installation (b15d27a0): the
+    # bootstrap resolves astrid/resources/ under the staged source tree.
+    staged_resources = source / "astrid" / "resources"
+    staged_resources.mkdir(parents=True)
+    repo_resources = Path(__file__).resolve().parents[2] / "astrid" / "resources"
+    for resource_name in ("astrid-beta-capabilities.json", "runtime.lock.json"):
+        (staged_resources / resource_name).write_bytes((repo_resources / resource_name).read_bytes())
     selected_python = "/selected-venv/bin/python"
     if use_override:
         override_python = tmp_path / "override-venv" / "bin" / "python"
