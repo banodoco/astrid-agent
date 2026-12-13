@@ -328,7 +328,10 @@ class _Retained(Machine):
     def cancel(self, run: Any) -> bool | Mapping[str, Any]:
         if self._bound is None:
             raise MachineRunError("retained cancel requires host binding")
-        job_id = getattr(run, "job_id", None)
+        if isinstance(run, Mapping) and "job_id" in run:
+            job_id = run["job_id"]
+        else:
+            job_id = getattr(run, "job_id", None)
         reply = self._bound.cancel(run)
         if reply is True:
             return True
