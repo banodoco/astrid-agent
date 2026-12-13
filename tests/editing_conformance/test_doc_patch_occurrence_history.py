@@ -8,7 +8,7 @@ import pytest
 from astrid.sdk.timeline._command_state import CommandError, present
 from astrid.sdk.timeline._commit_patch import _managed_boundaries
 from astrid.sdk.timeline._doc_patch import Closure
-from astrid.sdk.timeline.commit import bundle_from_document
+from astrid.sdk.timeline.commit import _digest, _manifest, bundle_from_document
 from tests.editing_conformance.test_doc_patch_occurrence_reorder import move, snapshot
 from tests.editing_conformance.test_doc_patch_v2 import change, patch, submit
 from tests.sdk.test_timeline_commit_provider import CommitRejected, DetachedRealm
@@ -101,3 +101,104 @@ def test_history_move_requires_exact_physical_row_order_and_output(damage):
         list(_managed_boundaries(entry, before, after))
     assert error.value.kind == 'history_unavailable'
     assert (before.document, after.document) == original
+
+
+def _cut(occurrence_id, duration_ms, before_ms=10000):
+    return patch(change(['occurrences', f'occurrence_id:{occurrence_id}', 'duration_ms'],
+                        present(before_ms), duration_ms))
+
+
+def _rows(document):
+    return {row['occurrence_id']: row
+            for row in document['parent_revision']['payload']['occurrences']}
+
+
+def _assert_cut_landed(realm, result, document, occurrence_id, duration_ms):
+    assert result['data']['status'] == 'accepted'
+    landed = result['data']['canonical_document']
+    original = _rows(document)
+    rows = _rows(landed)
+    other = 'occ-a' if occurrence_id == 'occ-b' else 'occ-b'
+    assert rows[other] == original[other]
+    assert rows[occurrence_id] == {**original[occurrence_id], 'duration_ms': duration_ms}
+    for key in ('shot_revisions', 'internal_timeline_revisions', 'dependency_manifest'):
+        assert landed[key] == document[key]
+    assert realm.head['revision_id'] == landed['parent_revision']['revision_id']
+
+
+# SWN-1: both uses place the same shot whose retained child ends at 7s. Cutting
+# the second use to exactly 7000 ms lands with the first use and the child
+# intact; 6999 ms (and a 500 ms cut to 6500 ms) is refused today and must leave
+# history unchanged. SWN-3 flips the below-end rows once a placement-window
+# cut is distinguished from a child edit.
+@pytest.mark.parametrize(('duration_ms', 'accepted'), [(7000, True), (6999, False), (6500, False)])
+def test_second_use_cut_records_child_end_boundary_and_refusal_history(duration_ms, accepted):
+    document = document_fixture()
+    realm = DetachedRealm(document)
+    before = snapshot(realm)
+    if accepted:
+        result = submit(realm, _cut('occ-b', duration_ms), reads=[])
+        _assert_cut_landed(realm, result, document, 'occ-b', duration_ms)
+    else:
+        with pytest.raises(CommitRejected) as error:
+            submit(realm, _cut('occ-b', duration_ms), reads=[])
+        assert error.value.failure['details']['reason'] == 'invalid_document'
+        assert snapshot(realm) == before
+
+
+def _document_child_ending_at_6500():
+    document = document_fixture()
+    internal = document['internal_timeline_revisions'][0]
+    for clip in internal['payload']['clips']:
+        if clip['id'] == 'clip-b':
+            clip['hold'] = 1.5
+    internal['content_digest'] = _digest(internal['payload'])
+    document['dependency_manifest'] = _manifest(
+        document['shot_revisions'], document['internal_timeline_revisions'],
+        document['dependency_manifest']['media'], [])
+    return document
+
+
+@pytest.mark.parametrize(('duration_ms', 'accepted'), [(6500, True), (6499, False)])
+def test_second_use_cut_boundary_tracks_retained_child_end(duration_ms, accepted):
+    # Fixed-shape cut at the retained child end (6500 ms here): accepted at the
+    # end, refused one ms short of it, with history unchanged on refusal.
+    document = _document_child_ending_at_6500()
+    realm = DetachedRealm(document)
+    before = snapshot(realm)
+    if accepted:
+        result = submit(realm, _cut('occ-b', duration_ms), reads=[])
+        _assert_cut_landed(realm, result, document, 'occ-b', duration_ms)
+    else:
+        with pytest.raises(CommitRejected) as error:
+            submit(realm, _cut('occ-b', duration_ms), reads=[])
+        assert error.value.failure['details']['reason'] == 'invalid_document'
+        assert snapshot(realm) == before
+
+
+@pytest.mark.parametrize(('duration_ms', 'accepted'), [(7000, True), (6500, False)])
+def test_first_use_cut_is_the_wrong_use_control(duration_ms, accepted):
+    # Wrong-use control: cutting the first use instead obeys the same retained
+    # child end today, and an accepted first-use cut leaves the second use and
+    # the shared child untouched.
+    document = document_fixture()
+    realm = DetachedRealm(document)
+    before = snapshot(realm)
+    if accepted:
+        result = submit(realm, _cut('occ-a', duration_ms), reads=[])
+        _assert_cut_landed(realm, result, document, 'occ-a', duration_ms)
+    else:
+        with pytest.raises(CommitRejected) as error:
+            submit(realm, _cut('occ-a', duration_ms), reads=[])
+        assert error.value.failure['details']['reason'] == 'invalid_document'
+        assert snapshot(realm) == before
+
+
+def test_second_use_cut_with_stale_target_refuses_without_history_change():
+    document = document_fixture()
+    realm = DetachedRealm(document)
+    before = snapshot(realm)
+    with pytest.raises(CommitRejected) as error:
+        submit(realm, _cut('occ-b', 6500, before_ms=9999), reads=[])
+    assert error.value.failure['details']['reason'] == 'previous_value_mismatch'
+    assert snapshot(realm) == before
