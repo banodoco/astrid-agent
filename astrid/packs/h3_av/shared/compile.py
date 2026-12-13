@@ -1961,6 +1961,7 @@ def _add_typed_bindings(path: Path, previous: Any,
 def _bind_snapshot_files(manifest, snapshot, assets, assembly, destination):
     import tempfile
     import wave
+
     from .compose import _decode_exact_pcm
 
     paths, identities = {}, {}

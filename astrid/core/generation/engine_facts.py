@@ -149,6 +149,7 @@ def _admitted_group_identity(root: Path, pack_id: str) -> dict[str, Any] | None:
     """Verify group custody under the caller's collection read lock."""
     import hashlib
     import re
+
     from astrid.core.pack.identity import pack_digest, read_pin
     from astrid.core.pack.transaction import read_group
 
@@ -183,6 +184,7 @@ def _read_extension_member(registry: Any, point: str, identifier: str, identity:
                            digest: str, declaration_keys: tuple[str, ...]) -> bytes:
     """Read from the same registered contribution and committed group as the captured facts."""
     import stat
+
     from astrid.core.extensions.registry import ExtensionUnavailable, Shadowed
     from astrid.core.pack.transaction import group_read_lock
 
@@ -371,11 +373,11 @@ def comfyui_facts(registry: Any = None) -> EngineFacts:
                   sample_rate=probe.audio_sample_rate, has_audio=probe.audio_codec is not None)
         return plan["bounds"]
 
+    from functools import partial
+
     from astrid.core.generation.workflows import BuildTransport, RemoteBuildTransport
     from astrid.core.media_framing import fill_filter, probe_streams
     from astrid.sdk.exceptions import CapabilityInvocationError
-
-    from functools import partial
 
     return EngineFacts(comfy_commit, locked_models, bind_model_root, build_asset_manifest, read_archive,
                        write_json_atomic, assert_no_unresolved_placeholders, measure_source_av, astrid_error,
