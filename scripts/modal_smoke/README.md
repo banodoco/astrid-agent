@@ -100,3 +100,7 @@ Each line starts its own GPU container at the same time. Clip *i* uses seed `see
 ## How it works
 
 `generate` boots ComfyUI at commit `6bfaacc6` (the RunPod recipe's pin) inside a plain Modal image, with torch 2.10 for CUDA 12.8, and mounts the weights Volume at `/models`. It submits a core-node H3 text-to-audio-video graph: the int8 model, the 8-step turbo LoRA and no reference image. It saves frames and audio, then muxes them with ffmpeg into H.264 and AAC. There are no custom nodes and no Astrid code on the GPU side.
+
+## Run Astrid via Modal (WIP)
+
+`scripts/modal_smoke/ms3_run.sh` collects the steps for one H3 job through Astrid's own Modal provider (Plan 133 M3 to M7): environment setup, deploying M7's worker, the go/no-go check, the CPU check, the pin, the approval, the generation and teardown. It is work in progress. The deploy works. The CPU check fails on `6e9956a2` until `modal_worker.worker_image()` ships the non-Python files and `pyproject.toml`; the script's step 4 explains this. The later steps have not run yet.
