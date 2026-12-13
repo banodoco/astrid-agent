@@ -199,12 +199,12 @@ def project_words(bundle: Mapping[str, Any], transcripts: Mapping[str, Mapping[s
     refs = transcript_references(bundle) if references is None else references
     occurrences = _occurrences(bundle, scope)
     # Linked A/V carriers, per holder occurrence: (media, source in, source out, timeline start,
-    # timeline end) of each audible audio-track clip. A non-audio clip's word is a duplicate only
-    # when a carrier in the same occurrence covers that source word at that timeline position;
-    # a muted, disjoint-window or elsewhere-in-time audio clip does not hide the picture.
-    carriers_by_occurrence: list[list[tuple[str, float, float, float, float]]] = []
+    # timeline end, speed) of each audible audio-track clip. A non-audio clip's word is a duplicate
+    # only when a carrier in the same occurrence covers that source word at that timeline position;
+    # a muted, disjoint-window, elsewhere-in-time or slipped audio clip does not hide the picture.
+    carriers_by_occurrence: list[list[tuple[str, float, float, float, float, float]]] = []
     for occ in occurrences:
-        carriers: list[tuple[str, float, float, float, float]] = []
+        carriers: list[tuple[str, float, float, float, float, float]] = []
         if media == "any":
             holder = occ["holder"]
             tracks = _holder_tracks(holder)
@@ -220,15 +220,17 @@ def project_words(bundle: Mapping[str, Any], transcripts: Mapping[str, Mapping[s
                     continue
                 car_at = max(0.0, float(clip.get("at") or 0))
                 carriers.append((carrier_media, car_in, car_out, car_at,
-                                 car_at + (car_out - car_in) / car_speed))
+                                 car_at + (car_out - car_in) / car_speed, car_speed))
         carriers_by_occurrence.append(carriers)
 
-    def _carried(carriers: list[tuple[str, float, float, float, float]],
+    def _carried(carriers: list[tuple[str, float, float, float, float, float]],
                  clip_media: str | None, source_start: float | None, rel_start: float) -> bool:
         return clip_media is not None and any(
-            car_media == clip_media and car_start - _EPS <= rel_start < car_end - _EPS
+            car_media == clip_media and car_at - _EPS <= rel_start < car_end - _EPS
             and (source_start is None or car_in - _EPS <= source_start < car_out - _EPS)
-            for car_media, car_in, car_out, car_start, car_end in carriers)
+            and (source_start is None
+                 or abs(car_at + (source_start - car_in) / car_speed - rel_start) <= _EPS)
+            for car_media, car_in, car_out, car_at, car_end, car_speed in carriers)
 
     rows: list[dict[str, Any]] = []
     for occ_index, occ in enumerate(occurrences):

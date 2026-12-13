@@ -436,6 +436,19 @@ def test_any_mode_audio_elsewhere_in_time_does_not_hide_picture_clip():
         ("a1", "one"), ("a1", "two"), ("a1", "three"), ("a1", "four")]
 
 
+def test_any_mode_slipped_audio_does_not_hide_picture_clip():
+    video = _shot_clip("v1", track="visual", src_from=0.0, to=4.0)
+    audio = _shot_clip("a1", track="vo", src_from=1.0, to=5.0)
+    bundle = _bundle(placements=[("s1", 0, 4000)], shots={"s1": (MEDIA, [video, audio])})
+    transcripts = {MEDIA: {IMPORT_SOURCE: _doc(MEDIA, WORDS)}}
+
+    rows = project_words(bundle, transcripts, "parent", media="any")
+
+    assert [(row["clip_id"], row["text"]) for row in rows] == [
+        ("a1", "two"), ("v1", "one"), ("a1", "three"), ("v1", "two"),
+        ("a1", "four"), ("v1", "three"), ("v1", "four")]
+
+
 def test_any_mode_audio_source_window_only_suppresses_overlapping_words():
     video = _shot_clip("v1", track="visual", src_from=0.0, to=4.0)
     audio = _shot_clip("a1", track="vo", src_from=0.0, to=2.0)
