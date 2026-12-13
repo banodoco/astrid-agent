@@ -1944,9 +1944,15 @@ def documented_pack(tmp_path, monkeypatch):
                 return candidate
         raise AssertionError("documented driver module was not imported")
 
-    refs = {kind: f"example_cloud.{kind}@1.0.0#"
-            + hashlib.sha256((folder / f"{kind}.yaml").read_bytes()).hexdigest()[:12]
-            for kind in ("burst", "rented")}
+    # Frozen independently of the guide: the written YAML must hash to
+    # these references, so a documented example drift fails instead of
+    # silently moving the pin.
+    refs = {"burst": "example_cloud.burst@1.0.0#cdc00215f835",
+            "rented": "example_cloud.rented@1.0.0#e21c79e6e26b"}
+    for kind, ref in refs.items():
+        digest = hashlib.sha256((folder / f"{kind}.yaml").read_bytes()).hexdigest()[:12]
+        assert ref == f"example_cloud.{kind}@1.0.0#{digest}", (
+            f"documented {kind}.yaml drifted from its frozen consumer reference")
     return SimpleNamespace(registry=registry, pack=pack, folder=folder, driver=driver,
                            module=module, refs=refs)
 
@@ -1964,12 +1970,20 @@ def test_documented_machine_pack_pins_distinct_references_for_consumers(document
         assert contribution.pack == "example_cloud" and contribution.api == 2
         assert contribution.version == "1.0.0"
         assert dict(contribution.fields) == {"lifecycle": lifecycle, "paid": False}
-        # The pinned reference other consumers (IP2) depend on.
+        # The pinned reference other consumers (IP2) depend on. The
+        # expected value is the frozen literal, never a hash re-derived
+        # from the mutable guide YAML on this run.
         assert contribution.ref == documented_pack.refs[kind]
+        # Mismatch control: a drifted or swapped reference must fail.
+        drifted = contribution.ref[:-1] + ("0" if contribution.ref[-1] != "0" else "1")
+        with pytest.raises(AssertionError):
+            assert drifted == documented_pack.refs[kind]
         assert contribution.path == documented_pack.folder / f"{kind}.yaml"
         machine = registry.entry(contribution)
         assert (machine.lifecycle, machine.paid) == (lifecycle, False)
         assert not contribution.id.startswith("runpod")
+    with pytest.raises(AssertionError):
+        assert documented_pack.refs["burst"] == documented_pack.refs["rented"]
     assert documented_pack.refs["burst"] != documented_pack.refs["rented"]
     assert documented_pack.module().EVENTS == []
 
