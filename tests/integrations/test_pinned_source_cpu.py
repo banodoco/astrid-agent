@@ -143,20 +143,24 @@ def shared_pinned_install(session, monkeypatch, tmp_path):  # noqa: F811
 
 
 def test_cpu_install_keeps_product_model_lock_for_declarations(managed_install):  # noqa: F811
-    """The one-model CPU install must not replace the catalog's 36 pinned rows."""
+    """The one-model CPU install must not replace the catalog's 38 pinned rows."""
     from astrid.core.generation import entries
     from astrid.core.generation.engine_recipe import load_recipe_model_lock
 
     recipe = managed_install[2]
     lock = load_recipe_model_lock(recipe.engine, recipe.platform)
-    assert len(lock.models) == 36
+    assert len(lock.models) == 38
     assets, expected = [], []
     for model in lock.models:
         path = PurePosixPath(model.destination)
         asset = {"name": path.name, "subdir": str(path.parent),
-                 "url": f"https://example.invalid/model/resolve/{model.revision}/{path.name}"}
-        assets.append(asset)
+                 "url": model.url or f"https://example.invalid/model/resolve/{model.revision}/{path.name}"}
         expected.append({**asset, "sha256": model.sha256.removeprefix("sha256:"), "size": model.bytes})
+        if model.url is not None:
+            # Direct-download rows declare their own digest and size, as the
+            # transcription workflow does for large-v3-turbo.
+            asset.update(sha256=model.sha256.removeprefix("sha256:"), size_bytes=model.bytes)
+        assets.append(asset)
     workflow = SimpleNamespace(metadata={"model_assets": assets})
     manifest = entries.engine_table()["comfyui"].workflow_requirements([workflow])
     assert manifest["models"] == expected
