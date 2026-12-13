@@ -1254,6 +1254,8 @@ class Timeline(Checkout):
         clips = internal.get("clips")
         if not isinstance(clips, list):
             raise TimelineEditError(f"shot {shot} has no clip list to add to")
+        if any(isinstance(existing, dict) and str(existing.get("id")) == clip_id for existing in clips):
+            raise TimelineEditError(f"clip {clip_id!r} already exists in shot {shot}; choose another id")
         clips.append(row)
         return self._set_clip_element(Clip(self, shot, row), element)
 
