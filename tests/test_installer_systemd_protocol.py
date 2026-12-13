@@ -247,7 +247,7 @@ def managed_transaction(upgrade, monkeypatch):
     monkeypatch.setattr(backend, "start", Backend.start.__get__(backend))
     monkeypatch.setattr(backend, "_prior_chat_settings", lambda *_: (None, {}))
     monkeypatch.setattr(backend, "finish", lambda *_: calls.append("finish"))
-    monkeypatch.setattr(backend, "verify", lambda *_: calls.append("verified"))
+    monkeypatch.setattr(backend, "verify", lambda *_, **__: calls.append("verified"))
     boundary.is_pid_alive = lambda pid: bus.process(pid) is not None
     boundary.process_birth_identity = lambda pid: (bus.process(pid) or {}).get("birth_id")
     boundary.endpoint_metadata = lambda **_: {
@@ -330,7 +330,7 @@ def test_managed_candidate_route_never_bypasses_session_with_native_child_refere
 
 def test_candidate_rollback_gets_fresh_invocation_stop_on_same_manager(managed_transaction, monkeypatch):
     backend, old, candidate, data, paths, realm, boundary, calls, bus, installer, run = managed_transaction
-    def verify(version, *_):
+    def verify(version, *_, **__):
         calls.append("verified")
         if version == candidate:
             raise RuntimeError("forced candidate readiness failure")
@@ -350,7 +350,7 @@ def test_candidate_rollback_gets_fresh_invocation_stop_on_same_manager(managed_t
 def test_rollback_does_not_chase_changed_candidate_invocation_or_policy(managed_transaction, monkeypatch, change):
     backend, old, candidate, data, paths, realm, boundary, calls, bus, installer, run = managed_transaction
     captured = {}
-    def verify(version, *_):
+    def verify(version, *_, **__):
         assert version == candidate
         if change == "restarted":
             bus.properties["InvocationID"] = [99] * 16

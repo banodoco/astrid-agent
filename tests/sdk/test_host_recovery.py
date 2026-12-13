@@ -26,6 +26,10 @@ from tests.sdk.test_host_bootstrap_source_identity import (
 )
 
 FAKE_PID = 4242
+# Complete Runtime Linux births; only the start-ticks value distinguishes them.
+CURRENT_BIRTH = "proc-start-ticks:1000;boot:boot-1;pidns:4026531836"
+CHILD_BIRTH = "proc-start-ticks:1001;boot:boot-1;pidns:4026531836"
+REPLACEMENT_BIRTH = "proc-start-ticks:2000;boot:boot-1;pidns:4026531836"
 MODULE_ARGS = ["-m", "astrid.core.execution.generic_host", "run", "--support-root"]
 # A leader that optionally keeps one child running, then idles.
 LEADER = ("import subprocess,sys,time;"
@@ -386,8 +390,10 @@ def test_spawn_env_excludes_job_lease(harness, monkeypatch):
 
 
 def test_pid_reused_by_unrelated_process_is_never_signalled(harness):
+    from astrid.core.execution.process_group import linux_birth_scope, process_birth_identity
     proc, child = harness.host(child="child")
-    harness.register(proc.pid, birth="not-its-start-time")
+    start, boot, pidns = linux_birth_scope(process_birth_identity(proc.pid))
+    harness.register(proc.pid, birth=f"proc-start-ticks:{int(start) + 1};boot:{boot};pidns:{pidns}")
     harness.ensure()
     assert proc.poll() is None and not _gone(child, 0.2)
     assert len(harness.launches) == 1 and harness.marker()["pid"] == FAKE_PID
@@ -430,7 +436,7 @@ def test_host_publishes_its_in_flight_task_count(tmp_path):
 
 @pytest.mark.posix_native  # POSIX-only process-group API
 def test_stop_group_signals_anchored_group_and_refuses_a_reused_leader(owned_process_groups):
-    from astrid.core.execution.process_group import process_birth_identity
+    from astrid.core.execution.process_group import linux_birth_scope, process_birth_identity
     code = ("import subprocess,sys,time;"
             "subprocess.Popen([sys.executable,'-c','import time;time.sleep(300)']);time.sleep(300)")
     proc = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
@@ -441,8 +447,9 @@ def test_stop_group_signals_anchored_group_and_refuses_a_reused_leader(owned_pro
             time.sleep(0.05)
         birth = process_birth_identity(proc.pid)
         assert birth and len(host_bootstrap._group_survivors(proc.pid)) == 2
+        start, boot, pidns = linux_birth_scope(birth)
         with pytest.raises(host_bootstrap.PackHostBootstrapError, match="reused"):
-            host_bootstrap._stop_group(proc.pid, leader_birth=birth + "x")
+            host_bootstrap._stop_group(proc.pid, leader_birth=f"proc-start-ticks:{int(start) + 1};boot:{boot};pidns:{pidns}")
         assert proc.poll() is None
         host_bootstrap._stop_group(proc.pid, grace=2.0, leader_birth=birth)
         proc.wait(timeout=10)
@@ -456,53 +463,55 @@ def test_stop_group_signals_anchored_group_and_refuses_a_reused_leader(owned_pro
 def test_stop_group_signals_only_the_registered_anchored_group(monkeypatch):
     calls = []
     census = {
-        4321: SimpleNamespace(pid=4321, pgid=4321, birth="birth-current"),
-        4322: SimpleNamespace(pid=4322, pgid=4321, birth="child-birth"),
+        4321: SimpleNamespace(pid=4321, pgid=4321, birth=CURRENT_BIRTH),
+        4322: SimpleNamespace(pid=4322, pgid=4321, birth=CHILD_BIRTH),
     }
     monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: census)
     monkeypatch.setattr(host_bootstrap, "_host_pid_alive", lambda _pid: True)
     monkeypatch.setattr(host_bootstrap.os, "getpid", lambda: 9999)
     monkeypatch.setattr(host_bootstrap.platform, "process_group", lambda _pid: 8765)
     def signal_group(pgid, signum, *, leader_birth):
-        assert leader_birth == "birth-current"
+        assert leader_birth == CURRENT_BIRTH
         calls.append((pgid, signum))
         census.clear()
+        census[9999] = SimpleNamespace(pid=9999, pgid=9999, birth=CURRENT_BIRTH)
     monkeypatch.setattr(host_bootstrap, "signal_observed_group", signal_group)
 
-    assert host_bootstrap._stop_group(4321, grace=0, leader_birth="birth-current") is False
+    assert host_bootstrap._stop_group(4321, grace=0, leader_birth=CURRENT_BIRTH) is False
     assert calls == [(4321, host_bootstrap.platform.TERM)]
 
     calls.clear()
     census.update({
-        4321: SimpleNamespace(pid=4321, pgid=4321, birth="replacement-birth"),
-        4322: SimpleNamespace(pid=4322, pgid=4321, birth="child-birth"),
+        4321: SimpleNamespace(pid=4321, pgid=4321, birth=REPLACEMENT_BIRTH),
+        4322: SimpleNamespace(pid=4322, pgid=4321, birth=CHILD_BIRTH),
     })
     with pytest.raises(host_bootstrap.PackHostBootstrapError, match="reused"):
-        host_bootstrap._stop_group(4321, grace=0, leader_birth="birth-current")
+        host_bootstrap._stop_group(4321, grace=0, leader_birth=CURRENT_BIRTH)
     assert calls == []
 
     with pytest.raises(host_bootstrap.PackHostBootstrapError, match="unsafe"):
-        host_bootstrap._stop_group(8765, grace=0, leader_birth="birth-current")
+        host_bootstrap._stop_group(8765, grace=0, leader_birth=CURRENT_BIRTH)
+    monkeypatch.setattr(host_bootstrap, "sys", SimpleNamespace(platform="darwin"))
     with pytest.raises(host_bootstrap.PackHostBootstrapError, match="lacks a leader birth anchor"):
         host_bootstrap._stop_group(4321, grace=0)
     assert calls == []
 
 
 def test_stop_group_rechecks_leader_birth_before_escalation(monkeypatch):
-    leader = SimpleNamespace(pid=4321, pgid=4321, birth="registered-birth")
+    leader = SimpleNamespace(pid=4321, pgid=4321, birth=CURRENT_BIRTH)
     calls = []
     monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: {4321: leader})
     monkeypatch.setattr(host_bootstrap, "_host_pid_alive", lambda _pid: True)
     monkeypatch.setattr(host_bootstrap.os, "getpid", lambda: 9999)
     monkeypatch.setattr(host_bootstrap.platform, "process_group", lambda _pid: 8765)
     def signal_group(pgid, signum, *, leader_birth):
-        assert leader_birth == "registered-birth"
+        assert leader_birth == CURRENT_BIRTH
         calls.append((pgid, signum))
-        leader.birth = "replacement-birth"
+        leader.birth = REPLACEMENT_BIRTH
     monkeypatch.setattr(host_bootstrap, "signal_observed_group", signal_group)
 
     with pytest.raises(host_bootstrap.PackHostBootstrapError, match="reused"):
-        host_bootstrap._stop_group(4321, grace=0, leader_birth="registered-birth")
+        host_bootstrap._stop_group(4321, grace=0, leader_birth=CURRENT_BIRTH)
     assert calls == [(4321, host_bootstrap.platform.TERM)]
 
 
@@ -512,11 +521,11 @@ def test_stop_group_reports_sigkill_escalation_without_live_processes(monkeypatc
 
     def survivors(_pgid, *, leader_birth=None):
         if leader_birth is not None:
-            assert leader_birth == "birth-current"
+            assert leader_birth == CURRENT_BIRTH
         return [4321] if state["alive"] else []
 
     def signal_group(pgid, signum, *, leader_birth):
-        assert leader_birth == "birth-current"
+        assert leader_birth == CURRENT_BIRTH
         calls.append((pgid, signum))
         if signum == host_bootstrap.platform.KILL:
             state["alive"] = False
@@ -526,7 +535,7 @@ def test_stop_group_reports_sigkill_escalation_without_live_processes(monkeypatc
     monkeypatch.setattr(host_bootstrap.platform, "process_group", lambda _pid: 8765)
     monkeypatch.setattr(host_bootstrap, "signal_observed_group", signal_group)
 
-    forced = host_bootstrap._stop_group(4321, grace=0, leader_birth="birth-current")
+    forced = host_bootstrap._stop_group(4321, grace=0, leader_birth=CURRENT_BIRTH)
 
     assert forced is True
     assert calls == [(4321, host_bootstrap.platform.TERM), (4321, host_bootstrap.platform.KILL)]
