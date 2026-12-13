@@ -14,8 +14,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, Callable, Mapping
 
-from runtime_protocol import platform
-
 SCHEMA_VERSION = "astrid.supervisor.v1"
 DEFAULT_MAX_FRAME_BYTES = 1024 * 1024
 _TERMINAL = frozenset(("completed", "failed", "cancelled"))
@@ -258,6 +256,10 @@ class PersistentJsonlSupervisor:
         if len(encoded) > self.max_frame_bytes:
             raise SupervisorError(f"supervisor event exceeds {self.max_frame_bytes} bytes")
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        # Lazy: importing this module (via the execution package) must not
+        # require Runtime; a missing runtime_protocol surfaces here, at use.
+        from runtime_protocol import platform
+
         try:
             with self.lock_path.open("a+b") as lock:
                 platform.lock_file(lock.fileno())
