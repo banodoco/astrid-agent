@@ -781,8 +781,8 @@ def _descendant_snapshot(pid: int) -> dict[int, tuple[str, int]]:
     except (CleanupUncertainError, OSError, ValueError) as exc:
         raise PackHostBootstrapError("host descendant census unavailable") from exc
     if sys.platform.startswith("linux"):
-        from astrid.core.execution.process_group import _census_complete
-        if not _census_complete(snapshot):
+        from astrid.core.execution.process_group import _census_complete_for
+        if not _census_complete_for(snapshot, anchor_birth=None, descendants_of=pid):
             raise PackHostBootstrapError("host descendant census incomplete")
     descendants: dict[int, tuple[str, int]] = {}
     frontier = [pid]
@@ -892,8 +892,9 @@ def _registered_host_status(state: Mapping[str, Any]) -> str:
         snapshot = _process_snapshot()
         info = snapshot.get(pid)
         if sys.platform.startswith("linux") and info is None:
-            from astrid.core.execution.process_group import _census_complete
-            if not _census_complete(snapshot) and getattr(snapshot, "exited", {}).get(pid) != birth:
+            from astrid.core.execution.process_group import _census_complete_for
+            if (not _census_complete_for(snapshot, anchor_birth=birth, pid=pid)
+                    and getattr(snapshot, "exited", {}).get(pid) != birth):
                 raise PackHostBootstrapError("host absence unproved by incomplete census")
     except CleanupUncertainError as exc:
         raise PackHostBootstrapError("process census unavailable; field=registered_host") from exc
@@ -1049,7 +1050,9 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None) -> list[int]
         from astrid.core.execution.process_group import _census_complete, linux_birth_scope
         if leader_birth is not None and linux_birth_scope(leader_birth) is None:
             raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only")
-        if not _census_complete(census):
+        from astrid.core.execution.process_group import _census_complete_for
+        if not (_census_complete(census)
+                or _census_complete_for(census, anchor_birth=leader_birth, group=pgid)):
             raise PackHostBootstrapError("process group census incomplete")
     leader = census.get(pgid)
     observed_leader_birth = (str(leader.birth) if leader is not None else

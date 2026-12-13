@@ -218,6 +218,133 @@ def _census_complete(snapshot: Mapping[int, _ProcessInfo]) -> bool:
             and not getattr(snapshot, "identity_unavailable", {}))
 
 
+def _census_complete_for(snapshot, *, anchor_birth: Any, pid: int | None = None,
+                         group: int | None = None, descendants_of: int | None = None) -> bool:
+    """Whether a Linux census answers one journal-recovery question completely.
+
+    ``_census_complete`` refuses every classified row, so on a non-root host
+    (other users' processes are always ``outside_scope``) recovery could never
+    succeed. Here a classified (``outside_scope`` or ``identity_unavailable``)
+    row is excluded only when its own recorded topology proves it is not the
+    target: not ``pid``, not a member of ``group``, not a descendant of
+    ``descendants_of``. Anything unproven keeps the census incomplete:
+
+    * no unknown row (no topology, never excluded) and no failure other
+      than the producer's partial description; an unverified parent edge is
+      allowed only on a row the census holds live, whose own group and pid
+      are fully observed, and for ``descendants_of`` that row must pass the
+      same ancestry proof as a classified row;
+    * ``anchor_birth`` (the journal's birth, or this observer's own scoped
+      birth when None) must be a scoped birth in the census's own boot and
+      PID namespace, so the target numbers are the census's numbers;
+    * each classified row must have an int ``pid`` equal to its key, int
+      ``parent_pid``/``process_group``/``session_id`` >= 0, a digit
+      ``start_ticks`` and kind ``live``/``exited``, agreeing with any live row
+      or zombie witness for the same pid; a missing, malformed or
+      contradictory field makes the row unproven;
+    * ``pid``: the row's pid differs from the target;
+    * ``group``: the row is not the group's leader pid and its recorded group
+      differs (0 means its group has no pid in this namespace, so it cannot be
+      the target group, which does);
+    * ``descendants_of``: walking recorded parents from the row reaches pid 1
+      or parent 0 (no visible parent), or a process older than the target's
+      live row in this census, without reaching the target, an unresolved pid
+      or a cycle, and each parent strictly older than its child (an equal or
+      younger parent may be a reused pid, so the edge is unproven). A row
+      whose chain reaches the target is a hidden member and is never excluded.
+    """
+    if _census_complete(snapshot):
+        return True
+    targets = tuple(value for value in (pid, group, descendants_of) if value is not None)
+    status, edges = getattr(snapshot, "status", None), set(getattr(snapshot, "unverified_parents", ()))
+    if (not sys.platform.startswith("linux") or not snapshot or not targets
+            or any(type(value) is not int or value <= 1 for value in targets)
+            or getattr(snapshot, "unknown", None)
+            or not ((status == "complete" and not edges and not getattr(snapshot, "failure", None))
+                    or (status == "partial" and edges))
+            or any(type(edge) is not int or snapshot.get(edge) is None for edge in edges)):
+        return False
+    if anchor_birth is None:
+        # The caller's own numbers: anchor them on this observer's namespace.
+        try:
+            anchor_birth = (scoped_linux_identity(os.getpid()) or {}).get("birth_id")
+        except OSError:
+            return False
+    scope, observed = linux_birth_scope(anchor_birth), getattr(snapshot, "topology_scope", None)
+    if (scope is None or not isinstance(observed, Mapping)
+            or type(observed.get("pidns_inode")) is not int
+            or (observed.get("boot_id"), str(observed["pidns_inode"])) != scope[1:]):
+        return False
+    rows = {}
+    for row_pid in (set(getattr(snapshot, "outside_scope", {}))
+                    | set(getattr(snapshot, "identity_unavailable", {}))):
+        row = _classified_row(snapshot, row_pid)
+        if row is None or row_pid == pid:
+            return False
+        if group is not None and (row_pid == group or row["process_group"] == group):
+            return False
+        rows[row_pid] = row
+    if descendants_of is None:
+        return True
+    anchor = snapshot.get(descendants_of)
+    anchor_scope = linux_birth_scope(getattr(anchor, "birth", None))
+    anchor_ticks = int(anchor_scope[0]) if anchor_scope is not None else None
+    return all(_proven_non_descendant(snapshot, rows, row_pid, descendants_of, anchor_ticks)
+               for row_pid in set(rows) | edges)
+
+
+def _classified_row(snapshot, pid: Any) -> dict[str, int] | None:
+    """The row's own topology, or None when any field is unproven."""
+    row = getattr(snapshot, "topology", {}).get(pid)
+    if (type(pid) is not int or pid <= 0 or not isinstance(row, Mapping)
+            or type(row.get("pid")) is not int or row["pid"] != pid
+            or row.get("kind") not in {"live", "exited"}
+            or any(type(row.get(key)) is not int or row[key] < 0
+                   for key in ("parent_pid", "process_group", "session_id"))):
+        return None
+    ticks = row.get("start_ticks")
+    if not isinstance(ticks, str) or not ticks.isascii() or not ticks.isdigit():
+        return None
+    live, witness = snapshot.get(pid), getattr(snapshot, "exited", {}).get(pid)
+    if live is not None:
+        live_scope = linux_birth_scope(live.birth)
+        if (witness is not None or row["kind"] != "live" or live_scope is None or live_scope[0] != ticks
+                or (live.ppid, live.pgid, live.session)
+                != (row["parent_pid"], row["process_group"], row["session_id"])):
+            return None
+    if witness is not None:
+        witness_scope = linux_birth_scope(witness)
+        if row["kind"] != "exited" or witness_scope is None or witness_scope[0] != ticks:
+            return None
+    return {"parent_pid": row["parent_pid"], "process_group": row["process_group"],
+            "session_id": row["session_id"], "start_ticks": int(ticks)}
+
+
+def _proven_non_descendant(snapshot, rows, pid: int, target: int, target_ticks: int | None) -> bool:
+    node, child_ticks, seen = pid, None, set()
+    while True:
+        if node == target or node in seen:
+            return False  # A hidden member, or a cycle that proves nothing.
+        if node == 1:
+            return True  # The namespace's init is never a descendant of target.
+        seen.add(node)
+        if node in rows:
+            parent, ticks = rows[node]["parent_pid"], rows[node]["start_ticks"]
+        else:
+            info = snapshot.get(node)
+            scope = linux_birth_scope(getattr(info, "birth", None))
+            if info is None or scope is None or type(info.ppid) is not int or info.ppid < 0:
+                return False  # The chain leaves the census: unproven.
+            parent, ticks = info.ppid, int(scope[0])
+        if child_ticks is not None and not ticks < child_ticks:
+            return False  # A parent that is not older may be a reused pid.
+        if target_ticks is not None and ticks < target_ticks:
+            return True  # Older than the target, so never its descendant.
+        if parent == 0:
+            return True  # No parent in this namespace, which holds target's tree.
+        node, child_ticks = parent, ticks
+
+
 def _classify_linux_census_scope(snapshot, observer_pid, observer_birth, observer_clock) -> None:
     """Classify scope and identity visibility without absence or custody.
 
@@ -851,9 +978,38 @@ def observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
         raise
 
 
+# A raced census row (it appeared, vanished or changed between the producer's
+# two reads) carries no topology and is evidence of nothing; a parent edge the
+# producer could not verify (its parent was not live in the same sample) is
+# the same race seen from the child. Before a refusal
+# such a row may explain, take a bounded number of fresh samples, never past
+# the caller's deadline. Each sample is judged by the unchanged checks; what
+# still fails after the last one is refused exactly as before.
+_CENSUS_RESAMPLES = 2
+_CENSUS_RESAMPLE_DELAY_SECONDS = 0.05
+
+
+def _may_resample(snapshot, deadline: float | None) -> bool:
+    return ((bool(getattr(snapshot, "unknown", None)) or bool(getattr(snapshot, "unverified_parents", None)))
+            and (deadline is None or time.monotonic() + _CENSUS_RESAMPLE_DELAY_SECONDS < deadline))
+
+
+def _resampled(snapshot, settled, deadline: float | None):
+    for _ in range(_CENSUS_RESAMPLES):
+        if settled(snapshot) or not _may_resample(snapshot, deadline):
+            break
+        time.sleep(_CENSUS_RESAMPLE_DELAY_SECONDS)
+        snapshot = _process_snapshot()
+    return snapshot
+
+
 def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
-                  _transaction=None, _refresh_reaped_root: bool = True) -> dict[int, str]:
+                  _transaction=None, _refresh_reaped_root: bool = True,
+                  _resample: int = _CENSUS_RESAMPLES) -> dict[int, str]:
     snapshot = _process_snapshot()
+    if getattr(getattr(process, "_astrid_custody", None), "_linux_unadmitted_terminal", None):
+        # Terminal-candidate coverage needs a tree-complete sample.
+        snapshot = _resampled(snapshot, lambda sample: _tree_census_complete(process, sample), deadline)
     if not snapshot or getattr(snapshot, "status", "complete") == "unavailable":
         raise CleanupUncertainError(_census_message("owned process census unavailable", snapshot))
     known = getattr(process, "_astrid_tree_members", None)
@@ -865,7 +1021,15 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
         # An unreaped leader that already exited is a known outcome when the
         # census lists exactly the incarnation custody bound at launch.
         bound = getattr(process, "_astrid_process_birth", None)
-        if not (bound and getattr(snapshot, "exited", {}).get(process.pid) == bound):
+
+        def leader_observed(sample) -> bool:
+            return process.pid in sample or bool(
+                bound and getattr(sample, "exited", {}).get(process.pid) == bound)
+
+        snapshot = _resampled(snapshot, leader_observed, deadline)
+        if not snapshot or getattr(snapshot, "status", "complete") == "unavailable":
+            raise CleanupUncertainError(_census_message("owned process census unavailable", snapshot))
+        if not leader_observed(snapshot):
             raise CleanupUncertainError("owned leader exited before ancestry capture")
     custody = getattr(process, "_astrid_custody", None)
     clocks = getattr(custody, "_linux_birth_clocks", {})
@@ -943,7 +1107,8 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
     if isinstance(custody, ProcessCustody):
         live = custody.observe_census(
             live, census=_census_evidence(snapshot),
-            fresh_census=lambda: _census_evidence(_process_snapshot()),
+            fresh_census=lambda: _census_evidence(_resampled(
+                _process_snapshot(), lambda sample: _tree_census_complete(process, sample), deadline)),
             **({"deadline": deadline} if deadline is not None else {}),
             **({"_transaction": _transaction} if _transaction is not None else {}),
         )
@@ -970,6 +1135,12 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
                 _validate_linux_private_live(process, snapshot)
                 return _observe_tree(process, deadline=deadline, _transaction=_transaction,
                                      _refresh_reaped_root=False)
+            if _resample > 0 and _may_resample(snapshot, deadline):
+                # Keep this sample's ownership checks before a fresh one.
+                _validate_linux_private_live(process, snapshot)
+                time.sleep(_CENSUS_RESAMPLE_DELAY_SECONDS)
+                return _observe_tree(process, deadline=deadline, _transaction=_transaction,
+                                     _refresh_reaped_root=_refresh_reaped_root, _resample=_resample - 1)
             raise CleanupUncertainError(_census_message("owned tree absence is unproved by incomplete census", snapshot))
         if sys.platform.startswith("linux") and isinstance(custody, ProcessCustody):
             _validate_linux_private_live(process, snapshot)
@@ -1061,7 +1232,8 @@ def _verify_tree_absent(process: subprocess.Popen, *, deadline: float | None = N
         if observe_tree(process, **({"deadline": deadline, "_transaction": transaction} if bounded else {})):
             raise CleanupUncertainError("owned command descendants remain")
         if isinstance(custody, ProcessCustody) or hasattr(process, "_astrid_process_group_id"):
-            snapshot = _process_snapshot()
+            snapshot = _resampled(_process_snapshot(),
+                                  lambda sample: _tree_census_complete(process, sample), deadline)
             if not _tree_census_complete(process, snapshot):
                 raise CleanupUncertainError(_census_message("owned group absence census unavailable", snapshot))
             if sys.platform.startswith("linux"):

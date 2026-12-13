@@ -441,8 +441,11 @@ def test_stop_group_signals_anchored_group_and_refuses_a_reused_leader(owned_pro
             time.sleep(0.05)
         birth = process_birth_identity(proc.pid)
         assert birth and len(host_bootstrap._group_survivors(proc.pid)) == 2
+        # Another incarnation at the same pid: same boot and namespace, later start.
+        ticks, scope = birth.split(";", 1)
+        reused = f"proc-start-ticks:{int(ticks.rsplit(':', 1)[1]) + 1};{scope}"
         with pytest.raises(host_bootstrap.PackHostBootstrapError, match="reused"):
-            host_bootstrap._stop_group(proc.pid, leader_birth=birth + "x")
+            host_bootstrap._stop_group(proc.pid, leader_birth=reused)
         assert proc.poll() is None
         host_bootstrap._stop_group(proc.pid, grace=2.0, leader_birth=birth)
         proc.wait(timeout=10)
@@ -1080,9 +1083,15 @@ def test_process_census_catches_declared_failure_without_hiding_programming_erro
     def unavailable():
         raise host_bootstrap.CleanupUncertainError("census unavailable")
 
+    # Linux reads a host birth from Runtime identity, not this census; pin the
+    # platform whose birth path still consumes the census under test.
+    monkeypatch.setattr(host_bootstrap, "sys", SimpleNamespace(**{**vars(sys), "platform": "darwin"}))
     monkeypatch.setattr(host_bootstrap, "_process_snapshot", unavailable)
     assert host_bootstrap._host_birth_identity(4321) == ""
-    assert host_bootstrap._descendant_snapshot(4321) == {}
+    # A declared census failure is caught, but never reads as "no descendants":
+    # the host is not proved idle, so it is not retired.
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="host descendant census unavailable"):
+        host_bootstrap._descendant_snapshot(4321)
 
     def broken():
         raise RuntimeError("invalid census implementation")
@@ -1399,3 +1408,52 @@ def test_no_supervisor_and_no_registration_keeps_the_launch_path(harness, monkey
 
     assert result["host_status"] == "ready"
     assert len(h.launches) == 1
+
+
+def test_host_descendant_and_absence_census_exclude_only_proven_non_members(monkeypatch):
+    """38-LR3: another user's rows are outside scope on every stock host."""
+    from astrid.core.execution import process_group as pg
+
+    boot, pidns, host = "b007-1d", 4026531836, 4321
+
+    def birth(ticks):
+        return f"proc-start-ticks:{ticks};boot:{boot};pidns:{pidns}"
+
+    def census(live, outside):
+        snapshot = pg._Census()
+        snapshot.topology_scope = {"boot_id": boot, "pidns_inode": pidns}
+        for pid, ppid, pgid, ticks in live:
+            snapshot[pid] = pg._ProcessInfo(pid, ppid, pgid, birth(ticks), uid=1000, session=pgid)
+        for pid, ppid, pgid, ticks in outside:
+            snapshot.topology[pid] = {"pid": pid, "parent_pid": ppid, "process_group": pgid,
+                                      "session_id": pgid, "start_ticks": str(ticks), "kind": "live"}
+            snapshot.outside_scope[pid] = "Linux PID namespace observation unavailable"
+        return snapshot
+
+    linux = SimpleNamespace(**{**vars(sys), "platform": "linux"})
+    monkeypatch.setattr(host_bootstrap, "sys", linux)
+    monkeypatch.setattr(pg, "sys", linux)
+    monkeypatch.setattr(pg, "scoped_linux_identity", lambda pid: {"pid": pid, "birth_id": birth(5)})
+    task = (4330, host, 4330, 1001)
+    other_users = [(40, 1, 40, 10), (4400, 1, 4400, 2000), (4401, 4400, 4400, 2001)]
+    current = census([(host, 1, host, 1000), task], other_users)
+    monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: current)
+    assert host_bootstrap._descendant_snapshot(host) == {4330: (birth(1001), 4330)}
+    assert not host_bootstrap._host_idle(host)  # the task, not the other users, keeps it busy
+    current = census([(host, 1, host, 1000)], other_users)
+    assert host_bootstrap._descendant_snapshot(host) == {}
+    current = census([(host, 1, host, 1000)], [*other_users, (4402, host, 4402, 2002)])
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="host descendant census incomplete"):
+        host_bootstrap._descendant_snapshot(host)  # a hidden child of the host is never excluded
+    registration = {"pid": host, "process_birth_id": birth(1000), "support_root": "/unused"}
+    current = census([(60, 1, 60, 20)], other_users)
+    assert host_bootstrap._registered_host_status(registration) == "gone"
+    current = census([(60, 1, 60, 20)], [*other_users, (host, 1, 77, 1000)])
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="host absence unproved by incomplete census"):
+        host_bootstrap._registered_host_status(registration)  # the host may be the hidden row
+    current = census([(host, 1, host, 1000), (4331, host, host, 1001)], other_users)
+    monkeypatch.setattr(host_bootstrap, "_host_pid_alive", lambda pid: True)
+    assert host_bootstrap._group_survivors(host, leader_birth=birth(1000)) == [host, 4331]
+    current = census([(host, 1, host, 1000)], [*other_users, (4403, 1, host, 2003)])
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="process group census incomplete"):
+        host_bootstrap._group_survivors(host, leader_birth=birth(1000))  # a hidden group member
