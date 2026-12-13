@@ -78,9 +78,10 @@ def test_public_undo_redo_persists_v2_effect_bindings(tmp_path, selected):
         assert service.get_project_timeline(project, "film")["head_publication_id"] == publication
         undone = tl.undo(publications=[publication], steps=selector, idempotency_key="undo")
         tracks = undone["data"]["canonical_document"]["parent_revision"]["payload"]["config"]["tracks"]
-        assert "label" not in tracks[0]
+        by_id = {track["id"]: track for track in tracks}
+        assert by_id["one"]["label"] == "one"
         if selected:
-            assert tracks[1]["label"] == "Two"
+            assert by_id["two"]["label"] == "Two"
         else:
             assert undone["data"]["canonical_document"] == born["data"]["canonical_document"]
         original_wire = copy.deepcopy(wires[-1])

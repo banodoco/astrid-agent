@@ -72,7 +72,7 @@ def test_checkout_accepted_inverse_reload_retry_and_redo_leave_draft_untouched(n
     assert generated.bundles[redone['data']['accepted_revision_id']] == generated.bundles['r1']
     state = json.loads(generated.path.read_bytes())
     assert state['pending'] == [] and state['flight'] is None
-    assert set(state) == {'scope', 'base', 'pending', 'flight'}
+    assert set(state) == {'scope', 'base', 'pending', 'flight', 'acknowledged'}
 
 
 def test_sheet_local_basis_does_not_cross_accepted_base(draft):
