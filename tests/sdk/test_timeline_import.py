@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import io
 import json
@@ -11,7 +12,7 @@ import pytest
 
 from astrid.sdk import timeline_import
 from astrid.sdk.remote import RemoteMedia
-from astrid.sdk.timeline_export import export_timeline
+from astrid.sdk.timeline_export import export_plan, export_timeline
 from astrid.sdk.workspace_client import WorkspaceClient
 
 
@@ -560,3 +561,396 @@ def test_sdk_export_then_import_preserves_track_placement_markers(tmp_path):
     assert body["differences"]["missing_effects"] == [unresolved]
     assert body["differences"]["different_effects"] == []
     assert receipt["missing_effects"] == [unresolved]
+
+
+# --- ARC-6 (Plan 137): reopen the selected SDK archive --------------------
+# The ARC-2 synthetic fixture (fields.md P1 to P4) mapped onto the real
+# writer locations, as in ARC-4's export tests, but carried through a real
+# SDK export and a real SDK import instead of a mocked prepare step. Media
+# and transcript bytes, entry digests, document-id remaps and the manifest
+# rows below are pinned literals; the declared managed copy identifies the
+# one included media object at every stage.
+
+_ARC6_HEX = "516d04048af9b86d7cffcfc63e3004e68c8502b14efa24be37ba109afd5f6f7b"
+_ARC6_M = "sha256:" + _ARC6_HEX
+_ARC6_MA = "media/" + _ARC6_HEX
+_ARC6_BYTES = b"ARC2 declared managed copy\n"
+_ARC6_B_HEX = "5d483804b806043396a23ac8009a598e843898237a46d0e02f2865ac6f98eeca"
+_ARC6_B_BYTES = b"ARC2 synthetic media B\n"
+_ARC6_EXTRA_HEX = "609b6349eddb982b179d1ee5f9bb27616aea7ce68005a88e21043dcc17b833b1"
+_ARC6_EXTRA_BYTES = b"ARC2 undeclared extra\n"
+_ARC6_SUBSTITUTED = b"ARC2 declaXed managed copy\n"
+_ARC6_SUBSTITUTED_DIGEST = "9aec2c1624387da536e93cb6e76583635ef1990472f7bc902b01868dc2508ba6"
+_ARC6_SRC = "project-arc2-src"
+_ARC6_DST = "project-arc2-dest"
+_ARC6_REF_SRC = "transcript:82142fd2919be9ea0b11595e9eff1ed1bb11a01c0a4b6ab5e394d50c1b926d5e"
+_ARC6_REF_DST = "transcript:d305e3e7daf45c9fe5f12eb0c34fa761cbfc70321df29801cabd816e56b84640"
+_ARC6_DOCS = {  # source_id: (source document id, destination document id, text, pinned entry digest)
+    "arc2-ref": (_ARC6_REF_SRC, _ARC6_REF_DST, "referenced transcript body ARC2-REF",
+                 "1904a9cb4673596ee27612d4c947e48fddcaafe59e2a6c051208d13498fd6fad"),
+    "arc2-extra": ("transcript:325105e1c344341da38625f2ea484d45530b280919a3421b8a8f860b27cfa955",
+                   "transcript:42c3a08ba38d8ea4a51c90a3cb364e5fdeb6e9e828ada8b75216e8ad8f11972a",
+                   "extra transcript body ARC2-EXTRA",
+                   "5fb645a4126e18761879ba6bc1a3c96c2d6699ef95858f8853d11b03e4f96b72"),
+    "arc2-draft": ("transcript:76c6447090aa9cecdb4393d8243e36e2400e31e4335bcc9a2251c121b575b8ae",
+                   "transcript:c0f47466a95b82838cb43d3ec615214311e042f0c6f53bdbaca9de4273c4c34c",
+                   "draft transcript body ARC2-DRAFT",
+                   "7c7088a92bd9c3ef445de5014b910911c02ab907df805098877eac7d8d3207e8"),
+    "arc2-prod": ("transcript:875672314d388e2c2ca7e6da598a92648977e8dcee6283957a86df7d4245abf1",
+                  "transcript:2eff5700b5cba8303272ca0670820dfd92b9ca72df7c78fd6a7878e4c917b656",
+                  "production transcript body ARC2-PROD",
+                  "bc55629bcb8890f1af6850bbb62c33f1be6717823f5b3d5dd61a9bb18433662f"),
+}
+_ARC6_NS = "urn:arc2:examples:opaque"
+_ARC6_ASSOC = {"assetId": "asset-arc2-a", "documentId": _ARC6_REF_SRC}
+_ARC6_OPAQUE = {
+    "source": "/shots/1",
+    "media": "/assets/2",
+    "destination": "/shots/0",
+    "transition": "crossfade",
+    "clipType": "note-only-clip",
+    "transcriptReferences": {"schema": "media.transcript.references/v1", "associations": [dict(_ARC6_ASSOC)]},
+}
+_ARC6_MANAGED = {"digest": _ARC6_M, "entry": _ARC6_MA}
+_ARC6_SOURCE_PATH = "/srv/arc2-fixtures/media-a.bin"
+_ARC6_NOTES = "transition near clipTypeB refers to media-a"
+_ARC6_ELEMENTS = [
+    {"packId": "arc2.synthetic-pack", "kind": "transition", "id": "effect-arc2-real",
+     "revision": None, "pinned": False},
+]
+_ARC6_ASSET = {"media_id": _ARC6_M, "managedCopy": dict(_ARC6_MANAGED)}
+
+
+def _arc6_entry(source_id):
+    return "transcripts/" + _ARC6_HEX + "." + source_id + ".json"
+
+
+def _arc6_bundle(associations=(_ARC6_ASSOC,)):
+    fixture_path = Path(__file__).parents[1] / "editing_scenarios" / "fixtures" / "empty.json"
+    bundle = json.loads(fixture_path.read_text(encoding="utf-8"))
+    bundle["project_id"] = _ARC6_SRC
+    bundle["timeline_id"] = "main"
+    shot = bundle["shots"]["A"]
+    shot["payload"]["notes"] = _ARC6_NOTES
+    shot["payload"]["opaque"] = {"transcriptReferences": {"associations": [{"documentId": "transcript:opaque-only"}]}}
+    shot["base_payload"]["notes"] = _ARC6_NOTES
+    for holder in ("internal_timeline", "base_internal_timeline"):
+        entry = {**_ARC6_ASSET, "source": _ARC6_SOURCE_PATH}
+        shot[holder]["registry"]["assets"] = {"asset-arc2-a": entry}
+        clip = shot[holder]["clips"][0]
+        clip["clipType"] = "video"
+        clip["asset"] = "asset-arc2-a"
+        clip["transition"] = {"id": "effect-arc2-real", "packId": "arc2.synthetic-pack", "kind": "transition"}
+    references = {"schema": "media.transcript.references/v1",
+                  "associations": [dict(row) for row in associations]}
+    bundle["parent"]["config"]["bundle"] = {"transcriptReferences": copy.deepcopy(references)}
+    bundle["base_parent_payload"]["config"]["bundle"] = {"transcriptReferences": copy.deepcopy(references)}
+    bundle["parent"]["registry"] = {"assets": {
+        "asset-arc2-a": {**_ARC6_ASSET, "source": _ARC6_SOURCE_PATH},
+        "asset-arc2-b": {},
+        "asset-arc2-c": {},
+    }}
+    bundle["parent"]["extension_fields"] = {_ARC6_NS: copy.deepcopy(_ARC6_OPAQUE)}
+    bundle["extensions"] = {_ARC6_NS: copy.deepcopy(_ARC6_OPAQUE)}
+    return bundle
+
+
+class _Arc6Transport:
+    """Source-realm fake: four matching transcripts, one verified media object."""
+
+    def __init__(self):
+        self.streamed = []
+
+        def request(_method, path, *, expected, response_reader):
+            self.streamed.append(path)
+            response_reader(io.BytesIO(_ARC6_BYTES))
+
+        self._generated = SimpleNamespace(_request=request)
+
+    def list_timelines(self, _project, *, cursor=None, limit=50):
+        return ([{"timeline_id": "main", "name": "ARC2 film"}], None)
+
+    def list_documents(self, _project, *, cursor=None, limit=50, kind=None):
+        return ([{"document_id": document_id, "kind": "media.transcript", "content": {
+            "media_id": _ARC6_M, "schema": "media.transcript/v1", "source_id": source_id, "text": text}}
+            for source_id, (document_id, _dest, text, _digest) in _ARC6_DOCS.items()], None)
+
+    def list_project_objects(self, _project, *, cursor=None, limit=100):
+        return ([], None)
+
+    def get_project_object_location(self, _project, object_id):
+        assert object_id == _ARC6_M
+        return {"verified": True, "object_id": _ARC6_M, "digest": _ARC6_HEX,
+                "size": len(_ARC6_BYTES), "media_type": "application/octet-stream",
+                "filename": "media-a.bin"}
+
+
+def _arc6_export(tmp_path, bundle, selection, name="selected.astrid"):
+    transport = _Arc6Transport()
+
+    class Timelines:
+        def open_bundle(self, _project, _timeline):
+            return SimpleNamespace(ok=True, data={
+                "bundle": copy.deepcopy(bundle), "project_id": _ARC6_SRC, "timeline_id": "main"})
+
+    client = SimpleNamespace(
+        projects=SimpleNamespace(show=lambda _ref: SimpleNamespace(ok=True, data={"project_id": _ARC6_SRC})),
+        timelines=Timelines(), _transport=transport,
+    )
+    plan = export_plan(client, _ARC6_SRC, "main", selection=selection)
+    path = tmp_path / name
+    export_timeline(client, _ARC6_SRC, "main", path, selection=plan)
+    return path, plan, transport
+
+
+def _arc6_target():
+    uploads = []
+    commits = []
+
+    class Media:
+        def import_stream(self, **kwargs):
+            raw = bytearray()
+            while True:
+                chunk = kwargs["stream"].read(5)
+                if not chunk:
+                    break
+                raw.extend(chunk)
+            uploads.append((kwargs, bytes(raw)))
+            return SimpleNamespace(ok=True, data={"object_id": kwargs["expected_digest"]})
+
+    class Timelines:
+        def import_timeline(self, project_id, body, *, idempotency_key):
+            commits.append((project_id, body, idempotency_key))
+            return SimpleNamespace(ok=True, data={"timeline_id": body["timeline_id"], "name": body["name"]})
+
+    client = SimpleNamespace(
+        projects=SimpleNamespace(show=lambda ref: SimpleNamespace(ok=True, data={"project_id": ref})),
+        timelines=Timelines(), media=Media(),
+        _transport=SimpleNamespace(list_project_objects=lambda *_args, **_kwargs: ([], None)),
+    )
+    return client, uploads, commits
+
+
+def _arc6_rewrite(path, out, *, manifest=None, replacements=None, additions=None):
+    with zipfile.ZipFile(path) as archive:
+        bodies = {entry: archive.read(entry) for entry in archive.namelist()}
+    if manifest is not None:
+        decoded = json.loads(bodies["manifest.json"])
+        manifest(decoded)
+        bodies["manifest.json"] = json.dumps(
+            decoded, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if replacements:
+        bodies.update(replacements)
+    if additions:
+        bodies.update(additions)
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_STORED) as archive:
+        for entry, body in bodies.items():
+            archive.writestr(entry, body)
+    return out
+
+
+def test_arc6_reopens_selected_archive_exact_bytes_remaps_and_declared_copy(tmp_path):
+    bundle = _arc6_bundle()
+    saved = copy.deepcopy(bundle)
+    selection = {"mode": "referenced", "extra": [_ARC6_DOCS["arc2-extra"][0]]}
+    path, plan, transport = _arc6_export(tmp_path, bundle, selection)
+
+    # The reviewed selection: referenced plus the one explicit pick travel;
+    # the draft and production controls are declared exclusions.
+    assert plan["selection"]["referenced"] == [_ARC6_REF_SRC]
+    assert plan["selection"]["extra"] == [_ARC6_DOCS["arc2-extra"][0]]
+    assert plan["selection"]["excluded"] == [
+        "transcript:76c6447090aa9cecdb4393d8243e36e2400e31e4335bcc9a2251c121b575b8ae",
+        "transcript:875672314d388e2c2ca7e6da598a92648977e8dcee6283957a86df7d4245abf1",
+    ]
+    assert plan["manifest"]["media"] == [{
+        "sha256": _ARC6_HEX, "size": len(_ARC6_BYTES),
+        "media_type": "application/octet-stream", "original_name": "media-a.bin"}]
+    assert plan["manifest"]["transcripts"] == [_arc6_entry("arc2-extra"), _arc6_entry("arc2-ref")]
+    assert plan["manifest"]["elements"] == _ARC6_ELEMENTS
+    # Only the declared managed copy was streamed from the source realm.
+    assert transport.streamed == ["/v1/objects/sha256%3A" + _ARC6_HEX]
+    assert bundle == saved
+
+    with zipfile.ZipFile(path) as archive:
+        bodies = {entry: archive.read(entry) for entry in archive.namelist()}
+    assert set(bodies) == {"manifest.json", "timeline.json", _ARC6_MA,
+                           _arc6_entry("arc2-ref"), _arc6_entry("arc2-extra")}
+    assert bodies[_ARC6_MA] == _ARC6_BYTES
+    assert hashlib.sha256(bodies[_ARC6_MA]).hexdigest() == _ARC6_HEX
+    for source_id in ("arc2-ref", "arc2-extra"):
+        _src_id, _dst_id, text, digest = _ARC6_DOCS[source_id]
+        body = bodies[_arc6_entry(source_id)]
+        assert hashlib.sha256(body).hexdigest() == digest
+        assert json.loads(body) == {
+            "media_id": _ARC6_M, "schema": "media.transcript/v1",
+            "source_id": source_id, "text": text}
+    manifest = json.loads(bodies["manifest.json"])
+    assert manifest["media"] == plan["manifest"]["media"]
+    assert manifest["transcripts"] == plan["manifest"]["transcripts"]
+    assert manifest["elements"] == _ARC6_ELEMENTS
+    assert not any(_ARC6_SOURCE_PATH.encode() in body for body in bodies.values())
+
+    timeline = json.loads(bodies["timeline.json"])
+    # P2 declared cleanup: the locator is gone, everything else of the asset stays.
+    assert timeline["parent"]["registry"]["assets"] == {
+        "asset-arc2-a": _ARC6_ASSET, "asset-arc2-b": {}, "asset-arc2-c": {}}
+    assert timeline["extensions"] == {_ARC6_NS: _ARC6_OPAQUE}
+    assert timeline["parent"]["extension_fields"] == {_ARC6_NS: _ARC6_OPAQUE}
+    assert timeline["parent"]["config"]["bundle"]["transcriptReferences"]["associations"] == [_ARC6_ASSOC]
+    assert timeline["shots"]["A"]["payload"]["notes"] == _ARC6_NOTES
+    assert timeline["shots"]["A"]["internal_timeline"]["registry"]["assets"] == {"asset-arc2-a": _ARC6_ASSET}
+
+    client, uploads, commits = _arc6_target()
+    receipt = timeline_import.import_timeline(client, path, _ARC6_DST)
+
+    assert len(uploads) == 1
+    upload_kwargs, raw = uploads[0]
+    assert raw == _ARC6_BYTES
+    assert upload_kwargs["project"] == _ARC6_DST
+    assert upload_kwargs["expected_digest"] == _ARC6_M
+    assert upload_kwargs["filename"] == "media-a.bin"
+    assert upload_kwargs["media_type"] == "application/octet-stream"
+    assert upload_kwargs["size"] == len(_ARC6_BYTES)
+    assert receipt["media"] == {"count": 1, "bytes": len(_ARC6_BYTES),
+                                 "uploaded": 1, "uploaded_bytes": len(_ARC6_BYTES)}
+    assert receipt["missing_effects"] == _ARC6_ELEMENTS
+    assert receipt["different_effects"] == []
+
+    assert len(commits) == 1
+    project_id, body, _key = commits[0]
+    assert project_id == _ARC6_DST
+    # Only the carried transcripts arrive, each under its destination id;
+    # the declared exclusions create no destination documents.
+    assert body["transcripts"] == [
+        {"document_id": _ARC6_DOCS["arc2-extra"][1], "kind": "media.transcript", "content": {
+            "media_id": _ARC6_M, "schema": "media.transcript/v1", "source_id": "arc2-extra",
+            "text": _ARC6_DOCS["arc2-extra"][2]}},
+        {"document_id": _ARC6_REF_DST, "kind": "media.transcript", "content": {
+            "media_id": _ARC6_M, "schema": "media.transcript/v1", "source_id": "arc2-ref",
+            "text": _ARC6_DOCS["arc2-ref"][2]}},
+    ]
+    assert body["differences"] == {"missing_effects": _ARC6_ELEMENTS, "different_effects": []}
+
+    publication = body["publication"]
+    parent = publication["parent_composition"]
+    # P1: only the declared association remaps; assetId never changes.
+    assert parent["config"]["bundle"]["transcriptReferences"] == {
+        "schema": "media.transcript.references/v1",
+        "associations": [{"assetId": "asset-arc2-a", "documentId": _ARC6_REF_DST}]}
+    # P1/P2/P3 opaque twins and the prose control survive import verbatim.
+    assert parent["extension_fields"] == {_ARC6_NS: _ARC6_OPAQUE}
+    shot = publication["shot_revisions"][0]["payload"]
+    assert shot["notes"] == _ARC6_NOTES
+    assert shot["opaque"] == {"transcriptReferences": {"associations": [{"documentId": "transcript:opaque-only"}]}}
+    # P4: the declared copy keeps its digest and entry; the publication
+    # closure is exactly that one media object.
+    assert parent["registry"]["assets"] == {
+        "asset-arc2-a": _ARC6_ASSET, "asset-arc2-b": {}, "asset-arc2-c": {}}
+    assert publication["dependency_manifest"]["media"] == [
+        {"media_id": _ARC6_M, "content_digest": _ARC6_M}]
+    internal = publication["internal_timeline_revisions"][0]["payload"]
+    assert internal["registry"]["assets"] == {"asset-arc2-a": _ARC6_ASSET}
+    assert internal["clips"][0]["asset"] == "asset-arc2-a"
+    assert internal["clips"][0]["transition"] == {
+        "id": "effect-arc2-real", "kind": "transition", "packId": "arc2.synthetic-pack"}
+
+
+def test_arc6_zero_association_reopens_with_every_transcript_excluded(tmp_path):
+    path, plan, _transport = _arc6_export(
+        tmp_path, _arc6_bundle(associations=()), {"mode": "referenced"}, name="zero.astrid")
+    assert plan["selection"]["referenced"] == []
+    assert plan["selection"]["excluded"] == [
+        "transcript:325105e1c344341da38625f2ea484d45530b280919a3421b8a8f860b27cfa955",
+        "transcript:76c6447090aa9cecdb4393d8243e36e2400e31e4335bcc9a2251c121b575b8ae",
+        _ARC6_REF_SRC,
+        "transcript:875672314d388e2c2ca7e6da598a92648977e8dcee6283957a86df7d4245abf1",
+    ]
+    with zipfile.ZipFile(path) as archive:
+        assert set(archive.namelist()) == {"manifest.json", "timeline.json", _ARC6_MA}
+        assert json.loads(archive.read("manifest.json"))["transcripts"] == []
+
+    client, uploads, commits = _arc6_target()
+    timeline_import.import_timeline(client, path, _ARC6_DST)
+    assert [raw for _kwargs, raw in uploads] == [_ARC6_BYTES]
+    body = commits[0][1]
+    assert body["transcripts"] == []
+    parent = body["publication"]["parent_composition"]
+    assert parent["config"]["bundle"]["transcriptReferences"]["associations"] == []
+    # The opaque association lookalike selects nothing and is not remapped.
+    assert parent["extension_fields"] == {_ARC6_NS: _ARC6_OPAQUE}
+    assert parent["registry"]["assets"]["asset-arc2-a"] == _ARC6_ASSET
+
+
+def test_arc6_rejects_same_size_media_substitution_before_upload(tmp_path):
+    # R2: length equality never passes for digest equality.
+    assert len(_ARC6_SUBSTITUTED) == len(_ARC6_BYTES)
+    assert hashlib.sha256(_ARC6_SUBSTITUTED).hexdigest() == _ARC6_SUBSTITUTED_DIGEST
+    selection = {"mode": "referenced", "extra": [_ARC6_DOCS["arc2-extra"][0]]}
+    path, _plan, _transport = _arc6_export(tmp_path, _arc6_bundle(), selection)
+    tampered = _arc6_rewrite(path, tmp_path / "substituted.astrid",
+                              replacements={_ARC6_MA: _ARC6_SUBSTITUTED})
+
+    client, uploads, commits = _arc6_target()
+    with pytest.raises(ValueError, match="failed size or SHA-256 validation"):
+        timeline_import.import_timeline(client, tampered, _ARC6_DST)
+    assert uploads == []
+    assert commits == []
+
+
+def test_arc6_rejects_strict_pin_tampering_before_upload(tmp_path):
+    selection = {"mode": "referenced", "extra": [_ARC6_DOCS["arc2-extra"][0]]}
+    path, _plan, _transport = _arc6_export(tmp_path, _arc6_bundle(), selection)
+
+    def pin(row_manifest):
+        for row in row_manifest["elements"]:
+            if row["id"] == "effect-arc2-real":
+                row["pinned"] = True
+                row["revision"] = "sha256:" + "0" * 64
+
+    pinned = _arc6_rewrite(path, tmp_path / "pinned.astrid", manifest=pin)
+    client, uploads, commits = _arc6_target()
+    with pytest.raises(Exception, match="pins effect-arc2-real at a revision this Astrid installation cannot provide"):
+        timeline_import.import_timeline(client, pinned, _ARC6_DST)
+    assert uploads == []
+    assert commits == []
+
+    hidden = _arc6_rewrite(path, tmp_path / "hidden-pin.astrid",
+                            manifest=lambda row_manifest: row_manifest.update(elements=[]))
+    client, uploads, commits = _arc6_target()
+    with pytest.raises(Exception, match="inventory does not match timeline.json; refusing a potentially hidden or stale pin"):
+        timeline_import.import_timeline(client, hidden, _ARC6_DST)
+    assert uploads == []
+    assert commits == []
+
+
+def test_arc6_rejects_undeclared_media_before_upload(tmp_path):
+    assert hashlib.sha256(_ARC6_EXTRA_BYTES).hexdigest() == _ARC6_EXTRA_HEX
+    assert hashlib.sha256(_ARC6_B_BYTES).hexdigest() == _ARC6_B_HEX
+    selection = {"mode": "referenced", "extra": [_ARC6_DOCS["arc2-extra"][0]]}
+    path, _plan, _transport = _arc6_export(tmp_path, _arc6_bundle(), selection)
+
+    # An entry the manifest never declared refuses at archive validation.
+    extra_entry = _arc6_rewrite(path, tmp_path / "extra-entry.astrid",
+                                 additions={"media/" + _ARC6_EXTRA_HEX: _ARC6_EXTRA_BYTES})
+    client, uploads, commits = _arc6_target()
+    with pytest.raises(ValueError, match="entries do not match its manifest") as raised:
+        timeline_import.import_timeline(client, extra_entry, _ARC6_DST)
+    assert "media/" + _ARC6_EXTRA_HEX in str(raised.value)
+    assert uploads == []
+    assert commits == []
+
+    # A declared entry outside the prepared publication closure also refuses:
+    # excluded media may not ride along under a manifest row.
+    def declare_b(row_manifest):
+        row_manifest["media"].append({
+            "sha256": _ARC6_B_HEX, "size": len(_ARC6_B_BYTES),
+            "media_type": "application/octet-stream", "original_name": "media-b.bin"})
+
+    declared = _arc6_rewrite(path, tmp_path / "declared-b.astrid", manifest=declare_b,
+                              additions={"media/" + _ARC6_B_HEX: _ARC6_B_BYTES})
+    client, uploads, commits = _arc6_target()
+    with pytest.raises(ValueError, match="unreferenced " + _ARC6_B_HEX):
+        timeline_import.import_timeline(client, declared, _ARC6_DST)
+    assert uploads == []
+    assert commits == []
