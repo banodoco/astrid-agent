@@ -15,6 +15,15 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] in {"packs", "en
 
     raise SystemExit(_console_main(sys.argv[1:]))
 
+# `project-pack` (and `elements <subcommand>`) route to the element CLI the same way.
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] in {"project-pack", "elements"}:
+    from .core.element.cli import route_argv as _element_route
+
+    if _element_route(sys.argv[1:]) is not None:
+        from .console import main as _console_main
+
+        raise SystemExit(_console_main(sys.argv[1:]))
+
 # Capture the launch before importing the gateway, but keep the public module
 # callable identical to the gateway callable for embedded users.
 if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "generate":
