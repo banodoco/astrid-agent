@@ -1676,8 +1676,12 @@ def test_source_free_generation_conforms_the_picture_bounded_aac_tail(tmp_path, 
     generated = _vhs_aac_mux(tmp_path, "generated", frames, audio)
     generated_pcm, channels = _decode_exact_pcm(generated, generated=True)
     destination = tmp_path / "candidate.mkv"
-    _normalize_full_replacement(generated_video=generated, generated_audio=None,
+    normalized = _normalize_full_replacement(generated_video=generated, generated_audio=None,
                                 destination=destination, duration=delivered / 24)
+    if kept < delivered * 2000:
+        assert normalized["generated_mux_tail_silence"] == [kept, delivered * 2000]
+    else:
+        assert "generated_mux_tail_silence" not in normalized
     with wave.open(str(destination.with_suffix(".delivery.wav")), "rb") as reader:
         pcm = reader.readframes(reader.getnframes())
     assert channels == 2 and len(pcm) == delivered * 2000 * 4
@@ -1787,3 +1791,173 @@ def test_continuation_accepts_only_the_mux_sub_frame_cut_and_records_its_silence
     with pytest.raises(CompositionError, match="does not cover the compiled raw/context timeline"):
         compose_candidate(preparation=preparation, generated=short_mux, source=source,
                           out_dir=tmp_path / "refused-short-mux")
+
+
+def test_splice_exact_pcm_mux_floor_boundary():
+    """The splice gate pads only audio that reaches the mux cut, never below it."""
+    from astrid.packs.h3_av.shared.compose import CompositionError, _splice_exact_pcm
+
+    total, floor = 10000, 9000
+    source = b"\x01\x00" * total
+    generated = b"\x02\x00" * floor
+    assert _splice_exact_pcm(source, channels=1, total_samples=total, generated=generated,
+                             generated_spans=[(0, total)], generated_mux_floor=floor) == \
+        generated + b"\x00\x00" * (total - floor)
+    for short_by in (1, 2, 100, 1536):
+        with pytest.raises(CompositionError, match="generated audio does not cover its requested sample spans"):
+            _splice_exact_pcm(source, channels=1, total_samples=total,
+                              generated=generated[:(floor - short_by) * 2],
+                              generated_spans=[(0, total)], generated_mux_floor=floor)
+
+
+def _rate_aac_mux(tmp_path, name, pictures, audio_f32, *, rate, pad_audio=True, shortest=True):
+    """Mux raw RGB pictures with stereo AAC at ``rate`` like VHS_VideoCombine."""
+    video = tmp_path / f"{name}-pictures.mp4"
+    muxed = tmp_path / f"{name}.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pixel_format", "rgb24",
+                    "-video_size", "64x64", "-framerate", "24", "-i", "pipe:0", "-c:v", "libx264rgb",
+                    "-qp", "0", "-pix_fmt", "rgb24", str(video)], input=b"".join(pictures), check=True, capture_output=True)
+    command = ["ffmpeg", "-v", "error", "-n", "-i", str(video), "-ar", str(rate), "-ac", "2", "-f", "f32le",
+               "-i", "-", "-c:v", "copy", "-c:a", "aac", "-movflags", "use_metadata_tags"]
+    if pad_audio:
+        command += ["-af", f"apad=whole_dur={len(pictures) / 24 + 1}"]
+    if shortest:
+        command += ["-shortest"]
+    subprocess.run([*command, str(muxed)], input=audio_f32, check=True, capture_output=True)
+    return muxed
+
+
+def _exact_audio_preparation(total):
+    return {"request": {"version": 2, "media": [{"occurrence_id": "clip", "role": "timeline", "edit": [
+        {"stream": "audio", "action": "generate", "resolved": {"range": [0, total]}}]}]},
+        "mask_schedule": {"audio": {}}, "assets": []}
+
+
+@pytest.mark.ffmpeg
+def test_exact_audio_accepts_mux_cut_and_refuses_below_it(tmp_path):
+    """124-frame exact audio: at the mux cut the tail is recorded silence; below it, refusal."""
+    import struct
+
+    from astrid.packs.h3_av.shared.compose import (
+        CompositionError, _decode_exact_pcm, _exact_audio_for_request, _muxed_audio_tail_floor)
+
+    delivered, total, floor = 124, 124 * 2000, 247296
+    pictures = [bytes((index % 251, 7, 9)) * (64 * 64) for index in range(delivered)]
+    audio = b"".join(struct.pack("<ff", (index % 640) / 640 - 0.5, (index % 400) / 800 - 0.25)
+                     for index in range(207 * 800))
+    generated = _rate_aac_mux(tmp_path, "generated", pictures, audio, rate=32000)
+    generated_pcm, channels = _decode_exact_pcm(generated, generated=True)
+    assert channels == 2 and len(generated_pcm) == floor * 4
+    assert _muxed_audio_tail_floor(generated, total) == floor
+    _, pcm, _, spans = _exact_audio_for_request(
+        _exact_audio_preparation(total), source=generated, generated=generated,
+        destination=tmp_path / "accepted.wav", duration=total / 48000, source_offset=0)
+    assert pcm == generated_pcm + bytes((total - floor) * 4)
+    assert spans == [{"samples": [0, total], "source": "generated",
+                      "generated_mux_tail_silence": [floor, total]}]
+
+    for name, kept_frames in (("short1", 160), ("short2", 150)):
+        short = _rate_aac_mux(tmp_path, name, pictures, audio[:kept_frames * 1024 * 8],
+                              rate=32000, pad_audio=False, shortest=False)
+        assert len(_decode_exact_pcm(short, generated=True)[0]) == kept_frames * 1536 * 4
+        assert _muxed_audio_tail_floor(short, total) == floor
+        with pytest.raises(CompositionError, match="generated audio does not cover its requested sample spans"):
+            _exact_audio_for_request(_exact_audio_preparation(total), source=short, generated=short,
+                                     destination=tmp_path / f"{name}.wav", duration=total / 48000, source_offset=0)
+
+
+@pytest.mark.ffmpeg
+def test_mux_tail_floor_keeps_shortfall_under_one_48k_frame_at_low_rates(tmp_path):
+    """At 8 kHz one AAC frame is 6144 samples at 48 kHz, so a 6128-sample shortfall is refused."""
+    import struct
+
+    from astrid.packs.h3_av.shared.compose import (
+        CompositionError, _decode_exact_pcm, _exact_audio_for_request, _muxed_audio_tail_floor)
+
+    for name, frames, total, decoded, accepted in (
+            ("long", 43, 43 * 2000, 79872, False), ("exact", 40, 40 * 2000, 79872, True)):
+        pictures = [bytes((index % 251, 7, 9)) * (64 * 64) for index in range(frames)]
+        ticks = round(Fraction(frames * 40, 24))
+        audio = b"".join(struct.pack("<ff", (index % 320) / 640, -(index % 160) / 640)
+                         for index in range(ticks * 200))
+        generated = _rate_aac_mux(tmp_path, name, pictures, audio, rate=8000)
+        generated_pcm, channels = _decode_exact_pcm(generated, generated=True)
+        assert channels == 2 and len(generated_pcm) == decoded * 4
+        if accepted:
+            assert _muxed_audio_tail_floor(generated, total) == decoded
+            _, pcm, _, spans = _exact_audio_for_request(
+                _exact_audio_preparation(total), source=generated, generated=generated,
+                destination=tmp_path / f"{name}.wav", duration=total / 48000, source_offset=0)
+            assert pcm == generated_pcm + bytes((total - decoded) * 4)
+            assert spans == [{"samples": [0, total], "source": "generated",
+                              "generated_mux_tail_silence": [decoded, total]}]
+        else:
+            assert _muxed_audio_tail_floor(generated, total) is None
+            with pytest.raises(CompositionError, match="generated audio does not cover its requested sample spans"):
+                _exact_audio_for_request(_exact_audio_preparation(total), source=generated, generated=generated,
+                                         destination=tmp_path / f"{name}.wav", duration=total / 48000, source_offset=0)
+
+
+@pytest.mark.ffmpeg
+def test_continuation_refuses_generated_audio_below_mux_cut(tmp_path, monkeypatch):
+    """Audio one sample short of the mux cut reaches the continuation gate and is refused there."""
+    import astrid.packs.h3_av.shared.compose as compose_module
+    from astrid.packs.h3_av.shared.compose import (
+        CompositionError, _decode_exact_pcm, _muxed_audio_tail_floor, compose_candidate)
+
+    def av_stereo(path, *, frames, color, frequency):
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                        "-f", "lavfi", "-i", f"color=c={color}:s=1024x576:r=24",
+                        "-f", "lavfi", "-i", f"sine=frequency={frequency}:sample_rate=48000",
+                        "-frames:v", str(frames), "-t", str(frames / 24),
+                        "-c:v", "ffv1", "-c:a", "pcm_s16le", "-ac", "2", str(path)],
+                       check=True, capture_output=True)
+
+    total, kept, mux_cut = 48 * 2000, 42 * 2000, 95232
+    source = tmp_path / "source.mkv"
+    av_stereo(source, frames=42, color="blue", frequency=440)
+    request = normalize_request({"version": 2, "prompt": "Continue", "duration": 2,
+        "media": [{"asset": "source", "role": "timeline", "modality": "video", "at": {"frame": 0}, "range": [0, 1.75]}]})
+    preparation = prepare_request(request, asset_map={"source": str(source)})
+    manifest = compile_preparation(preparation, out_dir=tmp_path / "compiled")
+    assert manifest["continuation_timing"]["expected_graph_output_frames"] == 48
+    standin = tmp_path / "standin.mkv"
+    av_stereo(standin, frames=48, color="red", frequency=880)
+    pictures, generated = tmp_path / "generated-pictures.mp4", tmp_path / "generated.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(standin), "-map", "0:v:0",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(pictures)],
+                   check=True, capture_output=True)
+    audio_32k = subprocess.run(["ffmpeg", "-v", "error", "-i", str(standin), "-map", "0:a:0",
+                                "-ar", "32000", "-ac", "2", "-f", "f32le", "-"],
+                               check=True, capture_output=True).stdout
+    subprocess.run(["ffmpeg", "-v", "error", "-n", "-i", str(pictures), "-ar", "32000", "-ac", "2",
+                    "-f", "f32le", "-i", "-", "-c:v", "copy", "-c:a", "aac",
+                    "-movflags", "use_metadata_tags", "-af", f"apad=whole_dur={48 / 24 + 1}", "-shortest", str(generated)],
+                   input=audio_32k, check=True, capture_output=True)
+    generated_pcm, channels = _decode_exact_pcm(generated, generated=True)
+    assert channels == 2 and len(generated_pcm) == mux_cut * 4
+    assert _muxed_audio_tail_floor(generated, total) == mux_cut
+
+    composition = compose_candidate(preparation=preparation, generated=generated, source=source,
+                                    out_dir=tmp_path / "composed")
+    assert composition["composition"]["exact_audio"]["delivered_spans"] == [
+        {"samples": [0, kept], "source": "source"},
+        {"samples": [kept, total], "source": "generated", "generated_mux_tail_silence": [mux_cut, total]},
+    ]
+
+    generated_resolved = generated.resolve()
+    real_decode = compose_module._decode_exact_pcm
+    deficit = [0]
+
+    def truncated_decode(path, **kwargs):
+        pcm, decoded_channels = real_decode(path, **kwargs)
+        if deficit[0] and Path(path).resolve() == generated_resolved:
+            return pcm[:(mux_cut - deficit[0]) * decoded_channels * 2], decoded_channels
+        return pcm, decoded_channels
+
+    monkeypatch.setattr(compose_module, "_decode_exact_pcm", truncated_decode)
+    for short_by in (1, 2, 100, 1536):
+        deficit[0] = short_by
+        with pytest.raises(CompositionError, match="prefix continuation generated audio is short; no PCM padding is allowed"):
+            compose_candidate(preparation=preparation, generated=generated, source=source,
+                              out_dir=tmp_path / f"refused-{short_by}")

@@ -1292,6 +1292,7 @@ def _normalize_full_replacement(
     total = round(duration * 48000)
     mux_floor = (_muxed_audio_tail_floor(generated_audio or generated_video, total)
                  if len(pcm) < total * channels * 2 else None)
+    available = len(pcm) // (channels * 2)
     pcm = _splice_exact_pcm(b"", channels=channels, total_samples=total,
                             generated=pcm, generated_spans=[(0, total)], generated_mux_floor=mux_floor)
     audio = destination.with_suffix(".delivery.wav")
@@ -1319,12 +1320,15 @@ def _normalize_full_replacement(
     except (OSError, subprocess.SubprocessError) as exc:
         detail = getattr(exc, "stderr", "") or str(exc)
         raise CompositionError(f"full-replacement AV normalization failed: {detail[-500:]}") from exc
-    return {
+    result: dict[str, Any] = {
         "method": "h3-full-replacement-trim-v1",
         "requested_duration": duration,
         "fps": float(rate),
         "requested_frames": requested_frames,
     }
+    if mux_floor is not None and mux_floor <= available < total:
+        result["generated_mux_tail_silence"] = [available, total]
+    return result
 
 
 
@@ -1390,9 +1394,12 @@ def _muxed_audio_tail_floor(path: Path, needed: int) -> int | None:
     before the last picture, so the decoded file can stop up to one codec frame
     (< 1536 samples at 48 kHz) before the video end, e.g. 247296 of 248000
     samples for 124 frames. Those samples were never deliverable from this
-    file. Returns the exact cut, or ``None`` when ``path`` is not such a mux or
-    ``needed`` extends past its pictures; a tail short of the cut is a real
-    truncation and stays refused.
+    file. Returns the exact cut, or ``None`` when ``path`` is not such a mux,
+    ``needed`` extends past its pictures, or the shortfall from ``needed`` to
+    the cut would be 1536 or more samples at 48 kHz (possible at low sample
+    rates, where one codec frame spans more than 1536 samples at 48 kHz), so
+    only a shortfall under one 48 kHz codec frame is ever accepted; a tail
+    short of the cut is a real truncation and stays refused.
     """
     probe = _probe(path)
     audio, video = _streams(probe, "audio"), _streams(probe, "video")
@@ -1411,7 +1418,10 @@ def _muxed_audio_tail_floor(path: Path, needed: int) -> int | None:
     if needed > picture_end * 48000:
         return None
     whole_frames = math.floor(picture_end * rate / frame)
-    return math.floor(Fraction(whole_frames * frame * 48000, rate))
+    cut = math.floor(Fraction(whole_frames * frame * 48000, rate))
+    if needed - cut >= 1536:
+        return None
+    return cut
 
 
 def _splice_exact_pcm(source: bytes, *, channels: int, total_samples: int,
@@ -2254,9 +2264,11 @@ def compose_candidate(
         if _is_source_free_generation(preparation):
             plan = generated_coverage["timing"]
             candidate = destination / "candidate.mkv"
-            _normalize_full_replacement(generated_video=generated_video, generated_audio=generated_audio,
+            normalized = _normalize_full_replacement(generated_video=generated_video, generated_audio=generated_audio,
                                         destination=candidate, duration=plan["duration"])
             composition_method = {"method": "h3-generation-tail-trim-v1", **plan}
+            if "generated_mux_tail_silence" in normalized:
+                composition_method["generated_mux_tail_silence"] = normalized["generated_mux_tail_silence"]
         elif source_path is not None and protected and not trim_occurrence_baseline and not any(
             schedule[domain]["generated_intervals"] for domain in ("video", "audio")
         ):

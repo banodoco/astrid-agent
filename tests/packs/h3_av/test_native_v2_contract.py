@@ -2805,3 +2805,43 @@ def test_bridge_accepts_the_picture_bounded_aac_tail_of_the_generated_mux(tmp_pa
     stride = 2000 * 4
     assert len(pcm) == total * stride
     assert pcm == pcm_a[:left * stride] + generated_pcm[left * stride:(left + gap) * stride] + pcm_b[:(total - left - gap) * stride]
+
+
+@pytest.mark.ffmpeg
+def test_bridge_refuses_generated_audio_below_mux_cut(tmp_path, monkeypatch):
+    """Audio one sample short of the bridge mux cut is refused at the bridge gate."""
+    import astrid.packs.h3_av.shared.compose as compose_module
+    from tests.packs.h3_av.test_handle_build_compose import _bridge_media_fixture
+    from astrid.packs.h3_av.shared.compose import (
+        CompositionError, _decode_exact_pcm, _muxed_audio_tail_floor, _validate_bridge_generated_coverage)
+
+    prepared, _, _, _, _ = _bridge_prepared_fixture(tmp_path)  # 39 + 63 + 39 = 141 frames
+    total = 141
+    lossless = tmp_path / "standin.mkv"
+    _bridge_media_fixture(lossless, total, 101)
+    generated = tmp_path / "generated.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", "64x32",
+                    "-framerate", "24", "-i", str(lossless.with_suffix(".rgb")), "-i", str(lossless.with_suffix(".wav")),
+                    "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264rgb", "-qp", "0", "-pix_fmt", "rgb24",
+                    "-c:a", "aac", "-ar", "32000", "-af", f"apad=whole_dur={total / 24 + 1}", "-shortest", str(generated)],
+                   check=True, capture_output=True, timeout=30)
+    generated_pcm, channels = _decode_exact_pcm(generated, generated=True)
+    floor = _muxed_audio_tail_floor(generated, total * 2000)
+    assert channels == 2 and floor == 281088 and len(generated_pcm) == floor * 4
+    _validate_bridge_generated_coverage(prepared, generated, None)
+
+    generated_resolved = generated.resolve()
+    real_decode = compose_module._decode_exact_pcm
+    deficit = [0]
+
+    def truncated_decode(path, **kwargs):
+        pcm, decoded_channels = real_decode(path, **kwargs)
+        if deficit[0] and Path(path).resolve() == generated_resolved:
+            return pcm[:(floor - deficit[0]) * decoded_channels * 2], decoded_channels
+        return pcm, decoded_channels
+
+    monkeypatch.setattr(compose_module, "_decode_exact_pcm", truncated_decode)
+    for short_by in (1, 2, 100, 1536):
+        deficit[0] = short_by
+        with pytest.raises(CompositionError, match="bridge generated audio is short; no PCM padding is allowed"):
+            _validate_bridge_generated_coverage(prepared, generated, None)
