@@ -367,6 +367,39 @@ def _validate_linux_zombies(process, snapshot, custody, *, observed_members=(), 
             raise CleanupUncertainError("unverified zombie child or private group member")
 
 
+def _linux_leaderless_members_proven(snapshot, pgid: int, leader_birth: str, members) -> bool:
+    """Whether the journalled group's members may be walked without its leader.
+
+    A reaped leader leaves no incarnation to re-verify, so each member must
+    show from its own row that it belongs to the leader's session and group:
+    no row of any kind holds the group's pid (a zombie of the exact journalled
+    birth is the leader itself); the census is in the journal's boot and PID
+    namespace; and every member is a live row of this user with session ==
+    group == the journalled pid, started no earlier than the leader. The
+    kernel cannot give the pid to a new process while any session or group
+    member holds it, so a different group with this id needs the whole session
+    to have emptied, the pid to be reallocated, and the new holder to have
+    started this session and then exited. That sequence is not excludable
+    from one census; the walk refuses if the pid reappears before any signal.
+    """
+    from .process_group import linux_birth_scope
+
+    scope, observed = linux_birth_scope(leader_birth), getattr(snapshot, "topology_scope", None)
+    witness = getattr(snapshot, "exited", {}).get(pgid)
+    if (scope is None or pgid in snapshot or witness not in (None, leader_birth)
+            or not isinstance(observed, Mapping)
+            or (observed.get("boot_id"), str(observed.get("pidns_inode"))) != scope[1:]
+            or any(pgid in getattr(snapshot, name, {}) for name in ("unknown", "outside_scope",
+                                                                    "identity_unavailable"))):
+        return False
+    for row in members.values():
+        member = linux_birth_scope(row.birth)
+        if (member is None or member[1:] != scope[1:] or int(member[0]) < int(scope[0])
+                or row.pgid != pgid or row.session != pgid or row.uid != os.geteuid()):
+            return False
+    return True
+
+
 def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str) -> None:
     from .process_group import _census_complete, _process_snapshot, linux_birth_scope, scoped_linux_identity
 
@@ -380,9 +413,12 @@ def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str) -> N
     members = {pid: row for pid, row in snapshot.items() if row.pgid == pgid}
     if not members:
         return
+    leaderless = _linux_leaderless_members_proven(snapshot, pgid, leader_birth, members)
 
     def verify_leader():
         leader = scoped_linux_identity(pgid)
+        if leader is None and leaderless:
+            return None  # Still no incarnation at the group's pid: nothing was reused.
         if leader is None or leader["birth_id"] != leader_birth or leader["process_group"] != pgid:
             raise OSError("process group leader is absent or changed")
         return leader
@@ -394,7 +430,7 @@ def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str) -> N
         verify_leader()
         identity = scoped_linux_identity(pid)
         if (identity is None or identity["birth_id"] != row.birth or identity["process_group"] != pgid
-                or identity["uid"] != row.uid):
+                or identity["uid"] != row.uid or (leaderless and identity.get("session_id") != pgid)):
             raise OSError("process group member changed")
         verify_leader()
         platform.signal_process(identity, signum)

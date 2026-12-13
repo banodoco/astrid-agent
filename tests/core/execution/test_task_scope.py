@@ -567,3 +567,73 @@ def test_final_group_absence_census_is_resampled(monkeypatch):
     with pytest.raises(pg.CleanupUncertainError, match="owned group absence census unavailable"):
         pg._verify_tree_absent(process)
     assert len(taken) == 1 + pg._CENSUS_RESAMPLES
+
+
+def _leaderless(monkeypatch, members, *, leader_now=None, extra=None):
+    from astrid.core.execution import platform_helpers
+
+    census = _census(live=[SIBLING, *members])
+    for key, value in (extra or {}).items():
+        setattr(census, key, value) if not isinstance(value, dict) else getattr(census, key).update(value)
+    monkeypatch.setattr(platform_helpers, "sys", SimpleNamespace(**{**vars(sys), "platform": "linux"}))
+    monkeypatch.setattr(platform_helpers.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(pg, "_process_snapshot", lambda: census)
+
+    def identity(pid):
+        if pid == TARGET:
+            return leader_now
+        row = census.get(pid)
+        return row and {"pid": pid, "birth_id": row.birth, "process_group": row.pgid,
+                        "session_id": row.session, "uid": row.uid}
+
+    monkeypatch.setattr(pg, "scoped_linux_identity", identity)
+    sent = []
+    monkeypatch.setattr(platform_helpers.platform, "signal_process", lambda ident, sig: sent.append(ident["pid"]))
+    return platform_helpers, census, sent
+
+
+def test_reaped_leader_group_members_are_signalled_only_with_proven_membership(linux, monkeypatch):
+    member = (930, 1, TARGET, TARGET, 1001)  # the leader's session and group, reparented to init
+    helpers, _census_, sent = _leaderless(monkeypatch, [member])
+    helpers._signal_linux_observed_group(TARGET, signal.SIGKILL, _birth(1000))
+    assert sent == [930]
+    zombie = _leaderless(monkeypatch, [member], extra={"exited": {TARGET: _birth(1000)}})
+    zombie[0]._signal_linux_observed_group(TARGET, signal.SIGKILL, _birth(1000))
+    assert zombie[2] == [930]  # the exact journalled leader as a zombie is the leader itself
+
+
+@pytest.mark.parametrize("breakage", [
+    "other-session", "older-than-leader", "other-user", "other-pidns-member",
+    "other-zombie-at-pid", "classified-row-at-pid", "census-other-boot", "pid-reappears",
+    "replaced-leader-then-gone", "session-changed-before-signal",
+])
+def test_reaped_leader_group_walk_refuses_unproven_membership(linux, monkeypatch, breakage):
+    member, extra, leader_now = (930, 1, TARGET, TARGET, 1001), None, None
+    if breakage == "other-session":
+        member = (930, 1, TARGET, 77, 1001)
+    elif breakage == "older-than-leader":
+        member = (930, 1, TARGET, TARGET, 999)
+    elif breakage == "other-zombie-at-pid":
+        extra = {"exited": {TARGET: _birth(1500)}}
+    elif breakage == "classified-row-at-pid":
+        extra = {"identity_unavailable": {TARGET: "Linux effective UID observation unavailable"}}
+    elif breakage == "census-other-boot":
+        extra = {"topology_scope": {"boot_id": "another-boot", "pidns_inode": PIDNS}}
+    elif breakage == "pid-reappears":
+        leader_now = {"pid": TARGET, "birth_id": _birth(5000), "process_group": TARGET, "uid": 1000}
+    helpers, census, sent = _leaderless(monkeypatch, [member], leader_now=leader_now, extra=extra)
+    if breakage == "other-user":
+        census[930] = pg._ProcessInfo(930, 1, TARGET, _birth(1001), uid=0, session=TARGET)
+    elif breakage == "other-pidns-member":
+        census[930] = pg._ProcessInfo(930, 1, TARGET, _birth(1001, PIDNS + 1), uid=1000, session=TARGET)
+    elif breakage == "replaced-leader-then-gone":  # a live replacement in the census, gone by signal time
+        census[TARGET] = pg._ProcessInfo(TARGET, 1, TARGET, _birth(5000), uid=1000, session=TARGET)
+    elif breakage == "session-changed-before-signal":
+        signalled = pg.scoped_linux_identity
+        monkeypatch.setattr(pg, "scoped_linux_identity",
+                            lambda pid: signalled(pid) and {**signalled(pid), "session_id": 77})
+    with pytest.raises(OSError, match="census incomplete|leader is absent or changed|member changed"):
+        helpers._signal_linux_observed_group(TARGET, signal.SIGKILL, _birth(1000))
+    assert sent == []
+    if breakage == "classified-row-at-pid":  # refused by the helper itself, not only by the census gate
+        assert not helpers._linux_leaderless_members_proven(census, TARGET, _birth(1000), {930: census[930]})
