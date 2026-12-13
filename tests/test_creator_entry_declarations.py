@@ -41,6 +41,10 @@ def test_pack_intent_projection_keeps_creator_selection_clear() -> None:
         assert contract["intent"] in projected["purpose"]
         assert projected["required_context"] == ["docs/SKILL.md"]
 
+    # D10: fal.fal_foley/fal.h3_video moved to poms_packs
+    # (config/astrid-beta-capabilities.json, "Moved to poms_packs").
+    assert build_agent_index(pack_id="fal") is None
+
 
 def test_only_declared_generation_actions_carry_generation_publication() -> None:
     declared = {
