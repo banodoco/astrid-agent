@@ -1260,7 +1260,9 @@ def _prepare_clip_render_inputs(
     project_root: str | Path | None = None,
     _frozen: tuple[Mapping[str, Any], Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    from astrid.packs.rendering.actions.render.managed_timeline import resolve_managed_render_snapshot
+    from astrid.packs.rendering.actions.render.managed_timeline import (
+        resolve_managed_render_snapshot,
+    )
     from astrid.packs.rendering.actions.render.task_adapter import RenderExportRefused, select_clip
 
     if client is None:
@@ -1360,8 +1362,8 @@ def _verified_clip_outputs(client: Any, task: Mapping[str, Any], ports: set[str]
 def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: str,
                      render_identity: str) -> dict[str, Any] | None:
     """Select the newest admitted usable copy; a late completion cannot replace it."""
-    from astrid.sdk.pagination import paged_rows
     from astrid.packs.rendering.actions.render.task_adapter import CLIP_COPY_CAPABILITY
+    from astrid.sdk.pagination import paged_rows
 
     rows = paged_rows(client.tasks.list, project, limit=50)
     if rows is None:
@@ -1397,8 +1399,11 @@ def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: st
 
 def _clip_copy_result(client: Any, project: str, copy: Mapping[str, Any], *, reused: bool,
                       materialize: bool = True) -> InvocationResult:
+    from astrid.packs.rendering.actions.render.task_adapter import (
+        CLIP_COPY_CAPABILITY,
+        CLIP_OUTPUTS,
+    )
     from astrid.sdk.media_handles import _view_root, save_media
-    from astrid.packs.rendering.actions.render.task_adapter import CLIP_COPY_CAPABILITY, CLIP_OUTPUTS
 
     task = copy["task"]
     outputs = {"current": copy["current"], "render_identity": copy["render_identity"], "reused": reused}
@@ -1429,7 +1434,10 @@ def _invoke_clip_render(client: Any, *, inputs: Mapping[str, Any], project: str 
                         _frozen: tuple[Mapping[str, Any], Mapping[str, Any]] | None = None,
                         _invoke: Any = None, _materialize: bool = True,
                         _check_wait: bool = True, _lookup_only: bool = False) -> InvocationResult:
-    from astrid.packs.rendering.actions.render.task_adapter import CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY
+    from astrid.packs.rendering.actions.render.task_adapter import (
+        CLIP_CHECK_CAPABILITY,
+        CLIP_COPY_CAPABILITY,
+    )
 
     frozen, authority = _prepare_clip_render_inputs(
         inputs, project=project, client=client, project_root=project_root, _frozen=_frozen,

@@ -25,10 +25,9 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, cast
 
 from astrid.core.env_vars import ASTRID_REMOTION_PROJECT_DIR
-from astrid.core.rendering.routing import choose_renderer, remotion_routing_reasons
-from astrid.pack_api import load_default_registry
 from astrid.core.execution.executor.runner import ExecutorRunRequest, run_executor
-from astrid.pack_api import require_runtime_materialized_file
+from astrid.core.rendering.routing import choose_renderer, remotion_routing_reasons
+from astrid.pack_api import load_default_registry, require_runtime_materialized_file
 
 _LOG = logging.getLogger(__name__)
 
@@ -648,7 +647,8 @@ def _isolated_clip(config: Mapping[str, Any], clip: Mapping[str, Any]):
     """Give the pack a source-frame clock; cut the timeline interval afterwards."""
     import copy
     import math
-    from astrid.core.timeline.duration import clip_start_frame, clip_end_frame
+
+    from astrid.core.timeline.duration import clip_end_frame, clip_start_frame
     from astrid.packs.rendering.rendering.renderers.ffmpeg.support import _canvas
 
     width, height, fps = _canvas(config)
@@ -693,6 +693,7 @@ def _clip_identity(binding: Mapping[str, Any], clip_id: str, prepared: Any) -> s
 
 def _clip_ffmpeg(prepared: Any, workspace: Path, *args: str) -> None:
     import subprocess
+
     from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
 
     code, _, stderr = python_adapter._communicate_owned(
@@ -741,9 +742,10 @@ def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, ou
                       mode: str, expected_identity: str | None = None) -> str:
     """A managed check or render, consuming only the host's verified revision."""
     from datetime import datetime, timezone
-    from astrid.core.rendering.contracts import RenderRequest, SCHEMA_VERSION
-    from astrid.core.rendering.verified_source import inherited_source
+
+    from astrid.core.rendering.contracts import SCHEMA_VERSION, RenderRequest
     from astrid.core.rendering.project_elements import selections, stage_project_elements
+    from astrid.core.rendering.verified_source import inherited_source
     from astrid.pack_api import build_manifest, write_manifest
     from astrid.packs.rendering.rendering.renderers.ffmpeg import elements, python_adapter
 
@@ -770,6 +772,7 @@ def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, ou
         # binds execution to its verified relocated copy. Resolve the same
         # relative element path inside that exact selected root.
         from dataclasses import replace
+
         from astrid.core.element.schema import element_pack_root
 
         owner_root = element_pack_root(Path(definition.root))

@@ -18,9 +18,9 @@ from typing import Any
 
 from astrid.core.element.registry import (
     ElementRegistry,
-    lookup_default_registry,
     clear_default_registry_cache,
     load_default_registry,
+    lookup_default_registry,
 )
 from astrid.core.element.schema import ElementKind
 from astrid.core.foundation.paths import PACKAGE_ROOT, REPO_ROOT, WORKSPACE_ROOT

@@ -8,21 +8,28 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
-from astrid.core.element.catalog import _element_revision
-from astrid.core.element.registry import load_default_registry
-from astrid.core.rendering.verified_source import PreparedTimelineInputs, SOURCE_ENV
-from astrid.packs.rendering.actions.render.task_adapter import (
-    CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY, execute_clip_task,
-)
-from astrid.sdk.invocation import invoke_host_clip_render
 from runtime_protocol.errors import LeaseError
 from runtime_protocol.service import RuntimeService
 from runtime_protocol.store import RealmStore
 from runtime_protocol.timeline_commit_store import TimelineCommitStore, digest, request_identity
 from runtime_protocol.timeline_commit_validation import validate_commit_value
+
+from astrid.core.element.catalog import _element_revision
+from astrid.core.element.registry import load_default_registry
+from astrid.core.rendering.verified_source import SOURCE_ENV, PreparedTimelineInputs
+from astrid.packs.rendering.actions.render.task_adapter import (
+    CLIP_CHECK_CAPABILITY,
+    CLIP_COPY_CAPABILITY,
+    execute_clip_task,
+)
+from astrid.sdk.invocation import invoke_host_clip_render
 from tests.packs.rendering.test_clip_render import _digest, _host_selection, _lease, _output
-from tests.packs.rendering.test_python_element_adapter import pack, _load, _clip, _element_only_timeline
+from tests.packs.rendering.test_python_element_adapter import (
+    _clip,
+    _element_only_timeline,
+    _load,
+    pack,
+)
 
 
 class ClipCase:

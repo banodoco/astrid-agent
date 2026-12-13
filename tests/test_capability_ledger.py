@@ -206,6 +206,7 @@ def test_reviewed_v3_source_occurrence_removal_is_reported_by_name(monkeypatch):
 
 def test_provenance_census_does_not_validate_external_pack_compatibility(tmp_path, caplog):
     import shutil
+
     from astrid.core.execution.capability_ledger import _quarantine_snapshot
     from astrid.core.pack.loader import scan_pack_roots
 

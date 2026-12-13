@@ -8,8 +8,8 @@ the FFmpeg renderer cannot preserve the requested semantics.
 from __future__ import annotations
 
 import hashlib
-import os
 import math
+import os
 import re
 import shutil
 import struct
@@ -22,16 +22,20 @@ from typing import Any
 
 from astrid.core.media import MediaProbe, ffprobe_metadata_strict
 from astrid.core.rendering.assets import AssetMaterializer
-from astrid.core.rendering.contracts import SCHEMA_VERSION
-from astrid.core.rendering.contracts import AudioOwnership, RenderRequest, SupportReport
+from astrid.core.rendering.contracts import (
+    SCHEMA_VERSION,
+    AudioOwnership,
+    RenderRequest,
+    SupportReport,
+)
 from astrid.core.rendering.profile import _mp4_time_base
+from astrid.core.theme import ThemeValidationError, builtin_theme, load_runtime_theme
 from astrid.core.timeline.duration import (
     clip_end_frame,
     clip_source_duration,
     clip_start_frame,
     validate_clip_timing,
 )
-from astrid.core.theme import ThemeValidationError, builtin_theme, load_runtime_theme
 from astrid.packs.rendering.rendering.renderers.ffmpeg import audio_reactive_colour
 from astrid.packs.rendering.rendering.renderers.ffmpeg.text import (
     _finite_number,
@@ -582,7 +586,9 @@ def structural_reasons(
             if is_element:
                 if active_elements:
                     if element_adapter is None:
-                        from astrid.packs.rendering.rendering.renderers.ffmpeg.elements import clip_adapter
+                        from astrid.packs.rendering.rendering.renderers.ffmpeg.elements import (
+                            clip_adapter,
+                        )
 
                         element_adapter = clip_adapter
                     try:

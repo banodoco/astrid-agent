@@ -10,14 +10,17 @@ from types import SimpleNamespace
 
 import pytest
 import runtime_protocol
-
 from runtime_protocol.daemon import RuntimeDaemon
 from runtime_protocol.door import DoorConfig
 from runtime_protocol.store import RealmStore
+
+from astrid.packs.rendering.actions.render.task_adapter import (
+    CLIP_CHECK_CAPABILITY,
+    CLIP_COPY_CAPABILITY,
+)
 from tests.packs.rendering.test_clip_render import _lease
 from tests.packs.rendering.test_clip_render_host import ClipCase
 from tests.packs.rendering.test_python_element_adapter import pack
-from astrid.packs.rendering.actions.render.task_adapter import CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY
 
 
 @pytest.fixture
