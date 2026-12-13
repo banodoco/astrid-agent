@@ -1169,11 +1169,12 @@ def _prepare_timeline_revision_diff(*, project: str, timeline_ref: str,
 
 
 def _render_streaming_memory_budget_bytes() -> int:
-    """Return the owner streaming allocation the Remotion renderer reads.
+    """Return the owner streaming allocation render admission grants.
 
-    The renderer streams frames only when this allocation is supplied, so
-    admission must charge the same streamed estimate instead of reserving
-    the disk frame sequence for a render that will never write one.
+    Admission is the only reader: the admitted value travels to the Remotion
+    renderer in its backend namespace (see ``_with_admitted_streaming_budget``)
+    and the renderer streams with nothing else, so the charge and the render
+    always agree.
     """
 
     raw = os.environ.get("ASTRID_REMOTION_STREAM_MEMORY_BUDGET_BYTES", "0")
@@ -1183,6 +1184,38 @@ def _render_streaming_memory_budget_bytes() -> int:
         raise CapabilityValidationError(
             "invalid owner streaming memory allocation"
         ) from exc
+
+
+def _with_admitted_streaming_budget(
+    inputs: Mapping[str, Any], budget: int
+) -> dict[str, Any]:
+    """Return render inputs whose Remotion namespace carries only ``budget``."""
+
+    updated = dict(inputs)
+    backend_config = updated.get("backend_config")
+    if isinstance(backend_config, str):
+        try:
+            backend_config = json.loads(backend_config)
+        except ValueError:
+            pass
+    if backend_config is not None and not isinstance(backend_config, Mapping):
+        # An opaque value could smuggle an unadmitted budget past admission.
+        raise CapabilityValidationError("rendering.render backend_config must be a JSON object")
+    config = {str(key): value for key, value in (backend_config or {}).items()}
+    raw_namespace = config.get("rendering.remotion")
+    if raw_namespace is not None and not isinstance(raw_namespace, Mapping):
+        raise CapabilityValidationError(
+            "rendering.render backend_config['rendering.remotion'] must be an object"
+        )
+    namespace = dict(raw_namespace or {})
+    namespace.pop("streaming_memory_budget_bytes", None)
+    if budget > 0:
+        namespace["streaming_memory_budget_bytes"] = int(budget)
+    if namespace or raw_namespace is not None:
+        config["rendering.remotion"] = namespace
+    if config or backend_config is not None:
+        updated["backend_config"] = config
+    return updated
 
 
 def _assert_render_disk_preflight(
@@ -5015,6 +5048,12 @@ def invoke(
                 except StorageEstimateError as exc:
                     raise CapabilityValidationError(str(exc)) from exc
                 _assert_render_disk_preflight(storage_estimate)
+                # The renderer streams only with the budget admission charged
+                # for, carried in its own backend namespace. It never reads its
+                # host's environment, and a caller cannot supply a budget.
+                request_inputs = _with_admitted_streaming_budget(
+                    request_inputs, streaming_budget
+                )
                 invocation_admission_metadata = {
                     "storage_estimate": storage_estimate,
                     "runtime_enforced": True,

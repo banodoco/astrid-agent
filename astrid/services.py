@@ -118,14 +118,10 @@ def service_declaration(
     host_env = dict(env)
     # These paths bind the installed Python product to source-only resources
     # that are intentionally provisioned beside the candidate checkout.
-    # The streaming budget is forwarded too: admission and the renderer
-    # must read the same value, or admission charges a streamed estimate
-    # the pack host never streams (or the reverse).
     for key in (
         "ASTRID_HOST_EXECUTION_PROFILE",
         "ASTRID_SOURCE_PROVENANCE_ROOT",
         "ASTRID_REMOTION_PROJECT_DIR",
-        "ASTRID_REMOTION_STREAM_MEMORY_BUDGET_BYTES",
         "ASTRID_TIMELINE_SCHEMA_PYTHONPATH",
         "ASTRID_CAPABILITY_MATRIX_PATH",
         "ASTRID_INSTALL_UV",
