@@ -430,3 +430,117 @@ def test_last_run_state_writes_atomically_and_tracks_pod_recoverability(tmp_path
 
     reread = read_last_run_state(run_dir)
     assert reread["final_error"]["phase"] == "training"
+
+
+def _write_paused_run_state(run_dir: Path, config_path: Path, *, pod_id: str) -> None:
+    handle_path = run_dir / "provision" / "pod_handle.json"
+    handle_path.parent.mkdir(parents=True, exist_ok=True)
+    handle_path.write_text(json.dumps({"pod_id": pod_id}) + "\n", encoding="utf-8")
+    checkpoint_manifest_path = run_dir / "checkpoints" / "checkpoint_manifest.json"
+    checkpoint_manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    checkpoint_manifest_path.write_text(
+        json.dumps(
+            {
+                "checkpoints": [
+                    {
+                        "label": "final",
+                        "step": 100,
+                        "remote_path": "/workspace/output/demo-final.safetensors",
+                    }
+                ]
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    state = make_initial_state(run_dir=run_dir, config_path=config_path, mode="live")
+    state["status"] = "PAUSED"
+    state["phase"] = "review_ready"
+    state["pod"] = {"id": pod_id, "handle_path": str(handle_path)}
+    state["artifacts"] = {"checkpoint_manifest_path": str(checkpoint_manifest_path)}
+    state["recoverability"]["teardown_guard"] = {
+        "required": True,
+        "pod_id": pod_id,
+        "handle_path": str(handle_path),
+    }
+    write_last_run_state(run_dir, state)
+
+
+def test_training_run_resume_registers_checkpoint_before_teardown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    compute = MockLiveCompute(tmp_path)
+    remote = MockLiveRemote()
+    monkeypatch.setattr(training_run_module, "get_compute_backend", lambda backend_id: compute)
+    monkeypatch.setattr(training_run_module, "get_remote_execution_backend", lambda backend_id: remote)
+    monkeypatch.setenv("RUNPOD_API_KEY", "present")
+    clip, caption = _clip_fixture(tmp_path)
+    manifest = _flat_manifest(tmp_path / "manifest.json", clip, caption)
+    run_dir = tmp_path / "register-run"
+    config_path = _training_config(tmp_path / "config.json", manifest_path=manifest.name, output_run_dir=run_dir.name)
+    _write_paused_run_state(run_dir, config_path, pod_id="pod-live")
+    live_pull_count = len(remote.pull_calls)
+
+    rc = training_run_main(["resume", "--out", str(run_dir), "--pick", "final", "--notes", "best checkpoint", "--json"])
+
+    assert rc == 0
+    assert len(remote.pull_calls) == live_pull_count + 1
+    assert remote.pull_calls[-1]["remote_paths"] == ["/workspace/output/demo-final.safetensors"]
+    assert len(compute.teardown_calls) == 1
+    state = json.loads((run_dir / "last_run.json").read_text(encoding="utf-8"))
+    assert state["status"] == "REGISTERED"
+    assert state["phase"] == "completed"
+    assert state["registration"]["chosen_checkpoint"]["label"] == "final"
+    assert state["registration"]["notes"] == "best checkpoint"
+    assert Path(state["registration"]["registered_lora_path"]).is_file()
+    assert Path(state["registration"]["metadata_path"]).is_file()
+    assert state["teardown"] == {"skipped": False, "completed": True, "pod_id": "pod-live"}
+    assert state["recoverability"]["teardown_guard"]["required"] is False
+    assert "pod" not in state
+
+
+def test_training_run_resume_skip_teardown_keeps_recovery_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    compute = MockLiveCompute(tmp_path)
+    remote = MockLiveRemote()
+    monkeypatch.setattr(training_run_module, "get_compute_backend", lambda backend_id: compute)
+    monkeypatch.setattr(training_run_module, "get_remote_execution_backend", lambda backend_id: remote)
+    monkeypatch.setenv("RUNPOD_API_KEY", "present")
+    clip, caption = _clip_fixture(tmp_path)
+    manifest = _flat_manifest(tmp_path / "manifest.json", clip, caption)
+    run_dir = tmp_path / "skip-teardown-run"
+    config_path = _training_config(tmp_path / "config.json", manifest_path=manifest.name, output_run_dir=run_dir.name)
+    _write_paused_run_state(run_dir, config_path, pod_id="pod-live")
+
+    rc = training_run_main(["resume", "--out", str(run_dir), "--pick", "100", "--notes", "keep pod", "--skip-teardown", "--json"])
+
+    assert rc == 0
+    assert compute.teardown_calls == []
+    state = json.loads((run_dir / "last_run.json").read_text(encoding="utf-8"))
+    assert state["status"] == "REGISTERED"
+    assert state["teardown"]["skipped"] is True
+    assert state["pod"]["id"] == "pod-live"
+    assert state["recoverability"]["teardown_guard"]["required"] is True
+    assert Path(state["artifacts"]["registered_lora_path"]).is_file()
+
+
+def test_training_run_resume_requires_paused_state_and_valid_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    compute = MockLiveCompute(tmp_path)
+    remote = MockLiveRemote()
+    monkeypatch.setattr(training_run_module, "get_compute_backend", lambda backend_id: compute)
+    monkeypatch.setattr(training_run_module, "get_remote_execution_backend", lambda backend_id: remote)
+    monkeypatch.setenv("RUNPOD_API_KEY", "present")
+    clip, caption = _clip_fixture(tmp_path)
+    manifest = _flat_manifest(tmp_path / "manifest.json", clip, caption)
+    dry_dir = tmp_path / "dry-state"
+    dry_config = _training_config(tmp_path / "dry-config.json", manifest_path=manifest.name, output_run_dir=dry_dir.name)
+    write_last_run_state(dry_dir, make_initial_state(run_dir=dry_dir, config_path=dry_config, mode="dry-run"))
+
+    assert training_run_main(["resume", "--out", str(dry_dir), "--pick", "final", "--json"]) == 2
+
+    live_dir = tmp_path / "invalid-pick"
+    live_config = _training_config(tmp_path / "live-config.json", manifest_path=manifest.name, output_run_dir=live_dir.name)
+    _write_paused_run_state(live_dir, live_config, pod_id="pod-live")
+    pull_count = len(remote.pull_calls)
+    teardown_count = len(compute.teardown_calls)
+
+    assert training_run_main(["resume", "--out", str(live_dir), "--pick", "missing", "--json"]) == 2
+    assert len(remote.pull_calls) == pull_count
+    assert len(compute.teardown_calls) == teardown_count

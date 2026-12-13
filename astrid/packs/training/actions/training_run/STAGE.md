@@ -39,10 +39,11 @@ until checkpoint review sampling exists. Do not run live mode, and do not pass
 
 ## Resume
 
-Resume is unavailable for new runs: the run modes refuse with
-`generation_action_unavailable` until checkpoint review sampling exists, so no
-run can reach the paused checkpoint-review state that resume continues from.
-Do not run resume while the refusal stands.
+New runs cannot reach the checkpoint-review gate while
+`training.training_run` refuses with `generation_action_unavailable` until
+checkpoint review sampling exists. Resume only continues a run directory
+already `PAUSED` at that gate; it refuses any other state (exit 2, "resume
+requires a PAUSED training run at the checkpoint review gate").
 
 ## Outputs
 
