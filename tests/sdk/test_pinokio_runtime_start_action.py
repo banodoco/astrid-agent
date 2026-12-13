@@ -133,3 +133,18 @@ def test_pinokio_start_action_refuses_nul_in_root_mapping():
     for action in (runtime_cli._pinokio_start_action(env), pinokio_start.pinokio_start_action(env)):
         assert "`program/run --door-port <port>`" in action
         assert "\x00" not in action
+
+
+@pytest.mark.parametrize("which", ["bootstrap", "runtime_cli"])
+@pytest.mark.parametrize(
+    "root",
+    ["C:\\Users\\some one\\pinokio\\program", "C:\\a & b\\program", "C:\\100%\\program", 'C:\\a"b\\program'],
+)
+def test_pinokio_start_action_windows_never_echoes_root(monkeypatch, which, root):
+    _both_actions(monkeypatch, root)
+    monkeypatch.setattr(pinokio_start.os, "name", "nt")
+    action = {"bootstrap": autobootstrap._pinokio_start_action, "runtime_cli": runtime_cli._pinokio_start_action}[which]()
+    assert "`program\\run.cmd --door-port <port>`" in action
+    for fragment in ("some one", "a & b", "100%", 'a"b', "C:"):
+        assert fragment not in action
+    assert action.count("`") == 4

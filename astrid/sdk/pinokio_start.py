@@ -24,11 +24,12 @@ def pinokio_start_action(env: Mapping[str, Any] | None = None) -> str:
     """Start guidance for a Pinokio-owned install, whose Runtime is started
     by its own ``program/run`` launcher rather than the install line."""
     target = os.environ if env is None else env
+    if os.name == "nt":
+        # cmd.exe has no safe quoting for arbitrary roots (spaces, &, %, "),
+        # so never echo the root; name the install's program folder launcher.
+        return "start it with the install's `program\\run.cmd` launcher: `program\\run.cmd --door-port <port>`"
     root = _safe_root(target.get("ASTRID_INSTALL_PROGRAM_ROOT", ""))
-    if root:
-        launcher = shlex.quote(f"{root}/{'run.cmd' if os.name == 'nt' else 'run'}")
-    else:
-        launcher = "program/run"
+    launcher = shlex.quote(f"{root}/run") if root else "program/run"
     return f"start it with the install's `program/run` launcher: `{launcher} --door-port <port>`"
 
 

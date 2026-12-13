@@ -57,6 +57,7 @@ def _configured(name: str) -> str:
     return os.environ.get(name, "").strip()
 
 
+# Thin wrapper kept so the old name still works.
 def _pinokio_start_action() -> str:
     return pinokio_start_action()
 

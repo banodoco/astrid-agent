@@ -375,6 +375,7 @@ def _emit(data: Mapping[str, Any], *, json_mode: bool) -> None:
         print(f"{key}: {value}")
 
 
+# Thin wrapper kept so the old name still works.
 def _pinokio_start_action(env: Mapping[str, Any] | None = None) -> str:
     return pinokio_start_action(env)
 
