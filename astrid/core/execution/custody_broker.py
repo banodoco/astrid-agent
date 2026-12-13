@@ -107,18 +107,23 @@ def _descendant_identity_evidence(pid: int, birth: str, observations, cause) -> 
                 name = native["executable_name"]
     executable_path = None
     argv = None
+    classification = None
     commands = getattr(cause, "failure_command_observations", None)
     target = commands.get("target") if isinstance(commands, Mapping) else None
-    observation = target.get("observation") if isinstance(target, Mapping) else None
-    if isinstance(observation, Mapping):
-        metadata = observation.get("metadata_first")
-        if isinstance(metadata, Mapping):
-            if isinstance(metadata.get("executable"), str):
-                executable_path = metadata["executable"]
-            if isinstance(metadata.get("argv"), list):
-                argv = list(metadata["argv"])
+    if isinstance(target, Mapping):
+        if isinstance(target.get("classification"), str):
+            classification = target["classification"]
+        observation = target.get("observation") if isinstance(target.get("observation"), Mapping) else target
+        if observation.get("outcome") == "BRACKETED_METADATA":
+            metadata = observation.get("metadata_first")
+            if isinstance(metadata, Mapping):
+                if isinstance(metadata.get("executable"), str):
+                    executable_path = metadata["executable"]
+                if isinstance(metadata.get("argv"), list):
+                    argv = list(metadata["argv"])
     return {"pid": pid, "birth_id": birth, "executable_name": name,
-            "executable": executable_path, "argv": argv, "authority": "NONE"}
+            "executable": executable_path, "argv": argv,
+            "classification": classification, "authority": "NONE"}
 
 
 def _transient_capture_failure(error, capture, observations) -> bool:
@@ -3631,6 +3636,7 @@ class ProcessCustody:
                                                         new_absences=new_absences,
                                                         fresh_census=fresh_census,
                                                         retry_admissions=retry_admissions,
+                                                        _transaction=transaction,
                                                         _first_observed_row=(entry['row'] if entry['sample'] > 0
                                                                             or sample_number > entry['sample'] else None))
                         entry['handled'] = True
@@ -3662,7 +3668,7 @@ class ProcessCustody:
     def _register_census_candidate(self, pid, birth, *, census, root_pid, root_handle,
                                    actor, previously_admitted, census_round, new_absences,
                                    fresh_census=None, retry_admissions=None, _capture_retry=False,
-                                   _retry_expected=None, _first_observed_row=None):
+                                   _retry_expected=None, _first_observed_row=None, _transaction=None):
         try:
             observation = ordinary_candidate_observation(pid) if pid not in self._handles else None
             if (_first_observed_row is not None and observation is not None
@@ -3877,7 +3883,8 @@ class ProcessCustody:
                                     self._register_census_candidate(pid, birth, census=fresh,
                                         root_pid=root_pid, root_handle=root_handle, actor=actor,
                                         previously_admitted=previously_admitted, census_round=census_round,
-                                        new_absences=new_absences, _capture_retry=True, _retry_expected=row)
+                                        new_absences=new_absences, _capture_retry=True, _retry_expected=row,
+                                        _transaction=_transaction)
                                 except CustodyError as retry_capture_error:
                                     next_cause = retry_capture_error.__cause__
                                     next_capture = getattr(next_cause, "capture_failure", None)
@@ -3888,7 +3895,10 @@ class ProcessCustody:
                                         "descendant_identity": _descendant_identity_evidence(pid, birth, next_observations, next_cause),
                                     })
                                     if attempt < 3 and _transient_capture_failure(retry_capture_error, next_capture, next_observations):
-                                        continue
+                                        # Skip remaining attempts when the next
+                                        # backoff would pass the transaction deadline.
+                                        if _transaction is None or _transaction.deadline - time.monotonic() >= 0.05 * attempt:
+                                            continue
                                     raise
                                 break
                             decision['stage'] = 'post-retry-owner'
@@ -3957,12 +3967,6 @@ class ProcessCustody:
                 fields = ("pid", "uid", "start_sec", "start_usec")
                 if isinstance(post, Mapping) and post.get("outcome") == "LIVE":
                     # A LIVE unknown process still blocks terminal disposition.
-                    # Record the already-observed descendant identity and the
-                    # capture failure on the retained diagnostic before refusing.
-                    if isinstance(diagnostic, Mapping):
-                        diagnostic.setdefault("descendant_identity",
-                                              _descendant_identity_evidence(pid, birth, terminal_observations, cause))
-                        diagnostic["live_after_capture_failure"] = True
                     live_error = CustodyError("post-capture candidate is LIVE; terminal disposition is ineligible")
                     live_error.descendant_identity = diagnostic.get("descendant_identity") if isinstance(diagnostic, Mapping) else None
                     live_error.capture_failure = dict(capture) if isinstance(capture, Mapping) else capture
