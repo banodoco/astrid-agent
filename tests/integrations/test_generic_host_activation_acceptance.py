@@ -281,6 +281,7 @@ def test_bootstrap_register_observe_commit_and_same_incarnation_recovery(residen
                                        witness.reference.capability_identity.capability_id)
     parked = witness.launcher.park(witness.reference, target=witness.reference.effective_target)
     events = []
+    receipts = []
     acknowledge = witness.preparer.acknowledge
     observe_ready = witness.inspector.observe_ready
     record = witness.service.record_remote_activation
@@ -318,18 +319,47 @@ def test_bootstrap_register_observe_commit_and_same_incarnation_recovery(residen
         events.append("ready")
         return observation
 
+    def exact_receipt(qualification):
+        with witness.service.store._mutex:
+            history = witness.service._remote_activation_history(witness.task_id)
+            assert history == [
+                ("task.remote_activation_qualified", qualification),
+                ("task.remote_activation_accepted", {"activation_id": qualification["activation_id"]}),
+            ]
+            assert witness.service._latest_remote_activation(witness.task_id) == qualification
+        metadata = witness.daemon.credentials.actor_metadata(witness.reference.executor_id)
+        assert metadata["qualified_activation"] == qualification
+        return history, metadata, hashlib.sha256(witness.daemon.worker_credential_path.read_bytes()).hexdigest()
+
     def commit(task_id, qualification, **kwargs):
         first = "commit" not in events
         if first:
             assert events == ["ack_started"]
         result = record(task_id, qualification, **kwargs)
         events.append("commit" if first else "replayed_commit")
-        if lost_reply and first:
-            deadline = time.monotonic() + 5
-            while witness.service.task(task_id)["task"]["status"] == "queued" and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert witness.service.task(task_id)["task"]["status"] != "queued"
-            raise EOFError("committed response lost after host claim")
+        if lost_reply:
+            assert task_id == witness.task_id and kwargs == {"identity": OWNER}
+            assert result == qualification
+            grant = parked.handle.grant
+            assert grant == {
+                "activation_id": qualification["activation_id"],
+                "credential_file": str(witness.daemon.worker_credential_path),
+                "executor_incarnation": parked.executor_incarnation,
+                "evidence_digest": parked.evidence_digest,
+            }
+            # The committed owner response is lost before the private receipt/ACK,
+            # so the exact bearer is still disabled and no claim is possible.
+            credential_is_disabled(grant)
+            assert witness.service.task(task_id)["task"]["status"] == "queued"
+            with witness.service.store._mutex:
+                assert witness.service.store.conn.execute(
+                    "SELECT COUNT(*) FROM attempts WHERE task_id=?", (task_id,),
+                ).fetchone()[0] == 0
+            receipt = exact_receipt(qualification)
+            if first:
+                receipts.append(receipt)
+                raise EOFError("committed response lost before private acknowledgement")
+            assert receipts == [receipt]
         return result
 
     monkeypatch.setattr(witness.preparer, "acknowledge", private_ack)
@@ -348,6 +378,29 @@ def test_bootstrap_register_observe_commit_and_same_incarnation_recovery(residen
             break
         time.sleep(0.02)
     assert task["status"] == "completed", task
+    if lost_reply:
+        # Keep the after-claim replay witness at a phase where a real claim has
+        # happened. The original owner receipt must not admit another attempt.
+        assert task["status"] != "queued"
+        assert witness.launcher.activation_host is parked
+        assert witness.launcher.activation_qualification == qualification
+        assert receipts == [exact_receipt(qualification)]
+        with witness.service.store._mutex:
+            attempt_ids = [row[0] for row in witness.service.store.conn.execute(
+                "SELECT id FROM attempts WHERE task_id=?", (witness.task_id,),
+            )]
+        assert len(attempt_ids) == 1
+        outputs_before_replay = witness.service.managed_outputs(witness.task_id)
+        assert record(witness.task_id, qualification, identity=OWNER) == qualification
+        assert receipts == [exact_receipt(qualification)]
+        assert witness.launcher.activation_state == "active"
+        assert witness.service.task(witness.task_id)["task"]["status"] == "completed"
+        assert host_bootstrap._parked_host_identity_matches(parked.handle.state)
+        with witness.service.store._mutex:
+            assert [row[0] for row in witness.service.store.conn.execute(
+                "SELECT id FROM attempts WHERE task_id=?", (witness.task_id,),
+            )] == attempt_ids
+        assert witness.service.managed_outputs(witness.task_id) == outputs_before_replay
     with witness.service.store._mutex:
         assert witness.service.store.conn.execute("SELECT COUNT(*) FROM attempts WHERE task_id=?", (witness.task_id,)).fetchone()[0] == 1
     outputs = witness.service.managed_outputs(witness.task_id)
@@ -366,38 +419,139 @@ def test_bootstrap_register_observe_commit_and_same_incarnation_recovery(residen
 
 @pytest.mark.parametrize("failure", ["ack", "ready", "cleanup"])
 def test_precommit_failure_revokes_before_stopping_exact_host(resident_host, monkeypatch, failure):
-    """Pre-qualification failure preserves the exact local custody decision and cleanup state."""
+    """Failures before and after acceptance preserve the exact local custody decision."""
     witness = resident_host
     parked = witness.launcher.park(witness.reference, target=witness.reference.effective_target)
     abort = witness.preparer.abort
     stopped = []
+    if failure == "ready":
+        # Independent readiness follows committed acceptance, the private ACK
+        # and enablement. An unresolved observation must retain that generation.
+        actor = witness.reference.executor_id
+        credential_file = witness.daemon.worker_credential_path
+        control = witness.launcher.credential_control
+        actions = []
+        provisioned = []
+        ready_attempts = []
+
+        def credential_snapshot():
+            return (witness.daemon.credentials.actor_metadata(actor),
+                    hashlib.sha256(credential_file.read_bytes()).hexdigest())
+
+        def track_control(task_id, body):
+            assert task_id == witness.task_id
+            actions.append(body["action"])
+            response = control(task_id, body)
+            if body["action"] == "provision":
+                assert response == {"credential_actor": actor, "credential_file": str(credential_file)}
+                snapshot = credential_snapshot()
+                assert snapshot[0]["qualified_activation"] == body["qualification"]
+                provisioned.append(snapshot)
+            return response
+
+        def assert_retained_acceptance(handle):
+            assert handle is parked.handle
+            assert witness.launcher.activation_host is parked and witness.preparer._handle is handle
+            assert witness.launcher.activation_state == "unknown"
+            qualification = witness.service._latest_remote_activation(witness.task_id)
+            assert qualification is not None and qualification == witness.launcher.activation_qualification
+            with witness.service.store._mutex:
+                assert witness.service._remote_activation_history(witness.task_id) == [
+                    ("task.remote_activation_qualified", qualification),
+                    ("task.remote_activation_accepted", {"activation_id": qualification["activation_id"]}),
+                ]
+            assert handle.grant_sent and handle.grant == {
+                "activation_id": qualification["activation_id"],
+                "credential_file": str(credential_file),
+                "executor_incarnation": parked.executor_incarnation,
+                "evidence_digest": parked.evidence_digest,
+            }
+            assert provisioned == [credential_snapshot()]
+            assert provisioned[0][0]["qualified_activation"] == qualification
+            RuntimeProtocolClient(witness.daemon.endpoint, credential_file.read_text().strip())._authenticate_worker(actor)
+            assert not handle.aborted and handle.cleanup_error is None
+
+        def fail_ready(handle):
+            assert_retained_acceptance(handle)
+            ready_attempts.append(handle)
+            raise OSError("deliberate postcommit readiness failure")
+
+        def refuse_abort(handle):
+            stopped.append(handle)
+            pytest.fail("postcommit readiness failure must not stop the retained host")
+
+        monkeypatch.setattr(witness.launcher, "credential_control", track_control)
+        monkeypatch.setattr(witness.inspector, "observe_ready", fail_ready)
+        monkeypatch.setattr(witness.preparer, "abort", refuse_abort)
+        with pytest.raises(OSError, match="deliberate postcommit readiness failure"):
+            witness.launcher.activate(witness.task, witness.reference, parked)
+        assert ready_attempts == [parked.handle, parked.handle]  # initial observation and reconciliation
+        assert actions == ["provision", "enable", "enable"]
+        assert stopped == []
+        assert_retained_acceptance(parked.handle)
+        assert host_bootstrap._parked_host_identity_matches(parked.handle.state)
+        return
+
     def fail(*args, **kwargs):
         raise OSError("deliberate precommit failure")
     if failure == "ack":
         monkeypatch.setattr(witness.preparer, "acknowledge", fail)
-    elif failure == "ready":
-        monkeypatch.setattr(witness.inspector, "observe_ready", fail)
-    def stop(handle):
-        if failure != "ready":
+    elif failure == "cleanup":
+        def fail_before_accept(handle, grant, *, accept):
+            assert handle is parked.handle and callable(accept)
+            assert not handle.grant_sent
+            qualification = witness.launcher.activation_qualification
+            assert grant["activation_id"] == qualification["activation_id"]
+            assert grant["executor_incarnation"] == parked.executor_incarnation
+            assert grant["evidence_digest"] == parked.evidence_digest
             assert witness.service._latest_remote_activation(witness.task_id) is None
-            assert witness.daemon.credentials.actor_metadata(witness.reference.executor_id) is None
+            with witness.service.store._mutex:
+                assert witness.service._remote_activation_history(witness.task_id) == []
+            metadata = witness.daemon.credentials.actor_metadata(witness.reference.executor_id)
+            assert metadata["qualified_activation"] == qualification
+            token = Path(grant["credential_file"]).read_text().strip()
+            with pytest.raises(ApiError) as denied:
+                RuntimeProtocolClient(witness.daemon.endpoint, token)._authenticate_worker(witness.reference.executor_id)
+            assert denied.value.status == 401
+            fail()
+        monkeypatch.setattr(witness.preparer, "acknowledge", fail_before_accept)
+
+    def stop(handle):
+        assert witness.service._latest_remote_activation(witness.task_id) is None
+        assert witness.daemon.credentials.actor_metadata(witness.reference.executor_id) is None
         stopped.append(handle)
         if failure == "cleanup":
+            assert handle is parked.handle
+            with witness.service.store._mutex:
+                assert witness.service._remote_activation_history(witness.task_id) == [
+                    ("task.remote_activation_revoked", {
+                        "activation_id": witness.launcher.activation_qualification["activation_id"],
+                        "unqualified": True,
+                    }),
+                ]
+            assert not any(path.exists() or path.is_symlink() for path in
+                           witness.daemon.credentials._paths(witness.reference.executor_id))
             raise OSError("cannot confirm exact cleanup")
         abort(handle)
     monkeypatch.setattr(witness.preparer, "abort", stop)
-    with pytest.raises(OSError):
+    with pytest.raises(OSError) as raised:
         witness.launcher.activate(witness.task, witness.reference, parked)
     assert stopped == [parked.handle]
     cleanup_uncertain = failure == "cleanup" or parked.handle.cleanup_error is not None
     assert witness.launcher.activation_state == ("unknown" if cleanup_uncertain else "inactive")
-    if failure == "ready":
-        assert witness.service._latest_remote_activation(witness.task_id) is not None
-        assert witness.daemon.credentials.actor_metadata(witness.reference.executor_id) is not None
-    else:
-        assert witness.service._latest_remote_activation(witness.task_id) is None
-        assert witness.daemon.credentials.actor_metadata(witness.reference.executor_id) is None
-        assert witness.service.task(witness.task_id)["task"]["status"] == "queued"
+    assert witness.service._latest_remote_activation(witness.task_id) is None
+    assert witness.daemon.credentials.actor_metadata(witness.reference.executor_id) is None
+    assert witness.service.task(witness.task_id)["task"]["status"] == "queued"
+    if failure == "cleanup":
+        assert str(raised.value) == "cannot confirm exact cleanup"
+        assert isinstance(raised.value.__context__, OSError)
+        assert str(raised.value.__context__) == "deliberate precommit failure"
+        assert witness.launcher.activation_host is parked and witness.preparer._handle is parked.handle
+        assert not parked.handle.aborted
+        with witness.service.store._mutex:
+            assert witness.service.store.conn.execute(
+                "SELECT COUNT(*) FROM attempts WHERE task_id=?", (witness.task_id,),
+            ).fetchone()[0] == 0
 
 
 def _owned_parked_handle(tmp_path):

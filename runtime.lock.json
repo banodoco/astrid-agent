@@ -1,5 +1,9 @@
 {
   "files": {
+    "astrid/core/execution/host-source-closure-v1.json": {
+      "from": "runtime_protocol/schemas/host-source-closure-v1.json",
+      "sha256": "sha256:5bf56adc79b3b5c3bf1c04698776b7ead17d85e3c32b2e5538d16ecc4290377c"
+    },
     "astrid/core/timeline/schema/timeline-config.schema.json": {
       "from": "contract/schemas/timeline-config.schema.json",
       "sha256": "sha256:599f6fc2ff76a3385f99427f5861a81f3eb1b5c4232a5017fc143f0a154741cf"
@@ -68,5 +72,5 @@
   "manifest": "contract/artifacts.json",
   "producer": "astrid-runtime",
   "producer_version": "sha256:7ecaafc397b8c86026df9f1e8d6f6adfcee4dbb5978cd750e3385d07f0091f74",
-  "source_commit": "35a1cda7701f0b58f0bc012efaac2e80ffb4577b"
+  "source_commit": "759fa41ed83e8004abd610966379a6e942902c29"
 }
