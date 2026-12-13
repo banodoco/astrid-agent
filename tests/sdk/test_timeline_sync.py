@@ -1907,6 +1907,239 @@ def test_body_too_large_is_a_definite_refusal_and_is_not_kept(connected, refusal
     assert len(generated.calls) == 2
 
 
+def test_oversized_commit_is_refused_before_sending(connected):
+    session = open_session(connected)
+    _, generated, path = connected
+    command = capture_move(initial_bundle(), "parent/clip:a", 5)
+    with pytest.raises(CommitTooLarge) as error:
+        session.commit_many([command], label="x" * (1024 * 1024 + 100_000),
+                            idempotency_key="too-big-precheck")
+    assert not isinstance(error.value, CommitOutcomeUnknown)
+    assert error.value.limit == 1048576 and error.value.size > error.value.limit
+    assert error.value.code == "timeline_commit_too_large" and error.value.status == 413
+    assert error.value.outcome == "not_applied"
+    assert error.value.details["limit_bytes"] == error.value.limit
+    assert error.value.details["size_bytes"] == error.value.size
+    assert generated.calls == []
+    state = json.loads(path.read_bytes())
+    assert state["flight"] is None and state["pending"] == []
+    later = open_session(connected).queue_move("parent/clip:b", 7)
+    open_session(connected).flush(idempotency_key="after-oversized")
+    assert json.loads(generated.calls[-1][0])["commands"] == [later]
+
+
+def _lose_ack_move(session, generated, on=5, key="lost-ack"):
+    generated.lose_ack = True
+    with pytest.raises(CommitOutcomeUnknown):
+        session.move("parent/clip:a", on, idempotency_key=key)
+
+
+def _install_history(generated):
+    """Expose accepted fake responses through the authenticated history shape."""
+    bootstrap = copy.deepcopy(generated.head)
+
+    def list_timeline_commits(project, timeline, *, cursor=None, limit=100):
+        items = [{"publication_id": bootstrap["publication_id"],
+                  "revision_id": bootstrap["revision_id"], "previous": None,
+                  "publisher": None, "receipt": {"receipt_id": bootstrap["publication_id"]}}]
+        for _raw, response in generated.accepted.values():
+            data, receipt = response["data"], response["receipt"]
+            items.append({
+                "publication_id": receipt["receipt_id"],
+                "revision_id": data["accepted_revision_id"],
+                "previous": {"revision_id": data["previous_revision_id"],
+                             "publication_id": data["previous_publication_id"]},
+                "publisher": data["publisher"], "receipt": copy.deepcopy(receipt),
+            })
+        return {"head": copy.deepcopy(generated.head), "items": items, "next_cursor": None}
+
+    generated.list_timeline_commits = list_timeline_commits
+
+
+def test_unknown_outcome_discard_retains_absent_flight_that_may_still_land(connected):
+    session = open_session(connected)
+    _, generated, path = connected
+    _install_history(generated)
+    generated.refusal = ConnectionError("runtime unreachable")
+    with pytest.raises(CommitOutcomeUnknown):
+        session.move("parent/clip:a", 5, idempotency_key="lost-ack")
+    assert json.loads(path.read_bytes())["flight"] is not None
+    assert generated.accepted == {}
+    before = path.read_bytes()
+    original = generated.list_timeline_commits
+
+    def unreachable(*args, **kwargs):
+        raise ConnectionError("runtime unreachable")
+
+    generated.list_timeline_commits = unreachable
+    assert session.discard_in_flight() == "in_flight"
+    assert path.read_bytes() == before
+    generated.list_timeline_commits = original
+    # Absence from history is not proof the flight cannot land: the Runtime
+    # may still be processing it and accept, merge or rebase it later, so
+    # digest-only absence must retain the flight byte-for-byte.
+    assert session.discard_in_flight() == "in_flight"
+    assert path.read_bytes() == before
+    assert generated.accepted == {}
+    generated.refusal = None
+    original_call = generated.calls[-1]
+    open_session(connected).move("parent/clip:a", 5, idempotency_key="lost-ack")
+    assert generated.calls[-1] == original_call
+    assert len(generated.accepted) == 1
+
+
+def test_unknown_outcome_discard_clears_guarded_flight_past_moved_head(connected):
+    session = open_session(connected)
+    _, generated, path = connected
+    _install_history(generated)
+    generated.refusal = ConnectionError("runtime unreachable")
+    with pytest.raises(CommitOutcomeUnknown):
+        session.move("parent/clip:a", 5, idempotency_key="guarded-absent")
+    stranded = json.loads(path.read_bytes())
+    assert stranded["flight"] is not None and generated.accepted == {}
+    # Another writer moves the head past the stranded flight's base.
+    cleared = copy.deepcopy(stranded)
+    cleared["flight"] = None
+    cleared["pending"] = []
+    path.write_text(json.dumps(cleared), encoding="utf-8")
+    generated.refusal = None
+    open_session(connected).move("parent/clip:b", 7, idempotency_key="other-writer")
+    assert generated.head == {"revision_id": "r1", "publication_id": "pub1"}
+    path.write_text(json.dumps(stranded), encoding="utf-8")
+    before = path.read_bytes()
+    # Head moved past the base alone proves nothing for a merging body:
+    # the Runtime could still land it as merged or rebased.
+    assert session.discard_in_flight() == "in_flight"
+    assert path.read_bytes() == before
+    # A guarded merge=False body commits only on its exact base, and the
+    # verified head has moved past that base, so it provably cannot land.
+    state = json.loads(path.read_bytes())
+    body = json.loads(state["flight"]["body"])
+    body["merge"] = False
+    state["flight"]["body"] = request_bytes(body).decode()
+    path.write_text(json.dumps(state), encoding="utf-8")
+    assert session.discard_in_flight() == "not_committed"
+    state = json.loads(path.read_bytes())
+    assert state["flight"] is None and state["pending"] == []
+    later = open_session(connected).queue_move("parent/clip:b", 7)
+    open_session(connected).flush(idempotency_key="after-discard")
+    assert json.loads(generated.calls[-1][0])["commands"] == [later]
+
+
+def _guard_next_flight(path):
+    """Freeze a guarded ``merge`` False body for the next flight from this outbox."""
+    state = json.loads(path.read_bytes())
+    state["commit_options"] = {"merge": False}
+    path.write_text(json.dumps(state), encoding="utf-8")
+
+
+def test_unknown_outcome_discard_retains_unverified_key_receipt(connected):
+    session = open_session(connected)
+    _, generated, path = connected
+    _install_history(generated)
+    # A guarded merge=False flight whose own commit moved the head: skipping
+    # the tampered receipt would leave "no key, head moved, guarded" and
+    # wrongly discard it as not committed, so only retention keeps it.
+    _guard_next_flight(path)
+    _lose_ack_move(session, generated, key="discard-unverified-key")
+    before = path.read_bytes()
+    assert len(generated.accepted) == 1
+    assert json.loads(json.loads(before)["flight"]["body"])["merge"] is False
+    assert generated.head != {"revision_id": "r0", "publication_id": "pub0"}
+    original = generated.list_timeline_commits
+
+    def tampered(mode):
+        def list_timeline_commits(project, timeline, *, cursor=None, limit=100):
+            result = original(project, timeline, cursor=cursor, limit=limit)
+            if mode == "duplicate":
+                # A verified receipt followed by a second entry carrying the
+                # same key that fails verification: still contradictory.
+                landed = result["items"][-1]
+                forged = copy.deepcopy(landed)
+                forged["publication_id"], forged["revision_id"] = "pub-forged", "r-forged"
+                forged["previous"] = {"revision_id": landed["revision_id"],
+                                      "publication_id": landed["publication_id"]}
+                forged["receipt"]["receipt_id"] = "pub-forged"
+                forged["receipt"]["request_hash"] = "0" * 64
+                result["items"].append(forged)
+                result["head"] = {"revision_id": "r-forged", "publication_id": "pub-forged"}
+                return result
+            receipt = result["items"][-1]["receipt"]
+            if mode == "hash":
+                receipt["request_hash"] = "0" * 64
+            else:
+                receipt.pop("result", None)
+            return result
+
+        return list_timeline_commits
+
+    # A receipt carrying the flight key that fails verification is
+    # contradictory evidence: retain byte-for-byte, never discard.
+    for mode in ("hash", "missing-result", "duplicate"):
+        generated.list_timeline_commits = tampered(mode)
+        assert session.discard_in_flight() == "in_flight"
+        assert path.read_bytes() == before
+    generated.list_timeline_commits = original
+    assert session.discard_in_flight() == "committed"
+    assert path.read_bytes() == before
+
+
+def test_unknown_outcome_discard_retains_guarded_flight_whose_entry_lacks_key(connected):
+    session = open_session(connected)
+    _, generated, path = connected
+    _install_history(generated)
+    _guard_next_flight(path)
+    _lose_ack_move(session, generated, key="discard-keyless-entry")
+    before = path.read_bytes()
+    assert len(generated.accepted) == 1
+    assert json.loads(json.loads(before)["flight"]["body"])["merge"] is False
+    assert generated.head != {"revision_id": "r0", "publication_id": "pub0"}
+    original = generated.list_timeline_commits
+
+    def keyless(mode):
+        def list_timeline_commits(project, timeline, *, cursor=None, limit=100):
+            result = original(project, timeline, cursor=cursor, limit=limit)
+            entry = result["items"][-1]
+            if mode == "no-key":
+                entry["receipt"].pop("idempotency_key")
+            elif mode == "empty-key":
+                entry["receipt"]["idempotency_key"] = ""
+            else:
+                entry.pop("receipt")
+            return result
+
+        return list_timeline_commits
+
+    # The guarded flight itself moved the head, but its history entry does not
+    # carry a key: nothing proves the entry is another writer's, so the
+    # flight may be committed and must be retained byte-for-byte.
+    for mode in ("no-key", "empty-key", "no-receipt"):
+        generated.list_timeline_commits = keyless(mode)
+        assert session.discard_in_flight() == "in_flight"
+        assert path.read_bytes() == before
+    generated.list_timeline_commits = original
+    assert session.discard_in_flight() == "committed"
+    assert path.read_bytes() == before
+
+
+def test_unknown_outcome_discard_never_discards_committed(connected):
+    session = open_session(connected)
+    _, generated, path = connected
+    _install_history(generated)
+    _lose_ack_move(session, generated, key="discard-committed-key")
+    before = json.loads(path.read_bytes())
+    calls = list(generated.calls)
+    assert len(generated.accepted) == 1
+    assert session.discard_in_flight() == "committed"
+    after = json.loads(path.read_bytes())
+    assert after["flight"] == before["flight"] and after["pending"] == before["pending"]
+    assert after["base"] == before["base"] == {"revision_id": "r0", "publication_id": "pub0"}
+    assert generated.calls == calls and len(generated.accepted) == 1
+    session.move("parent/clip:a", 5, idempotency_key="discard-committed-key")
+    assert generated.calls[-1] == calls[-1]
+    assert len(generated.accepted) == 1 and len(generated.entries) == 1
+
+
 def test_other_protocol_errors_stay_unknown_outcome(connected):
     session = open_session(connected)
     _, generated, path = connected
