@@ -449,15 +449,15 @@ def _release0_service_command(version: Version, data: Path, *, windows: bool, lo
 
 
 def _linux_birth_scope(birth: object) -> dict[str, str]:
-    """The boot and pid-namespace parts of a Linux birth id (proc-start-ticks:N;boot:B;pidns:P)."""
-    if not isinstance(birth, str) or not birth.startswith("proc-start-ticks:"):
-        return {}
-    scope = {}
-    for part in birth.split(";")[1:]:
-        key, sep, value = part.partition(":")
-        if sep and key in {"boot", "pidns"} and value:
-            scope[key] = value
-    return scope
+    """The boot and pid-namespace parts of a complete scoped Linux birth id.
+
+    Parsed by the Agent's one scoped-birth reader; anything it rejects carries
+    no scope here, and missing scope is never proof.
+    """
+    from astrid.core.execution.process_group import linux_birth_scope
+
+    parsed = linux_birth_scope(birth)
+    return {} if parsed is None else {"boot": parsed[1], "pidns": parsed[2]}
 
 
 def _foreign_birth_scope(recorded: str, observed: object) -> str | None:
