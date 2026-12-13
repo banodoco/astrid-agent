@@ -1087,8 +1087,9 @@ def test_visual_media_fit_is_admitted(kind):
 # frames [0, 72), u2 frames [72, 144) cut to [72, 132). A loose score clip
 # spans [0, 144) throughout. V7 is excluded (bus gain is not implemented).
 # Recipe, content hashes and expected frames live in the receipt fixture.
-# Frame 132 "black" is shown by frame_count == 132: the render ends at frame
-# 132, so that frame does not exist.
+# The render lasts until the end of the last clip on any track, audio
+# included (Plan 136 SWN-10): 144 frames, the score's end. The picture's
+# content ends at frame 131 and frames 132 to 143 are black.
 #
 # Claims left (also in the receipt's ``claims_left``):
 # 1. The ffmpeg renderer joins audio clips end to end instead of mixing them
@@ -1374,7 +1375,7 @@ def test_swn7_v4_cut_and_mix_fixture_renders_expected_frames(tmp_path: Path) -> 
     if shutil.which("ffmpeg") is None:
         pytest.skip("ffmpeg unavailable")
 
-    from astrid.core.timeline.duration import clip_end_frame, clip_start_frame
+    from astrid.core.timeline.duration import clip_end_frame, clip_start_frame, timeline_duration_frames
     from astrid.packs.rendering.rendering.renderers.ffmpeg.command import (
         RenderCommandInputs,
         build_render_command_from_inputs,
@@ -1440,8 +1441,8 @@ def test_swn7_v4_cut_and_mix_fixture_renders_expected_frames(tmp_path: Path) -> 
 
     # Render the reloaded projection through the ffmpeg backend and compare
     # the decoded luma at the V4 boundary frames. Frame 132 is past the
-    # rendered picture (black): the output ends at frame 132 while the
-    # score clip above still covers [0, 144).
+    # picture (black): the output runs to frame 144, the end of the score
+    # clip above (SWN-10; it ended at frame 132 before).
     registry = copy.deepcopy(projected.registry)
     for entry in registry["assets"].values():
         entry["file"] = str(media[Path(entry["file"]).stem])
@@ -1456,11 +1457,13 @@ def test_swn7_v4_cut_and_mix_fixture_renders_expected_frames(tmp_path: Path) -> 
                            "-f", "rawvideo", "-pix_fmt", "gray", "-")
     frame_size = _SWN7_W * _SWN7_H
     frame_count = len(decoded) // frame_size
-    assert frame_count == expected["rendered_frame_count"] == 132
+    assert frame_count == expected["rendered_frame_count"] == 144
+    assert frame_count == timeline_duration_frames(projected.config, 24)
     tolerance = expected["rendered_luma_tolerance"]
     for frame, luma in expected["frames"].items():
         if frame == "132":
             assert luma == "black"
+            assert max(decoded[132 * frame_size:133 * frame_size]) <= _SWN10_BLACK_LUMA_MAX
         else:
             observed = decoded[int(frame) * frame_size]
             assert abs(observed - luma) <= tolerance, (frame, observed, luma)
@@ -1632,4 +1635,221 @@ def test_swn9_overlapping_audio_clips_sum_at_their_timeline_positions(tmp_path: 
                       onset=0, end=48 * frame, frequency=tone["frequency_hz"], peak=tone_peak)
     _swn7_assert_tone(_swn7_difference(mix, stem["tone"]), name="mix - tone", length=72 * frame,
                       onset=24 * frame, end=72 * frame, frequency=score_spec["frequency_hz"],
+                      peak=score_peak)
+
+
+# --- Plan 136 SWN-10: the real ffmpeg route admits overlapping audio and ---
+# renders to the end of the last clip on any track, audio included (Lead
+# ruling https://github.com/banodoco/astrid-dev/issues/4341, comment
+# 7675517074; Remotion does the same, SWN-8 evidence/remotion-mix.md). V4's
+# score ends at frame 144 and the picture at 132, so the render is 144
+# frames: the picture's content to frame 131, black from 132, and the score
+# alone under the black.
+
+# Decoded gray of ffmpeg's black (limited-range Y 16) and of Remotion's
+# black (luma 8 in SWN-8) both sit well under the ramp's darkest frame (24).
+_SWN10_BLACK_LUMA_MAX = 16
+
+
+def _swn10_render_through_ffmpeg_route(tmp_path: Path, monkeypatch, config: dict, registry: dict):
+    """Render ``config`` through ``rendering.ffmpeg``'s own entry point (the
+    route that checks ``structural_reasons`` and strict support before it
+    builds the command), as the default route selection chooses it. Returns
+    the render result and the output path."""
+    import copy
+
+    from astrid.core.rendering.contracts import FFMPEG_RENDERER_ID, SCHEMA_VERSION, RenderRequest
+    from astrid.core.rendering.routing import choose_renderer
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import run as ffmpeg_run
+
+    # The default route selection sends this timeline to ffmpeg even where
+    # Remotion could run: structural_reasons has no refusal for it.
+    assert choose_renderer(config, remotion_ok=True) == (FFMPEG_RENDERER_ID, None)
+    # Provenance needs the installed Remotion composition package; it is not under test here.
+    monkeypatch.setattr(ffmpeg_run.remotion_backend, "_render_provenance_payload", lambda **_kw: {})
+    monkeypatch.setattr(ffmpeg_run.remotion_backend, "_effective_registry_state", lambda *_a, **_kw: None)
+    workspace = tmp_path / "route"
+    (workspace / "outputs").mkdir(parents=True)
+    (workspace / "timeline.json").write_text(json.dumps(copy.deepcopy(config)), encoding="utf-8")
+    (workspace / "assets.json").write_text(json.dumps(copy.deepcopy(registry)), encoding="utf-8")
+    request = RenderRequest(
+        schema_version=SCHEMA_VERSION,
+        timeline_path=str(workspace / "timeline.json"),
+        assets_registry_path=str(workspace / "assets.json"),
+        output_name="out.mp4",
+        backend_config={FFMPEG_RENDERER_ID: {}},
+    )
+    result = ffmpeg_run._protocol_render(request, workspace=workspace)
+    assert result.backend_fragments[FFMPEG_RENDERER_ID]["render_path"] == "filter_graph"
+    return result, workspace / "outputs" / "out.mp4"
+
+
+def test_swn10_v4_renders_through_the_ffmpeg_route_to_the_end_of_the_last_clip(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import copy
+    import shutil
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg unavailable")
+
+    from astrid.core.timeline.duration import clip_end_frame, timeline_duration_frames
+    from astrid.sdk.timeline._command_state import present
+    from tests.editing_conformance.test_doc_patch_v2 import change, patch, submit
+    from tests.sdk.test_timeline_commit_provider import DetachedRealm
+
+    receipt = _swn7_receipt()
+    expected = receipt["expected"]
+    media = _swn7_media(tmp_path, receipt)
+    media_ids = {
+        name: "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+        for name, path in media.items()
+    }
+    # V4: the fixed request with occ-b cut 3000 -> 2500 ms, projected; the
+    # timing summary pins it to the receipt's (SWN-7 proves the save, reload
+    # and publish of the same cut).
+    realm = DetachedRealm(_swn7_document(media_ids))
+    result = submit(
+        realm,
+        patch(change(["occurrences", "occurrence_id:occ-b", "duration_ms"], present(3000), 2500)),
+        reads=[],
+    )
+    assert result["data"]["status"] == "accepted"
+    projected = _swn7_project(realm.documents[realm.head["revision_id"]])
+    assert _swn7_timing_summary(projected.config) == receipt["hashes"]["projected_timing_sha256"]
+    config = copy.deepcopy(projected.config)
+    registry = copy.deepcopy(projected.registry)
+    for entry in registry["assets"].values():
+        entry["file"] = str(media[Path(entry["file"]).stem])
+    picture_end = max(clip_end_frame(clip, _SWN7_FPS) for clip in config["clips"]
+                      if clip["id"] in ("occ-a:pic", "occ-b:pic"))
+    assert picture_end == 132
+
+    rendered, out = _swn10_render_through_ffmpeg_route(tmp_path, monkeypatch, config, registry)
+
+    # Length: the end of the last clip on any track (the score's, 144), not
+    # the picture's (132); the same as the fixture and the result's claim.
+    decoded = _swn7_ffmpeg("-i", str(out), "-f", "rawvideo", "-pix_fmt", "gray", "-")
+    frame_size = _SWN7_W * _SWN7_H
+    assert len(decoded) % frame_size == 0
+    frame_count = len(decoded) // frame_size
+    assert frame_count == timeline_duration_frames(config, _SWN7_FPS) == expected["rendered_frame_count"] == 144
+    assert rendered.video.duration_frames == 144
+    # The picture's content ends at frame 131, then black to the end.
+    tolerance = expected["rendered_luma_tolerance"]
+    for frame, luma in expected["frames"].items():
+        if luma != "black":
+            observed = decoded[int(frame) * frame_size]
+            assert abs(observed - luma) <= tolerance, (frame, observed, luma)
+    assert decoded[131 * frame_size] > _SWN10_BLACK_LUMA_MAX + tolerance
+    for frame in range(132, 144):
+        pixels = decoded[frame * frame_size:(frame + 1) * frame_size]
+        assert max(pixels) <= _SWN10_BLACK_LUMA_MAX, ("not black", frame, max(pixels))
+
+    # The final mix, as SWN-9 asserts it: 144 frames long, Tone A from u1's
+    # onset to u2's end at frame 132 at its own level with no gap or
+    # doubling, and the score alone on [132, 144).
+    tone, score_spec = receipt["recipe"]["tone"], receipt["recipe"]["score"]
+    upmix = 1 / 2 ** 0.5
+    tone_peak = _SWN7_SINE_FULL_SCALE * tone["volume"] * 0.2 * upmix  # track gain 0.2
+    score_peak = _SWN7_SINE_FULL_SCALE * score_spec["volume"] * upmix
+    frame = _SWN7_SAMPLES_PER_FRAME
+    score_stem = _swn7_stem(tmp_path, config, registry, "score")
+    _swn7_assert_tone(score_stem, name="score", length=144 * frame, onset=0, end=144 * frame,
+                      frequency=score_spec["frequency_hz"], peak=score_peak)
+    mix = _swn7_pcm(out, channels=2)
+    assert abs(len(mix) - 144 * frame) <= _SWN7_LENGTH_TOLERANCE, (len(mix), 144 * frame)
+    residual = _swn7_difference(mix, score_stem)
+    _swn7_assert_tone(residual, name="mix - score", length=144 * frame, onset=0,
+                      end=132 * frame, frequency=tone["frequency_hz"], peak=tone_peak)
+    for index in range(1, 131):
+        rms = _swn7_rms(residual[index * frame:(index + 1) * frame])
+        assert abs(rms - tone_peak / 2 ** 0.5) <= _SWN7_LEVEL_TOLERANCE * tone_peak / 2 ** 0.5, (
+            "mix - score", "frame", index, rms)
+    tail = range(132 * frame + _SWN7_EDGE_TOLERANCE, min(len(mix), len(score_stem)) - _SWN7_EDGE_TOLERANCE)
+    assert len(tail) >= 10 * frame
+    worst = max(abs(mix[index] - score_stem[index]) for index in tail)
+    assert worst <= _SWN7_MIX_SAMPLE_TOLERANCE, ("score alone on [132, 144)", worst)
+    # And the score is really there under the black: its level, per frame.
+    for index in range(133, 143):
+        rms = _swn7_rms(mix[index * frame:(index + 1) * frame])
+        assert abs(rms - score_peak / 2 ** 0.5) <= _SWN7_LEVEL_TOLERANCE * score_peak / 2 ** 0.5, (
+            "score under black", index, rms)
+
+
+def test_swn10_overlapping_audio_renders_through_the_ffmpeg_route(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Tone A (frames [0, 48)) and the score ([24, 96)) overlap on [24, 48),
+    and the score runs past the 72-frame picture to frame 96: the real
+    ffmpeg route accepts the request, sums the clips at their positions and
+    renders 96 frames, black after frame 71 (SWN-9's overlap, levels and
+    tolerances, with the score lengthened past the picture)."""
+    import shutil
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg unavailable")
+
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.support import structural_reasons
+
+    receipt = _swn7_receipt()
+    media = _swn7_media(tmp_path, receipt)
+    tone, score_spec = receipt["recipe"]["tone"], receipt["recipe"]["score"]
+    config = {
+        "output": {"fps": _SWN7_FPS, "resolution": f"{_SWN7_W}x{_SWN7_H}"},
+        "theme_overrides": {"visual": {"canvas": {"width": _SWN7_W, "height": _SWN7_H, "fps": _SWN7_FPS}}},
+        "tracks": [
+            {"id": "picture", "kind": "visual"},
+            {"id": "tone-track", "kind": "audio", "volume": 0.5},
+            {"id": "score-track", "kind": "audio"},
+        ],
+        "clips": [
+            {"id": "pic", "track": "picture", "asset": "ramp", "clipType": "media", "at": 0, "hold": 3},
+            {"id": "tone", "track": "tone-track", "asset": "tone", "clipType": "media",
+             "at": 0, "hold": 2, "from": 0},
+            {"id": "score", "track": "score-track", "asset": "score", "clipType": "media",
+             "at": 1, "hold": 3, "from": 0},
+        ],
+    }
+    registry = {"assets": {
+        "ramp": {"type": "video", "file": str(media["ramp"])},
+        "tone": {"type": "audio", "file": str(media["tone"])},
+        "score": {"type": "audio", "file": str(media["score"])},
+    }}
+    assert structural_reasons(config) == []
+
+    rendered, out = _swn10_render_through_ffmpeg_route(tmp_path, monkeypatch, config, registry)
+
+    frame = _SWN7_SAMPLES_PER_FRAME
+    decoded = _swn7_ffmpeg("-i", str(out), "-f", "rawvideo", "-pix_fmt", "gray", "-")
+    frame_size = _SWN7_W * _SWN7_H
+    assert len(decoded) // frame_size == rendered.video.duration_frames == 96
+    assert abs(decoded[71 * frame_size] - 95) <= 1
+    assert all(max(decoded[i * frame_size:(i + 1) * frame_size]) <= _SWN10_BLACK_LUMA_MAX
+               for i in range(72, 96))
+
+    mix = _swn7_pcm(out, channels=2)
+    stem = {clip_id: _swn7_stem(tmp_path, config, registry, clip_id) for clip_id in ("tone", "score")}
+    upmix = 1 / 2 ** 0.5
+    tone_peak = _SWN7_SINE_FULL_SCALE * tone["volume"] * 0.5 * upmix
+    score_peak = _SWN7_SINE_FULL_SCALE * score_spec["volume"] * upmix
+    _swn7_assert_tone(stem["tone"], name="tone stem", length=72 * frame, onset=0, end=48 * frame,
+                      frequency=tone["frequency_hz"], peak=tone_peak)
+    _swn7_assert_tone(stem["score"], name="score stem", length=96 * frame, onset=24 * frame,
+                      end=96 * frame, frequency=score_spec["frequency_hz"], peak=score_peak)
+    assert abs(len(mix) - 96 * frame) <= _SWN7_LENGTH_TOLERANCE, (len(mix), 96 * frame)
+    # The tone stem is as long as the picture (72 frames); past it, it is silence.
+    tone_stem = list(stem["tone"]) + [0] * max(0, len(mix) - len(stem["tone"]))
+    length = min(len(mix), len(stem["score"]))
+    error = [abs(mix[i] - tone_stem[i] - stem["score"][i]) for i in range(length)]
+    assert max(error[:24 * frame - _SWN7_EDGE_TOLERANCE]) <= _SWN7_MIX_SAMPLE_TOLERANCE
+    assert max(error) <= _SWN7_LEVEL_TOLERANCE * (tone_peak + score_peak), ("mix != tone + score", max(error))
+    overlap = mix[24 * frame + _SWN7_EDGE_TOLERANCE:48 * frame - _SWN7_EDGE_TOLERANCE]
+    expected_rms = ((tone_peak ** 2 + score_peak ** 2) / 2) ** 0.5
+    assert abs(_swn7_rms(overlap) - expected_rms) <= _SWN7_LEVEL_TOLERANCE * expected_rms, (
+        "overlap rms", _swn7_rms(overlap), expected_rms)
+    _swn7_assert_tone(_swn7_difference(mix, stem["score"]), name="mix - score", length=96 * frame,
+                      onset=0, end=48 * frame, frequency=tone["frequency_hz"], peak=tone_peak)
+    _swn7_assert_tone(_swn7_difference(mix, tone_stem), name="mix - tone", length=96 * frame,
+                      onset=24 * frame, end=96 * frame, frequency=score_spec["frequency_hz"],
                       peak=score_peak)

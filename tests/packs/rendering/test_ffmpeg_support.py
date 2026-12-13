@@ -496,7 +496,6 @@ def test_png_overlay_command_preserves_current_text_audio_input_order(tmp_path: 
         ("transition", "unsupported transition"),
         ("opacity", "non-default opacity"),
         ("discarded_visual_audio", "embedded audio"),
-        ("overlapping_audio", "Overlapping audio"),
         ("fade", "audio fades"),
         ("missing_source", "source is missing"),
         ("missing_video_stream", "no video stream"),
@@ -560,17 +559,6 @@ def test_support_fails_closed_for_every_unsupported_semantic(
     elif case == "discarded_visual_audio":
         timeline_data["clips"][0]["volume"] = 1
         probes["video.mp4"] = _video_probe(audio=True)
-    elif case == "overlapping_audio":
-        timeline_data["clips"][1]["to"] = 2
-        timeline_data["clips"].append(
-            {
-                **copy.deepcopy(timeline_data["clips"][1]),
-                "id": "audio_2",
-                "at": 1.5,
-                "from": 2,
-                "to": 4,
-            }
-        )
     elif case == "fade":
         timeline_data["clips"][1]["params"] = {"fadeIn": 0.2}
     elif case == "missing_source":
@@ -684,6 +672,56 @@ def test_non_overlapping_audio_clips_concat_with_positional_silence(
     assert "adelay=delays=96000S:all=1[a1]" in filters
     assert filters.count("volume=0.200000") == 2
     assert "[abed][a0][a1]amix=inputs=3:duration=longest:normalize=0[aout]" in filters
+
+
+def test_overlapping_audio_clips_are_supported_and_mixed(tmp_path: Path) -> None:
+    """Plan 136 SWN-10: overlapping audio is no longer refused; the clips
+    are summed at their timeline positions (the overlap SWN-9 mixes)."""
+    timeline_data = _timeline()
+    timeline_data["clips"][1]["to"] = 2
+    timeline_data["clips"].append(
+        {
+            **copy.deepcopy(timeline_data["clips"][1]),
+            "id": "audio_2",
+            "at": 1.5,
+            "from": 2,
+            "to": 4,
+        }
+    )
+
+    report = _evaluate(tmp_path, timeline_data, _assets(tmp_path))
+    argv = command.build_render_command(_request(tmp_path), tmp_path)
+    filters = argv[argv.index("-filter_complex") + 1]
+
+    assert report.supported is True, report.reasons
+    assert not any("Overlapping audio" in reason for reason in report.reasons)
+    assert "adelay=delays=0S:all=1[a0]" in filters
+    assert "adelay=delays=72000S:all=1[a1]" in filters
+    # audio_2 ends at 3.5 s, inside the 4 s picture: nothing is padded.
+    assert "anullsrc=r=48000:cl=stereo,atrim=end_sample=192000[abed]" in filters
+    assert "tpad=stop_mode=add" not in filters
+    assert "[abed][a0][a1]amix=inputs=3:duration=longest:normalize=0[aout]" in filters
+
+
+def test_audio_past_the_picture_renders_to_its_end_over_black(tmp_path: Path) -> None:
+    """Plan 136 SWN-10: the render lasts until the end of the last clip on
+    any track. A 2 s picture under 4 s of audio is padded with 2 s (60
+    frames) of black, the mix runs 4 s, and nothing is stream-copied."""
+    timeline_data = _timeline()
+    timeline_data["clips"][0]["to"] = 2
+
+    report = _evaluate(tmp_path, timeline_data, _assets(tmp_path))
+    argv = command.build_render_command(_request(tmp_path), tmp_path)
+    filters = argv[argv.index("-filter_complex") + 1]
+
+    assert report.supported is True, report.reasons
+    assert not any("ends outside the visual frame bounds" in reason for reason in report.reasons)
+    assert report.features["stream_copy"] is False
+    assert report.features["concat_copy"] is False
+    assert command.picture_and_render_end_frames(timeline_data) == (60, 120)
+    assert "[vpicture]tpad=stop_mode=add:stop=60:color=black[vout]" in filters
+    assert "anullsrc=r=48000:cl=stereo,atrim=end_sample=192000[abed]" in filters
+    assert argv[argv.index("-c:v") + 1] == "libx264"
 
 
 def test_visual_only_command_has_no_synthesized_audio_and_reports_none(
