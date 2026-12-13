@@ -2983,7 +2983,10 @@ def test_command_inventory_actual_request_validation_journals_first_failure_befo
     from astrid.core.execution import custody_broker as cb, process_group as pg
     root=tmp_path/"checkout";root.mkdir();state=tmp_path/"state";state.write_text("{}")
     git=tmp_path/"git";git.write_text("#!/bin/sh\nexit 0\n");git.chmod(0o700)
-    env=dict(os.environ,PATH=str(tmp_path))
+    # A fixed caller environment: this request crosses the real 16 KiB frame
+    # limit check, so inheriting the ambient process environment (large on
+    # hosted CI) would make the fixture fail on frame size, not validation.
+    env={"PATH":str(tmp_path),"HOME":str(tmp_path),"LANG":"C.UTF-8"}
     policy={"state_path":str(state),"state_sha256":cb._digest_bytes(state.read_bytes()),
         "roots":{str(root):[str(root)]},"cwd":str(tmp_path),"environment":env,
         "git":str(git),"git_sha256":cb._digest_bytes(git.read_bytes())}
