@@ -160,13 +160,38 @@ def test_publication_contract_producer_upload_fenced_settlement_roundtrip(tmp_pa
         assert completed.state == "succeeded"
         assert completed.result is not None
         settled_outputs = completed.result["outputs"]
-        assert len(settled_outputs) == 2
+        assert len(settled_outputs) == 4
         settled_by_filename = {output["filename"]: output for output in settled_outputs}
+        assert set(settled_by_filename) == {
+            FIXTURE_FILENAME,
+            MANIFEST_FILENAME,
+            "job.stdout.log",
+            "job.stderr.log",
+        }
+        settled_logs = {
+            output["variant_key"]: output
+            for output in settled_outputs
+            if output.get("role") == "log"
+        }
+        assert set(settled_logs) == {"job.stdout", "job.stderr"}
+        for variant_key, settled_log in settled_logs.items():
+            assert settled_log["filename"] == f"{variant_key}.log"
+            assert settled_log["name"] == variant_key
+            assert settled_log["output_port"] == "logs"
+            assert settled_log["media_type"] == "text/plain"
+            assert settled_log["size"] == 0
+            assert settled_log["digest"] == "sha256:" + hashlib.sha256(b"").hexdigest()
+            assert settled_log.get("durability", "durable") == "durable"
         expected_digest = "sha256:" + hashlib.sha256(FIXTURE_BYTES).hexdigest()
         expected_manifest_digest = "sha256:" + hashlib.sha256(MANIFEST_BYTES).hexdigest()
-        assert len(uploads) == 2
+        assert len(uploads) == 4
         uploads_by_filename = {filename: kwargs for filename, kwargs in uploads}
-        assert set(uploads_by_filename) == {FIXTURE_FILENAME, MANIFEST_FILENAME}
+        assert set(uploads_by_filename) == {
+            FIXTURE_FILENAME,
+            MANIFEST_FILENAME,
+            "job.stdout.log",
+            "job.stderr.log",
+        }
         for filename, media_type, output_port in (
             (FIXTURE_FILENAME, "video/mp4", "video"),
             (MANIFEST_FILENAME, "application/json", "manifest"),
@@ -180,6 +205,18 @@ def test_publication_contract_producer_upload_fenced_settlement_roundtrip(tmp_pa
             assert upload_kwargs["attempt_id"] == completed.attempt_id
             assert upload_kwargs["output_key"] == output_port
             assert upload_kwargs["output_port"] == output_port
+            assert upload_kwargs["fence"] >= 1
+            assert upload_kwargs["runtime_epoch"] == completed.runtime_epoch
+        for variant_key in ("job.stdout", "job.stderr"):
+            upload_kwargs = uploads_by_filename[f"{variant_key}.log"]
+            assert upload_kwargs["project_id"] is None
+            assert upload_kwargs["media_type"] == "text/plain"
+            assert upload_kwargs["filename"] == f"{variant_key}.log"
+            assert upload_kwargs["run_id"] == completed.run_id
+            assert upload_kwargs["task_id"] == task_id
+            assert upload_kwargs["attempt_id"] == completed.attempt_id
+            assert upload_kwargs["output_key"] == variant_key
+            assert upload_kwargs["output_port"] == "logs"
             assert upload_kwargs["fence"] >= 1
             assert upload_kwargs["runtime_epoch"] == completed.runtime_epoch
         settled = settled_by_filename[FIXTURE_FILENAME]
@@ -204,9 +241,20 @@ def test_publication_contract_producer_upload_fenced_settlement_roundtrip(tmp_pa
 
         managed_outputs, cursor = owner.list_managed_outputs(task_id)
         assert cursor is None
-        assert len(managed_outputs) == 2
+        assert len(managed_outputs) == 4
         managed_by_filename = {output.filename: output for output in managed_outputs}
-        assert set(managed_by_filename) == {FIXTURE_FILENAME, MANIFEST_FILENAME}
+        assert set(managed_by_filename) == {
+            FIXTURE_FILENAME,
+            MANIFEST_FILENAME,
+            "job.stdout.log",
+            "job.stderr.log",
+        }
+        managed_logs = {
+            output.variant_key: output
+            for output in managed_outputs
+            if output.role == "log"
+        }
+        assert set(managed_logs) == {"job.stdout", "job.stderr"}
         for filename, digest, media_type, role, primary, durability, size in (
             (FIXTURE_FILENAME, expected_digest, "video/mp4", "result", True, "durable", len(FIXTURE_BYTES)),
             (MANIFEST_FILENAME, expected_manifest_digest, "application/json", "auxiliary", False, "temporary", len(MANIFEST_BYTES)),
@@ -233,6 +281,26 @@ def test_publication_contract_producer_upload_fenced_settlement_roundtrip(tmp_pa
             assert isinstance(managed.provenance["fence"], int)
             assert managed.coverage == SOURCE_COVERAGE
             assert reread.coverage == SOURCE_COVERAGE
+        for variant_key, managed_log in managed_logs.items():
+            assert managed_log.task_id == task_id
+            assert managed_log.project_id is None
+            assert managed_log.object_id == managed_log.digest
+            assert managed_log.digest == "sha256:" + hashlib.sha256(b"").hexdigest()
+            assert managed_log.filename == f"{variant_key}.log"
+            assert "/" not in managed_log.filename
+            assert managed_log.media_type == "text/plain"
+            assert managed_log.size == 0
+            assert managed_log.manifest_ref is None
+            assert managed_log.generation_id is None
+            assert managed_log.role == "log"
+            assert managed_log.output_port == "logs"
+            assert managed_log.durability == "durable"
+            assert managed_log.state == "available"
+            assert managed_log.producer["capability_id"] == CAPABILITY_ID
+            assert managed_log.provenance["task_id"] == task_id
+            assert managed_log.provenance["attempt_id"] == managed_log.attempt_id
+            assert isinstance(managed_log.provenance["fence"], int)
+            assert managed_log.coverage is None
 
         generations = daemon.service.store.conn.execute(
             "SELECT COUNT(*) AS count FROM generations"
