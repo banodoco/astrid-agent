@@ -825,7 +825,7 @@ def test_cli_handled_handoff_refuses_policy_change_and_reports_saved_policy(case
     assert cli.main([*args, '--autostart', 'on']) == 1
     out = capsys.readouterr().out
     assert 'cannot apply setup choice changes (autostart)' in out
-    assert 'Astrid did NOT update: the installer refused to continue' in out
+    assert 'Astrid did NOT update: the installer could not continue.' in out
     assert not handoff.journal_path(c.service).exists() and not c.runtime_calls
     assert (c.service.selection.read_bytes(), snapshot(c.data)) == before
     assert_r0(c)

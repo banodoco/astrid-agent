@@ -485,7 +485,12 @@ def test_other_cli_operations_refuse_pending_registration(case, mode):
     state(manager, calls=[])
     result = subprocess.run([sys.executable, "-m", "astrid", "install", "--root", str(backend.root), mode],
                             capture_output=True, text=True, timeout=30)
-    assert result.returncode == 1 and "registration needs recovery" in result.stdout
+    if mode == "--uninstall":
+        from astrid.installer.boundary_handoff import UPGRADE_UNINSTALL_REFUSAL
+        expected = UPGRADE_UNINSTALL_REFUSAL
+    else:
+        expected = "registration needs recovery"
+    assert result.returncode == 1 and expected in result.stdout
     assert not state(manager)["calls"]
     assert registration.journal_path(backend.service).exists()
 
