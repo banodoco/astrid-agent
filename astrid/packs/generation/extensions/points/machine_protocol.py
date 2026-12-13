@@ -38,7 +38,9 @@ under "Generation machines". Its driver is the contract in miniature:
 ``binding`` returns the admitted owner (``get`` reads only the scoped
 ``<KIND>_KEY`` credential), per-call ``validate_policy`` refuses machine,
 lease, keep-warm and idle options at the policy top level and inside any
-``policy`` or ``preferences`` sub-mapping, retained policies accept those
+``policy`` or ``preferences`` sub-mapping, and refuses the lease of a
+separate ``execution_request.lifecycle`` (``validate_policy(policy,
+lifecycle=...)``), retained policies accept those
 lease options, and per-call ``recover`` returns the durable call ID recorded
 for the admitted attempt without resubmitting. Each driver's ``describe``
 supplies the machine record's real ``id``, ``placement`` (its kind) and
@@ -74,6 +76,20 @@ _LEASE_OPTIONS = frozenset({
 })
 _COMMON = frozenset({"describe", "poll", "cancel", "fetch", "failure_recorder", "entry_refusal"})
 _RETAINED = frozenset({"claim", "start", "release", "defer_cleanup", "release_after_storage_refusal"})
+_LEASE_MODES = frozenset({"keep_warm", "leave_running", "reuse_or_start_owned"})
+
+
+def lease_requested(lifecycle: Any) -> bool:
+    """Whether a normalized execution lifecycle asks to keep a machine warm.
+
+    ``terminate`` and an absent lifecycle keep nothing. ``keep_warm``,
+    ``leave_running``, ``reuse_or_start_owned`` and any idle timeout need a
+    lease, which only a retained machine or a local engine can honor.
+    """
+    if not isinstance(lifecycle, Mapping):
+        return False
+    mode = lifecycle.get("mode")
+    return (isinstance(mode, str) and mode in _LEASE_MODES) or lifecycle.get("idle_timeout_seconds") is not None
 
 
 def _is_not_synchronous(method: Any) -> bool:
@@ -252,8 +268,9 @@ class Machine:
             raise MachineRunError(f"{self.lifecycle} {name} requires host binding")
         return getattr(self._entry, name)
 
-    def validate_policy(self, policy: Mapping[str, Any]) -> None:
-        """Check the selected destination before any owner or provider is acquired."""
+    def validate_policy(self, policy: Mapping[str, Any], *,
+                        lifecycle: Mapping[str, Any] | None = None) -> None:
+        """Check the destination and its requested lifecycle before any owner or provider is acquired."""
         if self.lifecycle is None or self.contribution is None:
             raise MachineRunError("API 1 has no declared machine policy")
         if not isinstance(policy, Mapping) or policy.get("kind") != self.contribution.key:
@@ -262,6 +279,9 @@ class Machine:
             for options in (policy, policy.get("policy", {}), policy.get("preferences", {})):
                 if isinstance(options, Mapping) and _LEASE_OPTIONS.intersection(options):
                     raise MachineRunError("per-call machines refuse lease, keep-warm and idle options")
+            if lease_requested(lifecycle):
+                raise MachineRunError(
+                    "per-call machines refuse the lease, keep-warm and idle options of execution_request.lifecycle")
         # A validator can refuse, but cannot rewrite host approvals or select a fallback.
         if self._entry.validate_policy(deepcopy(dict(policy))) is not None:
             raise MachineRunError("validate_policy must raise on refusal and return None on success")

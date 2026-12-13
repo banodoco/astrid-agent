@@ -1900,7 +1900,11 @@ class GenerationFacade:
                     verbose=verbose, argv=argv, **controls)
         if inputs is not None:
             raise GenerationInputError('workflow inputs require an explicit target')
-        from astrid.core.generation.availability import require_bundled_workflow_available
+        if placement_policy is not None:
+            from .invocation import _refuse_per_call_lease
+
+            _refuse_per_call_lease(placement_policy, execution_request)
+        from astrid.core.generation.availability import require_bundled_workflow_available  # noqa: E405
         for member in (workflow, python):
             if isinstance(member, (str, Path)):
                 require_bundled_workflow_available(member)

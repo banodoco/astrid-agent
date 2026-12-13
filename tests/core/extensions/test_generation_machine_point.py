@@ -2204,3 +2204,105 @@ def test_documented_retained_accepts_lease_policy_and_runs_a_job(documented_pack
     assert bound.describe({"lease_id": "example-cloud-lease-1"}) == {
         "id": "example-cloud-lease-1", "placement": "rented",
         "machine": "example_cloud.rented"}
+
+
+@pytest.mark.parametrize("lifecycle", [
+    {"mode": "keep_warm"}, {"mode": "keep_warm", "idle_timeout_seconds": 60},
+    {"mode": "leave_running"}, {"mode": "reuse_or_start_owned"},
+])
+def test_per_call_refuses_an_execution_lifecycle_lease_before_binding(machines, lifecycle):
+    provider = _Call()
+    entry = machine_run.resolve_machine("burst", machines(burst=(2, provider, PER_CALL)))
+    for policy in ({"kind": "burst"}, {"kind": "burst", "policy": {"engine": "comfyui"}}):
+        with pytest.raises(MachineRunError, match="execution_request.lifecycle"):
+            entry.validate_policy(policy, lifecycle=lifecycle)
+    assert provider.events == []
+
+
+@pytest.mark.parametrize("lifecycle", [None, {}, {"mode": "terminate"}])
+def test_per_call_accepts_a_lifecycle_that_keeps_nothing(machines, lifecycle):
+    provider = _Call()
+    entry = machine_run.resolve_machine("burst", machines(burst=(2, provider, PER_CALL)))
+    entry.validate_policy({"kind": "burst"}, lifecycle=lifecycle)
+    assert provider.events == []
+
+
+def test_retained_machine_accepts_an_execution_lifecycle_lease(machines):
+    shared = _Retained()
+    entry = machine_run.resolve_machine("rented", machines(rented=(2, shared, RETAINED)))
+    policy = {"kind": "rented", "engine": "comfyui", "idle_timeout_s": 60}
+    entry.validate_policy(policy, lifecycle={"mode": "keep_warm", "idle_timeout_seconds": 600})
+    assert shared.events == []
+
+
+class _MachineJobReached(Exception):
+    """The host admitted the policy and lifecycle up to machine acquisition."""
+
+
+def _lifecycle_host(host_case, monkeypatch, machine, policy, lifecycle):
+    """Admit one target policy and lifecycle through the real host boundary."""
+    import json
+
+    manifest = host_case.root.parent / "pack" / "executor.yaml"
+    definition = json.loads(manifest.read_text())
+    definition["metadata"]["host_placement_policy"] = True
+    manifest.write_text(json.dumps(definition))
+    host = host_case.host
+    host.discover()
+    bindings = []
+
+    def admitted(kind, **kwargs):
+        bindings.append(kind)
+        return object(), machine
+
+    def machine_job(*args, **kwargs):
+        raise _MachineJobReached
+
+    monkeypatch.setattr(host, "_host_target_bindings", admitted)
+    monkeypatch.setattr(host, "_run_machine_job", machine_job)
+    task = {"task": {
+        "id": "task-result", "capability": "test.echo", "project_id": "demo", "run_id": "run-result",
+        "attempt_id": "attempt-result", "fence": 3, "runtime_epoch": 1, "input_object_ids": [],
+        "execution_binding": {
+            "actual_target": {"kind": "local"}, "resolved_target": {"kind": "default"},
+            "verification": {"method": "credential_claim", "verified": True,
+                            "evidence_digest": "sha256:" + "a" * 64},
+            "executor_incarnation": "fixture-host-birth", "binding_id": "binding-1", "session_id": "session-1",
+            "task_id": "task-result", "run_id": "run-result", "attempt_id": "attempt-result",
+            "fence": 3, "runtime_epoch": 1, "capability_id": "test.echo"},
+        "spec": {"spec": {"inputs": {"placement_policy": json.dumps(policy)}},
+                 "execution_request": {"target": {"kind": "default"}, "lifecycle": lifecycle}},
+    }}
+    return host, task, bindings
+
+
+@pytest.mark.parametrize("lifecycle", [
+    {"mode": "keep_warm", "idle_timeout_seconds": 60}, {"mode": "leave_running"},
+])
+def test_host_refuses_a_lease_lifecycle_for_a_per_call_machine_before_acquisition(
+        machines, host_case, monkeypatch, lifecycle):  # noqa: F811
+    from astrid.core.execution import generic_host
+
+    provider = _Call()
+    entry = machine_run.resolve_machine("burst", machines(burst=(2, provider, PER_CALL)))
+    host, task, bindings = _lifecycle_host(
+        host_case, monkeypatch, entry, {"kind": "burst", "lifecycle": "per_call", "paid": False}, lifecycle)
+    with pytest.raises(generic_host.HostError, match="admitted machine refused the execution lifecycle"):
+        host.run_task(task, lease_token="lease-result")
+    assert bindings == ["burst"] and provider.events == []
+    assert host_case.runtime.failures[0][2].startswith("admitted machine refused the execution lifecycle")
+
+
+@pytest.mark.parametrize("kind,declarations,lifecycle", [
+    ("rented", RETAINED, {"mode": "keep_warm", "idle_timeout_seconds": 60}),
+    ("burst", PER_CALL, {"mode": "terminate"}),
+])
+def test_host_admits_a_retained_lease_and_a_lifecycle_that_keeps_nothing(
+        machines, host_case, monkeypatch, kind, declarations, lifecycle):  # noqa: F811
+    driver = _Retained() if kind == "rented" else _Call()
+    entry = machine_run.resolve_machine(kind, machines(**{kind: (2, driver, declarations)}))
+    policy = {"kind": kind, "lifecycle": "retained" if kind == "rented" else "per_call"}
+    host, task, bindings = _lifecycle_host(host_case, monkeypatch, entry, policy, lifecycle)
+    with pytest.raises(_MachineJobReached):
+        host.run_task(task, lease_token="lease-result")
+    assert bindings == [kind] and driver.events == []
