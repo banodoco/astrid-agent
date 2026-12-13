@@ -26,6 +26,7 @@ def _check_paid_job(job, task_data, metadata):
 
     from .build_commitment import retain_context
     from .generic_host import _admitted_task_spec
+    from .machine_attempts import SubmissionUncertain, paid_submission_pending
 
     attempt = job.require_attempt()
     authority = _admitted_task_spec(task_data).get("authority_context", {})
@@ -43,6 +44,8 @@ def _check_paid_job(job, task_data, metadata):
             build_commitment=authority.get("build_commitment"),
         )
     except (TypeError, ValueError) as exc:
+        if paid_submission_pending(job.policy["approval_ref"], attempt=attempt):
+            raise SubmissionUncertain(f"{exc} with an outstanding provider call") from exc
         raise HostError(str(exc)) from exc
     if (approval.account_id != attempt.account_id or approval.project_id != attempt.project_id
             or approval.provider_binding != attempt.provider_binding or approval.request_sha256 != request):

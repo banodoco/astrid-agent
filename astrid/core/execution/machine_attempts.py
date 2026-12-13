@@ -361,6 +361,87 @@ def _reconcile(journal, attempt, call_id, destination, manifest_sha256):
             "process_id": evidence.process_id, "returncode": evidence.returncode}
 
 
+class SubmissionUncertain(MachineRunError):
+    """The provider may have accepted the call. A new task could duplicate it."""
+
+    def __init__(self, reason):
+        fix = "Reconcile the original attempt with the provider. Do not resubmit."
+        super().__init__(f"machine submission uncertain: {reason}. {fix}",
+                         code="machine_submission_uncertain", fix=fix)
+
+
+def _mark_paid_transport(journal, attempt):
+    """Distinguish a possible paid call from a reservation refused before transport."""
+    with journal._transaction(attempt) as db:
+        if journal._row(db, attempt)["call_id"] is not None:
+            raise SubmissionUncertain("a competing lookup already recorded a provider call")
+        db.execute("CREATE TABLE IF NOT EXISTS paid_transport (identity TEXT PRIMARY KEY)")
+        db.execute("INSERT INTO paid_transport VALUES(?)", (attempt.idempotency_key,))
+
+
+def paid_submission_pending(reference, *, attempt=None):
+    """Diagnostic only, after refusal. Never reserve, recover or authorize a call."""
+    from astrid.core.foundation.paths import REPO_ROOT
+    from astrid.sdk.storage_root import resolve_runtime_data_root
+
+    from .generic_host import GenericPackHost
+    from .host_errors import HostError
+
+    try:
+        validate_digest(reference)
+        directory = resolve_runtime_data_root() / "machine-attempts"
+        if directory.resolve().is_relative_to(REPO_ROOT):
+            return False
+        path = directory / "attempts.sqlite3"
+        with GenericPackHost._open_attempt_directory(directory, private_root=directory):
+            identity = SQLiteMachineAttemptJournal._check_file(path)
+            for suffix in ("-journal", "-wal", "-shm"):
+                try:
+                    SQLiteMachineAttemptJournal._check_file(Path(str(path) + suffix))
+                except FileNotFoundError:
+                    pass
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                if SQLiteMachineAttemptJournal._check_file(path) != identity:
+                    return False
+                row = db.execute("""
+                    SELECT identity, approval, fence FROM paid_calls
+                    JOIN attempts USING (identity, approval, fence)
+                    JOIN paid_transport USING (identity)
+                    WHERE reference=? AND call_id IS NULL
+                """, (reference,)).fetchone()
+    except (HostError, MachineRunError, OSError, TypeError, ValueError, sqlite3.Error):
+        # A missing or unreadable witness cannot override the original refusal.
+        return False
+    return row is not None and (attempt is None or row == (
+        attempt.idempotency_key, attempt.approval_sha256, attempt.fence))
+
+
+def _recover_submission(machine, attempt, *, submit_error=None):
+    try:
+        return machine.recover(attempt)
+    except Exception as exc:
+        if submit_error is None:
+            raise SubmissionUncertain("no authenticated recovery") from exc
+        error = SubmissionUncertain("lost acknowledgement and no authenticated recovery")
+        error.add_note(f"Provider lookup failed ({type(exc).__name__})")
+        raise error from submit_error
+
+
+def _commit_submission(journal, attempt, call_id):
+    try:
+        journal.commit_call_id(attempt, call_id)
+    except Exception as exc:
+        # A failed acknowledgement can follow a successful SQLite commit.
+        # Continue only with the same ID under the original owner and fence.
+        error = SubmissionUncertain("lost acknowledgement while recording the provider call ID")
+        try:
+            if journal.call_id(attempt) == call_id:
+                return
+        except (OSError, RuntimeError, sqlite3.Error) as lookup:
+            error.add_note(f"Journal readback failed ({type(lookup).__name__})")
+        raise error from exc
+
+
 def run_per_call(machine, job, *, journal, destination, cancelled, poll_seconds, sleep, on_claim, on_failure):
     """Submit once or reattach, then arbitrate cancellation versus verified publication."""
     from astrid.core.execution.machine_run import _report_failure
@@ -376,17 +457,35 @@ def run_per_call(machine, job, *, journal, destination, cancelled, poll_seconds,
         if journal.reserve_submit(attempt):
             if destination.exists() and any(destination.iterdir()):
                 raise MachineRunError("machine destination is not empty")
-            call_id = machine.submit(job, cancelled=cancelled)
-            journal.commit_call_id(attempt, call_id)
+            submitting = False
+
+            def submit_cancelled():
+                # The adapter revalidates policy and checks cancellation before
+                # it enters the provider. Failures up to this point are refusals.
+                nonlocal submitting
+                stop = cancelled()
+                if not stop and not submitting:
+                    if machine.paid:
+                        _mark_paid_transport(journal, attempt)
+                    submitting = True
+                return stop
+
+            try:
+                call_id = machine.submit(job, cancelled=submit_cancelled)
+            except Exception as exc:
+                if not submitting:
+                    raise
+                call_id = _recover_submission(machine, attempt, submit_error=exc)
+            _commit_submission(journal, attempt, call_id)
         else:
             stage = "recover"
-            call_id = journal.call_id(attempt)
+            try:
+                call_id = journal.call_id(attempt)
+            except Exception as exc:
+                raise SubmissionUncertain("could not read the reserved call ID") from exc
             if call_id is None:
-                try:
-                    call_id = machine.recover(attempt)
-                except Exception as exc:
-                    raise MachineRunError("submission uncertain: no authenticated recovery") from exc
-                journal.commit_call_id(attempt, call_id)
+                call_id = _recover_submission(machine, attempt)
+                _commit_submission(journal, attempt, call_id)
 
         def check_cancel():
             nonlocal stage

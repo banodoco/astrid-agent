@@ -2688,6 +2688,37 @@ def _kernel_invoke(
     except ExecutionRequestError as exc:
         raise CapabilityValidationError(str(exc)) from exc
     paid_policy = None
+
+    def pending_call_error(reason):
+        if paid_policy is None:
+            return None
+        from astrid.core.execution.machine_attempts import (
+            SubmissionUncertain,
+            paid_submission_pending,
+        )
+
+        if paid_submission_pending(paid_policy.get("approval_ref")):
+            return SubmissionUncertain(reason)
+        return None
+
+    def approved_key():
+        try:
+            key = _paid_machine_key(
+                paid_policy, project=project, inputs=spec["inputs"],
+                metadata=(generation_intent or {}).get("metadata", {}),
+                authority=idempotency_context, idempotency_key=idempotency_key,
+            )
+            if rerun:
+                raise CapabilityValidationError("Cannot rerun a paid call. Check the original task.")
+            return key
+        except CapabilityValidationError as exc:
+            # An expired approval cannot be used even to replay task creation.
+            # Preserve the host's outstanding-call warning without dispatch.
+            error = pending_call_error(str(exc).rstrip("."))
+            if error is not None:
+                raise CapabilityValidationError(str(error), details={"code": error.code}) from exc
+            raise
+
     if str(capability.id) == "vibecomfy.run":
         raw_policy = spec["inputs"].get("placement_policy")
         if raw_policy:
@@ -2699,13 +2730,7 @@ def _kernel_invoke(
                 raise CapabilityValidationError("invalid generation placement policy")
             if policy.get("paid") or "approval_ref" in policy:
                 paid_policy = policy
-                idempotency_key = _paid_machine_key(
-                    policy, project=project, inputs=spec["inputs"],
-                    metadata=(generation_intent or {}).get("metadata", {}),
-                    authority=idempotency_context, idempotency_key=idempotency_key,
-                )
-                if rerun:
-                    raise CapabilityValidationError("a paid rerun requires a new approval")
+                idempotency_key = approved_key()
         # Canonical sibling/source invocations use the same preflight as the
         # direct remote task route.  Convert request-owned descriptors into the
         # preflight view when callers supplied only the frozen request, and do
@@ -3185,9 +3210,7 @@ def _kernel_invoke(
         request = dict(request)
         if paid_policy is not None:
             # Runtime object preflight may have outlasted the approval.
-            _paid_machine_key(paid_policy, project=project, inputs=spec["inputs"],
-                              metadata=(generation_intent or {}).get("metadata", {}),
-                              authority=idempotency_context, idempotency_key=idempotency_key)
+            approved_key()
         if _recovery is None:
             return create_task(**request)
         prepare = getattr(tasks, "prepare_admission", None)
@@ -3219,13 +3242,28 @@ def _kernel_invoke(
             _recovery.freeze(prepared.data, metadata=_recovery_metadata or {})
         return dispatch(prepared.data)
 
+    def unresolved_submission(task):
+        if _task_state(task) not in _FAILED_TASK_STATES:
+            return None
+        result = task.get("result")
+        if isinstance(result, Mapping):
+            for field in ("error", "host_failure"):
+                failure = result.get(field)
+                if isinstance(failure, Mapping) and failure.get("code") == "machine_submission_uncertain":
+                    return failure
+        # A replay can omit the failure payload. Check the outstanding call
+        # before offering any advice about another paid invocation.
+        pending = pending_call_error("provider call ID not recorded")
+        return pending.to_envelope() if pending is not None else None
+
     submitted_at = datetime.now(timezone.utc)
     with timing_stage("task creation"):
         data, rejection = _admission_resource(admit(admission))
     if rejection is not None:
         return "", "", "", None, {"ok": False, "error": rejection}, False, None
     replay = _admission_replay(data, submitted_at)
-    if replay is not None and _task_state(data) in _FAILED_TASK_STATES and rerun:
+    failure = unresolved_submission(data)
+    if replay is not None and _task_state(data) in _FAILED_TASK_STATES and rerun and failure is None:
         # The deterministic key returned the earlier failed task. A rerun
         # admits a fresh task under a new key; the failed one stays as history.
         # (With a recovery receipt the new admission replaces the frozen one.)
@@ -3235,6 +3273,7 @@ def _kernel_invoke(
             data, rejection = _admission_resource(admit(admission, replace_frozen=True))
         if rejection is not None:
             return "", "", "", None, {"ok": False, "error": rejection}, False, None
+        failure = unresolved_submission(data)
 
     run_id = str(data.get("run_id") or "")
     task_id = str(data.get("task_id") or "")
@@ -3245,28 +3284,6 @@ def _kernel_invoke(
     if _recovery is not None:
         _recovery.locate(data)
     attempt_id = str(data.get("attempt_id") or "")
-    if replay is not None and _task_state(data) in _FAILED_TASK_STATES:
-        # Refuse silently re-serving a failure: say what was replayed and how to run it again.
-        error = {
-            "code": "replayed_failed_task",
-            "message": (
-                f"task {task_id} already {_task_state(data)} with this exact input "
-                f"(created {replay['created_at']}); it was replayed, not re-run. "
-                + ("A fresh paid call requires a new approval." if paid_policy is not None
-                   else "Pass rerun=True (CLI: --rerun) to admit a fresh task.")
-            ),
-            "details": {"task_id": task_id, "run_id": run_id, "replayed": replay},
-        }
-        return run_id, task_id, attempt_id, None, {
-            "ok": False,
-            "run_id": run_id,
-            "kernel_run_id": run_id,
-            "kernel_task_id": task_id,
-            "kernel_attempt_id": attempt_id,
-            "task": dict(data),
-            "replayed": replay,
-            "error": error,
-        }, False, None
     raw_result = {
         "ok": True,
         "run_id": run_id,
@@ -3277,6 +3294,28 @@ def _kernel_invoke(
     }
     if replay is not None:
         raw_result["replayed"] = replay
+    if failure is not None:
+        # A terminal task may already be visible inside the replay clock skew.
+        error = {
+            "code": failure["code"],
+            "message": failure.get("message") or "Machine submission uncertain. Do not resubmit.",
+            "details": {"task_id": task_id, "run_id": run_id, "attempt_id": attempt_id},
+        }
+        return run_id, task_id, attempt_id, None, {**raw_result, "ok": False, "error": error}, False, None
+    if replay is not None and _task_state(data) in _FAILED_TASK_STATES:
+        # Refuse silently re-serving a failure: say what was replayed and how to run it again.
+        error = {
+            "code": "replayed_failed_task",
+            "message": (
+                f"task {task_id} already {_task_state(data)} with this exact input "
+                f"(created {replay['created_at']}); it was replayed, not re-run. "
+                + ("Confirm the original call is settled. Any later paid call requires a new approval."
+                   if paid_policy is not None
+                   else "Pass rerun=True (CLI: --rerun) to admit a fresh task.")
+            ),
+            "details": {"task_id": task_id, "run_id": run_id, "replayed": replay},
+        }
+        return run_id, task_id, attempt_id, None, {**raw_result, "ok": False, "error": error}, False, None
     return run_id, task_id, attempt_id, None, raw_result, True, None
 
 

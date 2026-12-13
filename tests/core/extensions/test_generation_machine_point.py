@@ -20,6 +20,7 @@ from astrid.core.execution.machine_run import (
 )
 from astrid.core.extensions import registry as reg
 from astrid.core.extensions.registry import ExtensionRegistry, ExtensionUnavailable
+from tests.test_generic_host_result_json import host_case as host_case
 
 REQUIRED = ("claim", "start", "poll", "cancel", "fetch", "release")
 
@@ -1627,6 +1628,119 @@ def test_paid_call_recovers_when_host_loses_the_acknowledgement(paid_job, monkey
     assert len(paid_job.transfers) == 1
     operations = [event[0] for event in paid_job.events]
     assert operations.count("submit") == operations.count("recover") == operations.count("fetch") == 1
+
+
+def _lose_submit_response(provider, monkeypatch, error):
+    submit = provider.submit
+
+    def lose_response(job, *, cancelled):
+        submit(job, cancelled=cancelled)
+        raise error
+
+    monkeypatch.setattr(provider, "submit", lose_response)
+
+
+@pytest.mark.parametrize("lost", ["response", "commit_ack"])
+def test_paid_host_reconciles_accepted_call_before_returning(paid_job, monkeypatch, lost):
+    from astrid.core.execution.machine_attempts import SQLiteMachineAttemptJournal
+
+    p = paid_job
+    if lost == "response":
+        _lose_submit_response(p.provider, monkeypatch, TimeoutError("provider response lost"))
+    else:
+        commit = SQLiteMachineAttemptJournal.commit_call_id
+
+        def lose_commit_ack(journal, attempt, call_id):
+            commit(journal, attempt, call_id)
+            raise OSError("commit acknowledgement lost")
+
+        monkeypatch.setattr(SQLiteMachineAttemptJournal, "commit_call_id", lose_commit_ack)
+
+    receipt = p.execute()
+    assert receipt["id"] == "call-1" and receipt["process_id"] == 7913
+    assert p.execute() == receipt
+    operations = [event[0] for event in p.events]
+    assert len(p.transfers) == operations.count("submit") == operations.count("fetch") == 1
+    assert operations.count("recover") == (1 if lost == "response" else 0)
+
+
+@pytest.mark.parametrize("lost", ["response", "commit"])
+def test_unresolved_paid_submission_survives_failure_settlement_and_expiry(
+        paid_job, host_case, monkeypatch, lost):  # noqa: F811
+    import json
+    import ssl
+
+    from astrid.core.execution import generic_host
+    from astrid.core.execution.machine_attempts import SQLiteMachineAttemptJournal
+
+    p = paid_job
+    original = OSError("private transport detail")
+    if lost == "response":
+        def unavailable(attempt):
+            assert attempt == p.provider.job.attempt
+            p.events.append(("recover", attempt.key))
+            # A TLS error normally takes precedence during host normalization.
+            raise ssl.SSLCertVerificationError("lookup unavailable")
+
+        _lose_submit_response(p.provider, monkeypatch, original)
+        monkeypatch.setattr(p.provider, "recover", unavailable)
+    else:
+        def fail_commit(*args):
+            raise original
+
+        monkeypatch.setattr(SQLiteMachineAttemptJournal, "commit_call_id", fail_commit)
+
+    # Keep the real host's task, failure publication and local receipt. Replace
+    # its CPU child with the admitted machine fixture under the same owner.
+    task = host_case.task["task"]
+    task["project_id"] = p.task["project_id"]
+    owner = dict(task_id=task["id"], attempt_id=task["attempt_id"], fence=task["fence"])
+    monkeypatch.setattr(host_case.host, "_run_command_definition", lambda *a, **kw: p.execute(**owner))
+    with pytest.raises(MachineRunError, match="submission uncertain") as caught:
+        host_case.host.run_task(host_case.task, lease_token="lease-result")
+    assert caught.value.__cause__ is original
+    assert p.provider.calls == {p.provider.job.attempt.key: "call-1"}
+    assert not host_case.runtime.settlements
+    ((task_id, _, message, failure),) = host_case.runtime.failures
+    receipt = json.loads((host_case.root / "result.json").read_text())
+    assert task_id == task["id"] and receipt["status"] == "failed"
+    assert receipt["error"]["code"] == failure["structured_error"]["code"] == "machine_submission_uncertain"
+    assert failure["result"]["host_failure"]["code"] == receipt["error"]["code"]
+    assert failure["retryable"] is False and "Do not resubmit" in message
+    assert "private transport detail" not in str(failure) and "private transport detail" not in message
+
+    p.approver.now += 60
+    before = list(p.events)
+    with pytest.raises(MachineRunError, match="submission uncertain.*expired") as replay:
+        p.execute(**owner)
+    assert replay.value.code == receipt["error"]["code"]
+    with pytest.raises(generic_host.HostError, match="expired"):
+        p.execute(**{**owner, "fence": 8})
+    assert len(host_case.runtime.failures) == 1
+    assert p.events == before
+    assert len(p.transfers) == 1
+    assert not any(event[0] in {"poll", "fetch"} for event in p.events)
+
+
+def test_paid_refusal_in_submit_adapter_is_not_an_uncertain_call(paid_job, monkeypatch):
+    from astrid.core.execution.host_errors import HostError
+
+    p = paid_job
+    validations = []
+
+    def refuse_recheck(policy):
+        validations.append(policy)
+        if len(validations) == 2:
+            raise MachineRunError("provider policy refused")
+
+    monkeypatch.setattr(p.provider, "validate_policy", refuse_recheck)
+    with pytest.raises(MachineRunError, match="provider policy refused") as caught:
+        p.execute()
+    assert caught.value.code is None
+    p.approver.now += 60
+    with pytest.raises(HostError, match="expired"):
+        p.execute()
+    assert not p.transfers and p.events == [("binding",)]
 
 
 @pytest.mark.parametrize("change", ["account", "project", "pack", "provider", "build", "wire", "file",
