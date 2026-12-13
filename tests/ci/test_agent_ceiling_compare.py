@@ -3,6 +3,7 @@
 Each case builds a small log archive (one `<N>_<job>.txt` per job, GitHub timestamps on every line) and compares it
 with a ceiling and a baseline pass list.
 """
+import datetime as _dt
 import importlib.util
 from pathlib import Path
 
@@ -838,3 +839,113 @@ def test_counted_jobs_emit_summary_rows():
     assert "-rP" not in ci
     assert ci.count("python -m pytest -q -rA tests/test_installer_windows_tasks.py") == 1
     assert '"$RUNNER_TEMP/installed-venv/bin/pytest" -q -rA -m installed' in lanes
+
+
+# --- moving-group expiry (fifth column): a row is valid strictly before its expiry, then fails closed ---------
+
+NOW = _dt.datetime(2026, 6, 1, 12, 0, tzinfo=_dt.timezone.utc)
+MEMBER = "tests/m.py::test_member"
+
+
+def expiry_file(tmp_path, *cells):
+    path = tmp_path / "moving_exp.tsv"
+    path.write_text("group\tjob family\tid\tmessage regex\texpiry\n" + "\t".join(("flaky", "opt-in", MEMBER, "listener owner", *cells)) + "\n")
+    return path
+
+
+def test_moving_row_without_expiry_is_kept_and_unchanged(tmp_path):
+    path = tmp_path / "m.tsv"
+    path.write_text(f"flaky\topt-in\t{MEMBER}\tlistener owner\n")
+    rows, expired = cmp.read_moving(path, now=NOW)
+    assert len(rows) == 1 and rows[0][3].search("the listener owner left") and expired == []
+
+
+def test_moving_row_with_future_expiry_is_kept(tmp_path):
+    rows, expired = cmp.read_moving(expiry_file(tmp_path, "2026-06-01T12:01Z"), now=NOW)
+    assert len(rows) == 1 and expired == []
+
+
+def test_moving_row_past_expiry_is_dropped_and_reported(tmp_path):
+    rows, expired = cmp.read_moving(expiry_file(tmp_path, "2026-06-01T11:59Z"), now=NOW)
+    assert rows == [] and expired == [("flaky", "opt-in", MEMBER, "2026-06-01T11:59Z")]
+
+
+def test_moving_row_at_exact_expiry_is_expired(tmp_path):
+    rows, expired = cmp.read_moving(expiry_file(tmp_path, "2026-06-01T12:00Z"), now=NOW)
+    assert rows == [] and len(expired) == 1
+
+
+@pytest.mark.parametrize("bad", ["2026-13-01T00:00Z", "2026-06-01T12:00", "2026-06-01 12:00Z", "2026-06-01T12:00:00Z",
+                                 "2026-06-01T12:00+00:00", "2026-6-1T12:0Z", "2026-06-01t12:00z",
+                                 " 2026-06-01T12:00Z", "   ", "", "garbage"])
+def test_moving_row_malformed_expiry_is_an_error(tmp_path, bad):
+    with pytest.raises(ValueError, match="bad expiry"):
+        cmp.read_moving(expiry_file(tmp_path, bad), now=NOW)
+
+
+def test_moving_row_with_a_sixth_column_is_an_error(tmp_path):
+    with pytest.raises(ValueError, match="4 or 5 columns"):
+        cmp.read_moving(expiry_file(tmp_path, "2026-06-02T00:00Z", "extra"), now=NOW)
+
+
+def test_moving_header_with_expiry_column_is_skipped(tmp_path):
+    rows, _ = cmp.read_moving(expiry_file(tmp_path, "2999-01-01T00:00Z"), now=NOW)
+    assert [r[0] for r in rows] == ["flaky"]
+
+
+def test_a_naive_now_is_rejected(tmp_path):
+    with pytest.raises(ValueError, match="timezone-aware"):
+        cmp.read_moving(expiry_file(tmp_path, "2999-01-01T00:00Z"), now=_dt.datetime(2026, 6, 1))
+
+
+def _member_failed():
+    return dict(BASE_FAILED, **{"opt-in": [(MEMBER, "RuntimeError: listener owner vanished")]})
+
+
+def test_an_expired_moving_member_with_its_message_is_new(files, capsys):
+    code, out = run(files, write_archive(files["tmp"] / "cand", failed=_member_failed()), capsys,
+                    "--moving", str(expiry_file(files["tmp"], "2000-01-01T00:00Z")))
+    assert code == 1 and f"FAIL opt-in | {MEMBER}" in out and "EXPIRED moving group flaky" in out and "RESULT: FAIL" in out
+
+
+def test_an_unexpired_moving_member_with_its_message_is_moving(files, capsys):
+    code, out = run(files, write_archive(files["tmp"] / "cand", failed=_member_failed()), capsys,
+                    "--moving", str(expiry_file(files["tmp"], "2999-01-01T00:00Z")))
+    assert code == 0 and f"moving opt-in | {MEMBER}" in out and "RESULT: PASS" in out and "EXPIRED" not in out
+
+
+def test_an_expired_moving_member_on_the_ceiling_is_new_not_known(files, capsys):
+    with files["ceiling"].open("a") as handle:
+        handle.write(f"opt-in\t{MEMBER}\n")
+    code, out = run(files, write_archive(files["tmp"] / "cand", failed=_member_failed()), capsys,
+                    "--moving", str(expiry_file(files["tmp"], "2000-01-01T00:00Z")))
+    assert code == 1 and f"FAIL opt-in | {MEMBER}" in out and "expired 2000-01-01T00:00Z" in out
+
+
+def test_a_malformed_expiry_exits_2(files, capsys):
+    code = cmp.main([str(write_archive(files["tmp"] / "cand")), "--ceiling", str(files["ceiling"]),
+                     "--baseline", str(files["baseline"]), "--expect-jobs", EXPECT,
+                     "--moving", str(expiry_file(files["tmp"], "2999-01-01T00:00"))])
+    assert code == 2 and "bad expiry" in capsys.readouterr().err
+
+
+def test_expired_report_does_not_leak_between_runs(files, capsys):
+    run(files, write_archive(files["tmp"] / "cand", failed=_member_failed()), capsys,
+        "--moving", str(expiry_file(files["tmp"], "2000-01-01T00:00Z")))
+    _, out = run(files, write_archive(files["tmp"] / "cand2"), capsys)
+    assert "EXPIRED" not in out
+
+
+def test_repo_darwin_render_group_is_exact_and_time_boxed():
+    """DECISION #4341 7670892715: exactly 2 darwin ids, one message, expiring 2026-12-16T23:59Z."""
+    rows, expired = cmp.read_moving(ROOT / "ci" / "agent-moving-groups.tsv",
+                                    now=_dt.datetime(2026, 12, 13, tzinfo=_dt.timezone.utc))
+    group = [r for r in rows if r[0] == "darwin-render-custody"]
+    assert sorted(r[2] for r in group) == [
+        "tests/packs/test_audio_render.py::AudioRenderTest::test_rendered_mp4_contains_audio_stream",
+        "tests/packs/test_text_card_render.py::TextCardRenderTest::test_text_card_render_smoke"]
+    assert {r[1] for r in group} == {"darwin native"}
+    assert all(r[3].pattern == "render service failed: candidate reconciliation budget ran out" for r in group)
+    _, later = cmp.read_moving(ROOT / "ci" / "agent-moving-groups.tsv",
+                               now=_dt.datetime(2026, 12, 16, 23, 59, tzinfo=_dt.timezone.utc))
+    assert sorted(e[0] for e in later if e[0] == "darwin-render-custody") == ["darwin-render-custody"] * 2
