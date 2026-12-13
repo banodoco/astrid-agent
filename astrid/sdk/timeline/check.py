@@ -51,6 +51,17 @@ _DAMAGED_ART_THRESHOLD = 0.75
 _NO_OUTLINE_STYLE = 0.10  # below this the art has no outline by design (sparks, dots)
 
 
+def _candidate_records_base(candidate: Mapping[str, Any]) -> bool:
+    """True when the candidate pins a ``before`` (a source mapping or a per-shot base), so ``base_bundle``
+    reads that pinned state instead of falling back to the candidate itself."""
+    if candidate.get("source_mapping"):
+        return True
+    shots = candidate.get("shots")
+    rows = shots.values() if isinstance(shots, Mapping) else (shots or [])
+    return any(isinstance(shot, Mapping) and (shot.get("base_internal_timeline") or shot.get("base_payload"))
+               for shot in rows)
+
+
 def _cut_in(table: list[tuple[float, float, str]], t: float) -> str | None:
     """The cut on screen at ``t`` in a ``_cut_table`` (the search ``_cut_on_screen`` makes, without rebuilding it)."""
     return next((cid for lo, hi, cid in reversed(table) if lo - 1e-6 <= t < hi - 1e-6), None)
@@ -670,7 +681,7 @@ class _CheckMixin:
         blocking += [f"type    {line}" for line in self._type_mismatches()]
         blocking += [f"beats   {line}" for line in self._stale_beats()]
         base_checkout = None
-        if self._length_findings():
+        if self._length_findings() and _candidate_records_base(candidate):
             try:
                 base_checkout = Checkout(base_bundle(candidate))
             except Exception:  # noqa: BLE001 - with no readable base every overrun counts as new
