@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.helpers.runtime import runtime_checkout, vendored_runtime_commit
+from tests.helpers.runtime import assert_runtime_origin, runtime_checkout, vendored_runtime_commit
 
 RUNTIME_CHECKOUT = str(runtime_checkout())
 # Stock proof uses the authenticated lock. The hosted source-binding workflow
@@ -36,7 +36,7 @@ def editing_case(tmp_path, monkeypatch, real_runtime):
     assert actual == RUNTIME_COMMIT
     from runtime_protocol import timeline_commit_store
 
-    assert Path(timeline_commit_store.__file__).resolve() == runtime / "runtime_protocol/timeline_commit_store.py"
+    assert_runtime_origin(timeline_commit_store.__file__, runtime, RUNTIME_COMMIT)
 
     daemon = real_runtime(authoring_profile="astrid")
     project = daemon.service.create_project({"slug": "e14-acceptance", "name": "E14 acceptance"})["id"]
