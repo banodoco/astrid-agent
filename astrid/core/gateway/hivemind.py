@@ -168,7 +168,29 @@ def _search(parsed: argparse.Namespace, spec: PackCommandSpec) -> int:
                 else results_payload
             )
             if isinstance(results, list):
-                print(f"{len(results)} result(s)")
+                # The executor already computes the ranked-pool extent and
+                # next page (total/has_more/next_offset); do not drop them
+                # here, or the human view shows a bare page count with no
+                # way to tell how many rows were left out or how to page.
+                if isinstance(results_payload, dict) and "total" in results_payload:
+                    total = int(results_payload.get("total") or 0)
+                    offset = int(getattr(parsed, "offset", 0) or 0)
+                    shown = len(results)
+                    has_more = bool(results_payload.get("has_more"))
+                    if not has_more and offset == 0:
+                        print(f"{shown} result(s)")
+                    elif shown:
+                        print(f"Showing {offset + 1}-{offset + shown} of {total} result(s)")
+                    elif total:
+                        print(f"No results on this page (offset {offset}) - {total} in pool")
+                    else:
+                        print(f"{shown} result(s)")
+                    next_offset = results_payload.get("next_offset")
+                    if has_more and next_offset is not None:
+                        limit = int(getattr(parsed, "limit", 20))
+                        print(f"Next page: --limit {limit} --offset {next_offset}")
+                else:
+                    print(f"{len(results)} result(s)")
                 for item in results:
                     if not isinstance(item, dict):
                         continue
