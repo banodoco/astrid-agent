@@ -413,8 +413,9 @@ class _AddedShot:
     def __init__(self, timeline, shot_id, occurrence_id, track):
         self._timeline, self.shot_id, self.occurrence_id, self.track = timeline, shot_id, occurrence_id, track
 
-    def add(self, source, *, at, track=None, hold=None, range=None, id=None):
-        return self._timeline.add(source, at=at, track=track, hold=hold, range=range, id=id, _shot=self)
+    def add(self, source, *, at, track=None, hold=None, range=None, id=None, label=None):
+        return self._timeline.add(source, at=at, track=track, hold=hold, range=range, id=id,
+                                  label=label, _shot=self)
 
     def plan(self, value):
         from astrid.sdk.shot_plan import validate_plan
@@ -602,10 +603,17 @@ class Timeline(Checkout):
             shot.plan(plan)
         return shot
 
-    def add(self, source, *, at, hold=None, duration=None, track=None, id=None, clip_id=None, **options):
-        """Stage media, retaining its exact content selection across reruns."""
+    def add(self, source, *, at, hold=None, duration=None, track=None, id=None, clip_id=None,
+            label=None, **options):
+        """Stage media, retaining its exact content selection across reruns.
+
+        ``label=`` names the clip in the editor; without it no label is
+        stored and the editor generates one.
+        """
         shot = options.pop("_shot", None)
         source_range = options.pop("range", None)
+        if label is not None and (not isinstance(label, str) or not label.strip()):
+            raise TimelineEditError("media label must be a nonempty string")
         identity_ordinal = self._identity_ordinal
         if self._evaluating:
             self._identity_ordinal += 1
@@ -629,9 +637,11 @@ class Timeline(Checkout):
                 options["id"] = id
             if clip_id is not None:
                 options["clip_id"] = clip_id
+            if label is not None:
+                options["label"] = label
             return super().add(source, at=at, hold=hold, track=track, **options)
         if options:
-            raise TimelineEditError("flat media add accepts only at, hold, range, track and id options")
+            raise TimelineEditError("flat media add accepts only at, hold, range, track, id and label options")
 
         from astrid.sdk.timeline_media_replacement import _verified
 
@@ -768,7 +778,8 @@ class Timeline(Checkout):
         self._capture_free_edits()
         if shot is None:
             commands = _placement_commands(self.bundle, pin, verified, on=on, duration=length,
-                                           track=track, clip_id=clip_id, asset_alias=asset_alias)
+                                           track=track, clip_id=clip_id, asset_alias=asset_alias,
+                                           label=label)
         else:
             from ._command_state import State
             from .native_occurrence_media_commands import capture_occurrence_add_media
@@ -792,6 +803,8 @@ class Timeline(Checkout):
             if verified not in media_inputs:
                 media_inputs.append(verified)
             if kind == 'image':
+                if label is not None:
+                    raise TimelineEditError("label is not supported for still images added inside a shot")
                 occurrence = State(self.bundle).occurrence(owner)
                 from .capture import occurrence_start
                 command = capture_placement_create(self.bundle, owner, clip_id, pin,
@@ -801,6 +814,8 @@ class Timeline(Checkout):
                 row = {'id': clip_id, 'clipType': 'audio' if kind == 'audio' else 'media',
                        'asset': pin['asset'], 'track': lane, 'at': on, 'hold': length,
                        'from': source_in, 'to': source_in + length, 'speed': 1}
+                if label is not None:
+                    row['label'] = label
                 command = capture_occurrence_add_media(self.bundle, owner, row, pin, verified_media=media_inputs)
             commands = [command]
         verified = {**copy.deepcopy(verified), "object_id": pin["object_id"],

@@ -376,6 +376,15 @@ def test_add_overlay_on_a_word_in_a_corner():
 
 
 
+def test_add_element_stores_label():
+    tl = Checkout(bundle())
+    labelled = tl.add("am-type", at="Live", hold=0.5, params={"text": "Hi"}, label="Opening")
+    assert labelled.data["label"] == "Opening"
+    assert tl.clip(labelled.id).data["label"] == "Opening"
+    plain = tl.add("am-type", at="Live", hold=0.5, params={"text": "Yo"})
+    assert "label" not in plain.data
+
+
 def test_add_takes_canvas_px_like_set():
     """tl.add(params={x, y}) stored canvas px raw, so a sprite (stored on its 320x180 grid) landed at 6x the
     position, off screen (the film's c26 wrench at x=4212). add and set now share one path."""
