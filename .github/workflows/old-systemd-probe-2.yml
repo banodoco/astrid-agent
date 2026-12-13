@@ -1,0 +1,79 @@
+# TEMPORARY probe for Plan 30 (UR-15 / Ubuntu 22.04 row). No product code. Removed in the next commit.
+# Records `systemctl show --timestamp=utc` (the UR-15 settlement query) on the hosted systemd 249.
+name: old-systemd-probe-2
+
+on:
+  push:
+    branches: ['release/18/plan-30']
+    paths: ['.github/workflows/old-systemd-probe-2.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          persist-credentials: false
+      - name: Host facts
+        continue-on-error: true
+        run: |
+          systemctl --version | head -1
+          lsb_release -ds
+      - name: Establish user manager (scripts/ci_linux_user_manager.sh)
+        continue-on-error: true
+        run: bash scripts/ci_linux_user_manager.sh "$RUNNER_TEMP/probe-root"
+      - name: Probe --timestamp=utc while the unit runs
+        continue-on-error: true
+        run: |
+          set +e
+          systemctl --user --version | head -1
+          systemd-run --user --no-block --collect --unit=probe-utc -- /usr/bin/python3 -c 'import time; time.sleep(30)'
+          echo "systemd-run rc=$?"
+          sleep 3
+          echo '--- utc --value (ActiveEnterTimestamp,ExecMainStartTimestamp)'
+          systemctl --user show probe-utc --timestamp=utc --property=ActiveEnterTimestamp,ExecMainStartTimestamp --value
+          echo "rc=$?"
+          echo '--- unix --value (expected to fail on 249)'
+          systemctl --user show probe-utc --timestamp=unix --property=ActiveEnterTimestamp,ExecMainStartTimestamp --value
+          echo "rc=$?"
+          echo '--- UR-15 finished_result query while running'
+          systemctl --user show probe-utc --timestamp=utc --property=ActiveState,Result,ExecMainStatus,ExecMainStartTimestamp | tee "$RUNNER_TEMP/running.txt"
+          echo "rc=${PIPESTATUS[0]}"
+          echo '--- UR-15 parser on the running output'
+          python3 - "$RUNNER_TEMP/running.txt" <<'PY'
+          import calendar, re, sys, time
+          pat = re.compile(r"^\S+ ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}) UTC$")
+          fields = dict(l.split("=", 1) for l in open(sys.argv[1]).read().splitlines() if "=" in l)
+          v = fields.get("ExecMainStartTimestamp", "")
+          m = pat.fullmatch(v)
+          print("value=%r match=%s epoch=%s now=%d" % (v, bool(m), m and calendar.timegm(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")), time.time()))
+          PY
+      - name: Probe after the unit finished
+        continue-on-error: true
+        run: |
+          set +e
+          sleep 32
+          echo '--- -p ActiveEnterTimestamp --timestamp=utc (no unit: manager)'
+          systemctl --user show -p ActiveEnterTimestamp --timestamp=utc
+          echo "rc=$?"
+          echo '--- probe-utc -p ActiveEnterTimestamp --timestamp=utc after finish'
+          systemctl --user show probe-utc -p ActiveEnterTimestamp --timestamp=utc
+          echo "rc=$?"
+          echo '--- UR-15 finished_result query after finish'
+          systemctl --user show probe-utc --timestamp=utc --property=ActiveState,Result,ExecMainStatus,ExecMainStartTimestamp
+          echo "rc=$?"
+      - name: Probe a failed unit kept loaded (no --collect)
+        continue-on-error: true
+        run: |
+          set +e
+          systemd-run --user --no-block --unit=probe-fail --property=Type=oneshot -- /usr/bin/python3 -c 'raise SystemExit(7)'
+          echo "systemd-run rc=$?"
+          sleep 3
+          systemctl --user show probe-fail --timestamp=utc --property=ActiveState,Result,ExecMainStatus,ExecMainStartTimestamp
+          echo "rc=$?"
+          systemctl --user reset-failed probe-fail
