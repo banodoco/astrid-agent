@@ -105,15 +105,22 @@ def _in_repo_packs_only() -> Iterator[None]:
 
 
 def _executor_rows() -> list[tuple[str, str]]:
-    from astrid.core.generation.availability import action_availability, availability_projection
+    from astrid.core.generation.availability import (
+        action_availability,
+        availability_declaration,
+        availability_projection,
+    )
     registry = load_executors()
+    declaration = availability_declaration()
     rows = []
     for executor in registry.list():
         if not _in_repo_pack(executor.metadata.get("pack_root")):
             continue
         short = short_description_or_truncated(executor.short_description, executor.description)
         try:
-            projection = availability_projection(action_availability(executor.id))
+            projection = availability_projection(
+                action_availability(executor.id, declaration=declaration)
+            )
         except KeyError:
             projection = {'availability': 'available'}
         if projection['availability'] == 'unavailable':
@@ -203,11 +210,28 @@ def main() -> int:
         default=None,
         help="Write only to the specified file (bypasses deduplication).",
     )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="fail when the catalog is stale; never write",
+    )
     args = parser.parse_args()
 
     block = render_block()
 
     targets = [args.target if args.target is not None else CAPABILITY_INDEX_PATH]
+
+    if args.check:
+        stale = False
+        for path in targets:
+            current = path.read_text(encoding="utf-8") if path.exists() else ""
+            if update_skill(current, block) != current:
+                print(
+                    f"{path} is stale; run scripts/gen_capability_index.py",
+                    file=sys.stderr,
+                )
+                stale = True
+        return 1 if stale else 0
 
     any_updated = False
     for path in targets:
