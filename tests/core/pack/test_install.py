@@ -201,6 +201,28 @@ def test_packs_validate_names_the_same_import_violation(repo, capsys):
     assert "unsafe.py:1 imports astrid.core.audit" in output.out + output.err
 
 
+def test_packs_validate_names_skipped_authoring_only_entries(repo, capsys):
+    from astrid.core.pack.cli import main as packs_main
+
+    (repo.pack / "tools").mkdir()
+    (repo.pack / "tools" / "draft.py").write_text("# draft helper, not shipped\n")
+    (repo.pack / "pack.yaml").write_text(manifest(
+        extra='authoring_only:\n  - {path: "tools/draft.py", kind: "source", reason: "Draft helper, not shipped."}\n'))
+
+    assert packs_main(["validate", "--json", str(repo.pack)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert any(
+        entry.get("id") == "tools/draft.py" and entry.get("reason") == "authoring_only"
+        for entry in payload["skipped"]
+    )
+
+    assert packs_main(["validate", str(repo.pack)]) == 0
+    output = capsys.readouterr()
+    text = output.out + output.err
+    assert "tools/draft.py" in text
+    assert "authoring_only" in text
+
+
 def test_shallow_clone_source_is_named_not_called_ambiguous(repo, root, tmp_path):
     shallow = tmp_path / "shallow"
     git(tmp_path, "clone", "-q", "--depth", "1", repo.bare.as_uri(), str(shallow))
