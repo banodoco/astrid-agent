@@ -22,11 +22,7 @@ def clip_split(ctx, command):
     row = ctx.read(ref)
     world = LIVE_SCENE in (row.get('clipType'), row.get('clip_type'))
     source = None
-    if world:
-        # A world's source window is bounded by its own scene package, not a registry asset.
-        if row.get('from') is None or row.get('to') is None:
-            raise CommandError('clip.split v1 requires an explicit source window', ref=ref)
-    else:
+    if not world:
         if row.get('clipType') != 'media' or not isinstance(row.get('asset'), str):
             raise CommandError('clip.split v1 requires registry-backed media', ref=ref)
         source = ctx.read('parent/registry', ['assets', row['asset']])
@@ -75,7 +71,33 @@ def clip_split(ctx, command):
     start = number(row.get('at'), 'at')
     speed = 1 if row.get('speed') is None else number(row['speed'], 'speed', positive=True)
     window = row.get('from') is not None or row.get('to') is not None
-    if window:
+    derived = False
+    lo = hi = None
+    if world and not (row.get('from') is not None and row.get('to') is not None):
+        # A windowless world clip (default import-scene shape) derives its
+        # window at split time only; unsplit clips are never rewritten.
+        derived = window = True
+        lo = number(row['from'], 'from') if row.get('from') is not None else 0
+        if lo < 0:
+            raise CommandError('split requires a positive source window', ref=ref)
+        if row.get('to') is not None:
+            hi = number(row['to'], 'to')
+            if hi <= lo:
+                raise CommandError('split requires a positive source window', ref=ref)
+            if row.get('hold') is not None and not math.isclose(
+                    number(row['hold'], 'hold', positive=True), hi - lo, abs_tol=1e-9):
+                raise CommandError('split requires matching hold and source window', ref=ref)
+        else:
+            if row.get('hold') is None:
+                raise CommandError('clip.split v1 requires a hold to derive the source window',
+                                   ref=ref)
+            hi = lo + number(row['hold'], 'hold', positive=True)
+        limit = live_scene_duration(row.get('app'))
+        if limit is None:
+            raise CommandError('clip.split v1 requires the scene manifest duration', ref=ref)
+        if hi > limit:
+            raise CommandError('split source window exceeds the scene duration', ref=ref)
+    elif window:
         lo = number(row.get('from'), 'from')
         hi = number(row.get('to'), 'to')
         if lo < 0 or hi <= lo:
@@ -109,6 +131,9 @@ def clip_split(ctx, command):
         left['hold'], right['hold'] = consumed, row['hold'] - consumed
     if window:
         left['to'] = right['from'] = lo + consumed
+        if derived:
+            left['from'] = lo
+            right['to'] = hi
     for path, _ in literal_for:
         for half, length in ((left, on - start), (right, start + duration - on)):
             container = half
@@ -124,7 +149,7 @@ def clip_split(ctx, command):
         raise CommandError(str(exc), ref=ref) from exc
     ctx.bind('split.target', ref)
     ctx.create('parent', 'clip', right, after=ref)
-    for key in ('hold', 'to'):
+    for key in ('hold', 'from', 'to'):
         if key in left and (key not in row or not equal(row[key], left[key])):
             ctx.write(ref, [key], left[key])
     for path, _ in literal_for:
