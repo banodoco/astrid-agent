@@ -71,6 +71,42 @@ def test_managed_saved_prepared_scene_validates_and_corruption_fails():
         validate_managed_render_snapshot(snapshot)
 
 
+def _remotion_project(tmp_path: Path, *, escaping: bool) -> Path:
+    project = tmp_path / "remotion"
+    package = project / "node_modules" / "@banodoco" / "timeline-composition"
+    if escaping:
+        outside = tmp_path / "elsewhere" / "timeline-composition"
+        outside.mkdir(parents=True)
+        (outside / "package.json").write_text("{}", encoding="utf-8")
+        package.parent.mkdir(parents=True)
+        package.symlink_to(outside, target_is_directory=True)
+    else:
+        package.mkdir(parents=True)
+        (package / "package.json").write_text("{}", encoding="utf-8")
+    return project
+
+
+def _live_scene_snapshot():
+    from tests.packs.rendering.test_live_scene_boundary import _package
+
+    runtime = _Runtime()
+    runtime.timeline["config"] = {"tracks": [{"id": "v1", "kind": "visual", "label": "V1"}], "clips": [{"id": "scene", "track": "v1", "clipType": "haus.astrid.liveScene", "at": 0, "from": 0, "to": 1, "app": {"liveScene": _package()}}]}
+    return _snapshot(runtime)
+
+
+def test_admission_refuses_remotion_package_escaping_the_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("ASTRID_REMOTION_PROJECT_DIR", str(_remotion_project(tmp_path, escaping=True)))
+
+    with pytest.raises(ValueError, match="escapes the project"):
+        validate_managed_render_snapshot(_live_scene_snapshot())
+
+
+def test_admission_admits_in_project_remotion_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("ASTRID_REMOTION_PROJECT_DIR", str(_remotion_project(tmp_path, escaping=False)))
+
+    validate_managed_render_snapshot(_live_scene_snapshot())
+
+
 def _result(data: object = None, *, ok: bool = True) -> SimpleNamespace:
     return SimpleNamespace(ok=ok, data=data, error=None if ok else {"message": "not found"})
 
