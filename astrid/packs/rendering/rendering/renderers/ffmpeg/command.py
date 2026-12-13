@@ -383,52 +383,41 @@ def build_filter_graph(
         if layered_spine and inputs.text_overlays:
             filters.append(f"[{spine}]{_RGB_TO_TV_709},format=yuv420p,{_COLOUR_FRAMES}[vout]")
 
-    audio_labels: list[str] = []
-    cursor = 0
-    audio_index = 0
-    for clip in audio_clips:
-        at = clip_start_frame(clip, fps)
-        if at > cursor:
-            duration = (at - cursor) / fps
-            label = f"a{audio_index}"
-            filters.append(
-                f"anullsrc=r={inputs.audio_sample_rate}:cl=stereo,"
-                f"atrim=duration={duration:.6f}[{label}]"
-            )
-            audio_labels.append(f"[{label}]")
-            audio_index += 1
-        inp = asset_index[str(clip["asset"])]
-        end_frame = clip_end_frame(clip, fps)
-        start = float(clip.get("from", 0))
-        end = start + (end_frame - at) / fps
-        track = tracks[str(clip["track"])]
+    # Audio clips are mixed at their timeline positions, not joined end to
+    # end (Plan 136 SWN-9): a silent bed as long as the picture, then each
+    # clip delayed to its start sample and summed with it (amix without
+    # normalization, so every clip keeps its own gain). The mix lasts until
+    # the picture or the last clip ends, whichever is later.
+    if audio_clips:
         from astrid.packs.rendering.rendering.renderers.ffmpeg.support import effective_gain
 
-        volume = effective_gain(track, clip)
-        label = f"a{audio_index}"
-        filters.append(
-            f"[{inp}:a]atrim=start={start:.6f}:end={end:.6f},"
-            "asetpts=PTS-STARTPTS,"
-            f"aformat=sample_rates={inputs.audio_sample_rate}:channel_layouts=stereo,"
-            f"volume={volume:.6f}[{label}]"
-        )
-        audio_labels.append(f"[{label}]")
-        cursor = end_frame
-        audio_index += 1
-
-    if audio_clips:
+        rate = inputs.audio_sample_rate
         visual_end = max(clip_end_frame(clip, fps) for clip in all_visual)
-        if visual_end > cursor:
-            duration = (visual_end - cursor) / fps
+        filters.append(
+            f"anullsrc=r={rate}:cl=stereo,"
+            f"atrim=end_sample={round(visual_end * rate / fps)}[abed]"
+        )
+        audio_labels = ["[abed]"]
+        for audio_index, clip in enumerate(audio_clips):
+            at = clip_start_frame(clip, fps)
+            inp = asset_index[str(clip["asset"])]
+            end_frame = clip_end_frame(clip, fps)
+            start = float(clip.get("from", 0))
+            end = start + (end_frame - at) / fps
+            track = tracks[str(clip["track"])]
+            volume = effective_gain(track, clip)
             label = f"a{audio_index}"
             filters.append(
-                f"anullsrc=r={inputs.audio_sample_rate}:cl=stereo,"
-                f"atrim=duration={duration:.6f}[{label}]"
+                f"[{inp}:a]atrim=start={start:.6f}:end={end:.6f},"
+                "asetpts=PTS-STARTPTS,"
+                f"aformat=sample_rates={rate}:channel_layouts=stereo,"
+                f"volume={volume:.6f},"
+                f"adelay=delays={round(at * rate / fps)}S:all=1[{label}]"
             )
             audio_labels.append(f"[{label}]")
         filters.append(
             "".join(audio_labels)
-            + f"concat=n={len(audio_labels)}:v=0:a=1[aout]"
+            + f"amix=inputs={len(audio_labels)}:duration=longest:normalize=0[aout]"
         )
     return filters, copy_video_input
 

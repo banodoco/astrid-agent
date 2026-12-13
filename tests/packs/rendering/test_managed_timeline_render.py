@@ -1194,6 +1194,23 @@ _SWN7_EDGE_TOLERANCE = _SWN7_SAMPLES_PER_FRAME // 2
 _SWN7_LEVEL_TOLERANCE = 0.10
 
 
+# Final-mix sample rule (audio.md, one rule for every level check): a mixed
+# sample is within 0.001 of full scale (about 33 in 16-bit) of the sum it
+# should equal. Mixing may requantise, so the mix is not bit-exact.
+_SWN7_MIX_SAMPLE_TOLERANCE = 0.001 * 32768
+
+
+def _swn7_difference(a, b) -> list[int]:
+    """Sample-wise ``a - b`` over the shorter of the two."""
+    return [x - y for x, y in zip(a, b)]
+
+
+def _swn7_rms(values) -> float:
+    import math
+
+    return math.sqrt(sum(value * value for value in values) / len(values))
+
+
 def _swn7_pcm(path: Path, *, channels: int = 1) -> "array.array":
     """Decode ``path``'s first audio stream to 16-bit PCM at 48 kHz and
     return its first channel (no downmix: a stereo stem is read as left)."""
@@ -1482,6 +1499,37 @@ def test_swn7_v4_cut_and_mix_fixture_renders_expected_frames(tmp_path: Path) -> 
     assert len(uncut_score) == len(stems["score"])
     assert uncut_score == stems["score"]
 
+    # Plan 136 SWN-9: the final mix (out.mp4's sound) sums the clips at
+    # their timeline positions. Its length is the timeline's, 144 frames:
+    # the score's end, which is also the score stem's length (the picture
+    # ends at 132; a join end to end held 11.5 s here).
+    mix = _swn7_pcm(tmp_path / "out.mp4", channels=2)
+    assert abs(len(mix) - 144 * frame) <= _SWN7_LENGTH_TOLERANCE, (len(mix), 144 * frame)
+    assert abs(len(mix) - len(stems["score"])) <= _SWN7_LENGTH_TOLERANCE
+    # Taking the score stem away leaves Tone A alone, continuous from u1's
+    # onset at 0 to u2's end at frame 132 and silent on [132, 144), at the
+    # tone's own level and frequency (u1 and u2 are both Tone A at gain
+    # 0.2, so the two uses read as one tone on [0, 132)).
+    residual = _swn7_difference(mix, stems["score"])
+    _swn7_assert_tone(
+        residual, name="mix - score", length=144 * frame, onset=0, end=132 * frame,
+        frequency=tone["frequency_hz"], peak=tone_peak,
+    )
+    # No gap and no doubling at the u1/u2 join (frame 72) or anywhere else
+    # on [0, 132): every whole video frame of the residual holds the tone's
+    # level. A use moved by one frame leaves a silent or doubled frame.
+    for index in range(1, 131):
+        rms = _swn7_rms(residual[index * frame:(index + 1) * frame])
+        assert abs(rms - tone_peak / 2 ** 0.5) <= _SWN7_LEVEL_TOLERANCE * tone_peak / 2 ** 0.5, (
+            "mix - score", "frame", index, rms)
+    # [132, 144) holds the score alone: each sample within the level rule
+    # (±0.001 of full scale) of the score stem, an edge tolerance in from
+    # u2's end and from the stream's end.
+    tail = range(132 * frame + _SWN7_EDGE_TOLERANCE, min(len(mix), len(stems["score"])) - _SWN7_EDGE_TOLERANCE)
+    assert len(tail) >= 10 * frame
+    worst = max(abs(mix[index] - stems["score"][index]) for index in tail)
+    assert worst <= _SWN7_MIX_SAMPLE_TOLERANCE, ("score alone on [132, 144)", worst)
+
     # Informational: this environment's hashes, kept next to the recipe in
     # the receipt (``hashes.informational``), not compared.
     observed = {
@@ -1494,3 +1542,94 @@ def test_swn7_v4_cut_and_mix_fixture_renders_expected_frames(tmp_path: Path) -> 
         json.dumps({"ffmpeg": _swn7_ffmpeg("-version").splitlines()[0].decode(),
                     "hashes": observed}, indent=2), encoding="utf-8")
     assert set(observed) == set(receipt["hashes"]["informational"]["values"])
+
+
+def test_swn9_overlapping_audio_clips_sum_at_their_timeline_positions(tmp_path: Path) -> None:
+    """Plan 136 SWN-9: two clips sounding together are summed on the
+    timeline. Tone A (220 Hz, track gain 0.5) on frames [0, 48) and the
+    score (110 Hz, gain 1.0) on [24, 72) under a 72-frame picture: the
+    decoded mix is the sum of the two one-clip stems at every sample, the
+    overlap [24, 48) reads both, and each clip sits at its own position."""
+    import copy
+    import shutil
+    import subprocess
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg unavailable")
+
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.command import (
+        RenderCommandInputs,
+        build_render_command_from_inputs,
+    )
+
+    receipt = _swn7_receipt()
+    media = _swn7_media(tmp_path, receipt)
+    tone, score_spec = receipt["recipe"]["tone"], receipt["recipe"]["score"]
+    config = {
+        "output": {"fps": _SWN7_FPS, "resolution": f"{_SWN7_W}x{_SWN7_H}"},
+        "theme_overrides": {"visual": {"canvas": {"width": _SWN7_W, "height": _SWN7_H, "fps": _SWN7_FPS}}},
+        "tracks": [
+            {"id": "picture", "kind": "visual"},
+            {"id": "tone-track", "kind": "audio", "volume": 0.5},
+            {"id": "score-track", "kind": "audio"},
+        ],
+        "clips": [
+            {"id": "pic", "track": "picture", "asset": "ramp", "clipType": "media", "at": 0, "hold": 3},
+            {"id": "tone", "track": "tone-track", "asset": "tone", "clipType": "media",
+             "at": 0, "hold": 2, "from": 0},
+            {"id": "score", "track": "score-track", "asset": "score", "clipType": "media",
+             "at": 1, "hold": 2, "from": 0},
+        ],
+    }
+    registry = {"assets": {
+        "ramp": {"type": "video", "file": str(media["ramp"])},
+        "tone": {"type": "audio", "file": str(media["tone"])},
+        "score": {"type": "audio", "file": str(media["score"])},
+    }}
+    out = tmp_path / "overlap.mp4"
+    subprocess.run(build_render_command_from_inputs(RenderCommandInputs(
+        tmp_path / "timeline.json", tmp_path / "assets.json", out,
+        copy.deepcopy(config), copy.deepcopy(registry),
+    )), check=True, capture_output=True)
+    mix = _swn7_pcm(out, channels=2)
+    stem = {clip_id: _swn7_stem(tmp_path, config, registry, clip_id) for clip_id in ("tone", "score")}
+
+    frame = _SWN7_SAMPLES_PER_FRAME
+    upmix = 1 / 2 ** 0.5
+    tone_peak = _SWN7_SINE_FULL_SCALE * tone["volume"] * 0.5 * upmix
+    score_peak = _SWN7_SINE_FULL_SCALE * score_spec["volume"] * upmix
+    # Each stem holds its clip alone at its position (the stems are the
+    # reference the mix is compared with).
+    _swn7_assert_tone(stem["tone"], name="tone stem", length=72 * frame, onset=0, end=48 * frame,
+                      frequency=tone["frequency_hz"], peak=tone_peak)
+    _swn7_assert_tone(stem["score"], name="score stem", length=72 * frame, onset=24 * frame,
+                      end=72 * frame, frequency=score_spec["frequency_hz"], peak=score_peak)
+
+    # The mix lasts as long as the picture and is the sum of the stems at
+    # every sample, the overlap included. Before the overlap, where the
+    # tone sounds alone, the level rule holds (±0.001 of full scale). From
+    # the overlap on, the mix's AAC codes a two-tone signal the stems never
+    # held, so its coding error differs from theirs (observed up to about
+    # 0.002 of full scale here): there each sample is held to the file's
+    # lossy-coding level tolerance (10 percent of the summed peak), which a
+    # missing, doubled or one-frame-shifted clip (an error of a whole
+    # clip's level) still fails.
+    assert abs(len(mix) - 72 * frame) <= _SWN7_LENGTH_TOLERANCE, (len(mix), 72 * frame)
+    length = min(len(mix), len(stem["tone"]), len(stem["score"]))
+    error = [abs(mix[i] - stem["tone"][i] - stem["score"][i]) for i in range(length)]
+    worst_alone = max(error[:24 * frame - _SWN7_EDGE_TOLERANCE])
+    assert worst_alone <= _SWN7_MIX_SAMPLE_TOLERANCE, ("one clip alone: mix != stem", worst_alone)
+    worst = max(error)
+    assert worst <= _SWN7_LEVEL_TOLERANCE * (tone_peak + score_peak), ("mix != tone + score", worst)
+    # Level at the overlap: two incoherent sines add in power.
+    overlap = mix[24 * frame + _SWN7_EDGE_TOLERANCE:48 * frame - _SWN7_EDGE_TOLERANCE]
+    expected_rms = ((tone_peak ** 2 + score_peak ** 2) / 2) ** 0.5
+    assert abs(_swn7_rms(overlap) - expected_rms) <= _SWN7_LEVEL_TOLERANCE * expected_rms, (
+        "overlap rms", _swn7_rms(overlap), expected_rms)
+    # Positions, read from the mix: taking one stem away leaves the other
+    # clip alone at its own onset and end.
+    _swn7_assert_tone(_swn7_difference(mix, stem["score"]), name="mix - score", length=72 * frame,
+                      onset=0, end=48 * frame, frequency=tone["frequency_hz"], peak=tone_peak)
+    _swn7_assert_tone(_swn7_difference(mix, stem["tone"]), name="mix - tone", length=72 * frame,
+                      onset=24 * frame, end=72 * frame, frequency=score_spec["frequency_hz"],
+                      peak=score_peak)

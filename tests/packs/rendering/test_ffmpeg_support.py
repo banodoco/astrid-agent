@@ -676,9 +676,14 @@ def test_non_overlapping_audio_clips_concat_with_positional_silence(
     filters = argv[argv.index("-filter_complex") + 1]
 
     assert report.supported is True
-    assert "anullsrc=r=48000:cl=stereo,atrim=duration=1.000000" in filters
+    # Plan 136 SWN-9: clips are mixed at their timeline positions over a
+    # silent bed as long as the picture (4 s), not joined end to end: the
+    # positional silence is audio_2's 2 s delay.
+    assert "anullsrc=r=48000:cl=stereo,atrim=end_sample=192000[abed]" in filters
+    assert "adelay=delays=0S:all=1[a0]" in filters
+    assert "adelay=delays=96000S:all=1[a1]" in filters
     assert filters.count("volume=0.200000") == 2
-    assert "concat=n=3:v=0:a=1[aout]" in filters
+    assert "[abed][a0][a1]amix=inputs=3:duration=longest:normalize=0[aout]" in filters
 
 
 def test_visual_only_command_has_no_synthesized_audio_and_reports_none(
