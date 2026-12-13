@@ -2575,6 +2575,26 @@ def _ingested_object_digest(response: Any) -> str | None:
     return getattr(response, "digest", None)
 
 
+def _refuse_per_call_lease(policy: Mapping[str, Any], execution_request: Any) -> None:
+    """A per-call placement has no lease. Refuse one before the task is admitted.
+
+    The host repeats this check against its admitted machine. Here the policy's
+    declared lifecycle is all the SDK has; local, attached and retained
+    placements keep their idle controls.
+    """
+    if not isinstance(policy, Mapping) or policy.get("lifecycle") != "per_call":
+        return
+    try:
+        lifecycle = (normalize_execution_request(execution_request) or {}).get("lifecycle")
+    except ExecutionRequestError:
+        return  # The invocation's own normalization reports the malformed request.
+    from astrid.packs.generation.extensions.points.machine_protocol import lease_requested
+
+    if lease_requested(lifecycle):
+        raise CapabilityValidationError(
+            "per-call machines refuse the lease, keep-warm and idle options of execution_request.lifecycle")
+
+
 def _paid_machine_request(policy, inputs, metadata, authority):
     """Reconstruct the exact pre-transfer request, including the managed file witnesses."""
     from astrid.core.execution.machine_run import FILE_INPUTS
@@ -2728,6 +2748,7 @@ def _kernel_invoke(
                 raise CapabilityValidationError("invalid generation placement policy") from exc
             if not isinstance(policy, dict):
                 raise CapabilityValidationError("invalid generation placement policy")
+            _refuse_per_call_lease(policy, execution_request)
             if policy.get("paid") or "approval_ref" in policy:
                 paid_policy = policy
                 idempotency_key = approved_key()

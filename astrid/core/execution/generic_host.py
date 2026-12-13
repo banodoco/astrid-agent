@@ -13081,6 +13081,18 @@ class GenericPackHost:
                 else:
                     target_context = self._host_target_bindings(
                         policy.get("kind"), policy=policy, with_machine=True)
+                    # The lifecycle idle timeout is read separately at task end.
+                    # A per-call machine has no lease to keep warm, so refuse the
+                    # request here, before any owner, claim or submission.
+                    lifecycle = (execution_contract or {}).get("lifecycle")
+                    machine = target_context[1]
+                    from astrid.core.execution.machine_run import MachineRunError
+                    from astrid.packs.generation.extensions.points.machine_protocol import lease_requested
+                    if machine.lifecycle is not None and lease_requested(lifecycle):
+                        try:
+                            machine.validate_policy(policy, lifecycle=lifecycle)
+                        except MachineRunError as exc:
+                            raise HostError(f"admitted machine refused the execution lifecycle: {exc}") from exc
                     machine_policy = policy
                     readiness_profile = None
                 inputs.pop("placement_policy", None)

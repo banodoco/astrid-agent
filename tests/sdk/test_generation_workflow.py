@@ -270,3 +270,55 @@ def test_claimed_machine_policy_has_no_paid_controls_or_preferences(monkeypatch)
     assert generation._runpod_placement_policy(engine='comfyui', machine='pod-a') == {
         'kind': 'runpod', 'engine': 'comfyui', 'machine': 'pod-a',
     }
+
+
+PER_CALL = {"kind": "burst", "lifecycle": "per_call", "paid": False}
+TARGET = {"target": {"kind": "default"}}
+KEEP_WARM = {**TARGET, "lifecycle": {"mode": "keep_warm", "idle_timeout_seconds": 60}}
+
+
+@pytest.mark.parametrize("lifecycle", [
+    {"mode": "keep_warm"}, {"mode": "keep_warm", "idle_timeout_seconds": 60},
+    {"mode": "leave_running"}, {"mode": "reuse_or_start_owned"},
+])
+def test_prepared_workflow_refuses_a_lease_for_a_per_call_machine_before_invocation(lifecycle):
+    from astrid.sdk.exceptions import CapabilityValidationError
+
+    client = SimpleNamespace(invoke_result=Mock())
+    with pytest.raises(CapabilityValidationError, match="per-call machines refuse"):
+        GenerationFacade().workflow(client=client, project="project", placement_policy=PER_CALL,
+                                    execution_request={**TARGET, "lifecycle": lifecycle})
+    client.invoke_result.assert_not_called()
+
+
+@pytest.mark.parametrize("policy", [
+    None,
+    {"kind": "local", "device": None, "idle_timeout_s": 30},
+    {"kind": "runpod", "engine": "comfyui"},
+    {"kind": "rented", "lifecycle": "retained", "paid": False},
+    PER_CALL,
+])
+def test_prepared_workflow_keeps_valid_lease_and_lifecycle_controls(policy):
+    client = SimpleNamespace(invoke_result=Mock(return_value=result()))
+    request = KEEP_WARM if policy is not PER_CALL else {**TARGET, "lifecycle": {"mode": "terminate"}}
+    GenerationFacade().workflow(client=client, project="project", placement_policy=policy,
+                                execution_request=request)
+    kwargs = client.invoke_result.call_args.kwargs
+    assert kwargs["execution_request"] is request
+    assert kwargs["inputs"].get("placement_policy") == (
+        json.dumps(policy, sort_keys=True, separators=(',', ':')) if policy is not None else None)
+
+
+def test_kernel_invoke_refuses_a_per_call_lease_before_task_admission():
+    from astrid.sdk import invocation
+    from astrid.sdk.exceptions import CapabilityValidationError
+
+    capability = SimpleNamespace(id="vibecomfy.run", capability_type="executor", native_kind="built_in", inputs=())
+    create = Mock(side_effect=AssertionError("a refused lease reached task admission"))
+    client = SimpleNamespace(tasks=SimpleNamespace(create=create))
+    with pytest.raises(CapabilityValidationError, match="per-call machines refuse"):
+        invocation._kernel_invoke(
+            capability, kind="executor", project="project",
+            inputs={"placement_policy": json.dumps(PER_CALL)}, outputs={},
+            execution_request=KEEP_WARM, _client=client)
+    create.assert_not_called()
