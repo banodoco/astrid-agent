@@ -309,7 +309,8 @@ RESULT_PNG = base64.b64decode(
 EVENTS = []  # (kind, operation, detail) for tests and debugging
 _CALLS = {}  # per-call: attempt key -> durable call ID
 _JOBS = {}  # per-call: call ID -> admitted job
-_LEASES = {}  # retained: lease ID -> lease
+_MACHINES = {"existing", "existing-machine"}  # retained: the account's machines, by selector
+_LEASES = {}  # retained: lease ID -> lease on one machine
 
 
 def _result(destination, job):
@@ -337,10 +338,21 @@ def _result(destination, job):
             "files": files, "process_id": 12345, "returncode": 0}
 
 
+def _selected_machine(policy):
+    """The existing machine a retained policy selects, or None to acquire one."""
+    machine = policy.get("machine")
+    if machine is not None and machine not in _MACHINES:
+        raise ValueError(f"{policy.get('kind')} has no existing machine {machine!r}; "
+                         f"existing machines: {', '.join(sorted(_MACHINES))}")
+    return machine
+
+
 def _validate_policy(policy):
     engine = policy.get("engine")
     if engine not in (None, "comfyui"):
         raise ValueError(f"{policy.get('kind')} does not support engine {engine!r}")
+    if policy.get("kind") == "rented":
+        _selected_machine(policy)
 
 
 class _Owner:
@@ -419,8 +431,14 @@ class _RetainedDriver:
         self.adapter, self._begin, self._done = adapter, begin, done
 
     def claim(self, job, *, cancelled):
+        machine = _selected_machine(job.policy)
+        if machine is None:
+            # Only an unselected job acquires a machine for its lease.
+            machine = f"example-cloud-machine-{len(_LEASES) + 1}"
+            _MACHINES.add(machine)
+            EVENTS.append(("rented", "acquire", machine))
         lease = {"lease_id": f"example-cloud-lease-{len(_LEASES) + 1}",
-                 "released": False}
+                 "machine": machine, "released": False}
         _LEASES[lease["lease_id"]] = lease
         EVENTS.append(("rented", "claim", lease["lease_id"]))
         if self._begin is not None:
@@ -428,8 +446,12 @@ class _RetainedDriver:
         return lease
 
     def describe(self, lease):
-        return {"id": lease["lease_id"], "placement": "rented",
-                "machine": "example_cloud.rented"}
+        # A lease handle identifies the machine it runs on by carrying it.
+        described = {"id": lease["lease_id"], "placement": "rented",
+                     "machine": "example_cloud.rented"}
+        if lease.get("machine") is not None:
+            described["machine_id"] = lease["machine"]
+        return described
 
     def start(self, lease, job, *, cancelled):
         EVENTS.append(("rented", "start", lease["lease_id"]))
@@ -540,6 +562,7 @@ The two lifecycles differ in policy and in driver calls:
 | Host binding | `for_host(adapter, *, begin, done)` | `for_host(adapter)` with the admitted attempt |
 | Job start | `claim(job, *, cancelled)` then `start(lease, job, *, cancelled)` | `submit(job, *, cancelled)` once, by the journal winner |
 | Lease options | `machine`, idle and keep-warm policy keys are accepted | Refused: `machine`, `lease`, keep-warm and idle options fail in placement admission and in `validate_policy`, before any binding |
+| Existing machine | `machine` names one of the account's existing machines (`existing` or `existing-machine` in the example). `validate_policy` and `claim` each refuse an unknown selector before any lease, and an explicit selector never acquires a machine; only a job without one acquires a new machine for its lease. `describe(lease)` reports the lease `id`, `placement`, `machine` and the `machine_id` its handle names; the host refuses a claimed lease whose machine is not the selected one | Not applicable: `machine` is a refused lease option |
 | Uncertain submit | Not applicable | `recover(attempt)` looks up the same durable call ID by attempt; it never resubmits |
 | Cancellation | `cancel(run)` returns `True`, or a receipt mapping `{"id": <job_id>, "state": "cancelled"}` (or `"exited"`) whose `id` matches the run's nonempty `job_id` string; any other reply fails and releases cold. The host reads `job_id` from the mapping `start` returned, or from a `job_id` attribute on an attribute handle | `cancel(call_id)` returns `True` |
 | End | `release(lease, warm)`, then the host's `done(lease)` hook | No lease operations and no warm finalizer |
@@ -556,9 +579,13 @@ GenerationFacade().image(
 A per-call placement that carries a lease option is refused before any
 provider call: `placement={"kind": "burst", "policy": {"idle_timeout_s": 0}}`
 and `placement={"kind": "burst", "machine": "claimed"}` both fail with
-"per-call machines refuse lease, keep-warm and idle options". The credential
-for kind `<kind>` is read through the binding's scoped credentials callable
-as `<KIND>_KEY` (for example `BURST_KEY`); secrets never enter the manifest.
+"per-call machines refuse lease, keep-warm and idle options". A retained
+placement that names a machine the provider does not have, such as
+`placement={"kind": "rented", "machine": "missing"}`, is refused the same
+way, before any binding or lease; it never falls back to acquiring a machine.
+The credential for kind `<kind>` is read through the binding's scoped
+credentials callable as `<KIND>_KEY` (for example `BURST_KEY`); secrets never
+enter the manifest.
 
 ## Other `pack.yaml` fields
 

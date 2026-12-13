@@ -138,6 +138,16 @@ def _image(state, placement):
         extra_pack_roots=(str(state.tmp / "packs"),), wait=True)
 
 
+def _refused_image(state, placement):
+    """Run a journey the provider or host refuses; return its failure text, raised or returned."""
+    try:
+        result = _image(state, placement)
+    except Exception as error:  # noqa: BLE001 - the refusal is the subject, not an error
+        return str(error)
+    assert not result.ok, result.to_dict()
+    return str(result.to_dict())
+
+
 def _task_machine(state, result):
     shown = state.client.tasks.show(result.task_id)
     assert shown.ok, shown.to_dict()
@@ -191,9 +201,15 @@ def test_per_call_provider_runs_through_facade_and_host(machine_journey):
 
 
 @pytest.mark.timeout(600)
-def test_retained_provider_runs_through_facade_and_host(machine_journey):
+def test_retained_provider_runs_through_facade_and_host(machine_journey, monkeypatch):
     state = machine_journey
     driver = state.documented.driver
+    # An explicit selector that names no existing machine is refused by the
+    # provider's validator at placement admission: no binding, lease or acquisition.
+    with pytest.raises(Exception, match="no existing machine 'missing-machine'"):
+        _image(state, {"kind": "rented", "machine": "missing-machine", "policy": {"idle_timeout_s": 60}})
+    assert driver_events(driver, "rented") == []
+
     placement = {"kind": "rented", "machine": "existing-machine", "policy": {"idle_timeout_s": 60}}
     result = _image(state, placement)
     assert result.ok, result.to_dict()
@@ -203,13 +219,36 @@ def test_retained_provider_runs_through_facade_and_host(machine_journey):
                                    project=state.project)
     assert Path(delivered["image_paths"][0]).read_bytes() == module.RESULT_PNG
 
-    ops = [e[1] for e in driver_events(driver, "rented")]
-    assert ops == ["binding", "claim", "begin", "start", "poll", "fetch", "release", "done"]
-    assert ("rented", "release", True) in driver_events(driver, "rented")
+    # The requested machine is claimed under its own new lease, never acquired.
+    events = driver_events(driver, "rented")
+    assert [e[1] for e in events] == ["binding", "claim", "begin", "start", "poll", "fetch", "release", "done"]
+    assert ("rented", "release", True) in events
     machine = _task_machine(state, result)
     assert machine["placement"] == "rented"
     assert machine["machine"] == "example_cloud.rented"
     assert re.fullmatch(r"[0-9a-f]{64}", machine["manifest_sha256"])
+    assert machine["id"] == "example-cloud-lease-1"
+    assert machine["machine_id"] == "existing-machine"
+    assert module._LEASES[machine["id"]]["machine"] == "existing-machine"
+    assert ("rented", "claim", machine["id"]) in events
+    assert ("rented", "begin", machine["id"]) in events
+
+    # The provider's own claim refuses an unknown selector even when its
+    # validator let it through: no lease and no acquisition.
+    monkeypatch.setattr(module, "_validate_policy", lambda policy: None)
+    assert "no existing machine 'missing-machine'" in _refused_image(
+        state, {"kind": "rented", "machine": "missing-machine", "policy": {"idle_timeout_s": 60}})
+    assert driver_events(driver, "rented") == events
+
+    # The host checks the selected destination itself: a provider that leases
+    # another machine has that lease released, and no job starts on it.
+    monkeypatch.setattr(module, "_selected_machine", lambda policy: "existing")
+    assert "differs from the selected machine 'existing-machine'" in _refused_image(state, placement)
+    tail = driver_events(driver, "rented")[len(events):]
+    tail_ops = [event[1] for event in tail]
+    assert tail_ops[0] == "claim" and {"release", "done"} <= set(tail_ops)
+    assert not {"acquire", "start", "poll", "fetch"} & set(tail_ops)
+    assert ("rented", "release", False) in tail
 
 
 @pytest.mark.timeout(900)
@@ -256,3 +295,13 @@ def test_same_host_alternates_per_call_and_retained_through_one_entry(machine_jo
     ops = [e[1] for e in driver_events(driver, "rented")]
     assert ops == ["binding", "claim", "begin", "start", "poll", "fetch", "release", "done"]
     assert ("rented", "release", True) in driver_events(driver, "rented")
+    # The retained leg ran on the requested machine under its own lease. Only
+    # a job without a selector acquires a machine.
+    assert module._LEASES["example-cloud-lease-1"]["machine"] == "existing-machine"
+    assert not [event for event in driver_events(driver, "rented") if event[1] == "acquire"]
+    acquired = _image(state, {"kind": "rented", "policy": {"idle_timeout_s": 60}})
+    assert acquired.ok, acquired.to_dict()
+    fresh = _task_machine(state, acquired)
+    assert (fresh["id"], fresh["machine_id"]) == ("example-cloud-lease-2", "example-cloud-machine-2")
+    tail_ops = [event[1] for event in driver_events(driver, "rented")[len(ops):]]
+    assert tail_ops == ["acquire", "claim", "begin", "start", "poll", "fetch", "release", "done"]

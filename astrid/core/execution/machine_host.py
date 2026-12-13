@@ -199,8 +199,19 @@ def run_machine_job_in_scope(host, record, task_data, policy, target_context, in
 
     def claimed(handle):
         description = dict(machine.describe(handle))
-        if selected.lifecycle == "per_call" and description.get("id") != handle:
-            raise HostError("machine description differs from the admitted call")
+        if selected.lifecycle == "per_call":
+            if description.get("id") != handle:
+                raise HostError("machine description differs from the admitted call")
+        elif policy.get("machine") is not None:
+            # An explicit selector names the machine, never whichever lease a
+            # provider would otherwise acquire. A description identifies that
+            # machine as machine_id beside its lease id, or as the id itself
+            # when it names only the machine (the RunPod pod). A lease on any
+            # other machine is released, not run.
+            claimed_machine = description.get("machine_id", description.get("id"))
+            if claimed_machine != policy["machine"]:
+                raise HostError(f"claimed machine {claimed_machine!r} differs from the "
+                                f"selected machine {policy['machine']!r}")
         terminal["machine"] = description
 
     # The registered machine owns its optional failure receipt.
