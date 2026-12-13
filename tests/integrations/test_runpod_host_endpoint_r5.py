@@ -355,20 +355,22 @@ def test_runtime_claim_binds_one_endpoint_and_delivers(retained, comfy, tmp_path
 
         worker_thread = threading.Thread(target=serve, daemon=True)
         worker_thread.start()
-        quote = GenerationFacade().describe(placement="runpod", client=client)
+        quote = GenerationFacade().describe(placement="runpod", client=client, max_hourly_usd=1, fresh_claim=True)
         retained_owner = host._target_bindings.provider.lease_owner
         deadline = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+        consent = target_selection.PaidRunConsent(
+            invocation_id="r5-claim-1", offer_digest=None, max_usd=1.5,
+            deadline=deadline, consent=("paid",), preparation_seconds=0, execution_seconds=0,
+            idle_seconds=1800, policy_digest=quote["waiting_policy"]["policy_digest"], max_hourly_usd=1)
+        claimed = GenerationFacade().claim(consent=consent, requested_idle_seconds=1800, client=client, wait=True)
+        assert claimed.ok, claimed.to_dict()
         result = GenerationFacade().workflow(workflow=comfy.workflow, placement="runpod", client=client,
-            project=project_id, consent=("paid",), max_usd=1.0, deadline=deadline,
-            offer_digest=quote["offer_digest"], preparation_seconds=60, execution_seconds=60,
-            idle_seconds=1800, wait=True, timeout_seconds=90, recovery_path=tmp_path / "recovery.json")
+            project=project_id, wait=True, timeout_seconds=90, recovery_path=tmp_path / "recovery.json")
         delivered = deliver_generation(result, client=client, out=tmp_path / "delivered", project=project_id)
         assert len(delivered["image_paths"]) == 1 and comfy.prompts and c.creates == 1
         assert Path(delivered["image_paths"][0]).read_bytes() == (comfy.output / "astrid_1.png").read_bytes()
         resumed = GenerationFacade().workflow(workflow=comfy.workflow, placement="runpod", client=client,
-            project=project_id, consent=("paid",), max_usd=1.0, deadline=deadline,
-            offer_digest=quote["offer_digest"], preparation_seconds=60, execution_seconds=60,
-            idle_seconds=1800, wait=True, timeout_seconds=90, recovery_path=tmp_path / "recovery.json",
+            project=project_id, wait=True, timeout_seconds=90, recovery_path=tmp_path / "recovery.json",
             resume=True)
         assert resumed.task_id == result.task_id and len(comfy.prompts) == 1 and c.creates == 1
         assert [event[0] for event in bridge_events].count("enable") == 1
