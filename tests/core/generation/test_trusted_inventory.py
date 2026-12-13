@@ -108,6 +108,7 @@ def test_catalog_trust_resolves_only_a_single_declared_missing_name():
     info = object_info(workflow)
     info['UNETLoader']['input']['required']['unet_name'] = [[]]
     client = SimpleNamespace(object_info=lambda: info, http_origin='http://127.0.0.1:8188',
+                             folder_paths=lambda: {},
                              target=SimpleNamespace(url='http://127.0.0.1:8188', kind='attached'))
     backend = VibeComfyBackend(target_client=client)
     with pytest.raises(ComfyModelMissing):
