@@ -27,6 +27,7 @@ import builtins
 import json
 import sys
 from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, TextIO
@@ -130,6 +131,44 @@ def render_envelope_json(result: object) -> str:
     return canonical_json(envelope_dict(result))
 
 
+_TERMINAL_STATES = frozenset({"completed", "succeeded", "failed", "cancelled", "canceled", "expired"})
+_LOG_TAIL_KEYS = ("log_tail", "log", "tail", "last_log_lines")
+
+
+def _parse_timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _duration_text(seconds: int) -> str:
+    hours, remainder = divmod(max(0, seconds), 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m {secs}s"
+    return f"{secs}s"
+
+
+def _log_tail_lines(source: Mapping[str, Any]) -> list[str]:
+    for key in _LOG_TAIL_KEYS:
+        value = source.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip().splitlines()[-5:]
+        if isinstance(value, (list, tuple)):
+            lines = [str(item) for item in value if str(item).strip()]
+            if lines:
+                return lines[-5:]
+    return []
+
+
 def _identity_summary(data: object) -> str:
     """Render useful record summaries without exposing the SDK envelope."""
     if data is None:
@@ -176,10 +215,36 @@ def _identity_summary(data: object) -> str:
             value = data.get(key)
             if value is not None and not isinstance(value, (dict, list)):
                 lines.append(f"{key.replace('_', ' ')}: {value}")
+        progress = data.get("progress")
+        if not isinstance(progress, Mapping):
+            result_map = data.get("result")
+            progress = result_map.get("progress") if isinstance(result_map, Mapping) else None
+        progress_map = progress if isinstance(progress, Mapping) else {}
+        state = str(data.get("state") or data.get("status") or "").lower()
+        phase = data.get("phase") or progress_map.get("phase")
+        phase_shown = isinstance(phase, str) and bool(phase) and phase != state
+        if phase_shown:
+            lines.append(f"phase: {phase}")
+        if state and state not in _TERMINAL_STATES:
+            started = _parse_timestamp(data.get("started_at")) or _parse_timestamp(data.get("created_at"))
+            if started is not None:
+                elapsed = int((datetime.now(timezone.utc) - started).total_seconds())
+                lines.append(f"elapsed: {_duration_text(elapsed)}")
+        tail = _log_tail_lines(progress_map) or _log_tail_lines(data)
+        if tail:
+            from astrid.core._shared.log_redaction import redact_log
+
+            lines.append("log tail:")
+            lines.extend("  " + redact_log(line) for line in tail)
         for key in ("progress", "summary", "counts"):
             value = data.get(key)
             if isinstance(value, Mapping):
-                lines.extend(f"{key} {name}: {item}" for name, item in value.items() if not isinstance(item, (dict, list)))
+                lines.extend(
+                    f"{key} {name}: {item}"
+                    for name, item in value.items()
+                    if not isinstance(item, (dict, list))
+                    and not (key == "progress" and (name in _LOG_TAIL_KEYS or (name == "phase" and phase_shown)))
+                )
         preview = data.get("preview")
         if isinstance(preview, Mapping) and isinstance(preview.get("text"), str):
             text = preview["text"].strip()

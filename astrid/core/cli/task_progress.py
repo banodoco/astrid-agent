@@ -371,11 +371,18 @@ def render_observation(observation: Mapping[str, Any]) -> str:
 
 
 def render_observation_line(observation: Mapping[str, Any]) -> str:
-    """One line per observation for piped output: elapsed, state, frames, progress percent, and ETA when known."""
+    """One line per observation for piped output: elapsed, state, phase, frames, progress percent, and ETA when known."""
+    state = str(observation.get("state") or observation.get("status") or "unknown")
     parts = [
         f"[{_duration(observation.get('elapsed_seconds'))}]",
-        str(observation.get("state") or observation.get("status") or "unknown"),
+        state,
     ]
+    phase = observation.get("phase")
+    if not (isinstance(phase, str) and phase):
+        raw_progress = observation.get("progress")
+        phase = raw_progress.get("phase") if isinstance(raw_progress, Mapping) else None
+    if isinstance(phase, str) and phase and phase != state:
+        parts.append(f"phase={phase}")
     completed, total, percent = _completed_total_percent(observation)
     frames = _frames_text(completed, total)
     if frames is not None:

@@ -57,6 +57,7 @@ from astrid.core.cli.domain_output import exit_code, print_result
 from astrid.core.cli.list_narrow import primary_output_name, resolve_cli_id
 from astrid.core.cli.registration import CommandSpec, register_product_commands
 from astrid.core.cli.task_progress import (
+    _runtime_progress,
     follow_summary_record,
     follow_task,
     render_observation_json,
@@ -230,6 +231,21 @@ def _cmd_show(parsed: argparse.Namespace) -> int:
     if task_id is None:
         return code
     result = parsed.client.tasks.show(task_id)
+    if result.ok and not parsed.json and isinstance(result.data, Mapping):
+        # The generated Task model drops the Runtime's reported ``progress``;
+        # fetch it through the same seam ``tasks follow`` uses so a running
+        # task can show its phase, elapsed time and log tail. The JSON
+        # envelope keeps the exact SDK data untouched.
+        data = dict(result.data)
+        if not isinstance(data.get("progress"), Mapping):
+            reported = _runtime_progress(parsed.client, task_id)
+            if reported is not None:
+                data["progress"] = dict(reported)
+                result = DomainResult.success(
+                    data,
+                    receipt=result.receipt,
+                    idempotency_key=result.idempotency_key,
+                )
     code = print_result(result, as_json=parsed.json)
     if result.ok and not parsed.json and isinstance(result.data, Mapping):
         stuck = result.data.get('stuck')
