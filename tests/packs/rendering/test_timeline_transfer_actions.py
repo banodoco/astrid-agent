@@ -35,25 +35,32 @@ def test_manifest_json_and_file_fallback_are_exclusive_and_bounded(tmp_path):
         decode_manifest(json.dumps({"data": "x" * (256 * 1024)}), None)
 
 
-def test_check_only_stages_project_scoped_summary_without_prepared_body(tmp_path):
-    summary = build_prepare_import_artifacts(
-        project="target-project",
-        out_dir=tmp_path / "out",
-        manifest_json=json.dumps(_manifest(_empty_source())),
-        check_only=True,
-    )
-    assert summary == {
-        "check_only": True,
-        "project": "target-project",
-        "name": "Fixture",
-        "missing_effects": [],
-        "different_effects": [],
-    }
-    root = tmp_path / "out"
-    assert not (root / "prepared.json").exists()
-    outputs = json.loads((root / "manifest.json").read_text(encoding="utf-8"))["outputs"]
-    assert [row["name"] for row in outputs] == ["result"]
-    assert json.loads((root / outputs[0]["path"]).read_text(encoding="utf-8")) == summary
+def test_check_only_stages_project_scoped_summary_without_prepared_body(tmp_path, monkeypatch):
+    from astrid.core.element.registry import clear_default_registry_cache
+
+    monkeypatch.setenv("ASTRID_PACKS_PATH", str(Path(__file__).parents[2] / "fixtures" / "packs"))
+    clear_default_registry_cache()
+    try:
+        summary = build_prepare_import_artifacts(
+            project="target-project",
+            out_dir=tmp_path / "out",
+            manifest_json=json.dumps(_manifest(_empty_source())),
+            check_only=True,
+        )
+        assert summary == {
+            "check_only": True,
+            "project": "target-project",
+            "name": "Fixture",
+            "missing_effects": [],
+            "different_effects": [],
+        }
+        root = tmp_path / "out"
+        assert not (root / "prepared.json").exists()
+        outputs = json.loads((root / "manifest.json").read_text(encoding="utf-8"))["outputs"]
+        assert [row["name"] for row in outputs] == ["result"]
+        assert json.loads((root / outputs[0]["path"]).read_text(encoding="utf-8")) == summary
+    finally:
+        clear_default_registry_cache()
 
 
 def test_prepare_action_stages_complete_commit_body_and_small_summary(tmp_path):
@@ -211,7 +218,7 @@ def test_real_pack_host_invokes_timeline_transfer_actions_read_only(tmp_path, re
     from astrid.sdk.pagination import paged_rows
 
     packs_root = Path(__file__).resolve().parents[3] / "astrid" / "packs"
-    daemon = real_runtime()
+    daemon = real_runtime(authoring_profile='astrid')
     host = GenericPackHost(
         pack_roots=[packs_root],
         client=RuntimeProtocolClient(daemon.endpoint, daemon.worker_token),
