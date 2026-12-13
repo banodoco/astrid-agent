@@ -238,6 +238,8 @@ actions:
     scoped_configs:
     - credentials.fal
     - credentials.wavespeed
+    secrets:
+    - FAL_KEY
     short_description: 'Generate audio from text prompts via local or cloud backends.
       v2: model→mode→backend with music mode.'
     version: '2.0'
@@ -509,6 +511,8 @@ actions:
       type: file
     scoped_configs:
     - credentials.fal
+    secrets:
+    - FAL_KEY
     short_description: Bounded registry-backed cloud text-to-image generation.
     version: '2.1'
     invocation:
@@ -663,6 +667,8 @@ actions:
       mode: create_or_replace
     scoped_configs:
     - credentials.fal
+    secrets:
+    - FAL_KEY
     short_description: One bounded z-image cloud i2i task with CAS source custody
       and enforced storage limits.
     version: '1.0'
@@ -1056,6 +1062,8 @@ actions:
       mode: create_or_replace
     scoped_configs:
     - credentials.fal
+    secrets:
+    - FAL_KEY
     short_description: One bounded typed cloud edit task with source/mask CAS custody.
     version: '1.0'
     invocation:
@@ -1376,6 +1384,8 @@ actions:
       type: file
     scoped_configs:
     - credentials.openai
+    secrets:
+    - OPENAI_API_KEY
     version: '2.1'
     invocation:
       kind: command
