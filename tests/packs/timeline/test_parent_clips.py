@@ -3,6 +3,7 @@ found and edited by the same lookup, with the same matching and ambiguity rules,
 from __future__ import annotations
 
 import copy
+from pathlib import Path
 
 import pytest
 
@@ -13,6 +14,22 @@ from tests.packs.timeline.test_cli_edit_flags import FPS
 from tests.packs.timeline.test_cli_edit_flags import bundle as shot_bundle
 
 CANVAS = {"theme_overrides": {"visual": {"canvas": {"fps": FPS, "width": 1920, "height": 1080}}}}
+
+
+@pytest.fixture(autouse=True)
+def _motion_pack(monkeypatch):
+    """Provide the installed fixture motion pack, as tests/conftest.py does for its listed files."""
+    collection = str(Path(__file__).resolve().parents[2] / "fixtures" / "packs")
+    from astrid.core.element.registry import clear_default_registry_cache, load_default_registry
+
+    monkeypatch.setenv("ASTRID_PACKS_PATH", collection)
+    clear_default_registry_cache()
+    try:
+        registry = load_default_registry()
+        assert {"am-sprite", "am-type", "am-snap-plate"} <= {item.id for item in registry.list("effects")}
+        yield
+    finally:
+        clear_default_registry_cache()
 
 
 def _clips():
