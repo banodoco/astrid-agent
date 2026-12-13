@@ -1178,6 +1178,99 @@ class Timeline(Checkout):
         self._append([command], label="Place element", tags=("element",), schema_inputs=inputs, capture=True)
         return Clip(self, clip.shot_id, State(self.bundle).entity(target))
 
+    def add_element(self, element, *, at, hold, track, params=None, id=None, shot=None):
+        """Insert one new clip bearing an admitted project element, in this commit.
+
+        ``element`` is the exact owner-qualified admitted reference
+        (``packId``/``id``/``kind``/``revision``) returned by admission; a
+        missing, wrong, or foreign revision refuses before anything is staged.
+        ``at`` and ``hold`` are seconds, ``track`` names the destination track,
+        and ``params`` are the new clip's initial stored settings, validated
+        against the admitted element's schema as part of the same atomic edit.
+        With ``shot=`` (a shot ID) the clip is created inside that shot and
+        ``at`` is seconds inside the shot; otherwise it is a parent timeline
+        clip and ``at`` is timeline seconds. Returns the new clip view.
+        """
+        from .model import Clip
+
+        if not self._evaluating:
+            with self.session.outbox.locked():
+                state = self.session._state()
+                if state["pending"] or state["flight"] is not None:
+                    raise TimelineEditError("reconcile the original request before another edit")
+                if state["base"] != self._basis:
+                    raise TimelineEditError("session base changed; reopen before editing")
+        if (not isinstance(element, dict) or set(element) != {"packId", "id", "kind", "revision"}
+                or any(not isinstance(value, str) or not value for value in element.values())):
+            raise ValueError("Element must be an owner-qualified admitted reference")
+        from .capture import number
+
+        on = number(at, "at")
+        length = number(hold, "hold", positive=True)
+        if on < 0:
+            raise TimelineEditError("at must not be negative")
+        if not isinstance(track, str) or not track.strip():
+            raise TimelineEditError("track must be a nonempty track ID")
+        if params is not None and not isinstance(params, Mapping):
+            raise TimelineEditError("params must be a mapping of initial settings")
+        if id is not None and (not isinstance(id, str) or not id.strip() or '/' in id or '::' in id):
+            raise TimelineEditError("clip id must be a nonempty raw ID")
+        ordinal = self._identity_ordinal
+        if self._evaluating:
+            self._identity_ordinal += 1
+        clip_id = id or self._identity_cache.setdefault(f"element:{ordinal}", "clip-" + uuid.uuid4().hex)
+        from astrid.sdk.timeline_elements import _admitted_element_inputs
+
+        client = self.session.client
+        realm = self.session.identity["realm_id"]
+        pin, inputs = _admitted_element_inputs(client.timelines, client, self.session.project_id,
+                                               realm=realm, element=element)
+        row = {"id": clip_id, "clipType": element["id"], "track": track,
+               "at": on, "hold": length, "params": copy.deepcopy(dict(params or {}))}
+        if shot is None:
+            self._capture_free_edits()
+            commands = [
+                {"schema_version": 1, "op": "clip.add", "version": "1", "select": "parent",
+                 "args": {"row": copy.deepcopy(row)}},
+                {"schema_version": 1, "op": "clip.set-element", "version": "1",
+                 "select": f"parent/clip:{clip_id}",
+                 "args": {"elementRef": copy.deepcopy(element), "placement": "place",
+                          "schema_source": pin}},
+            ]
+            self._append(commands, label="Insert element", tags=("element",),
+                         schema_inputs=inputs, capture=True)
+            from ._command_state import State
+
+            return Clip(self, PARENT_SHOT, State(self.bundle).entity(f"parent/clip:{clip_id}"))
+        shot_row = self.bundle.get("shots", {}).get(shot)
+        internal = (shot_row.get("internal_timeline") or shot_row.get("timeline")
+                    if isinstance(shot_row, dict) else None)
+        if not isinstance(internal, dict):
+            raise TimelineEditError(f"no such shot {shot!r}")
+        if not any(str(t.get("id")) == track for t in internal.get("tracks") or []):
+            raise TimelineEditError(
+                f"shot {shot} has no track {track!r}; tracks: "
+                f"{', '.join(str(t.get('id')) for t in internal.get('tracks') or [])}")
+        clips = internal.get("clips")
+        if not isinstance(clips, list):
+            raise TimelineEditError(f"shot {shot} has no clip list to add to")
+        if any(isinstance(existing, dict) and str(existing.get("id")) == clip_id for existing in clips):
+            raise TimelineEditError(f"clip {clip_id!r} already exists in shot {shot}; choose another id")
+        # The row is appended before the bind validates params / resolves the occurrence;
+        # a failure must not leave it behind in a staged session's working bundle.
+        snapshot = (copy.deepcopy(self.bundle), copy.deepcopy(self._command_bundle),
+                    len(self._commands), len(self._steps), self._runtime_document)
+        try:
+            clips.append(row)
+            return self._set_clip_element(Clip(self, shot, row), element)
+        except BaseException:
+            self.bundle, self._command_bundle = snapshot[0], snapshot[1]
+            del self._commands[snapshot[2]:]
+            del self._steps[snapshot[3]:]
+            self._runtime_document = snapshot[4]
+            self._refresh()
+            raise
+
     def command(self, command, *, label="Timeline edit", intent="", tags=(), reads=None):
         """Stage one command/step without sending or writing local history.
 
