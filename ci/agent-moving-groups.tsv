@@ -1,0 +1,12 @@
+# Moving groups: exact (job family, id) pairs that fail on unchanged code with a specific message, from the
+# Release 15 baseline (astrid-dev releases/15/evidence/agent-ci-baseline-8807f820/README.md). A member that
+# fails with the group's message regex in every run is reported "moving" and does not fail the comparison; a
+# member that fails with a different message in any run is a new failure. Columns: group, job family, exact id
+# (no globs), message regex (matched against the FAILED row's message, which pytest truncates with "...").
+# The comparison matches ids as they appear in the job family's results (darwin ids carry no "darwin:" prefix).
+# Groups whose members all passed at f7efe996 are dropped (a dropped group only makes the gate stricter):
+# pinokio-listener-owner, readiness-under-load, macos-render-deadline, registry-mtime-fence and
+# child-bridge-descriptor-flags. Only the integration id below still failed there (it is on the ceiling).
+group	job family	id	message regex
+shared-redo-archive	integration	tests/editing_conformance/test_historical_shared_redo_authority.py::test_shared_redo_rechecks_source_archive_at_acceptance	history_unavailable
+shared-redo-archive	integration	tests/editing_conformance/test_historical_shared_redo_authority.py::test_shared_redo_rechecks_source_archive_at_acceptance	store_membership_missing
