@@ -476,11 +476,12 @@ def admit_placement(placement: Placement, *, repo: str | Path | None = None,
                     live_leases: LiveLeases | None = None) -> PlacementAdmission:
     """Validate metadata once. Listing hints never confer admission."""
     if placement.kind == "attached":
-        if not placement.endpoint:
+        if not getattr(placement, "endpoint", None):
             raise _refuse("an attached placement needs an endpoint", field_name="endpoint")
         return PlacementAdmission(placement)
     if placement.kind == "local":
-        if placement.endpoint or placement.machine:
+        # Duck-typed placements (older call shapes) may omit endpoint/machine.
+        if getattr(placement, "endpoint", None) or getattr(placement, "machine", None):
             raise _refuse("a local placement takes a device, not an endpoint or machine", field_name="endpoint")
         return PlacementAdmission(placement)
     if getattr(placement, "device", None) is not None or getattr(placement, "endpoint", None):
