@@ -13,6 +13,8 @@ from pathlib import Path
 from astrid.core.generation.vibecomfy_dependency import VIBECOMFY_ENGINE_REVISION
 from tests.fixtures.comfyui_protocol.server import ComfyUIProtocolServer
 
+pytest_plugins = ("tests.helpers.installed_wheel_cache",)
+
 ROOT = Path(__file__).resolve().parents[3]
 ENTRY = "qwen-image-2.1-turbo"
 TEMPLATE = "image/qwen_image_2_1_turbo"
@@ -62,7 +64,9 @@ CHILD = textwrap.dedent("""\
 """)
 
 
-def test_installed_qwen_managed_child_path(tmp_path: Path) -> None:
+def test_installed_qwen_managed_child_path(
+    tmp_path: Path, installed_wheel_session
+) -> None:
     source_value = os.environ.get("ASTRID_VIBECOMFY_CHECKOUT")
     assert source_value, "ASTRID_VIBECOMFY_CHECKOUT must name the pinned VibeComfy checkout"
     source = Path(source_value).resolve()
@@ -89,12 +93,21 @@ def test_installed_qwen_managed_child_path(tmp_path: Path) -> None:
     clean_env = {key: os.environ[key] for key in (
         "PATH", "SYSTEMROOT", "WINDIR", "SSL_CERT_FILE", "SSL_CERT_DIR",
     ) if key in os.environ}
+    # PIP_CACHE_DIR is the shared session pip cache (under the pytest
+    # basetemp, not the user's cache) instead of PIP_NO_CACHE_DIR=1:
+    # wheels downloaded by this test's installs are reused by its later
+    # installs and by the timeline test's hashed install in the same
+    # session, instead of every install re-downloading them.  This only
+    # changes reuse; pip still verifies downloads and (for hashed
+    # installs) hashes exactly as before.
     clean_env.update(
         HOME=str(home), USERPROFILE=str(home), TMPDIR=str(temporary),
         TEMP=str(temporary), TMP=str(temporary),
         XDG_CONFIG_HOME=str(tmp_path / "config"), XDG_DATA_HOME=str(tmp_path / "data"),
         XDG_STATE_HOME=str(tmp_path / "state"), XDG_CACHE_HOME=str(tmp_path / "cache"),
-        PIP_DISABLE_PIP_VERSION_CHECK="1", PIP_NO_CACHE_DIR="1", PIP_CONFIG_FILE=os.devnull,
+        PIP_DISABLE_PIP_VERSION_CHECK="1",
+        PIP_CACHE_DIR=str(installed_wheel_session.pip_cache_dir),
+        PIP_CONFIG_FILE=os.devnull,
         ASTRID_INTERNAL_INVOCATION="1", VIBECOMFY_HEADLESS="1", HF_HUB_OFFLINE="1",
     )
     assert "PYTHONPATH" not in clean_env
@@ -107,7 +120,11 @@ def test_installed_qwen_managed_child_path(tmp_path: Path) -> None:
 
     # No editable installs or --no-deps: this is the supported installed tuple,
     # with Runtime supplied by the checkout's real lock/install script.
-    for project in (source, ROOT):
+    # Astrid is installed from the wheel built once per session (the same
+    # wheel the timeline test installs) instead of rebuilding it from the
+    # source tree here; installing the wheel file still installs Astrid
+    # non-editably with its declared dependencies.
+    for project in (source, installed_wheel_session.wheel):
         result = run("-m", "pip", "install", "--no-input", str(project))
         assert result.returncode == 0, result.stdout + result.stderr
     runtime = run(str(ROOT / "scripts" / "ci_install_runtime.py"))

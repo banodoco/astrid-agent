@@ -8,7 +8,10 @@ from pathlib import Path
 
 import runtime_protocol
 
-from scripts.reshape.installed_artifact import InstalledArtifactHarness, build_once
+from scripts.reshape.installed_artifact import InstalledArtifactHarness
+from tests.helpers.installed_wheel_cache import build_installed_harness
+
+pytest_plugins = ("tests.helpers.installed_wheel_cache",)
 
 ROOT = Path(__file__).parents[2]
 
@@ -113,9 +116,14 @@ def _add_runtime_protocol(harness: InstalledArtifactHarness) -> None:
     harness.probe_identity()
 
 
-def test_timeline_skill_lifecycle_on_installed_wheel(tmp_path: Path) -> None:
+def test_timeline_skill_lifecycle_on_installed_wheel(
+    tmp_path: Path, installed_wheel_session
+) -> None:
     workspace = tmp_path / "installed-timeline-skills"
-    harness = build_once(ROOT, workspace=workspace, install_dependencies=True)
+    # Fresh venv for this test (it mutates its installed copy below), from
+    # the wheel built once per session and the hashed runtime lock,
+    # installed through the shared session pip cache.
+    harness = build_installed_harness(installed_wheel_session, workspace=workspace)
     try:
         _add_runtime_protocol(harness)
         (harness.roots.home / ".claude").mkdir(parents=True)
