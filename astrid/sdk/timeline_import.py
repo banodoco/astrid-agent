@@ -13,7 +13,7 @@ from typing import Any
 from urllib.parse import quote
 
 from astrid.sdk.pagination import paged_rows
-from astrid.sdk.timeline_import_prepare import check_import_manifest, prepare_import
+from astrid.sdk.timeline_import_prepare import check_import_manifest, import_differences, prepare_import
 
 _HEX = re.compile(r"^[0-9a-f]{64}$")
 _TRANSCRIPT = re.compile(r"^transcripts/([0-9a-f]{64})\.([A-Za-z0-9_.%~-]+)\.json$")
@@ -246,8 +246,9 @@ def import_timeline(client: Any, path: str | Path, project: str | None = None, n
         manifest = _read_json(archive, "manifest.json", _MAX_METADATA_BYTES)
         if not isinstance(manifest, Mapping):
             raise ValueError("timeline archive manifest must be a JSON object")
-        # Unknown formats fail immediately with the supported recovery message.
-        check_import_manifest(manifest)
+        # Unknown formats and malformed rows fail immediately with the supported
+        # recovery message; installation checks need timeline.json (below).
+        check_import_manifest(manifest, dependencies=[])
         media_rows, transcript_names = _validate_media_archive(archive, manifest)
         metadata_names = ("manifest.json", "timeline.json", *transcript_names)
         if "timeline.json" not in names:
@@ -261,7 +262,7 @@ def import_timeline(client: Any, path: str | Path, project: str | None = None, n
         transcripts = _source_document_rows(archive, transcript_names)
 
         # Compatibility and all pure copy/compiler checks happen before uploads.
-        differences = check_import_manifest(manifest)
+        differences = import_differences(timeline, manifest)
         project_id = _project_id(client, project)
         prepared = prepare_import(timeline, manifest, transcripts, project_id, name=name)
         required = {str(row.get("media_id") or "").removeprefix("sha256:")
