@@ -528,9 +528,16 @@ def read_tsv(path: Path, header):
     return rows
 
 
-def read_moving(path: Path):
-    """[(group, job family, exact id, compiled message regex)]. An id pattern holding a glob is rejected."""
+def read_moving(path: Path, now=None):
+    """[(group, job family, exact id, compiled message regex)]. An id pattern holding a glob is rejected.
+
+    An optional fifth column is an expiry (UTC, ``YYYY-MM-DDTHH:MMZ``). A row past its expiry is dropped, so
+    its members fail as new failures again (fail closed); each dropped row is reported in ``EXPIRED_MOVING``.
+    A malformed expiry is an error, never a silent forever."""
+    import datetime as _dt
+    now = now or _dt.datetime.now(_dt.timezone.utc)
     rows = []
+    EXPIRED_MOVING.clear()
     for number, raw in enumerate(path.read_text().splitlines(), 1):
         if not raw.strip() or raw.startswith("#"):
             continue
@@ -545,8 +552,19 @@ def read_moving(path: Path):
             pattern = re.compile(cols[3])
         except re.error as error:
             raise ValueError(f"{path}:{number}: bad message regex {cols[3]!r}: {error}") from error
+        if len(cols) > 4 and cols[4].strip():
+            try:
+                expiry = _dt.datetime.strptime(cols[4].strip(), "%Y-%m-%dT%H:%MZ").replace(tzinfo=_dt.timezone.utc)
+            except ValueError as error:
+                raise ValueError(f"{path}:{number}: bad expiry {cols[4]!r}, want YYYY-MM-DDTHH:MMZ") from error
+            if now > expiry:
+                EXPIRED_MOVING.append((cols[0], cols[1], cols[2], cols[4].strip()))
+                continue
         rows.append((cols[0], cols[1], cols[2], pattern))
     return rows
+
+
+EXPIRED_MOVING = []
 
 
 def moving_verdict(family, nodeid, messages, moving):
@@ -726,6 +744,7 @@ def main(argv=None):
     else:
         out.append("ceiling growth: not checked (no --base-ceiling)")
     out.append(f"failing on the ceiling (known): {result['known']}")
+    out += [f"EXPIRED moving group {g} ({f} | {n}) expired {e}: its members fail as new failures" for g, f, n, e in EXPIRED_MOVING]
     out.append(f"moving-group members failing with their group's message: {len(result['moving'])}")
     out += [f"  moving {f} | {n} | {why}" for f, n, why in result["moving"]]
     out.append(f"ratchet candidates (on the ceiling, now passing): {len(result['ratchet'])}")
