@@ -119,6 +119,23 @@ def _ordered_asset_keys(
     return keys
 
 
+def rendering_timeline(timeline_data: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the timeline's rendering material in a detached payload.
+
+    This is the shared render predicate (``Timeline.for_render()``): a clip,
+    track, shot or output whose effective status does not render (draft, guide,
+    previs, reference) is not export material.  The request's timeline file is
+    read as authored on the facade and the managed ``timelines render`` route
+    alike, so the backend applies it to its own copy; nothing is written back.
+    A status or legacy role the predicate refuses raises ``ValueError``.
+    """
+    from astrid.core.timeline.banodoco_composer import _exclude_source_tracks
+
+    payload = dict(timeline_data)
+    _exclude_source_tracks(payload)
+    return payload
+
+
 def validate_ffmpeg_media_timeline(timeline_data: Mapping[str, Any]) -> None:
     """Reject every media-timeline semantic the pure builder would discard."""
 
@@ -166,6 +183,9 @@ def resolve_render_command_inputs(
     timeline_data = json.loads(timeline_path.read_text(encoding="utf-8"))
     if not isinstance(timeline_data, dict):
         raise ValueError("timeline must contain a JSON object")
+    # Only rendering material reaches the picture, the black base's length
+    # and the audio inputs.
+    timeline_data = rendering_timeline(timeline_data)
     registry = load_registry(assets_path)
     validate_ffmpeg_media_timeline(timeline_data)
     return RenderCommandInputs(

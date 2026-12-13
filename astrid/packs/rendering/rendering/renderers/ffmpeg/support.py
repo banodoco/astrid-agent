@@ -448,7 +448,20 @@ def structural_reasons(
     With ``allow_elements`` the element clips are accepted: the element pass
     renders them with Remotion into alpha intermediates on their own tracks,
     so their transforms, effects and params are Remotion's to honour.
+
+    The timeline is judged as rendering material: a clip whose effective status
+    does not render is not composed, so it is neither a reason to refuse the
+    timeline (two takes of one shot overlap on their lane) nor one to route the
+    film to Remotion.  A status the render predicate refuses is a reason.
     """
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.command import (
+        rendering_timeline,
+    )
+
+    try:
+        timeline_data = rendering_timeline(timeline_data)
+    except (TypeError, ValueError) as exc:
+        return [f"render predicate refused the timeline: {exc}"]
 
     reasons: list[str] = _unapplied_timeline_reasons(timeline_data)
     raw_tracks = timeline_data.get("tracks")

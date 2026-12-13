@@ -35,6 +35,7 @@ from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
 from astrid.packs.rendering.rendering.renderers.ffmpeg.command import (
     TextOverlaySpec,
     build_render_command,
+    rendering_timeline,
     timeline_canvas,
 )
 from astrid.packs.rendering.rendering.renderers.ffmpeg.support import (
@@ -55,6 +56,14 @@ from astrid.packs.rendering.rendering.renderers.ffmpeg.text import (
 def _input_path(raw_path: str, workspace: Path) -> Path:
     candidate = Path(raw_path).expanduser()
     return (candidate if candidate.is_absolute() else workspace / candidate).resolve()
+
+
+def _render_timeline(request: RenderRequest, *, workspace: Path) -> dict[str, Any]:
+    """Read the request's timeline as rendering material (the shared render predicate)."""
+    data = json.loads(_input_path(request.timeline_path, workspace).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("timeline must contain a JSON object")
+    return rendering_timeline(data)
 
 
 def _text_overlay_specs(
@@ -141,9 +150,7 @@ def _support_with_probe(request: RenderRequest, *, workspace: Path, probe) -> Su
         return _support_load_failure("rendering.ffmpeg requires an assets registry")
     assets_path = _input_path(request.assets_registry_path, workspace)
     try:
-        timeline_data = json.loads(timeline_path.read_text(encoding="utf-8"))
-        if not isinstance(timeline_data, dict):
-            raise ValueError("timeline must contain a JSON object")
+        timeline_data = _render_timeline(request, workspace=workspace)
         assets = load_registry(assets_path)
     except Exception as exc:  # noqa: BLE001
         return _support_load_failure(str(exc) or type(exc).__name__)
@@ -331,7 +338,7 @@ def _render_in_discovery_scope(
     if report.features.get("element_pass") is True:
         # Remotion renders the element clips into alpha intermediates; the
         # rest of this render composes a media-only timeline that uses them.
-        timeline_data = json.loads(_input_path(request.timeline_path, workspace).read_text(encoding="utf-8"))
+        timeline_data = _render_timeline(request, workspace=workspace)
         assets_file = _input_path(str(request.assets_registry_path), workspace)
         request, element_windows = element_pass.resolve_element_clips(
             replace(request, timeline_path=str(_input_path(request.timeline_path, workspace)),
@@ -351,13 +358,12 @@ def _render_in_discovery_scope(
             )
 
     ownership = AudioOwnership(str(report.features["audio_ownership"]))
-    timeline_path = _input_path(request.timeline_path, workspace)
     if request.assets_registry_path is None:
         raise ValueError("rendering.ffmpeg requires an assets registry")
     assets_path = _input_path(request.assets_registry_path, workspace)
     specialization_spec: audio_reactive_colour.AudioReactiveColourSpec | None = None
     if report.features.get("audio_reactive_colour") is True:
-        timeline_data = json.loads(timeline_path.read_text(encoding="utf-8"))
+        timeline_data = _render_timeline(request, workspace=workspace)
         registry = load_registry(assets_path)
         specialization_spec = audio_reactive_colour.match_and_validate(
             timeline_data,
@@ -381,9 +387,7 @@ def _render_in_discovery_scope(
             with TemporaryDirectory(
                 prefix="astrid-ffmpeg-text-overlays-"
             ) as overlay_tmp:
-                timeline_data = json.loads(
-                    timeline_path.read_text(encoding="utf-8")
-                )
+                timeline_data = _render_timeline(request, workspace=workspace)
                 text_overlays = _text_overlay_specs(
                     timeline_data, rasterize_dir=Path(overlay_tmp)
                 )
