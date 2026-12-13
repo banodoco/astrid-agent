@@ -90,9 +90,28 @@ def test_character_swap_revision_remains_pinned():
 
 
 def test_h3_workflow_model_urls_match_lock():
+    from astrid.packs.h3_av.shared import generation
+    from astrid.packs.h3_av.shared.generation import (
+        build_generation_workflow,
+        generation_inputs_from_bindings,
+    )
+
     lock = load_recipe_model_lock("comfyui", "linux-x86_64-cu130")
     models = {model.destination: model for model in lock.models}
-    locked_urls = {_required_locked_url(models, destination) for destination in models}
+    # The shared lock also carries non-H3 rows (for example the Whisper STT
+    # entry) that the H3 URL helper must reject; only the destinations the
+    # generation builder activates are H3 workflow model URLs. The portable
+    # bundles guard here embed the FL2V turbo graph, so derive from that
+    # builder variant (sibling pattern in test_generation.py).
+    active = {f'{row["subdir"]}/{row["name"]}' for row in build_generation_workflow(
+        generation_inputs_from_bindings(
+            references=["reference.png"], prompt="A scene.", frames=24,
+            model="minimax_h3_ref2va_pruned_int8_convrot.safetensors", steps=8, seed=1,
+            turbo_filename=generation.TURBO_FILENAME,
+        )).metadata["model_assets"]}
+    required = [model for model in lock.models if model.destination in active]
+    assert {model.destination for model in required} == active
+    locked_urls = {_required_locked_url(models, model.destination) for model in required}
     assert len(locked_urls) == 5
     # The active RunPod lock still describes the old FL2V asset. The H3 Ref2VA
     # graph owns this separately pinned official Ref2V asset until that lock is
