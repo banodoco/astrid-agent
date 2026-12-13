@@ -238,6 +238,7 @@ class Client:
         assert key == 'generation'
         return {'content': {'machines': {'runpod': {
             'provider_account_ref': 'fixture-account', 'gpu_types': ['NVIDIA A40'],
+            'budget_cap_usd': 2.5,
             'image': 'registry.example/worker@sha256:' + '0' * 64}}}, 'version': 1}
     def invoke_result(self, capability_id, *, kind, inputs, wait, **kwargs):
         events.append([capability_id, kind, wait])

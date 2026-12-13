@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from astrid.pack_api import VERSION as PACK_API_VERSION
+
 from astrid.core.execution.generic_host import GenericPackHost, HostError
 from astrid.core.execution.provider_route_grant import (
     ProviderRouteGrantAuthority,
@@ -158,12 +160,13 @@ def test_provider_route_grant_concurrent_consumers_have_one_winner() -> None:
 
 
 def _pack(tmp_path: Path, *, protocols: list[str]) -> Path:
-    root = tmp_path / "provider-pack"
+    root = tmp_path / "provider_pack"
     executor = root / "executors" / "fetch"
     executor.mkdir(parents=True)
     (root / "pack.yaml").write_text(
-        "schema_version: 1\nid: provider_pack\nname: Provider Pack\nversion: 1.0\n"
-        "content:\n  executors: executors\n"
+        "schema_version: 3\nid: provider_pack\nname: Provider Pack\nversion: 1.0.0\n"
+        f'pack_api: "{PACK_API_VERSION[0]}.{PACK_API_VERSION[1]}"\n'
+        "documents:\n  note:\n    format_version: 1\n    schema: {type: object}\n"
     )
     (executor / "executor.yaml").write_text(json.dumps({
         "schema_version": 1, "id": "provider_pack.fetch", "name": "Provider Fetch",
