@@ -15,8 +15,10 @@ on:
   push:
     branches: [main, release-1, "int/**", "release/*/main"]
 
+# A push to release/<N>/main is never cancelled, and its group carries the commit SHA so pushes of different commits
+# run side by side instead of queueing behind each other. Every other ref keeps the per-ref group and cancel rule.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main')) && format('-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ !(startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main')) }}
 
 jobs:
