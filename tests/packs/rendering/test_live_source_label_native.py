@@ -64,7 +64,8 @@ def native_runtime(tmp_path):
         for config in (parent["payload"]["config"], internals[0]["payload"]):
             for entry in (parent["payload"]["registry"] if config is parent["payload"]["config"]
                           else config["registry"])["assets"].values():
-                entry["content_sha256"] = entry["media_id"]
+                entry["content_sha256"] = entry["media_id"].removeprefix("sha256:")
+                entry.pop("opaque_asset", None)
             for track in config["tracks"]:
                 track["label"] = track["id"]
                 track.pop("opaque_track", None)
@@ -98,12 +99,24 @@ def native_runtime(tmp_path):
             commits._validate_closure(document)
             commits._persist_closure(document)
         assert commits.head(project, "main") == initial
+        # CaptureRuntime binds to the head occurrence at construction, so
+        # restore the retained parent first (same commit as restore() below).
+        head_before_restore = commits.head(project, "main")
+        accepted = service.commit_timeline(project, "main", {
+            "api_version": 1, "project_id": project, "timeline_id": "main",
+            "base_revision_id": head_before_restore["revision_id"],
+            "base_publication_id": head_before_restore["publication_id"],
+            "commands": [{"schema_version": 1, "op": "timeline.restore", "version": "1", "select": None,
+                          "args": {"revision_id": document["parent_revision"]["revision_id"],
+                                   "content_digest": document["parent_revision"]["content_digest"]}}],
+        }, idempotency_key="restore-r1", publisher="fixture-owner-test",
+            invocation_path=f"/v1/projects/{project}/timelines/main/commit",
+            authorize=service._assert_mutation_admitted)
         runtime = CaptureRuntime(service, project)
         runtime.authoring_preview = None
         runtime.document = document
         runtime.commits = commits
         runtime.restore = lambda revision, key: restore(runtime, revision, key)
-        accepted = runtime.restore(document["parent_revision"], "restore-r1")
         runtime.r1 = accepted["data"]["accepted_revision_id"]
         assert canonical(accepted["data"]["canonical_document"]) == canonical(document)
         service.register_capability({"capability_id": CAPABILITY, "definition_digest": CAPABILITY_DIGEST})
