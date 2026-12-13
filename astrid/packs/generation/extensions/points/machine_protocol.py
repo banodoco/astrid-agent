@@ -31,6 +31,17 @@ There are no lease operations or warm finalizers for this lifecycle.
 
 Both drivers may expose failure_recorder(job, machine_of, timing) for a
 post-settlement callback. Local and attached placements remain built in.
+No machine runs forever, on any provider (Plan 133 M6). A job declares
+``max_lifetime_s`` in its machine policy. A provider that implements this
+declares the key in its policy and refuses a job without a positive finite
+value before any provider call (``declared_lifetime``). The provider stops the
+machine itself at or before that lifetime, without the client, and tags every
+machine it starts with its job and lifetime (``machine_tag``). Each provider
+implements ``MachineReaper`` over its own resources: it lists its live tagged
+machines and stops one. The host is to call ``reap`` at Runtime start and every
+ten minutes while a machine job exists; ``reap`` stops the tagged machines no
+live job owns or that outlived their lifetime plus a grace period, never an
+untagged or foreign machine, and leaves a receipt per stop.
 
 A complete v3 example pack (``example_cloud`` with one per-call and one
 retained contribution) is documented in ``docs/packs/creating-packs.md``
@@ -55,11 +66,13 @@ its consumers) and driven through the real facade and host by
 from __future__ import annotations
 
 import inspect
+import math
+from collections.abc import Iterable
 from copy import deepcopy
 from functools import partial
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Protocol, runtime_checkable
 
 from astrid.core.execution.machine_run import (
     MachineAttempt,
@@ -388,3 +401,109 @@ class _PerCall(Machine):
     def cancel(self, call_id: str) -> None:
         if self._bound is None or self._bound.cancel(call_id) is not True:
             raise MachineRunError("per-call cancellation was not confirmed")
+
+
+# --- Machine lifetime and the reaper (Plan 133 M6) ---------------------------#
+
+#: The declared lifetime of the machine a job may start, in seconds, carried in
+#: the job's machine policy. Additive: a provider that implements it declares the key.
+MAX_LIFETIME_S = "max_lifetime_s"
+#: Seconds a tagged machine may outlive its declared lifetime before ``reap`` stops it.
+DEFAULT_REAP_GRACE_S = 60.0
+_TAG_PREFIX = "astrid.generation.machine/v1:"
+
+
+class MachineLifetimeUndeclared(MachineRunError):
+    """The job declares no positive finite ``max_lifetime_s``; no machine starts for it."""
+
+
+def declared_lifetime(policy: Mapping[str, Any]) -> float:
+    """Return the job's declared machine lifetime in seconds, or refuse before any provider call."""
+    seconds = policy.get(MAX_LIFETIME_S) if isinstance(policy, Mapping) else None
+    if (isinstance(seconds, bool) or not isinstance(seconds, (int, float))
+            or not math.isfinite(seconds) or seconds <= 0):
+        raise MachineLifetimeUndeclared(
+            f"the job declares no positive finite {MAX_LIFETIME_S}; no machine starts without a lifetime")
+    return float(seconds)
+
+
+def machine_tag(job_id: str, max_lifetime_s: float) -> str:
+    """The tag every machine a job starts carries: its job identity and declared lifetime."""
+    lifetime = declared_lifetime({MAX_LIFETIME_S: max_lifetime_s})
+    if not isinstance(job_id, str) or not job_id.strip():
+        raise ValueError("machine tag needs the job identity")
+    return f"{_TAG_PREFIX}{job_id}:{lifetime:g}"
+
+
+def parse_machine_tag(tag: object) -> tuple[str, float] | None:
+    """Return ``(job_id, max_lifetime_s)`` from a tag ``machine_tag`` wrote, else ``None``.
+
+    ``None`` covers every other value: an untagged resource and a tag of another
+    scheme or version (foreign) are alike never Astrid's to stop.
+    """
+    if not isinstance(tag, str) or not tag.startswith(_TAG_PREFIX):
+        return None
+    job_id, _, lifetime = tag[len(_TAG_PREFIX):].rpartition(":")
+    try:
+        seconds = declared_lifetime({MAX_LIFETIME_S: float(lifetime)})
+    except (MachineLifetimeUndeclared, ValueError):
+        return None
+    if not job_id.strip():
+        return None
+    return job_id, seconds
+
+
+@dataclass(frozen=True)
+class TaggedMachine:
+    """One live machine a job started: the provider's ID, its job, lifetime and start time."""
+
+    id: str
+    job_id: str
+    max_lifetime_s: float
+    #: Epoch seconds on the clock ``reap`` is given.
+    started_at: float
+
+
+@dataclass(frozen=True)
+class ReapReceipt:
+    """What one stop did."""
+
+    machine: TaggedMachine
+    reason: str  # "unowned" or "overdue"
+    #: The provider confirmed the machine is stopped.
+    stopped: bool
+
+
+@runtime_checkable
+class MachineReaper(Protocol):
+    """The one reaper surface each provider implements over its own resources."""
+
+    def list_tagged(self) -> Iterable[TaggedMachine]:
+        """The provider's live machines carrying an Astrid ``machine_tag``, and no others."""
+        ...
+
+    def stop(self, machine: TaggedMachine) -> bool:
+        """Stop one tagged machine; True only once the provider confirms it stopped."""
+        ...
+
+
+def reap(reaper: MachineReaper, *, live: Iterable[str], now: float,
+         grace_s: float = DEFAULT_REAP_GRACE_S) -> list[ReapReceipt]:
+    """Stop the tagged machines no live job owns or that are past their lifetime plus ``grace_s``.
+
+    ``live`` holds the identities of the jobs alive now. ``now`` is the epoch
+    seconds of the same clock as ``TaggedMachine.started_at``. Only what
+    ``list_tagged`` returns is ever stopped, so an untagged or foreign machine
+    is never touched. Each stop leaves one receipt, including a failed one.
+    """
+    if not math.isfinite(grace_s) or grace_s < 0:
+        raise ValueError("reap grace must be a finite, non-negative number of seconds")
+    owned = set(live)
+    receipts = []
+    for machine in reaper.list_tagged():
+        unowned = machine.job_id not in owned
+        overdue = now >= machine.started_at + machine.max_lifetime_s + grace_s
+        if not unowned and not overdue:
+            continue
+        receipts.append(ReapReceipt(machine, "unowned" if unowned else "overdue", reaper.stop(machine)))
+    return receipts

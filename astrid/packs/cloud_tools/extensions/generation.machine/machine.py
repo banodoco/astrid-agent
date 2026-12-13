@@ -7,7 +7,14 @@ SQLite before calling ``submit`` and records the returned call ID afterwards.
 This driver refuses, before any upload or spawn, whenever the job is not
 covered by a current approval, the pinned price card is incomplete, the
 resulting ceiling exceeds the approval, or the pinned worker deployment,
-its approved image or the approved model cache is absent on Modal.
+its approved image or the approved model cache is absent on Modal. The job
+also declares ``max_lifetime_s`` (Plan 133 M6): a job without one is refused
+before any approval read or provider call, and so is a job whose declared
+lifetime is shorter than the deployed function's own timeout, because that
+timeout is what stops the call without the client. The deployed function
+must also be bounded the way this pack requires (a deployed or an ephemeral
+app alike): no warm containers, at most ``MAX_CONTAINERS_BOUND`` containers,
+no retries and a short ``scaledown_window``; each breach is refused by name.
 
 The deployment record below is the operator-deployed, pinned worker
 (Plan 133 decision D1). Nothing here deploys, builds an image or substitutes
@@ -33,7 +40,7 @@ import re
 import time
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Mapping, NamedTuple
 
 from astrid.core.execution.machine_run import MachineRunCancelled, MachineRunError
 from astrid.packs.cloud_tools.transfer import TransferError, safe_join
@@ -43,6 +50,10 @@ from astrid.packs.cloud_tools.transport import (
     CallResult,
     CallState,
     ModalTransport,
+)
+from astrid.packs.generation.extensions.points.machine_protocol import (
+    MAX_LIFETIME_S,
+    declared_lifetime,
 )
 
 #: The deployed worker this pack submits to. ``image_id`` and the price card
@@ -69,7 +80,7 @@ MANIFEST_NAME = "manifest.json"
 POLL_GRACE_SECONDS = 60
 POLICY_KEYS = frozenset({
     "kind", "engine", "machine_ref", "pack_digest", "lifecycle", "paid",
-    "approval_ref", "consent", "gpu_types",
+    "approval_ref", "consent", "gpu_types", MAX_LIFETIME_S,
 })
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -92,6 +103,86 @@ class ApprovalStaleError(ModalRefusal):
 
 class CostOverageError(ModalRefusal):
     """The conservative cost ceiling exceeds the approved maximum."""
+
+
+class LifetimeTooShortError(ModalRefusal):
+    """The deployed function's own timeout outlives the job's declared machine lifetime."""
+
+
+class ResidentDeploymentError(ModalRefusal):
+    """The deployed function would keep or repeat a machine: warm, unbounded, retried or slow to scale down."""
+
+
+#: The most containers the pinned worker may run at once. The pin states no
+#: other bound, so one: a second container is a second machine to account for.
+MAX_CONTAINERS_BOUND = 1
+#: The longest ``scaledown_window``, in seconds, the pinned worker may keep:
+#: an idle container outlives its call for that long, so it must be short.
+SCALEDOWN_WINDOW_MAX_S = 60
+
+
+class ProviderLimits(NamedTuple):
+    """The deployed function's own limits, under the names Modal's builder gives them."""
+
+    timeout_s: int  # ``timeout``
+    min_containers: int
+    max_containers: int  # 0 when unset
+    retries: int
+    scaledown_window_s: int  # 0 when unset: Modal's own default then applies, unverified
+
+
+def provider_limits(transport: ModalTransport, deployment: Any) -> ProviderLimits:
+    """The deployed function's own limits as Modal holds them.
+
+    The pinned SDK's public ``FunctionInfo`` carries neither the container
+    counts nor the scaledown window, so this reads the same ``FunctionGet``
+    its lookup makes. Modal stores each container setting twice, in deprecated
+    flat fields and in ``autoscaler_settings``; the larger of the two is read.
+    """
+    from modal._utils.async_utils import (
+        run_coro_blocking,  # ``resolve`` proved the pinned SDK importable
+    )
+    from modal_proto import api_pb2
+
+    request = api_pb2.FunctionGetRequest(
+        app_name=deployment.app, object_tag=DEPLOYMENT["function"], environment_name=deployment.environment)
+    data = run_coro_blocking(transport._connect()._stub.FunctionGet(request)).function
+    scaler = data.autoscaler_settings
+    function = data.ranked_functions[0].function
+    retries = function.retry_policy.retries if function.HasField("retry_policy") else 0
+    return ProviderLimits(
+        data.timeout_secs, max(data.warm_pool_size, scaler.min_containers),
+        max(data.concurrency_limit, scaler.max_containers), retries,
+        max(data.task_idle_timeout_secs, scaler.scaledown_window))
+
+
+def limits_refusal(limits: ProviderLimits, lifetime: float) -> str | None:
+    """Why the deployed function's limits do not bound a machine to ``lifetime``, else None.
+
+    Each message names the offending field as Modal's builder names it, so the
+    operator knows what to change in the deployment.
+    """
+    if not 0 < limits.timeout_s <= lifetime:
+        return (f"the deployed worker's timeout stops a call after {limits.timeout_s}s, beyond the job's "
+                f"declared {MAX_LIFETIME_S} of {lifetime:g}s; declare a lifetime of at least "
+                f"{limits.timeout_s}s or set timeout to at most {lifetime:g}s")
+    if limits.min_containers:
+        return (f"the deployed worker's min_containers keeps {limits.min_containers} container(s) warm "
+                f"between calls; set min_containers to 0, see {SKILL}")
+    if not 0 < limits.max_containers <= MAX_CONTAINERS_BOUND:
+        return (f"the deployed worker's max_containers is {limits.max_containers or 'unset'}, so it may run "
+                f"more than the {MAX_CONTAINERS_BOUND} container(s) this pack bounds a job to; set "
+                f"max_containers to at most {MAX_CONTAINERS_BOUND}, see {SKILL}")
+    if limits.retries:
+        return (f"the deployed worker's retries rerun a failed call {limits.retries} time(s); set retries "
+                f"to 0, see {SKILL}")
+    if not 0 < limits.scaledown_window_s <= SCALEDOWN_WINDOW_MAX_S:
+        # Unset leaves Modal's default window, which this pack cannot vouch is short.
+        window = f"{limits.scaledown_window_s}s" if limits.scaledown_window_s else "unset, so Modal's default"
+        return (f"the deployed worker's scaledown_window is {window}, so an idle container may outlive its "
+                f"call by more than the {SCALEDOWN_WINDOW_MAX_S}s this pack allows; set scaledown_window to "
+                f"at most {SCALEDOWN_WINDOW_MAX_S}, see {SKILL}")
+    return None
 
 
 def conservative_ceiling(deployment: Mapping[str, Any]) -> int:
@@ -118,6 +209,9 @@ def validate_policy(policy: Mapping[str, Any]) -> None:
         raise ValueError(f"the modal machine does not take policy options {', '.join(map(repr, unknown))}")
     if policy.get("lifecycle", "per_call") != "per_call" or policy.get("paid", True) is not True:
         raise ValueError("the modal machine is a paid per-call machine")
+    if MAX_LIFETIME_S in policy:
+        # Declared lifetimes are validated here; submit refuses a job that declares none.
+        declared_lifetime(policy)
     reference = policy.get("approval_ref")
     if reference is not None and (not isinstance(reference, str) or not _SHA256.match(reference)):
         raise ValueError("approval_ref must be the host's paid call approval digest")
@@ -248,6 +342,8 @@ class _Driver:
     def submit(self, job, *, cancelled):
         policy = job.policy
         job.require_attempt()
+        # Before any approval read or provider call: no machine starts without its lifetime.
+        lifetime = declared_lifetime(policy)
         reference = policy.get("approval_ref")
         if not isinstance(reference, str) or not reference.strip():
             raise ConsentMissingError(
@@ -266,6 +362,12 @@ class _Driver:
                 f"and transfer, above the approved {approval.max_usd_micros}")
         transport = self.adapter.transport()
         deployment = transport.resolve()
+        # The provider stops the call at its own timeout and keeps no machine
+        # beyond these limits; that is what holds when the client is gone.
+        limits = provider_limits(transport, deployment)
+        refusal = limits_refusal(limits, lifetime)
+        if refusal is not None:
+            raise (LifetimeTooShortError if limits.timeout_s > lifetime else ResidentDeploymentError)(refusal)
         if cancelled():
             raise MachineRunCancelled("generation cancelled before submission")
         document = json.dumps(job.worker_document(), sort_keys=True).encode("utf-8")
@@ -316,6 +418,37 @@ class _Driver:
             self._release()
 
 
+class ModalReaper:
+    """The ``MachineReaper`` over the pinned deployment's calls.
+
+    Modal tags no function call, so the tag is Astrid's own record: every
+    spawn is recorded as a ``TaggedMachine`` (the call ID, the job ID of its
+    ``CallRequest``, the declared lifetime and the spawn time). ``records``
+    yields those records; a recorded call the provider reports terminal is no
+    longer a machine and is not listed. Stop cancels the call and terminates
+    its containers, and is confirmed by a terminal status.
+    """
+
+    def __init__(self, transport: ModalTransport, records):
+        self._transport = transport
+        self._records = records
+
+    def list_tagged(self):
+        return [machine for machine in self._records()
+                if not self._transport.status(machine.id).is_terminal]
+
+    def stop(self, machine):
+        from modal._utils.async_utils import (
+            run_coro_blocking,  # the pinned SDK, as ``resolve`` proved
+        )
+        from modal_proto import api_pb2
+
+        # A cancel alone leaves the container running until its own timeout.
+        request = api_pb2.FunctionCallCancelRequest(function_call_id=machine.id, terminate_containers=True)
+        run_coro_blocking(self._transport._connect()._stub.FunctionCallCancel(request))
+        return self._transport.status(machine.id).is_terminal
+
+
 class _Modal:
     """The ``modal`` entry. The host binds one owner, then one driver per attempt."""
 
@@ -350,6 +483,10 @@ class _Modal:
 
     def fetch(self, call_id, destination):
         return self._driver().fetch(call_id, destination)
+
+    def reaper(self, owner, records):
+        """The reaper over the bound owner's Modal account (see ``ModalReaper``)."""
+        return ModalReaper(owner.transport(), records)
 
 
 MACHINE = _Modal()
