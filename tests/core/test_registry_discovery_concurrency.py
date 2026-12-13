@@ -320,7 +320,7 @@ def test_catalog_old_assembly_cannot_refill_after_newer_registry_publication(mon
     current = {"registry": old_registry}
     assembly_count = 0
 
-    def assemble(*, project_root):
+    def assemble(*, project_root, **_kwargs):
         nonlocal assembly_count
         assembly_count += 1
         if assembly_count == 1:

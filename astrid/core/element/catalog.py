@@ -50,11 +50,12 @@ def _validate_kind(kind: str) -> ElementKind:
     return _registry().element_kind_registry.normalize(kind)
 
 
-def _registry(theme: str | Path | None = None, *, project_slug: str | None = None) -> ElementRegistry:
+def _registry(theme: str | Path | None = None, *, project_slug: str | None = None,
+              blocking: bool = False) -> ElementRegistry:
     # Timeline theme slugs are authoring metadata.  They cannot select
     # executable element definitions; only discovered Astrid packs do that.
     del theme, project_slug
-    return load_default_registry(project_root=TOOLS_DIR)
+    return load_default_registry(project_root=TOOLS_DIR, blocking=blocking)
 
 
 def _clear_registry_cache() -> None:
@@ -67,7 +68,9 @@ def list_element_ids(
     *,
     project_slug: str | None = None,
 ) -> list[str]:
-    registry = _registry(theme, project_slug=project_slug)
+    # Membership answers must notice packs installed after startup (#1564):
+    # wait for the serialized publication when the snapshot is stale.
+    registry = _registry(theme, project_slug=project_slug, blocking=True)
     normalized_kind = registry.element_kind_registry.normalize(kind)
     return [element.id for element in registry.list(kind=normalized_kind)]
 
@@ -87,7 +90,7 @@ def list_element_descriptors(
     Vite-importable TypeScript catalog consumed by Astrid App.
     """
 
-    registry = _registry(project_slug=project_slug)
+    registry = _registry(project_slug=project_slug, blocking=True)
     normalized_kind = (
         registry.element_kind_registry.normalize(kind)
         if kind is not None
