@@ -983,10 +983,17 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
         from astrid.core.execution.process_group import linux_birth_scope
         if linux_birth_scope(leader_birth) is None:
             raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only")
-    if (sys.platform == "darwin" and leader_birth
-            and _darwin_group_leader_gone(pgid, leader_birth)):
-        # A retained handle does not create the missing original waiter.
-        raise PackHostBootstrapError(_DARWIN_ORPHAN_REFUSAL)
+    if sys.platform == "darwin" and leader_birth:
+        # The refusal is for a group that still has members.  A dead leader
+        # with an empty group retired cleanly before this pre-check existed and
+        # must keep doing so; only a surviving member loses its original waiter.
+        if not _group_survivors(pgid, leader_birth=leader_birth):
+            return False
+        if _darwin_group_leader_gone(pgid, leader_birth):
+            # This guards the anchored-group path: without a retained launch
+            # there is no original waiter for these orphans.  A process's own
+            # retained launch is settled earlier, in _terminate_old_host.
+            raise PackHostBootstrapError(_DARWIN_ORPHAN_REFUSAL)
     retained = _matching_retained_host(pgid, leader_birth, support_root)
     if retained is not None:
         try:

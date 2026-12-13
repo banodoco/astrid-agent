@@ -343,6 +343,36 @@ def test_darwin_dead_leader_with_surviving_member_is_refused_without_signal(tmp_
     assert signalled == [], "no signal may reach an orphan whose waiter is gone"
     assert (registration.read_bytes(), ready.read_bytes()) == before
 
+    # The refusal must also precede _stop_group's retained route: a held handle
+    # is not authority for a group whose original waiter is gone.  With the
+    # pre-check deleted the retained route would call terminate_group instead.
+    handle = SimpleNamespace(_astrid_host_support_root=str(tmp_path))
+    host_bootstrap._RETAINED_HOSTS[(leader, birth)] = handle
+    terminated = []
+    monkeypatch.setattr(host_bootstrap, "terminate_group",
+                        lambda process, **kwargs: terminated.append(process))
+    try:
+        with pytest.raises(host_bootstrap.PackHostBootstrapError, match="leader is gone"):
+            host_bootstrap._stop_group(leader, leader_birth=birth, support_root=str(tmp_path))
+        assert terminated == [] and signalled == []
+    finally:
+        host_bootstrap._RETAINED_HOSTS.pop((leader, birth), None)
+
+
+def test_darwin_dead_leader_with_empty_group_retires_cleanly(tmp_path, monkeypatch):
+    """A dead leader whose group is empty is a clean exit, not an orphan refusal."""
+    leader, birth = 5000, "darwin-birth-2"
+    monkeypatch.setattr(host_bootstrap.sys, "platform", "darwin")
+    monkeypatch.setattr(host_bootstrap.platform, "process_group", lambda _pid: 1)
+    monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: {})
+    monkeypatch.setattr(host_bootstrap, "_host_pid_alive", lambda _pid: False)
+    signalled = []
+    monkeypatch.setattr(host_bootstrap, "signal_observed_group",
+                        lambda *args, **kwargs: signalled.append((args, kwargs)))
+
+    assert host_bootstrap._stop_group(leader, leader_birth=birth, support_root=str(tmp_path)) is False
+    assert signalled == [], "an empty group behind a dead leader must retire without a signal"
+
 
 def test_live_host_with_stale_source_is_retired_by_registration_when_idle(harness):
     proc, _ = harness.host()
@@ -562,6 +592,55 @@ def test_stop_group_reports_sigkill_escalation_without_live_processes(monkeypatc
 
     assert forced is True
     assert calls == [(4321, host_bootstrap.platform.TERM), (4321, host_bootstrap.platform.KILL)]
+
+
+def test_matching_retained_host_binds_the_handle_to_its_support_root(tmp_path):
+    process = SimpleNamespace(_astrid_host_support_root=str(tmp_path / "launch-root"))
+    host_bootstrap._RETAINED_HOSTS[(4321, "birth-current")] = process
+    try:
+        assert host_bootstrap._matching_retained_host(4321, "birth-current") is process
+        same = host_bootstrap._matching_retained_host(
+            4321, "birth-current", str(tmp_path / "launch-root"))
+        other = host_bootstrap._matching_retained_host(
+            4321, "birth-current", str(tmp_path / "other-root"))
+        assert same is process and other is None
+    finally:
+        host_bootstrap._RETAINED_HOSTS.pop((4321, "birth-current"), None)
+
+
+@pytest.mark.linux_native
+def test_retained_census_complete_requires_a_matching_retained_handle(monkeypatch):
+    monkeypatch.setattr(process_group, "_tree_census_complete", lambda _process, _snapshot: True)
+    host_bootstrap._RETAINED_HOSTS.pop((4321, "birth-current"), None)
+    snapshot = {4321: SimpleNamespace(pid=4321, pgid=4321, birth="birth-current")}
+    assert host_bootstrap._retained_census_complete(4321, "birth-current", snapshot) is False
+
+
+@pytest.mark.linux_native
+def test_retained_census_complete_refuses_a_census_row_of_another_incarnation(monkeypatch):
+    process = object()
+    host_bootstrap._RETAINED_HOSTS[(4321, "birth-current")] = process
+    monkeypatch.setattr(process_group, "_tree_census_complete", lambda _process, _snapshot: True)
+    snapshot = {4321: SimpleNamespace(pid=4321, pgid=4321, birth="another-incarnation")}
+    try:
+        assert host_bootstrap._retained_census_complete(4321, "birth-current", snapshot) is False
+    finally:
+        host_bootstrap._RETAINED_HOSTS.pop((4321, "birth-current"), None)
+
+
+def test_terminate_old_host_never_routes_a_reused_registration_through_retained_custody(monkeypatch):
+    birth = "proc-start-ticks:100;boot:boot-1;pidns:1"
+    process = SimpleNamespace(_astrid_host_support_root="/support")
+    host_bootstrap._RETAINED_HOSTS[(4321, birth)] = process
+    terminated = []
+    monkeypatch.setattr(host_bootstrap, "terminate_group",
+                        lambda retained, **kwargs: terminated.append(retained))
+    state = {"pid": 4321, "process_birth_id": birth, "support_root": "/support"}
+    try:
+        assert host_bootstrap._terminate_old_host(state, status="reused") is False
+        assert terminated == []
+    finally:
+        host_bootstrap._RETAINED_HOSTS.pop((4321, birth), None)
 
 
 def test_registered_windows_host_uses_kernel_identity_without_posix_census(monkeypatch):
@@ -1589,11 +1668,12 @@ class OwnedHarness(Harness):
                     process.stdin.close()
             except OSError:
                 pass
-            if process.poll() is None:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except OSError:
-                    pass
+            # A group outlives its leader: an orphaned member keeps the pgid
+            # alive after the leader is gone, so signal the group regardless.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
             try:
                 process.wait(timeout=5)
             except Exception:
@@ -1620,12 +1700,16 @@ def _stale_owned_source(harness) -> None:
         "# source changed to require a host replacement\n", encoding="utf-8")
 
 
+@pytest.mark.posix_native  # POSIX-only process-group API
+@pytest.mark.complete_census  # the final tree-absence census must be complete
 def test_owned_dead_leader_with_surviving_member_is_killed_then_dropped(owned_harness):
     harness = owned_harness
     proc = harness.first
     member = harness.child(proc)
     proc.send_signal(signal.SIGKILL)
-    proc.wait()
+    # Leave the leader unreaped: its zombie is the census's exited-incarnation
+    # witness, so a partial sandbox census still proves the host is gone.
+    assert _gone(proc.pid, 5), "the leader must be dead before recovery"
     assert not _gone(member, 0.2), "the orphan must be alive before recovery"
     harness.ensure()
     assert _gone(member), "orphan in the dead host's group must be killed"
@@ -1689,34 +1773,48 @@ def test_owned_runtime_shutdown_retires_the_registered_host_synchronously(owned_
 
 
 @pytest.mark.posix_native  # POSIX-only process-group API
-def test_owned_stop_group_signals_anchored_group_and_refuses_a_reused_leader(owned_process_groups, tmp_path):
+def test_owned_stop_group_signals_anchored_group_and_refuses_a_reused_leader(owned_process_groups, tmp_path,
+                                                                            monkeypatch):
     from astrid.core.execution.process_group import process_birth_identity
 
+    child_pid_file = tmp_path / "child.pid"
     code = ("import subprocess,sys,time;"
-            "subprocess.Popen([sys.executable,'-c','import time;time.sleep(300)']);time.sleep(300)")
+            "child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(300)']);"
+            "open(sys.argv[1],'w').write(str(child.pid));time.sleep(300)")
     proc = process_group.popen_owned_group(
-        [sys.executable, "-c", code], stdin=subprocess.DEVNULL,
+        [sys.executable, "-c", code, str(child_pid_file)], stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, detached=True, close_fds=True)
     owned_process_groups.record(proc)
     birth = process_birth_identity(proc.pid)
     host_bootstrap._RETAINED_HOSTS[(proc.pid, birth)] = proc
     proc._astrid_host_support_root = str(tmp_path)
-    # A wrong birth must still carry the complete Linux scope, or the refusal
-    # names the unscoped journal instead of the reused leader.
-    start_ticks, _, birth_scope = birth.partition(";")
-    wrong_birth = f"proc-start-ticks:{int(start_ticks.split(':')[1]) + 1};{birth_scope}"
     try:
         deadline = time.monotonic() + 15
-        while (len(host_bootstrap._group_survivors(proc.pid, leader_birth=birth)) < 2
-               and time.monotonic() < deadline):
+        while not child_pid_file.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert birth and len(host_bootstrap._group_survivors(proc.pid, leader_birth=birth)) == 2
-        with pytest.raises(host_bootstrap.PackHostBootstrapError, match="reused"):
-            host_bootstrap._stop_group(proc.pid, leader_birth=wrong_birth)
+        member = int(child_pid_file.read_text())
+        assert os.getpgid(member) == proc.pid, "the helper must share the leader's group"
         assert proc.poll() is None
         host_bootstrap._stop_group(proc.pid, grace=2.0, leader_birth=birth)
         proc.wait(timeout=10)
-        assert not host_bootstrap._group_survivors(proc.pid, leader_birth=birth)
+        assert _gone(member), "the anchored group's member must be killed"
+
+        # The wrong-birth refusal is a census-complete seam: this sandbox's
+        # partial census would otherwise refuse "census incomplete" before the
+        # leader row is read.  The held handle is keyed to the real birth, so it
+        # is not borrowed for the wrong one.
+        start_ticks, _, birth_scope = birth.partition(";")
+        wrong_birth = f"proc-start-ticks:{int(start_ticks.split(':')[1]) + 1};{birth_scope}"
+        assert host_bootstrap._matching_retained_host(proc.pid, wrong_birth) is None
+        census = {proc.pid: SimpleNamespace(pid=proc.pid, pgid=proc.pid, birth=birth)}
+        signalled = []
+        monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: census)
+        monkeypatch.setattr(host_bootstrap, "_host_pid_alive", lambda _pid: False)
+        monkeypatch.setattr(host_bootstrap, "signal_observed_group",
+                            lambda *args, **kwargs: signalled.append((args, kwargs)))
+        with pytest.raises(host_bootstrap.PackHostBootstrapError, match="reused"):
+            host_bootstrap._stop_group(proc.pid, leader_birth=wrong_birth)
+        assert signalled == []
     finally:
         host_bootstrap._RETAINED_HOSTS.pop((proc.pid, birth), None)
         if proc.poll() is None:

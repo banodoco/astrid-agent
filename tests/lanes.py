@@ -130,6 +130,7 @@ LANES: dict[str, Lane] = {
     "posix_native": Lane("platform", "needs POSIX-only process or file descriptor APIs", lambda: os.name == "posix", (UBUNTU,)),
     "non_root": Lane("platform", "needs a non-root user (chmod 000 does not block root)", lambda: not hasattr(os, "geteuid") or os.geteuid() != 0, (UBUNTU,)),
     "linux_native": Lane("platform", "needs Linux-only /proc or pidfd APIs, including the sandbox process-control fallback", lambda: sys.platform.startswith("linux"), (UBUNTU,)),
+    "complete_census": Lane("manual", "needs a quiet host whose process census is complete (no unknown rows or unverified parent edges); the sandbox census is often partial, and no CI job provides a quiet host", _never, default_off=True),
     "windows_native": Lane("platform", "needs native Windows APIs", lambda: sys.platform == "win32", ("windows-native-and-installer",)),
     "windows_installer": Lane("platform", "needs native Windows installer APIs", lambda: sys.platform == "win32", ("windows-native-and-installer",)),
     "darwin_native": Lane("platform", "needs native macOS APIs", lambda: sys.platform == "darwin", (DARWIN,), default_off=True),
