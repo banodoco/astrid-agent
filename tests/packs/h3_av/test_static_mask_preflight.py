@@ -142,7 +142,7 @@ def test_generated_static_mask_staging_and_live_preflight(tmp_path, monkeypatch,
     try:
         if case == "unbound_picker":
             unbound = {name: value for name, value in bindings.items() if name != "mask_0"}
-            with pytest.raises(production_engine.ProductionEngineError, match="LoadImageMask.*image.*declared choices"):
+            with pytest.raises(production_engine.ProductionEngineError, match="connected LoadImageMask without an image binding"):
                 local_server_engine._live_preflight(bundle, unbound, url, output_root)
         else:
             expected = QueueBoundaryReached if case == "accepted" else production_engine.ProductionEngineError
