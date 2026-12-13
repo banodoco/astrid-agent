@@ -176,15 +176,18 @@ def _search(parsed: argparse.Namespace, spec: PackCommandSpec) -> int:
                     total = int(results_payload.get("total") or 0)
                     offset = int(getattr(parsed, "offset", 0) or 0)
                     shown = len(results)
-                    if shown:
+                    has_more = bool(results_payload.get("has_more"))
+                    if not has_more and offset == 0:
+                        print(f"{shown} result(s)")
+                    elif shown:
                         print(f"Showing {offset + 1}-{offset + shown} of {total} result(s)")
-                    else:
+                    elif total:
                         print(f"No results on this page (offset {offset}) - {total} in pool")
-                    if results_payload.get("has_more"):
-                        next_offset = results_payload.get("next_offset")
-                        if next_offset is None:
-                            next_offset = offset + shown
-                        limit = int(getattr(parsed, "limit", 0) or shown or 20)
+                    else:
+                        print(f"{shown} result(s)")
+                    next_offset = results_payload.get("next_offset")
+                    if has_more and next_offset is not None:
+                        limit = int(getattr(parsed, "limit", 20))
                         print(f"Next page: --limit {limit} --offset {next_offset}")
                 else:
                     print(f"{len(results)} result(s)")
