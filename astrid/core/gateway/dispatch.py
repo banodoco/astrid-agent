@@ -180,13 +180,18 @@ def _dispatch_status(args: list[str]) -> int:
     renderer = renderer_status()
     workspace_data = redact_for_shared(dict(workspace.data)) if parsed.shared and workspace else (dict(workspace.data) if workspace else {})
     status_data = redact_for_shared(dict(status.data)) if parsed.shared and status else (dict(status.data) if status else {})
+    no_runtime = workspace is None or status is None
+    no_runtime_message = (
+        "no Runtime is running for this data root; start one with "
+        "`astrid-runtime up` or run the Astrid install line again"
+    )
     payload = {
         "ok": bool(workspace and workspace.ok and status and status.ok),
         "workspace": workspace_data,
         "runtime": status_data,
         "readiness": {
-            "workspace": "ready" if workspace.ok else "unavailable",
-            "runtime": "ready" if status.ok else "unavailable",
+            "workspace": "ready" if workspace and workspace.ok else "unavailable",
+            "runtime": "ready" if status and status.ok else "unavailable",
             "compute_worker": "unavailable",
             "optional_contribution_auth": "local-present-unverified" if contributor_key_present() else "no-local-key",
         },
@@ -195,6 +200,9 @@ def _dispatch_status(args: list[str]) -> int:
         "authorization_required": False,
         "diagnostic": diagnostic,
     }
+    if no_runtime:
+        payload["error"] = no_runtime_message
+        payload["next_action"] = "run astrid-runtime up, or run the Astrid install line again"
     if parsed.json:
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
@@ -245,6 +253,8 @@ def _dispatch_status(args: list[str]) -> int:
                         print("project: none selected — run `astrid projects list`")
             except (RuntimeCLIError, ServiceUnavailableError, TimelineEditError, OSError, ValueError):
                 print("project: unavailable")
+        if no_runtime:
+            print(no_runtime_message)
         if not payload["ok"]:
             print("next action: run the Astrid install line again")
     return 0 if payload["ok"] else 1
