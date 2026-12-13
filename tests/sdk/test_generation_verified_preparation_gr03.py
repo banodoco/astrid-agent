@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -25,7 +26,29 @@ def canonical(value):
 
 @pytest.fixture
 def producer(monkeypatch, tmp_path):
-    info = target_info(vaes=("ae.safetensors",))
+    info = target_info(vaes=("qwen_image_2.1_vae_bf16.safetensors",),
+                       unets=("qwen_image_2.1_turbo_int8_convrot.safetensors",))
+    # target_info advertises the Z-Image template; the catalog's first
+    # preferred producer is qwen-image-2.1-turbo, so advertise its nodes too.
+    from vibecomfy.porting.object_info import get_class
+    from vibecomfy.registry.ready import workflow_from_ready
+
+    from astrid.core.model_catalog.registry import ModelRegistry
+
+    spec = ModelRegistry.load_default().get("qwen-image-2.1-turbo").modes["t2i"].backends["local"]
+    for node in workflow_from_ready(spec.template).runtime_nodes().values():
+        if node.class_type in info:
+            continue
+        entry = get_class(node.class_type)
+        assert entry is not None
+        info[node.class_type] = {
+            "input": copy.deepcopy(entry["inputs"]),
+            "input_order": copy.deepcopy(entry["input_order"]),
+            "output": [item["type"] for item in entry["outputs"]],
+            "output_name": [item["name"] for item in entry["outputs"]],
+            "output_is_list": [item["is_list"] for item in entry["outputs"]],
+        }
+    info["CLIPLoader"]["input"]["required"]["clip_name"] = [["qwen3vl_8b_int8_convrot.safetensors"]]
     client = ComfyTargetClient(ComfyTarget("http://127.0.0.1:8188", "attached"))
     client.object_info = Mock(return_value=info)
     client.request_json = Mock(side_effect=AssertionError("unexpected endpoint operation"))
@@ -37,8 +60,8 @@ def producer(monkeypatch, tmp_path):
     root = tmp_path / "models"
     root.mkdir()
     entries = []
-    for subdir, name in (("diffusion_models", "z_image_turbo_bf16.safetensors"),
-                         ("text_encoders", "qwen_3_4b.safetensors"), ("vae", "ae.safetensors")):
+    for subdir, name in (("diffusion_models", "qwen_image_2.1_turbo_int8_convrot.safetensors"),
+                         ("text_encoders", "qwen3vl_8b_int8_convrot.safetensors"), ("vae", "qwen_image_2.1_vae_bf16.safetensors")):
         path = root / subdir / name
         path.parent.mkdir(exist_ok=True)
         data = ("fixture:" + name).encode()
@@ -71,10 +94,10 @@ def test_complete_frozen_recipe_matches_members_and_detached_approval(producer, 
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(WorkflowBundle, "compile", compile_bundle)
-    raw = prepare(producer, {"prompt": "a paper boat", "seed": 42, "size": "512x384", "steps": 4})
+    raw = prepare(producer, {"prompt": "a paper boat", "seed": 42, "size": "512x384"})
     recipe = json.loads(raw)
     assert raw == canonical(recipe)
-    assert recipe["entry"] == "z-image"
+    assert recipe["entry"] == "qwen-image-2.1-turbo"
     assert recipe["resolved_randomness"] == {"seed": 42}
     assert recipe["control_bindings"]["size"] == ["width", "height"]
     assert compiled == [producer[1].path]
@@ -96,9 +119,12 @@ def test_complete_frozen_recipe_matches_members_and_detached_approval(producer, 
         ui_projection=json.loads((output / "source.json").read_bytes()),
     )
     api = recipe["approval"]["api_projection"]
-    sampler = next(node["inputs"] for node in api.values() if node["class_type"] == "KSampler")
-    assert sampler["seed"] == 42 and sampler["steps"] == 4
-    assert api[sampler["positive"][0]]["inputs"]["text"] == "a paper boat"
+    noise = next(node["inputs"] for node in api.values() if node["class_type"] == "RandomNoise")
+    assert noise["noise_seed"] == 42
+    sigmas = next(node["inputs"] for node in api.values() if node["class_type"] == "ManualSigmas")
+    assert sigmas["sigmas"] == "1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0"
+    encoder = next(node["inputs"] for node in api.values() if node["class_type"] == "TextEncodeQwenImage21")
+    assert encoder["prompt"] == "a paper boat"
     assert recipe["workflow_inputs"]["width"]["value"] == 512
     assert recipe["workflow_inputs"]["height"]["value"] == 384
     assert len(recipe["model_references"]) == 3
@@ -115,8 +141,8 @@ def test_randomness_is_resolved_before_binding_and_no_files_are_reopened_after_f
     monkeypatch.setattr(Path, "read_bytes", Mock(side_effect=AssertionError("frozen recipe reopened a path")))
     recipe = json.loads(frozen)
     assert recipe["effective_inputs"]["seed"] == recipe["resolved_randomness"]["seed"] == 12345
-    sampler = next(node["inputs"] for node in recipe["approval"]["api_projection"].values() if node["class_type"] == "KSampler")
-    assert sampler["seed"] == 12345
+    noise = next(node["inputs"] for node in recipe["approval"]["api_projection"].values() if node["class_type"] == "RandomNoise")
+    assert noise["noise_seed"] == 12345
 
 
 @pytest.mark.parametrize("change", [
@@ -135,7 +161,7 @@ def test_invalid_or_authority_bearing_creative_inputs_fail_before_resolution(pro
 
 def test_changed_model_bytes_fail_before_resolution(producer):
     client, root = producer
-    (root.path / "vae" / "ae.safetensors").write_bytes(b"changed model bytes")
+    (root.path / "vae" / "qwen_image_2.1_vae_bf16.safetensors").write_bytes(b"changed model bytes")
     with pytest.raises(ModelRootBindingError):
         prepare(producer)
     client.object_info.assert_not_called()
@@ -145,9 +171,9 @@ def test_target_model_missing_from_actual_root_fails_closed(producer):
     from astrid.core.generation.model_root import ModelRootBinding
 
     client, root = producer
-    path = root.path / "vae" / "ae.safetensors"
+    path = root.path / "vae" / "qwen_image_2.1_vae_bf16.safetensors"
     path.unlink()
-    inventory = [item for item in root.inventory if item["name"] != "ae.safetensors"]
+    inventory = [item for item in root.inventory if item["name"] != "qwen_image_2.1_vae_bf16.safetensors"]
     smaller = ModelRootBinding(root.path, tuple(inventory), _canonical_inventory_digest(inventory), None)
     with pytest.raises(CapabilityValidationError, match="absent.*inventory"):
         prepare((client, smaller))
@@ -169,7 +195,7 @@ def test_preparation_errors_do_not_try_another_catalog_candidate(producer, monke
     with pytest.raises(ValueError, match="binding failed"):
         prepare(producer)
     assert bind.call_count == 1
-    assert bind.call_args.args[0].id == "z-image"
+    assert bind.call_args.args[0].id == "qwen-image-2.1-turbo"
     generation.GenerationFacade.workflow.assert_not_called()
 
 
