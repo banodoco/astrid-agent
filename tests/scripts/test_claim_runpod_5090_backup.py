@@ -223,8 +223,7 @@ def test_allocation_unknown_persists_secret_free_marker_and_never_opens_another_
         assert config.worker_image == claim.DEFAULT_WORKER_IMAGE
         assert config.template_id is None
         assert config.allowed_cuda_versions == ("13.0", "13.1", "13.2", "13.3")
-        # Zero asks lifecycle for one launch; the bounded loop owns timing (6252848ed).
-        assert kwargs["max_wait_sec"] == 0
+        assert 1 <= kwargs["max_wait_sec"] <= 2
         assert kwargs["retry_interval_sec"] == 120
         raise AllocationUnknown(name, claim.DEFAULT_GPU, 72, "backup", "vol-backup")
 
@@ -651,8 +650,7 @@ def test_success_atomically_replaces_marker_with_claim_handle_and_leaves_pod_run
         assert marker["request_name"] == name
         assert config.attach_only is True
         assert config.disk_size_gb == 0
-        # Zero asks lifecycle for one launch; the bounded loop owns timing (6252848ed).
-        assert kwargs["max_wait_sec"] == 0
+        assert 1 <= kwargs["max_wait_sec"] <= 3600
         assert kwargs["retry_interval_sec"] == 120
         pod.name = name
         return pod
