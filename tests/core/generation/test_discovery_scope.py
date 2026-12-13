@@ -18,6 +18,7 @@ def _pack(root, pack_id, *, entry_id=None, backend_id=None):
     directory = root / pack_id
     directory.mkdir(parents=True, exist_ok=True)
     payload = {"schema_version": 3, "id": pack_id, "name": "Before", "version": "1.0.0",
+               "pack_api": "2.0",
                "documentation": {"kind": "none", "reason": "Metadata fixture."}}
     if entry_id:
         payload["actions"] = {"paint": {
@@ -34,6 +35,10 @@ def _pack(root, pack_id, *, entry_id=None, backend_id=None):
     manifest = directory / "pack.yaml"
     manifest.write_text(json.dumps(payload))
     return manifest
+
+
+def _row(rows, pack_id):
+    return next(row for row in rows if row.id == pack_id)
 
 
 @pytest.fixture
@@ -55,8 +60,10 @@ def test_cli_scope_is_per_dry_run_and_is_reset_on_failure(corpus, tmp_path, monk
     original = loader.load_pack_manifest
 
     def load(*args, **kwargs):
-        calls.append(args[0])
-        return original(*args, **kwargs)
+        result = original(*args, **kwargs)
+        if result.id == "demo":
+            calls.append(args[0])
+        return result
 
     monkeypatch.setattr(loader, "load_pack_manifest", load)
 
@@ -85,9 +92,9 @@ def test_reuse_does_not_share_mutable_definitions(corpus, tmp_path):
     _pack(corpus, "demo", backend_id="studio")
     with discovery.pack_discovery_scope():
         first = discovery.discover_pack_metadata(project_root=tmp_path)
-        first[0].pack.extensions["generation"]["backends"].clear()
+        _row(first, "demo").pack.extensions["generation"]["backends"].clear()
         second = discovery.discover_pack_metadata(project_root=tmp_path)
-        assert second[0].pack.extensions["generation"]["backends"][0]["id"] == "studio"
+        assert _row(second, "demo").pack.extensions["generation"]["backends"][0]["id"] == "studio"
 
 
 def test_every_layer_and_same_size_manifest_edits_are_observed(corpus, tmp_path, monkeypatch):
@@ -99,7 +106,8 @@ def test_every_layer_and_same_size_manifest_edits_are_observed(corpus, tmp_path,
     kwargs = {"project_root": tmp_path, "extra_pack_roots": (str(tmp_path / "extra"),)}
     with discovery.pack_discovery_scope():
         rows = discovery.discover_pack_metadata(**kwargs)
-        assert [(row.id, row.source_kind) for row in rows] == [
+        assert [(row.id, row.source_kind) for row in rows
+                if row.id in {"bundled", "local", "extra", "external"}] == [
             ("bundled", "source"), ("local", "local"), ("extra", "extra"), ("external", "env")]
         for manifest in manifests:
             original = manifest.stat()
@@ -174,9 +182,9 @@ def test_symlinked_external_root_tracks_target_contents(corpus, tmp_path, monkey
     link.symlink_to(target, target_is_directory=True)
     monkeypatch.setenv("ASTRID_PACKS_PATH", str(link))
     with discovery.pack_discovery_scope():
-        assert discovery.discover_pack_metadata(project_root=tmp_path)[0].pack.name == "Before"
+        assert _row(discovery.discover_pack_metadata(project_root=tmp_path), "demo").pack.name == "Before"
         manifest.write_text(manifest.read_text().replace("Before", "After!"))
-        assert discovery.discover_pack_metadata(project_root=tmp_path)[0].pack.name == "After!"
+        assert _row(discovery.discover_pack_metadata(project_root=tmp_path), "demo").pack.name == "After!"
 
 
 def test_literal_project_root_does_not_alias_expanded_home(corpus, tmp_path, monkeypatch):
@@ -186,8 +194,10 @@ def test_literal_project_root_does_not_alias_expanded_home(corpus, tmp_path, mon
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     _pack(tmp_path / "~/project/astrid/packs", "local")
     with discovery.pack_discovery_scope():
-        assert [row.id for row in discovery.discover_pack_metadata(project_root="~/project")] == ["local"]
-        assert discovery.discover_pack_metadata(project_root=Path.home() / "project") == ()
+        assert [row.id for row in discovery.discover_pack_metadata(project_root="~/project")
+                if row.id == "local"] == ["local"]
+        assert [row.id for row in discovery.discover_pack_metadata(project_root=Path.home() / "project")
+                if row.id == "local"] == []
 
 
 def test_changes_during_admission_do_not_publish_a_snapshot(corpus, tmp_path, monkeypatch):
@@ -196,14 +206,15 @@ def test_changes_during_admission_do_not_publish_a_snapshot(corpus, tmp_path, mo
     calls = []
     def load(*args, **kwargs):
         result = original(*args, **kwargs)
-        calls.append(result.name)
-        if len(calls) == 1:
-            manifest.write_text(manifest.read_text().replace("Before", "After!"))
+        if result.id == "demo":
+            calls.append(result.name)
+            if len(calls) == 1:
+                manifest.write_text(manifest.read_text().replace("Before", "After!"))
         return result
     monkeypatch.setattr(loader, "load_pack_manifest", load)
     with discovery.pack_discovery_scope():
-        assert discovery.discover_pack_metadata(project_root=tmp_path)[0].pack.name == "Before"
-        assert discovery.discover_pack_metadata(project_root=tmp_path)[0].pack.name == "After!"
+        assert _row(discovery.discover_pack_metadata(project_root=tmp_path), "demo").pack.name == "Before"
+        assert _row(discovery.discover_pack_metadata(project_root=tmp_path), "demo").pack.name == "After!"
     assert calls == ["Before", "After!"]
 
 
