@@ -899,16 +899,18 @@ def _publish_and_verify_external_roots(candidate: Path, root: Path, facts: Mappi
     re-checked: a write that landed in it between the last pre-swap check and
     the exchange would otherwise be retired with it. Any refusal exchanges the
     prior generation back. The generation discarded by that swap-back is
-    checked too (LB-TXN r2 R2-1): if its retained bytes differ from what this
+    checked too (LB-TXN r2 R2-1): if any of its bytes differ from what this
     transaction published, a write landed in it after the exchange, so it is
     kept at ``<retired>/refused-<tx>`` and named in the error, not deleted.
     If it cannot be moved it stays at ``candidate`` and is appended to
     ``preserve`` so the caller's cleanup leaves it in place.
     """
     # Recovery of a removed default may only replace an absent named path.
-    # Capture all published bytes too: if swap-back is needed, a late user
-    # write to a restored target must survive in the discarded generation.
-    published_bytes = _retained_collection_bytes(candidate, frozenset()) if expected_absent else None
+    # Capture ALL published bytes (no pack id excluded): if swap-back is
+    # needed, the discarded-generation check must see a late user write
+    # anywhere in it, including inside a pack this transaction installed,
+    # removed or restored -- a retained-only comparison cannot see those.
+    published_bytes = _retained_collection_bytes(candidate, frozenset())
     _verify_absent_paths(root, expected_absent)
     _publish_collection(candidate, root)
     try:
@@ -928,9 +930,7 @@ def _publish_and_verify_external_roots(candidate: Path, root: Path, facts: Mappi
             # that triggered this swap-back) is still at candidate.
             raise GroupCommitError(transaction_id, revision, late_write_root=candidate) from exc
         kept = _keep_discarded_generation_if_written(
-            candidate, retired, transaction_id,
-            frozenset() if published_bytes is not None else carried_ids,
-            published_bytes if published_bytes is not None else carried)
+            candidate, retired, transaction_id, frozenset(), published_bytes)
         if kept == candidate and preserve is not None:
             preserve.append(candidate)
         try:
@@ -951,9 +951,10 @@ def _keep_discarded_generation_if_written(candidate: Path, retired: Path, transa
                                           carried: Mapping[str, tuple[str, str]] | None) -> Path | None:
     """Move the swapped-out new generation aside when it no longer matches what was published.
 
-    Only the retained entries are compared (the ids this transaction itself
-    installs, removes or restores are its own bytes, as in the pre-swap check).
-    An unreadable generation is kept, never deleted unchecked.
+    The caller passes the full published snapshot (no pack id excluded), so
+    a write anywhere in the discarded generation -- including inside a pack
+    the transaction itself installed, removed or restored -- keeps it. An
+    unreadable generation is kept, never deleted unchecked.
     """
     if carried is None:
         return None

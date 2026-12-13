@@ -3008,6 +3008,61 @@ def test_write_into_new_generation_before_swap_back_is_kept_and_named(
     assert str(kept[0]) in str(caught.value)
 
 
+@pytest.mark.parametrize("operation", ["install", "update", "rollback"])
+@pytest.mark.parametrize("window_kind", ["new-file", "edited-file"])
+def test_write_into_installed_pack_before_swap_back_is_kept_and_named(
+        repo: Repository, packs_root: Path, monkeypatch: pytest.MonkeyPatch,
+        operation: str, window_kind: str) -> None:
+    """A write inside a pack this transaction itself installs, landing in the
+    newly published generation while the post-exchange check runs, must not be
+    deleted with the discarded generation when the exchange is swapped back.
+    The first (retained-area) write triggers the swap-back; the second write
+    is inside an installed pack id, so a retained-only comparison of the
+    discarded generation cannot see it."""
+    from astrid.core.pack import transaction
+
+    run = _seed_personal_and_operation(repo, packs_root, operation)
+    late = b"raced the exchange\n"
+    window = b"written into the installed pack before swap-back\n"
+    window_relative = ("alpha/window-user.txt" if window_kind == "new-file"
+                       else "alpha/payload.txt")
+    original_publish = transaction._publish
+    original_verify = transaction._verify_retained_collection
+    calls = 0
+    window_hits: list[Path] = []
+
+    def racing_publish(stage: Path, destination: Path) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            (packs_root / "personal" / "late.txt").write_bytes(late)
+        original_publish(stage, destination)
+
+    def verify(live: Path, changed, copied) -> None:
+        if ".astrid-retired" in Path(live).parts and not window_hits:
+            # Post-swap call: packs_root names the new generation now.
+            window_hits.append(Path(live))
+            (packs_root / window_relative).write_bytes(window)
+        original_verify(live, changed, copied)
+
+    monkeypatch.setattr(transaction, "_publish", racing_publish)
+    monkeypatch.setattr(transaction, "_verify_retained_collection", verify)
+    with pytest.raises(PackInstallError) as caught:
+        run()
+    assert caught.value.code == "collection_changed"
+    assert len(window_hits) == 1 and calls == 2
+    # Live is the old generation plus the write that triggered the swap-back.
+    assert (packs_root / "personal" / "late.txt").read_bytes() == late
+    live_window = packs_root / window_relative
+    assert not live_window.exists() or live_window.read_bytes() != window
+    # The discarded new generation is kept, not deleted, and the error names it.
+    kept = [p for p in (packs_root.parent / ".astrid-retired").iterdir()
+            if p.name.startswith("refused-")]
+    assert len(kept) == 1
+    assert (kept[0] / window_relative).read_bytes() == window
+    assert str(kept[0]) in str(caught.value)
+
+
 def test_unchanged_discarded_generation_is_still_removed_after_swap_back(
         repo: Repository, packs_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """LB-TXN r2 finding R2-1 (new): without a late write the discarded
