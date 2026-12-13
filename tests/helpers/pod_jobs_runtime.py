@@ -105,6 +105,7 @@ class LoopbackPod:
         self.root, self.module = Path(root), module
         self.volume_id = volume_id
         self.events, self.requests, self.downloads = [], [], []
+        self._admitted_job_ids = set()
         self.terminated = False
         self.corrupt_download = corrupt_download
         self.agent = None
@@ -255,7 +256,13 @@ class LoopbackPod:
         class LocalTransport(HttpsPodTransport):
             def _request(self, method, path, **kwargs):
                 owner.requests.append((method, path))
-                return super()._request(method, path, **kwargs)
+                response = super()._request(method, path, **kwargs)
+                if method == "POST" and path == "/jobs":
+                    # The agent evicts drained job records on the next
+                    # admission, so len(agent.jobs) is not cumulative.
+                    # Count distinct admitted job ids here instead.
+                    owner._admitted_job_ids.add(response.json()["id"])
+                return response
 
             def detached_poll(self, job_id, *, root):
                 # These finite CPU fixture commands must finish publishing state
@@ -317,4 +324,4 @@ class LoopbackPod:
 
     @property
     def record_count(self):
-        return len(self.agent.jobs) if self.agent else 0
+        return len(self._admitted_job_ids)
