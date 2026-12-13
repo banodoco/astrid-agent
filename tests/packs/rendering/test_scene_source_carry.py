@@ -361,6 +361,8 @@ def test_persistent_renderer_forwards_final_props_callback(tmp_path, monkeypatch
         assert kwargs["theme_path"] == tmp_path / "theme.json"
         return {}
     monkeypatch.setattr(run, "capture_remotion_frames", backend)
+    (tmp_path / "timeline.json").write_text(
+        json.dumps({"theme": "banodoco-default", "tracks": [], "clips": []}))
     renderer = composed_frame._PersistentRemotionRenderer(
         timeline_path=tmp_path / "timeline.json", assets_path=tmp_path / "assets.json", project_dir=tmp_path,
         materialized_root=None, materialized_objects=None, theme_path=tmp_path / "theme.json", on_scene_props=callback,
