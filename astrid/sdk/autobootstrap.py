@@ -56,6 +56,21 @@ def _configured(name: str) -> str:
     return os.environ.get(name, "").strip()
 
 
+def _pinokio_start_action() -> str:
+    """Start guidance for a Pinokio-owned install.
+
+    Rerunning the install line does not start such a Runtime; its own
+    launcher does. Name that launcher (``program/run``) with its door port.
+    """
+    root = _configured("ASTRID_INSTALL_PROGRAM_ROOT").rstrip("/\\")
+    launcher = f"{root}/run" if root else "program/run"
+    return f"start it with the install's `program/run` launcher: `{launcher} --door-port <port>`"
+
+
+def _is_pinokio_owned(reason: str) -> bool:
+    return _configured("ASTRID_INSTALL_MANAGED_BY") == "pinokio" or "pinokio owns" in reason.lower()
+
+
 def _manifest_from_environment() -> Path | None:
     value = _configured("ASTRID_RUNTIME_SOURCE_MANIFEST")
     if not value:
@@ -287,6 +302,14 @@ def _lifecycle_result(
                 reason,
                 next_action="astrid-runtime restart",
                 code="runtime_identity_mismatch",
+                details=raw_details,
+            )
+        if _is_pinokio_owned(reason):
+            start_action = _pinokio_start_action()
+            raise AutoBootstrapError(
+                f"neutral runtime {action} was not ready: {reason}; {start_action}",
+                next_action=start_action,
+                code="runtime_" + action + "_rejected",
                 details=raw_details,
             )
         raise AutoBootstrapError(

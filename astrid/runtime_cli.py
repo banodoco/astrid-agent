@@ -374,8 +374,24 @@ def _emit(data: Mapping[str, Any], *, json_mode: bool) -> None:
         print(f"{key}: {value}")
 
 
-def _next_action(code: str) -> str:
+def _pinokio_start_action(env: Mapping[str, Any] | None = None) -> str:
+    """Start guidance for a Pinokio-owned install, whose Runtime is started
+    by its own ``program/run`` launcher rather than the install line."""
+    target = os.environ if env is None else env
+    root = str(target.get("ASTRID_INSTALL_PROGRAM_ROOT", "") or "").strip().rstrip("/\\")
+    launcher = f"{root}/run" if root else "program/run"
+    return f"start it with the install's `program/run` launcher: `{launcher} --door-port <port>`"
+
+
+def _is_pinokio_owned(error: str = "", env: Mapping[str, Any] | None = None) -> bool:
+    target = os.environ if env is None else env
+    return str(target.get("ASTRID_INSTALL_MANAGED_BY", "") or "").strip() == "pinokio" or "pinokio owns" in error.lower()
+
+
+def _next_action(code: str, error: str = "", *, env: Mapping[str, Any] | None = None) -> str:
     """Return recovery advice that addresses the reported failure."""
+    if "pinokio owns" in error.lower() or (code == "runtime_unavailable" and _is_pinokio_owned(error, env)):
+        return _pinokio_start_action(env)
     return {
         "workspace_identity_mismatch": "check that the selected workspace matches the requested workspace",
         "workspace_ambiguous": "select one workspace with astrid projects select <project>",
@@ -436,14 +452,19 @@ def main(argv: list[str] | None = None) -> int:
                     forwarded.append("--non-interactive")
             forwarded.append("--json")
             result = runtime.invoke(forwarded)
-        _emit(result.data, json_mode=args.json)
+        data = dict(result.data)
+        if not result.ok:
+            reported = f"{data.get('error') or ''} {data.get('message') or ''}"
+            if "pinokio owns" in reported.lower() and "program/run" not in str(data.get("next_action") or ""):
+                data["next_action"] = _pinokio_start_action()
+        _emit(data, json_mode=args.json)
         return result.returncode
     except (RuntimeCLIError, ValueError) as exc:
         payload = {
             "ok": False,
             "problem_code": getattr(exc, "code", "runtime_unavailable"),
             "error": str(exc),
-            "next_action": _next_action(getattr(exc, "code", "invalid_configuration")),
+            "next_action": _next_action(getattr(exc, "code", "invalid_configuration"), str(exc)),
         }
         _emit(payload, json_mode=getattr(args, "json", False))
         return 1
