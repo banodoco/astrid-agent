@@ -72,6 +72,70 @@ def test_retained_unapproved_node_ref_does_not_replace_entry(tmp_path, entry_roo
     assert _tree(directory) == before
 
 
+def _imported_bundle(tmp_path, *, name="imported"):
+    """A ``vibecomfy import`` style bundle: workflow.py declares source.json."""
+    from vibecomfy.porting.import_service import import_workflow_bytes
+
+    api = {
+        "1": {"class_type": "EmptyImage",
+              "inputs": {"width": 16, "height": 16, "batch_size": 1, "color": 0}},
+        "2": {"class_type": "SaveImage",
+              "inputs": {"images": ["1", 0], "filename_prefix": name}},
+    }
+    artifacts = import_workflow_bytes(json.dumps(api).encode(), workflow_id="mine",
+                                      infer_inputs=True)
+    bundle = tmp_path / name
+    bundle.mkdir()
+    (bundle / "workflow.py").write_bytes(artifacts.python_bytes)
+    (bundle / "workflow.vibe.json").write_bytes(artifacts.companion_bytes)
+    (bundle / "source.json").write_bytes(artifacts.source_bytes)
+    return bundle
+
+
+def test_declared_source_member_missing_from_staged_revision_refuses_new_entry(
+        tmp_path, entry_root, capsys):
+    # The emitted workflow.py declares source.json, but the entry writer's
+    # Python branch does not carry it into the staged revision. Publishing
+    # it would install an entry no later generation read can use.
+    source = _imported_bundle(tmp_path)
+    assert cli.main(_argv(source)) == 2
+    error = capsys.readouterr().out
+    assert "source.json" in error and "missing" in error
+    assert "saved" not in error
+    assert not (entry_root / "mine").exists()
+
+
+def test_declared_source_member_missing_refuses_replacement_and_keeps_previous(
+        tmp_path, entry_root, capsys):
+    source = _source(tmp_path)
+    assert cli.main(_argv(source)) == 0
+    assert json.loads(capsys.readouterr().out)["saved"] is True
+    directory = entry_root / "mine"
+    original = load_entry(directory)
+    before = _tree(directory)
+
+    assert cli.main(_argv(_imported_bundle(tmp_path), replace=True)) == 2
+    error = capsys.readouterr().out
+    assert "source.json" in error and "missing" in error
+    assert load_entry(directory) == original
+    assert _tree(directory) == before
+
+
+def test_json_source_with_declared_member_still_saves(tmp_path, entry_root, capsys):
+    api = {
+        "1": {"class_type": "EmptyImage",
+              "inputs": {"width": 16, "height": 16, "batch_size": 1, "color": 0}},
+        "2": {"class_type": "SaveImage",
+              "inputs": {"images": ["1", 0], "filename_prefix": "jsonsave"}},
+    }
+    source = tmp_path / "graph.api.json"
+    source.write_text(json.dumps(api), encoding="utf-8")
+    assert cli.main(_argv(source)) == 0
+    assert json.loads(capsys.readouterr().out)["saved"] is True
+    published = load_entry(entry_root / "mine")
+    assert (Path(published["bundle"]) / "source.json").is_file()
+
+
 @pytest.mark.parametrize("replace", [False, True], ids=["new", "replacement"])
 def test_approval_write_failure_does_not_publish(tmp_path, entry_root, monkeypatch, capsys, replace):
     source = _source(tmp_path)

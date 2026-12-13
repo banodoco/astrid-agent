@@ -689,8 +689,13 @@ def _workflow_command(parsed: argparse.Namespace, *, output=None) -> int:
             # Retained additions and the canonical import can change the actual
             # node set. Validate that exact bundle, then attach its records to
             # the same unpublished revision before VibeComfy commits it.
+            staged_workflow = entries._load_entry_workflow(staged)
+            # A bundle that builds here can still be unreadable later when
+            # its declared source member was not carried into the staged
+            # revision; refuse publication instead of reporting a save.
+            entries.require_declared_source_member(staged_workflow, Path(staged['bundle']))
             actual_nodes = entries.engine_table()['comfyui'].workflow_requirements(
-                [entries._load_entry_workflow(staged)])['extra']['nodes']
+                [staged_workflow])['extra']['nodes']
             approved = require_approved_nodes(actual_nodes, saved_code_approvals, placement_class=resolved.kind)
             write_entry_approvals(revision, approved)
 
