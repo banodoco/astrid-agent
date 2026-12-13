@@ -618,7 +618,7 @@ def test_real_parent_child_kernel_credentials(fresh, leader):
         result = _read_to_close(result_read)
         assert result.startswith(b"ok"), result[3:].decode("ascii", "replace")
         assert child_status == 0
-        receipt = json.loads(result[3:])
+        receipt = json.loads(result[2:])
         assert receipt["runtime_service_launch_id"] == ATTEMPT
         assert receipt["pid"] == child
         assert receipt["support_root"] == str(fresh.support)
