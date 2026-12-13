@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib.util
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -25,6 +26,24 @@ ASSETS = {
     'vae/qwen_image_2.1_vae_bf16.safetensors': (675509688, 'bb21f7473051e1ac368515dd3f2e15cd44d7a11748ee8823e1ddca3e4876b7c9'),
 }
 ROUTES = [('qwen-image-2.1-turbo', 't2i', 'image/qwen_image_2_1_turbo'), ('qwen-image-2.1-turbo-edit', 'edit', 'edit/qwen_image_2_1_turbo_edit')]
+# (destination, url, bytes, sha256) of the transcription asset in
+# astrid/packs/generation/workflows/transcription/workflow.py
+WHISPER = ('stt/whisper/large-v3-turbo.pt', 'https://openaipublic.azureedge.net/main/whisper/models/aff26ae408abcba5fbf8813c21e62b0941638c5f6eebfb145be0c9839262a19a/large-v3-turbo.pt', 1617941637, 'aff26ae408abcba5fbf8813c21e62b0941638c5f6eebfb145be0c9839262a19a')
+
+
+def _transcription_asset():
+    ready_assets = workflow_from_ready('audio/transcribe').metadata['model_assets']
+    assert len(ready_assets) == 1
+    ready = ready_assets[0]
+    assert (f"{ready['subdir']}/{ready['name']}", ready['url'], ready['size_bytes'], ready['sha256']) == WHISPER
+    path = Path(__file__).parents[4] / 'astrid/packs/generation/workflows/transcription/workflow.py'
+    spec = importlib.util.spec_from_file_location('astrid_transcription_workflow', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert len(module.MODELS) == 1
+    shipped = next(iter(module.MODELS.values()))
+    assert (f'{shipped.subdir}/{shipped.filename}', shipped.url, shipped.size_bytes, shipped.sha256) == WHISPER
+    return WHISPER
 
 
 def object_info(workflow):
@@ -152,11 +171,17 @@ def test_qwen_edit_image_requires_a_string_reference(invalid):
 
 def test_public_lock_matches_workflow_assets():
     lock = json.loads((Path(__file__).parents[4] / 'astrid/packs/vibecomfy/models.lock.json').read_text())
-    assert len(lock['models']) == len(ASSETS)
-    for row in lock['models']:
+    qwen_rows = [row for row in lock['models'] if row['repository'] is not None]
+    whisper_rows = [row for row in lock['models'] if row['repository'] is None]
+    assert len(qwen_rows) == len(ASSETS)
+    for row in qwen_rows:
         size, sha = ASSETS[row['path']]
         assert (row['repository'], row['revision'], row['bytes'], row['sha256']) == ('Comfy-Org/Qwen-Image-2.1', REVISION, size, sha)
         assert row['destination'] == row['path'] and row['url'] is None
+    assert len(whisper_rows) == 1
+    whisper = whisper_rows[0]
+    assert (whisper['name'], whisper['repository'], whisper['revision'], whisper['path']) == ('large-v3-turbo', None, None, None)
+    assert (whisper['destination'], whisper['url'], whisper['bytes'], whisper['sha256']) == _transcription_asset()
     for _, _, template in ROUTES:
         workflow = workflow_from_ready(template)
         assets = workflow.metadata['model_assets']
@@ -169,7 +194,14 @@ def test_public_lock_matches_workflow_assets():
 def test_shipped_windows_recipe_accepts_updated_lock():
     from astrid.core.generation.engine_recipe import load_recipe_model_lock
     lock = load_recipe_model_lock('comfyui', 'windows-x86_64-cu130')
-    assert {model.path for model in lock.models} == set(ASSETS)
+    qwen_models = [model for model in lock.models if model.repository is not None]
+    whisper_models = [model for model in lock.models if model.repository is None]
+    assert len(qwen_models) == len(ASSETS)
+    assert {model.path for model in qwen_models} == set(ASSETS)
+    assert len(whisper_models) == 1
+    whisper = whisper_models[0]
+    assert (whisper.name, whisper.repository, whisper.revision, whisper.path) == ('large-v3-turbo', None, None, None)
+    assert (whisper.destination, whisper.url, whisper.bytes, whisper.sha256) == _transcription_asset()
 
 
 @pytest.mark.parametrize('model,mode,template', ROUTES)
@@ -179,7 +211,12 @@ def test_shipped_graph_assets_match_indexed_recipe_lock(model, mode, template):
 
     recipe = load_recipe('comfyui', 'windows-x86_64-cu130')
     lock = load_recipe_model_lock(recipe.engine, recipe.platform)
-    rows = {row.destination: row for row in lock.models}
+    rows = {row.destination: row for row in lock.models if row.repository is not None}
+    whisper_models = [row for row in lock.models if row.repository is None]
+    assert len(whisper_models) == 1
+    whisper = whisper_models[0]
+    assert (whisper.name, whisper.repository, whisper.revision, whisper.path) == ('large-v3-turbo', None, None, None)
+    assert (whisper.destination, whisper.url, whisper.bytes, whisper.sha256) == _transcription_asset()
     workflow = workflow_from_ready(template)
     assets = {f"{a['subdir']}/{a['name']}": a for a in workflow.metadata['model_assets']}
     assert set(rows) == set(assets)
