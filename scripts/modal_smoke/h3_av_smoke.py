@@ -8,6 +8,9 @@ Usage (credentials come from MODAL_TOKEN_ID / MODAL_TOKEN_SECRET):
 
     modal run scripts/modal_smoke/h3_av_smoke.py::download   # CPU only, fills the volume
     modal run scripts/modal_smoke/h3_av_smoke.py             # one GPU generation
+    modal run scripts/modal_smoke/h3_av_smoke.py::batch --prompts-file prompts.txt
+
+See scripts/modal_smoke/README.md for the full guide.
 
 Differences from the RunPod recipe (packs/runpod/recipe.linux-cu130.json):
 - torch 2.10.0 built for cu128, not cu130, so it does not depend on Modal's
@@ -179,16 +182,9 @@ def generate(prompt: str, width: int = 608, height: int = 352, length: int = 73,
         proc.terminate()
 
 
-@app.local_entrypoint()
-def main(prompt: str = "A woman in a red raincoat stands on a rainy city street at night and says "
-                       "\"It's finally working.\" Rain patters, distant traffic hums.",
-         out: str = "h3_smoke.mp4"):
-    t0 = time.time()
-    result = generate.remote(prompt)
-    t1 = time.time()
-    Path(out).write_bytes(result.pop("media"))
+def _summary(t0: float, t1: float, result: dict, out: str) -> dict:
     tm = result["timings"]
-    summary = {
+    return {
         "gpu": result["gpu"],
         "call_wall_s": round(t1 - t0, 1),
         "call_to_container_s": round(tm["container_entered"] - t0, 1),
@@ -197,5 +193,42 @@ def main(prompt: str = "A woman in a red raincoat stands on a rainy city street 
         "mux_s": round(tm["muxed"] - tm["prompt_done"], 1),
         "frames": result["frames"], "out": out, "bytes": Path(out).stat().st_size,
     }
-    print(json.dumps(summary, indent=2))
+
+
+@app.local_entrypoint()
+def main(prompt: str = "A woman in a red raincoat stands on a rainy city street at night and says "
+                       "\"It's finally working.\" Rain patters, distant traffic hums.",
+         out: str = "h3_smoke.mp4", width: int = 608, height: int = 352, length: int = 73,
+         steps: int = 8, seed: int = 1234):
+    t0 = time.time()
+    result = generate.remote(prompt, width=width, height=height, length=length, steps=steps, seed=seed)
+    t1 = time.time()
+    Path(out).write_bytes(result.pop("media"))
+    print(json.dumps(_summary(t0, t1, result, out), indent=2))
     Path(out + ".log").write_text(result["log_tail"])
+
+
+@app.local_entrypoint()
+def batch(prompts_file: str, out_dir: str = "h3_batch", width: int = 608, height: int = 352,
+          length: int = 73, steps: int = 8, seed: int = 1234):
+    """One clip per non-empty line of PROMPTS_FILE, run in parallel GPU containers.
+
+    Clip i uses seed + i. Results are written as OUT_DIR/clip_000.mp4 and so on.
+    """
+    prompts = [ln.strip() for ln in Path(prompts_file).read_text().splitlines() if ln.strip()]
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    kwargs = [dict(width=width, height=height, length=length, steps=steps, seed=seed + i)
+              for i in range(len(prompts))]
+    calls = [generate.spawn(p, **kw) for p, kw in zip(prompts, kwargs)]
+    for i, (p, call) in enumerate(zip(prompts, calls)):
+        out = str(Path(out_dir) / f"clip_{i:03d}.mp4")
+        try:
+            result = call.get()
+        except Exception as e:  # keep the other clips
+            print(json.dumps({"clip": i, "prompt": p, "error": str(e)[:2000]}))
+            continue
+        t1 = time.time()
+        Path(out).write_bytes(result.pop("media"))
+        Path(out + ".log").write_text(result["log_tail"])
+        print(json.dumps({"clip": i, "prompt": p, **_summary(t0, t1, result, out)}))
