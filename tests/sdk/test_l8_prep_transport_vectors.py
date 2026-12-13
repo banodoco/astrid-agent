@@ -3,8 +3,8 @@
 ``astrid/services.py`` only declares services and hands a Runtime worker
 handoff to the pack host.  It must never confer authority: omitted, substituted
 or replayed transport material cannot make a host registered, retired or
-supervised.  The checks that need the landed Runtime pair (Linux service-launch
-custody channel) are strict xfails; the rest pass on Linux today.
+supervised.  The Linux service-launch custody channel is consumed by the Agent
+side, so every transport check runs here.
 """
 from __future__ import annotations
 
@@ -17,9 +17,6 @@ import pytest
 from astrid import services
 from astrid.sdk import host_bootstrap
 from tests.sdk.test_host_recovery import Harness
-
-XFAIL = dict(strict=True, reason="38-L8 prep: needs landed Runtime pair")
-
 
 def _declaration(tmp_path, monkeypatch, **kwargs):
     monkeypatch.setattr(services.shutil, "which", lambda _name: "/usr/bin/bun")
@@ -148,7 +145,6 @@ def _state_path(tmp_path):
 SCOPED_BIRTH = "proc-start-ticks:1000;boot:12345678-1234-4234-8234-123456789abc;pidns:5"
 
 
-@pytest.mark.xfail(**XFAIL)
 def test_foreground_launch_omission_is_refused(harness, monkeypatch, tmp_path):
     """No Linux custody launch channel means no registration, not a best-effort host."""
     monkeypatch.setenv("ASTRID_RUNTIME_SERVICE_NAME", "pack-host")
@@ -161,7 +157,6 @@ def test_foreground_launch_omission_is_refused(harness, monkeypatch, tmp_path):
     assert not state_path.exists()
 
 
-@pytest.mark.xfail(**XFAIL)
 def test_ambient_launch_id_is_not_a_launch_receipt(harness, monkeypatch, tmp_path):
     """A service-launch id in the environment is transport, never a custody receipt."""
     monkeypatch.setenv("ASTRID_RUNTIME_SERVICE_NAME", "pack-host")
@@ -174,7 +169,6 @@ def test_ambient_launch_id_is_not_a_launch_receipt(harness, monkeypatch, tmp_pat
     assert not state_path.exists()
 
 
-@pytest.mark.xfail(**XFAIL)
 def test_launch_attempt_replay_is_refused(harness, monkeypatch, tmp_path):
     """An attempt id already registered for a live host cannot be replayed into a new launch."""
     state_path = _state_path(tmp_path)

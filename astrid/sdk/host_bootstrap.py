@@ -345,6 +345,197 @@ def _runtime_service_launch_id(*, foreground: bool) -> str | None:
     return launch_id
 
 
+_LINUX_SERVICE_LAUNCH_FD = "ASTRID_RUNTIME_CUSTODY_SERVICE_LAUNCH_FD"
+_SERVICE_LAUNCH_KEYS = frozenset({
+    "version", "service_name", "support_root", "runtime_instance_id",
+    "runtime_service_launch_id", "pid", "process_birth_id", "clock", "pgid", "sid",
+})
+_SERVICE_LAUNCH_CLOCK_KEYS = frozenset({
+    "boot_id", "pidns_inode", "time_ns_inode", "clock_ticks_per_second", "boottime_offset_ns",
+})
+_SERVICE_LAUNCH: dict[str, Any] | None = None
+
+
+def _linux_pack_host_service() -> bool:
+    """Whether this process is the Runtime's Linux pack-host service attempt."""
+    return (sys.platform.startswith("linux")
+            and os.environ.get("ASTRID_RUNTIME_SERVICE_NAME") == "pack-host")
+
+
+def _service_launch_descriptor() -> int:
+    """Spend the transport's single-use launch descriptor, or name its absence."""
+    raw = os.environ.pop(_LINUX_SERVICE_LAUNCH_FD, "")
+    if not re.fullmatch(r"[0-9]{1,10}", raw) or int(raw) <= 2:
+        raise PackHostBootstrapError(
+            "Runtime service launch channel is missing or malformed; "
+            "a supervised pack host requires one owner handoff")
+    return int(raw)
+
+
+def _open_service_launch_channel(descriptor: int):
+    """Adopt the inherited launch channel; nothing else may share its descriptor."""
+    channel = socket.socket(fileno=descriptor)
+    try:
+        if channel.family != socket.AF_UNIX or channel.type != socket.SOCK_SEQPACKET:
+            raise PackHostBootstrapError(
+                "Runtime service launch channel is not a private sequence-packet channel")
+    except BaseException:
+        channel.close()
+        raise
+    return channel
+
+
+def _validate_service_launch_packet(packet: Any, *, support_root: Path,
+                                    runtime_instance_id: str) -> dict[str, Any]:
+    """Bind one launch packet to this live process, root, instance and attempt.
+
+    The packet is authority only when every field names the process that holds
+    it.  Nothing here trusts the ambient environment: the launch id is compared
+    to it only as a consistency check, never used as the receipt.
+    """
+    from runtime_protocol import process_binding
+
+    if not isinstance(packet, dict) or set(packet) != _SERVICE_LAUNCH_KEYS:
+        raise PackHostBootstrapError("Runtime service launch packet is malformed")
+    if type(packet["version"]) is not int or packet["version"] != 1:
+        raise PackHostBootstrapError("Runtime service launch packet version is unsupported")
+    if packet["service_name"] != "pack-host":
+        raise PackHostBootstrapError("Runtime service launch packet names another service")
+    attempt = packet["runtime_service_launch_id"]
+    instance = packet["runtime_instance_id"]
+    if not isinstance(attempt, str) or not re.fullmatch(r"[0-9a-f]{32}", attempt):
+        raise PackHostBootstrapError("Runtime service launch attempt is malformed")
+    if not isinstance(instance, str) or not re.fullmatch(r"[0-9a-f]{32}", instance):
+        raise PackHostBootstrapError("Runtime service launch instance is malformed")
+    if instance != runtime_instance_id:
+        raise PackHostBootstrapError("Runtime service launch packet names another Runtime instance")
+    if attempt != os.environ.get("ASTRID_RUNTIME_SERVICE_LAUNCH_ID"):
+        raise PackHostBootstrapError("Runtime service launch attempt differs from its transport")
+    packet_root = packet["support_root"]
+    if not isinstance(packet_root, str) or not packet_root or not Path(packet_root).is_absolute():
+        raise PackHostBootstrapError("Runtime service launch packet has no absolute support root")
+    try:
+        same_root = (Path(packet_root).resolve(strict=True)
+                     == Path(support_root).resolve(strict=True))
+    except OSError:
+        same_root = False
+    if not same_root:
+        raise PackHostBootstrapError("Runtime service launch packet names another support root")
+    pid = packet["pid"]
+    if type(pid) is not int or pid != os.getpid():
+        raise PackHostBootstrapError("Runtime service launch packet names another process")
+    if packet["pgid"] != pid or packet["sid"] != pid:
+        raise PackHostBootstrapError("Runtime service launch packet is not a private session leader")
+    birth = packet["process_birth_id"]
+    if not isinstance(birth, str) or not birth or birth != _host_birth_identity(os.getpid()):
+        raise PackHostBootstrapError("Runtime service launch packet names another process birth")
+    identity = process_binding.identity(os.getpid())
+    if (not isinstance(identity, Mapping) or identity.get("pid") != pid
+            or identity.get("birth_id") != birth
+            or identity.get("process_group") != pid or identity.get("session_id") != pid
+            or identity.get("uid") != os.geteuid()
+            or identity.get("parent_pid") != os.getppid()):
+        raise PackHostBootstrapError(
+            "Runtime service launch packet does not match this live private session")
+    clock = packet["clock"]
+    if not isinstance(clock, Mapping) or set(clock) != _SERVICE_LAUNCH_CLOCK_KEYS:
+        raise PackHostBootstrapError("Runtime service launch clock is malformed")
+    observed_clock = process_binding.observation_clock()
+    if dict(clock) != dict(observed_clock):
+        raise PackHostBootstrapError(
+            "Runtime service launch clock is stale or from another boot namespace")
+    if (type(clock["boottime_offset_ns"]) is not int or clock["boottime_offset_ns"] != 0
+            or any(type(clock[key]) is not int or clock[key] <= 0
+                   for key in ("pidns_inode", "time_ns_inode", "clock_ticks_per_second"))):
+        raise PackHostBootstrapError("Runtime service launch clock is not a zero-offset clock")
+    return {"pid": pid, "process_birth_id": birth, "runtime_service_launch_id": attempt,
+            "runtime_instance_id": instance, "support_root": str(support_root),
+            "pgid": pid, "sid": pid, "clock": dict(observed_clock)}
+
+
+def _read_service_launch_packet(channel: Any, *, support_root: Path,
+                                runtime_instance_id: str) -> dict[str, Any]:
+    """Read the one owner packet and prove its kernel sender and single use."""
+    import struct
+    from runtime_protocol.errors import ConflictError
+
+    try:
+        channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        peer_pid = int(platform.handoff_peer_pid(channel))
+        peer_uid = int(platform.handoff_peer_uid(channel))
+    except (OSError, ValueError, TypeError, ConflictError) as exc:
+        raise PackHostBootstrapError(
+            "Runtime service launch channel has no kernel peer credentials") from exc
+    if peer_pid != os.getppid() or peer_uid != os.geteuid():
+        raise PackHostBootstrapError(
+            "Runtime service launch channel peer is not this process's Runtime owner")
+    channel.settimeout(10.0)
+    try:
+        data, ancillary, flags, _address = channel.recvmsg(16384, socket.CMSG_SPACE(12))
+    except OSError as exc:
+        raise PackHostBootstrapError(
+            "Runtime service launch packet was not delivered") from exc
+    credentials = [item for item in ancillary
+                   if item[0] == socket.SOL_SOCKET and item[1] == socket.SCM_CREDENTIALS]
+    if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or len(credentials) != 1:
+        raise PackHostBootstrapError(
+            "Runtime service launch packet is truncated or lacks kernel credentials")
+    sender_pid, sender_uid, _sender_gid = struct.unpack("3i", credentials[0][2])
+    if sender_pid != os.getppid() or sender_uid != os.geteuid():
+        raise PackHostBootstrapError(
+            "Runtime service launch packet was not sent by this process's Runtime owner")
+    try:
+        packet = json.loads(bytes(data).decode("ascii"))
+        canonical = json.dumps(packet, sort_keys=True, separators=(",", ":")).encode("ascii")
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise PackHostBootstrapError(
+            "Runtime service launch packet is not canonical JSON") from exc
+    if canonical != bytes(data):
+        raise PackHostBootstrapError(
+            "Runtime service launch packet is not canonical JSON")
+    receipt = _validate_service_launch_packet(
+        packet, support_root=support_root, runtime_instance_id=runtime_instance_id)
+    channel.settimeout(0.0)
+    try:
+        extra = channel.recvmsg(16384, socket.CMSG_SPACE(12))
+    except (BlockingIOError, TimeoutError):
+        extra = None
+    except OSError as exc:
+        raise PackHostBootstrapError(
+            "Runtime service launch channel closed without a single-use proof") from exc
+    if extra is not None and bytes(extra[0]):
+        raise PackHostBootstrapError(
+            "Runtime service launch channel delivered more than one packet")
+    return receipt
+
+
+def _consume_linux_service_launch(*, support_root: Path,
+                                  runtime_instance_id: str) -> dict[str, Any]:
+    """Consume the single-use packet binding this attempt to the landed Runtime."""
+    global _SERVICE_LAUNCH
+
+    _SERVICE_LAUNCH = None
+    descriptor = _service_launch_descriptor()
+    channel = _open_service_launch_channel(descriptor)
+    try:
+        receipt = _read_service_launch_packet(
+            channel, support_root=support_root, runtime_instance_id=runtime_instance_id)
+    finally:
+        channel.close()
+    _SERVICE_LAUNCH = receipt
+    return dict(receipt)
+
+
+def _current_service_launch_receipt() -> dict[str, Any] | None:
+    """The receipt this live process consumed, never one inherited or reconstructed."""
+    receipt = _SERVICE_LAUNCH
+    if not receipt or receipt.get("pid") != os.getpid():
+        return None
+    if receipt.get("process_birth_id") != _host_birth_identity(os.getpid()):
+        return None
+    return dict(receipt)
+
+
 def _host_identity_matches(state: Mapping[str, Any]) -> bool:
     """The registered pid, start time, group and command are this support root's host."""
     return _registered_host_status(state) == "ours"
@@ -1108,6 +1299,14 @@ def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: 
     refusal text so the receipt names why the live host was not attached.
     """
     _check_locked_host_registration(state, support)
+    if (foreground and _linux_pack_host_service()
+            and state.get("runtime_service_launch_id") is not None):
+        receipt = _current_service_launch_receipt()
+        if (receipt is None or not _same_support_root(receipt, support)
+                or receipt.get("runtime_service_launch_id")
+                == state.get("runtime_service_launch_id")):
+            raise PackHostBootstrapError(
+                "Runtime-supervised foreground host retirement requires its own current launch receipt")
     status = _registered_host_status(state)
     used_receipt = (
         sys.platform == "win32" and status in {"gone", "reused"}
@@ -1903,6 +2102,10 @@ def _attach_static_mismatches(current: Mapping[str, Any], ready: Mapping[str, An
     ]
     pairs += [(f"current.{key}", expected.get(key), current.get(key)) for key in _ATTACHABLE_KEYS]
     pairs += [(f"ready.{key}", current.get(key), ready.get(key)) for key in _ATTACH_READY_KEYS]
+    # Only a ready record that carries an attempt can contradict the registration.
+    if "runtime_service_launch_id" in ready:
+        pairs.append(("ready.runtime_service_launch_id",
+                      current.get("runtime_service_launch_id"), ready.get("runtime_service_launch_id")))
     return [_attach_mismatch(key, want, got) for key, want, got in pairs if want != got]
 
 
@@ -2298,6 +2501,12 @@ def ensure_pack_host(
             raise PackHostBootstrapError(f"{exc}; {reconfigure_action}") from exc
         except (ImportError, OSError) as exc:
             raise PackHostBootstrapError(f"generic Astrid pack host lock is unavailable; {reconfigure_action}") from exc
+        service_launch = None
+        if _foreground and _linux_pack_host_service():
+            # The Runtime's single-use channel is the only launch receipt. Spend
+            # it before any registration or retirement decision is made.
+            service_launch = _consume_linux_service_launch(
+                support_root=runtime_support, runtime_instance_id=str(runtime_instance_id))
         current = _read_object(state_path)
         ready = _read_object(ready_path)
         if current and not _same_support_root(current, runtime_support):
@@ -2308,6 +2517,11 @@ def ensure_pack_host(
             current, ready = None, None
         if current:
             _check_locked_host_registration(current, runtime_support)
+            if (service_launch is not None
+                    and current.get("runtime_service_launch_id")
+                    == service_launch["runtime_service_launch_id"]):
+                raise PackHostBootstrapError(
+                    "Runtime service launch attempt is already registered; replay refused")
         status = _registered_host_status(current) if current else None
         attach_rejections: list[str] = []
         if not _foreground and attach_healthy and current and ready and status == "ours":
@@ -2469,7 +2683,9 @@ def ensure_pack_host(
                 "pid": os.getpid(),
                 "process_birth_id": _host_birth_identity(os.getpid()),
             }
-            if service_launch_id := _runtime_service_launch_id(foreground=True):
+            if service_launch is not None:
+                process_state["runtime_service_launch_id"] = service_launch["runtime_service_launch_id"]
+            elif service_launch_id := _runtime_service_launch_id(foreground=True):
                 process_state["runtime_service_launch_id"] = service_launch_id
             if not process_state["process_birth_id"]:
                 raise PackHostBootstrapError("foreground pack host identity could not be captured")

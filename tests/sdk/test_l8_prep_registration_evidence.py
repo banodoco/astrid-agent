@@ -2,8 +2,8 @@
 
 A registration is authority only when its evidence is present, well formed,
 current, from this support root and bound to this boot manifest.  Legacy or
-malformed records are diagnostic only.  The attempt-binding check that needs
-the landed Runtime pair is a strict xfail.
+malformed records are diagnostic only.  A ready record that carries another
+attempt contradicts the registration and is named.
 """
 from __future__ import annotations
 
@@ -17,9 +17,6 @@ import pytest
 from astrid.core._shared.boot_manifest import load_boot_manifest_hash
 from astrid.sdk import host_bootstrap
 from tests.sdk.test_host_recovery import Harness
-
-XFAIL = dict(strict=True, reason="38-L8 prep: needs landed Runtime pair")
-
 
 @pytest.fixture
 def fresh(tmp_path, monkeypatch):
@@ -204,7 +201,6 @@ def test_legacy_unscoped_registration_never_signals_a_group(monkeypatch):
         host_bootstrap._terminate_old_host({"pid": 4321, "process_birth_id": "birth-legacy"})
 
 
-@pytest.mark.xfail(**XFAIL)
 def test_replayed_attempt_evidence_is_refused(tmp_path):
     """A ready marker from another launch attempt must be named, not attached."""
     current, ready, _expected = _attach_inputs(tmp_path)

@@ -2,8 +2,8 @@
 
 Retirement may signal only a registration whose group membership is completely
 and currently observed.  An incomplete census, a reused leader, a surviving
-member or a changed locked registration blocks it.  The supervised foreground
-receipt check that needs the landed Runtime pair is a strict xfail.
+member or a changed locked registration blocks it.  A Runtime-supervised
+foreground registration is retired only against this process's own receipt.
 """
 from __future__ import annotations
 
@@ -14,8 +14,6 @@ import pytest
 
 from astrid.core.execution.process_group import _ProcessInfo
 from astrid.sdk import host_bootstrap
-
-XFAIL = dict(strict=True, reason="38-L8 prep: needs landed Runtime pair")
 
 SCOPED_BIRTH = "proc-start-ticks:1000;boot:12345678-1234-4234-8234-123456789abc;pidns:5"
 
@@ -124,7 +122,6 @@ def test_unscoped_registration_cannot_be_retired(tmp_path):
     assert state_path.exists()
 
 
-@pytest.mark.xfail(**XFAIL)
 def test_supervised_foreground_retirement_requires_a_current_receipt(tmp_path, monkeypatch):
     """A Runtime-supervised foreground host is retired only against its own receipt."""
     monkeypatch.setenv("ASTRID_RUNTIME_SERVICE_NAME", "pack-host")
