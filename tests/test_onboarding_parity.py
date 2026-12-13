@@ -264,9 +264,36 @@ def test_event_stream_record_has_documented_fields() -> None:
         assert hasattr(record, field), f"EventStreamRecord missing field: {field}"
 
 
-# ---------------------------------------------------------------------------
-# editorial.arrange discoverability
-# ---------------------------------------------------------------------------
+@pytest.mark.timeout(60)
+def test_capability_handle_has_provenance() -> None:
+    """The capability handle for ``generation.generate_image`` must carry provenance."""
+    import astrid as sdk
+
+    cap = sdk.get_capability(
+        "generation.generate_image", kind="executor"
+    )
+    handle = cap.handle
+    prov = handle.provenance
+    # The Provenance record is populated from the pack manifest.
+    # source is the primary identifier; pack_id may be empty for
+    # capabilities loaded via legacy code paths.
+    assert prov.source, "Provenance source is empty"
+    assert prov.source in {"builtin", "repository", "installed", "generated", "pack"}
+
+
+@pytest.mark.timeout(60)
+def test_capability_handle_has_safety_declaration() -> None:
+    """The capability handle for ``generation.generate_image`` must carry a safety
+    declaration (as documented in Security and Trust Disclosures)."""
+    import astrid as sdk
+
+    cap = sdk.get_capability(
+        "generation.generate_image", kind="executor"
+    )
+    safety = cap.handle.safety
+    assert hasattr(safety, "network"), "SafetyDeclaration missing 'network'"
+    assert hasattr(safety, "secrets_required"), "SafetyDeclaration missing 'secrets_required'"
+    assert hasattr(safety, "permissions"), "SafetyDeclaration missing 'permissions'"
 
 
 @pytest.mark.timeout(60)
@@ -427,5 +454,27 @@ def test_import_astrid_is_lazy() -> None:
     assert "HEAVY_LOADED:" not in completed.stdout, (
         f"Heavy modules loaded eagerly: {completed.stdout.strip()}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Security and trust disclosures: capability provenance
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.timeout(60)
+def test_provenance_is_populated_on_capability() -> None:
+    """The provenance on generation.generate_image must be populated (not default
+    empty values), as documented in Security and Trust Disclosures."""
+    import astrid as sdk
+
+    cap = sdk.get_capability(
+        "generation.generate_image", kind="executor"
+    )
+    prov = cap.handle.provenance
+    assert prov.source, "Provenance source is empty"
+    # pack_id may be empty for capabilities loaded via certain code paths,
+    # but source and other identifying metadata must be present.
+    assert isinstance(prov.source, str)
+    assert isinstance(prov.pack_id, str)
 
 
