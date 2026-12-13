@@ -4985,6 +4985,10 @@ def invoke(
             # sync so the Runtime host can materialize the attempt-local
             # timeline before expanding the renderer command.
             request_inputs = dict(inputs)
+            # No render may carry a streaming budget it was not charged for.
+            # File-mode renders have no storage admission, so they never
+            # stream; the managed path below re-applies its admitted budget.
+            request_inputs = _with_admitted_streaming_budget(request_inputs, 0)
             if invocation_authority_context is not None:
                 snapshot = (inputs or {}).get("timeline_snapshot")
                 snapshot_config = snapshot.get("config") if isinstance(snapshot, Mapping) else None

@@ -492,3 +492,85 @@ def test_alpha_timeline_routed_to_remotion_is_admitted_with_no_streaming_budget(
         "rendering.remotion", {}
     )
     assert remotion_config.get("streaming_memory_budget_bytes", 0) == 0
+
+
+def _admit_file_mode_render(monkeypatch, inputs: dict) -> dict:
+    """Run file-mode render invocation (no managed authority) to the kernel."""
+
+    capability = SimpleNamespace(
+        id="rendering.render",
+        capability_type="executor",
+        native_kind="built_in",
+        inputs=(),
+        definition={"id": "rendering.render", "metadata": {}},
+    )
+    executor_definition = SimpleNamespace(to_dict=lambda: {"id": "rendering.render"})
+    fake_sdk = SimpleNamespace(
+        _load_registries=lambda **_: ({"rendering.render": executor_definition}, None, None),
+        get_capability=lambda *_, **__: capability,
+    )
+    monkeypatch.setattr(invocation, "_sdk_module", lambda: fake_sdk)
+    monkeypatch.setattr(
+        invocation,
+        "_prepare_managed_render_inputs",
+        lambda inputs, **_: (dict(inputs or {}), None),
+    )
+    captured: dict = {}
+
+    def fake_kernel(capability, **kwargs):
+        captured.update(kwargs)
+        return "run-1", "task-1", "attempt-1", None, {"ok": True}, True, None
+
+    monkeypatch.setattr(invocation, "_kernel_invoke", fake_kernel)
+    result = invocation.invoke(
+        "rendering.render",
+        kind="executor",
+        project="project-1",
+        inputs=inputs,
+        client=SimpleNamespace(),
+    )
+    assert result.ok, result.error
+    return captured
+
+
+@pytest.mark.parametrize("as_json_text", [False, True], ids=["object", "json-text"])
+def test_file_mode_render_cannot_carry_a_caller_streaming_budget(
+    monkeypatch, as_json_text: bool
+) -> None:
+    import json
+
+    # Even with an owner allocation present, file mode has no admission
+    # charge for streaming, so no budget may reach the renderer.
+    monkeypatch.setenv("ASTRID_REMOTION_STREAM_MEMORY_BUDGET_BYTES", str(8 * 1024**3))
+    smuggled = {"rendering.remotion": {
+        "streaming_memory_budget_bytes": 8 * 1024**3, "composition_id": "Kept"}}
+    captured = _admit_file_mode_render(
+        monkeypatch,
+        {"timeline": "timeline.json",
+         "backend_config": json.dumps(smuggled) if as_json_text else smuggled},
+    )
+    backend_config = captured["inputs"].get("backend_config")
+    assert isinstance(backend_config, dict)
+    remotion_config = backend_config.get("rendering.remotion", {})
+    assert "streaming_memory_budget_bytes" not in remotion_config
+    assert remotion_config.get("composition_id") == "Kept"
+
+
+@pytest.mark.parametrize(
+    "backend_config",
+    [["rendering.remotion"], '["rendering.remotion"]', "not json",
+     {"rendering.remotion": ["streaming_memory_budget_bytes"]}],
+    ids=["list", "json-list-text", "non-json-text", "non-object-namespace"],
+)
+@pytest.mark.parametrize("mode", ["managed", "file"])
+def test_non_object_backend_config_is_refused(monkeypatch, backend_config, mode) -> None:
+    from astrid.sdk.exceptions import CapabilityValidationError
+
+    monkeypatch.setenv("ASTRID_REMOTION_STREAM_MEMORY_BUDGET_BYTES", str(8 * 1024**3))
+    with pytest.raises(CapabilityValidationError, match="backend_config"):
+        if mode == "managed":
+            _admit_render(monkeypatch, _timeline(), inputs={"backend_config": backend_config})
+        else:
+            _admit_file_mode_render(
+                monkeypatch, {"timeline": "timeline.json", "backend_config": backend_config}
+            )
