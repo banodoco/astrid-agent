@@ -1621,3 +1621,36 @@ def test_added_element_clip_is_selected_for_managed_render(monkeypatch, tmp_path
         json.loads(json.dumps(snapshot.config)), tmp_path / 'selected', registry=ElementRegistry())
     element = registry.get('effects', ref['id'], pack_id=ref['packId'], revision=ref['revision'])
     assert element.component.read_text()
+
+
+@pytest.mark.parametrize('case', ['bad-params', 'ambiguous-occurrence'])
+def test_failed_shot_add_element_on_staged_session_leaves_nothing_behind(
+        monkeypatch, tmp_path, configured, case):
+    owner, ref, pin, bundle, timeline, history_state = _open_timeline(
+        monkeypatch, tmp_path, configured)
+
+    def shot_ids():
+        return [c['id'] for c in timeline.bundle['shots']['chapter-shot']['internal_timeline']['clips']]
+
+    before = shot_ids()
+    if case == 'bad-params':
+        kwargs = {'params': {'seed': 'nope'}}
+    else:
+        kwargs = {}
+        real = timeline._set_clip_element
+
+        def boom(*a, **kw):
+            raise CommandError('ambiguous occurrence')
+        monkeypatch.setattr(timeline, '_set_clip_element', boom)
+    with pytest.raises(CommandError):
+        _shot_add(timeline, ref, id='bad', **kwargs)
+    assert shot_ids() == before
+    if case != 'bad-params':
+        monkeypatch.setattr(timeline, '_set_clip_element', real)
+    _shot_add(timeline, ref, id='good')
+    # The staged working bundle and the staged command list carry only the good clip, so a
+    # later commit cannot land the failed one. (The mock owner here cannot execute a staged
+    # shot commit, so the assertion is on what would be sent.)
+    assert shot_ids() == [*before, 'good']
+    assert 'bad' not in str(timeline._commands)
+    assert 'good' in str(timeline._commands)

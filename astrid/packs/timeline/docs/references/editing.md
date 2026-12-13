@@ -166,7 +166,8 @@ tl.check().brief()  tl.changes()
 whose `clipType` is the element id and binds the admitted ref in the same atomic commit (parent clip by
 default, or inside `shot=`). `params` are validated against the element's schema. An unadmitted, wrong-revision
 or foreign ref, an unknown track or shot, invalid params, or a clip id that already exists is refused before
-anything is committed. Undo removes the inserted clip. The underlying `clip.set-element` initial placement
+anything is committed. A failed `add_element` on a staged session leaves nothing behind. Undo of a parent-path insert removes
+the clip; a shot-path insert relies on the generic `doc.patch` inverse. The underlying `clip.set-element` initial placement
 accepts a built-in effect clip, or a new clip whose `clipType` equals the admitted element's id; any other
 `clipType` is refused.
 

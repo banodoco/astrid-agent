@@ -1256,8 +1256,20 @@ class Timeline(Checkout):
             raise TimelineEditError(f"shot {shot} has no clip list to add to")
         if any(isinstance(existing, dict) and str(existing.get("id")) == clip_id for existing in clips):
             raise TimelineEditError(f"clip {clip_id!r} already exists in shot {shot}; choose another id")
-        clips.append(row)
-        return self._set_clip_element(Clip(self, shot, row), element)
+        # The row is appended before the bind validates params / resolves the occurrence;
+        # a failure must not leave it behind in a staged session's working bundle.
+        snapshot = (copy.deepcopy(self.bundle), copy.deepcopy(self._command_bundle),
+                    len(self._commands), len(self._steps), self._runtime_document)
+        try:
+            clips.append(row)
+            return self._set_clip_element(Clip(self, shot, row), element)
+        except BaseException:
+            self.bundle, self._command_bundle = snapshot[0], snapshot[1]
+            del self._commands[snapshot[2]:]
+            del self._steps[snapshot[3]:]
+            self._runtime_document = snapshot[4]
+            self._refresh()
+            raise
 
     def command(self, command, *, label="Timeline edit", intent="", tags=(), reads=None):
         """Stage one command/step without sending or writing local history.
