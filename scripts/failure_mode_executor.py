@@ -1298,6 +1298,11 @@ def execute(
     # Resolve both immutable historical objects before creating the disposable
     # execution root. A shallow checkout therefore fails as a prerequisite,
     # before any installer, service, or process state can be mutated.
+    agent_source_repo = _git_repo(
+        agent_repo or Path(__file__).resolve(),
+        failure.RELEASE0_REFS["agent"],
+        component="Agent",
+    )
     if runtime_repo is None:
         import runtime_protocol
 
@@ -1312,11 +1317,6 @@ def execute(
             failure.RELEASE0_REFS["runtime"],
             component="Runtime",
         )
-    agent_source_repo = _git_repo(
-        agent_repo or Path(__file__).resolve(),
-        failure.RELEASE0_REFS["agent"],
-        component="Agent",
-    )
     work_root.mkdir(parents=True, exist_ok=False)
     old_sources, candidate_sources = _source_inputs(
         work_root / "sources",
