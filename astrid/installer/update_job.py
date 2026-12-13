@@ -60,8 +60,10 @@ class _UnsupportedWindowsUpgrade(_UnsupportedServiceManager):
     reason = "windows-upgrade-unsupported"
 
 
-MINIMUM_SYSTEMD_VERSION = 254
-UNSUPPORTED_SERVICE_MANAGER_MESSAGE = "This update requires user systemd 254 or newer on Linux."
+# The Linux worker needs systemd-run --collect and StandardOutput=append: (both older than 249) and no
+# newer-only flag; 249 (Ubuntu 22.04) is the oldest manager the update job is proved on.
+MINIMUM_SYSTEMD_VERSION = 249
+UNSUPPORTED_SERVICE_MANAGER_MESSAGE = "This update requires user systemd 249 or newer on Linux."
 
 
 # Actions this helper answers. Runtime reads them from the availability reply to
@@ -414,23 +416,18 @@ def _windows_bootstrap_script(metadata: dict, operation_id: str) -> Path:
     return target
 
 
-def _validate_existing_windows_worker(old: Version, job: dict) -> None:
-    """Reuse an existing Windows worker only when its exact private bytes match."""
-    if sys.platform != "win32":
+def _validate_existing_worker_file(old: Version, job: dict) -> None:
+    """Reuse an existing Windows or Linux worker job file only when its exact private bytes match."""
+    if not _uses_worker_file():
         return
-    metadata = job.get("metadata")
-    if not isinstance(metadata, dict):
-        raise ValueError("The accepted update job has no private worker directory.")
-    directory, _, _ = _validate_input_paths(metadata)
-    epoch, nonce = _attempt_tuple(job)
-    worker_script = directory / f"worker-{job['operation_id']}-{epoch}-{nonce}.py"
+    worker_script = _worker_file_path(job)
     if worker_script.is_symlink():
         raise ValueError("The private update worker script is a link.")
     if not worker_script.exists():
         return
     if not worker_script.is_file() or not platform.is_owner_only(worker_script):
         raise ValueError("The existing private update worker script is not owner-only regular data.")
-    expected = (_worker_command_source(old, job) + "\n").encode("utf-8")
+    expected = (_worker_file_source(old, job) + "\n").encode("utf-8")
     if worker_script.read_bytes() != expected:
         raise ValueError("The existing private update worker script does not match the accepted command.")
 
@@ -716,9 +713,9 @@ def _validate_reconcile_job(root: Path, job: dict, request: dict, api=None) -> t
     try:
         from .core import Version
         old = Version.load(job["old_version"])
-        expected_command = _expected_worker_command(old, job)
+        expected_command = _recorded_worker_command(old, job)
         if (job.get("worker_command_sha256") is not None
-                and job["worker_command_sha256"] != _worker_binding_digest(old, job)):
+                and not _worker_binding_matches(old, job)):
             _busy("The accepted update worker command changed after acceptance.")
         expected = api.describe(job, expected_command)
     except _BusyRefusal:
@@ -789,7 +786,7 @@ def _validate_prebootstrap(root: Path, job: dict, data_root: Path) -> Version:
                 or proof.get("claim_state") == "claimed"
                 and job.get("state") not in {"active", "recovery-needed"}):
             _busy("The update claim state does not match its durable bootstrap proof.")
-        if job.get("worker_command_sha256") != _worker_binding_digest(old, job):
+        if not _worker_binding_matches(old, job):
             _busy("The accepted update worker command cannot be proved.")
         autostart = _saved_autostart(read_json(_recorded_selection_path(job)))
         if autostart_off(autostart) or autostart_off(job.get("autostart_snapshot")):
@@ -806,7 +803,7 @@ def _validate_prebootstrap(root: Path, job: dict, data_root: Path) -> Version:
                 or log_path.parent.is_symlink()
                 or not platform.is_owner_only(log_path.parent, directory=True)):
             _busy("The accepted update log is not private regular data inside the installation.")
-        _validate_existing_windows_worker(old, job)
+        _validate_existing_worker_file(old, job)
         return old
     except _BusyRefusal:
         raise
@@ -1196,10 +1193,10 @@ def _reconcile_existing(root: Path, marker: dict, request: dict) -> tuple[dict |
         if not _journal_is_accepted_preexisting(root, job, journal):
             _busy("The unresolved update journal is new, missing, or unrelated to its accepted snapshot.")
         old = _validate_prebootstrap(root, job, data_root)
-        expected = api.describe(job, _expected_worker_command(old, job))
+        expected_command = _recorded_worker_command(old, job)
+        expected = api.describe(job, expected_command)
         if job.get("platform") is not None and job["platform"] != expected:
             _busy("The unresolved update native descriptor does not match its accepted command.")
-        expected_command = _expected_worker_command(old, job)
         try:
             registered = api.is_registered(expected, expected_command)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as failure:
@@ -1450,7 +1447,7 @@ def _validate_worker_binding(root: Path, job: dict) -> tuple[Version, Path]:
     old = current(root)
     if old is None or old.document() != job.get("old_version"):
         raise ValueError("The selected installation has no current version.")
-    if job.get("worker_command_sha256") != _worker_binding_digest(old, job):
+    if not _worker_binding_matches(old, job):
         raise ValueError("The accepted worker command changed after acceptance.")
     selected_identity = selected.get("identity")
     if selected_identity is not None:
@@ -1488,18 +1485,64 @@ def _worker_command_source(old: Version, job: dict) -> str:
     )
 
 
-def _expected_worker_command(old: Version, job: dict) -> list[str]:
-    """Derive the exact worker argv without creating the Windows handoff file."""
+def _uses_worker_file() -> bool:
+    """Windows and Linux run the worker from an owner-only job file; macOS launchd keeps literal -c argv."""
+    return sys.platform == "win32" or sys.platform.startswith("linux")
+
+
+def _worker_file_path(job: dict) -> Path:
+    metadata = job.get("metadata")
+    if not isinstance(metadata, dict):
+        raise ValueError("The accepted update job has no private worker directory.")
+    directory, _, _ = _validate_input_paths(metadata)
+    epoch, nonce = _attempt_tuple(job)
+    return directory / f"worker-{job['operation_id']}-{epoch}-{nonce}.py"
+
+
+def _worker_file_source(old: Version, job: dict) -> str:
+    """The job file's text. On Linux it also leaves the worker's own owner-only exit record.
+
+    systemd 249 unloads a finished transient unit at once and then reports defaults, so the
+    manager cannot say how the worker ended; this record (bound to the attempt) can.
+    """
     script = _worker_command_source(old, job)
-    if sys.platform == "win32":
-        metadata = job.get("metadata")
-        if not isinstance(metadata, dict):
-            raise ValueError("The accepted update job has no private worker directory.")
-        directory, _, _ = _validate_input_paths(metadata)
-        epoch, nonce = _attempt_tuple(job)
-        return [str(old.python), "-B", "-X", "utf8", "-I",
-                str(directory / f"worker-{job['operation_id']}-{epoch}-{nonce}.py")]
-    return [str(old.python), "-B", "-X", "utf8", "-I", "-c", script]
+    if not sys.platform.startswith("linux"):
+        return script
+    epoch, nonce = _attempt_tuple(job)
+    from .update_job_platform import worker_exit_record_path
+    record = str(worker_exit_record_path(job["log_path"], job["operation_id"]))
+    return (
+        "import json as _json, os as _os, time as _time\n"
+        "_started = int(_time.time()); _code = 1\n"
+        "try:\n"
+        f"    {script}\n"
+        "    _code = 0\n"
+        "except SystemExit as _exit:\n"
+        "    _code = _exit.code if type(_exit.code) is int else (0 if _exit.code is None else 1)\n"
+        "    raise\n"
+        "finally:\n"
+        f"    _record = {record!r}; _partial = _record + '.partial'\n"
+        f"    _data = _json.dumps({{'format': 'astrid-update-worker-exit/v1', 'operation_id': {job['operation_id']!r}, "
+        f"'epoch': {epoch!r}, 'nonce': {nonce!r}, 'exit_code': _code, 'started_at': _started}}).encode('utf-8')\n"
+        "    _fd = _os.open(_partial, _os.O_WRONLY | _os.O_CREAT | _os.O_TRUNC | getattr(_os, 'O_NOFOLLOW', 0), 0o600)\n"
+        "    try:\n"
+        "        _os.fchmod(_fd, 0o600); _os.write(_fd, _data); _os.fsync(_fd)\n"
+        "    finally:\n"
+        "        _os.close(_fd)\n"
+        "    _os.replace(_partial, _record)"
+    )
+
+
+def _expected_worker_command(old: Version, job: dict) -> list[str]:
+    """Derive the exact worker argv without creating the private job file."""
+    if _uses_worker_file():
+        return [str(old.python), "-B", "-X", "utf8", "-I", str(_worker_file_path(job))]
+    return [str(old.python), "-B", "-X", "utf8", "-I", "-c", _worker_command_source(old, job)]
+
+
+def _legacy_linux_worker_command(old: Version, job: dict) -> list[str]:
+    """The Linux argv accepted before UR-15 (launched with systemd-run --expand-environment=no)."""
+    return [str(old.python), "-B", "-X", "utf8", "-I", "-c", _worker_command_source(old, job)]
 
 
 def _worker_command_digest(command: list[str]) -> str:
@@ -1508,28 +1551,50 @@ def _worker_command_digest(command: list[str]) -> str:
 
 
 def _worker_binding_digest(old: Version, job: dict) -> str:
-    # Windows argv names a private script. Bind its intended contents too,
-    # including before that script exists in the descriptorless case.
-    return _worker_command_digest([*_expected_worker_command(old, job), _worker_command_source(old, job)])
+    # The argv names a private job file. Bind its intended contents too,
+    # including before that file exists in the descriptorless case.
+    return _worker_command_digest([*_expected_worker_command(old, job), _worker_file_source(old, job)])
+
+
+def _legacy_linux_binding_digest(old: Version, job: dict) -> str | None:
+    if not sys.platform.startswith("linux"):
+        return None
+    source = _worker_command_source(old, job)
+    return _worker_command_digest([*_legacy_linux_worker_command(old, job), source])
+
+
+def _worker_binding_matches(old: Version, job: dict) -> bool:
+    """The recorded binding is today's, or (Linux) one accepted before the job-file worker."""
+    recorded = job.get("worker_command_sha256")
+    if recorded is None:
+        return False
+    return recorded == _worker_binding_digest(old, job) or recorded == _legacy_linux_binding_digest(old, job)
+
+
+def _recorded_worker_command(old: Version, job: dict) -> list[str]:
+    """The argv the recorded binding names: an update started before the change keeps its -c argv."""
+    legacy = _legacy_linux_binding_digest(old, job)
+    if legacy is not None and job.get("worker_command_sha256") == legacy:
+        return _legacy_linux_worker_command(old, job)
+    return _expected_worker_command(old, job)
 
 
 def _worker_command(old: Version, job: dict, *, inactive_reconciliation: bool = False) -> list[str]:
     """Run run_job with the selected old interpreter and its recorded sources."""
-    script = _worker_command_source(old, job)
-    if sys.platform == "win32":
-        # PowerShell 5.1's legacy native conversion can corrupt the quotes in
-        # Python -c source. Keep source and literal data in this private file;
-        # PowerShell forwards only its ordinary path argument to Python.
-        metadata = job.get("metadata")
-        if not isinstance(metadata, dict):
-            raise ValueError("The accepted update job has no private worker directory.")
-        directory, _, _ = _validate_input_paths(metadata)
+    if _uses_worker_file():
+        # Windows: PowerShell 5.1's legacy native conversion can corrupt the
+        # quotes in Python -c source. Linux: systemd before 254 cannot turn off
+        # $ expansion in ExecStart. Keep source and literal data in this private
+        # file; the manager forwards only the interpreter and this path.
+        worker_script = _worker_file_path(job)
+        directory = worker_script.parent
         if (not directory.is_dir() or directory.is_symlink()
                 or not platform.is_owner_only(directory, directory=True)):
             raise ValueError("The accepted update worker directory is not private.")
-        epoch, nonce = _attempt_tuple(job)
-        worker_script = directory / f"worker-{job['operation_id']}-{epoch}-{nonce}.py"
-        expected_bytes = (script + "\n").encode("utf-8")
+        if sys.platform != "win32" and "$" in f"{old.python}{worker_script}":
+            raise ValueError("The update worker path contains '$', which systemd would expand; "
+                             "run the update command from a terminal instead.")
+        expected_bytes = (_worker_file_source(old, job) + "\n").encode("utf-8")
         if worker_script.is_symlink():
             raise ValueError("The private update worker script already exists as a link.")
         if worker_script.exists():
@@ -1554,7 +1619,7 @@ def _worker_command(old: Version, job: dict, *, inactive_reconciliation: bool = 
                 worker_script.unlink(missing_ok=True)
             raise ValueError("The private update worker script is not owner-only.")
         return [str(old.python), "-B", "-X", "utf8", "-I", str(worker_script)]
-    return [str(old.python), "-B", "-X", "utf8", "-I", "-c", script]
+    return [str(old.python), "-B", "-X", "utf8", "-I", "-c", _worker_command_source(old, job)]
 
 
 def _platform_api():
@@ -1629,7 +1694,7 @@ def _launch_current_attempt(root: Path, job: dict, old: Version, api, *,
     attempt.update({
         "phase": "submitted",
         "submit": "spent",
-        "wrapper_sha256": hashlib.sha256((_worker_command_source(old, job) + "\n").encode("utf-8")).hexdigest(),
+        "wrapper_sha256": hashlib.sha256((_worker_file_source(old, job) + "\n").encode("utf-8")).hexdigest(),
         "descriptor_sha256": _attempt_digest(descriptor),
         # Binds an OS-recorded run to this attempt: a continuation keeps the
         # task/unit name, so only a run that started after this submission is
@@ -1953,6 +2018,9 @@ def _dead_worker_exit(job: dict, api) -> int | None:
     code = result.get("exit_code")
     if type(code) is not int or code == 0:
         return None
+    if ("epoch" in result or "nonce" in result) and (
+            (result.get("epoch"), result.get("nonce")) != (attempt.get("epoch"), attempt.get("nonce"))):
+        return None  # a worker's own exit record names its attempt; another attempt's is not this one's
     bound = result.get("bound")
     if bound == "start-time":
         # Same machine, same clock: only a run started at or after this

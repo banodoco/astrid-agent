@@ -1991,8 +1991,9 @@ def release1_manager_prerequisite(args: argparse.Namespace, evidence: Path) -> d
     if sys.platform == "linux":
         version = _manager_probe(["systemctl", "--user", "--version"], label="systemd --user")
         matched = re.search(r"\bsystemd\s+(\d+)\b", version)
-        if matched is None or int(matched.group(1)) < 254:
-            raise RuntimeError("Required native service manager systemd --user must be version 254 or newer")
+        # The Linux update worker no longer needs systemd-run --expand-environment=no (254); 249 is its floor.
+        if matched is None or int(matched.group(1)) < 249:
+            raise RuntimeError("Required native service manager systemd --user must be version 249 or newer")
         _manager_probe(["systemctl", "--user", "show-environment"], label="systemd --user session")
         manager = "systemd-user"
     elif sys.platform == "darwin":

@@ -57,9 +57,10 @@ def test_describe_is_durable_and_does_not_register(tmp_path, monkeypatch):
 
 
 def test_linux_launch_exact_transient_argv_and_log_redirection(tmp_path, monkeypatch):
+    # UR-15: no --expand-environment=no (systemd 249 rejects it); a $ in the argv is refused instead.
     record = job(tmp_path)
     record["log_path"] = str(Path(record["program_root"]) / "logs 50% 李's" / "update.log")
-    command = ["/path with spaces/$worker", "--arg", "it's 雪"]
+    command = ["/path with spaces/%h worker", "--arg", "it's 雪 %% \"quoted\""]
     descriptor = platform.describe(record, command, system="linux")
     calls = []
     monkeypatch.setattr(platform, "_run", lambda args: calls.append(args) or completed(args))
@@ -67,13 +68,24 @@ def test_linux_launch_exact_transient_argv_and_log_redirection(tmp_path, monkeyp
     platform.launch(descriptor, command, record["log_path"], system="linux")
 
     escaped_log = record["log_path"].replace("%", "%%")
-    assert calls == [["systemd-run", "--user", "--no-block", "--expand-environment=no",
+    assert calls == [["systemd-run", "--user", "--no-block",
                       "--unit=" + descriptor["name"], "--collect",
                       "--property=Type=oneshot", "--property=Restart=no",
                       "--setenv=HOME=" + record["home"],
                       "--property=StandardOutput=append:" + escaped_log,
                       "--property=StandardError=append:" + escaped_log,
                       "--", *command]]
+
+
+@pytest.mark.parametrize("part", ["/opt/$HOME/python", "/opt/${HOME}/python", "/opt/$$/job.py"])
+def test_linux_launch_refuses_a_dollar_the_manager_would_expand(tmp_path, monkeypatch, part):
+    # Without --expand-environment=no, systemd expands $VAR, ${VAR} and $$ in ExecStart (probe on 249).
+    record = job(tmp_path)
+    command = ["/opt/python", "-B", "-X", "utf8", "-I", part]
+    descriptor = platform.describe(record, command, system="linux")
+    monkeypatch.setattr(platform, "_run", lambda args: pytest.fail("a $ argv must never reach systemd-run"))
+    with pytest.raises(ValueError, match="would expand"):
+        platform.launch(descriptor, command, record["log_path"], system="linux")
 
 
 def test_linux_query_distinguishes_active_inactive_unknown_and_cleanup(tmp_path, monkeypatch):
@@ -303,6 +315,127 @@ def test_windows_powershell_is_absolute_without_stubbing_sid(tmp_path, monkeypat
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert platform._windows_sid() == "S-1-5-21-12345"
     assert calls[0][0] == expected and Path(calls[0][0]).is_absolute()
+
+
+def _linux_worker_fixture(tmp_path, run_job_body, *, odd=" $HOME ${HOME} $$ %h %% O'Brien \"雪\""):
+    operation = "abcdef0123456789abcdef0123456789"
+    program_root = tmp_path / "Astrid program"
+    private = program_root / "inputs"
+    private.mkdir(parents=True)
+    runtime_platform.private_directory(private)
+    manifest, bootstrap = private / "manifest", private / "bootstrap"
+    manifest.write_text("manifest", encoding="utf-8")
+    bootstrap.write_text("bootstrap", encoding="utf-8")
+    runtime_platform.owner_only(manifest)
+    runtime_platform.owner_only(bootstrap)
+    # User data with $, %, spaces and quotes lives only inside the job file.
+    source = tmp_path / f"source{odd}"
+    package = source / "astrid" / "installer"
+    package.mkdir(parents=True)
+    (source / "astrid" / "__init__.py").write_text("", encoding="utf-8")
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "update_job.py").write_text(
+        "import os, sys\n"
+        "def run_job(root, operation, epoch, nonce):\n" + run_job_body, encoding="utf-8")
+    old_root = tmp_path / "old version"
+    old_root.mkdir()
+    profile = old_root / "profile.json"
+    write_json(profile, {"runtime_checkout": str(source)})
+    log = program_root / f"logs{odd}" / "update.log"
+    log.parent.mkdir(parents=True)
+    runtime_platform.private_directory(log.parent)
+    job = {
+        "operation_id": operation, "job_name": "astrid-update-" + operation,
+        "program_root": str(program_root), "log_path": str(log),
+        "home": str(tmp_path / "install-home"),
+        "metadata": {
+            "manifest_path": str(manifest), "bootstrap_path": str(bootstrap),
+            "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            "bootstrap_sha256": hashlib.sha256(bootstrap.read_bytes()).hexdigest(),
+        },
+        "attempt": {"epoch": 2, "nonce": "b" * 32, "phase": "reserved",
+                    "submit": "not-issued", "wrapper_sha256": None,
+                    "descriptor_sha256": None, "claim": None, "retirement": None},
+    }
+    old = Version(old_root, Path(sys.executable), profile, {"ASTRID_TEST_VALUE": odd}, release=7)
+    return job, old, private, log
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the systemd job file runs under a POSIX owner")
+def test_linux_worker_runs_from_owner_only_job_file_and_dollar_percent_are_inert(tmp_path, monkeypatch):
+    monkeypatch.setattr(update_job, "sys", SimpleNamespace(platform="linux"))
+    odd = " $HOME ${HOME} $$ %h %% O'Brien \"雪\""
+    job, old, private, log = _linux_worker_fixture(
+        tmp_path, "    print('ran', flush=True)\n"
+                  "    return {'root': root, 'operation': operation, 'epoch': epoch, 'nonce': nonce,\n"
+                  "            'env': os.environ.get('ASTRID_TEST_VALUE')}\n", odd=odd)
+
+    command = update_job._worker_command(old, job)
+
+    worker = private / f"worker-{job['operation_id']}-2-{'b' * 32}.py"
+    assert command == [sys.executable, "-B", "-X", "utf8", "-I", str(worker)]
+    assert command == update_job._expected_worker_command(old, job)
+    assert "-c" not in command and not any("$" in part for part in command)
+    assert worker.stat().st_mode & 0o777 == 0o600 and private.stat().st_mode & 0o777 == 0o700
+    text = worker.read_text(encoding="utf-8")
+    assert repr(odd) in text and repr(str(log)) in text  # all user data is inside the file
+
+    # The adapter's systemd-run argv carries no user data and no expand flag.
+    calls = []
+    monkeypatch.setattr(platform, "_run", lambda args: calls.append(args) or completed(args))
+    descriptor = platform.describe(job, command, system="linux")
+    platform.launch(descriptor, command, str(log), system="linux")
+    assert "--expand-environment=no" not in calls[-1]
+    assert calls[-1][calls[-1].index("--") + 1:] == command
+
+    # Run the job file as systemd would (literal argv, no shell): data comes back byte-exact.
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "install-home")}
+    ran = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+    assert ran.returncode == 0, ran.stderr
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "ran"
+    assert json.loads(lines[-1]) == {"root": job["program_root"], "operation": job["operation_id"],
+                                     "epoch": 2, "nonce": "b" * 32, "env": odd}
+    record_path = platform.worker_exit_record_path(log, job["operation_id"])
+    assert record_path.stat().st_mode & 0o777 == 0o600
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert {key: record[key] for key in ("format", "operation_id", "epoch", "nonce", "exit_code")} == {
+        "format": "astrid-update-worker-exit/v1", "operation_id": job["operation_id"],
+        "epoch": 2, "nonce": "b" * 32, "exit_code": 0}
+    assert type(record["started_at"]) is int
+
+    # The binding digest covers the file's exact text.
+    assert update_job._worker_binding_digest(old, job) == update_job._worker_command_digest(
+        [*command, text.removesuffix("\n")])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the systemd job file runs under a POSIX owner")
+def test_linux_worker_exit_record_reports_a_failed_worker_for_its_attempt(tmp_path, monkeypatch):
+    monkeypatch.setattr(update_job, "sys", SimpleNamespace(platform="linux"))
+    job, old, _, log = _linux_worker_fixture(tmp_path, "    raise RuntimeError('worker broke')\n")
+    command = update_job._worker_command(old, job)
+    ran = subprocess.run(command, env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=60)
+    assert ran.returncode == 1
+    assert "worker broke" in log.read_text(encoding="utf-8")
+    descriptor = platform.describe(job, command, system="linux")
+    monkeypatch.setattr(platform, "_run", lambda args: completed(args, 4, ""))  # unloaded, as on 249
+    result = platform.finished_result(descriptor)
+    assert (result["exit_code"], result["epoch"], result["nonce"]) == (1, 2, "b" * 32)
+    acknowledged = {**job, "platform": descriptor,
+                    "attempt": {**job["attempt"], "submitted_at": result["started_at"]}}
+    assert update_job._dead_worker_exit(acknowledged, platform) is None  # descriptor digest unbound
+    acknowledged["attempt"]["descriptor_sha256"] = update_job._attempt_digest(descriptor)
+    assert update_job._dead_worker_exit(acknowledged, platform) == 1
+    other = {**acknowledged, "attempt": {**acknowledged["attempt"], "epoch": 3}}
+    assert update_job._dead_worker_exit(other, platform) is None  # another attempt's record
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the systemd job file runs under a POSIX owner")
+def test_linux_worker_refuses_a_dollar_in_its_own_paths(tmp_path, monkeypatch):
+    monkeypatch.setattr(update_job, "sys", SimpleNamespace(platform="linux"))
+    job, old, _, _ = _linux_worker_fixture(tmp_path / "with $HOME", "    return {}\n")
+    with pytest.raises(ValueError, match="would expand"):
+        update_job._worker_command(old, job)
 
 
 def test_windows_worker_command_runs_private_utf8_script_with_complex_values(tmp_path, monkeypatch):
@@ -606,7 +739,76 @@ def test_linux_finished_result_mirrors_unit_state(tmp_path, monkeypatch, stdout,
     descriptor = platform.describe(job(tmp_path), ["worker"], system="linux")
     result = platform.finished_result(descriptor)
     assert (None if result is None else (result["exit_code"], result["started_at"])) == expected
-    assert calls[-1][:5] == ["systemctl", "--user", "show", descriptor["name"], "--timestamp=unix"]
+    # UR-15: --timestamp=unix needs systemd 251; utc exists on 249.
+    assert calls[-1][:5] == ["systemctl", "--user", "show", descriptor["name"], "--timestamp=utc"]
+
+
+def _systemd_249(responses):
+    """A systemctl that parses arguments the way 249 does: no --timestamp=unix, no --expand-environment."""
+    calls = []
+
+    def run(args):
+        calls.append(args)
+        if "--timestamp=unix" in args:
+            return completed(args, 1, "", "Invalid value: unix")
+        if any(part.startswith("--expand-environment") for part in args):
+            return completed(args, 1, "", "systemd-run: unrecognized option '--expand-environment=no'")
+        return responses.pop(0)
+    return run, calls
+
+
+def test_linux_finished_result_reads_systemd_249_utc_timestamps(tmp_path, monkeypatch):
+    descriptor = platform.describe(job(tmp_path), ["worker"], system="linux")
+    shown = ("ActiveState=failed\nResult=exit-code\nExecMainStatus=3\n"
+             "ExecMainStartTimestamp=Sun 2026-12-13 12:14:39 UTC\n")
+    run, calls = _systemd_249([completed([], stdout=shown)])
+    monkeypatch.setattr(platform, "_run", run)
+    result = platform.finished_result(descriptor)
+    assert result["exit_code"] == 3 and result["started_at"] == 1797164079
+    assert all("--timestamp=unix" not in call for call in calls)
+
+
+def _write_exit_record(descriptor, **overrides):
+    path = platform.worker_exit_record_path(descriptor["log_path"], descriptor["operation_id"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"format": "astrid-update-worker-exit/v1", "operation_id": descriptor["operation_id"],
+              "epoch": 2, "nonce": "c" * 32, "exit_code": 3, "started_at": 1797164079, **overrides}
+    path.write_text(json.dumps(record), encoding="utf-8")
+    runtime_platform.owner_only(path)
+    return path
+
+
+@pytest.mark.parametrize("shown,returncode", [
+    # What 249 reports once a finished transient unit is unloaded (probe run 49108220274).
+    ("ActiveState=inactive\nResult=success\nExecMainStatus=0\nExecMainStartTimestamp=\n", 0),
+    ("", 4),
+], ids=["unloaded-defaults", "not-found"])
+def test_linux_finished_result_on_249_uses_the_workers_own_exit_record(tmp_path, monkeypatch, shown, returncode):
+    descriptor = platform.describe(job(tmp_path), ["worker"], system="linux")
+    run, _ = _systemd_249([completed([], returncode, shown)])
+    monkeypatch.setattr(platform, "_run", run)
+    assert platform.finished_result(descriptor) is None  # no record: no evidence, and no query error
+
+    _write_exit_record(descriptor)
+    run, _ = _systemd_249([completed([], returncode, shown)])
+    monkeypatch.setattr(platform, "_run", run)
+    assert platform.finished_result(descriptor) == {
+        "exit_code": 3, "evidence": "worker exit record", "started_at": 1797164079,
+        "bound": "start-time", "epoch": 2, "nonce": "c" * 32}
+
+
+def test_linux_exit_record_is_ignored_while_active_or_when_not_owner_only_or_foreign(tmp_path, monkeypatch):
+    descriptor = platform.describe(job(tmp_path), ["worker"], system="linux")
+    path = _write_exit_record(descriptor)
+    monkeypatch.setattr(platform, "_run", lambda args: completed(args, stdout="ActiveState=active\n"))
+    assert platform.finished_result(descriptor) is None
+    monkeypatch.setattr(platform, "_run", lambda args: completed(args, 4, ""))
+    if sys.platform != "win32":
+        path.chmod(0o644)
+        assert platform.finished_result(descriptor) is None
+    path.unlink()
+    _write_exit_record(descriptor, operation_id="f" * 32)
+    assert platform.finished_result(descriptor) is None
 
 
 def _launchd_capture(name):

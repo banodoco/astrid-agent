@@ -282,7 +282,12 @@ def launch(descriptor: dict, command: list[str], log_path: str | os.PathLike,
     if actual == "linux":
         if descriptor.get("user") != str(os.getuid()):
             raise ValueError("The systemd update job belongs to another user.")
-        args = ["systemd-run", "--user", "--no-block", "--expand-environment=no",
+        # No --expand-environment=no: systemd before 254 rejects it, and without it the manager expands
+        # $VAR, ${VAR} and $$ in ExecStart. The worker argv is only the interpreter and its owner-only job
+        # file; all data lives inside that file, which is never expanded. Refuse a $ that would be.
+        if any("$" in part for part in command):
+            raise ValueError("The systemd update job argv contains '$', which the service manager would expand.")
+        args = ["systemd-run", "--user", "--no-block",
                 f"--unit={name}", "--collect", "--property=Type=oneshot",
                 "--property=Restart=no",
                 f"--setenv=HOME={descriptor['home']}",
@@ -396,17 +401,66 @@ def parse_scheduled_task_result(observed: object) -> dict | None:
             "started_at": started, "bound": "start-time"}
 
 
+_SYSTEMD_UTC_TIMESTAMP = re.compile(r"^\S+ ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}) UTC$")
+
+
+def _systemd_timestamp(value: str) -> int | None:
+    """Unix seconds from ``--timestamp=utc`` ("Day YYYY-MM-DD HH:MM:SS UTC", systemd 249+) or ``@seconds``."""
+    if value.startswith("@") and value[1:].isdecimal():
+        return int(value[1:])
+    match = _SYSTEMD_UTC_TIMESTAMP.fullmatch(value)
+    if match is None:
+        return None
+    import calendar
+    import time
+    try:
+        return calendar.timegm(time.strptime(match.group(1), "%Y-%m-%d %H:%M:%S"))
+    except (ValueError, OverflowError):
+        return None
+
+
 def parse_systemd_result(text: str) -> dict | None:
-    """Read ``systemctl show --timestamp=unix`` unit state; None without a finished run."""
+    """Read ``systemctl show --timestamp=utc`` unit state; None without a finished run."""
     fields = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
     state, outcome = fields.get("ActiveState", ""), fields.get("Result", "")
-    status, started = fields.get("ExecMainStatus", ""), fields.get("ExecMainStartTimestamp", "")
-    if not status.isdecimal() or not started.startswith("@") or not started[1:].isdecimal():
+    status = fields.get("ExecMainStatus", "")
+    started = _systemd_timestamp(fields.get("ExecMainStartTimestamp", ""))
+    if not status.isdecimal() or started is None:
         return None
     if state == "failed" or (state == "inactive" and outcome == "success"):
         return {"exit_code": int(status), "evidence": f"systemd ActiveState={state} Result={outcome}",
-                "started_at": int(started[1:]), "bound": "start-time"}
+                "started_at": started, "bound": "start-time"}
     return None
+
+
+WORKER_EXIT_FORMAT = "astrid-update-worker-exit/v1"
+MAX_WORKER_EXIT_BYTES = 4096
+
+
+def worker_exit_record_path(log_path: str | os.PathLike, operation_id: str) -> Path:
+    """The Linux worker's own exit record, beside its job log in the private log directory."""
+    return Path(log_path).parent / f"astrid-update-{operation_id}.exit.json"
+
+
+def read_worker_exit_record(descriptor: dict) -> dict | None:
+    """The worker's owner-only exit record as a finished result; None when absent or not provably its own."""
+    path = worker_exit_record_path(descriptor["log_path"], descriptor["operation_id"])
+    from runtime_protocol import platform as runtime_platform
+    try:
+        if (path.is_symlink() or not path.is_file() or not runtime_platform.is_owner_only(path)
+                or path.stat().st_size > MAX_WORKER_EXIT_BYTES):
+            return None
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(record, dict) or record.get("format") != WORKER_EXIT_FORMAT
+            or record.get("operation_id") != descriptor["operation_id"]
+            or type(record.get("exit_code")) is not int or type(record.get("started_at")) is not int
+            or type(record.get("epoch")) is not int or not isinstance(record.get("nonce"), str)):
+        return None
+    return {"exit_code": record["exit_code"], "evidence": "worker exit record",
+            "started_at": record["started_at"], "bound": "start-time",
+            "epoch": record["epoch"], "nonce": record["nonce"]}
 
 
 def parse_launchd_result(text: str) -> dict | None:
@@ -440,13 +494,17 @@ def finished_result(descriptor: dict, system: str | None = None) -> dict | None:
     """
     actual, name = _validate(descriptor, system)
     if actual == "linux":
-        result = _run(["systemctl", "--user", "show", name, "--timestamp=unix",
+        # --timestamp=utc exists on systemd 249 (unix needs 251). A finished transient unit is unloaded at
+        # once on 249, after which show reports defaults, so the worker's own exit record is the evidence.
+        result = _run(["systemctl", "--user", "show", name, "--timestamp=utc",
                        "--property=ActiveState,Result,ExecMainStatus,ExecMainStartTimestamp"])
-        if result.returncode:
-            if result.returncode == 4:
-                return None
+        if result.returncode and result.returncode != 4:
             raise _failure("query", result)
-        return parse_systemd_result(result.stdout)
+        fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        if not result.returncode and fields.get("ActiveState") not in {"inactive", "failed"}:
+            return None
+        finished = None if result.returncode else parse_systemd_result(result.stdout)
+        return finished or read_worker_exit_record(descriptor)
     if actual == "darwin":
         # Absent or foreign loaded command: no evidence (is_registered raises on a mismatch).
         if is_registered(descriptor, descriptor.get("command"), system=actual) is not True:
