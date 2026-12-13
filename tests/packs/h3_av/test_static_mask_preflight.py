@@ -156,7 +156,10 @@ def test_generated_static_mask_staging_and_live_preflight(tmp_path, monkeypatch,
             assert len(queue_records) == 1
             mask_upload = next(row for row in uploads if row[0] == staged_name)
             assert mask_upload[1:3] == ("astrid/task-1", mask_bytes)
-            assert len(uploads) == len(staged.manifest["assets"])
+            # f9276d16c: only workflow-input bindings are runtime bindings.
+            assert len(uploads) == len([row for row in staged.manifest["assets"] if row["binding"] in bundle.workflow.inputs])
+            assert "permission_mask_0" not in {row[0] for row in uploads}
+            assert [row[0] for row in uploads].count(staged_name) == 1
             assert calls.index(("GET", "/object_info")) < calls.index(("POST", "/upload/image"))
         else:
             assert not uploads and not queue_records
