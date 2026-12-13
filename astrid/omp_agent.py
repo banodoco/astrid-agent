@@ -31,7 +31,7 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "timelines":
 from .core.auth import AUTH_COMMANDS, contributor_auth_system_notice, run_auth
 from .core.util.http import os_trust_ssl_context, request_error_host
 from .core.util.process import replace_process
-from .version import ASTRID_VERSION
+from .version import ASTRID_VERSION, version_line
 
 DEFAULT_AGENT = "astrid"
 ASTRID_OPENROUTER_DEFAULT_MODEL: str | None = "openrouter/deepseek/deepseek-v4.1-flash-1017"  # DeepSeek V4.1 Flash 1017 (OpenRouter, Oct 2026); applied only when no default is set
@@ -159,7 +159,7 @@ OMP binary: OMP_BIN env var, else the branded Astrid-compatible build, then PATH
 def _print_version(stream=None) -> None:
     """Print Astrid's product version without booting the OMP runtime."""
     stream = sys.stdout if stream is None else stream
-    print(f"astrid/{ASTRID_VERSION}", file=stream)
+    print(version_line(ASTRID_VERSION), file=stream)
 
 
 def _print_agent_profile_file(stream=None) -> int:
