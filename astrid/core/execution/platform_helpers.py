@@ -416,10 +416,16 @@ def _linux_leaderless_members_proven(snapshot, pgid: int, leader_birth: str, mem
 
 
 def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str) -> None:
-    from .process_group import _census_complete, _process_snapshot, linux_birth_scope, scoped_linux_identity
+    from .process_group import (_census_complete, _process_snapshot, adopt_release17_linux_birth,
+                                release17_refusal_hint, scoped_linux_identity)
 
-    if linux_birth_scope(leader_birth) is None:
-        raise OSError("legacy or unscoped process group journal cannot authorize signalling")
+    outcome, adopted = adopt_release17_linux_birth(pgid, leader_birth)
+    if outcome == "ended":
+        return  # Recorded under another boot: no member can exist now.
+    if adopted is None:
+        raise OSError("legacy or unscoped process group journal cannot authorize signalling"
+                      + release17_refusal_hint(leader_birth, pgid))
+    leader_birth = adopted
     snapshot = _process_snapshot()
     from .process_group import _census_complete_for
     if not (_census_complete(snapshot)

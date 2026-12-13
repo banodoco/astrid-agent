@@ -26,6 +26,10 @@ from tests.sdk.test_host_bootstrap_source_identity import (
 )
 
 FAKE_PID = 4242
+# Complete Runtime Linux births; only the start-ticks value distinguishes them.
+CURRENT_BIRTH = "proc-start-ticks:1000;boot:boot-1;pidns:4026531836"
+CHILD_BIRTH = "proc-start-ticks:1001;boot:boot-1;pidns:4026531836"
+REPLACEMENT_BIRTH = "proc-start-ticks:2000;boot:boot-1;pidns:4026531836"
 MODULE_ARGS = ["-m", "astrid.core.execution.generic_host", "run", "--support-root"]
 # A leader that optionally keeps one child running, then idles.
 LEADER = ("import subprocess,sys,time;"
@@ -386,8 +390,10 @@ def test_spawn_env_excludes_job_lease(harness, monkeypatch):
 
 
 def test_pid_reused_by_unrelated_process_is_never_signalled(harness):
+    from astrid.core.execution.process_group import linux_birth_scope, process_birth_identity
     proc, child = harness.host(child="child")
-    harness.register(proc.pid, birth="not-its-start-time")
+    start, boot, pidns = linux_birth_scope(process_birth_identity(proc.pid))
+    harness.register(proc.pid, birth=f"proc-start-ticks:{int(start) + 1};boot:{boot};pidns:{pidns}")
     harness.ensure()
     assert proc.poll() is None and not _gone(child, 0.2)
     assert len(harness.launches) == 1 and harness.marker()["pid"] == FAKE_PID
@@ -430,7 +436,7 @@ def test_host_publishes_its_in_flight_task_count(tmp_path):
 
 @pytest.mark.posix_native  # POSIX-only process-group API
 def test_stop_group_signals_anchored_group_and_refuses_a_reused_leader(owned_process_groups):
-    from astrid.core.execution.process_group import process_birth_identity
+    from astrid.core.execution.process_group import linux_birth_scope, process_birth_identity
     code = ("import subprocess,sys,time;"
             "subprocess.Popen([sys.executable,'-c','import time;time.sleep(300)']);time.sleep(300)")
     proc = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
@@ -442,10 +448,9 @@ def test_stop_group_signals_anchored_group_and_refuses_a_reused_leader(owned_pro
         birth = process_birth_identity(proc.pid)
         assert birth and len(host_bootstrap._group_survivors(proc.pid)) == 2
         # Another incarnation at the same pid: same boot and namespace, later start.
-        ticks, scope = birth.split(";", 1)
-        reused = f"proc-start-ticks:{int(ticks.rsplit(':', 1)[1]) + 1};{scope}"
+        start, boot, pidns = linux_birth_scope(birth)
         with pytest.raises(host_bootstrap.PackHostBootstrapError, match="reused"):
-            host_bootstrap._stop_group(proc.pid, leader_birth=reused)
+            host_bootstrap._stop_group(proc.pid, leader_birth=f"proc-start-ticks:{int(start) + 1};boot:{boot};pidns:{pidns}")
         assert proc.poll() is None
         host_bootstrap._stop_group(proc.pid, grace=2.0, leader_birth=birth)
         proc.wait(timeout=10)
@@ -459,53 +464,55 @@ def test_stop_group_signals_anchored_group_and_refuses_a_reused_leader(owned_pro
 def test_stop_group_signals_only_the_registered_anchored_group(monkeypatch):
     calls = []
     census = {
-        4321: SimpleNamespace(pid=4321, pgid=4321, birth="birth-current"),
-        4322: SimpleNamespace(pid=4322, pgid=4321, birth="child-birth"),
+        4321: SimpleNamespace(pid=4321, pgid=4321, birth=CURRENT_BIRTH),
+        4322: SimpleNamespace(pid=4322, pgid=4321, birth=CHILD_BIRTH),
     }
     monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: census)
     monkeypatch.setattr(host_bootstrap, "_host_pid_alive", lambda _pid: True)
     monkeypatch.setattr(host_bootstrap.os, "getpid", lambda: 9999)
     monkeypatch.setattr(host_bootstrap.platform, "process_group", lambda _pid: 8765)
     def signal_group(pgid, signum, *, leader_birth):
-        assert leader_birth == "birth-current"
+        assert leader_birth == CURRENT_BIRTH
         calls.append((pgid, signum))
         census.clear()
+        census[9999] = SimpleNamespace(pid=9999, pgid=9999, birth=CURRENT_BIRTH)
     monkeypatch.setattr(host_bootstrap, "signal_observed_group", signal_group)
 
-    assert host_bootstrap._stop_group(4321, grace=0, leader_birth="birth-current") is False
+    assert host_bootstrap._stop_group(4321, grace=0, leader_birth=CURRENT_BIRTH) is False
     assert calls == [(4321, host_bootstrap.platform.TERM)]
 
     calls.clear()
     census.update({
-        4321: SimpleNamespace(pid=4321, pgid=4321, birth="replacement-birth"),
-        4322: SimpleNamespace(pid=4322, pgid=4321, birth="child-birth"),
+        4321: SimpleNamespace(pid=4321, pgid=4321, birth=REPLACEMENT_BIRTH),
+        4322: SimpleNamespace(pid=4322, pgid=4321, birth=CHILD_BIRTH),
     })
     with pytest.raises(host_bootstrap.PackHostBootstrapError, match="reused"):
-        host_bootstrap._stop_group(4321, grace=0, leader_birth="birth-current")
+        host_bootstrap._stop_group(4321, grace=0, leader_birth=CURRENT_BIRTH)
     assert calls == []
 
     with pytest.raises(host_bootstrap.PackHostBootstrapError, match="unsafe"):
-        host_bootstrap._stop_group(8765, grace=0, leader_birth="birth-current")
+        host_bootstrap._stop_group(8765, grace=0, leader_birth=CURRENT_BIRTH)
+    monkeypatch.setattr(host_bootstrap, "sys", SimpleNamespace(platform="darwin"))
     with pytest.raises(host_bootstrap.PackHostBootstrapError, match="lacks a leader birth anchor"):
         host_bootstrap._stop_group(4321, grace=0)
     assert calls == []
 
 
 def test_stop_group_rechecks_leader_birth_before_escalation(monkeypatch):
-    leader = SimpleNamespace(pid=4321, pgid=4321, birth="registered-birth")
+    leader = SimpleNamespace(pid=4321, pgid=4321, birth=CURRENT_BIRTH)
     calls = []
     monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: {4321: leader})
     monkeypatch.setattr(host_bootstrap, "_host_pid_alive", lambda _pid: True)
     monkeypatch.setattr(host_bootstrap.os, "getpid", lambda: 9999)
     monkeypatch.setattr(host_bootstrap.platform, "process_group", lambda _pid: 8765)
     def signal_group(pgid, signum, *, leader_birth):
-        assert leader_birth == "registered-birth"
+        assert leader_birth == CURRENT_BIRTH
         calls.append((pgid, signum))
-        leader.birth = "replacement-birth"
+        leader.birth = REPLACEMENT_BIRTH
     monkeypatch.setattr(host_bootstrap, "signal_observed_group", signal_group)
 
     with pytest.raises(host_bootstrap.PackHostBootstrapError, match="reused"):
-        host_bootstrap._stop_group(4321, grace=0, leader_birth="registered-birth")
+        host_bootstrap._stop_group(4321, grace=0, leader_birth=CURRENT_BIRTH)
     assert calls == [(4321, host_bootstrap.platform.TERM)]
 
 
@@ -515,11 +522,11 @@ def test_stop_group_reports_sigkill_escalation_without_live_processes(monkeypatc
 
     def survivors(_pgid, *, leader_birth=None):
         if leader_birth is not None:
-            assert leader_birth == "birth-current"
+            assert leader_birth == CURRENT_BIRTH
         return [4321] if state["alive"] else []
 
     def signal_group(pgid, signum, *, leader_birth):
-        assert leader_birth == "birth-current"
+        assert leader_birth == CURRENT_BIRTH
         calls.append((pgid, signum))
         if signum == host_bootstrap.platform.KILL:
             state["alive"] = False
@@ -529,11 +536,172 @@ def test_stop_group_reports_sigkill_escalation_without_live_processes(monkeypatc
     monkeypatch.setattr(host_bootstrap.platform, "process_group", lambda _pid: 8765)
     monkeypatch.setattr(host_bootstrap, "signal_observed_group", signal_group)
 
-    forced = host_bootstrap._stop_group(4321, grace=0, leader_birth="birth-current")
+    forced = host_bootstrap._stop_group(4321, grace=0, leader_birth=CURRENT_BIRTH)
 
     assert forced is True
     assert calls == [(4321, host_bootstrap.platform.TERM), (4321, host_bootstrap.platform.KILL)]
 
+
+# Release 14-17 always wrote the kernel boot id: a canonical lowercase UUID.
+BOOT, EARLIER_BOOT = "7f1d03e2-fdcd-4efb-9579-050eb5f308ee", "0b7e6f60-2c1d-4f6a-9d0e-3a5b8c9d1e2f"
+
+
+def _release17_birth(pid: int, *, boot: str | None = None, tick_delta: int = 0) -> str:
+    """The ``<boot_id>:<start_ticks>`` birth Release 14-17 wrote for a live *pid*."""
+    from astrid.core.execution.process_group import linux_birth_scope, scoped_linux_identity
+    ticks, current_boot, _ = linux_birth_scope(scoped_linux_identity(pid)["birth_id"])
+    return f"{boot or current_boot}:{int(ticks) + tick_delta}"
+
+
+@pytest.mark.linux_native
+def test_release17_registration_from_an_earlier_boot_is_dropped_without_signal(harness):
+    proc, child = harness.host(child="child")
+    harness.register(proc.pid, birth=_release17_birth(proc.pid, boot=EARLIER_BOOT))
+    assert host_bootstrap._registered_host_status(harness.marker()) == "gone"
+    harness.ensure()
+    assert proc.poll() is None and not _gone(child, 0.2), "a PID from an ended boot is never signalled"
+    assert len(harness.launches) == 1 and harness.marker()["pid"] == FAKE_PID
+
+
+@pytest.mark.linux_native
+def test_release17_registration_of_a_live_owned_host_is_adopted(harness):
+    proc, _ = harness.host()
+    harness.register(proc.pid, birth=_release17_birth(proc.pid))
+    assert host_bootstrap._registered_host_status(harness.marker()) == "ours"
+
+
+@pytest.mark.linux_native
+def test_release17_registration_with_a_reused_pid_stays_diagnostic(harness):
+    proc, child = harness.host(child="child")
+    harness.register(proc.pid, birth=_release17_birth(proc.pid, tick_delta=1))
+    state = harness.marker()
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="legacy or unscoped"):
+        host_bootstrap._registered_host_status(state)
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="legacy or unscoped") as refused:
+        harness.ensure()
+    assert f"{harness.support / 'generic-host.json'} holds a Release 14-17 record of process group {proc.pid}" in str(
+        refused.value) and f"`pgrep -g {proc.pid}`" in str(refused.value)
+    assert proc.poll() is None and not _gone(child, 0.2)
+    assert harness.launches == [] and harness.marker() == state
+
+
+def _release17_world(monkeypatch, *, uid=1000):
+    """Observer in boot ``BOOT``; PID 4321 is live there with start ticks 5."""
+    observer = {"pid": os.getpid(), "uid": 1000, "process_group": 10,
+                "birth_id": f"proc-start-ticks:1;boot:{BOOT};pidns:7"}
+    leader = {"pid": 4321, "uid": uid, "process_group": 4321,
+              "birth_id": f"proc-start-ticks:5;boot:{BOOT};pidns:7"}
+    monkeypatch.setattr(host_bootstrap.sys, "platform", "linux")
+    monkeypatch.setattr(host_bootstrap.platform, "process_identity",
+                        lambda pid: dict({observer["pid"]: observer, 4321: leader}.get(pid) or {}) or None)
+    monkeypatch.setattr(host_bootstrap.platform, "process_group", lambda _pid: 8765)
+    return leader["birth_id"]
+
+
+def test_stop_group_adopts_a_release17_leader_birth_before_any_signal(monkeypatch):
+    scoped = _release17_world(monkeypatch)
+    seen, calls = [], []
+    state = {"alive": True}
+
+    def survivors(_pgid, *, leader_birth=None):
+        seen.append(leader_birth)
+        return [4321] if state["alive"] else []
+
+    def signal_group(pgid, signum, *, leader_birth):
+        calls.append((pgid, signum, leader_birth))
+        state["alive"] = False
+
+    monkeypatch.setattr(host_bootstrap, "_group_survivors", survivors)
+    monkeypatch.setattr(host_bootstrap, "signal_observed_group", signal_group)
+    assert host_bootstrap._stop_group(4321, grace=0, leader_birth=f"{BOOT}:5") is False
+    assert calls == [(4321, host_bootstrap.platform.TERM, scoped)] and set(seen) == {scoped}
+
+
+@pytest.mark.parametrize("journal,uid", [(f"{BOOT}:6", 1000), (f"{BOOT}:5", 1001), (f"{BOOT}:5:6", 1000), ("", 1000)])
+def test_stop_group_keeps_unadoptable_release17_journals_diagnostic(monkeypatch, journal, uid):
+    _release17_world(monkeypatch, uid=uid)
+    monkeypatch.setattr(host_bootstrap, "_group_survivors", lambda *_a, **_kw: pytest.fail("observed group"))
+    monkeypatch.setattr(host_bootstrap, "signal_observed_group", lambda *_a, **_kw: pytest.fail("signalled"))
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="legacy or unscoped"):
+        host_bootstrap._stop_group(4321, grace=0, leader_birth=journal or None)
+
+
+def test_release17_journal_from_an_earlier_boot_is_never_signalled(monkeypatch):
+    _release17_world(monkeypatch)
+    monkeypatch.setattr(host_bootstrap, "_group_survivors", lambda *_a, **_kw: pytest.fail("observed group"))
+    monkeypatch.setattr(host_bootstrap, "signal_observed_group", lambda *_a, **_kw: pytest.fail("signalled"))
+    monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: pytest.fail("census for an ended boot"))
+    state = {"pid": 4321, "process_birth_id": f"{EARLIER_BOOT}:5", "support_root": "/support"}
+    assert host_bootstrap._registered_host_status(state) == "gone"
+    assert host_bootstrap._stop_group(4321, grace=0, leader_birth=f"{EARLIER_BOOT}:5") is False
+    assert host_bootstrap._terminate_old_host(state) is False
+    assert host_bootstrap._terminate_old_host(state, status="gone") is False
+
+
+@pytest.mark.parametrize("journal,uid", [(f"{BOOT}:6", 1000), (f"{BOOT}:5", 1001), ("4321", 1000)])
+def test_terminate_old_host_keeps_unadoptable_release17_journals_diagnostic(monkeypatch, journal, uid):
+    _release17_world(monkeypatch, uid=uid)
+    monkeypatch.setattr(host_bootstrap, "_stop_group", lambda *_a, **_kw: pytest.fail("signalled"))
+    state = {"pid": 4321, "process_birth_id": journal, "support_root": "/support"}
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="legacy or unscoped"):
+        host_bootstrap._terminate_old_host(state, status="gone")
+
+
+def test_registered_host_status_compares_the_adopted_scoped_birth(monkeypatch, tmp_path):
+    scoped = _release17_world(monkeypatch)
+    support = str(tmp_path)
+    census = {4321: SimpleNamespace(pid=4321, ppid=1, pgid=4321, birth=scoped)}
+    compared = []
+    monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: census)
+    monkeypatch.setattr(host_bootstrap.platform, "process_birth_matches",
+                        lambda expected, actual: compared.append((expected, actual)) or expected == actual)
+    monkeypatch.setattr(host_bootstrap, "_host_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(host_bootstrap, "_ps_command",
+                        lambda _pid: f"python -m {host_bootstrap._HOST_MODULE} run --support-root {support}")
+    monkeypatch.setattr(host_bootstrap, "_host_birth_identity", lambda _pid: scoped)
+    state = {"pid": 4321, "process_birth_id": f"{BOOT}:5", "support_root": support}
+    assert host_bootstrap._registered_host_status(state) == "ours"
+    assert compared == [(scoped, scoped)]
+
+
+def test_unadoptable_release17_registration_refusal_is_actionable(monkeypatch, tmp_path):
+    _release17_world(monkeypatch)
+    marker = tmp_path / "generic-host.json"
+    state = {"pid": 4321, "process_birth_id": f"{BOOT}:6", "support_root": str(tmp_path)}
+    marker.write_text(json.dumps(state), encoding="utf-8")
+    remedy = ("reboot, or delete generic-host.json only after confirming no process of that group is alive "
+              "(check: `pgrep -g 4321` prints nothing)")
+    expected = ("legacy or unscoped host journal is diagnostic only; retirement blocked; "
+                f"{marker} holds a Release 14-17 record of process group 4321 that cannot be proved "
+                f"in this boot: {remedy}")
+    monkeypatch.setattr(host_bootstrap, "_stop_group", lambda *_a, **_kw: pytest.fail("signalled"))
+    for refuse in (lambda: host_bootstrap._registered_host_status(state),
+                   lambda: host_bootstrap._terminate_old_host(state, status="gone")):
+        with pytest.raises(host_bootstrap.PackHostBootstrapError) as refused:
+            refuse()
+        assert str(refused.value) == expected
+    monkeypatch.undo()
+    _release17_world(monkeypatch)
+    monkeypatch.setattr(host_bootstrap, "_group_survivors", lambda *_a, **_kw: pytest.fail("observed group"))
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as refused:
+        host_bootstrap._stop_group(4321, grace=0, leader_birth=f"{BOOT}:6")
+    assert str(refused.value) == ("legacy or unscoped host journal is diagnostic only; generic-host.json holds a "
+                                  "Release 14-17 record of process group 4321 that cannot be proved in this boot: "
+                                  + remedy)
+    assert json.loads(marker.read_text(encoding="utf-8")) == state  # never deleted automatically
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as refused:
+        host_bootstrap._terminate_old_host({"pid": 4321, "process_birth_id": f"{BOOT}:6"}, status="gone")
+    assert "retirement blocked; generic-host.json holds a Release 14-17 record of process group 4321" in str(
+        refused.value)
+
+
+@pytest.mark.parametrize("journal", ["garbage:5", "proc-start-ticks:5", "windows-creation:5", "4321"])
+def test_non_release17_registration_refusal_offers_no_remedy(monkeypatch, tmp_path, journal):
+    _release17_world(monkeypatch)
+    state = {"pid": 4321, "process_birth_id": journal, "support_root": str(tmp_path)}
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as refused:
+        host_bootstrap._registered_host_status(state)
+    assert str(refused.value) == "legacy or unscoped host journal is diagnostic only; retirement blocked"
 
 def test_registered_windows_host_uses_kernel_identity_without_posix_census(monkeypatch):
     monkeypatch.setattr(host_bootstrap.sys, "platform", "win32")
