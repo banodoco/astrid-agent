@@ -22,6 +22,22 @@ so cancellation racing completion is safe to issue.
 cancel and fetch on an unknown call ID raise ``UnknownCallError``;
 a transport must never fabricate a state for an ID it does not hold.
 
+A durable call ID is the only way back to a call after a restart
+(Plan 133, M4). ``status`` on that ID reattaches; a call the provider
+no longer holds, or whose result expired before it was fetched, is
+reported, never replaced by another submission. A lost response is not
+a call state: it is raised, and the caller reattaches to learn the
+real one. ``cancel`` reports ``cancelled`` only after the provider
+acknowledged the stop. A call that completed while the stop was in
+flight keeps its own terminal state, so it is never reported as
+cancelled. The provider keeps reporting a call this transport
+stopped as cancelled, however it words the report; the same report
+about a call nobody here stopped is a ``failed`` call.
+
+One transport holds one client for one attempt. A result the
+provider already delivered is kept for ``fetch``, so a call is
+downloaded once; ``close`` releases the client after use.
+
 ``ModalTransport`` at the bottom of this module is the ``CallTransport``
 over the pinned Modal SDK (Plan 133).
 """
@@ -211,6 +227,15 @@ class ResultFormatError(TransportError):
     """The worker returned something other than the agreed result document."""
 
 
+class CancelUnconfirmedError(TransportError):
+    """The provider did not acknowledge the stop; the call's state is unknown."""
+
+    def __init__(self, call_id: str, cause: BaseException):
+        super().__init__(
+            f"call {call_id} was not confirmed cancelled ({type(cause).__name__}: {cause})")
+        self.call_id = call_id
+
+
 def _sdk():
     try:
         import modal
@@ -255,6 +280,8 @@ class ModalTransport:
         self.deployment = dict(deployment)
         self._credentials = (token_id, token_secret)
         self._client = None
+        self._results: dict[str, Any] = {}  # call ID -> result the provider already delivered
+        self._stopped: set[str] = set()  # call IDs whose stop the provider acknowledged
 
     def _connect(self):
         if self._client is None:
@@ -306,33 +333,76 @@ class ModalTransport:
     def _handle(self, call_id: str):
         return _sdk().FunctionCall.from_id(call_id, client=self._connect())
 
+    def close(self) -> None:
+        """Release the client after use; a later use opens a fresh one."""
+        client, self._client = self._client, None
+        if client is not None:
+            client.close()
+
     def _outcome(self, call_id: str, timeout: float | None) -> tuple[CallStatus, Any]:
-        """Poll once (``timeout`` 0) or wait (``timeout`` seconds); map SDK errors to states."""
+        """Poll once (``timeout`` 0) or wait (``timeout`` seconds); map SDK errors to states.
+
+        Only what the provider reported about this call becomes a state. A lost
+        response or any other SDK failure is raised unchanged: the call is not
+        ``failed`` and the caller reattaches by call ID to learn its real state.
+        A worker's deadline (``FunctionTimeoutError``) is ``expired``, and so is
+        a result the provider dropped. The SDK raises a plain ``TimeoutError``
+        for a call still running; any other exception is the worker's own and
+        makes the call ``failed``. A result already delivered is not polled
+        or downloaded again.
+        """
+        if call_id in self._results:
+            return CallStatus(call_id, CallState.SUCCEEDED), self._results[call_id]
         errors = _sdk().exception
         try:
             payload = self._handle(call_id).get(timeout=timeout)
         except errors.OutputExpiredError:
             return CallStatus(call_id, CallState.EXPIRED, "expired before its result was fetched"), None
+        except errors.FunctionTimeoutError as exc:  # the worker's own deadline passed
+            return CallStatus(call_id, CallState.EXPIRED, str(exc)), None
         except (errors.TimeoutError, TimeoutError):  # the SDK raises the builtin for "still running"
             return CallStatus(call_id, CallState.RUNNING), None
         except errors.NotFoundError as exc:
             raise UnknownCallError(call_id) from exc
-        except errors.Error as exc:
+        except (errors.RemoteError, errors.InternalFailure) as exc:  # outcomes the provider reported
+            if call_id in self._stopped and "cancel" in str(exc).lower():
+                return CallStatus(call_id, CallState.CANCELLED, str(exc)), None
             return CallStatus(call_id, CallState.FAILED, str(exc)), None
+        except errors.Error:
+            raise  # a transport failure, such as a lost response: no state was reported
+        except Exception as exc:  # noqa: BLE001 - the worker's own pickled exception can be any class
+            return CallStatus(call_id, CallState.FAILED, str(exc)), None
+        self._results[call_id] = payload
         return CallStatus(call_id, CallState.SUCCEEDED), payload
 
     def status(self, call_id: str) -> CallStatus:
+        """Reattach to a durable call ID and report the provider's current state."""
         return self._outcome(call_id, 0)[0]
 
     def cancel(self, call_id: str) -> CallStatus:
-        """Cancel the call, or report its state untouched when it already ended."""
-        status, _ = self._outcome(call_id, 0)
-        if status.is_terminal:
-            return status
+        """Cancel the call, or report its state untouched when it already ended.
+
+        A call is ``cancelled`` only once the provider acknowledged the stop. A
+        lost acknowledgement raises ``CancelUnconfirmedError``. The call can
+        complete while the stop is in flight, so its state is read once more:
+        a result that arrived, or a deadline that passed, is reported as such.
+        The stop also terminates the container, so the call does not keep
+        running after it.
+        """
+        errors = _sdk().exception
         try:
-            self._handle(call_id).cancel()
-        except _sdk().exception.NotFoundError as exc:
+            status, _ = self._outcome(call_id, 0)
+            if status.is_terminal:
+                return status
+            self._handle(call_id).cancel(terminate_containers=True)
+            self._stopped.add(call_id)
+            after, _ = self._outcome(call_id, 0)
+        except errors.NotFoundError as exc:
             raise UnknownCallError(call_id) from exc
+        except errors.Error as exc:
+            raise CancelUnconfirmedError(call_id, exc) from exc
+        if after.state in (CallState.SUCCEEDED, CallState.EXPIRED):
+            return after
         return CallStatus(call_id=call_id, state=CallState.CANCELLED)
 
     def fetch(self, call_id: str, *, timeout_seconds: float | None = None) -> CallResult:

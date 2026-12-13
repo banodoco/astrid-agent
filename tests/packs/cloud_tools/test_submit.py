@@ -154,6 +154,7 @@ def stub(monkeypatch):
     stand_in = Stub()
     client = modal.client._Client("https://fake.invalid", pb.CLIENT_TYPE_CLIENT, ("id", "secret"))
     client._control_plane_stub = stand_in
+    client.close = lambda: None  # the SDK's close is synchronous; this raw client's is not
     monkeypatch.setattr(
         modal.client.Client, "from_credentials", classmethod(lambda cls, token_id, token_secret: client))
     return stand_in
