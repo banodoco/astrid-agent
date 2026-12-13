@@ -319,9 +319,10 @@ def test_missing_target_nodes_and_models_are_all_reported(authored):
     payload = raised.value.to_envelope()
     assert payload['status'] == 'blocked'
     assert {issue['details']['node'] for issue in payload['issues']} == {'Texture', 'SaveImage'}
-    assert all(issue['code'] == 'missing_dependency' for issue in payload['issues'])
+    assert all(issue['code'] == 'missing_node_pack' for issue in payload['issues'])
     assert all(issue['details']['bytes'] is None for issue in payload['issues'])
-    assert payload['fixes'][0]['scope'] == 'read_only'
+    assert payload['fixes'][0]['scope'] == 'user_env'
+    assert payload['fixes'][0]['argv'] == ['astrid', 'generate', 'align', '--apply', '--consent', 'user_env', '--entry', 'f04']
 
 
 def test_dry_run_is_the_readiness_envelope_without_source_or_config_writes(monkeypatch, tmp_path):
