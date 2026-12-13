@@ -151,10 +151,20 @@ class PackDiscoveryTest(unittest.TestCase):
         # Floor 47 = 51 - 4 executors moved to poms_packs and recorded in
         # config/astrid-beta-capabilities.json: media.clip_extract (:562-565),
         # moirae.moirae (:741-744), video_editing.cut (:1251-1254) and
-        # video_editing.hype (:1283-1285). h3_av declares no actions or
-        # local_orchestrator in astrid/packs/h3_av/pack.yaml, so there is no
-        # h3_av.transform orchestrator to assert.
+        # video_editing.hype (:1283-1285), each "Moved to poms_packs".
+        # h3_av.transform was removed from astrid/packs/h3_av/pack.yaml by
+        # 3079370d5 (9 Nov 2026), which deletes its actions.transform entry.
         self.assertGreaterEqual(len(executor_registry.list()), 47)
+        self.assertNotIn("h3_av.transform", orchestrator_registry.as_mapping())
+        self.assertNotIn("video_editing.cut", executor_registry.as_mapping())
+        self.assertNotIn("moirae.moirae", executor_registry.as_mapping())
+        self.assertNotIn("media.clip_extract", executor_registry.as_mapping())
+        self.assertEqual(
+            sorted(executor.id for executor in executor_registry.list() if "clip_extract" in executor.id),
+            [],
+        )
+        self.assertNotIn("video_editing.hype", executor_registry.as_mapping())
+        self.assertNotIn("video_editing.hype", orchestrator_registry.as_mapping())
 
     def test_canonical_content_roots_are_used_for_discovery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
