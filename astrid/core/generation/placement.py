@@ -334,7 +334,7 @@ class PaidCallApproval:
         from astrid.core.execution.machine_attempts import SQLiteMachineAttemptJournal
         from astrid.core.foundation.hash import canonical_json_digest, validate_digest
         from astrid.core.foundation.paths import REPO_ROOT
-        from astrid.sdk.storage_root import resolve_runtime_data_root
+        from astrid.sdk.storage_root import resolve_machine_attempt_directory
 
         def private_record(path, directory_fd):
             identity = SQLiteMachineAttemptJournal._check_file(path)
@@ -351,7 +351,12 @@ class PaidCallApproval:
 
         try:
             validate_digest(reference)
-            directory = resolve_runtime_data_root() / "machine-attempts"
+        except (TypeError, ValueError) as exc:
+            raise ValueError("machine requires approved paid execution from the host") from exc
+        # The journal uses the same location. A refused or moved location is a
+        # host configuration refusal: report it, never as a missing record.
+        directory = resolve_machine_attempt_directory()
+        try:
             if any(directory.resolve().is_relative_to(root.resolve()) for root in (REPO_ROOT, *excluded_roots)):
                 raise ValueError("unsafe approval directory")
             with GenericPackHost._open_attempt_directory(directory, private_root=directory) as (fd, _):

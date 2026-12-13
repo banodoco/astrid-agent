@@ -93,10 +93,16 @@ class SQLiteMachineAttemptJournal:
 
     def __init__(self, attempt: MachineAttempt, *, excluded_roots: tuple[Path, ...]):
         from astrid.core.execution.generic_host import GenericPackHost
-        from astrid.sdk.storage_root import resolve_runtime_data_root
+        from astrid.sdk.storage_root import resolve_machine_attempt_directory
 
         self._attempt = attempt
-        directory = resolve_runtime_data_root() / "machine-attempts"
+        try:
+            # One shared location for this journal and the approval reader: a
+            # checkout's own default cannot hold it, and a location that
+            # already holds attempts is never traded for an empty one.
+            directory = resolve_machine_attempt_directory()
+        except ValueError as exc:
+            raise MachineRunError(str(exc)) from exc
         if any(directory.resolve().is_relative_to(root.resolve()) for root in excluded_roots):
             raise MachineRunError("machine journal must be outside project, pack and attempt roots")
         self._directory_identity = GenericPackHost._ensure_private_attempt_directory(directory)
