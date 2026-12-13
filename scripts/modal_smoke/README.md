@@ -11,7 +11,9 @@ The default single-clip command ran on 13 Dec 2026 ([report](https://github.com/
 - **Time:** about 20 s cold start and 64 s of generation.
 - **Cost:** USD 0.14 billed in total.
 
-**Not yet run live:** the `--width`, `--height`, `--length`, `--steps` and `--seed` options and the `batch` command were added afterwards. They call the same proven `generate` function with different arguments. Other sizes and lengths have not been tried on H3.
+The `batch` command ran on 13 Dec 2026 with two prompts (a fox in snow, a man at a microphone): both clips played, 3.05 s each with audio. The two containers ran in parallel, with about 31 s of cold start and 62 to 64 s of generation each, and the whole batch took about 2 min. It cost about USD 0.08 billed for both clips.
+
+**Not yet run live:** the `--width`, `--height`, `--length` and `--steps` options. Other sizes and lengths have not been tried on H3.
 
 ## One-time setup
 
@@ -46,7 +48,7 @@ Options, with their defaults:
 | `--prompt` | a rainy-street line | Describe the picture and the sound. Dialogue in quotes is spoken. |
 | `--out` | `h3_smoke.mp4` | Output path |
 | `--width`, `--height` | 608, 352 | Only 608x352 is proven. Keep both multiples of 32. Larger sizes cost more time and memory. |
-| `--length` | 73 | Frames at 24 fps: 73 is about 3 s. Only 73 is proven. A safe guess is 8×k+1, such as 97 or 121. |
+| `--length` | 73 | Frames at 24 fps: 73 is about 3 s. Only 73 is proven. H3 uses a 17×k+5 grid and snaps other values up, so pick 90, 107 or 124 (about 5 s; H3's trained range starts near 124). |
 | `--steps` | 8 | The turbo LoRA is tuned for 8 steps. |
 | `--seed` | 1234 | Change it for a different take of the same prompt. |
 
@@ -60,7 +62,7 @@ modal run scripts/modal_smoke/h3_av_smoke.py::batch --prompts-file prompts.txt -
 
 Each line starts its own GPU container at the same time. Clip *i* uses seed `seed + i` and is written as `takes/clip_000.mp4` and so on. A failed clip prints its error and the others carry on. For several takes of one prompt, repeat the line.
 
-**Cost and time:** each clip is its own container, at roughly USD 0.10 to 0.20 for a 3 s clip including the cold start. 20 lines means 20 GPUs at once for a couple of minutes. Modal's own limits on your account still apply.
+**Cost and time:** each clip is its own container, at roughly USD 0.04 to 0.10 for a 3 s clip including the cold start (measured: about USD 0.08 for two). 20 lines means 20 GPUs at once for a couple of minutes. Modal's own limits on your account still apply.
 
 ## Nothing keeps running
 
