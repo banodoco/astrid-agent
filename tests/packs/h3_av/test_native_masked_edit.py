@@ -1689,6 +1689,56 @@ def test_source_free_generation_conforms_the_picture_bounded_aac_tail(tmp_path, 
 
 
 @pytest.mark.ffmpeg
+def test_source_free_compose_candidate_records_mux_tail_silence(tmp_path):
+    """Source-free composition records the padded mux tail in its manifest.
+
+    ``_normalize_full_replacement`` reports ``generated_mux_tail_silence``
+    in its return value, but the delivered record is the composition
+    manifest ``compose_candidate`` publishes: the source-free branch must
+    copy that span into ``composition_method``. Deleting that copy leaves
+    the return-value record intact yet loses it from the manifest, so
+    only an assertion on the manifest ``compose_candidate`` returns pins
+    it. The 124-frame fixture is the source-free tail fixture above: the
+    32 kHz AAC mux keeps 247296 of 248000 delivered samples.
+    """
+    import struct
+
+    from PIL import Image
+
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, compose_candidate
+    from astrid.packs.h3_av.shared.generation import generation_timing
+
+    delivered, kept = 124, 247296
+    total = delivered * 2000
+    raw_frames = generation_timing(Fraction(delivered, 24))["raw_frames"]
+    assert raw_frames == delivered
+    frames = [bytes((index % 251, 7, 9)) * (64 * 64) for index in range(raw_frames)]
+    audio = b"".join(struct.pack("<ff", (index % 320) / 640, -(index % 160) / 640)
+                     for index in range(round(Fraction(raw_frames * 40, 24)) * 800))
+    generated = _vhs_aac_mux(tmp_path, "generated", frames, audio)
+    generated_pcm, channels = _decode_exact_pcm(generated, generated=True)
+    assert channels == 2 and len(generated_pcm) == kept * 4 < total * 4
+
+    reference = tmp_path / "look.png"
+    Image.new("RGB", (64, 64), color=(32, 64, 128)).save(reference)
+    request = normalize_request({
+        "version": 2,
+        "duration": "31/6",
+        "prompt": "Animate <Picture 1> with synchronized sound.",
+        "output": {"size": [64, 64]},
+        "media": [{"id": "look", "asset": "look.png", "role": "reference", "modality": "image"}],
+        "settings": {},
+    })
+    preparation = prepare_request(request, asset_map={"look.png": str(reference)})
+    assert preparation["status"] == "prepared"
+
+    composition = compose_candidate(
+        preparation=preparation, generated=generated, out_dir=tmp_path / "composed")
+    assert composition["status"] == "composed"
+    assert composition["composition"]["generated_mux_tail_silence"] == [kept, total]
+
+
+@pytest.mark.ffmpeg
 def test_continuation_accepts_only_the_mux_sub_frame_cut_and_records_its_silence(tmp_path):
     """AAC-1 continuation caveat, bounded to this branch's continuation fixture.
 
@@ -1896,6 +1946,47 @@ def test_mux_tail_floor_keeps_shortfall_under_one_48k_frame_at_low_rates(tmp_pat
             with pytest.raises(CompositionError, match="generated audio does not cover its requested sample spans"):
                 _exact_audio_for_request(_exact_audio_preparation(total), source=generated, generated=generated,
                                          destination=tmp_path / f"{name}.wav", duration=total / 48000, source_offset=0)
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize("rate", [8000, 16000, 24000])
+def test_mux_tail_floor_refuses_exactly_1536_sample_shortfall_at_low_rates(tmp_path, rate):
+    """96 frames at 24 fps muxed at 8/16/24 kHz decode exactly 1536 samples short.
+
+    At each rate the picture-bounded AAC cut is 190464 of 192000 delivered
+    samples, so ``needed - cut`` is exactly the cap. The card requires
+    *strictly* under 1536, so ``_muxed_audio_tail_floor`` must return
+    ``None`` for that need and both gates must refuse the short audio:
+    the cc8 exact-audio gate (``_exact_audio_for_request``) and the
+    source-free gate (``_normalize_full_replacement``). Accepting a
+    shortfall of exactly 1536 (``>= 1537``) would let both gates pad it.
+    """
+    import struct
+
+    from astrid.packs.h3_av.shared.compose import (
+        CompositionError, _decode_exact_pcm, _exact_audio_for_request,
+        _muxed_audio_tail_floor, _normalize_full_replacement)
+
+    delivered = 96
+    total = delivered * 2000
+    cut = total - 1536
+    assert cut == 190464
+    pictures = [bytes((index % 251, 7, 9)) * (64 * 64) for index in range(delivered)]
+    ticks = round(Fraction(delivered * 40, 24))
+    assert ticks == 160
+    audio = b"".join(struct.pack("<ff", (index % 320) / 640, -(index % 160) / 640)
+                     for index in range(ticks * (rate // 40)))
+    generated = _rate_aac_mux(tmp_path, f"generated-{rate}", pictures, audio, rate=rate)
+    generated_pcm, channels = _decode_exact_pcm(generated, generated=True)
+    assert channels == 2 and len(generated_pcm) == cut * 4
+    assert _muxed_audio_tail_floor(generated, total) is None
+
+    with pytest.raises(CompositionError, match="generated audio does not cover its requested sample spans"):
+        _exact_audio_for_request(_exact_audio_preparation(total), source=generated, generated=generated,
+                                 destination=tmp_path / f"exact-{rate}.wav", duration=total / 48000, source_offset=0)
+    with pytest.raises(CompositionError, match="generated audio does not cover its requested sample spans"):
+        _normalize_full_replacement(generated_video=generated, generated_audio=None,
+                                    destination=tmp_path / f"normalized-{rate}.mkv", duration=delivered / 24)
 
 
 @pytest.mark.ffmpeg
