@@ -1,9 +1,11 @@
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from astrid.core.contracts.errors import AstridError
 from astrid.core.element.schema import load_element_definition
@@ -24,36 +26,38 @@ class HtmlCanvasEffectExecutorTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp) / "project"
             report_path = project / "runs" / "effect" / "report.json"
+            home = Path(tmp).resolve()
 
-            report = scaffold(
-                effect_id="glass-product-card",
-                label="Glass Product Card",
-                description="A test effect.",
-                project_root=project,
-                out_path=report_path,
-            )
+            with mock.patch.dict(os.environ, {"HOME": str(home)}):
+                report = scaffold(
+                    effect_id="glass-product-card",
+                    label="Glass Product Card",
+                    description="A test effect.",
+                    project_root=project,
+                    out_path=report_path,
+                )
 
-            element_root = project / "astrid" / "packs" / "local" / "rendering" / "elements" / "effects" / "glass-product-card"
-            local_pack_manifest = project / "astrid" / "packs" / "local" / "pack.yaml"
-            self.assertEqual(Path(report["element_root"]), element_root)
-            self.assertTrue(local_pack_manifest.is_file())
-            self.assertTrue((element_root / "component.tsx").is_file())
-            self.assertTrue((element_root / "element.yaml").is_file())
-            self.assertTrue(report_path.is_file())
+                element_root = home / "Astrid" / "packs" / "personal" / "rendering" / "elements" / "effects" / "glass-product-card"
+                personal_pack_manifest = home / "Astrid" / "packs" / "personal" / "pack.yaml"
+                self.assertEqual(Path(report["element_root"]), element_root)
+                self.assertTrue(personal_pack_manifest.is_file())
+                self.assertTrue((element_root / "component.tsx").is_file())
+                self.assertTrue((element_root / "element.yaml").is_file())
+                self.assertTrue(report_path.is_file())
 
-            component = (element_root / "component.tsx").read_text(encoding="utf-8")
-            self.assertIn("HtmlInCanvas", component)
-            self.assertIn("drawElementImage", component)
+                component = (element_root / "component.tsx").read_text(encoding="utf-8")
+                self.assertIn("HtmlInCanvas", component)
+                self.assertIn("drawElementImage", component)
 
-            manifest = json.loads((element_root / "element.yaml").read_text(encoding="utf-8"))
-            self.assertEqual(manifest["id"], "glass-product-card")
-            self.assertEqual(manifest["pack_id"], "local")
-            self.assertTrue(manifest["metadata"]["render_requirements"]["uses_html_in_canvas"])
-            self.assertEqual(manifest["metadata"]["render_requirements"]["final_renderer"], "rendering.render")
+                manifest = json.loads((element_root / "element.yaml").read_text(encoding="utf-8"))
+                self.assertEqual(manifest["id"], "glass-product-card")
+                self.assertEqual(manifest["pack_id"], "personal")
+                self.assertTrue(manifest["metadata"]["render_requirements"]["uses_html_in_canvas"])
+                self.assertEqual(manifest["metadata"]["render_requirements"]["final_renderer"], "rendering.render")
 
-            element = load_element_definition(element_root, kind="effects", source="pack:local", editable=True, priority=10)
-            self.assertEqual(element.id, "glass-product-card")
-            self.assertEqual(element.metadata["pack_id"], "local")
+                element = load_element_definition(element_root, kind="effects", source="pack:personal", editable=True, priority=10)
+                self.assertEqual(element.id, "glass-product-card")
+                self.assertEqual(element.metadata["pack_id"], "personal")
 
     def test_scaffold_refuses_overwrite_without_force(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

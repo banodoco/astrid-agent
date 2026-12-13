@@ -71,11 +71,7 @@ class EffectsCatalogTest(unittest.TestCase):
         transitions = gen_effect_registry.OUTPUTS["transitions"].read_text(encoding="utf-8")
 
         self.assertIn(
-            "EFFECT_IDS = ['am-burst', 'am-callout', 'am-churn', 'am-discord', 'am-droste', "
-            "'am-flap', 'am-footage', 'am-orbit', 'am-orgchart', 'am-pixel-shape', "
-            "'am-pixel-wipe', 'am-presenter', 'am-quote', 'am-seasons', 'am-snap-plate', "
-            "'am-sprite', 'am-terminal', 'am-tweet', 'am-type', 'am-ui-sketch', "
-            "'audio-reactive-colour', 'text-card'] as const",
+            "EFFECT_IDS = ['audio-reactive-colour', 'text-card'] as const",
             effects,
         )
         self.assertIn(
@@ -132,11 +128,18 @@ class EffectsCatalogTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp) / "project"
             pack = project / "astrid" / "packs" / "local"
-            element = pack / "elements" / "effects" / "hash-probe"
+            element = pack / "rendering" / "elements" / "effects" / "hash-probe"
             element.mkdir(parents=True)
             (pack / "pack.yaml").write_text(
-                "schema_version: 2\nid: local\nname: Local\nversion: 0.1.0\n"
-                "capabilities: [elements]\n",
+                "schema_version: 3\nid: local\nname: Local\nversion: 0.1.0\n"
+                'pack_api: "2.3"\n'
+                "rendering:\n"
+                "  effects/hash-probe:\n"
+                "    type: element\n"
+                "    path: rendering/elements/effects/hash-probe/element.yaml\n"
+                "    resources:\n"
+                "    - kind: implementation\n"
+                "      path: rendering/elements/effects/hash-probe/component.tsx\n",
                 encoding="utf-8",
             )
             component = element / "component.tsx"
