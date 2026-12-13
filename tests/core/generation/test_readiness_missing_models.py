@@ -8,10 +8,13 @@ from pathlib import Path
 
 import pytest
 
+from astrid.core.foundation import project_paths as paths
 from astrid.core.generation import asset_gaps, cli, defaults, entries, listing, settings
 from astrid.core.generation.backends.comfy_target import ComfyTarget, ComfyTargetClient
 from astrid.core.model_catalog.registry import ModelRegistry
+from astrid.core.pack import source_setup
 from astrid.packs.vibecomfy import local
+from scripts.gen_capability_index import _in_repo_packs_only
 from tests.core.generation.backends.test_comfy_model_resolution import target_info
 
 ENTRY = "qwen-image-2.1-turbo"
@@ -80,7 +83,7 @@ def server(monkeypatch, tmp_path, generation_settings_store):
 
 
 @pytest.fixture(scope="module")
-def catalog_snapshot():
+def catalog_snapshot(tmp_path_factory):
     """The unchanging pack and catalog state, discovered once for the module.
 
     Readiness verdicts are not frozen: ``generation_rows`` still runs live
@@ -88,33 +91,51 @@ def catalog_snapshot():
     """
     from astrid.core.extensions.registry import ExtensionRegistry
 
-    registry = ModelRegistry.load_default()
-    captured = {}
-    real = {name: getattr(entries, name) for name in ("user_entries", "ready_entries", "action_entries")}
+    base = tmp_path_factory.mktemp("catalog")
+    home = base / "home"
+    astrid_home = base / "astrid-home"
+    xdg_state_home = base / "xdg-state"
+    xdg_data_home = base / "xdg-data"
+    projects_root = base / "projects"
+    workspace_config_dir = base / "workspace-config"
+    for root in (astrid_home, home, xdg_state_home, xdg_data_home, projects_root, workspace_config_dir):
+        root.mkdir(parents=True, exist_ok=True)
+    with pytest.MonkeyPatch.context() as m, _in_repo_packs_only():
+        m.setenv("HOME", str(home))
+        m.setenv("ASTRID_HOME", str(astrid_home))
+        m.setenv("XDG_STATE_HOME", str(xdg_state_home))
+        m.setenv("XDG_DATA_HOME", str(xdg_data_home))
+        m.setenv("ASTRID_WORKSPACE_CONFIG_DIR", str(workspace_config_dir))
+        m.setenv(paths.PROJECTS_ROOT_ENV, str(projects_root))
+        for name in (
+            source_setup.SOURCE_DECLARATIONS_ENV,
+            source_setup.SOURCE_STATE_ENV,
+            source_setup.SOURCE_DATA_ENV,
+        ):
+            m.delenv(name, raising=False)
+        m.setattr(Path, "home", lambda: home)
 
-    def capturing(name):
-        def wrapper(*args, **kwargs):
-            captured[name] = real[name](*args, **kwargs)
-            return captured[name]
-        return wrapper
+        registry = ModelRegistry.load_default()
+        captured = {}
+        real = {name: getattr(entries, name) for name in ("user_entries", "ready_entries", "action_entries")}
 
-    real_load_default = ModelRegistry.load_default
-    for name in real:
-        setattr(entries, name, capturing(name))
-    ModelRegistry.load_default = classmethod(lambda cls, **_kwargs: registry)
-    try:
+        def capturing(name):
+            def wrapper(*args, **kwargs):
+                captured[name] = real[name](*args, **kwargs)
+                return captured[name]
+            return wrapper
+
+        for name in real:
+            m.setattr(entries, name, capturing(name))
+        m.setattr(ModelRegistry, "load_default", classmethod(lambda cls, **_kwargs: registry))
         rows = listing.catalog_rows()
         for name, value in captured.items():
-            setattr(entries, name, lambda *args, _value=value, **kwargs: _value)
+            m.setattr(entries, name, lambda *args, _value=value, **kwargs: _value)
         extension_registry = ExtensionRegistry().load()
         candidates = defaults.pack_candidates(extension_registry)
         known = defaults.known_entries(extension_registry, candidates=candidates)
-    finally:
-        for name, fn in real.items():
-            setattr(entries, name, fn)
-        ModelRegistry.load_default = real_load_default
-    return (registry, rows, captured["user_entries"], captured["ready_entries"],
-            captured["action_entries"], candidates, known)
+        return (registry, rows, captured["user_entries"], captured["ready_entries"],
+                captured["action_entries"], candidates, known)
 
 
 @pytest.fixture(autouse=True)
