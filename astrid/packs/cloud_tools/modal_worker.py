@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import dataclasses
 import hashlib
+import shutil
 import json
 import os
 import stat
@@ -197,6 +198,7 @@ def ship_job(job: Any, staging: Path | None = None) -> bytes:
     body = job.worker_document()
     admission = body.get("admission")
     files = {name: Path(str(value)) for name, value in job.inputs.items() if name in job.files}
+    own_staging = staging is None
     staging = Path(staging or Path(job.scratch) / "machine")
     staging.mkdir(parents=True, exist_ok=True)
     shipped: dict[str, Path] = {}
@@ -225,7 +227,12 @@ def ship_job(job: Any, staging: Path | None = None) -> bytes:
     body["generation_settings"] = {"models": {"trust_unchanged": model_trust_unchanged()}}
     selection, _ = build_selection(job.entry, staging)
     admit(selection, f"{JOB_ROOT}/{SELECTION_NAME}")
-    return pack_payload(body, shipped)
+    try:
+        return pack_payload(body, shipped)
+    finally:
+        # The payload is in memory; the host's own staging directory leaves nothing behind in the job scratch.
+        if own_staging:
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def pack_payload(job: Mapping[str, Any], files: Mapping[str, Path] | None = None, *,
