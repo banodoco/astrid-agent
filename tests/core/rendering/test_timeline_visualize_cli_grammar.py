@@ -66,6 +66,24 @@ def test_retired_paired_filmstrip_flags_are_not_public_cli_routes(parser, flag):
         parser.parse_args(["visualize", "main", "--project", "demo", flag, "value"])
 
 
+def test_visualize_help_groups_flags_around_outcomes_with_examples_first(parser):
+    visualize = parser._subparsers._group_actions[0].choices["visualize"]
+    groups = [g for g in visualize._action_groups if g.title not in ("positional arguments", "options")]
+    # not one flat block of forty-plus flags: outcomes carry their own groups
+    assert len(groups) >= 3
+    assert all(len(g._group_actions) <= 15 for g in visualize._action_groups)
+    help_text = " ".join(visualize.format_help().split())
+    examples = help_text.split("positional arguments:")[0]
+    # the common invocations are shown first: clean frame, review page, render-free plan, compare
+    assert "--at" in examples and "--out" in examples and "frames/" in examples
+    assert "--range" in examples or "--shot" in examples
+    assert "--plan" in examples
+    assert "--preset compare" in examples and "--from" in examples
+    # --hide alone does not promise a clean frame: its help points at the exported raw frame
+    hide = visualize._option_string_actions["--hide"]
+    assert "frames/" in hide.help
+
+
 def test_visualize_default_view_follows_the_window(parser):
     from astrid.packs.timeline.cli import _resolve_view
 
