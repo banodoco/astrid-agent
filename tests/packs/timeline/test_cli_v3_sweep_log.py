@@ -14,14 +14,38 @@ from astrid.sdk.contracts import DomainResult
 from astrid.sdk.timeline_checkout import Checkout
 
 
-def test_timeline_cli_binds_check_log_and_sweep_to_the_shared_client() -> None:
+def test_timeline_cli_binds_check_log_and_sweep_to_the_shared_client(monkeypatch) -> None:
+    from astrid.core.cli import domain_timelines
+
     client = object()
     parser = timeline_cli.build_parser(client)
+
+    def wrapped_dispatch(parsed, provided, real_helper, result):
+        assert domain_timelines._lookup(provided) is real_helper
+        assert domain_timelines._lookup("_as_timeline_verb") is timeline_cli._as_timeline_verb
+        calls = []
+
+        def stub_helper(p):
+            calls.append(("helper", p))
+            return result
+
+        def stub_wrapper(inner):
+            calls.append(("wrap", inner))
+            return lambda p: inner(p)
+
+        monkeypatch.setitem(domain_timelines._HANDLERS, provided, stub_helper)
+        monkeypatch.setitem(domain_timelines._HANDLERS, "_as_timeline_verb", stub_wrapper)
+        assert parsed.handler(parsed) == result
+        monkeypatch.setitem(domain_timelines._HANDLERS, provided, real_helper)
+        monkeypatch.setitem(domain_timelines._HANDLERS, "_as_timeline_verb", timeline_cli._as_timeline_verb)
+        assert [kind for kind, _value in calls] == ["wrap", "helper"]
+        assert calls[0][1].__name__ == provided
+        assert calls[1] == ("helper", parsed)
 
     edit = parser.parse_args(["edit", "--project", "project-1", "main", "--sweep"])
     assert edit.client is client
     assert edit.sweep is True
-    assert edit.handler.__name__ == "_cmd_edit"
+    wrapped_dispatch(edit, "_cmd_edit", timeline_cli._cmd_edit, "edited")
 
     no_sweep = parser.parse_args(["edit", "--project", "project-1", "main", "--no-sweep"])
     assert no_sweep.client is client
@@ -30,13 +54,23 @@ def test_timeline_cli_binds_check_log_and_sweep_to_the_shared_client() -> None:
     check = parser.parse_args(["check", "main", "--project", "project-1", "--sweep"])
     assert check.client is client
     assert check.sweep is True
-    assert check.handler.__name__ == "_cmd_check"
+    wrapped_dispatch(check, "_cmd_check", timeline_cli._cmd_check, "checked")
 
     log = parser.parse_args(["log", "main", "--project", "project-1", "--verify", "--json"])
     assert log.client is client
     assert log.verify is True
     assert log.json is True
-    assert log.handler is cli_log.run_log
+    assert log.handler.__name__ == "_log_run_log"
+    assert domain_timelines._lookup("_log_run_log") is cli_log.run_log
+    log_calls = []
+
+    def stub_log(*args, **kwargs):
+        log_calls.append((args, kwargs))
+        return "logged"
+
+    monkeypatch.setitem(domain_timelines._HANDLERS, "_log_run_log", stub_log)
+    assert log.handler("sentinel") == "logged"
+    assert log_calls == [(("sentinel",), {})]
 
 
 def test_log_verify_broken_hash_chain_json_is_failure(tmp_path, monkeypatch, capsys) -> None:

@@ -97,8 +97,29 @@ def local(tmp_path):
     ["edit", "tl1", "--project", "P", "--clip", "ROCKET", "--near", "viral", "--at-word", "viral"],
     ["edit", "--file", "x.json", "--cut", "3", "--nudge-frames", "-2", "--set", "x=5", "--set", 'y="a"'],
 ])
-def test_edit_parses_to_its_handler(argv):
-    assert _parse(*argv).handler.__wrapped__ is cli._cmd_edit
+def test_edit_parses_to_its_handler(argv, monkeypatch):
+    from astrid.core.cli import domain_timelines
+
+    parsed = _parse(*argv)
+    assert domain_timelines._lookup("_cmd_edit") is cli._cmd_edit
+    assert domain_timelines._lookup("_as_timeline_verb") is cli._as_timeline_verb
+    calls = []
+
+    def stub_edit(p):
+        calls.append(("edit", p))
+        return "edited"
+
+    def stub_wrapper(inner):
+        calls.append(("wrap", inner))
+        return lambda p: inner(p)
+
+    monkeypatch.setitem(domain_timelines._HANDLERS, "_cmd_edit", stub_edit)
+    monkeypatch.setitem(domain_timelines._HANDLERS, "_as_timeline_verb", stub_wrapper)
+    sentinel = object()
+    assert parsed.handler(sentinel) == "edited"
+    assert [kind for kind, _value in calls] == ["wrap", "edit"]
+    assert calls[0][1].__name__ == "_cmd_edit"
+    assert calls[1] == ("edit", sentinel)
 
 
 def test_edit_parses_operations_and_values():
