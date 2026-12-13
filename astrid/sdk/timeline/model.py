@@ -297,9 +297,11 @@ class Clip(_Suggest):
 
         ``id`` is the stable identity of the right half; the original clip ID
         stays on the left. This uses the native split command, which requires
-        registry-backed media, an interior cut, and an explicit source window
-        for moving media. It refuses timing dependencies or animation and any
-        parent transitions. The command also refuses ID collisions atomically.
+        registry-backed media (or a world clip with an explicit source window
+        bounded by its scene's manifest duration), an interior cut, and an
+        explicit source window for moving media. It refuses timing dependencies
+        or animation and any parent transitions. The command also refuses ID
+        collisions atomically.
         """
         if self.shot_id not in (PARENT_SHOT, "parent"):
             raise TimelineEditError("split is available for attached parent media clips")
