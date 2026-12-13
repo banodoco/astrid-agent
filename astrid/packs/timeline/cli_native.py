@@ -185,6 +185,7 @@ def _preview_detached_document(checkout, bundle, base, parsed, *, dry_run: bool)
                           "label": parsed.message, "commands": [], "steps": [],
                           "merge_mode": "atomic"}, "receipt": None}
     working = Timeline(session, authenticated_capture, base)
+    working._commit_via = "cli"
     working.bundle = candidate
     working._refresh()
     return working.commit(

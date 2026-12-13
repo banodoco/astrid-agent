@@ -52,9 +52,21 @@ def _retry_outbox_locks(outbox, target_path):
             stack.enter_context(boxes[path].locked())
         yield
 
+def _cli_ref(timeline_id, project_id):
+    """Render `ref --project project` for a CLI next-step command."""
+    return f"{timeline_id or '<timeline>'} --project {project_id or '<project>'}"
+
+
+def _cli_pending_ref(timeline_id, pending_id, project_id):
+    """Render `ref pending_id --project project` for a CLI next-step command."""
+    return (f"{timeline_id or '<timeline>'} {pending_id} "
+            f"--project {project_id or '<project>'}")
+
+
 class _CommitFailure(TimelineEditError):
     def __init__(self, failure, *, attempts=None, label=None, fixed_list=False,
-                 timeline_id=None, project_id=None, pending_id=None, clash=None, retry_clash=False):
+                 timeline_id=None, project_id=None, pending_id=None, clash=None, retry_clash=False,
+                 via="python"):
         self.failure = copy.deepcopy(failure)
         self.code = failure.get("code")
         self.details = copy.deepcopy(failure.get("details") or {})
@@ -62,12 +74,15 @@ class _CommitFailure(TimelineEditError):
         self.clash = copy.deepcopy(clash)
         from ._commit_wording import present_failure
 
-        self.presentation = present_failure(self.failure)
+        cli = via == "cli"
+        self.presentation = present_failure(self.failure, via=via)
         if attempts is not None:
             self.presentation.update(
                 headline=f'The timeline kept changing; "{label or "Timeline edit"}" was not committed',
                 detail=f'Your function ran {attempts} times, re-reading the timeline each time, and each attempt met a newer change.',
-                fix=(f'Run astrid timelines discard {timeline_id} --project {project_id}, '
+                fix=(f'Run `astrid timelines discard {_cli_ref(timeline_id, project_id)}`, '
+                     'then re-run the same `astrid timelines` command.' if cli else
+                     f'Run astrid timelines discard {timeline_id} --project {project_id}, '
                      'then call tl.commit(fn, ...) again.'),
             )
         elif fixed_list:
@@ -75,17 +90,30 @@ class _CommitFailure(TimelineEditError):
                 headline="The timeline changed since this list was made; nothing was committed",
                 detail=(self.failure.get("message") or
                         "The list was not re-run. Review the latest timeline before applying new choices."),
-                fix=(f'Run astrid timelines discard {timeline_id} --project {project_id}, '
+                fix=(f'Run `astrid timelines discard {_cli_ref(timeline_id, project_id)}`, '
+                     'preview again with `astrid timelines commit --dry-run`, then commit the reviewed commands.'
+                     if cli else
+                     f'Run astrid timelines discard {timeline_id} --project {project_id}, '
                      'preview again with dry_run=True, then commit the reviewed commands.'),
             )
         if pending_id is not None and self.failure.get("details", {}).get("status") != "conflict":
-            self.presentation["fix"] = (f'Inspect the saved edit with tl.pending_show("{pending_id}"), '
-                                        'fix the edit, then retry or drop it.')
+            if cli:
+                ref = _cli_pending_ref(timeline_id, pending_id, project_id)
+                self.presentation["fix"] = (
+                    f'Inspect the saved edit with `astrid timelines pending show {ref}`, '
+                    f'fix the edit, then retry or drop it with `astrid timelines retry {ref}` '
+                    f'or `astrid timelines pending drop {ref}`.')
+            else:
+                self.presentation["fix"] = (f'Inspect the saved edit with tl.pending_show("{pending_id}"), '
+                                            'fix the edit, then retry or drop it.')
             self.presentation.update(pending_id=pending_id, clash=copy.deepcopy(clash))
         elif pending_id is not None:
-            retry_call = (f'tl.retry("{pending_id}", your_function)'
-                          if isinstance(clash, dict) and clash.get("origin") == "function"
-                          else f'tl.retry("{pending_id}")')
+            if cli:
+                retry_call = f'`astrid timelines retry {_cli_pending_ref(timeline_id, pending_id, project_id)}`'
+            else:
+                retry_call = (f'tl.retry("{pending_id}", your_function)'
+                              if isinstance(clash, dict) and clash.get("origin") == "function"
+                              else f'tl.retry("{pending_id}")')
             self.presentation["fix"] = (
                 f'Someone else changed this timeline after your edit was made, so "{label or "Timeline edit"}" '
                 f'was not committed. Your edit is saved as {pending_id}; nothing is lost. '
@@ -95,7 +123,8 @@ class _CommitFailure(TimelineEditError):
                 self.presentation["headline"] = (
                     f'The timeline changed again before "{label or "Timeline edit"}" landed; '
                     f'nothing was committed. {pending_id} is still saved')
-                self.presentation["fix"] = f'tl.retry("{pending_id}")'
+                self.presentation["fix"] = (f'`astrid timelines retry {_cli_pending_ref(timeline_id, pending_id, project_id)}`'
+                                            if cli else f'tl.retry("{pending_id}")')
         self.headline = self.presentation["headline"]
         self.detail = self.presentation["detail"]
         self.fix = self.presentation["fix"]
@@ -124,20 +153,23 @@ class _OutboxChanged(TimelineEditError):
 class CommitOutcomeUnknown(TimelineEditError, WorkspaceClientError):
     """A sent request whose outcome cannot yet be verified."""
 
-    def __init__(self, cause, *, key=None):
+    def __init__(self, cause, *, key=None, via="python"):
         from ._commit_wording import present_failure
 
         failure = {"code": getattr(cause, "code", type(cause).__name__),
                    "message": str(cause), "details": copy.deepcopy(getattr(cause, "details", {}))}
         self.failure = failure
-        self.presentation = present_failure(failure, unknown=True)
+        self.presentation = present_failure(failure, unknown=True, via=via)
         self.headline = self.presentation["headline"]
         self.detail = self.presentation["detail"]
         self.fix = self.presentation["fix"]
         self.outcome = "unknown"
         self.cause = self.presentation["cause"]
         if key:
-            self.fix = f'Call tl.commit(key="{key}") again with no other arguments to confirm the saved request.'
+            self.fix = (f'Re-run the same `astrid timelines` command with --idempotency-key "{key}" '
+                        'to confirm the saved request; the edit is not re-run blindly.'
+                        if via == "cli" else
+                        f'Call tl.commit(key="{key}") again with no other arguments to confirm the saved request.')
             self.presentation["fix"] = self.fix
         message = f"{self.headline}. {self.fix}"
         WorkspaceClientError.__init__(self, 0, "timeline_outcome_unknown", message,
@@ -314,15 +346,16 @@ def _reserved_id_message(details):
             "choose new ids or edit the existing clips.")
 
 
-def _terminal_refusal(failure, *, timeline_id, project_id):
-    error = CommitRefused(failure, timeline_id=timeline_id, project_id=project_id)
+def _terminal_refusal(failure, *, timeline_id, project_id, via="python"):
+    error = CommitRefused(failure, timeline_id=timeline_id, project_id=project_id, via=via)
     error.detail = failure["message"]
     error.presentation["detail"] = error.detail
     error.args = (failure["message"],)
     return error
 
 
-def _save_pending_or_refuse(session, failure, body, flight, dry_run, idempotency_key, release_conflict):
+def _save_pending_or_refuse(session, failure, body, flight, dry_run, idempotency_key, release_conflict,
+                            via="python"):
     details = failure["details"]
     if _terminal_function_conflict(details, body, flight):
         if details.get("reason") == "identity_collision":
@@ -335,7 +368,7 @@ def _save_pending_or_refuse(session, failure, body, flight, dry_run, idempotency
                 for field in ("rationale", "group_id", "media_input", "media_imports"):
                     state.pop(field, None)
                 session.outbox.write(state)
-        raise _terminal_refusal(failure, timeline_id=session.timeline_id, project_id=session.project_id)
+        raise _terminal_refusal(failure, timeline_id=session.timeline_id, project_id=session.project_id, via=via)
     return release_conflict or details.get("status") != "conflict"
 
 
@@ -1111,7 +1144,7 @@ class TimelineSession:
             record = _pending_clash(self, record)
         error = CommitConflict(failure, label=label, timeline_id=self.timeline_id,
                                project_id=self.project_id, pending_id=record["id"],
-                               clash=record.get("clash") or clash(record))
+                               clash=record.get("clash") or clash(record), via=via)
         return error
 
     def submit(self, commands, *, label, steps, merge="fields", reads=None,
@@ -1279,7 +1312,7 @@ class TimelineSession:
                 raise CommitTooLarge(size=len(request_bytes(body)), limit=limit, cause=exc) from exc
             if isinstance(details, dict) and details.get("status") in {"conflict", "refused", "invalid"}:
                 failure = {"code": getattr(exc, "code", "conflict"), "message": str(getattr(exc, "message", exc)), "details": details}
-                save_pending = _save_pending_or_refuse(self, failure, body, flight, dry_run, idempotency_key, release_conflict)
+                save_pending = _save_pending_or_refuse(self, failure, body, flight, dry_run, idempotency_key, release_conflict, via=via)
                 if dry_run and save_pending:
                     # A refused preview changed nothing in the Runtime. It is
                     # reported, never saved as a pending record to clear later.
@@ -1292,7 +1325,7 @@ class TimelineSession:
                     error_type = CommitConflict if details.get("status") == "conflict" else CommitRefused
                     raise error_type(failure, fixed_list=release_conflict and details.get("status") == "conflict",
                                      timeline_id=self.timeline_id, project_id=self.project_id,
-                                     label=body.get("label")) from exc
+                                     label=body.get("label"), via=via) from exc
                 record = None
                 external_conflict = None
                 settled = None
@@ -1375,7 +1408,8 @@ class TimelineSession:
                                      label=record["label"] if record else None,
                                      pending_id=record["id"] if record else None,
                                      retry_clash=bool(details.get("status") == "conflict" and flight.get("pending_id") and record),
-                                     clash=(record.get("clash") or clash(record)) if record and not settled else None) from exc
+                                     clash=(record.get("clash") or clash(record)) if record and not settled else None,
+                                     via=via) from exc
             if dry_run and isinstance(exc, (WorkspaceClientError, OSError, TimeoutError)):
                 # A preview that got no answer, or an error answer, cannot have
                 # landed: there is nothing to confirm later, and keeping it would
@@ -1388,11 +1422,11 @@ class TimelineSession:
                         _release_preview(state, flight)
                         self.outbox.write(state)
                 raise PreviewUnanswered(exc) from exc
-            raise CommitOutcomeUnknown(exc, key=_display_key(flight)) from exc  # Keep the durable flight byte-for-byte retryable.
+            raise CommitOutcomeUnknown(exc, key=_display_key(flight), via=via) from exc  # Keep the durable flight byte-for-byte retryable.
         try:
             data, receipt = _ack(result, body, flight, self.identity)
         except TimelineEditError as exc:
-            raise CommitOutcomeUnknown(exc, key=_display_key(flight)) from exc
+            raise CommitOutcomeUnknown(exc, key=_display_key(flight), via=via) from exc
         external_close = None
         with self.outbox.locked():
             state = self._state()
