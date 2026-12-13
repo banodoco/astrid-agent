@@ -21,6 +21,11 @@ from astrid.sdk import AstridClient
 from astrid.sdk.generation import GenerationFacade
 from astrid.sdk.remote import RemoteAstridClient
 from astrid.sdk.workspace_client import WorkspaceClient
+from tests.packs.runpod.conftest import (  # noqa: F401
+    acknowledged_watchdog as acknowledged_watchdog,
+    lease_https_transport as lease_https_transport,
+    pod_watchdog_transport as pod_watchdog_transport,
+)
 from tests.packs.runpod.test_generation_preparation import retained, small_lease, lease_selection_case, sources
 from tests.packs.vibecomfy.test_local_server_run import comfy
 
@@ -277,10 +282,10 @@ def test_runtime_claim_binds_one_endpoint_and_delivers(retained, comfy, tmp_path
     monkeypatch.setattr('astrid.packs.runpod.managed_sources.ensure_managed_sources', lambda: Path(c.placement.source_root))
     # This synthetic node has no model-loader role; the route must not bypass
     # the ordinary ambiguity gate for a fictitious loader.
-    del comfy.schema["SeedImage"]["input"]["required"]["ckpt_name"]
+    del comfy.schema["SeedImage"]["input"]["required"]["asset"]
     index_path = tmp_path / "node_index.json"
     index = json.loads(index_path.read_text())
-    del next(row for row in index if row["class_type"] == "SeedImage")["inputs"]["ckpt_name"]
+    del next(row for row in index if row["class_type"] == "SeedImage")["inputs"]["asset"]
     index_path.write_text(json.dumps(index))
     workflow = json.loads(comfy.workflow.read_text())
     workflow["nodes"][0]["widgets_values"] = [42]
