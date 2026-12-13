@@ -63,7 +63,10 @@ def test_description_projects_table_with_worker_pins():
 def test_adapter_continuation_conflict_names_both_features_and_fix():
     request = _request()
     request["settings"]["adapter"] = {"id": "character_swap_v1"}
-    request["continuation"] = True
+    # A typed prefix continuation whose end-relative range the adapter cannot
+    # bound before preparation replaces the retired continuation switch.
+    request["media"].insert(0, {"asset": "clip.mp4", "role": "timeline", "modality": "video",
+                                "at": {"frame": 0}, "range": [0, "end"]})
     request["media"].append({"asset": "reference.mp4", "role": "reference", "modality": "video"})
     conflict = LIMITS["LoRA"]["conflicts"][0]
     with pytest.raises(H3RequestError) as exc:
@@ -71,6 +74,7 @@ def test_adapter_continuation_conflict_names_both_features_and_fix():
     for feature in conflict["features"]:
         assert feature in str(exc.value)
     assert conflict["fix"] in str(exc.value)
+    _assert_retired_switch_refused(request)
 
 
 def test_continuation_prefix_edit_is_refused_with_two_job_fix():

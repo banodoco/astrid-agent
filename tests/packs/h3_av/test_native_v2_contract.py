@@ -71,7 +71,7 @@ def _continuation_refusal_document(control: str, value: object) -> tuple[dict, s
         raw["media"][0]["edit"] = [{"stream": "video" if control == "seed" else "audio",
                                    "during": [1.75, 2], control: value}]
         message = (
-            "continuation=true does not support media[].edit[].strength or media[].edit[].seed; "
+            "prefix continuation does not support media[].edit[].strength or media[].edit[].seed; "
             "remove those controls or use separate jobs."
         )
     return raw, message

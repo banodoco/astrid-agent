@@ -464,6 +464,12 @@ def _validate_character_swap_media(settings: Mapping[str, Any], media: list[dict
         or (not native_prefix and not native_bridge and modalities.count("video") < minimum["video"])
     ):
         raise H3RequestError("character_swap_v1 references: lowering requires at least one video (<Video 1>) and one image (<Picture 1>); further references are allowed but untested")
+    if (not native_prefix and len(timeline) == len(videos) == 1
+            and has_preserved_video_prefix(media, duration, allow_unresolved=True)):
+        # The typed form of the retired flag's conflict: a prefix continuation the
+        # adapter cannot bound before preparation (an omitted or end-relative range).
+        conflict = LIMITS["LoRA"]["conflicts"][0]
+        raise H3RequestError(f"{conflict['features'][0]} and {conflict['features'][1]}: {conflict['reason']}; {conflict['fix']}")
     if any(item.get("modality") == "audio" for item in timeline) and not any(item.get("modality") == "video" for item in timeline):
         conflict = LIMITS["LoRA"]["conflicts"][2]
         raise H3RequestError(f"{conflict['features'][0]} and {conflict['features'][1]}: {conflict['reason']}; {conflict['fix']}")

@@ -283,7 +283,9 @@ def test_adapter_media_and_branch_limits_fail_before_compile(case: str) -> None:
         raw["media"][0].pop("range")
         raw["media"][0]["asset"] = {"id": "performance.mp4"}
     elif case == "continuation":
-        raw["continuation"] = True
+        # A typed prefix continuation with an end-relative range replaces the retired switch.
+        raw["media"].insert(0, {"id": "prefix", "asset": "prefix.mp4", "role": "timeline", "modality": "video",
+                                "at": {"frame": 0}, "range": [0, "end"]})
     elif case == "implicit_continuation":
         raw = _request(source=True)
         raw["media"][0]["edit"] = []
@@ -899,7 +901,7 @@ def test_resolved_job_retains_authored_continuation_strength(tmp_path):
     assert explicit["job"]["grants"][0]["strength_authored"] is True
     assert explicit["job"] != ordinary["job"]
     bindings = {key: explicit[key] for key in ("assets", "occurrence_bindings", "request_digest")}
-    with pytest.raises(CompilationError, match=r"continuation=true does not support media\[\]\.edit\[\]\.strength or media\[\]\.edit\[\]\.seed; remove those controls or use separate jobs\."):
+    with pytest.raises(CompilationError, match=r"prefix continuation does not support media\[\]\.edit\[\]\.strength or media\[\]\.edit\[\]\.seed; remove those controls or use separate jobs\."):
         compile_job(explicit["job"], bindings, tmp_path / "explicit")
     result = compile_job(ordinary["job"], {key: ordinary[key] for key in bindings}, tmp_path / "ordinary")
     assert result["capabilities"]["source_binding"] == "source_video"

@@ -29,7 +29,9 @@ CASES = json.loads((Path(__file__).parent / "fixtures/spec_min.json").read_text(
 # Generated with the original normalizers read with git show from Agent base
 # 1784da3e903cbe2943039e0c2c9f95cab9827e7d, before adding the canonical view.
 # The two non-extension V2 pins now follow the removal of the
-# continuation:false field.
+# continuation:false field. The extension fixture no longer carries the
+# retired continuation:true switch (its frame-zero prefix is the typed
+# continuation), so its V2 pin follows deleting only that entry.
 LEGACY_DIGESTS = {
     "source_free_generate": (
         "de3ab4d9992d03c5b5005fa6134810f878a8f2e9d259d08d6e8e0f08f9bb4b12",
@@ -41,7 +43,7 @@ LEGACY_DIGESTS = {
     ),
     "source_backed_extend": (
         "0207316b50a13d1e573cd0f5dc13c9d8a963688076b226d272020a6f6e97009b",
-        "c2661a323a72a23c20353f6c211ee3b34d46d545dda80fe95ca5e0cd505be672",
+        "aa3c4a4092a8931b7ad2cbc2a6f6a77fbafe97bf141615e4ed4e78ffd517095e",
     ),
 }
 SCHEMA_DIGESTS = {
@@ -65,6 +67,11 @@ _FROZEN_OLD_IDENTITY = {
         "d5b998932e0dc107c4c12f10881cd16f59a79023fb9012e02b38ee2939007721",
     ),
 }
+# Frozen pre-PL-3 identity payload of the extension case, when its fixture
+# still sent the retired continuation:true switch.
+_FROZEN_OLD_EXTEND_IDENTITY = (
+    b'{"continuation":true,"duration":5,"media":[{"asset":"source.mp4","at":{"frame":0},"edit":[],"hard":false,"id":"source","modality":"video","occurrence_id":"occurrence-1","range":[0,2],"role":"timeline"},{"asset":"look.png","id":"look","modality":"image","occurrence_id":"occurrence-2","role":"reference"}],"prompt":"A quiet caf\xc3\xa9 scene.","settings":{"audio_shift":3.0,"cfg":1.0,"model":"minimax_h3_ref2va_pruned_int8_convrot.safetensors","sampler":"res_multistep","scheduler":"simple","seed":123456789,"steps":8,"turbo":{"enabled":true,"lora":"pika_flex_8step","strength":1.0},"video_shift":12.0},"version":2}'
+)
 _FROZEN_V2_SCHEMA_OLD_DIGEST = "9b56de39b35f7c527c53129116692d14b92e5a3ae1b0f9af3f2f48fb0978390a"
 _FROZEN_V2_SCHEMA_NEW_IF = (
     b'  "if": {"not": {"properties": {"media": {"allOf": [\n'
@@ -233,10 +240,22 @@ def test_unaffected_v1_and_extend_identities_are_preserved() -> None:
         assert _normalize_v1(copy.deepcopy(case["v1"])).digest == LEGACY_DIGESTS[case["name"]][0]
     assert LEGACY_DIGESTS["source_backed_extend"] == (
         "0207316b50a13d1e573cd0f5dc13c9d8a963688076b226d272020a6f6e97009b",
-        "c2661a323a72a23c20353f6c211ee3b34d46d545dda80fe95ca5e0cd505be672",
+        "aa3c4a4092a8931b7ad2cbc2a6f6a77fbafe97bf141615e4ed4e78ffd517095e",
     )
     frozen = {digest for _, old, new in _FROZEN_OLD_IDENTITY.values() for digest in (old, new)}
     assert frozen.isdisjoint(LEGACY_DIGESTS["source_backed_extend"])
+    # The extension V2 identity moved only by deleting the retired switch: the
+    # pre-PL-3 bytes (digest c2661a32...) less '"continuation":true,' are the new payload.
+    old_extend = _FROZEN_OLD_EXTEND_IDENTITY
+    segment = b'"continuation":true,'
+    assert hashlib.sha256(old_extend).hexdigest() == (
+        "c2661a323a72a23c20353f6c211ee3b34d46d545dda80fe95ca5e0cd505be672")
+    assert old_extend.count(segment) == 1 and old_extend.count(b"continuation") == 1
+    derived = old_extend.replace(segment, b"", 1)
+    assert hashlib.sha256(derived).hexdigest() == LEGACY_DIGESTS["source_backed_extend"][1]
+    case = next(item for item in CASES if item["name"] == "source_backed_extend")
+    assert "continuation" not in case["v2"]
+    assert normalize_request(copy.deepcopy(case["v2"])).digest == LEGACY_DIGESTS["source_backed_extend"][1]
 
 
 def test_v2_schema_change_is_exactly_two_separately_justified_hunks() -> None:
