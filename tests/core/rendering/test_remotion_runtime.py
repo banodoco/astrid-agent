@@ -446,7 +446,7 @@ def test_real_owned_probe_cleanup_failure_is_fatal_through_host_preflight(
         original_status(require_explicit_project=True)
     assert repeated.value.process is child
 
-def test_schema_probe_preserves_real_owned_cleanup_failure(parent_installed_runtime, monkeypatch):
+def test_schema_probe_preserves_real_owned_cleanup_failure(parent_installed_runtime, monkeypatch, tmp_path):
     from astrid.core.execution import process_group
 
     monkeypatch.setattr(runtime, "_UNRESOLVED_PROBE_CUSTODY", [], raising=False)
@@ -459,15 +459,24 @@ def test_schema_probe_preserves_real_owned_cleanup_failure(parent_installed_runt
     monkeypatch.setattr(
         process_group, "terminate_group", lambda *_args, **_kwargs: (_ for _ in ()).throw(cleanup)
     )
-    monkeypatch.setattr(runtime, "_owned_probe", parent_installed_runtime.original_probe)
+    # 7c4e6e295 removed _probe_schema; the schema probe now runs inside
+    # launch validation, so drive the cleanup failure through it.
+    real_probe, seen = parent_installed_runtime.original_probe, []
+    monkeypatch.setattr(runtime, "_UNRESOLVED_VALIDATION_PROBES", [])
 
-    world = parent_installed_runtime
+    def owned(argv, **kwargs):
+        seen.append(argv)
+        if argv[-1] == "--version":  # the fixture's Node is not executable
+            return subprocess.CompletedProcess(argv, 0, "v20.19.4\n", ""), {}
+        return real_probe(argv, **kwargs)
+
+    monkeypatch.setattr(runtime, "_owned_probe", owned)
+    env = dict(parent_installed_runtime.environment)
     with pytest.raises(runtime.RemotionProbeCleanupError, match="cleanup is unproved") as caught:
-        runtime._owned_probe(
-            [sys.executable, "-X", "utf8", "-I", "-c", runtime._SCHEMA_PROBE,
-             str(world.schema), str(runtime.REPO_ROOT), "source"],
-            cwd=world.schema.parent, env={"PATH": os.defpath}, timeout=5,
-        )
+        runtime.prepare_remotion_validation(
+            artifact_directory=tmp_path / "validation", host_environment=env,
+            python_executable=sys.executable, launch_id="e" * 32, contexts={"host": env})
+    assert seen[-1][:5] == [sys.executable, "-X", "utf8", "-I", "-c"]
     assert caught.value.process is child
     assert caught.value.cleanup_error is cleanup
 
@@ -492,42 +501,41 @@ def test_real_owned_probe_timeout_with_verified_cleanup_degrades(parent_installe
     assert not runtime._UNRESOLVED_PROBE_CUSTODY
 
 def test_missing_home_preserves_windows_probe_environment(parent_installed_runtime, monkeypatch):
-    # Simulate win32 only inside the probe-environment projection: a global
-    # platform mock leaks into the launch-artifact checks (Windows ACL and
-    # context matching) that were recorded on this host. HOME is dropped
-    # for the projection alone, as on a Windows host without it.
+    # Simulate win32 only inside the probe-environment projection. Since
+    # 7c4e6e295 the launch artifact pins the recording platform (owner check
+    # at remotion_runtime.py:1303, closure platform check at :1334), and
+    # e09356558 added the Windows ACL branch, so a global platform mock
+    # would leak into those checks. HOME is dropped for the projection
+    # alone, as on a Windows host without it.
     original_projection = runtime._probe_environment
-    simulated = {
-        "USERPROFILE": str(parent_installed_runtime.project.parent),
-        "SYSTEMROOT": r"C:\Windows",
-        "NODE_OPTIONS": "--require task-controlled.js",
-        "PYTHONPATH": "/task-controlled",
-    }
 
     def win32_projection(environment=None):
-        platform = sys.platform
-        saved = {name: os.environ.get(name) for name in ("HOME", *simulated)}
-        os.environ.pop("HOME", None)
-        os.environ.update(simulated)
-        sys.platform = "win32"
-        try:
+        with monkeypatch.context() as scoped:
+            scoped.delenv("HOME", raising=False)
+            scoped.setenv("USERPROFILE", str(parent_installed_runtime.project.parent))
+            scoped.setenv("SYSTEMROOT", r"C:\Windows")
+            scoped.setenv("NODE_OPTIONS", "--require task-controlled.js")
+            scoped.setenv("PYTHONPATH", "/task-controlled")
+            scoped.setattr(runtime.sys, "platform", "win32")
             return original_projection(environment)
-        finally:
-            sys.platform = platform
-            for name, value in saved.items():
-                if value is None:
-                    os.environ.pop(name, None)
-                else:
-                    os.environ[name] = value
 
     monkeypatch.setattr(runtime, "_probe_environment", win32_projection)
     status = runtime.remotion_runtime_status(require_explicit_project=True)
     assert status.available, status.reason
+    assert len(parent_installed_runtime.calls) == 1
     for _, kwargs in parent_installed_runtime.calls:
         assert "HOME" not in kwargs["env"]
         assert kwargs["env"]["USERPROFILE"] == str(parent_installed_runtime.project.parent)
         assert kwargs["env"]["SYSTEMROOT"] == r"C:\Windows"
         assert "NODE_OPTIONS" not in kwargs["env"] and "PYTHONPATH" not in kwargs["env"]
+    # The launch artifact pins the recording platform, so admission's
+    # HOME->USERPROFILE fallback (remotion_runtime.py:324) is checked directly.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(runtime.sys, "platform", "win32")
+        home = str(parent_installed_runtime.project.parent)
+        runtime.probe_context(environment={"USERPROFILE": home}, python_executable=sys.executable)
+        with pytest.raises(runtime.RemotionValidationError, match="absolute HOME"):
+            runtime.probe_context(environment={"USERPROFILE": "relative"}, python_executable=sys.executable)
 
 def test_windows_stat_fstat_mode_divergence_cannot_block_status(parent_installed_runtime, monkeypatch):
     original = os.fstat
