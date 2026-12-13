@@ -889,6 +889,10 @@ def _admit(
             f"legacy/alternate manifest(s) beside canonical pack: {', '.join(legacy)}"
         )
     data = _read_manifest(path)
+    # Pack-owned tables are planned, not permanently refused: astrid-dev Plan 57
+    # ("Packs extend the database", plans/57-pack-database-extensions) defines how a
+    # pack declares tables and migrations that the Runtime admits and mediates, with
+    # core tables and rows protected. Until it lands, packs use Runtime project documents.
     if "database" in data:
         raise CanonicalPackValidationError(
             f"{path}: database contributions are forbidden; the neutral workspace runtime owns persistence"
