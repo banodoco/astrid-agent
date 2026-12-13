@@ -378,6 +378,87 @@ def test_unbounded_timeout_keeps_polling_and_parses_result(
     assert all(deadline is None for _, deadline in observed)
 
 
+def _fake_render_process(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock):
+    """A fake renderer, a fake clock and no kernel: the retry loop is deterministic."""
+    result_path = tmp_path / "result.json"
+    payload = _wire_fixture("result.json")
+
+    class FakeProcess:
+        pid = 91811
+        returncode = 0
+
+        def communicate(self, *, timeout):
+            result_path.write_text(json.dumps(payload), encoding="utf-8")
+            return "", ""
+
+    process = FakeProcess()
+    monkeypatch.setattr(transport_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(transport_module, "_resolve_executable", lambda value, **_: str(value))
+    monkeypatch.setattr(transport_module, "popen_owned_process", lambda *_args, **_kwargs: process)
+    monkeypatch.setattr(transport_module, "_terminate_process_group",
+                        lambda *_args, **_kwargs: ("", ""))
+    monkeypatch.setattr(transport_module, "_terminate_leftover_group",
+                        lambda *_args, **_kwargs: None)
+    monkeypatch.delenv("ASTRID_RENDER_INHERIT_PROCESS_GROUP", raising=False)
+    return process, result_path
+
+
+def test_observe_tree_busy_is_retried_and_a_later_attempt_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = SimpleNamespace(now=100.0)
+    process, result_path = _fake_render_process(tmp_path, monkeypatch, clock)
+    attempts = []
+
+    def observe(owned, **kwargs):
+        assert owned is process
+        attempts.append(kwargs)
+        clock.now += 0.01
+        if len(attempts) < 3:
+            raise custody_broker.CustodyLockBusy(
+                "candidate reconciliation deadline expired acquiring custody lock")
+        return {}
+
+    monkeypatch.setattr(transport_module, "observe_tree", observe)
+    result = CommandTransport(RENDERER_ID).run(
+        "render", [sys.executable, BACKEND_SCRIPT],
+        request_path=_request(tmp_path, {"action": "result",
+                                         "payload": _wire_fixture("result.json")}),
+        result_path=result_path, cwd=tmp_path, timeout=5,
+    )
+
+    assert isinstance(result, RenderResult)
+    assert attempts == [{"deadline": None}] * 3
+
+
+def test_observe_tree_busy_still_times_out_at_the_render_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = SimpleNamespace(now=100.0)
+    process, result_path = _fake_render_process(tmp_path, monkeypatch, clock)
+    attempts = []
+
+    def observe(owned, **kwargs):
+        assert owned is process
+        attempts.append(kwargs)
+        clock.now += 0.07
+        raise custody_broker.CustodyLockBusy(
+            "candidate reconciliation deadline expired acquiring custody lock")
+
+    monkeypatch.setattr(transport_module, "observe_tree", observe)
+    with pytest.raises(RendererTimeoutError) as caught:
+        CommandTransport(RENDERER_ID).run(
+            "render", [sys.executable, BACKEND_SCRIPT],
+            request_path=_request(tmp_path, {"action": "result",
+                                             "payload": _wire_fixture("result.json")}),
+            result_path=result_path, cwd=tmp_path, timeout=0.2,
+        )
+
+    assert caught.value.error.kind == "timeout"
+    assert len(attempts) == 3
+    assert not result_path.exists()
+
+
 def test_bare_python3_uses_the_runtime_interpreter_not_child_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

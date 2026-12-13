@@ -4471,6 +4471,40 @@ def test_busy_lock_is_retryable_but_an_error_inside_the_guard_still_poisons(obse
     assert owner._uncertain is not None
 
 
+def test_guard_acquired_at_deadline_is_busy_and_does_not_poison_custody(observed_descendant):
+    owner, _, initial = _ordinary_census_fixture(observed_descendant)
+    real_lock = owner._lock
+    clock = SimpleNamespace(now=10.0)
+    events = []
+
+    class LateLock:
+        def acquire(self, *, timeout):
+            events.append(("acquire", timeout))
+            # The lock is granted exactly at the caller's deadline: the wait
+            # consumed the whole budget and no observation happened under it.
+            clock.now = 10.5
+            return True
+
+        def release(self):
+            events.append(("release",))
+
+    owner._lock = LateLock()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(custody.time, "monotonic", lambda: clock.now)
+        with pytest.raises(custody.CustodyLockBusy, match="acquiring custody lock"):
+            owner.observe_census({100: "root"}, census=initial,
+                                fresh_census=lambda: {}, deadline=10.5)
+    assert events == [("acquire", 0.5), ("release",)]
+    assert owner._uncertain is None
+
+    # The same custody instance remains usable: the late acquire was busy,
+    # not an uncertain observation.
+    owner._lock = real_lock
+    live = owner.observe_census({100: "root"}, census=initial,
+                               fresh_census=lambda: {100: initial[100]})
+    assert live == {100: "root"} and owner._uncertain is None
+
+
 @pytest.mark.darwin_native
 @pytest.mark.parametrize("mode", ["finite", "churn"])
 def test_real_reconciliation_burst_and_deadline_keep_exact_custody(tmp_path, monkeypatch, mode):

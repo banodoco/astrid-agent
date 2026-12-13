@@ -3428,14 +3428,18 @@ class ProcessCustody:
             return
         started = time.monotonic()
         remaining = deadline - started
+        message = "candidate reconciliation deadline expired acquiring custody lock"
         if remaining <= 0 or not self._lock.acquire(timeout=remaining):
-            message = "candidate reconciliation deadline expired acquiring custody lock"
             # A caller without a transaction that holds the lock still fails closed.
             # It has no transaction start to inherit, so only this entry is timed.
             if getattr(self._lock, "_is_owned", lambda: False)():
                 _check_reconciliation_deadline(deadline, started)
                 raise CustodyError(message)
             # Nothing was observed or mutated, so this must not poison custody.
+            raise CustodyLockBusy(message)
+        if time.monotonic() >= deadline:
+            # Nothing was observed or mutated under the lock: busy, not uncertain.
+            self._lock.release()
             raise CustodyLockBusy(message)
         try:
             transaction = _ObservationTransaction(self, deadline, started)
