@@ -39,6 +39,7 @@ def _fixture_pack(tmp_path: Path) -> tuple[Path, Path]:
                 "id": "rendering",
                 "name": "Rendering",
                 "version": "1.0.0",
+                "pack_api": "2.0",
                 "rendering": {
                     "effects/helper": {
                         "type": "element",
