@@ -374,6 +374,26 @@ def test_darwin_dead_leader_with_empty_group_retires_cleanly(tmp_path, monkeypat
     assert signalled == [], "an empty group behind a dead leader must retire without a signal"
 
 
+def test_darwin_empty_group_retires_a_retained_handle_and_drops_its_entry(tmp_path, monkeypatch):
+    """A retained handle whose group is empty is settled, not left keyed for later borrowing."""
+    leader, birth = 5000, "darwin-birth-3"
+    monkeypatch.setattr(host_bootstrap.sys, "platform", "darwin")
+    monkeypatch.setattr(host_bootstrap.platform, "process_group", lambda _pid: 1)
+    monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: {})
+    monkeypatch.setattr(host_bootstrap, "_host_pid_alive", lambda _pid: False)
+    monkeypatch.setattr(host_bootstrap, "signal_observed_group",
+                        lambda *args, **kwargs: pytest.fail("signalled an empty group"))
+    reaped = []
+    handle = SimpleNamespace(_astrid_host_support_root=str(tmp_path), poll=lambda: reaped.append(True) or 0)
+    host_bootstrap._RETAINED_HOSTS[(leader, birth)] = handle
+    try:
+        assert host_bootstrap._stop_group(leader, leader_birth=birth, support_root=str(tmp_path)) is False
+        assert (leader, birth) not in host_bootstrap._RETAINED_HOSTS
+        assert reaped == [True]
+    finally:
+        host_bootstrap._RETAINED_HOSTS.pop((leader, birth), None)
+
+
 def test_live_host_with_stale_source_is_retired_by_registration_when_idle(harness):
     proc, _ = harness.host()
     harness.register(proc.pid, source_closure_digest="stale")
@@ -626,6 +646,74 @@ def test_retained_census_complete_refuses_a_census_row_of_another_incarnation(mo
         assert host_bootstrap._retained_census_complete(4321, "birth-current", snapshot) is False
     finally:
         host_bootstrap._RETAINED_HOSTS.pop((4321, "birth-current"), None)
+
+
+def _partial_census(rows=None):
+    census = process_group._Census(rows or {})
+    census.status = "partial"
+    return census
+
+
+@pytest.mark.linux_native
+def test_group_survivors_refuses_an_incomplete_census_unless_a_retained_handle_covers_it(monkeypatch):
+    """M5 seam: an incomplete census is refused without this process's retained launch.
+
+    The census is patched, not observed: this sandbox's census is partial, so the
+    product's gate would be exercised nondeterministically.
+    """
+    birth = "proc-start-ticks:100;boot:boot-1;pidns:1"
+    census = _partial_census({4321: SimpleNamespace(pid=4321, pgid=4321, birth=birth)})
+    monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: census)
+    monkeypatch.setattr(host_bootstrap, "_host_pid_alive", lambda _pid: True)
+    host_bootstrap._RETAINED_HOSTS.pop((4321, birth), None)
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="process group census incomplete"):
+        host_bootstrap._group_survivors(4321, leader_birth=birth)
+
+    host_bootstrap._RETAINED_HOSTS[(4321, birth)] = SimpleNamespace()
+    monkeypatch.setattr(process_group, "_tree_census_complete", lambda _process, _snapshot: True)
+    try:
+        assert host_bootstrap._group_survivors(4321, leader_birth=birth) == [4321]
+    finally:
+        host_bootstrap._RETAINED_HOSTS.pop((4321, birth), None)
+
+
+@pytest.mark.linux_native
+def test_registered_host_absence_refuses_an_incomplete_census_unless_retained_custody_covers_it(monkeypatch):
+    """M6 seam: an absent registration is only 'gone' when a census proves it."""
+    birth = "proc-start-ticks:100;boot:boot-1;pidns:1"
+    state = {"pid": 4321, "process_birth_id": birth}
+    monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: _partial_census())
+    host_bootstrap._RETAINED_HOSTS.pop((4321, birth), None)
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="host absence unproved"):
+        host_bootstrap._registered_host_status(state)
+
+    host_bootstrap._RETAINED_HOSTS[(4321, birth)] = SimpleNamespace()
+    monkeypatch.setattr(process_group, "_tree_census_complete", lambda _process, _snapshot: True)
+    try:
+        assert host_bootstrap._registered_host_status(state) == "gone"
+    finally:
+        host_bootstrap._RETAINED_HOSTS.pop((4321, birth), None)
+
+
+@pytest.mark.linux_native
+def test_descendant_snapshot_refuses_an_incomplete_census_unless_retained_custody_covers_it(monkeypatch):
+    """M10 seam: an incomplete census is not an empty descendant tree."""
+    birth = "proc-start-ticks:100;boot:boot-1;pidns:1"
+    census = _partial_census({
+        4321: SimpleNamespace(pid=4321, ppid=1, pgid=4321, birth=birth),
+        4322: SimpleNamespace(pid=4322, ppid=4321, pgid=4321, birth="child-birth"),
+    })
+    monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: census)
+    host_bootstrap._RETAINED_HOSTS.pop((4321, birth), None)
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="host descendant census incomplete"):
+        host_bootstrap._descendant_snapshot(4321)
+
+    host_bootstrap._RETAINED_HOSTS[(4321, birth)] = SimpleNamespace()
+    monkeypatch.setattr(process_group, "_tree_census_complete", lambda _process, _snapshot: True)
+    try:
+        assert host_bootstrap._descendant_snapshot(4321) == {4322: ("child-birth", 4321)}
+    finally:
+        host_bootstrap._RETAINED_HOSTS.pop((4321, birth), None)
 
 
 def test_terminate_old_host_never_routes_a_reused_registration_through_retained_custody(monkeypatch):
@@ -1630,6 +1718,9 @@ class OwnedHarness(Harness):
         self.launch_records.append({"argv": list(argv), "env": env})
         process = process_group.popen_owned_group(
             stub_argv, **{**kwargs, "env": env, "stdin": subprocess.PIPE})
+        # Record the leader's birth so cleanup can tell this launch's group from
+        # a process group whose id was recycled after the leader was reaped.
+        process._astrid_test_leader_birth = process_group.process_birth_identity(process.pid)
         self.launches.append(process)
         self.handles.append(process)
         self.procs.append(process)
@@ -1661,6 +1752,23 @@ class OwnedHarness(Harness):
     def env_dump(self) -> dict:
         return json.loads((self.support / "stub-env.json").read_text(encoding="utf-8"))
 
+    @staticmethod
+    def _pgid_recycled(process) -> bool:
+        """Whether another incarnation now leads the recorded process group.
+
+        A pgid can be recycled only through a live process whose pid is that
+        pgid (a group leader).  An absent or differently-grouped pid leaves the
+        pgid to this launch's own orphans, which are still safe to signal.
+        """
+        recorded = getattr(process, "_astrid_test_leader_birth", None)
+        try:
+            if os.getpgid(process.pid) != process.pid:
+                return False
+            observed = process_group.process_birth_identity(process.pid)
+        except OSError:
+            return False
+        return recorded is not None and observed != recorded
+
     def cleanup_owned(self) -> None:
         for process in self.handles:
             try:
@@ -1669,11 +1777,13 @@ class OwnedHarness(Harness):
             except OSError:
                 pass
             # A group outlives its leader: an orphaned member keeps the pgid
-            # alive after the leader is gone, so signal the group regardless.
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except OSError:
-                pass
+            # alive after the leader is gone, so signal the group unless the
+            # pgid has been recycled to another incarnation.
+            if not self._pgid_recycled(process):
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except OSError:
+                    pass
             try:
                 process.wait(timeout=5)
             except Exception:
@@ -1725,6 +1835,24 @@ def test_owned_live_host_with_stale_source_is_retired_by_registration_when_idle(
     assert len(harness.launches) == 1 and harness.marker()["pid"] == harness.launches[-1].pid
 
 
+def test_owned_launch_retains_its_posix_handle_keyed_by_birth_and_support_root(owned_harness):
+    """M1: the ordinary POSIX launch itself retains its handle; no census is consulted.
+
+    Dropping the retention line in ensure_pack_host leaves this process with no
+    custody for the host it just launched, so a later retirement could only fall
+    back to the numeric pid.  The marker's pid and birth must be the key of the
+    real Popen handle, bound to this support root.
+    """
+    harness = owned_harness
+    marker = harness.marker()
+    pid, birth = marker["pid"], marker["process_birth_id"]
+    handle = host_bootstrap._matching_retained_host(pid, birth, str(harness.support))
+    assert handle is harness.first
+    assert host_bootstrap._RETAINED_HOSTS[(pid, birth)] is harness.first
+    assert host_bootstrap._matching_retained_host(pid, birth, str(harness.support / "other")) is None
+    assert host_bootstrap._matching_retained_host(pid, birth + "x", str(harness.support)) is None
+
+
 def test_owned_spawn_env_excludes_job_lease(owned_harness, monkeypatch):
     harness = owned_harness
     monkeypatch.setenv("OTTO_HEAVY_LEASE", "lease-123")
@@ -1773,8 +1901,15 @@ def test_owned_runtime_shutdown_retires_the_registered_host_synchronously(owned_
 
 
 @pytest.mark.posix_native  # POSIX-only process-group API
-def test_owned_stop_group_signals_anchored_group_and_refuses_a_reused_leader(owned_process_groups, tmp_path,
-                                                                            monkeypatch):
+def test_owned_stop_group_signals_anchored_group_and_refuses_a_reused_leader_census_seam(
+        owned_process_groups, tmp_path, monkeypatch):
+    """The reused-leader half is a pure census seam, not a real pid reuse.
+
+    The first half launches a real owned group and proves the anchored signal.
+    The second half patches the census to a complete snapshot whose leader row
+    carries another birth, so the refusal is reached deterministically without
+    waiting for a real pid to be recycled.
+    """
     from astrid.core.execution.process_group import process_birth_identity
 
     child_pid_file = tmp_path / "child.pid"

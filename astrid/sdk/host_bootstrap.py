@@ -988,6 +988,15 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
         # with an empty group retired cleanly before this pre-check existed and
         # must keep doing so; only a surviving member loses its original waiter.
         if not _group_survivors(pgid, leader_birth=leader_birth):
+            retained = _matching_retained_host(pgid, leader_birth, support_root)
+            if retained is not None:
+                # This process's own launch has retired with an empty group:
+                # reap the handle and drop the entry so a later retirement can
+                # neither wait on it nor borrow its pid for another group.
+                poll = getattr(retained, "poll", None)
+                if callable(poll):
+                    poll()
+                _RETAINED_HOSTS.pop((int(pgid), str(leader_birth or "")), None)
             return False
         if _darwin_group_leader_gone(pgid, leader_birth):
             # This guards the anchored-group path: without a retained launch
