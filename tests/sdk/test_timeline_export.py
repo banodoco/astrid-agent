@@ -138,14 +138,16 @@ def test_export_plan_closure_equals_runtime_publish_manifest(tmp_path):
         parent["content_digest"] = _digest(parent["payload"])
         shots[0]["content_digest"] = _digest(shots[0]["payload"])
         internals[0]["content_digest"] = _digest(internals[0]["payload"])
-        published = service.publish_parent_composition(project_id, "main", {
+        from tests.helpers.trusted_seed import seed_trusted_parent
+        # publish_parent_composition is retired at the pinned Runtime (410 retired_route);
+        # accept this saved-parent closure at the commit store's test acceptance boundary.
+        seed_trusted_parent(service, {
             "project_id": project_id, "timeline_id": "main", "expected_head": None,
             "parent_revision_id": "parent-1", "parent_composition": parent["payload"],
             "shot_revisions": shots, "internal_timeline_revisions": internals,
         }, idempotency_key="publish")
-        published_data = published.get("data", published)
-        published_manifest = published_data["dependency_manifest"]
         saved_parent = service.get_project_parent_composition_revision(project_id, "main", "parent-1")
+        published_manifest = saved_parent["dependency_manifest"]
         saved_shot = service.get_project_shot_revision(project_id, "shot-shared", "shot-rev-1")
         saved_internal = service.get_project_timeline_revision(project_id, "main", "internal-1")
         bundle = open_authoring_bundle(saved_parent, shot_revisions=[saved_shot], internal_timeline_revisions=[saved_internal])

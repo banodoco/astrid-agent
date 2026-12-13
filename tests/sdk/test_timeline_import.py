@@ -425,7 +425,8 @@ def test_cross_realm_timeline_export_import_reload_and_reimport(tmp_path, real_r
         "parent_revision_id": "source-parent", "parent_composition": parent["payload"],
         "shot_revisions": shots, "internal_timeline_revisions": internals,
     }
-    published = source_workspace.publish_parent_composition(source_id, "main", publication, idempotency_key="source-publish")
+    from tests.helpers.trusted_seed import seed_trusted_parent
+    published = seed_trusted_parent(source_daemon.service, publication, idempotency_key="source-publish")
     assert published
 
     archive_path = tmp_path / "film.astrid"

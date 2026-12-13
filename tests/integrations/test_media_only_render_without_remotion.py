@@ -7,6 +7,7 @@ daemon at the vendored Runtime commit, a real ``GenericPackHost`` on the renderi
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import shutil
@@ -22,6 +23,9 @@ from typing import Any
 import pytest
 
 from astrid.core.execution.generic_host import GenericPackHost, HostError, RuntimeProtocolClient
+from astrid.sdk.client import AstridClient
+from astrid.sdk.timeline.commands import execute
+from astrid.sdk.timeline._doc_patch import allocations, apply_change, value_at
 from tests.helpers.runtime import vendored_runtime_commit
 
 pytestmark = pytest.mark.integration  # needs the Runtime from a second checkout and ffmpeg
@@ -68,6 +72,13 @@ class Film:
         self.config = {"output": {"resolution": "320x180", "fps": 30, "file": "out.mp4"}, "clips": [], "tracks": [
             {"id": "V1", "kind": "visual", "label": "V1"}, {"id": "A1", "kind": "audio", "label": "A1"}]}
         self.head: str | None = None
+        # The timeline is built through the SDK commit door (commitTimeline): the retired
+        # composition-revisions write answers 410 at the pinned Runtime (runtime.lock.json).
+        self.client = AstridClient.open(
+            endpoint=daemon.endpoint, credential=daemon.credential_path,
+            realm_id=daemon.service.realm["id"], actor_id="owner",
+            client_name="media-only-render", client_version="0", protocol_version="workspace.v1",
+        )
 
     # -- HTTP -----------------------------------------------------------------------------------
     def request(self, method: str, path: str, body: Any = None, *, headers: dict[str, str] | None = None,
@@ -107,13 +118,64 @@ class Film:
                 "file": f"/v1/objects/{stored['object_id']}", **extra}
 
     def publish(self, clips: list[dict[str, Any]], assets: dict[str, Any], **timeline_fields: Any) -> str:
-        parent = str(uuid.uuid4())
         config = {**self.config, **timeline_fields, "clips": clips}
-        body = {"project_id": self.project, "timeline_id": self.timeline, "expected_head": self.head, "parent_revision_id": parent,
-                "parent_composition": {"slug": "main", "name": "Main", "config": config, "registry": {"assets": assets},
-                                       "clips": clips, "occurrences": []},
-                "shot_revisions": [], "internal_timeline_revisions": []}
-        self.head = self.data(self.request("POST", f"/v1/projects/{self.project}/timelines/{self.timeline}/composition-revisions", body))["new_head"]
+        if self.head is None:
+            # First revision R: the SDK creator shells the timeline and initializes it
+            # with this exact config (tracks, clips and registry assets) in one commit.
+            created = self.client.timelines.create_empty(
+                project=self.project, timeline_id=self.timeline, name="Main",
+                config={**config, "registry": {"assets": assets}},
+                idempotency_key=f"publish-{uuid.uuid4()}",
+            )
+            assert created.ok, created.as_dict()
+            self.head = created.data["head_revision_id"]
+            return self.head
+        # Later revisions (R+1, published after a render was admitted): one config
+        # doc.patch (the clip mirror and its registry entry land together, as
+        # create_empty builds it) submitted through commitTimeline at the current head.
+        opened = self.client.timelines.open_verified_bundle(self.project, self.timeline)
+        assert opened.ok, opened.as_dict()
+        before = opened.data["bundle"]
+        after_parent = copy.deepcopy(before["parent"])
+        changes: list[dict[str, Any]] = []
+        created_refs: list[str] = []
+        fields = {"clips": clips, "registry": {"assets": assets}, **timeline_fields}
+        for field, value in fields.items():
+            current = before["parent"].get("config", {})
+            if field in current and current[field] == value:
+                continue
+            change = {"op": "set", "ref": "parent", "path": ["config", field],
+                      "before": value_at(before["parent"], "parent", ["config", field]),
+                      "value": copy.deepcopy(value)}
+            next_parent, _ = apply_change(copy.deepcopy(after_parent), change, physical="parent")
+            created_refs.extend(item["ref"] for item in allocations(None, "parent", after_parent, next_parent))
+            changes.append(change)
+            after_parent = next_parent
+        patch_command: dict[str, Any] = {"schema_version": 1, "op": "doc.patch", "version": "1",
+                                         "select": None, "args": {"changes": changes}}
+        if created_refs:
+            patch_command["created"] = created_refs
+        commands = [patch_command]
+        known = {row.get("media_id") for row in before["parent"].get("registry", {}).get("assets", {}).values()}
+        new_pins = [{"media_id": row["media_id"], "content_digest": row["media_id"]}
+                    for row in assets.values() if row.get("media_id") not in known]
+        if new_pins:
+            commands.insert(0, {"schema_version": 1, "op": "media.admit", "version": "1", "select": None,
+                                "args": {"inputs": [{"pin": pin} for pin in new_pins]}})
+        # Capture locally with the verified pins, as the SDK session does, so the
+        # commands carry the authenticated reads/bindings the provider allocates.
+        verified = [{"object_id": pin["media_id"], "pin": pin} for pin in new_pins]
+        commands = execute(before, commands, verified_media=verified).commands
+        history = self.client.timelines.history(self.project, self.timeline, limit=1)
+        assert history.ok, history.as_dict()
+        head = history.data["head"]
+        body = {"api_version": 1, "project_id": self.project, "timeline_id": self.timeline,
+                "base_revision_id": head["revision_id"], "base_publication_id": head["publication_id"],
+                "commands": commands}
+        result = self.client.timelines.commit(self.project, self.timeline, body,
+                                              idempotency_key=f"publish-{uuid.uuid4()}")
+        assert result.ok, result.as_dict()
+        self.head = result.data["accepted_revision_id"]
         return self.head
 
     def media_clips(self, marker: str = "marker", **tweaks: Any) -> list[dict[str, Any]]:
@@ -157,7 +219,8 @@ class Film:
 
 @pytest.fixture
 def world(tmp_path, real_runtime):
-    daemon = real_runtime(support_root=tmp_path / "support", commit=vendored_runtime_commit())
+    daemon = real_runtime(support_root=tmp_path / "support", commit=vendored_runtime_commit(),
+                          authoring_profile="astrid")
     film = Film(daemon, tmp_path)
     host = GenericPackHost(pack_roots=[PACK], client=RuntimeProtocolClient(daemon.endpoint, daemon.worker_token),
                            executor_id="astrid-pack-host", attempt_root=tmp_path / "attempts")
