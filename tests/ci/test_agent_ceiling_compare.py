@@ -934,3 +934,18 @@ def test_expired_report_does_not_leak_between_runs(files, capsys):
         "--moving", str(expiry_file(files["tmp"], "2000-01-01T00:00Z")))
     _, out = run(files, write_archive(files["tmp"] / "cand2"), capsys)
     assert "EXPIRED" not in out
+
+
+def test_repo_darwin_render_group_is_exact_and_time_boxed():
+    """DECISION #4341 7670892715: exactly 2 darwin ids, one message, expiring 2026-12-16T23:59Z."""
+    rows, expired = cmp.read_moving(ROOT / "ci" / "agent-moving-groups.tsv",
+                                    now=_dt.datetime(2026, 12, 13, tzinfo=_dt.timezone.utc))
+    group = [r for r in rows if r[0] == "darwin-render-custody"]
+    assert sorted(r[2] for r in group) == [
+        "tests/packs/test_audio_render.py::AudioRenderTest::test_rendered_mp4_contains_audio_stream",
+        "tests/packs/test_text_card_render.py::TextCardRenderTest::test_text_card_render_smoke"]
+    assert {r[1] for r in group} == {"darwin native"}
+    assert all(r[3].pattern == "render service failed: candidate reconciliation budget ran out" for r in group)
+    _, later = cmp.read_moving(ROOT / "ci" / "agent-moving-groups.tsv",
+                               now=_dt.datetime(2026, 12, 16, 23, 59, tzinfo=_dt.timezone.utc))
+    assert sorted(e[0] for e in later if e[0] == "darwin-render-custody") == ["darwin-render-custody"] * 2
