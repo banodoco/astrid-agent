@@ -970,6 +970,79 @@ def _whole_media_cut_list(
     return ordered
 
 
+_UNDECLARED_COLOUR_VALUES = frozenset({None, "", "unknown", "unspecified"})
+
+
+def _source_in_film_colour_state(probe: MediaProbe) -> bool:
+    """An opaque 8-bit 4:2:0 YUV source that declares the film's BT.709 matrix.
+
+    A range the source does not declare needs no conversion: FFmpeg reads an
+    undeclared YUV range as limited, which is the film's range.  Everything
+    else keeps the RGBA spine as before, because the RGBA path does more than
+    re-quantise it: an undeclared matrix is read as BT.601 and converted to
+    BT.709, a full-range source is expanded, and an alpha plane, RGB, another
+    depth or chroma layout needs a real conversion.
+    """
+
+    # ``format=yuva420p`` copies this one pixel format plane for plane.
+    if (probe.pixel_format or "") != "yuv420p":
+        return False
+    streams = probe._raw.get("streams") if isinstance(probe._raw, Mapping) else None
+    video = next(
+        (
+            s
+            for s in streams or ()
+            if isinstance(s, Mapping) and s.get("codec_type") == "video"
+        ),
+        None,
+    )
+    if video is None:
+        return False
+    range_name = video.get("color_range")
+    if range_name != "tv" and range_name not in _UNDECLARED_COLOUR_VALUES:
+        return False
+    return video.get("color_space") == "bt709"
+
+
+def _yuv_spine(
+    timeline_data: Mapping[str, Any],
+    assets: Mapping[str, Any],
+    probes: Mapping[str, MediaProbe],
+) -> bool:
+    """Whether every picture clip's source lets the layered spine stay in YUV.
+
+    The layered graph overlays each clip on a black base.  With this evidence
+    the base and the clips are ``yuva420p`` and blend in YUV, so no limited-
+    range source is converted to RGB and back before the BT.709 conversion at
+    the end of the graph.  One clip without it keeps the whole spine RGBA.
+    """
+
+    table = _assets_table(assets)
+    if table is None:
+        return False
+    tracks = {
+        track.get("id"): track
+        for track in timeline_data.get("tracks", [])
+        if isinstance(track, Mapping)
+    }
+    picture_clips = [
+        clip
+        for clip in timeline_data.get("clips", [])
+        if isinstance(clip, Mapping)
+        and is_media_clip(clip, tracks.get(clip.get("track"), {}))
+        and tracks.get(clip.get("track"), {}).get("kind") == "visual"
+    ]
+    if not picture_clips:
+        return False
+    for clip in picture_clips:
+        probe = probes.get(str(clip.get("asset")))
+        if probe is None or not probe.has_video_stream:
+            return False
+        if not _source_in_film_colour_state(probe):
+            return False
+    return True
+
+
 def _probe_time_base_matches(
     probe: MediaProbe, expected: tuple[int, int]
 ) -> bool:
@@ -1376,6 +1449,7 @@ def support(
         else None
     )
     concat_copy = cut_list is not None and len(cut_list) > 1
+    yuv_spine = _yuv_spine(timeline_data, assets, probes)
     features: dict[str, bool | str] = {
         "media_only": not specialization and not has_text_overlay and not elements,
         "full_timeline": True,
@@ -1390,6 +1464,7 @@ def support(
         "concat_copy": concat_copy,
         "static_image_overlay": bool(static_overlay_clips),
         "element_pass": bool(elements),
+        "yuv_spine": yuv_spine,
         "audio_ownership": ownership.value,
     }
     if specialization:

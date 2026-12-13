@@ -205,6 +205,7 @@ def _support_load_failure(reason: str) -> SupportReport:
             "concat_copy": False,
             "static_image_overlay": False,
             "element_pass": False,
+            "yuv_spine": False,
             "audio_ownership": AudioOwnership.NONE.value,
         },
         alternatives=list(ALTERNATIVE_BACKENDS),
