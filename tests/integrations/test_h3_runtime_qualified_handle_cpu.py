@@ -49,11 +49,16 @@ def _request(path: Path, handle: str) -> Path:
     return path
 
 
-def _h3_classes(request_path: Path, source: Path, handle: str, tmp_path: Path) -> set[str]:
+def _h3_classes(request_path: Path, source: Path, handle: str, tmp_path: Path, monkeypatch) -> set[str]:
     closure_path = (Path(__file__).resolve().parents[1]
                     / "fixtures/h3_cpu/object_info_h3_runpod_graph_closure.json")
     classes = set(json.loads(closure_path.read_text(encoding="utf-8")))
-    classes |= _h3_built_classes(request_path, {handle: str(source)}, tmp_path)
+    registry_cache = tmp_path / "vibecomfy-registry-cache"
+    monkeypatch.setenv("VIBECOMFY_REGISTRY_CACHE", str(registry_cache))
+    from vibecomfy.registry import pack_resolver
+
+    monkeypatch.setattr(pack_resolver, "DEFAULT_CACHE_ROOT", pack_resolver.DEFAULT_CACHE_ROOT)
+    classes |= _h3_built_classes(request_path, {handle: str(source)}, tmp_path, registry_cache)
     return classes
 
 
@@ -65,7 +70,7 @@ def test_qualified_prior_run_handle_admits_h3_without_asset_map(
     source_digest = "sha256:" + hashlib.sha256(source_bytes).hexdigest()
     placeholder = "run:prior-run/primary#0"
     request_path = _request(tmp_path / "h3-request.json", placeholder)
-    classes = _h3_classes(request_path, source, placeholder, tmp_path)
+    classes = _h3_classes(request_path, source, placeholder, tmp_path, monkeypatch)
 
     # Give the first, real Runtime-backed generation a deterministic audiovisual
     # output. The output is still created and indexed by the real fake-provider
@@ -140,7 +145,7 @@ def test_existing_digest_from_another_project_is_refused_before_h3_task(
     source = _av_source(tmp_path / "foreign-project-source.mp4")
     source_digest = "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()
     request_path = _request(tmp_path / "foreign-request.json", source_digest)
-    classes = _h3_classes(request_path, source, source_digest, tmp_path)
+    classes = _h3_classes(request_path, source, source_digest, tmp_path, monkeypatch)
 
     def call(facade, controls, _tmp):
         client = controls["client"]
