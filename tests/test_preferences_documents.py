@@ -121,6 +121,57 @@ def test_documents_create_transcript_uses_canonical_id_with_default_format(clien
     assert transcript_document_id("project-a", media, "astrid.narration") in runtime.rows
 
 
+def _recast_content(scene, timeline="timeline-1"):
+    return ("# Retake checklist\n\n"
+            "| Scene | Project ID | Timeline | Document ID | Feedback cadence |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            f"| {scene} | project-a | {timeline} |  | after every change |\n")
+
+
+def _recast_rows(runtime):
+    return [row for row in runtime.rows.values() if row.get("kind") == "h3_av.recast-checklist"]
+
+
+def test_recast_checklist_concurrent_create_converges_without_duplicate(client):
+    c, r = client
+    content = _recast_content("Kitchen recast")
+    # Two agents list before either creates: both see no checklist for the scene.
+    assert c.documents.list(project="slug-a", kind="h3_av.recast-checklist").data == []
+    assert c.documents.list(project="slug-a", kind="h3_av.recast-checklist").data == []
+    first = c.documents.create(project="slug-a", kind="h3_av.recast-checklist", content=content)
+    second = c.documents.create(project="slug-a", kind="h3_av.recast-checklist", content=content)
+    assert first.ok and first.data["kind"] == "h3_av.recast-checklist"
+    rows = _recast_rows(r)
+    assert len(rows) == 1
+    assert rows[0]["document_id"] == first.data["document_id"]
+    if second.ok:
+        assert second.data["document_id"] == first.data["document_id"]
+
+
+def test_recast_checklist_different_scenes_both_preserved(client):
+    c, r = client
+    kitchen = c.documents.create(project="slug-a", kind="h3_av.recast-checklist", content=_recast_content("Kitchen recast"))
+    garden = c.documents.create(project="slug-a", kind="h3_av.recast-checklist", content=_recast_content("Garden recast"))
+    assert kitchen.ok and garden.ok
+    assert kitchen.data["document_id"] != garden.data["document_id"]
+    rows = _recast_rows(r)
+    assert len(rows) == 2
+    assert {row["content"] for row in rows} == {_recast_content("Kitchen recast"), _recast_content("Garden recast")}
+
+
+def test_recast_checklist_lost_create_response_retry_converges(client):
+    c, r = client
+    content = _recast_content("Kitchen recast")
+    r.lose_response = True
+    first = c.documents.create(project="slug-a", kind="h3_av.recast-checklist", content=content)
+    assert not first.ok
+    retry = c.documents.create(project="slug-a", kind="h3_av.recast-checklist", content=content)
+    assert retry.ok
+    rows = _recast_rows(r)
+    assert len(rows) == 1
+    assert rows[0]["document_id"] == retry.data["document_id"]
+
+
 def test_existing_checkout_refused(client, tmp_path):
     c, _ = client
     path = tmp_path / "prefs.md"

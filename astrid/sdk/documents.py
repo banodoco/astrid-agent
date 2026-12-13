@@ -31,6 +31,40 @@ def stable_document_id(project_id: str, kind: str, name: str = "default") -> str
     return "document:" + str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([project_id, kind, name])))
 
 
+RECAST_CHECKLIST_KIND = "h3_av.recast-checklist"
+
+
+def recast_checklist_document_id(project_id: str, timeline: str, scene: str) -> str:
+    """Stable ID for one scene's recast checklist in one project and timeline."""
+    if any(not isinstance(v, str) or not v.strip() for v in (timeline, scene)):
+        raise ValueError("timeline and scene must be nonempty strings")
+    name = timeline.strip() + "\n" + scene.strip().casefold()
+    return stable_document_id(project_id, RECAST_CHECKLIST_KIND, name)
+
+
+def _recast_checklist_identity(content: str) -> tuple[str, str] | None:
+    """(timeline, scene) from the checklist header table, or None if unfilled."""
+    rows = []
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        rows.append([cell.strip() for cell in stripped.strip("|").split("|")])
+    for index, cells in enumerate(rows):
+        lowered = [cell.casefold() for cell in cells]
+        if not cells or lowered[0] != "scene" or "timeline" not in lowered:
+            continue
+        timeline_column = lowered.index("timeline")
+        for data in rows[index + 1:]:
+            if data and all(cell and set(cell) <= set("-:") for cell in data):
+                continue
+            if len(data) > timeline_column and data[0] and data[timeline_column]:
+                return data[timeline_column], data[0]
+            return None
+        return None
+    return None
+
+
 def _failure(code: str, message: str, **details: Any) -> DomainResult:
     return DomainResult.failure(ErrorObject(code, message, details))
 
@@ -290,6 +324,10 @@ class Documents(_DocumentFamily):
                                                            for name in ("media_id", "source_id")):
                 return _failure("validation_error", "media.transcript content needs media_id and source_id")
             document_id = transcript_document_id(str(resolved.data), content["media_id"], content["source_id"])
+        if kind == RECAST_CHECKLIST_KIND and document_id is None and isinstance(content, str):
+            identity = _recast_checklist_identity(content)
+            if identity is not None:
+                document_id = recast_checklist_document_id(str(resolved.data), identity[0], identity[1])
         key = idempotency_key or uuid.uuid4().hex
         return self._typed("create_document", resolved.data, document_id or "document:" + str(uuid.uuid5(uuid.NAMESPACE_URL, key)), kind, content, key=key, idempotency_key=key)
 
