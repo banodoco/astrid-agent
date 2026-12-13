@@ -104,10 +104,29 @@ def local(tmp_path):
     (["discard", "tl1", "--project", "P"], "_cmd_discard"),
     (["duplicate", "tl1", "--project", "P", "--slug", "dup", "--name", "Dup"], "_cmd_duplicate"),
 ])
-def test_each_verb_parses_to_its_handler(argv, name):
+def test_each_verb_parses_to_its_handler(argv, name, monkeypatch):
+    from astrid.core.cli import domain_timelines
     from astrid.packs.timeline import cli_working
 
-    assert _parse(*argv).handler is getattr(cli_working, name)
+    provided = {
+        "_cmd_words": "_working_cmd_words",
+        "_cmd_lines": "_working_cmd_lines",
+        "_cmd_lint": "_working_cmd_lint",
+        "_cmd_discard": "_working_cmd_discard",
+        "_cmd_duplicate": "_working_cmd_duplicate",
+    }[name]
+    parsed = _parse(*argv)
+    assert parsed.handler.__name__ == provided
+    assert domain_timelines._lookup(provided) is getattr(cli_working, name)
+    calls = []
+
+    def stub(*args, **kwargs):
+        calls.append((args, kwargs))
+        return "dispatched"
+
+    monkeypatch.setitem(domain_timelines._HANDLERS, provided, stub)
+    assert parsed.handler("sentinel") == "dispatched"
+    assert calls == [(("sentinel",), {})]
 
 
 def test_the_freeze_command_list_is_all_registered():

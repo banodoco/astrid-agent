@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from astrid.core.cli import domain_timelines
 from astrid.packs.timeline import cli as timeline_cli
 from astrid.packs.timeline import cli_find
 
@@ -7,7 +8,8 @@ from astrid.packs.timeline import cli_find
 def test_find_verb_registered_and_a_miss_suggests_nearest_phrases(monkeypatch, capsys) -> None:
     parser = timeline_cli.build_parser(object())
     parsed = parser.parse_args(["find", "--project", "p1", "main", "all the tools"])
-    assert parsed.handler is cli_find.run_find
+    assert parsed.handler.__name__ == "_find_run_find"
+    assert domain_timelines._lookup("_find_run_find") is cli_find.run_find
 
     class Hit:
         line, start, end, phrase = "n20e", 12.0, 13.5, "These were all tools I needed"
