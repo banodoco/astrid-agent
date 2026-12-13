@@ -326,46 +326,34 @@ def _add_assets(registry: dict[str, Any], revision: Mapping[str, Any]) -> None:
         assets[asset_id] = entry
 
 
-def _track_merge(config: dict[str, Any], timeline: Mapping[str, Any]) -> None:
-    """Merge shot tracks into a film track list without occurrence grouping.
+def _scoped_audio_track_ids(
+    timelines: Sequence[tuple[str, Mapping[str, Any]]],
+) -> frozenset[str]:
+    """Child audio track ids declared by more than one occurrence.
 
-    Retained for the parent layer-merge coverage that predates grouped
-    occurrence projection; grouped projection uses ``_build_track_group``.
+    Each of those occurrences gets its own projected instance keyed by
+    occurrence plus child track id (``<occurrence>~<id>``), carrying its own
+    track definition, so no first-seen mute, level or status is applied to
+    another use and occurrence order carries no sound meaning (Plan 136
+    SWN-5, audio.md V1-V3; mirrors the App's ``occurrenceScopedAudioTrackIds``).
     """
-    tracks = config.setdefault("tracks", [])
-    by_id = {row.get("id"): row for row in tracks if isinstance(row, Mapping)}
-    shot_tracks = timeline.get("tracks", [])
-    for index, raw in enumerate(shot_tracks):
-        track = _mapping(raw, "internal_timeline_revision.timeline.tracks[]")
-        track_id = track.get("id")
-        if not isinstance(track_id, str) or not track_id:
-            raise ShotCompositionProjectionError("internal track id must be a non-empty string")
-        if track_id not in by_id:
-            # Keep shot-only layers adjacent to the nearest preceding layer
-            # shared with the film, preserving the shot's local layer order.
-            preceding = next((str(item.get("id")) for item in reversed(shot_tracks[:index])
-                              if isinstance(item, Mapping) and item.get("id") in by_id), None)
-            following = next((str(item.get("id")) for item in shot_tracks[index + 1:]
-                              if isinstance(item, Mapping) and item.get("id") in by_id), None)
-            if following is None:
-                # A shot-only suffix belongs after the film's complete track list,
-                # including unrelated film-only layers such as music.
-                insert_at = len(tracks)
-            elif preceding is not None:
-                insert_at = next(i + 1 for i, item in enumerate(tracks) if str(item.get("id")) == preceding)
-            else:
-                # With no preceding shared layer, anchor before the nearest
-                # following shared layer while retaining unrelated prefix rows.
-                insert_at = next((i for i, item in enumerate(tracks) if str(item.get("id")) == following), len(tracks))
-            merged = copy.deepcopy(dict(track))
-            tracks.insert(insert_at, merged)
-            by_id[track_id] = merged
+    declared_by: dict[str, set[str]] = {}
+    for occurrence_id, timeline in timelines:
+        tracks = timeline.get("tracks") if isinstance(timeline, Mapping) else None
+        for track in tracks if isinstance(tracks, list) else []:
+            if not isinstance(track, Mapping) or track.get("kind") != "audio":
+                continue
+            track_id = track.get("id")
+            if isinstance(track_id, str) and track_id:
+                declared_by.setdefault(track_id, set()).add(occurrence_id)
+    return frozenset(track_id for track_id, owners in declared_by.items() if len(owners) > 1)
 
 
 def _build_track_group(
     config: dict[str, Any], timeline: Mapping[str, Any], occurrence: Mapping[str, Any],
     fallback_tracks: list[dict[str, Any]],
     *, parent_tracks: Sequence[Mapping[str, Any]] | None = None,
+    scoped_audio_ids: frozenset[str] | set[str] = frozenset(),
 ) -> dict[str, str]:
     """Group visual tracks; share audio ids only with compatible audio tracks."""
     tracks = config.setdefault("tracks", [])
@@ -414,7 +402,11 @@ def _build_track_group(
             raise ShotCompositionProjectionError("internal track id must be a non-empty string")
         if track.get("kind") != "audio":
             add_visual(track_id, track)
-        elif track_id in by_id and by_id[track_id].get("kind") != "audio":
+        elif track_id in scoped_audio_ids or (
+                track_id in by_id and by_id[track_id].get("kind") != "audio"):
+            # Several occurrences declare this child audio id, or a parent
+            # row of another kind holds it: this occurrence gets its own
+            # instance, never a shared or parent lane (audio.md V1-V3, V8c).
             projected_id = f"{occurrence['occurrence_id']}~{track_id}"
             track_ids[track_id] = projected_id
             projected = copy.deepcopy(dict(track))
@@ -631,6 +623,13 @@ def project_shot_composition(
     occurrences: list[dict[str, Any]] = []
     outputs: list[dict[str, Any]] = []
     fallback_tracks: list[dict[str, Any]] = []
+    scoped_audio_ids = _scoped_audio_track_ids([
+        (str(row.get("occurrence_id")), revision["internal_timeline_revision"].get("timeline") or {})
+        for row in prepared["occurrences"]
+        if isinstance(row, Mapping)
+        and (revision := revisions.get((row.get("shot_id"), row.get("revision_id")))) is not None
+        and isinstance(revision.get("internal_timeline_revision"), Mapping)
+    ])
     for index, raw_occurrence in enumerate(prepared["occurrences"]):
         occurrence = dict(_mapping(raw_occurrence, f"occurrences[{index}]"))
         key = (occurrence["shot_id"], occurrence["revision_id"])
@@ -644,7 +643,10 @@ def project_shot_composition(
         if timeline.get("compositing") not in (None, "source_over", "normal"):
             raise ShotCompositionProjectionError("unsupported compositing mode in internal timeline")
         _apply_placement_transform(occurrence, path=f"occurrences[{index}]")
-        track_ids = _build_track_group(config, timeline, occurrence, fallback_tracks, parent_tracks=parent_tracks)
+        track_ids = _build_track_group(
+            config, timeline, occurrence, fallback_tracks,
+            parent_tracks=parent_tracks, scoped_audio_ids=scoped_audio_ids,
+        )
         start, end, duration = _occurrence_window(occurrence, path=f"occurrences[{index}]")
         occurrence["project_id"] = prepared["project"]["project_id"]
         occurrence["timeline_id"] = prepared["primary_timeline"]["document_id"]
@@ -802,6 +804,29 @@ def project_runtime_parent_composition(
     fallback_tracks: list[dict[str, Any]] = []
     seen_occurrences: set[str] = set()
     parent_tracks = copy.deepcopy(config.get("tracks", []))
+
+    def declared_timeline(raw_occurrence: Any) -> tuple[str, Mapping[str, Any]] | None:
+        # Best-effort pre-pass for occurrence-scoped audio ids; the main loop
+        # below raises on anything malformed.
+        if not isinstance(raw_occurrence, Mapping):
+            return None
+        occurrence_id = raw_occurrence.get("occurrence_id")
+        key = (raw_occurrence.get("shot_id"),
+               raw_occurrence.get("shot_revision_id", raw_occurrence.get("revision_id")))
+        shot = shots.get(key) if all(isinstance(part, str) for part in key) else None
+        if not isinstance(occurrence_id, str) or not isinstance(shot, Mapping):
+            return None
+        internal_id = shot.get("internal_timeline_revision_id")
+        if not isinstance(internal_id, str) or not internal_id:
+            payload = shot.get("payload")
+            internal_id = payload.get("internal_timeline_revision_id") if isinstance(payload, Mapping) else None
+        internal = internals.get(internal_id) if isinstance(internal_id, str) else None
+        timeline = internal.get("payload") if isinstance(internal, Mapping) else None
+        return (occurrence_id, timeline) if isinstance(timeline, Mapping) else None
+
+    scoped_audio_ids = _scoped_audio_track_ids([
+        pair for pair in map(declared_timeline, raw_occurrences) if pair is not None
+    ])
     for index, raw in enumerate(raw_occurrences):
         occurrence = copy.deepcopy(dict(_mapping(raw, f"occurrences[{index}]")))
         occurrence_id = occurrence.get("occurrence_id")
@@ -847,7 +872,10 @@ def project_runtime_parent_composition(
         if timeline.get("compositing") not in (None, "source_over", "normal"):
             raise ShotCompositionProjectionError("unsupported compositing mode in internal timeline")
         _apply_placement_transform(occurrence, path=f"occurrences[{index}]")
-        track_ids = _build_track_group(config, timeline, occurrence, fallback_tracks, parent_tracks=parent_tracks)
+        track_ids = _build_track_group(
+            config, timeline, occurrence, fallback_tracks,
+            parent_tracks=parent_tracks, scoped_audio_ids=scoped_audio_ids,
+        )
 
         occurrence["revision_id"] = shot_revision_id
         occurrence["project_id"] = project_id

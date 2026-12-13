@@ -125,7 +125,9 @@ def test_projection_preserves_frames_trim_audio_and_occurrence_placement() -> No
     assert clip_end_frame(video, 30) == 30
 
     audio = next(item for item in projected.config["clips"] if item["shot_occurrence_id"] == "occ-1" and item["app"]["astrid_shot_composition"]["source_clip_id"] == "alpha-audio")
-    assert audio["track"] == "audio"
+    # shot-alpha rev-a's child ``audio`` track is declared by several
+    # occurrences, so each gets its own instance (Plan 136 SWN-5).
+    assert audio["track"] == "occ-1~audio"
     assert audio["hold"] == 1
 
 
@@ -212,7 +214,7 @@ def test_projects_all_child_audio_clips_and_preserves_legacy_audio_as_read_only_
     legacy_audio = copy.deepcopy(revision["audio"])
 
     projected = project_shot_composition(source)
-    child_audio = [clip for clip in projected.config["clips"] if clip["track"] == "audio"]
+    child_audio = [clip for clip in projected.config["clips"] if clip["track"] == "occ-1~audio"]
 
     assert {clip["id"] for clip in child_audio} >= {"occ-1:alpha-audio", "occ-1:alpha-audio-second"}
     assert projected.graph["shot_revisions"][1]["audio"] == legacy_audio
@@ -758,6 +760,45 @@ def test_swn5_rs16_child_volume_times_occurrence_gain_reads_peak_010():
     assert clip["volume"] == 0
     assert clip["app"]["astrid_shot_composition"]["muted"] is True
     assert _swn5_peak(clip, track) == 0
+
+
+@pytest.mark.parametrize("u2_duration_ms", [3000, 2500])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_swn5_instance_key_matches_app_for_two_uses_of_one_revision(u2_duration_ms, reverse):
+    # Parity with the App (SWN-6 ``occurrenceScopedAudioTrackIds``): a child
+    # audio track id declared by more than one occurrence projects one lane
+    # per occurrence, ``<occurrence>~<id>``, whether or not the definitions
+    # are equal, and no bare ``audio`` lane. V4/V6 base: both uses of Cafe.
+    projected = project_shot_composition(
+        _swn5_graph(same_revision=True, reverse=reverse, u2_duration_ms=u2_duration_ms),
+        base_config=_swn5_base(),
+    )
+    audio_lanes = sorted(
+        track["id"] for track in projected.config["tracks"] if track["kind"] == "audio")
+    assert audio_lanes == ["occ-1~audio", "occ-2~audio", "score"]
+    assert not any(track["id"] == "audio" for track in projected.config["tracks"])
+    tracks = {track["id"]: track for track in projected.config["tracks"]}
+    for occurrence_id, window in (("occ-1", (0, 72)), ("occ-2", (72, 72 + u2_duration_ms * 24 // 1000))):
+        clip, track = _swn5_audio(projected, occurrence_id, "cafe-audio")
+        assert clip["track"] == f"{occurrence_id}~audio"
+        assert tracks[clip["track"]] == {"id": f"{occurrence_id}~audio", "kind": "audio", "volume": 0.2}
+        assert (clip_start_frame(clip, 24), clip_end_frame(clip, 24)) == window
+        assert _swn5_peak(clip, track) == pytest.approx(0.10)
+
+    # V1/V2 identity variant: the lane belongs to its occurrence, not to
+    # whichever occurrence is first.
+    identity = project_shot_composition(_swn5_graph(reverse=reverse), base_config=_swn5_base())
+    assert _swn5_audio(identity, "occ-1", "cafe-audio")[0]["track"] == "occ-1~audio"
+    assert _swn5_audio(identity, "occ-2", "bar-audio")[0]["track"] == "occ-2~audio"
+
+
+def test_swn5_single_use_keeps_the_bare_child_audio_lane():
+    # One declaring occurrence keeps the pinned rule: its own bare lane.
+    authored = _swn5_graph(same_revision=True)
+    authored["occurrences"] = authored["occurrences"][:1]
+    projected = project_shot_composition(authored, base_config=_swn5_base())
+    clip, _ = _swn5_audio(projected, "occ-1", "cafe-audio")
+    assert clip["track"] == "audio"
 
 
 def test_swn5_v4_cut_round_trip_through_detached_realm():
