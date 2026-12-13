@@ -6703,8 +6703,14 @@ class GenericPackHost:
             self._private_attempt_base_identity = (base, identity)
         return base
 
-    def _allocate_attempt_root(self, task_id: str, attempt_id: str) -> Path:
-        """Allocate the filesystem namespace for one claimed attempt."""
+    def _allocate_attempt_root(self, task_id: str, attempt_id: str, *, retry: bool = False) -> Path:
+        """Allocate the filesystem namespace for one claimed attempt.
+
+        ``retry`` is the host's own claimed-attempt path. A fresh host that
+        reruns the same Runtime attempt gets a new sibling spool and leaves
+        the original, private spool in place: the machine journal recovers
+        a reserved publication from it under the admitted owner and fence.
+        """
         from astrid.sdk.storage_ownership import ATTEMPT_ROOT_PREFIX
         if self.attempt_base is not None:
             self.attempt_base.mkdir(parents=True, exist_ok=True)
@@ -6712,7 +6718,13 @@ class GenericPackHost:
                 raise HostError("attempt_base must be an absolute non-symlink directory")
             root = self.attempt_base / f"{task_id}-{attempt_id}"
             if root.exists() or root.is_symlink():
-                raise HostError(f"attempt-base allocation already exists: {root.name}")
+                if not retry:
+                    raise HostError(f"attempt-base allocation already exists: {root.name}")
+                metadata = root.lstat()
+                if not stat.S_ISDIR(metadata.st_mode) or not platform.is_owner_only(root, directory=True):
+                    raise HostError(f"attempt-base spool custody uncertain: {root.name} is not a private "
+                                    "directory; inspect it before retrying this attempt")
+                root = self.attempt_base / f"{task_id}-{attempt_id}.retry-{secrets_module.token_hex(8)}"
             if sys.platform == "win32":
                 platform.private_directory(root)
             else:
@@ -12189,7 +12201,7 @@ class GenericPackHost:
             local_engine_admitted = self._admit_local_engine(data)
             owns_attempt = self._handoff_begin_direct_attempt()
             if exact_attempt and exact_fence is not None:
-                terminal["root"] = self._allocate_attempt_root(str(data["id"]), str(exact_attempt))
+                terminal["root"] = self._allocate_attempt_root(str(data["id"]), str(exact_attempt), retry=True)
                 if data.get("capability") == "rendering.render":
                     ack_path = terminal["root"] / NOTICE_ACK_NAME
                     try:

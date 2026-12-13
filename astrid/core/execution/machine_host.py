@@ -167,10 +167,13 @@ def _admit_machine_job(owner, selected, task_data, policy, inputs, *, root, task
 def run_machine_job_in_scope(host, record, task_data, policy, target_context, inputs, *, root, output_root,
                              cancelled, cancel_signal, task_id, attempt_id, fence, terminal):
     """Bind the driver selected alongside its owner and return the fetched outputs for harvest."""
+    import time
+
+    from astrid.core.contracts.errors import AstridError
     from astrid.core.foundation.paths import REPO_ROOT
 
     from . import phase_timing
-    from .machine_run import run_on_machine
+    from .machine_run import MachineRunCancelled, run_on_machine
 
     if record.id != "vibecomfy.run":
         raise HostError("only generation runs on a rented machine")
@@ -218,12 +221,50 @@ def run_machine_job_in_scope(host, record, task_data, policy, target_context, in
     recorder = getattr(machine, "failure_recorder", None)
     failed = recorder(job, lambda: terminal.get("machine"), job.timing) if callable(recorder) else None
 
+    poll_seconds = float(filesystem.environ.get("ASTRID_MACHINE_POLL_SECONDS") or 5.0)
+
+    def sibling_publication():
+        """The receipt of a publication a sibling retry of this attempt reserved, else None."""
+        from astrid.core.foundation.hash import canonical_json_digest
+
+        try:
+            with journal._transaction(job.attempt) as db:
+                row = journal._row(db, job.attempt)
+        except Exception:
+            return None
+        if row["destination"] is None or row["destination"] == canonical_json_digest(str(output_root)):
+            return None
+        return row["receipt"] or ""
+
+    # Retries of one attempt run in separate spools. A retry that loses the
+    # reservation never fetches or publishes its own result. It reconciles
+    # the reserved one, waits (bounded) while a sibling installs it, and
+    # stands down once that sibling acknowledged it: then the publication
+    # and its Runtime settlement belong to the sibling, not to this host.
+    recovery_deadline = time.monotonic() + float(
+        filesystem.environ.get("ASTRID_MACHINE_RECOVERY_SECONDS") or 30.0)
     try:
-        fetched = run_on_machine(
-            machine, job, destination=output_root, cancelled=cancelled,
-            poll_seconds=float(filesystem.environ.get("ASTRID_MACHINE_POLL_SECONDS") or 5.0),
-            on_claim=claimed, on_failure=failed, journal=journal,
-        )
+        while True:
+            try:
+                fetched = run_on_machine(
+                    machine, job, destination=output_root, cancelled=cancelled,
+                    poll_seconds=poll_seconds, on_claim=claimed, on_failure=failed, journal=journal,
+                )
+                break
+            except (AstridError, OSError, ValueError) as exc:
+                if isinstance(exc, MachineRunCancelled) or journal is None:
+                    raise
+                receipt = sibling_publication()
+                if receipt:
+                    from .generic_host import HostLeaseLost
+
+                    reason = "a sibling retry of this attempt holds its acknowledged machine publication"
+                    terminal.update(recorded=True, status="failed", settled=False, retain_spool=True,
+                                    error=HostLeaseLost(reason), disposition="authority_refused")
+                    raise HostLeaseLost(reason) from exc
+                if receipt is None or time.monotonic() >= recovery_deadline:
+                    raise
+                time.sleep(min(poll_seconds, 0.25))
     finally:
         # Deferred cleanup may still hold the lease active at publication.
         phase_timing.attach(terminal.get("machine"), job.timing)

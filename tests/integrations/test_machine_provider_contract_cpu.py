@@ -101,8 +101,12 @@ def driver_events(driver: Path, kind: str) -> list:
 
 
 @pytest.fixture
-def machine_journey(tmp_path, monkeypatch, real_runtime):
-    """Real Runtime + generic host serving vibecomfy.run on the example pack."""
+def machine_journey(tmp_path, monkeypatch, real_runtime, request):
+    """Real Runtime + generic host serving vibecomfy.run on the example pack.
+
+    Indirect ``"default"`` runs the host on its private default attempt
+    base instead of the F3 ``attempt_base``.
+    """
     from vibecomfy.workflow import VibeOutput, VibeWorkflow, WorkflowSource
     from vibecomfy.workflow_bundle import emit_bundle
 
@@ -132,17 +136,23 @@ def machine_journey(tmp_path, monkeypatch, real_runtime):
     owner.select_project(project_id, idempotency_key="select")
 
     packs = REPO / "astrid" / "packs"
-    host = GenericPackHost(pack_roots=[packs / "vibecomfy", packs / "generation", tmp_path / "packs"],
-        client=RuntimeProtocolClient(daemon.endpoint, daemon.worker_token),
-        attempt_base=tmp_path / "attempts",
-        credential_source={"BURST_KEY": "synthetic-burst", "RENTED_KEY": "synthetic-rented"})
+    attempt_base = None if getattr(request, "param", None) == "default" else tmp_path / "attempts"
+
+    def new_host():
+        return GenericPackHost(pack_roots=[packs / "vibecomfy", packs / "generation", tmp_path / "packs"],
+            client=RuntimeProtocolClient(daemon.endpoint, daemon.worker_token),
+            attempt_base=attempt_base,
+            credential_source={"BURST_KEY": "synthetic-burst", "RENTED_KEY": "synthetic-rented"})
+
+    host = new_host()
     host.discover()
     host.preflight()
     host.register()
     worker = threading.Thread(target=host.run, kwargs={"poll_seconds": 0.02}, daemon=True)
     worker.start()
     state = SimpleNamespace(client=client, project=project_id, tmp=tmp_path,
-                            documented=documented, host=host, worker=worker, daemon=daemon)
+                            documented=documented, host=host, worker=worker, daemon=daemon,
+                            new_host=new_host)
     try:
         yield state
     finally:
@@ -699,3 +709,155 @@ def test_retained_cancellation_settles_through_the_host(machine_journey):
     assert [event[1] for event in events] == ["claim", "begin", "start", "poll", "cancel", "release", "done"]
     assert ("rented", "release", False) in events
     _assert_unconfirmed_stop(calls)
+
+
+class _HostLost(Exception):
+    """The original host stops here; it never acknowledges its own step."""
+
+
+def _journal_rows(state):
+    """The host journal's reserved publication and process evidence, read only."""
+    import sqlite3
+    from contextlib import closing
+
+    path = state.tmp / "machine" / "machine-attempts" / "attempts.sqlite3"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        return [dict(row) for row in db.execute(
+            "SELECT * FROM attempts LEFT JOIN publication_evidence USING (identity)")]
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("machine_journey", ["attempt_base", "default"], indirect=True)
+@pytest.mark.parametrize("lost", ["before_id", "after_id", "after_install"])
+def test_fresh_hosts_recover_the_original_per_call_attempt(machine_journey, lost):
+    """R1.2: two fresh hosts retry one crashed attempt in their own spools.
+
+    The original host stops after submission (before or after the durable
+    call ID) or after installing its output and before acknowledging the
+    publication. Two new GenericPackHost instances then race the same
+    Runtime claim through the ordinary allocation path. The provider sees
+    one submission, the Runtime one settlement with the reserved process
+    evidence, and the journal at most one installed publication.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    from astrid.core.execution import machine_attempts
+    from astrid.core.foundation.hash import canonical_json_digest
+
+    state = machine_journey
+    module = _warm_driver(state, BURST)
+    journal = machine_attempts.SQLiteMachineAttemptJournal
+    hook = "commit_publication" if lost == "after_install" else "commit_call_id"
+    commit, reserve, install = getattr(journal, hook), journal.reserve_publication, machine_attempts._install
+    crashed, release, armed = threading.Event(), threading.Event(), threading.Lock()
+    claims, reserved, installs, fetched, settlements = [], [], [], [], []
+
+    def interrupt(self, *args):
+        if not armed.acquire(blocking=False):
+            return commit(self, *args)
+        if lost == "after_id":
+            commit(self, *args)
+        crashed.set()
+        release.wait(timeout=600)
+        raise _HostLost("the original host is gone")
+
+    def reserve_publication(self, *args, **kwargs):
+        won = reserve(self, *args, **kwargs)
+        reserved.append(won)
+        return won
+
+    def record_install(staging, destination):
+        installs.append(destination)
+        return install(staging, destination)
+
+    def fetch(original, driver, call_id, destination):
+        result = original(driver, call_id, destination)
+        fetched.append(1001 + len(fetched))  # each fetch is a distinct remote process
+        return {**result, "process_id": fetched[-1]}
+
+    def capture(execute):
+        def run(claim, **kwargs):
+            claims.append(claim)
+            return execute(claim, **kwargs)
+        return run
+
+    def recorded(name, operation):
+        def call(*args, **kwargs):
+            try:
+                result = operation(*args, **kwargs)
+            except Exception:
+                settlements.append((name, False))
+                raise
+            settlements.append((name, True))
+            return result
+        return call
+
+    mark = len(module.EVENTS)
+    hosts = []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(journal, hook, interrupt)
+        patch.setattr(journal, "reserve_publication", reserve_publication)
+        patch.setattr(machine_attempts, "_install", record_install)
+        _provider_hook(patch, module, "_PerCallDriver", "fetch", fetch)
+        patch.setattr(state.host, "_execute_claimed_task", capture(state.host._execute_claimed_task))
+        try:
+            started = _image(state, BURST, wait=False)
+            assert crashed.wait(timeout=120), "the original host never reached the interruption"
+            assert len(claims) == 1
+            original_roots = {path.resolve() for path in installs}
+            for _ in range(2):
+                host = state.new_host()
+                hosts.append(host)
+                host.discover()
+                host.preflight()
+                # A restarted host resumes the durable claim, with its epoch.
+                host.client._attempt_runtime_epochs.update(state.host.client._attempt_runtime_epochs)
+                for name in ("settle", "fail", "cancel"):
+                    patch.setattr(host.client, name, recorded(name, getattr(host.client, name)))
+            barrier = threading.Barrier(2)
+
+            def retry(host):
+                barrier.wait(timeout=30)
+                try:
+                    return host._execute_claimed_task(claims[0])
+                except Exception as error:  # noqa: BLE001 - a refused loser is evidence, not a failure
+                    return error
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                outcomes = list(pool.map(retry, hosts))
+            shown = state.client.tasks.show(started.kernel_task_id)
+            assert shown.ok, shown.to_dict()
+            task = shown.data
+        finally:
+            release.set()
+            if not claims or state.client.tasks.show(started.kernel_task_id).data["state"] not in {
+                    "succeeded", "completed", "failed", "cancelled"}:
+                # A refused retry keeps replaying until the Runtime settles; end it.
+                state.client.tasks.cancel(started.kernel_task_id)
+            for host in hosts:
+                host.shutdown()
+
+    assert task["state"] in {"succeeded", "completed"}, (task["state"], outcomes, settlements)
+    assert [name for name, accepted in settlements if accepted] == ["settle"], (settlements, outcomes)
+    events = module.EVENTS[mark:]
+    assert [event[1] for event in events if event[1] == "submit"] == ["submit"]
+    assert any(event[1] == "recover" for event in events) == (lost == "before_id")
+
+    rows = [row for row in _journal_rows(state) if row["call_id"] == task["result"]["machine"]["id"]]
+    assert len(rows) == 1 and rows[0]["receipt"] is not None
+    row = rows[0]
+    # The Runtime publishes the reserved process evidence, never a later fetch.
+    assert task["result"]["machine"]["process_id"] == row["process_id"]
+    if lost == "after_install":
+        assert fetched == [1001] and row["process_id"] == 1001 and len(original_roots) == 1
+    else:
+        assert row["process_id"] in fetched and original_roots == set()
+    # One reservation; one install at the reserved destination. Other
+    # installs are verified copies into a retry's own spool.
+    assert reserved.count(True) == 1
+    assert [path for path in installs if canonical_json_digest(str(path)) == row["destination"]] == [
+        next(path for path in installs if canonical_json_digest(str(path)) == row["destination"])]
+    result = SimpleNamespace(task_id=started.kernel_task_id)
+    managed = _managed_result_rows(state, result)
+    assert len(managed) == 1 and managed[0]["digest"] == "sha256:" + _sha256(module.RESULT_PNG)
