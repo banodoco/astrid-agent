@@ -92,6 +92,10 @@ jobs:
           print(json.dumps(c, indent=1))
           PY
           python agent/scripts/check_journey_evidence.py --candidate "$RUNNER_TEMP/candidate.json" --app-checkout app --prepare-only
+          # The driver asks the candidate-agent checkout whether the pinned (here: overridden) Agent has the
+          # install consent gate; give it that commit's objects without moving its HEAD.
+          git -C candidate-agent fetch -q "$PWD/agent" "$(git -C agent rev-parse HEAD)"
+          git -C candidate-agent show "$(git -C agent rev-parse HEAD):astrid/installer/cli.py" | grep -c -- "--yes"
           echo "Agent installed (source override): $(git -C agent rev-parse HEAD)"
           echo "Runtime installed (source override): $(git -C override-runtime rev-parse HEAD)"
       - name: Establish Linux user service manager (journey.yml step, this row)
