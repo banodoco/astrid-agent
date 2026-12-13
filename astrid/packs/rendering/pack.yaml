@@ -1449,6 +1449,11 @@ rendering:
   effects/text-card:
     type: element
     path: rendering/elements/effects/text-card/element.yaml
+    resources:
+    - kind: implementation
+      path: rendering/elements/effects/text-card/component.tsx
+    - kind: support
+      path: shared/clip-effects.ts
   transitions/cross-fade:
     type: element
     path: rendering/elements/transitions/cross-fade/element.yaml

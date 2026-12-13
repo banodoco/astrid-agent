@@ -120,7 +120,7 @@ verified file; an existing track of the wrong kind refuses.
   `.trim(in, out)` then sets the source window. `label=` names the clip;
   without it the editor generates a name. It is not supported for still
   images inside a shot.
-- **`t.add_text(text, at=, hold=, track="titles", id=)`**: plain text at `at`
+- **`t.add_text(text, at=, hold=, track="titles", id=, subtitle=)`**: plain text at `at`
   timeline seconds for `hold` seconds. A missing track is created above
   the top picture track, so the text paints over the picture; an existing
   track is used where it is, never moved. It takes no position or style
