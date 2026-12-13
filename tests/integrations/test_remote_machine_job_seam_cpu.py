@@ -71,6 +71,26 @@ def _owned_cpu_engine(provider, installed, monkeypatch):
             read_peer_events(provider, records)
 
 
+def _export_progress(command, monkeypatch):
+    """Apply the controller launch's own ASTRID_PROGRESS_PATH export, as the pod shell would."""
+    line = next(line for line in command.splitlines() if "ASTRID_PROGRESS_PATH=" in line)
+    export, assignment = shlex.split(line)
+    key, path = assignment.split("=", 1)
+    assert export == "export"
+    monkeypatch.setenv(key, path)
+    return Path(path)
+
+
+def _observe_engine(name, monkeypatch):
+    """Count the selected engine's execute calls with the job identity the runner attached."""
+    engine = entries.engine_table()[name]
+    seen = []
+    real = engine.execute
+    monkeypatch.setattr(engine, "execute", lambda job: seen.append(
+        (job["engine"], job["entry"], job["task_identity"], job["attempt_identity"])) or real(job))
+    return seen
+
+
 @pytest.mark.parametrize("admitted", [False, True], ids=["legacy", "admitted"])
 def test_controller_shipped_default_job_runs_on_the_real_local_path(
         tmp_path, monkeypatch, pinned_managed_install, admitted):  # noqa: F811
@@ -160,11 +180,85 @@ def test_controller_shipped_default_job_runs_on_the_real_local_path(
     job_path.write_bytes(transport.uploads[str(job_path)])
 
     provider = SlotPod(tmp_path / 'claim.json', tmp_path / 'attempts', _slot_classes(slot))
+    progress = _export_progress(started[0], monkeypatch)
+    executed = _observe_engine("comfyui", monkeypatch)
     with _owned_cpu_engine(provider, pinned_managed_install, monkeypatch):
         manifest = run_job(identifier, job_path, Path(remote.remote_root) / 'out', mode=mode)
+    # Plan 12 E1: the shipped job ran through ComfyUI's own execute, once, under its attached identity.
+    assert executed == [("comfyui", identifier, "task", "attempt")]
+    assert json.loads(progress.read_text())["phase"]
+    result_file = Path(remote.remote_root) / 'out' / manifest['managed_generation_result_path']
+    assert len(hashlib.sha256(result_file.read_bytes()).hexdigest()) == 64
     assert (Path(remote.remote_root) / 'out' / manifest['managed_generation_result_path']).is_file()
     assert provider.comfy.prompts and not provider.comfy.rejections
     assert provider.comfy.views, 'the real runner never retrieved an engine output'
     seeds = [node['inputs']['noise_seed'] for node in provider.comfy.prompts[-1]['prompt'].values()
              if node['class_type'] == 'RandomNoise']
     assert seeds == [shipped['bindings']['seed']]
+
+
+STUB_PACKS = Path(__file__).resolve().parents[1] / "fixtures" / "engines"
+
+
+def test_controller_shipped_stub_engine_job_runs_on_the_real_local_path(tmp_path, monkeypatch):
+    """Plan 12 E1: a second engine with no ComfyUI imports takes the same shipped path unedited.
+
+    machine.start's real uploads and launch command -> unmodified run_job -> the stub's execute.
+    """
+    import sys
+
+    from astrid.core.pack.discovery import ASTRID_PACKS_PATH_ENV
+
+    monkeypatch.setenv(ASTRID_PACKS_PATH_ENV, str(STUB_PACKS))
+    entries.engine_table.cache_clear()
+    try:
+        stub = entries.engine_table()["stub"]
+        calls = sys.modules[type(stub).__module__].CALLS
+        calls.clear()
+        comfy = _observe_engine("comfyui", monkeypatch)
+        folder = tmp_path / 'controller'
+        folder.mkdir()
+        (folder / 'workflow.py').write_text("# stub engine job; no ComfyUI graph\n")
+        transport, owner = FileTransport(), LeaseOwner()
+        started = []
+
+        def job_start(command, *, job_id):
+            started.append(command)
+            return {'id': job_id, 'dir': str(tmp_path / 'pod-agent' / job_id)}
+        adapter = SimpleNamespace(placement=transport, lease_owner=owner)
+        state = SimpleNamespace(note=lambda *args, **kwargs: None)
+        lease = machine.MachineLease(SimpleNamespace(claim=owner.record),
+            SimpleNamespace(ops=SimpleNamespace(job_start=job_start)), state, {}, False)
+        monkeypatch.setattr(machine, 'RUNS_ROOT', str(tmp_path / 'pod' / 'runs'))
+        inputs = {'python': str(folder / 'workflow.py'), 'workflow_inputs': json.dumps({'prompt': 'p'})}
+        job = MachineJob(entry=None, mode=None, policy={"kind": "runpod", "engine": "stub"}, inputs=inputs,
+            invocation_id='task:attempt', task_id='task', attempt_id='attempt',
+            scratch=folder, progress_path=folder / 'progress.json', align='trust',
+            requirements=stub.requirements(None, None),
+            input_identity={'python': hashlib.sha256((folder / 'workflow.py').read_bytes()).hexdigest()},
+            attempt=MachineAttempt("account", "project", "runpod-binding", "task", "attempt", "a" * 64, 3))
+        remote = machine.RunPodMachine(adapter).start(lease, job)
+        job_path = Path(remote.remote_root) / 'job.json'
+        assert job_path.read_bytes() == transport.uploads[str(job_path)]
+        shipped = json.loads(job_path.read_bytes())
+        assert shipped["admission"]["engine_ref"] == "stub"
+        export, assignment = shlex.split(started[0].splitlines()[0])
+        key, digest = assignment.split("=", 1)
+        assert export == "export" and key == MachineJob.WORKER_DIGEST_ENV
+        monkeypatch.setenv(key, digest)
+        progress = _export_progress(started[0], monkeypatch)
+
+        out = Path(remote.remote_root) / 'out'
+        result = run_job("workflow", job_path, out)
+        assert calls == [{"entry": "workflow", "task": "task", "attempt": "attempt"}]
+        assert comfy == []  # the common runner never chose ComfyUI for the stub's job
+        assert json.loads(progress.read_text())["phase"] == "prepare"
+        assert result["sha256"] == hashlib.sha256((out / "stub.json").read_bytes()).hexdigest()
+
+        # The admitted engine binds the worker: a job naming another engine is refused before execution.
+        job_path.write_text(json.dumps({**shipped, "engine": "comfyui"}))
+        with pytest.raises(JobInputError, match="admitted request"):
+            run_job("workflow", job_path, out)
+        assert len(calls) == 1
+    finally:
+        entries.engine_table.cache_clear()

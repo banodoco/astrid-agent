@@ -106,8 +106,8 @@ def test_job_runs_h3_build_and_after_outputs_once_each(tmp_path, monkeypatch, pr
         assert kwargs["manifest"]["engine"] == "comfyui"
         if prepared:
             assert json.loads(kwargs["workflow_inputs"])["seed"] == 987
-            from vibecomfy.workflow_bundle import load_bundle
             from vibecomfy.security.provenance import Provenance
+            from vibecomfy.workflow_bundle import load_bundle
             built = load_bundle(workflow, trust=Provenance.USER_CONFIRMED).workflow
             assert built.inputs["seed"].value == 987
         assert Path(sealed["job_dir_during_run"], "h3", "build-state.json").is_file()  # build ran first
@@ -138,8 +138,73 @@ def test_job_runs_h3_build_and_after_outputs_once_each(tmp_path, monkeypatch, pr
     monkeypatch.setattr(managed_preparation, "ManagedEnginePreparation", Preparation)
     monkeypatch.setattr(managed_preparation, "preparation_scope", lambda report: contextlib.nullcontext())
     monkeypatch.setattr(action, "_run_and_settle", settle)
+    comfyui = entries.engine_table()["comfyui"]
+    executed = []
+    real_execute = comfyui.execute
+    monkeypatch.setattr(comfyui, "execute", lambda job: executed.append(job["engine"]) or real_execute(job))
     run_job("h3", job, tmp_path / "out")
+    assert executed == ["comfyui"]  # Plan 12 E1: the H3 default runs through ComfyUI's execute once
     assert builds == [1] and hooks == [1]
     assert preparations == ["prepare", "close"]
     assert sealed["composed"] != sealed["raw"]
     assert not Path(sealed["job_dir_during_run"]).exists()  # removed when the job ends
+
+
+# Plan 12 E1: the common runner dispatches through the selected engine's execute.
+STUB_PACKS = Path(__file__).resolve().parents[2] / "fixtures" / "engines"
+
+
+@pytest.fixture
+def stub_engine(monkeypatch):
+    import sys
+
+    from astrid.core.pack.discovery import ASTRID_PACKS_PATH_ENV
+
+    monkeypatch.setenv(ASTRID_PACKS_PATH_ENV, str(STUB_PACKS))
+    entries.engine_table.cache_clear()
+    engine = entries.engine_table()["stub"]
+    calls = sys.modules[type(engine).__module__].CALLS
+    calls.clear()
+    yield engine, calls
+    entries.engine_table.cache_clear()
+
+
+def _stub_job(tmp_path, **extra):
+    job = tmp_path / "job.json"
+    job.write_text(json.dumps({"schema": "astrid.machine-job.v1", "entry": None, "mode": None, "align": "trust",
+                               "inputs": {"source": "stub-only", "prompt": "p"}, **extra}))
+    return job
+
+
+def test_stub_engine_executes_once_through_the_common_runner(tmp_path, monkeypatch, stub_engine):
+    _, calls = stub_engine
+    comfyui = entries.engine_table()["comfyui"]
+    comfy_calls = []
+    monkeypatch.setattr(comfyui, "execute", lambda job: comfy_calls.append(job) or pytest.fail("comfyui ran"))
+    result = run_job("workflow", _stub_job(tmp_path, engine="stub", task_identity="t1"), tmp_path / "out")
+    assert calls == [{"entry": "workflow", "task": "t1", "attempt": "-"}]
+    assert comfy_calls == []
+    body = (tmp_path / "out" / "stub.json").read_bytes()
+    assert result["engine"] == "stub" and result["sha256"] == hashlib.sha256(body).hexdigest()
+
+
+def test_comfyui_default_executes_once_and_stub_never(tmp_path, monkeypatch, stub_engine):
+    _, calls = stub_engine
+    comfyui = entries.engine_table()["comfyui"]
+    seen = []
+    monkeypatch.setattr("astrid.packs.vibecomfy.local_job.run_dispatched_job",
+                        lambda job: seen.append((job["engine"], job["entry"])) or {"outputs": []})
+    real_execute = comfyui.execute
+    executed = []
+    monkeypatch.setattr(comfyui, "execute", lambda job: executed.append(1) or real_execute(job))
+    run_job("workflow", _stub_job(tmp_path), tmp_path / "out")
+    assert executed == [1] and seen == [("comfyui", "workflow")] and calls == []
+
+
+def test_engine_without_admitted_implementation_is_refused_before_execution(tmp_path, stub_engine):
+    from astrid.core.generation.local_job import JobInputError
+
+    _, calls = stub_engine
+    with pytest.raises(JobInputError, match="no admitted generation.engine contribution implements 'absent'"):
+        run_job("workflow", _stub_job(tmp_path, engine="absent"), tmp_path / "out")
+    assert calls == [] and not (tmp_path / "out").exists()

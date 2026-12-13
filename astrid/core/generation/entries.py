@@ -1193,7 +1193,10 @@ def engine_table() -> dict[str, Any]:
     table = {}
     for contribution in registry.contributions("generation.engine"):
         engine = registry.entry(contribution)
-        table[getattr(engine, "name", contribution.id.rsplit(".", 1)[-1])] = engine
+        name = getattr(engine, "name", contribution.id.rsplit(".", 1)[-1])
+        if name in table:  # Plan 12 E1: one admitted owner per engine name, never the last loaded
+            raise ValueError(f"two generation.engine contributions claim engine {name!r}")
+        table[name] = engine
     return table
 
 
@@ -1203,9 +1206,12 @@ def requirements(entry: Mapping[str, Any], inputs: Any = None) -> dict[str, Any]
     The entry's engine builds it and validates its own ``extra``.
     """
     carried = entry.get("requirements")
+    name = entry.get("engine")
     if isinstance(carried, Mapping) and {"engine", "base", "models", "extra"} <= set(carried):
+        if name and carried["engine"] != name:
+            raise ValueError(f"entry engine {name!r} differs from its carried {carried['engine']!r} manifest")
         return dict(carried)  # a described entry already carries its manifest
-    engine = engine_table().get(entry.get("engine") or "comfyui")
+    engine = engine_table().get(name or "comfyui")
     if engine is None:
         raise ValueError(f"no generation.engine contribution for {entry.get('engine')!r}")
     return engine.requirements(entry, inputs)

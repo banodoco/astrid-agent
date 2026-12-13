@@ -320,8 +320,10 @@ def _generation_controls(*, engine, consent):
             selected = canonical_engine(engine)
         except ValueError as exc:
             raise GenerationInputError(str(exc)) from exc
-        if selected != 'comfyui':
-            raise GenerationInputError('Phase 1 target generation supports only comfyui')
+        # Plan 12 E1: an engine is valid when an admitted generation.engine implements it.
+        from astrid.core.generation.entries import engine_table
+        if not callable(getattr(engine_table().get(selected), 'execute', None)):
+            raise GenerationInputError(f'no admitted generation.engine contribution implements {selected!r}')
     from astrid.core.generation.consent import consent_scope
     if not isinstance(consent, (tuple, list)):
         raise GenerationInputError('consent must be a sequence of user_env or code=<token> choices; rent with `astrid machines claim`')
@@ -2019,6 +2021,12 @@ class GenerationFacade:
 
         requested_align = controls.pop('align', None)  # None: not asked for; RunPod then aligns, local checks
         align = _align_mode(requested_align or 'check')
+        requested_engine = controls.pop('engine', None)  # canonical and admitted by _generation_controls
+        if requested_engine is not None:
+            from astrid.core.generation.targets import canonical_engine
+            requested_engine = canonical_engine(requested_engine)
+            if _preview is not None and _preview["target"]["engine"] != requested_engine:
+                raise GenerationInputError("the selected generation engine changed after preview")
 
         if execution not in {None, "local"}:
             raise CapabilityValidationError(
@@ -2114,6 +2122,16 @@ class GenerationFacade:
                 + '; '.join(f'{identifier}: {exc}' for identifier, exc in filtered),
                 code='generation_route_unqualified', recovery_command=filtered[0][1].fix)
         candidates = qualified
+        if requested_engine is not None and candidates:
+            # Only entries the chosen engine implements remain; refuse before any provisioning.
+            compatible = [(source, candidate) for source, candidate in candidates
+                          if ((candidate.get('engine') if source == 'workflow' else None) or 'comfyui')
+                          == requested_engine]
+            if not compatible:
+                identifier = candidates[0][1].id if candidates[0][0] == 'catalog' else candidates[0][1]['id']
+                raise GenerationInputError(
+                    f"entry {identifier!r} has no {requested_engine!r} implementation; nothing was provisioned")
+            candidates = compatible
         if candidates and candidates[0][0] == 'workflow':
             discovery.complete_ready(candidates[0][1])
         default_id = (candidates[0][1].id if candidates[0][0] == 'catalog'
@@ -2254,6 +2272,8 @@ class GenerationFacade:
                             candidate = workflow_entries.attach_hooks(candidate, candidate_inputs, _job_dirs[-1])
                         if _preview is not None:
                             remote_engine = _preview["target"]["engine"]
+                        elif requested_engine is not None:
+                            remote_engine = requested_engine
                         elif admitted.runpod:
                             remote_engine = workflow_entries.runpod_engine(candidate if source == "workflow" else
                                 discovery.find_entry(template) if template else None)
