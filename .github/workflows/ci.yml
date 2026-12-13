@@ -13,8 +13,11 @@ on:
     branches: ["release/*/main"]
   workflow_dispatch:
 
+# A push to release/<N>/main is never cancelled. Its group also carries the commit SHA so that pushes of different
+# commits run side by side instead of queueing behind each other (one push waited 1h53 in a shared per-ref group, and
+# a shared group keeps only one pending run). Every other ref keeps the per-ref group and its cancel-in-progress rule.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main')) && format('-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/int/r1' && !(startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main')) }}
 
 env:
