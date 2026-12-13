@@ -147,11 +147,12 @@ def test_renderer_authoring_cli_has_no_unadmitted_smoke_render_route() -> None:
 def test_attached_render_module_and_nested_runner_are_deleted() -> None:
     assert not (ROOT / "astrid/core/rendering/attached.py").exists()
     for path in (
-        ROOT / "astrid/packs/editorial/actions/human_notes/run.py",
-        ROOT / "astrid/packs/video_editing/actions/cut/run.py",
-        ROOT / "astrid/packs/video_editing/actions/cut/resume.py",
-        ROOT / "astrid/packs/video_editing/actions/hype/steps.py",
-        ROOT / "astrid/packs/video_editing/actions/iteration_video/run.py",
+        ROOT / "astrid/packs/rendering/actions/render/run.py",
+        ROOT / "astrid/packs/rendering/actions/render/managed_timeline.py",
+        ROOT / "astrid/packs/rendering/actions/assemble_timeline/run.py",
+        ROOT / "astrid/packs/rendering/actions/timeline_storyboard/run.py",
+        ROOT / "astrid/packs/rendering/actions/timeline_prepare_import/run.py",
+        ROOT / "astrid/packs/rendering/actions/timeline_export_plan/run.py",
     ):
         source = path.read_text()
         assert "invoke_attached_render" not in source

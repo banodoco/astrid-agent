@@ -258,7 +258,8 @@ def test_supported_cleanup_paths_use_kernel_custody_and_anchored_group_signal():
     paths = ("astrid/core/execution/process_group.py", "astrid/core/execution/platform_helpers.py",
              "astrid/core/execution/generic_host.py",
              "astrid/sdk/host_bootstrap.py", "astrid/sdk/rendering.py", "astrid/core/rendering/transport.py",
-             "astrid/packs/video_editing/actions/hype/runner.py")
+             "astrid/packs/runpod/worker_process.py",
+             "astrid/packs/rendering/actions/render/task_adapter.py")
     recovery_calls = []
     for relative in paths:
         source = ast.parse((ROOT / relative).read_text())

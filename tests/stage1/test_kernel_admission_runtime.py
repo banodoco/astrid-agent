@@ -63,24 +63,38 @@ def test_admission_and_normal_callers_have_no_local_composition() -> None:
         Path(__file__).parents[2]
         / "astrid"
         / "packs"
-        / "video_editing"
+        / "generation"
         / "actions"
-        / "thumbnail_maker"
+        / "generate_image"
         / "run.py",
         Path(__file__).parents[2]
         / "astrid"
         / "packs"
-        / "video_editing"
+        / "generation"
         / "actions"
-        / "event_talks"
+        / "generate_video"
         / "run.py",
         Path(__file__).parents[2]
         / "astrid"
         / "packs"
-        / "video_editing"
+        / "rendering"
         / "actions"
-        / "hype"
-        / "project_adapter.py",
+        / "assemble_timeline"
+        / "run.py",
+        Path(__file__).parents[2]
+        / "astrid"
+        / "packs"
+        / "rendering"
+        / "actions"
+        / "timeline_storyboard"
+        / "run.py",
+        Path(__file__).parents[2]
+        / "astrid"
+        / "packs"
+        / "rendering"
+        / "actions"
+        / "timeline_prepare_import"
+        / "run.py",
     ]
     forbidden = {"compose_standard_application", "derive_database_path", "UnitOfWork"}
     for path in paths:
