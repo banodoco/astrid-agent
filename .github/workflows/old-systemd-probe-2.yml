@@ -24,9 +24,27 @@ jobs:
         run: |
           systemctl --version | head -1
           lsb_release -ds
+      - name: User manager state before setup
+        continue-on-error: true
+        run: |
+          uid=$(id -u); uptime
+          systemctl is-system-running || true
+          loginctl show-user "$uid" -p Linger -p State 2>&1 || true
+          systemctl --no-pager status "user@$uid.service" 2>&1 | head -15 || true
       - name: Establish user manager (scripts/ci_linux_user_manager.sh)
+        id: um
         continue-on-error: true
         run: bash scripts/ci_linux_user_manager.sh "$RUNNER_TEMP/probe-root"
+      - name: Diagnose and retry user manager setup
+        if: steps.um.outcome == 'failure'
+        continue-on-error: true
+        run: |
+          uid=$(id -u)
+          systemctl --no-pager --full status "user@$uid.service" 2>&1 | head -40 || true
+          sudo journalctl --no-pager -b -u "user@$uid.service" -u "user-runtime-dir@$uid.service" 2>&1 | tail -60 || true
+          sleep 10
+          rm -rf "$RUNNER_TEMP/probe-root2"
+          bash scripts/ci_linux_user_manager.sh "$RUNNER_TEMP/probe-root2"; echo "retry rc=$?"
       - name: Probe --timestamp=utc while the unit runs
         continue-on-error: true
         run: |
