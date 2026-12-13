@@ -1317,7 +1317,12 @@ def test_t9_actual_executor_child_loads_pinned_callable_and_settles_output(tmp_p
     assert len(calls) == 1 and calls[0]["child_pid"] == marker["child_pid"]
     assert not (tmp_path / "ordinary-call.json").exists()
     assert (case[5] / "manifest.json").is_file()
-    assert list((case[5] / "artifacts").iterdir())[0].read_bytes() == b"offline fake-media bytes"
+    # CT-3 (Plan 32) moves the verified output from producer staging (artifacts/)
+    # into the host spool; read it at the path the manifest publishes.
+    published = json.loads((case[5] / "manifest.json").read_text())["outputs"][0]
+    assert published["role"] == "result" and published["path"].startswith("outputs/")
+    assert (case[5] / published["path"]).read_bytes() == b"offline fake-media bytes"
+    assert not list((case[5] / "artifacts").iterdir())
 
 
 @pytest.mark.parametrize("failure", ["paired-hash", "candidate-hash", "candidate-path", "candidate-classification", "fixture-pin", "executor-pin", "unqualified-profile", "deployment-qualified", "inventory-drift", "missing-profile", "evidence-alias", "missing-attempt"])
