@@ -47,14 +47,16 @@ candidate.
 
 For Character Swap, source-free use needs no timeline media. Source-backed use
 accepts one bounded video timeline at frame zero with explicit video edit
-permissions. The current preparation probes the timeline container for an audio stream; the composer
+permissions, or one frame-zero video prefix with an explicit range shorter than
+`duration`, which it continues. The current preparation probes the timeline container for an audio stream; the composer
 preserves source audio where it exists and uses generated audio for uncovered
 intervals. Explicit audio preservation requires a source audio stream. The
 composer applies temporal video permissions, including resolved image masks,
 and whole-stream audio intervals. Character Swap accepts full-frame masks or
 resolved image-mask assets; rectangle/polygon geometry masks, channel-specific
-audio edits, continuation, audio-only timelines, and separate timeline audio or
-image anchors fail before execution. These are Character Swap limits. Ordinary
+audio edits, a prefix continuation whose range is omitted or end-relative,
+audio-only timelines, and separate timeline audio or image anchors fail before
+execution. These are Character Swap limits. Ordinary
 source-backed edits admit regional `mask_asset` requests through the native
 masked-edit route; ordinary edits cannot regenerate audio and keep source audio.
 Runtime raw publication and local candidate verification remain separate from
@@ -63,7 +65,8 @@ publication was accepted.
 
 The request.v2 schema has no `operation` field. It requires `version: 2`, a
 non-empty `prompt`, a `media` list, and `settings`; optional fields include
-`duration` and `continuation`. For example, a source-free request with one
+`duration` and `output`. The retired `continuation` field is refused; a
+frame-zero video prefix shorter than `duration` is the continuation. For example, a source-free request with one
 image reference is:
 
 ```json
@@ -93,9 +96,10 @@ feature the selected route cannot represent.
 Runtime admission and RunPod lifecycle remain Astrid/VibeComfy
 responsibilities.
 
-References are an ordered request list. The current continuation graph accepts
-up to two image references; generation accepts one to nine; the edit graph
-accepts none. Excess references fail admission or compilation. There is no
+References are an ordered request list. Generation accepts one to nine image
+references; a frame-zero prefix continuation uses the same reference builder
+slots (up to nine images, three videos and three audio clips, twelve
+conditioning files in total); the edit graph accepts none. Excess references fail admission or compilation. There is no
 request-level `reference_strategy` or project-specific
 workflow selection.
 

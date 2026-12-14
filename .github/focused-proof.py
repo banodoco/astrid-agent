@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Validate focused-proof selectors and run each separately with a JUnit report."""
-import json
 import os
 import re
 import subprocess
@@ -10,7 +9,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 KIND = 'python'
-ENGINE_DEPS_LANE = ['bash', 'scripts/worker-env/h3-engine-deps.sh']
+H3_ENGINE_TEST = 'tests/packs/h3_av/test_pack_testkit.py'
+H3_ENGINE_LANE = ['bash', 'scripts/worker-env/h3-engine-deps.sh']
 
 if KIND == "python":
     SIMPLE = r"tests/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.py(?:::[A-Za-z0-9_][A-Za-z0-9_]*(?:\[[A-Za-z0-9_.-]+\])?)*"
@@ -53,14 +53,12 @@ def deselections(value):
         raise ValueError("deselect is only supported for pytest")
     return chosen
 
-def pytest_command(selector, report, deselect=(), *, declared, exact_node_marker_override=True):
-    engine = uses_engine_deps(selector, declared)
-    pytest = [*ENGINE_DEPS_LANE, 'run'] if engine else [sys.executable, '-m', 'pytest']
-    command = [*pytest, '-q', '-rA']
-    # An explicit ordinary node opts in only for this run. Keep the engine lane's marker.
-    if not engine and exact_node_marker_override and '::' in selector:
-        command.extend(['-m', ''])
-    return [*command, selector, *(arg for node in deselect for arg in ('--deselect', node)), f'--junitxml={report}']
+def pytest_command(selector, report, deselect=(), exact_node_marker_override=True):
+    pytest = [*H3_ENGINE_LANE, 'run'] if uses_h3_engine(selector) else [sys.executable, '-m', 'pytest']
+    # An exact node names one case, so the repository's default marker deselection
+    # must not silently skip it; a whole file keeps that deselection.
+    marker = ['-m', ''] if exact_node_marker_override and '::' in selector else []
+    return [*pytest, '-q', '-rA', *marker, selector, *(arg for node in deselect for arg in ('--deselect', node)), f'--junitxml={report}']
 
 def trailer(message):
     # git's trailer parser excludes lookalikes in the body and handles the final block.
@@ -70,26 +68,8 @@ def trailer(message):
         raise ValueError('expected exactly one Proof: trailer')
     return values[0]
 
-def engine_deps_files(root):
-    """Read pack-local test declarations; only files within that pack may route."""
-    declared = set()
-    for path in sorted(root.glob('tests/packs/*/focused-proof.json')):
-        value = json.loads(path.read_text(encoding='utf-8'))
-        if (not isinstance(value, dict) or set(value) != {'engine_deps'}
-                or not isinstance(value['engine_deps'], list)):
-            raise ValueError(f'{path}: expected an engine_deps file list')
-        prefix = path.parent.relative_to(root).as_posix()
-        for filename in value['engine_deps']:
-            if not isinstance(filename, str) or '::' in filename:
-                raise ValueError(f'{path}: engine_deps entries must be relative test files')
-            selector = f'{prefix}/{filename}'
-            if selectors(selector) != [selector] or not (root / selector).is_file():
-                raise ValueError(f'{path}: invalid engine_deps file {filename!r}')
-            declared.add(selector)
-    return declared
-
-def uses_engine_deps(selector, declared):
-    return selector.split('::', 1)[0] in declared
+def uses_h3_engine(selector):
+    return selector.split('::', 1)[0] == H3_ENGINE_TEST
 
 def run(*, exact_node_marker_override=True):
     explicit = os.environ.get('PROOF_SELECTORS', '')
@@ -98,18 +78,14 @@ def run(*, exact_node_marker_override=True):
     deselect = deselections(os.environ.get('PROOF_DESELECT', ''))
     reports = Path(os.environ['REPORT_DIR'])
     reports.mkdir(parents=True, exist_ok=True)
-    declared = engine_deps_files(Path(__file__).resolve().parents[1]) if KIND == 'python' else set()
-    if any(uses_engine_deps(selector, declared) for selector in chosen):
-        subprocess.run([*ENGINE_DEPS_LANE, 'setup'], check=True)
+    if any(uses_h3_engine(selector) for selector in chosen):
+        subprocess.run([*H3_ENGINE_LANE, 'setup'], check=True)
     failed = False
     for index, selector in enumerate(chosen):
         report = reports / f'proof-{index + 1}.xml'
         if KIND == 'python':
-            command = pytest_command(selector, report, deselect, declared=declared,
-                                     exact_node_marker_override=exact_node_marker_override)
+            command = pytest_command(selector, report, deselect, exact_node_marker_override=exact_node_marker_override)
             env = os.environ.copy()
-            # The argv pairs apply to this invocation, not to nested proof runs.
-            env.pop('PROOF_DESELECT', None)
         else:
             env = dict(os.environ, FOCUSED_PROOF_FILE=selector)
             command = ['./node_modules/.bin/vitest', 'run', '--config', '.github/focused-proof.config.ts', '--reporter=default', '--reporter=junit', f'--outputFile.junit={report}']
@@ -153,7 +129,7 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(deselections(''), [])
         drop = ['tests/a/test_g.py::test_generation_assets_use_recipe_lock_revisions', 'tests/a/test_g.py::test_x[a b; $(touch c)]']
         self.assertEqual(deselections('\n'.join(drop)), drop)
-        command = pytest_command('tests/a/test_g.py', 'r.xml', drop, declared=set())
+        command = pytest_command('tests/a/test_g.py', 'r.xml', drop)
         self.assertEqual(command[-5:], ['--deselect', drop[0], '--deselect', drop[1], '--junitxml=r.xml'])
         self.assertEqual(command[:3], [sys.executable, '-m', 'pytest'])
         for value in ('-k x', 'tests/test_a.py\n--deselect=x', 'scripts/test_a.py::t[x]'):
@@ -162,22 +138,15 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(trailer('Subject\n\nProof: one two\n'), 'one two')
         for message in ('Subject\n\nbody Proof: nope\n', 'Subject\n\nProof: a\nProof: b\n'):
             with self.assertRaises(ValueError): trailer(message)
-    def test_pack_engine_file_and_node(self):
-        declared = engine_deps_files(Path(__file__).resolve().parents[1])
-        h3 = 'tests/packs/h3_av/test_pack_testkit.py'
-        self.assertTrue(uses_engine_deps(h3, declared))
-        self.assertTrue(uses_engine_deps(f'{h3}::test_real_tiny_h3_one_euler_step_and_receipt', declared))
-        self.assertFalse(uses_engine_deps('tests/packs/h3_av/test_socket_receipt_labels.py', declared))
-        self.assertTrue(uses_engine_deps('tests/packs/toy_library/test_engine_deps.py', declared))
-    def test_declared_file_and_node_commands_keep_deselections(self):
-        declared = engine_deps_files(Path(__file__).resolve().parents[1])
-        for path in sorted(declared):
-            node = f'{path}::test_case[one two/three]'
-            for selector in (path, node):
-                with self.subTest(selector=selector):
-                    self.assertEqual(pytest_command(selector, 'r.xml', [node], declared=declared),
-                                     [*ENGINE_DEPS_LANE, 'run', '-q', '-rA', selector,
-                                      '--deselect', node, '--junitxml=r.xml'])
+    def test_h3_engine_file_and_node(self):
+        self.assertTrue(uses_h3_engine(H3_ENGINE_TEST))
+        self.assertTrue(uses_h3_engine(f'{H3_ENGINE_TEST}::test_real_tiny_h3_one_euler_step_and_receipt'))
+        self.assertFalse(uses_h3_engine('tests/packs/h3_av/test_socket_receipt_labels.py'))
+    def test_exact_node_clears_marker_deselection(self):
+        node = 'tests/a/test_g.py::test_x[selected]'
+        self.assertEqual(pytest_command(node, 'r.xml'), [sys.executable, '-m', 'pytest', '-q', '-rA', '-m', '', node, '--junitxml=r.xml'])
+        self.assertEqual(pytest_command('tests/a/test_g.py', 'r.xml'), [sys.executable, '-m', 'pytest', '-q', '-rA', 'tests/a/test_g.py', '--junitxml=r.xml'])
+        self.assertNotIn('', pytest_command(node, 'r.xml', exact_node_marker_override=False))
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['--self-test']:
