@@ -66,7 +66,7 @@ def test_saved_sam_audio_entry_replays_through_real_cli_on_cpu_target(
     assert result["status"] == "ready", result
     assert result["entry"]["kind"] == "audio"
     assert result["entry"]["mode"] == "workflow"
-    assert "audio" in result["entry"]["accepted_inputs"]
+    assert "audio_ref" in result["entry"]["accepted_inputs"]
     assert ("GET", "/object_info") in requests
     assert (root / "sam-separate" / "entry.json").read_bytes() == before
 
