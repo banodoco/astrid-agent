@@ -31,6 +31,7 @@ def validate_request(request):
 
 def validate_runtime_status(status, owner, expected, *, endpoint):
     from astrid_runtime.bootstrap import _validated_matching_owner_identity
+    from astrid_runtime.paths import RuntimePaths
 
     if not isinstance(status, dict) or not isinstance(owner, dict):
         raise ValueError("Runtime readiness evidence is invalid")
@@ -50,7 +51,8 @@ def validate_runtime_status(status, owner, expected, *, endpoint):
             or not owner.get("realm_root") or owner["realm_root"] != discovery.get("realm_root")
             or discovery.get("identity") != expected):
         raise ValueError("Runtime owner, realm or readiness differs")
-    _validated_matching_owner_identity(health, instance_id=instance, requested_identity=expected)
+    _validated_matching_owner_identity(
+        health, instance_id=instance, requested_identity=expected, paths=RuntimePaths.current())
     return {"runtime_instance_id": instance, "realm_id": realm, "identity": expected}
 
 

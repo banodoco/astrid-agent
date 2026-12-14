@@ -36,7 +36,8 @@ def frozen_source(tmp_path: Path) -> dict[str, object]:
     source_path = Path(prepared["assets"][0]["path"])
     prepared_sha256 = conform["output"]["sha256"]
     envelope = {
-        "version": 1,
+        "version": 2,
+        "contribution_snapshot": prepared["job"]["contribution_snapshot"],
         "request_digest": request.digest,
         "asset": "source",
         "managed_source": {

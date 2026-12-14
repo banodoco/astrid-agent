@@ -2162,6 +2162,7 @@ class RendererManifest(_CommandManifest):
                     "features",
                     "supports_full_timeline",
                     "supports_windows",
+                    "support_during_render",
                     "output_profiles",
                     "audio_ownership",
                 }
@@ -2173,7 +2174,7 @@ class RendererManifest(_CommandManifest):
                 result[key] = _manifest_string_array(capabilities[key], key)
         if "features" in capabilities:
             result["features"] = _manifest_features(capabilities["features"], "features")
-        for key in ("supports_full_timeline", "supports_windows"):
+        for key in ("supports_full_timeline", "supports_windows", "support_during_render"):
             if key in capabilities:
                 result[key] = _manifest_boolean(capabilities[key], key)
         if "audio_ownership" in capabilities:

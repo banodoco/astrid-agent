@@ -163,6 +163,22 @@ def test_local_registry_replacement_is_readonly_and_strips_stale_authority(tmp_p
     assert prepared["base_payload"] == original["shots"][prepared["shot_id"]]["base_payload"]
 
 
+def test_local_registry_replacement_fills_resolution_on_catalog_bound_alias(tmp_path):
+    path = picture(tmp_path)
+    work = bundle()
+    shot = edit(work, path.name)
+    entry = shot["internal_timeline"]["registry"]["assets"]["old-picture"]
+    entry.update(generationId="legacy-generation", variantId="legacy-variant")
+
+    plan = plan_authoring_media(work, base_directory=tmp_path)
+    rewritten = next(iter(plan["candidate"]["shots"].values()))[
+        "internal_timeline"]["registry"]["assets"]["old-picture"]
+
+    assert rewritten["generationId"] == "legacy-generation"
+    assert rewritten["variantId"] == "legacy-variant"
+    assert rewritten["resolution"] == "16x12"
+
+
 def test_import_reuses_catalog_across_retry_keys_and_preserves_distinct_names(tmp_path):
     path = picture(tmp_path)
     work = bundle()

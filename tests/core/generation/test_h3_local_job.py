@@ -55,7 +55,8 @@ def test_job_runs_h3_build_and_after_outputs_once_each(tmp_path, monkeypatch, pr
     prepared_source = Path(controller_preparation["assets"][0]["path"])
     prepared_sha256 = controller_preparation["source_conform"]["output"]["sha256"]
     handoff = {
-        "version": 1,
+        "version": 2,
+        "contribution_snapshot": controller_preparation["job"]["contribution_snapshot"],
         "request_digest": normalized_request.digest,
         "asset": source_id,
         "managed_source": {

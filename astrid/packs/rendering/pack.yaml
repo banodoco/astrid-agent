@@ -241,8 +241,8 @@ actions:
     - name: view
       type: string
       required: false
-      description: 'Presentation: filmstrip (default), contact overview, bounded motion sheet, or immutable revision diff.'
-      default: filmstrip
+      description: 'Presentation: contact overview, bounded motion sheet, or immutable revision diff.'
+      default: contact
     - name: before_revision_id
       type: string
       required: false
@@ -386,13 +386,13 @@ actions:
       mode: create_or_replace
       path_template: '{out}/filmstrip-bundle.zip'
       artifact_type: archive/filmstrip
-      description: Rendered filmstrip delivery artifact; produced for view=filmstrip.
+      description: Timeline visualization delivery artifact.
     - name: filmstrip_manifest
       type: file
       mode: create_or_replace
       path_template: '{out}/filmstrip-view/manifest.json'
       artifact_type: metadata/result-manifest
-      description: Rendered filmstrip delivery artifact; produced for view=filmstrip.
+      description: Timeline visualization delivery artifact.
     cache:
       mode: none
     conditions: []

@@ -4,7 +4,7 @@ Status: implemented in the current checkout; the waveform/rhythm viewer under `r
 
 ## Outcome
 
-Extend the existing `--view filmstrip` inspector with synchronized picture, speech and waveform rows. Do not introduce a third visualizer, separate navigation model, runtime store or capability. Keep `--view structure` compatible. The user should be able to see what is said, what is shown, and where a pause occurs, then play or inspect that exact interval.
+The current visualizer puts synchronized information below the frame grid. Use `--show audio,words,tracks` on a scan or single-frame view to add waveform, speech, and track rows. This plan records the audio and speech work that informed those layers; the current command surface is documented in the [visualize skill](../../astrid/packs/timeline/docs/visualize/SKILL.md).
 
 ## Concrete motivating case and completed edit
 

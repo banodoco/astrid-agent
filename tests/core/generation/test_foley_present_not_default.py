@@ -8,10 +8,11 @@ import pytest
 
 from astrid.core.model_catalog.registry import ModelRegistry
 from astrid.sdk.generation import GenerationFacade
-from vibecomfy.registry.ready import workflow_from_ready
 
 
 def test_accepted_foley_catalog_and_template_are_present():
+    from vibecomfy.registry.ready import workflow_from_ready
+
     model = ModelRegistry.load_default().get('hunyuan-foley-local')
     backend = model.modes['sfx'].backends['local']
     assert model.modality == 'audio'
@@ -25,12 +26,14 @@ def test_accepted_foley_catalog_and_template_are_present():
 @pytest.mark.parametrize('explicit', [False, True])
 def test_foley_requires_explicit_selection_before_qualification(monkeypatch, source, explicit):
     from astrid.core.generation import availability, entries, preflight
+    from astrid.core.generation import defaults as generation_defaults
     import astrid.sdk.generation as generation
 
     model = ModelRegistry.load_default().get('hunyuan-foley-local')
-    manifest = {'id': 'audio/hunyuan_foley_v2a', 'kind': 'audio', 'modes': ['sfx']}
+    manifest = {'id': 'audio/hunyuan_video_foley', 'kind': 'audio', 'modes': ['sfx']}
     registry = ModelRegistry([model] if source == 'catalog' else [])
     identifier = model.id if source == 'catalog' else manifest['id']
+    monkeypatch.setattr(generation_defaults, 'dispatch_ids', lambda *args, **kwargs: (None, ()))
     monkeypatch.setattr(entries, 'user_entries', lambda: [])
     monkeypatch.setattr(entries, 'ready_entries', lambda: [manifest] if source == 'workflow' else [])
     monkeypatch.setattr(entries, 'find_entry', lambda name: manifest if source == 'workflow' else None)

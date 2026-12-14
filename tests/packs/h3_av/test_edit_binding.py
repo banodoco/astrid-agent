@@ -60,13 +60,12 @@ def _node(api: dict, class_type: str) -> dict:
 def test_imported_v1_and_v2_use_the_same_native_lowering(case, tmp_path, monkeypatch):
     compiler = importlib.import_module("astrid.packs.h3_av.shared.compile")
 
-    def legacy_route(*args, **kwargs):
-        pytest.fail("an edit reached the legacy compiler")
-
-    monkeypatch.setattr(compiler, "_compile_lanpaint", legacy_route)
+    assert not hasattr(compiler, "_compile_lanpaint")
     assets = _assets(tmp_path)
-    assert normalize_request(case["v1"]).canonical == normalize_request(case["v2"]).canonical
-    compiled = [_compile(case[f"v{version}"], tmp_path, assets, f"v{version}") for version in (1, 2)]
+    with pytest.raises(H3RequestError) as refused:
+        normalize_request(case["v1"])
+    assert str(refused.value) == "Request version 1 is no longer supported; rewrite it as request v2."
+    compiled = [_compile(case["v2"], tmp_path, assets, "v2")]
     for manifest, api in compiled:
         edit = _node(api, "H3V2VGranularFractionalDenoise")
         assert (edit["mode"], edit["crop"], edit["audio_strength"], edit["outside_strength"]) == ("spatial", "disabled", 0, 0)
@@ -93,9 +92,6 @@ def test_imported_v1_and_v2_use_the_same_native_lowering(case, tmp_path, monkeyp
         else:
             assert mask["class_type"] == "LoadImageMask"
         assert manifest["capabilities"]["reference_order"] == ["look.png"]
-    # API identities and sealed input contents agree across compatibility import.
-    assert compiled[0][1] == compiled[1][1]
-    assert compiled[0][0]["managed_assets"]["sha256"] == compiled[1][0]["managed_assets"]["sha256"]
 
 
 def test_static_mask_is_the_canonical_b2_raster(tmp_path):
@@ -184,7 +180,7 @@ def test_unsupported_operation_controls_fail_closed(control, value):
 @pytest.mark.parametrize("mutation", ["multiple", "polygon", "preserve-control"])
 def test_unsupported_edits_fail_before_any_legacy_route(tmp_path, monkeypatch, mutation):
     compiler = importlib.import_module("astrid.packs.h3_av.shared.compile")
-    monkeypatch.setattr(compiler, "_compile_lanpaint", lambda *a, **kw: pytest.fail("legacy route reached"))
+    assert not hasattr(compiler, "_compile_lanpaint")
     raw = copy.deepcopy(CASES[2]["v2"])
     edits = raw["media"][0]["edit"]
     if mutation == "multiple":
@@ -200,7 +196,7 @@ def test_unsupported_edits_fail_before_any_legacy_route(tmp_path, monkeypatch, m
 
 def test_audio_edit_binds_time_mask_to_native_v2v(tmp_path, monkeypatch):
     compiler = importlib.import_module("astrid.packs.h3_av.shared.compile")
-    monkeypatch.setattr(compiler, "_compile_lanpaint", lambda *a, **kw: pytest.fail("legacy route reached"))
+    assert not hasattr(compiler, "_compile_lanpaint")
     raw = copy.deepcopy(CASES[2]["v2"])
     raw["media"][0]["edit"].append({"stream": "audio", "during": [0, 4]})
     assets = _assets(tmp_path)
@@ -208,8 +204,8 @@ def test_audio_edit_binds_time_mask_to_native_v2v(tmp_path, monkeypatch):
     subprocess.run(
         [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-            "-f", "lavfi", "-i", "color=size=1024x576:rate=24:duration=4",
-            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
+            "-f", "lavfi", "-i", "color=size=1024x576:rate=24:duration=6",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(source),
         ],
         check=True, capture_output=True, text=True, timeout=30,
@@ -241,9 +237,10 @@ def test_per_operation_controls_fail_closed_on_other_native_routes(tmp_path, con
     else:
         raw = copy.deepcopy(CASES[2]["v2"])
         raw.update(continuation=True, duration=5)
+        raw["media"][0]["edit"][0]["during"] = [4, 5]
         raw["media"][0]["edit"][0][control] = value
         preparation = prepare_request(normalize_request(raw), asset_map=_assets(tmp_path))
-        message = "native-v2 continuation has no per-operation strength or seed binding"
+        message = r"^continuation=true does not support media\[\]\.edit\[\]\.strength or media\[\]\.edit\[\]\.seed; remove those controls or use separate jobs\.$"
     with pytest.raises(CompilationError, match=message):
         compile_preparation(preparation, out_dir=tmp_path / "rejected")
 

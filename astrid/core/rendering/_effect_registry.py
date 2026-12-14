@@ -111,6 +111,9 @@ def discover_plugins(
             element for element in registry.list(kind=kind)
             if element.source != "pack:local"
         )
+    # An element that declares another runtime adapter (the Python adapter) is rendered by
+    # that adapter, has no Remotion component, and is not part of the Remotion host's map.
+    elements = tuple(element for element in elements if not _other_runtime_adapter(element))
     for element in elements:
         # The Remotion host applies these incoming presentations itself.
         # Composition's callable registry contains its own components.
@@ -132,9 +135,16 @@ def discover_plugins(
             plugins[element.id] = _plugin_from_element(element)
     for element in registry.list(kind=kind, include_shadowed=True):
         key = element.metadata.get("render_key")
-        if key:
+        if key and not _other_runtime_adapter(element):
             plugins[key] = _plugin_from_element(element)
     return plugins
+
+
+def _other_runtime_adapter(element: ElementDefinition) -> bool:
+    """True for an element that another renderer owns, so it has no Remotion component."""
+    runtime = getattr(element, "runtime", None)
+    adapter = runtime.get("adapter") if isinstance(runtime, dict) else None
+    return bool(adapter) and adapter != "remotion"
 
 
 def _component_is_host_importable(element: ElementDefinition) -> bool:

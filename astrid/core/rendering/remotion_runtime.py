@@ -1435,19 +1435,6 @@ def resolve_remotion_runtime_tools(
     return RemotionRuntimeTools(node_executable, node_version, cli_resolved), None
 
 
-def timeline_requires_remotion(config: Mapping[str, Any]) -> bool:
-    """Return whether a timeline contains a non-media Remotion element."""
-
-    clips = config.get("clips")
-    if not isinstance(clips, list):
-        return False
-    return any(
-        isinstance(clip, Mapping)
-        and clip.get("clipType", "media") != "media"
-        for clip in clips
-    )
-
-
 def resolve_remotion_project_dir(*, environment: Mapping[str, str] | None = None) -> Path:
     """Resolve the server-owned project, with a source-checkout development fallback.
 
@@ -1476,8 +1463,41 @@ def remotion_install_problem(project: Path) -> str | None:
         return f"locked Remotion CLI is missing: {project / REMOTION_CLI_RELATIVE_PATH}; {fix}"
     composition_problem = _composition_package_problem(project)
     if composition_problem:
-        return f"{composition_problem}; {fix}"
+        # Already names the install command, the Node pin and the restart.
+        return composition_problem
     return None
+
+
+def renderer_status() -> dict[str, str]:
+    """One cheap renderer line for ``astrid status``: file existence and one Node probe.
+
+    Returns ``{"state", "detail"}``; ``detail`` completes ``renderer: Remotion ...``.
+    Never renders and never runs npm.
+    """
+    import shutil
+
+    from astrid.core.foundation.renderer_toolchain import probe_version
+    from astrid.core.rendering.node_pin import node_pin
+
+    try:
+        project = resolve_remotion_project_dir()
+    except ValueError as exc:
+        return {"state": "unavailable", "detail": f"unavailable ({exc})"}
+    cli = project / REMOTION_CLI_RELATIVE_PATH
+    composition = project / "node_modules" / "@banodoco" / "timeline-composition" / "package.json"
+    if not (cli.is_file() and composition.is_file()):
+        return {"state": "not_installed",
+                "detail": f"Remotion not installed (run `{_remotion_package.INSTALL_COMMAND}`; "
+                          "then restart the Astrid Runtime)"}
+    pin = node_pin(project)
+    if pin:
+        node = os.environ.get(NODE_EXECUTABLE_ENV, "").strip() or shutil.which("node")
+        found = probe_version(node) if node else None
+        if found != pin:
+            return {"state": "node_mismatch",
+                    "detail": f"Node version mismatch (need {pin.removeprefix('v')}, "
+                              f"found {found.removeprefix('v') if found else 'none'})"}
+    return {"state": "ready", "detail": "Remotion ready"}
 
 
 def remotion_runtime_status(
@@ -1600,5 +1620,4 @@ __all__ = [
     "resolve_remotion_runtime_tools",
     "remotion_install_problem",
     "remotion_runtime_status",
-    "timeline_requires_remotion",
 ]

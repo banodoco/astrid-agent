@@ -459,6 +459,30 @@ def test_declared_function_reads_allow_fields(connected):
     assert "reads" not in body["steps"][0]
 
 
+def test_function_admission_refusal_does_not_rerun_or_save(connected, monkeypatch):
+    tl = opened(connected)
+    _, generated, path = connected
+    evaluations = []
+
+    def refuse(*args, **kwargs):
+        raise ApiError(409, "conflict", "admission refused", details={
+            "status": "conflict", "code": "dependency_changed", "reason": "dependency_changed",
+            "current": copy.deepcopy(generated.head),
+        })
+
+    monkeypatch.setattr(generated, "commit_timeline", refuse)
+
+    def edit(working):
+        evaluations.append(1)
+        working.move("parent/clip:a", 1)
+
+    with pytest.raises(CommitRefused) as caught:
+        tl.commit(edit)
+    assert caught.value.details["code"] == "dependency_changed"
+    assert evaluations == [1]
+    assert not json.loads(path.read_text()).get("pending_changes")
+
+
 def test_three_evaluation_bound_saves_function_record(connected, monkeypatch):
     tl = opened(connected)
     _, generated, path = connected

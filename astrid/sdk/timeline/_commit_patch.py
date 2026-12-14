@@ -184,7 +184,9 @@ def effect_diff(before, after):
         return {'state': 'present', 'value': value}
 
     def walk(ref, path, left, right):
-        if equal(left, right):
+        # Effect images are authenticated by Runtime using canonical JSON bytes.
+        if json.dumps(left, sort_keys=True, separators=(',', ':'), ensure_ascii=False) == json.dumps(
+                right, sort_keys=True, separators=(',', ':'), ensure_ascii=False):
             return
         if left != ABSENT and right != ABSENT and isinstance(left['value'], dict) and isinstance(right['value'], dict):
             a, b = left['value'], right['value']
@@ -234,9 +236,18 @@ def effect_diff(before, after):
                 for key in ('clips', 'registry')]
 
     old_parent, new_parent = logical_parent(old['parent']), logical_parent(new['parent'])
-    if topology(old['parent']) != topology(new['parent']):
-        # Alias paths cannot express a change in raw mirror presence. Bind the
-        # complete parent image so projection preserves each storage location.
+    def divergent_mirrors(image):
+        payload = image['payload']
+        config = payload.get('config', {})
+        return isinstance(config, dict) and any(
+            key in payload and key in config and _effect_key(payload[key]) != _effect_key(config[key])
+            for key in ('clips', 'registry'))
+
+    if (topology(old['parent']) != topology(new['parent'])
+            or (_effect_key(old['parent']['payload']) != _effect_key(new['parent']['payload'])
+                and (divergent_mirrors(old['parent']) or divergent_mirrors(new['parent'])))):
+        # Alias paths project to both mirrors and cannot preserve different
+        # serialized values or a change in mirror presence. Bind the whole image.
         result.append({'op': 'set', 'ref': 'parent', 'path': [],
                        'before': present(old['parent']['payload']),
                        'value': copy.deepcopy(new['parent']['payload'])})

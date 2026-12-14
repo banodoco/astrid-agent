@@ -659,7 +659,7 @@ def test_cli_recovers_completed_stop_with_fresh_controller(tmp_path, monkeypatch
     monkeypatch.setattr("astrid_runtime.runtime_boundary.LocalRuntimeBoundary", lambda: fresh_boundary)
     ready = []
 
-    def verify(version, workspace, realm_id):
+    def verify(version, workspace, realm_id, **_kwargs):
         assert version == old
         assert inspect_canonical_schema(realm, expected_realm_id=realm_id)["realm_id"] == "realm-1"
         ready.append((version.release, realm_id))
@@ -914,7 +914,7 @@ def test_new_interpreter_recovers_real_completed_c1_stop(tmp_path, monkeypatch, 
             backend.service.disable = lambda: None
             backend.service.stop = lambda: None
             ready = []
-            def verify(version, workspace, realm_id):
+            def verify(version, workspace, realm_id, **_kwargs):
                 realm = read_json(root / 'update-transaction.json')['realm']
                 assert inspect_canonical_schema(realm['realm_root'], expected_realm_id=realm_id)['realm_id'] == realm_id
                 assert version.release == 17

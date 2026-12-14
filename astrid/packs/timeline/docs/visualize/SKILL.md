@@ -12,14 +12,14 @@ A commit proves what is stored; it does not prove what the film looks like. `tim
 ## Four looks, by question
 | Question | Command |
 |---|---|
-| The whole film: order, coverage, obvious mistakes | `run-astrid timelines visualize T --project P --preset overview --shot-plans` |
+| The whole film: order, coverage, obvious mistakes | `run-astrid timelines visualize T --project P` |
 | One moment, at full size (text, placement, detail) | `run-astrid timelines visualize T --project P --at 14 --size 1920x1080` |
 | A cut or range in motion (entrances, transitions, timing) | `run-astrid timelines visualize T --project P --cut 8` or `--preset motion --range 11.6..13.4` |
 | Before and after an edit | `run-astrid timelines visualize T --project P --preset compare --from <rev> --to <rev> --range 11..14` |
 
 Timing: an overview of a long film can take a couple of minutes and may move to the background; the page path is printed when it finishes. If another task is using the Runtime, a look waits behind it.
 
-Limits worth knowing: the overview holds up to 120 cuts per page (page on with `--cuts`); `--preset motion` shows up to 3 s at every second frame, `--every-frames 1` every frame (up to 60); a plain `--range` scans up to 30 s at two frames a second, too coarse for an effect under a second. An entrance can be invisible on its first frame: look two frames in. `--view diff --from --to` compares the documents only (which cuts changed), not pixels. `--plan` shows what a view would capture without capturing.
+Use `--range A..B` to scan a window, `--at T` or `--frame N` for one large frame, and `--cut N` for one cut's motion sheet. Add `--show audio,words,tracks` to put those time-aligned strips below the frames; `--hide` removes them. Set `--columns N` and `--size WxH` to adjust the grid. A plain range scan samples at two frames per second; use a specialist preset for closer motion study. An entrance can be invisible on its first frame: look two frames in. `--plan` shows what a view would capture without capturing.
 
 Pin what you looked at with `--revision-id` (from `timelines history`) when it matters, and say in your report which revision and moments you looked at.
 
@@ -31,7 +31,7 @@ Pin what you looked at with `--revision-id` (from `timelines history`) when it m
 If you could not see something, say so. Give the person the editor link and the times to check: your frames do not replace their judgment.
 
 ## Reading the overview
-One tile per cut: cut number and time, shot name, the words under it ("no words stored" when none), and the shot plan (methods and status). The coloured band is the shots in time; under it, the audio (voice, music, sound effects).
+One tile per cut: cut number and time, shot name, the words under it when available, and the shot plan. Add audio or word strips with `--show audio,words` when you need synchronized detail.
 
 ## Example (Into the Minkhole)
 The overview of the approved cut shows 19 cuts in 9 shots: Morpheus speaking in cuts 5 and 8, the old man's reaction stills in cuts 7 and 9, and lens close-ups in 13-15. `--at 14 --size 1920x1080` shows Neo reflected in both lenses with the blue pill in the right one, which is why shot 02c's plan includes R (replace the reflection).

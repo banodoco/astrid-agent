@@ -251,6 +251,7 @@ def test_managed_permission_survives_compile_scratch_move_through_hooks(tmp_path
     import importlib.util
     import json
     from pathlib import Path
+    from astrid.core.execution.build_commitment import retain_context
     from astrid.core.generation.engine_facts import comfyui_facts
     from tests.packs.h3_av.test_moving_masks import _fixtures
 
@@ -270,10 +271,14 @@ def test_managed_permission_survives_compile_scratch_move_through_hooks(tmp_path
     hooks = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(hooks)
     job = tmp_path / "job"
-    hooks.build({"request": str(request_file), "asset_map": {"source": str(source), "mask": str(original)}}, {}, job, engine=comfyui_facts())
+    built = hooks.build({"request": str(request_file), "asset_map": {"source": str(source), "mask": str(original)}},
+                       {}, job, engine=comfyui_facts())
+    admitted = retain_context({"build_commitment": built["transport"].build_commitment},
+                              task_id="task", attempt_id="attempt")
     (job / "h3" / "plan" / "compile").rename(tmp_path / "old-compile")
     original.rename(tmp_path / "old-mask.png")
-    outputs = hooks.after_outputs(job, {}, {}, [str(generated)], engine=comfyui_facts())
+    outputs = hooks.after_outputs(job, {}, {}, [str(generated)], engine=comfyui_facts(),
+                                  execution_context=admitted.for_role("vibecomfy_run:0"))
     assert Path(outputs[0]).is_file()
     result = json.loads((job / "h3" / "verify.json").read_text())
     assert result["status"] == "verified"

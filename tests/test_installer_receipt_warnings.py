@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 from astrid.installer.outcome import Outcome, Request, receipt_warnings, settle
@@ -61,8 +62,89 @@ def test_receipt_warnings_reads_only_the_skill_sync_result():
     assert receipt_warnings(None) == ()
 
 
+def test_already_current_says_nothing_was_changed_only_when_no_step_wrote_anything():
+    from astrid.installer.outcome import receipt_refreshed
+
+    untouched = Outcome("already-current", 12, 12, 12)
+    assert untouched.headline() == ["Astrid is already up to date (Release 12). Nothing was changed."]
+    refreshed = Outcome("already-current", 12, 12, 12, refreshed=receipt_refreshed(
+        {"skills": {"ok": True, "destinations": ["/home/me/.claude/skills/astrid"]}}))
+    assert refreshed.headline() == [
+        "Astrid is already up to date (Release 12). Astrid's skills for your agents were refreshed; "
+        "nothing else was changed."]
+    assert "Nothing was changed" not in refreshed.record()["headline"]
+    removed = Outcome("already-current", 12, 12, 12, refreshed=receipt_refreshed(
+        {"skills": {"ok": True, "destinations": [], "removed": ["/home/me/.claude/skills/astrid"]}}))
+    assert removed.headline()[0] == ("Astrid is already up to date (Release 12). Astrid's skills were "
+                                     "removed from your agents; nothing else was changed.")
+
+
+def test_receipt_refreshed_reads_only_a_skill_sync_that_wrote_something():
+    from astrid.installer.outcome import receipt_refreshed
+
+    assert receipt_refreshed({"skills": {"ok": True, "destinations": ["/a"]}}) == ("skills",)
+    assert receipt_refreshed({"skills": {"ok": True, "destinations": [], "removed": ["/a"]}}) == ("skills-removed",)
+    assert receipt_refreshed({"skills": {"ok": True, "destinations": []}}) == ()
+    assert receipt_refreshed({"skills": {"ok": False, "destinations": []}}) == ()
+    assert receipt_refreshed({"skills": None}) == ()
+    assert receipt_refreshed(None) == ()
+
+
+def test_settle_carries_what_an_already_current_run_refreshed(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    _write_source_pins(old)
+    _write_source_pins(new)
+    out = settle(Request("update", 12), _versioned_state(12, "old", old),
+                 lambda: _versioned_state(12, "new", new), refreshed=("skills",))
+    assert out.kind == "already-current" and out.refreshed == ("skills",)
+    assert "Nothing was changed" not in out.headline()[0]
+    failed = settle(Request("update", 12), _state("runtime", 11), lambda: _state("runtime", 11),
+                    failure=RuntimeError("boom"), refreshed=("skills",))
+    assert failed.refreshed == ()
+
+
 def _state(kind, release):
     return SimpleNamespace(kind=kind, live_release=release, selected_release=release, live_runtimes=())
+
+
+def _versioned_state(release, version_id, root=None):
+    return SimpleNamespace(kind="runtime", live_release=release, selected_release=release,
+                           selected_version=SimpleNamespace(root=Path(root or version_id)),
+                           live_runtimes=())
+
+
+def _write_source_pins(root, agent="a" * 40, runtime="b" * 40):
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "manifest.json").write_text(json.dumps({
+        "agent": {"sha": agent}, "runtime": {"sha": runtime},
+    }))
+
+
+def test_same_release_with_different_source_pins_is_an_update(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    _write_source_pins(old)
+    _write_source_pins(new, agent="c" * 40)
+    out = settle(Request("update", 12), _versioned_state(12, "old", old),
+                 lambda: _versioned_state(12, "new", new))
+    assert out.kind == "updated"
+
+
+def test_same_release_and_source_pins_in_different_folders_is_already_current(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    _write_source_pins(old)
+    _write_source_pins(new)
+    out = settle(Request("update", 12), _versioned_state(12, "old", old),
+                 lambda: _versioned_state(12, "new", new))
+    assert out.kind == "already-current"
+
+
+def test_unreadable_source_identity_preserves_release_only_classification(tmp_path):
+    out = settle(Request("update", 12), _versioned_state(12, "missing-old", tmp_path / "old"),
+                 lambda: _versioned_state(12, "missing-new", tmp_path / "new"))
+    assert out.kind == "already-current"
+    advanced = settle(Request("update", 12), _versioned_state(11, "missing-old", tmp_path / "old"),
+                      lambda: _versioned_state(12, "missing-new", tmp_path / "new"))
+    assert advanced.kind == "updated"
 
 
 def test_settle_passes_warnings_through_only_on_success():

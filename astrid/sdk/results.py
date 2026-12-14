@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
@@ -557,15 +559,24 @@ def _generation_task_refs(result: InvocationResult) -> dict[str, Any]:
         refs['logs'] = [deepcopy({key: value for key, value in row.items()
                                   if key in _MANAGED_OUTPUT_FIELDS or key == 'size_bytes'})
                         for row in rows if isinstance(row, Mapping) and row.get('role') == 'log']
-    manifest_ref = settled.get('manifest_ref')
-    if isinstance(manifest_ref, str) and object_ref(manifest_ref):
+    settled_payload = settled.get('payload')
+    settled_payload = settled_payload if isinstance(settled_payload, Mapping) else {}
+    manifest_ref = settled.get('manifest_ref') or settled_payload.get('manifest_ref')
+    if isinstance(manifest_ref, Mapping):
+        manifest_digest = manifest_ref.get('object_id') or manifest_ref.get('digest')
+        if manifest_digest and object_ref(manifest_ref):
+            refs['manifest_ref'] = manifest_digest
+    elif isinstance(manifest_ref, str) and object_ref(manifest_ref):
         refs['manifest_ref'] = manifest_ref
     association = settled.get('result_manifest')
     if not isinstance(association, Mapping):
-        rows = raw.get('managed_outputs') or settled.get('outputs') or []
+        rows = (raw.get('managed_outputs') or result.outputs.get('managed_outputs')
+                or settled.get('outputs') or [])
         rows = rows if isinstance(rows, (tuple, list)) else []
         association = next((row for row in rows if isinstance(row, Mapping)
                             and row.get('output_port') == 'result_manifest'), None)
+    if not isinstance(association, Mapping):
+        association = settled_payload.get('manifest_ref')
     if isinstance(association, Mapping):
         digest = association.get('object_id') or association.get('digest')
         if object_ref(association):
@@ -619,11 +630,14 @@ def _reconstruct_generation_result(result: InvocationResult) -> Any:
         raise CapabilityRuntimeError("generation executor returned a non-mapping raw_result")
 
     managed_outputs = _managed_generation_output_rows(raw_result)
+    hook_evidence = _producer_hook_evidence(result)
     payload_candidates: list[Mapping[str, Any]] = []
+    task = raw_result.get("task")
+    task = task if isinstance(task, Mapping) else {}
+    settled = task.get("result") or raw_result.get("result")
     payload = raw_result.get("payload")
     if isinstance(payload, Mapping):
         payload_candidates.append(payload)
-    settled = raw_result.get("result")
     if isinstance(settled, Mapping):
         payload_candidates.append(settled)
         settled_payload = settled.get("payload")
@@ -658,13 +672,25 @@ def _reconstruct_generation_result(result: InvocationResult) -> Any:
             f"generation executor payload is missing {generation_result_key!r}"
         )
     if isinstance(generation_payload, generation_result_type):
-        if not managed_outputs and not task_refs:
+        if (not managed_outputs and not task_refs and hook_evidence is None
+                and "_producer_hook_evidence" not in (generation_payload.manifest or {})):
             return generation_payload
         generation_payload = generation_payload.to_dict()
     if not isinstance(generation_payload, Mapping):
         raise CapabilityRuntimeError(
             f"generation executor payload {generation_result_key!r} must be a mapping or GenerationResult"
         )
+    supplied_manifest = generation_payload.get("manifest")
+    if isinstance(supplied_manifest, Mapping) and "_producer_hook_evidence" in supplied_manifest:
+        if hook_evidence is None or supplied_manifest["_producer_hook_evidence"] != hook_evidence:
+            raise CapabilityRuntimeError("workflow producer evidence is not authenticated by the settled result")
+    if hook_evidence is not None:
+        from copy import deepcopy
+        generation_payload = deepcopy(dict(generation_payload))
+        manifest_value = generation_payload.get("manifest")
+        manifest_value = dict(manifest_value) if isinstance(manifest_value, Mapping) else {}
+        manifest_value["_producer_hook_evidence"] = hook_evidence
+        generation_payload["manifest"] = manifest_value
     if managed_outputs:
         generation_payload = _join_managed_generation_outputs(
             generation_payload,
@@ -683,3 +709,114 @@ def _reconstruct_generation_result(result: InvocationResult) -> Any:
     if not isinstance(reconstructed, generation_result_type):
         raise CapabilityRuntimeError("GenerationResult.from_dict returned an unexpected type")
     return reconstructed
+
+
+def _producer_hook_evidence(result: InvocationResult) -> dict[str, Any] | None:
+    """Validate opted-in workflow evidence against invocation and settled CAS authority."""
+    raw_result = result.raw_result
+    if not isinstance(raw_result, Mapping):
+        return None
+    from astrid.core.generation.workflows import validate_hook_evidence
+
+    task = raw_result.get("task")
+    task = task if isinstance(task, Mapping) else {}
+    settled = task.get("result") or raw_result.get("result")
+    settled = settled if isinstance(settled, Mapping) else {}
+    manifests: list[Mapping[str, Any]] = []
+    for candidate in (raw_result.get("payload"), settled.get("payload"), settled):
+        manifest = candidate.get("manifest") if isinstance(candidate, Mapping) else None
+        if isinstance(manifest, Mapping):
+            manifests.append(manifest)
+    declarations = [manifest["producer_hook_evidence_required"] for manifest in manifests
+                    if "producer_hook_evidence_required" in manifest]
+    if declarations and any(value != declarations[0] for value in declarations[1:]):
+        raise CapabilityRuntimeError("settled workflow producer evidence opt-in differs across result manifests")
+    declared = declarations[0] if declarations else None
+    managed_rows = [manifest["managed_generation_result"] for manifest in manifests
+                    if isinstance(manifest.get("managed_generation_result"), Mapping)]
+    if managed_rows and any(value != managed_rows[0] for value in managed_rows[1:]):
+        raise CapabilityRuntimeError("settled workflow producer result differs across result manifests")
+    managed = managed_rows[0] if managed_rows else None
+    if not isinstance(managed, Mapping):
+        if declared:
+            raise CapabilityRuntimeError("settled workflow producer evidence is unavailable")
+        return None
+    # The embedded envelope is content addressed, but its task identifiers must
+    # also agree with the Runtime invocation that returned it.
+    outer_task_id = task.get("task_id") or result.kernel_task_id
+    outer_attempt_id = task.get("attempt_id") or task.get("kernel_attempt_id") or result.kernel_attempt_id
+    if (not outer_task_id or not outer_attempt_id
+            or managed.get("task_id") != outer_task_id
+            or managed.get("attempt_id") != outer_attempt_id
+            or (result.kernel_task_id and result.kernel_task_id != outer_task_id)
+            or (result.kernel_attempt_id and result.kernel_attempt_id != outer_attempt_id)):
+        raise CapabilityRuntimeError("settled workflow producer evidence task or attempt differs from invocation")
+    evidence_root = managed.get("evidence")
+    producer = evidence_root.get("producer", {}) if isinstance(evidence_root, Mapping) else {}
+    producer = producer if isinstance(producer, Mapping) else {}
+    required = producer.get("workflow_hook_evidence_required")
+    evidence = producer.get("workflow_hook_evidence")
+    if declared and declared != required:
+        raise CapabilityRuntimeError("settled workflow producer evidence opt-in differs from its result manifest")
+    if evidence is None:
+        if required:
+            raise CapabilityRuntimeError("settled workflow producer evidence is unavailable")
+        return None
+    if not isinstance(evidence, Mapping) or not isinstance(evidence.get("authority"), Mapping):
+        raise CapabilityRuntimeError("settled workflow producer evidence failed integrity validation")
+    outputs = managed.get("outputs")
+    primary = next((row for row in outputs or [] if isinstance(row, Mapping) and row.get("ordinal") == 0), None)
+    if primary is None:
+        raise CapabilityRuntimeError("settled workflow producer evidence has no primary output authority")
+    authority = {"task_id": managed.get("task_id"), "attempt_id": managed.get("attempt_id"),
+                 "primary_output_sha256": primary.get("sha256")}
+    association = settled.get("result_manifest")
+    if not isinstance(association, Mapping):
+        rows = raw_result.get("managed_outputs") or settled.get("outputs") or []
+        association = next((row for row in rows if isinstance(row, Mapping)
+                            and row.get("output_port") == "result_manifest"), None)
+    if not isinstance(association, Mapping):
+        raise CapabilityRuntimeError("settled workflow producer evidence has no authenticated result manifest")
+    expected = association.get("object_id") or association.get("digest")
+    expected_digest = str(expected).removeprefix("sha256:")
+    # An inline result association may not replace an independently retained
+    # Runtime output association or manifest reference for this invocation.
+    for rows in (raw_result.get("managed_outputs"), result.outputs.get("managed_outputs"), settled.get("outputs")):
+        for row in rows or []:
+            if (isinstance(row, Mapping) and row.get("output_port") == "result_manifest"
+                    and row.get("task_id") in (None, outer_task_id)
+                    and row.get("attempt_id") in (None, outer_attempt_id)):
+                row_digest = row.get("object_id") or row.get("digest") or row.get("content_hash")
+                if str(row_digest).removeprefix("sha256:") != expected_digest:
+                    raise CapabilityRuntimeError("settled workflow producer manifest associations disagree")
+    manifest_ref = _generation_task_refs(result).get("manifest_ref")
+    if manifest_ref and str(manifest_ref).removeprefix("sha256:") != expected_digest:
+        raise CapabilityRuntimeError("settled workflow producer manifest reference differs from association")
+    settled_outputs = raw_result.get("managed_outputs") or result.outputs.get("managed_outputs") or settled.get("outputs") or []
+    primary_association = next((row for row in settled_outputs if isinstance(row, Mapping)
+                                and row.get("role") not in {"log", "thumbnail"}
+                                and row.get("output_port") != "result_manifest"
+                                and (row.get("is_primary") is True or row.get("ordinal") == 0)
+                                and (row.get("sha256") or str(row.get("digest") or row.get("content_hash") or "").removeprefix("sha256:"))
+                                    == primary.get("sha256")), None)
+    if primary_association is None:
+        raise CapabilityRuntimeError("settled workflow producer evidence primary output is not associated")
+    for row in (association, primary_association):
+        row_task = row.get("task_id")
+        row_attempt = row.get("attempt_id")
+        if ((row_task is not None and row_task != outer_task_id)
+                or (row_attempt is not None and row_attempt != outer_attempt_id)):
+            raise CapabilityRuntimeError("settled workflow producer output association differs from invocation")
+    try:
+        digest = hashlib.sha256(json.dumps(managed, sort_keys=True, separators=(",", ":"),
+                                          ensure_ascii=False).encode("utf-8")).hexdigest()
+        contract_row = required if isinstance(required, Mapping) else {}
+        if (not contract_row.get("capability") or type(contract_row.get("max_bytes")) is not int):
+            raise ValueError("workflow producer evidence opt-in is malformed")
+        contract = validate_hook_evidence(evidence, capability=contract_row["capability"],
+                                          max_bytes=contract_row["max_bytes"], authority=authority)
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise CapabilityRuntimeError("settled workflow producer evidence failed integrity validation") from exc
+    if digest != expected_digest or (required and required.get("capability") != contract["capability"]):
+        raise CapabilityRuntimeError("settled workflow producer evidence differs from its authenticated result")
+    return contract

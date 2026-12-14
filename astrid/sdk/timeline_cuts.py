@@ -698,6 +698,14 @@ def render_cut_table(
         )
         for row in members:
             lines.extend(_row_lines(row, fps, width, changed_clip_ids))
+    shot_occurrences = {shot["occurrence_id"] for shot in shots if by_shot.get(shot["occurrence_id"])}
+    unsectioned = [row for row in rows if row["occurrence_id"] not in shot_occurrences]
+    if unsectioned:
+        lines.append("")
+        if shots:
+            lines.append(f"Unsectioned · {len(unsectioned)} cuts")
+        for row in unsectioned:
+            lines.extend(_row_lines(row, fps, width, changed_clip_ids))
     if not rows:
         lines.append("(no cuts in this selection)")
     return "\n".join(lines)

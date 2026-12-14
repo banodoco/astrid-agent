@@ -290,11 +290,13 @@ def _secure_installed_schema_inputs(folder: Path, product_root: Path) -> None:
             os.close(descriptor)
 
 
-def _last_logged_error(log: Path, *, tail: int = 65536) -> str | None:
+def _last_logged_error(log: Path, *, tail: int = 65536, after: int = 0) -> str | None:
     """The last ``error`` field the Runtime wrote to its service log, if any."""
     try:
         with log.open("rb") as stream:
-            stream.seek(max(0, log.stat().st_size - tail))
+            size = log.stat().st_size
+            start = max(after, size - tail)
+            stream.seek(start)
             text = stream.read().decode("utf-8", "replace")
     except OSError:
         return None
@@ -1270,6 +1272,10 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
                     write_json(self.service.selection, selected)
                     self.service._foreground_process = None
                     self._foreground_stop_retired = True
+                    stale = getattr(self.service, "stale_foreground", None)
+                    if stale:
+                        self.diagnostic(stale)
+                        self.service.stale_foreground = None
         except Exception as exc:
             raise self._downstream_stop_failure(exc) from exc
         return result
@@ -1676,7 +1682,49 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
         from .boundary_registration import stage_runtime_launcher
 
         stage_runtime_launcher(version)
+        self.prepare_default_packs(version)
         return version
+
+    def _default_packs(self, version: Version, operation: str, previous: Version | None = None) -> dict:
+        """Execute the canonical adapter in this version's real installed venv."""
+        arguments = [version.python, "-X", "utf8", "-I", "-m", "astrid.installer.default_packs", operation]
+        if previous is not None:
+            arguments.extend(["--previous", previous.root])
+        home = str(self.service.home)
+        env = {**version.env, "HOME": home, "USERPROFILE": home}
+        return json.loads(self.run(arguments, extra_env=env, separate_stderr=True))
+
+    def prepare_default_packs(self, version: Version) -> None:
+        if "packs" in read_json(version.root / "manifest.json"):
+            self._default_packs(version, "prepare")
+
+    def _has_default_delivery(self, version: Version) -> bool:
+        if "packs" not in read_json(version.root / "manifest.json"):
+            return False
+        # Retained versions predate this adapter. Probe their real interpreter;
+        # a missing preparation receipt in a supporting version is an error,
+        # never a switch that disables delivery or its selected authority.
+        code = ("import importlib.util,json; "
+                "print(json.dumps(importlib.util.find_spec('astrid.installer.default_packs') is not None))")
+        supported = json.loads(self.run([version.python, "-I", "-c", code],
+                                        extra_env=version.env, separate_stderr=True))
+        if not supported and ((version.root / "default-packs-prepared.json").exists()
+                              or (version.root / "a/astrid/installer/default_packs.py").exists()):
+            raise ValueError("The staged default-delivery adapter is missing from the installed version.")
+        return supported
+
+    def default_packs_need_repair(self, version: Version) -> bool:
+        if not self._has_default_delivery(version):
+            return False
+        return self._default_packs(version, "needs-repair")["needed"]
+
+    def apply_default_packs(self, version: Version, previous: Version | None = None) -> None:
+        if self._has_default_delivery(version):
+            self._default_packs(version, "apply", previous)
+
+    def rollback_default_packs(self, previous: Version | None, candidate: Version | None) -> None:
+        if candidate is not None and (candidate.root / "default-packs.json").is_file():
+            self._default_packs(candidate, "rollback", previous)
 
     def validate_candidate(self, version: Version, data: Path, realm: dict) -> None:
         """Admit the staged package against the live workspace without changing it."""
@@ -1864,7 +1912,8 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
         return self.service.restart_required()
 
     def verify(self, version: Version, data: Path, realm_id: str, *, timeout: float = 90,
-               hosted: bool = True, pre_update_instance_id: str | None = None) -> None:
+               hosted: bool = True, pre_update_instance_id: str | None = None,
+               log_offset: int = 0) -> None:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         port = int(version.env.get("ASTRID_RUNTIME_DOOR_PORT", str(DEFAULT_DOOR_PORT))) if hosted else None
         deadline = time.monotonic() + timeout
@@ -1944,7 +1993,7 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 time.sleep(0.25)
         if not identity_ok:
-            cause = _last_logged_error(self.service.log)
+            cause = _last_logged_error(self.service.log, after=log_offset)
             if cause:
                 raise VerificationError(
                     "Astrid Runtime did not start; "
@@ -2035,17 +2084,20 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
         argv = [version.python, "-X", "utf8", "-I", "-m", "astrid.skills", "sync", "--json",
                 "--skills", "on" if skills_on else "off",
                 "--skill-copies", "on" if copies_on else "off"]
-        return self._run_skills(version, argv)
+        # The composed skill views advertise `run-astrid python` only for an installed program root.
+        return self._run_skills(version, argv, extra_env={"ASTRID_INSTALL_PROGRAM_ROOT": str(self.root)})
 
     def remove_skills(self, version: Version) -> dict:
         """Clean proven owned targets without changing the saved install policy."""
         script = "import json; from astrid.skills import disable_owned; print(json.dumps(disable_owned()))"
         return self._run_skills(version, [version.python, "-X", "utf8", "-I", "-c", script], action="cleanup")
 
-    def _run_skills(self, version: Version, argv: list, *, action: str = "sync") -> dict:
+    def _run_skills(self, version: Version, argv: list, *, action: str = "sync",
+                    extra_env: dict[str, str] | None = None) -> dict:
         failed = False
         try:
-            output = self.run(argv, extra_env=version.env, timeout=60, separate_stderr=True)
+            output = self.run(argv, extra_env={**version.env, **(extra_env or {})}, timeout=60,
+                              separate_stderr=True)
             report = json.loads(output)
             actions = report.get("actions", [])
             destinations = sorted({

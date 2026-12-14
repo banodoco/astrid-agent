@@ -126,6 +126,19 @@ def test_range_window_bounds_and_storage_follow_selected_duration() -> None:
         managed_render_window(timeline, {"assets": {}}, [9, 11])
 
 
+def test_range_bounds_error_distinguishes_nearby_seconds() -> None:
+    timeline = _timeline()
+    timeline["clips"] = [
+        {"id": "picture", "track": "video", "at": 0, "hold": 5897 / 30},
+        {"id": "sound", "track": "audio", "at": 0, "hold": 5897 / 30},
+    ]
+    with pytest.raises(StorageEstimateError) as exc_info:
+        managed_render_window(timeline, {"assets": {}}, [150, 196.5667])
+
+    assert "196.5667s" in str(exc_info.value)
+    assert "196.566667s" in str(exc_info.value)
+
+
 def test_h264_estimate_charges_simultaneous_audio_and_output_work_for_rich_topology() -> None:
     digest = "a" * 64
     entry_size = 693_205

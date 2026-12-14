@@ -230,7 +230,12 @@ def _cmd_show(parsed: argparse.Namespace) -> int:
     if task_id is None:
         return code
     result = parsed.client.tasks.show(task_id)
-    return print_result(result, as_json=parsed.json)
+    code = print_result(result, as_json=parsed.json)
+    if result.ok and not parsed.json and isinstance(result.data, Mapping):
+        stuck = result.data.get('stuck')
+        if isinstance(stuck, Mapping) and isinstance(stuck.get('hint'), str):
+            print(stuck['hint'])
+    return code
 
 
 def _cmd_cancel(parsed: argparse.Namespace) -> int:

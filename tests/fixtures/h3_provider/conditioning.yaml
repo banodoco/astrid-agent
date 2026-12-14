@@ -1,0 +1,50 @@
+api: 1
+summary: CPU fixture authored as an ordinary external conditioning provider.
+example: fixture.tint with a pinned palette input
+version: 1.0.0
+effects: none
+sockets: [conditioning]
+nodes:
+  - repository: https://example.org/fixture/comfy-nodes.git
+    commit: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    classes: [FixtureConditioning]
+ports: {conditioning: CONDITIONING, output: CONDITIONING}
+parameters_schema:
+  type: object
+  additionalProperties: false
+  properties:
+    amount: {type: number, minimum: 0, maximum: 1}
+clocks: {}
+footprint:
+  writes:
+    - {surface: 'object_patch:fixture.tint', mode: chain, scope: global}
+  requirements: [fixture.palette]
+  refuses: [feature.incompatible]
+  cost: 1
+  runtime_hooks: []
+  self_clocking: false
+  node_classes: [FixtureConditioning]
+dependencies: []
+capabilities:
+  fixture.tint:
+    family: Context
+    shared_fields: {}
+    params: {amount: {default: 0.5}}
+    limits: {}
+    conflicts: []
+    node_requirements: []
+    status: compiles
+    source_kind: astrid_rule
+    source_ref: Plan 66 CC-13a CPU fixture
+    footprint:
+      writes: []
+      requirements: []
+      refuses: []
+      aggregate_cost_limit: 2
+actions: [fixture.palette]
+intent:
+  line: Tint conditioning with a pinned palette.
+  choose_when: Exercise the provider boundary on CPU.
+  gives_up: Makes no live quality claim.
+templates: [fixture.tint-example]
+skill_section: docs/fixture.md#tint

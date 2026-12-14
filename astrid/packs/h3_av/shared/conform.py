@@ -10,8 +10,7 @@ import time
 from fractions import Fraction
 from pathlib import Path
 
-from astrid.core.media_framing import fill_filter, probe_streams
-
+from .engine_facts import facts
 from .errors import PreparationError
 from .generation import DEFAULT_SIZE
 from .prepare import _check_source_av_rate
@@ -27,7 +26,7 @@ def _digest(path: Path) -> str:
 
 def _probe(path: Path) -> dict:
     try:
-        return probe_streams(path)
+        return facts().probe_streams(path)
     except ValueError as exc:
         raise PreparationError(str(exc)) from exc
 
@@ -180,7 +179,8 @@ def _decoded_audio_coverage(path: Path, stream: dict, start: Fraction, end: Frac
         raise PreparationError(f'cannot verify decoded source audio coverage: {exc}') from exc
 
 
-def conform_source(source: Path, destination: Path, *, start: str, end: str, fit: str, validate, canvas: tuple[int, int] = DEFAULT_SIZE) -> dict:
+def conform_source(source: Path, destination: Path, *, start: str, end: str, fit: str, validate, canvas: tuple[int, int] = DEFAULT_SIZE,
+                   video_range: tuple[str, str] | None = None, audio_range: tuple[str, str] | None = None) -> dict:
     """Extract a half-open source interval, with explicit centered fit, to a new directory.
 
     Round the selected duration to the 24 fps grid without changing playback speed.
@@ -189,12 +189,14 @@ def conform_source(source: Path, destination: Path, *, start: str, end: str, fit
     """
     width, height = canvas
     try:
-        first, last = Fraction(start), Fraction(end)
+        first, last = (Fraction(value) for value in (video_range or (start, end)))
+        selected_audio = tuple(Fraction(value) for value in audio_range) if audio_range is not None else None
     except (ValueError, ZeroDivisionError) as exc:
         raise PreparationError('start and end must be finite decimal seconds') from exc
     frame_value = (last - first) * 24
     frames = round(frame_value)
-    if first < 0 or last <= first or frames <= 0:
+    if (first < 0 or last <= first or frames <= 0
+            or selected_audio is not None and (len(selected_audio) != 2 or selected_audio[0] < 0 or selected_audio[1] <= selected_audio[0])):
         raise PreparationError('range must be positive and round to at least one 24 fps frame')
     if fit not in {'fill', 'fit'}:
         raise PreparationError('fit must be fill or fit')
@@ -249,9 +251,14 @@ def conform_source(source: Path, destination: Path, *, start: str, end: str, fit
     except (KeyError, ValueError, TypeError, ZeroDivisionError) as exc:
         raise PreparationError('source stream start times and durations must be measurable') from exc
     decoded_coverage = None
+    audio_anchor = video_start + first
+    audio_requested_end = video_start + last
+    if has_audio and selected_audio is not None:
+        audio_anchor = audio_start + selected_audio[0]
+        audio_requested_end = audio_start + selected_audio[1]
     if has_audio:
-        selected_end = video_start + min(last, first + Fraction(frames, 24))
-        decoded_coverage = _decoded_audio_coverage(source, selected[1], video_start + first, selected_end)
+        selected_end = min(audio_requested_end, audio_anchor + Fraction(frames, 24))
+        decoded_coverage = _decoded_audio_coverage(source, selected[1], audio_anchor, selected_end)
         if audio_duration is None:
             audio_duration = decoded_coverage[2] - audio_start
     if _digest(source) != source_hash:
@@ -278,7 +285,7 @@ def conform_source(source: Path, destination: Path, *, start: str, end: str, fit
     target_samples = frames * 2000
     anchor = video_start + first
     requested_end = video_start + last
-    target_end = anchor + target_duration
+    audio_target_end = audio_anchor + target_duration
     audio_offset_samples = head_pad = tail_pad = trimmed_head = trimmed_tail = 0
     audio_end = None
     original_audio_start = audio_start
@@ -291,15 +298,15 @@ def conform_source(source: Path, destination: Path, *, start: str, end: str, fit
                 f'audio start offset exceeds one 24 fps frame: observed {audio_offset_samples} samples; '
                 f'requested {requested}; available {available}'
             )
-        selected_end = min(requested_end, target_end)
+        selected_end = min(audio_requested_end, audio_target_end)
         decoded_start, decoded_end, _ = decoded_coverage
         audio_start = max(audio_start, decoded_start)
         audio_end = min(audio_end, decoded_end)
-        if min(audio_end, selected_end) <= max(audio_start, anchor):
+        if min(audio_end, selected_end) <= max(audio_start, audio_anchor):
             raise PreparationError(f'source audio has no coverage of requested range {requested}; available {available}')
-        head_pad = max(0, round((audio_start - anchor) * 48000))
+        head_pad = max(0, round((audio_start - audio_anchor) * 48000))
         source_tail_shortfall = max(0, round((selected_end - audio_end) * 48000))
-        rounding_tail = max(0, round((target_end - selected_end) * 48000))
+        rounding_tail = max(0, round((audio_target_end - selected_end) * 48000))
         tail_pad = source_tail_shortfall + rounding_tail
         if head_pad > 2000 or tail_pad > 2000:
             raise PreparationError(
@@ -307,14 +314,14 @@ def conform_source(source: Path, destination: Path, *, start: str, end: str, fit
                 f'observed head={head_pad}, tail={tail_pad} samples; '
                 f'requested {requested}; available {available}'
             )
-        trimmed_head = max(0, round((anchor - original_audio_start) * 48000))
+        trimmed_head = max(0, round((audio_anchor - original_audio_start) * 48000))
         trimmed_tail = max(0, round((original_audio_end - selected_end) * 48000))
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.h3-conform-', dir=destination.parent) as temporary:
         work = Path(temporary)
         output = work / 'source.mp4'
         if fit == 'fill':
-            scale = fill_filter(width, height, square_default=square_default)
+            scale = facts().fill_filter(width, height, square_default=square_default)
         else:
             scale = (f"scale=w='if(gt(dar,{width}/{height}),{width},max(2,trunc({height}*dar/2)*2))':"
                      f"h='if(gt(dar,{width}/{height}),max(2,trunc({width}/dar/2)*2),{height})',"
@@ -323,9 +330,16 @@ def conform_source(source: Path, destination: Path, *, start: str, end: str, fit
                 scale = 'setsar=1,' + scale
         start_time = format(float(anchor), '.15f')
         end_time = format(float(requested_end), '.15f')
-        audio_end_time = format(float(min(requested_end, target_end)), '.15f')
+        audio_start_time = format(float(audio_anchor), '.15f')
+        audio_end_time = format(float(min(audio_requested_end, audio_target_end)), '.15f')
         video = f'trim=start={start_time}:end={end_time},setpts=PTS-({start_time})/TB,fps=24:start_time=0:round=near,trim=end_frame={int(frames)},{scale},setsar=1'
-        audio = (f'atrim=start={start_time}:end={audio_end_time},asetpts=PTS-STARTPTS,aresample=48000,'
+        audio_trim = f'atrim=start={audio_start_time}:end={audio_end_time}'
+        if has_audio and selected_audio is not None:
+            rate = int(selected[1]['sample_rate'])
+            audio_first_sample = int(selected_audio[0] * rate)
+            audio_last_sample = int(min(selected_audio[1], selected_audio[0] + target_duration) * rate)
+            audio_trim = f'atrim=start_sample={audio_first_sample}:end_sample={audio_last_sample}'
+        audio = (f'{audio_trim},asetpts=PTS-STARTPTS,aresample=48000,'
                  f'adelay={head_pad}S:all=1,apad=whole_len={target_samples},'
                  f'atrim=end_sample={target_samples},asetpts=N/SR/TB')
         filters = f'[0:v:0]{video}[v]' + (f';[0:a:0]{audio}[a]' if has_audio else '')
@@ -371,6 +385,8 @@ def conform_source(source: Path, destination: Path, *, start: str, end: str, fit
                                'trimmed_head_samples': trimmed_head, 'trimmed_tail_samples': trimmed_tail,
                                'target_audio_samples': target_samples if has_audio else 0},
                     'decoded_av': measurement}
+        if selected_audio is not None:
+            manifest['source']['audio_range_seconds'] = [str(value) for value in selected_audio]
         (work / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
         work.rename(destination)
     return manifest

@@ -18,20 +18,20 @@ def _image(path: Path, *, size: tuple[int, int] = (1024, 576), color=(255, 255, 
 
 def _generate(*, duration: float = 5, prompt: str = "A quiet field at dawn."):
     return normalize_request({
-        "version": 1, "operation": "generate", "output": {"duration": duration},
-        "content": {"prompt": prompt}, "changes": {"video": [], "audio": []},
-        "references": [{"asset": "look.png", "purpose": "appearance"}], "overrides": {},
+        "version": 2, "prompt": prompt, "duration": duration,
+        "media": [{"asset": "look.png", "role": "reference", "modality": "image"}],
     })
 
 
 def _continue(*, output_duration: float = 7, prompt: str = "Continue the shot.", overrides=None):
+    settings = {key: value for key, value in (overrides or {}).items() if key != "guidance"}
+    if overrides and "guidance" in overrides:
+        settings["turbo"] = {"strength": overrides["guidance"]}
     return normalize_request({
-        "version": 1, "operation": "continue", "source": {"asset": "source.mp4", "range": [0, 4]},
-        "output": {"duration": output_duration}, "content": {"prompt": prompt},
-        "changes": {
-            "video": [{"during": [4, output_duration], "area": {"full_frame": True}, "action": "generate"}],
-            "audio": [{"during": [4, output_duration], "action": "generate"}],
-        }, "references": [], "overrides": overrides or {},
+        "version": 2, "prompt": prompt, "duration": output_duration, "continuation": True,
+        "media": [{"asset": "source.mp4", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 4]}],
+        "settings": settings,
     })
 
 
@@ -44,6 +44,15 @@ def _source_edit(*, area=None, prompt="Edit the selected region.", extra_video=(
         "content": {"prompt": prompt}, "changes": {"video": video, "audio": []},
         "references": [], "overrides": {},
     })
+
+
+def _authored_source_edit(*, mask=None, prompt='Edit the selected region.', extra_edits=(), settings=None):
+    return {'version': 2, 'prompt': prompt, 'duration': 4,
+            'media': [{'id': 'source', 'asset': 'source.mp4', 'role': 'timeline', 'modality': 'video',
+                       'at': {'frame': 0}, 'range': [0, 4],
+                       'edit': [{'stream': 'video', 'during': [1, 3],
+                                 'mask': mask or {'full_frame': True}}, *extra_edits]}],
+            'settings': settings or {}}
 
 
 def _assets(tmp_path: Path, *, source=False, look=False, mask=False) -> dict[str, str]:
@@ -60,26 +69,36 @@ def _assets(tmp_path: Path, *, source=False, look=False, mask=False) -> dict[str
 
 
 def test_plan_records_canonical_spec_bindings_schedule_and_preserve_pass(tmp_path: Path) -> None:
-    request = _source_edit(
-        area={"full_frame": True},
-        extra_video=({"during": [0, 1], "area": {"full_frame": True}, "action": "preserve"},),
-    )
+    request = normalize_request(_authored_source_edit(
+        extra_edits=({"stream": "video", "during": [0, 1], "mask": {"full_frame": True}, "action": "preserve"},),
+    ))
     plan = plan_request(request, asset_map=_assets(tmp_path, source=True), out_dir=tmp_path / "plan")
 
     assert plan["status"] == "planned"
-    assert plan["spec"]["prompt"] == request.value["content"]["prompt"]
+    assert plan["spec"]["prompt"] == request.value["prompt"]
     assert plan["bindings"]["assets"][0]["asset"] == "source.mp4"
     assert plan["bindings"]["runtime"]
     assert plan["mask_schedule"]["video"]["generated_intervals"] == [[1, 3]]
     assert plan["pass_count"] == 1
     assert plan["passes"][0]["reads"] == "source"
-    assert plan["passes"][0]["preserves"][0]["op"] == "preserve"
-    assert plan["passes"][0]["preserve_reads"] == "original_source"
+    preserved = plan["mask_schedule"]["video"]["changes"][1]
+    assert preserved["action"] == "preserve"
+    assert preserved["during"] == [0, 1]
+    assert preserved["area"]["full_frame"] is True
+    assert plan["mask_schedule"]["video"]["protected_intervals"] == [[0, 1], [3, 4]]
+    assert plan["mask_schedule"]["audio"]["protected_intervals"] == [[0, 4]]
+    job = plan["resolved_job"]
+    grant = next(row for row in job["grants"] if row["id"] == "source.edit[1]")
+    assert (grant["stream"], grant["action"], grant["interval"]) == ("video", "preserve", [0, 24])
+    placed = next(row for row in job["placed"] if row["stream"] == "video")
+    assert placed["id"] == "source"
+    assert placed["occurrence"] == grant["occurrence"] == "occurrence-1"
+    assert (placed["clock"], placed["interval"], placed["source_offset"]) == (24, [0, 96], 0)
     assert json.loads(Path(plan["plan_path"]).read_text()) == json.loads(json.dumps(plan))
 
 
 def test_plan_static_image_mask_has_a_preview_and_runtime_binding(tmp_path: Path) -> None:
-    request = _source_edit(area={"mask_asset": "mask.png"})
+    request = normalize_request(_authored_source_edit(mask={"asset": "mask.png"}))
     plan = plan_request(request, asset_map=_assets(tmp_path, source=True, mask=True), out_dir=tmp_path / "plan")
 
     assert plan["bindings"]["regions"][0]["asset"] == "mask.png"
@@ -90,7 +109,7 @@ def test_plan_static_image_mask_has_a_preview_and_runtime_binding(tmp_path: Path
 
 
 def test_box_region_is_previewed_and_bound_by_native_compilation(tmp_path: Path) -> None:
-    request = _source_edit(area={"rectangle": [10, 20, 80, 60]})
+    request = normalize_request(_authored_source_edit(mask={"rectangle": [10, 20, 80, 60]}))
     plan = plan_request(request, asset_map=_assets(tmp_path, source=True), out_dir=tmp_path / "plan")
 
     assert plan["previews"] and Path(plan["previews"][0]["path"]).is_file()
@@ -142,8 +161,7 @@ def test_plan_reports_ignored_v1_constant_overrides_and_keeps_supported_controls
         request = _continue(overrides={"sampler": "res_multistep", "guidance": 0.95, "steps": 11, "seed": 42})
         expected_steps, expected_seed = 11, 42
     else:
-        raw = dict(_source_edit().value)
-        raw["overrides"] = {"sampler": "res_multistep", "guidance": 0.95, "steps": 12, "seed": 7}
+        raw = _authored_source_edit(settings={"sampler": "res_multistep", "turbo": {"strength": 0.95}, "steps": 12, "seed": 7})
         request = normalize_request(raw)
         expected_steps, expected_seed = 12, 7
     plan = plan_request(request, asset_map=_assets(tmp_path, source=True), out_dir=tmp_path / "plan")
@@ -281,9 +299,8 @@ def test_plan_binds_per_edit_reference_selection(tmp_path: Path) -> None:
 
 
 def test_plan_rejects_a_preserve_only_spec(tmp_path: Path) -> None:
-    request = _source_edit()
-    raw = dict(request.value)
-    raw["changes"] = {"video": [{"during": [1, 3], "area": {"full_frame": True}, "action": "preserve"}], "audio": []}
+    raw = _authored_source_edit()
+    raw["media"][0]["edit"] = [{"stream": "video", "during": [1, 3], "mask": {"full_frame": True}, "action": "preserve"}]
     with pytest.raises(H3RequestError) as caught:
         plan_request(normalize_request(raw), asset_map=_assets(tmp_path, source=True), out_dir=tmp_path / "preserve-only")
     assert caught.value.code == "h3.plan.single_pass"
@@ -295,8 +312,7 @@ def test_v1_named_choice_and_edit_settings_reach_plan_and_graph(tmp_path: Path, 
     from vibecomfy.security.provenance import Provenance
     from vibecomfy.workflow_bundle import load_bundle
 
-    raw = dict(_source_edit().value)
-    raw["overrides"] = {"turbo_lora": "pika_flex_8step", "video_shift": 9}
+    raw = _authored_source_edit(settings={"turbo": {"lora": "pika_flex_8step"}, "video_shift": 9})
     assets = {"source.mp4": str(valid_h3_av_source)}
     plan = plan_request(normalize_request(raw), asset_map=assets, out_dir=tmp_path / "default")
     assert plan["compilation"]["effective_settings"]["steps"] == 8
@@ -309,11 +325,11 @@ def test_v1_named_choice_and_edit_settings_reach_plan_and_graph(tmp_path: Path, 
     assert shift["inputs"]["shift_video"] == 9
     assert next(row for row in api.values() if row["class_type"] == "BasicScheduler")["inputs"]["steps"] == 8
 
-    raw["overrides"]["steps"] = 12
+    raw["settings"]["steps"] = 12
     explicit = plan_request(normalize_request(raw), asset_map=assets, out_dir=tmp_path / "explicit")
     assert explicit["compilation"]["effective_settings"]["steps"] == 12
     assert explicit["compilation"]["workflow_inputs"]["steps"] == 12
-    raw["overrides"]["turbo_lora"] = "lightx2v_8step"
+    raw["settings"]["turbo"]["lora"] = "lightx2v_8step"
     with pytest.raises(H3RequestError, match="lightx2v_8step.*no matching variant"):
         plan_request(normalize_request(raw), asset_map=assets, out_dir=tmp_path / "unmatched")
 
@@ -330,8 +346,7 @@ def test_plan_reports_ignored_v1_constant_overrides_and_keeps_supported_controls
         request = _continue(overrides={"sampler": "res_multistep", "guidance": 0.95, "steps": 11, "seed": 42})
         expected_steps, expected_seed = 11, 42
     else:
-        raw = dict(_source_edit().value)
-        raw["overrides"] = {"sampler": "res_multistep", "guidance": 0.95, "steps": 12, "seed": 7}
+        raw = _authored_source_edit(settings={"sampler": "res_multistep", "turbo": {"strength": 0.95}, "steps": 12, "seed": 7})
         request = normalize_request(raw)
         expected_steps, expected_seed = 12, 7
     plan = plan_request(request, asset_map=_assets(tmp_path, source=True), out_dir=tmp_path / "plan")

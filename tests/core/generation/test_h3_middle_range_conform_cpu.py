@@ -54,17 +54,16 @@ def test_h3_build_binds_middle_conform_and_after_outputs_verifies_protected_av(t
     entry = entries.find_entry("h3")
     source = _source(tmp_path / "source.mp4")
     public = {
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": "source", "range": [0.5, 3.0]},
-        "output": {"duration": 2.5},
-        "content": {"prompt": "Change the middle interval."},
-        "changes": {
-            "video": [{"during": [1.0, 2.0], "area": {"full_frame": True}, "action": "generate"}],
-            "audio": [],
-        },
-        "references": [],
-        "overrides": {"seed": 7, "steps": 8},
+        "version": 2,
+        "prompt": "Change the middle interval.",
+        "duration": 2.5,
+        "media": [{
+            "asset": "source", "role": "timeline", "modality": "video",
+            "at": {"frame": 0}, "range": [0.5, 3.0],
+            "edit": [{"stream": "video", "during": [1.0, 2.0],
+                      "mask": {"full_frame": True}, "action": "generate"}],
+        }],
+        "settings": {"seed": 7, "steps": 8},
     }
     request = normalize_request(public)
     request_path = tmp_path / "request.json"
@@ -79,8 +78,8 @@ def test_h3_build_binds_middle_conform_and_after_outputs_verifies_protected_av(t
     source_conform = preparation["source_conform"]
     prepared_source = Path(state["source"])
     assert preparation["original_request_digest"] == request.digest
-    assert preparation["original_request"]["source"]["range"] == [0.5, 3.0]
-    assert source_conform["source"]["range_seconds"] == ["0.5", "3.0"]
+    assert preparation["original_request"]["media"][0]["range"] == ["1/2", 3]
+    assert source_conform["source"]["range_seconds"] == ["1/2", "3"]
     assert source_conform["output"]["frames"] == 60
     assert source_conform["output"]["range_seconds"] == [0, 2.5]
     assert hashlib.sha256(prepared_source.read_bytes()).hexdigest() == source_conform["output"]["sha256"]

@@ -222,6 +222,42 @@ def _pin(value):
     return {key: value[key] for key in ("revision_id", "publication_id")}
 
 
+def _terminal_function_conflict(details, body, flight):
+    evaluation = flight.get("evaluation") or {}
+    if evaluation.get("kind") != "function" or details.get("status") != "conflict":
+        return False
+    # Provider admission can fail before reading the head or while validating
+    # the original request. Dependency failures during replay may be resolved
+    # by evaluating the function on the newer head.
+    current = details.get("current")
+    base = {"revision_id": body.get("base_revision_id"), "publication_id": body.get("base_publication_id")}
+    return (details.get("reason") == "dependency_changed"
+            and (current is None or current == base))
+
+
+def _terminal_refusal(failure, *, timeline_id, project_id):
+    error = CommitRefused(failure, timeline_id=timeline_id, project_id=project_id)
+    error.detail = failure["message"]
+    error.presentation["detail"] = error.detail
+    error.args = (failure["message"],)
+    return error
+
+
+def _save_pending_or_refuse(session, failure, body, flight, dry_run, idempotency_key, release_conflict):
+    details = failure["details"]
+    if _terminal_function_conflict(details, body, flight):
+        with session.outbox.locked():
+            state = session._state()
+            if state["flight"] == flight:
+                session._flight_body(state, flight, idempotency_key, dry_run)
+                _release_preview(state, flight, refused=True)
+                for field in ("rationale", "group_id", "media_input", "media_imports"):
+                    state.pop(field, None)
+                session.outbox.write(state)
+        raise _terminal_refusal(failure, timeline_id=session.timeline_id, project_id=session.project_id)
+    return release_conflict or details.get("status") != "conflict"
+
+
 def _native_command(command):
     from astrid.sdk.timeline.commands import operations, validate_command
 
@@ -1151,7 +1187,7 @@ class TimelineSession:
             details = getattr(exc, "details", {})
             if isinstance(details, dict) and details.get("status") in {"conflict", "refused", "invalid"}:
                 failure = {"code": getattr(exc, "code", "conflict"), "message": str(getattr(exc, "message", exc)), "details": details}
-                save_pending = release_conflict or details.get("status") != "conflict"
+                save_pending = _save_pending_or_refuse(self, failure, body, flight, dry_run, idempotency_key, release_conflict)
                 if dry_run and save_pending:
                     # A refused preview changed nothing in the Runtime. It is
                     # reported, never saved as a pending record to clear later.

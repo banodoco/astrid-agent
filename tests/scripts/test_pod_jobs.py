@@ -23,9 +23,8 @@ ps = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = ps
 spec.loader.exec_module(ps)
 
-REQUEST = {"version":1, "operation":"generate", "source":None, "output":{"duration":9},
-           "content":{"prompt":"A blue room with a soft light."}, "changes":{"video":[], "audio":[]},
-           "references":[{"asset":"reference", "purpose":"appearance"}], "overrides":{}}
+REQUEST = {"version": 2, "duration": 9, "prompt": "A blue room with a soft light.",
+           "media": [{"id": "reference", "asset": "reference", "role": "reference", "modality": "image"}]}
 
 
 def make_manifest(root, *, mixed=True, failure=None):
@@ -1402,7 +1401,7 @@ def test_two_job_cpu_loopback_packets_progress_budget_and_release(tmp_path, monk
         readme = (packet / "README.md").read_text()
         check = json.loads((packet / "machine-check.json").read_text())
         assert job["goal"] in readme
-        assert job.get("prompt", REQUEST["content"]["prompt"]) in readme
+        assert job.get("prompt", REQUEST["prompt"]) in readme
         assert "passed" in readme.lower() and check["status"] == "passed"
         for relative, evidence in check["outputs"].items():
             output = packet / "outputs" / relative
@@ -1410,7 +1409,11 @@ def test_two_job_cpu_loopback_packets_progress_budget_and_release(tmp_path, monk
             assert evidence["sha256"] == hashlib.sha256(output.read_bytes()).hexdigest()
             assert evidence["bytes"] == output.stat().st_size
     assert (clip / "inputs/request.json").read_bytes() == (manifest.parent / "request.json").read_bytes()
-    assert json.loads((clip / "inputs/smoke-request.json").read_text())["output"]["duration"] == 1
+    smoke_request = json.loads((clip / "inputs/smoke-request.json").read_text())
+    assert smoke_request["duration"] == 1
+    assert smoke_request | {"duration": 9} == REQUEST
+    uploaded_map = json.loads((clip / "inputs/asset-map.json").read_text())
+    assert set(uploaded_map) == {row["asset"] for row in REQUEST["media"]}
     assert (clip / "inputs/assets/reference.png").read_bytes() == (manifest.parent / "reference.png").read_bytes()
     assert (image / "inputs/data/notes.txt").read_bytes() == (manifest.parent / "notes.txt").read_bytes()
     assert (image / "inputs/generate.py").read_bytes() == (manifest.parent / "generate.py").read_bytes()
@@ -1418,7 +1421,9 @@ def test_two_job_cpu_loopback_packets_progress_budget_and_release(tmp_path, monk
     assert (image / "outputs/generated.png").read_bytes() == png_bytes()
     ps.check_video(ps.probe_video(clip / "outputs/final.mp4"))
     assert json.loads((clip / "outputs/receipt.json").read_text())["states"]["final_composition_publication"]["status"] == "verified"
-    assert json.loads((clip / "outputs/composition-manifest.json").read_text())["duration"] == 9
+    composition = json.loads((clip / "outputs/composition-manifest.json").read_text())
+    assert composition["duration"] == 9
+    assert composition["prompt"] == REQUEST["prompt"]
     assert (clip / "outputs/side-by-side.mp4").stat().st_size > 0
     comparison = ps.probe_video(clip / "outputs/side-by-side.mp4")
     assert comparison["frames"] == 216 and comparison["width"] > comparison["height"]
@@ -1874,3 +1879,59 @@ def test_source_bound_installer_then_h3_held_accounting(tmp_path, monkeypatch, f
                 assert json.loads((session.workdir / "packets/recover/logs/job.source-identity.json").read_text()) == evidence
     run_jobs(tmp_path, monkeypatch, mixed=False, single=True, hold=True,
              failure="command", after_run=after_run)
+
+
+@pytest.mark.parametrize("binding,modality", [
+    ("timeline", "video"), ({"id": "timeline", "modality": "video"}, "video"),
+    ({"id": "timeline", "modality": "video"}, None),
+    ({"asset": "timeline", "inspection": {"modality": "video"}}, None),
+    ("timeline", None)])
+def test_review_derivative_prefers_v2_timeline_video(tmp_path, monkeypatch, binding, modality):
+    assets = tmp_path / "inputs/assets"
+    assets.mkdir(parents=True)
+    reference, timeline = assets / "reference.png", assets / "timeline.mp4"
+    reference.write_bytes(b"reference")
+    timeline.write_bytes(b"timeline")
+    request = tmp_path / "request.json"
+    row = {"id": "shot", "asset": binding, "role": "timeline", "at": 0}
+    if modality:
+        row["modality"] = modality
+    value = REQUEST | {"media": [*REQUEST["media"], row]}
+    from astrid.packs.h3_av.shared.request_v2 import normalize_v2
+    normalize_v2(value)
+    request.write_text(json.dumps(value))
+    session = object.__new__(ps.JobListSession)
+    calls = []
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return type("Result", (), {"returncode": 0})()
+    monkeypatch.setattr(ps.subprocess, "run", run)
+    monkeypatch.setattr(session, "verify_output", lambda *args: {"verified": True})
+    monkeypatch.setattr(session, "packet_check", lambda *args, **kwargs: None)
+    job = {"type": "h3", "request": request, "packet": tmp_path,
+           "assets": {"reference": reference, "timeline": timeline}, "outputs": {}}
+    session.finish_packet(job)
+    assert calls[0][calls[0].index("-i") + 1] == str(timeline)
+    assert "-stream_loop" in calls[0]
+    assert job["outputs"]["side-by-side.mp4"] == {"verified": True}
+
+
+@pytest.mark.parametrize("mask", ["mask", {"asset": {"id": "mask", "modality": "image"}}])
+def test_job_manifest_requires_public_v2_object_and_mask_bindings(tmp_path, mask):
+    manifest, document = make_manifest(tmp_path)
+    request = REQUEST | {"media": [
+        {"id": "shot", "asset": {"id": "source", "modality": "video"},
+         "role": "timeline", "at": 0, "range": [0, 9],
+         "edit": [{"stream": "video", "during": [1, 2], "mask": mask}]}]}
+    from astrid.packs.h3_av.shared.request_v2 import normalize_v2
+    normalize_v2(request)
+    (tmp_path / "request.json").write_text(json.dumps(request))
+    document["jobs"][0]["assets"] = {"source": "reference.png"}
+    manifest.write_text(yaml.safe_dump(document))
+    with pytest.raises(ps.SessionError, match="mask"):
+        ps.load_jobs(manifest)
+    document["jobs"][0]["assets"]["mask"] = "reference.png"
+    manifest.write_text(yaml.safe_dump(document))
+    job = ps.load_jobs(manifest)[0]
+    assert set(job["assets"]) == {"source", "mask"}
+    assert job["prompt"] == request["prompt"]

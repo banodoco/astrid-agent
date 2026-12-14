@@ -163,8 +163,11 @@ A word said more than once must name its line and number, as `timelines words
 `timelines words <timeline> <word> --beats` prints the beats near one word.
 There is no full beat list.
 
-Ripple helpers work on flat timelines inside a function, one commit and one
-undo each:
+Ripple helpers work inside a function, one commit and one undo each. On shot
+timelines they remove wholly covered occurrences, trim or extend the contents
+of a non-shared shot, and move later occurrences and parent clips. A partial
+edit of a shot used by multiple occurrences is refused; edit a non-shared shot
+or remove whole occurrences instead:
 
 ```python
 tl.commit(lambda t: t.insert_time(4, 2), label="Open 2 s at 4 s")

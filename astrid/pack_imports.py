@@ -15,7 +15,19 @@ from typing import Mapping
 # Distribution names differ from their top-level import packages.  These
 # mappings describe ownership, not permission: the distribution must still be
 # declared in the pack manifest.  Keep defaults deterministic across hosts.
-_PYTHON_DISTRIBUTIONS = {"PIL": "Pillow", "yaml": "PyYAML"}
+_PYTHON_DISTRIBUTIONS: dict[str, str | tuple[str, ...]] = {
+    "PIL": "Pillow",
+    "yaml": "PyYAML",
+    # OpenCV ships one import root under several distribution names.
+    "cv2": ("opencv-python", "opencv-python-headless", "opencv-contrib-python", "opencv-contrib-python-headless"),
+}
+
+
+def _distribution_names(mapped: str | tuple[str, ...] | None) -> tuple[str, ...]:
+    if not mapped:
+        return ()
+    names = (mapped,) if isinstance(mapped, str) else mapped
+    return tuple(name.lower().replace("_", "-").replace(".", "-") for name in names)
 # Namespace distributions own a specific subtree, not the entire namespace.
 _PYTHON_NAMESPACE_DISTRIBUTIONS = {"pyannote.audio": "pyannote-audio"}
 
@@ -124,14 +136,19 @@ def _host_can_import(name: str, *, pack_root: Path) -> bool:
         root = pack_root.resolve(strict=True)
     except OSError:
         root = pack_root
+    # A product pack's own folder is on sys.path when a worker runs ``python run.py``
+    # inside it (the rendering worker does).  Its private ``rendering`` package is not
+    # an installed dependency a pack could be shadowing: skip those folders.
+    product_packs = Path(__file__).resolve().parent / "packs"
     search_path = []
     for entry in sys.path:
         try:
             resolved = Path(entry or ".").resolve()
         except OSError:
             continue
-        if resolved != root and not resolved.is_relative_to(root):
-            search_path.append(entry)
+        if resolved == root or resolved.is_relative_to(root) or resolved.parent == product_packs:
+            continue
+        search_path.append(entry)
     import importlib.machinery
 
     for finder in sys.meta_path:
@@ -164,8 +181,7 @@ def _shadowed_requirement(name: str, *, contract: ImportContract, declared_pytho
     """The declared Python requirement a pack-root module named *name* would shadow, if any."""
     candidates = {name.lower().replace("_", "-").replace(".", "-")}
     mapped = contract.python_modules.get(name, _PYTHON_DISTRIBUTIONS.get(name))
-    if mapped:
-        candidates.add(mapped.lower().replace("_", "-").replace(".", "-"))
+    candidates.update(_distribution_names(mapped))
     for prefix, distribution in _PYTHON_NAMESPACE_DISTRIBUTIONS.items():
         if prefix.split(".", 1)[0] == name:
             candidates.add(distribution)
@@ -216,8 +232,7 @@ def _classify(module: str, *, level: int, pack_id: str, contract: ImportContract
             return "undeclared_python", "Declare this Python package in dependencies.python_requirements."
     mapped = contract.python_modules.get(root, _PYTHON_DISTRIBUTIONS.get(root))
     if mapped:
-        normalized = mapped.lower().replace("_", "-").replace(".", "-")
-        if normalized in declared_python:
+        if any(name in declared_python for name in _distribution_names(mapped)):
             return None
         return "undeclared_python", "Declare this Python package in dependencies.python_requirements."
     normalized_root = root.lower().replace("_", "-").replace(".", "-")

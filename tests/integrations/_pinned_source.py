@@ -119,7 +119,8 @@ def attached_comfy(comfy, port=0):
 
 
 @contextlib.contextmanager
-def pinned_cpu_install(session, monkeypatch, tmp_path, comfy_source):
+def pinned_cpu_install(session, monkeypatch, tmp_path, comfy_source, *, include_custom_sources=False,
+                       include_h3_model_inventory=False):
     """Reuse the verified native CPU installation with both real source pins.
 
     The shared fixture supplies an isolated environment, its hash-bound lock,
@@ -149,7 +150,9 @@ def pinned_cpu_install(session, monkeypatch, tmp_path, comfy_source):
     pinned_session = (*session[:2], recipe, *session[3:])
     profile = SimpleNamespace(comfy_source=comfy_source,
         extra_launch_flags=('--use-ck-attention', '--disable-comfy-compiler'),
-        standin_distributions={'torch': '2.10.0+cu130', 'comfy-kitchen': '0.2.35', 'comfy-aimdo': '0.5.5'})
+        standin_distributions={'torch': '2.10.0+cu130', 'comfy-kitchen': '0.2.35', 'comfy-aimdo': '0.5.5'},
+        include_custom_sources=include_custom_sources,
+        include_h3_model_inventory=include_h3_model_inventory)
     installation = managed_install.__wrapped__(pinned_session, monkeypatch, profile, tmp_path)
     installed = next(installation)
     try:
@@ -160,6 +163,38 @@ def pinned_cpu_install(session, monkeypatch, tmp_path, comfy_source):
             yield installed
     finally:
         installation.close()
+
+
+@contextlib.contextmanager
+def independent_pinned_cpu_install(tmp_path, comfy_source, *, canonical_sources,
+                                  include_custom_sources=False,
+                                  include_h3_model_inventory=False):
+    """Run the same real CPU installation fixture in an independent root.
+
+    This is for public worker simulations that need a valid path-bound install
+    receipt separate from the controller's host engine root.
+    """
+    import pytest
+    from dataclasses import replace
+    from tests.core.generation.test_engine_custody import session as session_fixture
+
+    isolated_monkeypatch = pytest.MonkeyPatch()
+    session_generator = session_fixture.__wrapped__(tmp_path, isolated_monkeypatch)
+    session = next(session_generator)
+    try:
+        session = (*session[:2], replace(session[2], sources=tuple(canonical_sources)), *session[3:])
+        with pinned_cpu_install(
+            session, isolated_monkeypatch, tmp_path, comfy_source,
+            include_custom_sources=include_custom_sources,
+            include_h3_model_inventory=include_h3_model_inventory,
+        ) as installed:
+            yield installed
+    finally:
+        try:
+            next(session_generator)
+        except StopIteration:
+            pass
+        isolated_monkeypatch.undo()
 
 
 @contextlib.contextmanager

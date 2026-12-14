@@ -52,7 +52,8 @@ def test_plan_is_platform_specific_and_does_not_install(tmp_path, monkeypatch, p
         assert command[command.index("--index-url") + 1] == "https://pypi.org/simple"
         assert command[command.index("--only-binary") + 1] == ":all:"
     if pack == "vibecomfy":
-        assert len(plan["sources"]) == 4
+        # ComfyUI and VibeComfy, then every pinned custom node of the recipe (Plan 66 derives them all).
+        assert len(plan["sources"]) == 2 + len(plan["description"]["custom_nodes"])
         assert str(tmp_path / "vibecomfy" / "pyproject.toml") in compile_command
         for node in plan["description"]["custom_nodes"]:
             assert str(tmp_path / "source" / "custom_nodes" / node["name"] / "requirements.txt") in compile_command

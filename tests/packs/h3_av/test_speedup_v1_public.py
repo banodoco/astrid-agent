@@ -11,23 +11,23 @@ from astrid.packs.h3_av.shared.request import normalize_request
 
 @pytest.mark.parametrize('with_reference', [False, True])
 def test_v1_continuation_binds_explicit_strength_and_sampler(tmp_path: Path, with_reference: bool, valid_h3_av_source: Path):
-    assets = {'source.mp4': str(valid_h3_av_source)}
+    from tests.packs.h3_av.test_real_media_preflight import _ffmpeg
+
+    source = tmp_path / 'silent-source.mp4'
+    _ffmpeg('-i', str(valid_h3_av_source), '-map', '0:v:0', '-c:v', 'copy', '-an', str(source))
+    assets = {'source.mp4': str(source)}
     references = []
     if with_reference:
         from PIL import Image
         image = tmp_path / 'reference.png'
         Image.new('RGB', (32, 32)).save(image)
         assets['reference.png'] = str(image)
-        references.append({'asset': 'reference.png', 'purpose': 'appearance'})
+        references.append({'asset': 'reference.png', 'role': 'reference', 'modality': 'image'})
     request = normalize_request({
-        'version': 1, 'operation': 'continue',
-        'source': {'asset': 'source.mp4', 'range': [0, 4]},
-        'output': {'duration': 7}, 'content': {'prompt': 'Continue the shot.'},
-        'changes': {
-            'video': [{'during': [4, 7], 'area': {'full_frame': True}, 'action': 'generate'}],
-            'audio': [{'during': [4, 7], 'action': 'generate'}],
-        },
-        'references': references, 'overrides': {'guidance': 1.0, 'sampler': 'euler'},
+        'version': 2, 'duration': 7, 'continuation': True, 'prompt': 'Continue the shot.',
+        'media': [{'id': 'source', 'asset': 'source.mp4', 'role': 'timeline', 'modality': 'video',
+                   'at': {'frame': 0}, 'range': [0, 4]}, *references],
+        'settings': {'guidance': 1.0, 'sampler': 'euler'},
     })
     compiled = compile_preparation(prepare_request(request, asset_map=assets), out_dir=tmp_path / 'result')
     graph = load_bundle(compiled['workflow']['workflow.py']['path'], trust=Provenance.USER_CONFIRMED).workflow

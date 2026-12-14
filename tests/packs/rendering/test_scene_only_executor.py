@@ -90,11 +90,10 @@ def test_scene_only_queries_full_extent_and_uses_existing_bundle(tmp_path, monke
     }
 
     def unexpected_render(*args, **kwargs):
-        pytest.fail("scene-only execution must not invoke filmstrip rendering")
+        pytest.fail("scene-only execution must not render video")
 
-    monkeypatch.setattr(filmstrip_execution, "_render_input_projection_png", unexpected_render)
-    monkeypatch.setattr(filmstrip_execution, "_render_paired_rows", unexpected_render)
-    monkeypatch.setattr(filmstrip_execution, "_render_time_anchored_output", unexpected_render)
+    monkeypatch.setattr(filmstrip_execution, "_rendered_timing", unexpected_render)
+    monkeypatch.setattr(filmstrip_execution, "_rendered_frame_count", unexpected_render)
     monkeypatch.setattr(
         filmstrip_execution,
         "snapshot_label",

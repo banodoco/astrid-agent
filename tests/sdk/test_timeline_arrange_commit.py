@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -91,6 +92,20 @@ def arranged_session(tmp_path, monkeypatch):
     return Timeline(session, bundle, realm.head), realm, calls
 
 
+def _frame_ms(ms, fps=30):
+    """arrange writes each start at the nearest frame of the 30 fps fixture."""
+    return int(round(math.floor(ms / 1000 * fps + 0.5) / fps * 1000))
+
+
+def _frame_starts(at_ms, steps_ms):
+    """Each start is snapped; the next one follows the snapped start."""
+    starts, cursor = [], at_ms
+    for step in steps_ms:
+        starts.append(_frame_ms(cursor))
+        cursor = starts[-1] + step
+    return starts
+
+
 @pytest.mark.parametrize('gap', [0, 0.125])
 def test_arrange_twenty_in_one_function_commit_and_exact_undo(arranged_session, gap):
     tl, realm, calls = arranged_session
@@ -111,8 +126,9 @@ def test_arrange_twenty_in_one_function_commit_and_exact_undo(arranged_session, 
         if row['occurrence_id'] == 'spare':
             assert row == previous
             continue
-        assert row == {**previous, 'placement': {**previous['placement'], 'start_ms': cursor}}
-        cursor += row['duration_ms'] + gap * 1000
+        start = _frame_ms(cursor)
+        assert row == {**previous, 'placement': {**previous['placement'], 'start_ms': start}}
+        cursor = start + row['duration_ms'] + gap * 1000
     assert {key: value for key, value in after.items() if key != 'occurrences'} == {
         key: value for key, value in before.items() if key != 'occurrences'}
     for key in ('shot_revisions', 'internal_timeline_revisions', 'dependency_manifest'):
@@ -147,7 +163,7 @@ def test_sequential_twenty_occurrence_setup_then_function_arrange_and_exact_undo
     after = arranged['data']['canonical_document']['parent_revision']['payload']['occurrences']
     arranged_rows = [row for row in after if row['occurrence_id'] in set(order)]
     assert [row['occurrence_id'] for row in arranged_rows] == order
-    assert [row['placement']['start_ms'] for row in arranged_rows] == [200000 + i * 2250 for i in range(20)]
+    assert [row['placement']['start_ms'] for row in arranged_rows] == _frame_starts(200000, [2250] * 20)
 
     undone = tl.undo(publications=[arranged['receipt']['receipt_id']])
     assert len(calls) == len(realm.accepted) == 3
@@ -170,7 +186,7 @@ def test_arrange_composes_with_free_edits_and_another_arrangement(arranged_sessi
     assert payload['name'] == 'Arranged film' and payload['unknown']['arranged'] is True
     rows = {row['occurrence_id']: row for row in payload['occurrences']}
     assert rows['occ-01']['placement']['start_ms'] == 4000
-    assert rows['occ-00']['placement']['start_ms'] == 5350
+    assert rows['occ-00']['placement']['start_ms'] == _frame_ms(5350)
     undone = tl.undo(publications=[result['receipt']['receipt_id']])
     assert undone['data']['canonical_document'] == original
 
