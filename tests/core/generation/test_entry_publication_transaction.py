@@ -92,11 +92,32 @@ def _imported_bundle(tmp_path, *, name="imported"):
     return bundle
 
 
+@pytest.fixture
+def staged_without_source_member(monkeypatch):
+    """Stage a revision that lacks its declared member, whatever VibeComfy does.
+
+    VibeComfy's entry writer once dropped ``source.json`` from the staged
+    revision; it now carries it. The publication guard must still refuse such a
+    revision, so remove the member from the staged bundle just before the guard.
+    """
+    from astrid.core.generation import entries
+
+    guard = entries.require_declared_source_member
+
+    def drop_then_check(workflow, bundle_dir):
+        member = entries.declared_source_member(workflow)
+        if member is not None and not Path(member).is_absolute():
+            (Path(bundle_dir) / member).unlink(missing_ok=True)
+        return guard(workflow, bundle_dir)
+
+    monkeypatch.setattr(entries, "require_declared_source_member", drop_then_check)
+
+
 def test_declared_source_member_missing_from_staged_revision_refuses_new_entry(
-        tmp_path, entry_root, capsys):
-    # The emitted workflow.py declares source.json, but the entry writer's
-    # Python branch does not carry it into the staged revision. Publishing
-    # it would install an entry no later generation read can use.
+        tmp_path, entry_root, capsys, staged_without_source_member):
+    # The emitted workflow.py declares source.json, but the staged revision
+    # lacks it. Publishing it would install an entry no later generation read
+    # can use.
     source = _imported_bundle(tmp_path)
     assert cli.main(_argv(source)) == 2
     error = capsys.readouterr().out
@@ -106,7 +127,7 @@ def test_declared_source_member_missing_from_staged_revision_refuses_new_entry(
 
 
 def test_declared_source_member_missing_refuses_replacement_and_keeps_previous(
-        tmp_path, entry_root, capsys):
+        tmp_path, entry_root, capsys, staged_without_source_member):
     source = _source(tmp_path)
     assert cli.main(_argv(source)) == 0
     assert json.loads(capsys.readouterr().out)["saved"] is True
