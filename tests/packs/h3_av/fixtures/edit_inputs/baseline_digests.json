@@ -1,7 +1,7 @@
 {
   "pill": {
     "bounded-mask.mkv": "3413ad030aebbae5f861f51a840445b86c2f4a4fe03bf2b7a4409a848ceab58d",
-    "compilation.json": "08db143834204c2f24f6df66acc45e1067fd584ec5cc937164975ad635c989ef",
+    "compilation.json": "caec64267ed3400cce49860f9bc0be542d35ed8abefd30e61a21e355c0906e42",
     "managed-assets.zip": "f9f52b075fc3f123ce241b753dd7f491b52b9c8cfaa06d84f6c269cf4c40ac32",
     "native-masked-edit-bundle/.workflow.py.vibe.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "native-masked-edit-bundle/source.json": "7b2369a260e81bb58e97f2d511d645b82e7b31f18abe9b3f18fdf78f3e3741b5",
@@ -15,7 +15,7 @@
   },
   "two_refs": {
     "bounded-mask.mkv": "3413ad030aebbae5f861f51a840445b86c2f4a4fe03bf2b7a4409a848ceab58d",
-    "compilation.json": "b53b6834068129f6aafb52f96efc14c8761ef95e00574889f2655d6acd746300",
+    "compilation.json": "4fce6fdccff7324275e1010aa10af57667364f2b43fc93695571beaa09c7a02f",
     "managed-assets.zip": "dd36b5a879e906d87aac1038fab4b4fa71322d016ac2f688c24e00c4cc66f85b",
     "native-masked-edit-bundle/.workflow.py.vibe.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "native-masked-edit-bundle/source.json": "7b2369a260e81bb58e97f2d511d645b82e7b31f18abe9b3f18fdf78f3e3741b5",
@@ -28,7 +28,7 @@
     "workflow-bundle/workflow.vibe.json": "1dd9598f65ab4279f7b72851d7eb9cfba409fb874f7cbf620c17ce890f98e60b"
   },
   "watermark": {
-    "compilation.json": "bb97ca6c86fd0f5230c897c7c571bafea49e630b005b58b84d21e82dd17a8538",
+    "compilation.json": "5edc32912727fd6e4a95aeee476032cd514b5194153ccd83b5b6aadba7a17e0c",
     "managed-assets.zip": "6b571cbf1ec4e21ca0e552014b0ece71a87082c86975ab4bb2a79f4d0b823229",
     "native-masked-edit-bundle/.workflow.py.vibe.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "native-masked-edit-bundle/source.json": "7b2369a260e81bb58e97f2d511d645b82e7b31f18abe9b3f18fdf78f3e3741b5",

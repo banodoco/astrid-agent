@@ -169,6 +169,11 @@ class SelectorTests(unittest.TestCase):
         self.assertTrue(uses_engine_deps(f'{h3}::test_real_tiny_h3_one_euler_step_and_receipt', declared))
         self.assertFalse(uses_engine_deps('tests/packs/h3_av/test_socket_receipt_labels.py', declared))
         self.assertTrue(uses_engine_deps('tests/packs/toy_library/test_engine_deps.py', declared))
+    def test_exact_node_clears_marker_deselection(self):
+        node = 'tests/a/test_g.py::test_x[selected]'
+        self.assertEqual(pytest_command(node, 'r.xml', declared=set()), [sys.executable, '-m', 'pytest', '-q', '-rA', '-m', '', node, '--junitxml=r.xml'])
+        self.assertEqual(pytest_command('tests/a/test_g.py', 'r.xml', declared=set()), [sys.executable, '-m', 'pytest', '-q', '-rA', 'tests/a/test_g.py', '--junitxml=r.xml'])
+        self.assertNotIn('', pytest_command(node, 'r.xml', declared=set(), exact_node_marker_override=False))
     def test_declared_file_and_node_commands_keep_deselections(self):
         declared = engine_deps_files(Path(__file__).resolve().parents[1])
         for path in sorted(declared):

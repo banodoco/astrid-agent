@@ -463,12 +463,11 @@ def _normalize_spec(
         "duration": spec.duration,
         "media": media,
         "settings": dict(spec.settings),
-        "continuation": bool(generators and generators[0].op == "extend"),
     }
     request = normalize_request(document, asset_modalities=modalities)
     if request_document is not None:
         request_document.update(json_times(document))
-    result = _from_v2(request)
+    result = _from_v2(request, extension=bool(generators and generators[0].op == "extend"))
     return replace(result, prompt=spec.prompt, refs=spec.refs if spec.allow_v2_audio_regeneration else result.refs,
                    allow_v2_audio_regeneration=spec.allow_v2_audio_regeneration)  # v1's prompt bytes remain significant.
 
@@ -577,7 +576,7 @@ def _region(mask: Mapping, regions: list[Region]) -> str | None:
     return name
 
 
-def _from_v2(request: H3Request) -> H3Spec:
+def _from_v2(request: H3Request, *, extension: bool | None = None) -> H3Spec:
     value = request.value
     from .request_v2 import timeline_image_limit_error
     still_error = timeline_image_limit_error(value)
@@ -670,7 +669,9 @@ def _from_v2(request: H3Request) -> H3Spec:
         ops = [
             Operation("generate", (Fraction(0), _fraction(value["duration"], "duration")), refs=tuple(names.values()), stream="av")
         ]
-    elif value["continuation"]:
+    elif (extension if extension is not None else (
+            source.modality == "video" and source.range[1] - source.range[0] < _fraction(value["duration"], "duration")
+            and all(op.op == "preserve" for op in ops))):
         if any(op.op != "preserve" for op in ops):
             _fail(
                 "unsupported_op",

@@ -83,8 +83,8 @@
       "video_tail": "repeat_last_selected_frame"
     }
   },
-  "compilation_digest": "21c8be378ffda9ce3e06fde2af63d34e5bafd4158f9fe00980c6bb51f6cbaf6c",
-  "contribution_snapshot_digest": "0e62a3e7504a1e0e2d14913f0b101a8c415d7a5e83364fca0a5eac56077f46ba",
+  "compilation_digest": "1bc65cfaa1fcab259fd29ada9cde2989d567847041ad8352994b299a01376898",
+  "contribution_snapshot_digest": "ba5de55cf7083ea0aad3224466043d8c46dcab8beac340f4b3f8eb1ee415e6ec",
   "effective_settings": {
     "audio_shift": 3.0,
     "cfg": 1.0,
@@ -264,7 +264,7 @@
       "api": 1,
       "id": "h3_av.lora",
       "provenance": {
-        "digest": "82a5ad4396d74a39bc77093c0eed924a1adae5dc1a1cc41897fdae7233ea8189",
+        "digest": "c076c72ec9e74730dc2db6ae21cc2dcb10a3d3f45cc2b30416a1b6afcce1c24e",
         "pack": "h3_av",
         "version": "1"
       }
@@ -273,7 +273,7 @@
       "api": 1,
       "id": "h3_av.place",
       "provenance": {
-        "digest": "b9e75c3f0babb4262c831befd1aa1fbf12969db516491fd56ed0a8e371944a41",
+        "digest": "c6dc1aef410489429e3b50bd15fe964ffb0c2120df7496f332af41c67fdf9c0f",
         "pack": "h3_av",
         "version": "1"
       }
@@ -297,7 +297,7 @@
       }
     }
   ],
-  "request_digest": "23887bff97f61cf2a4937883ccb3f1c04d9554a8d7e1e47ab32f2c7385649fbc",
+  "request_digest": "8910787b07365f5f989bb3752d573f6b60fe281b8822d371da33b88812f3e5df",
   "schema_version": 1,
   "size": {
     "height": 576,

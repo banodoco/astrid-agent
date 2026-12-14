@@ -544,6 +544,8 @@ def test_sigint_kills_process_group_reaps_and_reraises(
                 interrupted.append(True)
                 # Deliver SIGINT synchronously after ancestry has been
                 # captured, rather than racing the census subprocess itself.
+                # The fixture publishes the child pid when it forks, so this
+                # readiness never waits on the grandchild's interpreter start.
                 os.kill(os.getpid(), signal.SIGINT)
         return live
 
