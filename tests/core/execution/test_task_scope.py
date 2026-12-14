@@ -739,3 +739,28 @@ def test_orphan_sweep_after_a_crashed_host_with_a_reaped_leader(linux, monkeypat
     else:
         assert sent == [] and json.loads(journal.read_text()) != []
         assert any("unchecked" in note for note in notes)
+
+
+def test_group_signal_recovery_resamples_a_raced_row_then_refuses_if_unsettled(linux, monkeypatch):
+    """38-LR5: journal group signalling gets the same bounded re-sample."""
+    from astrid.core.execution import platform_helpers
+
+    member = (501, TARGET, TARGET, TARGET, 1001)
+    settled = _census(live=[HOST, member], outside=[OTHER_USER])
+    raced = _census(live=[HOST, member], outside=[OTHER_USER],
+                    unknown={950: "process appeared during census"})
+    monkeypatch.setattr(platform_helpers, "sys", SimpleNamespace(**{**vars(sys), "platform": "linux"}))
+    monkeypatch.setattr(pg.time, "sleep", lambda _s: None)
+    samples = [raced, raced, settled]
+    monkeypatch.setattr(pg, "_process_snapshot", lambda: samples.pop(0))
+    monkeypatch.setattr(pg, "scoped_linux_identity", lambda pid: {
+        "pid": pid, "birth_id": settled[pid].birth, "process_group": settled[pid].pgid,
+        "session_id": settled[pid].session, "uid": 1000})
+    sent = []
+    monkeypatch.setattr(platform_helpers.platform, "signal_process", lambda identity, sig: sent.append(identity["pid"]))
+    platform_helpers._signal_linux_observed_group(TARGET, signal.SIGTERM, _birth(1000))
+    assert sent == [501, TARGET] and samples == []
+    samples.extend([raced] * (1 + pg._CENSUS_RESAMPLES))
+    with pytest.raises(OSError, match="process group census incomplete"):
+        platform_helpers._signal_linux_observed_group(TARGET, signal.SIGTERM, _birth(1000))
+    assert samples == [] and sent == [501, TARGET]

@@ -867,3 +867,17 @@ def test_ambiguous_nonempty_reservation_is_not_written(tmp_path: Path) -> None:
             )
         )
     assert destination.read_bytes() == b"unknown-existing-secret" and transport.uploads == []
+
+
+def test_ownership_marker_accepts_the_scoped_linux_birth_only_when_complete(tmp_path: Path) -> None:
+    """38-LR5: plan-38 Linux births are proc-start-ticks:N;boot:B;pidns:P (';'
+    separated); the marker must round-trip them, never any other ';' string."""
+    from dataclasses import replace
+
+    scoped = "proc-start-ticks:567;boot:7f1d03e2-fdcd-4efb-9579-050eb5f308ee;pidns:4026531836"
+    row = replace(handle(tmp_path), birth_id=scoped).as_dict()
+    assert subject.WorkerProcessHandle.from_dict(row).birth_id == scoped
+    for bad in (scoped + ";extra", "proc-start-ticks:567;boot:b", "boot:5;rm -rf", ""):
+        with pytest.raises(subject.WorkerProcessError):
+            subject.WorkerProcessHandle.from_dict({**row, "birth_id": bad})
+    assert subject.WorkerProcessHandle.from_dict({**row, "birth_id": "boot:567"}).birth_id == "boot:567"

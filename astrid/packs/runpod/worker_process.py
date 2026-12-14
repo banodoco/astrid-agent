@@ -64,6 +64,19 @@ def _identity(value: str) -> str:
     return value
 
 
+def _birth_identity(value: str) -> str:
+    """A process birth: a complete scoped Linux birth, or another bounded identifier.
+
+    The scoped Linux birth (process_group.linux_birth_scope) separates its parts
+    with ';', which the generic identifier alphabet does not allow.
+    """
+    from astrid.core.execution.process_group import linux_birth_scope
+
+    if isinstance(value, str) and len(value) <= 512 and linux_birth_scope(value) is not None:
+        return value
+    return _identity(value)
+
+
 def _absolute(value: str) -> Path:
     path = Path(value)
     if not path.is_absolute() or str(path) != value or ".." in path.parts:
@@ -176,7 +189,7 @@ class WorkerProcessHandle:
         for field in ("pid", "pgid", "sid", "lock_fd"):
             if type(row[field]) is not int or row[field] < (0 if field == "lock_fd" else 1):
                 raise WorkerProcessError("invalid process identity in ownership marker")
-        _identity(row["birth_id"])
+        _birth_identity(row["birth_id"])
         _absolute(row["marker_path"])
         _absolute(row["lock_path"])
         return cls(**row)

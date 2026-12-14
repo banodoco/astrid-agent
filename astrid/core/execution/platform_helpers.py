@@ -591,10 +591,14 @@ def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str) -> N
         raise OSError("legacy or unscoped process group journal cannot authorize signalling"
                       + release17_refusal_hint(leader_birth, pgid))
     leader_birth = adopted
-    snapshot = _process_snapshot()
-    from .process_group import _census_complete_for
-    if not (_census_complete(snapshot)
-            or _census_complete_for(snapshot, anchor_birth=leader_birth, group=pgid)):
+    from .process_group import _census_complete_for, _resampled
+
+    def answered(sample) -> bool:
+        return _census_complete(sample) or _census_complete_for(sample, anchor_birth=leader_birth, group=pgid)
+
+    # A raced row (unknown, or an unverified edge) gets the bounded re-sample.
+    snapshot = _resampled(_process_snapshot(), answered, None)
+    if not answered(snapshot):
         raise OSError("process group census incomplete")
     members = {pid: row for pid, row in snapshot.items() if row.pgid == pgid}
     if not members:
