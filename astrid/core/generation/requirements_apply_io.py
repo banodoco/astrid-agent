@@ -792,11 +792,16 @@ def _production_build(args, *, live: Callable[[], Any] | None = None, environ=No
         if bindings is None:
             bindings, writers = production_bindings(args, writers=writers)
         runner = OperationRunner(home, bindings)
+        # Writers that cannot apply this plan refuse before admission (or,
+        # on resume, before another action starts). Inspect only reads.
         approved = plan
-        if intent != "initial":
+        if intent == "resume":
             approved = runner.inspect(requested_digest=requested)["approved_plan"]
-        if writers is not None and approved is not None and writers.blockers(approved):
-            raise ApplyRefused("not_applicable")
+        blockers = writers.blockers(approved) if writers is not None and approved is not None else ()
+        if intent != "inspect" and blockers:
+            refusal = ApplyRefused("not_applicable")
+            refusal.blockers = list(blockers)
+            raise refusal
     except ApplyRefused as exc:
         exc.plan = plan
         raise
@@ -807,13 +812,17 @@ def _production_build(args, *, live: Callable[[], Any] | None = None, environ=No
 
 
 def command_envelope(*, status: str, reason: str | None, label: dict, outcome: dict | None = None,
-                   plan: dict | None = None, request_id: str | None = None) -> dict:
+                     plan: dict | None = None, request_id: str | None = None,
+                     blockers: list | None = None) -> dict:
     """The command transport: RS1.5's outcome plus the one boundary B label.
 
     The approved P0 and its digest travel unchanged. Off Linux the beta
     notice and report link are always present; on Linux there is no notice.
+    ``blockers`` names, for ``not_applicable``, the plan-derived reasons.
     """
     envelope = dict(outcome) if outcome is not None else {}
+    if blockers:
+        envelope["blockers"] = list(blockers)
     if outcome is not None:
         plan = outcome.get("approved_plan")
         envelope["boundary"] = label
@@ -861,12 +870,13 @@ def apply_main(args, *, build=None, output=None, errors=None, platform: str | No
         bound = (build or _production_build)(args)
         outcome = bound.run()
         envelope = command_envelope(status=outcome["status"], reason=outcome.get("reason"), label=label,
-                                  outcome=outcome, request_id=bound.request_id)
+                                    outcome=outcome, request_id=bound.request_id)
     except RecordRefused as exc:
         envelope = command_envelope(status="refused", reason=exc.code, label=label,
-                                  outcome=getattr(exc, "outcome", None),
-                                  plan=getattr(exc, "plan", None) if bound is None else bound.plan,
-                                  request_id=None if bound is None else bound.request_id)
+                                    outcome=getattr(exc, "outcome", None),
+                                    plan=getattr(exc, "plan", None) if bound is None else bound.plan,
+                                    request_id=None if bound is None else bound.request_id,
+                                    blockers=getattr(exc, "blockers", None))
     print(json.dumps(envelope, indent=2, sort_keys=True), file=output)
     return 0 if envelope["status"] in ("complete", "inspected") else 2
 

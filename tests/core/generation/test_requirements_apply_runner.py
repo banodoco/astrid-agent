@@ -443,6 +443,7 @@ def test_a_plan_the_writers_cannot_apply_refuses_before_admission(tmp_path, monk
     enrollment.enroll(CONTEXT)
     rc, envelope, _ = case.apply()
     assert (rc, envelope["reason"]) == (2, "not_applicable") and envelope["plan"] == case.plan
+    assert envelope["blockers"] == ["model_writer_unavailable"]
     assert case.installs == [] and case.requests == []
     assert enrollment.open_home(CONTEXT).custody_view(None)["issuance_state"] == "never_issued"
 
@@ -476,4 +477,102 @@ def test_node_adapter_uses_admitted_records_and_stops_at_an_unproven_restart(tmp
     assert (rc, again["status"]) == (2, "restart_required") and len(again["blocked"]) == remaining
     assert len(case.installs) == 1 and case.requests == []
     assert apply_io.UnprovenRestartWitness().observe() is None
+    # Without the managed node writer, resume refuses before another action;
+    # inspect stays a read-only view.
+    case.writers.managed_target = None
+    rc, blocked, _ = case.apply(resume=True)
+    assert (rc, blocked["reason"], blocked["blockers"]) == (2, "not_applicable", ["node_writer_unavailable"])
+    rc, seen, _ = case.apply(inspect=True)
+    assert (rc, seen["status"]) == (0, "inspected") and len(case.installs) == 1
 
+
+def test_production_bindings_map_onto_the_ws3_seams(models, monkeypatch):
+    from vibecomfy.entries import import_as_entry
+
+    from astrid.core.generation import asset_alignment
+
+    monkeypatch.setattr(requirements, "selected_target", lambda placement: dict(models.live))
+    monkeypatch.setattr(asset_alignment, "selected_target", lambda: models.writers.managed_target)
+    bindings, writers = apply_io.production_bindings(SimpleNamespace(placement="managed"))
+    public_plan, plan_digest, _ = requirements.select_public_producer()
+    assert (bindings.producer, bindings.plan_digest, bindings.import_entry) == (
+        public_plan, plan_digest, import_as_entry)
+    assert bindings.observe_target() == models.live and bindings.producer_options == {}
+    assert writers.managed_target is models.writers.managed_target
+    assert {kind: writer.writer_ref for kind, writer in bindings.writers.items()} == {
+        "download_model": "astrid.fetch-models", "restore_node": "astrid.restore-node"}
+    assert bindings.restart_observer() is None  # no production restart witness
+    with bindings.target_lock():
+        assert models.log == ["lock"]
+    person = {**models.live, "placement_class": "attached", "owner": "human"}
+    monkeypatch.setattr(requirements, "selected_target", lambda placement: dict(person))
+    assert apply_io.production_bindings(SimpleNamespace(placement="attached"))[1].managed_target is None
+    # The production binding (fetch-models transfers stubbed) applies end to end.
+    monkeypatch.setattr(requirements, "selected_target", lambda placement: dict(models.live))
+    enrollment.enroll(CONTEXT)
+    args = SimpleNamespace(apply=models.plan["digest"], consent=[], entry="mine", placement="managed")
+    out = io.StringIO()
+    rc = apply_io.apply_main(args, build=lambda a: apply_io._production_build(
+        a, live=lambda: CONTEXT, writers=models.writers), output=out, errors=io.StringIO(), platform="linux")
+    envelope = json.loads(out.getvalue())
+    assert (rc, envelope["status"], envelope["published"]) == (0, "complete", True)
+    assert sorted(models.requests) == ["decoder", "encoder", "weights"]
+
+
+# -- the command line ---------------------------------------------------------------
+
+def test_cli_routes_file_entry_and_intents_to_the_runner(models, monkeypatch, capsys):
+    from astrid.core.generation import cli
+
+    seen = []
+    real = apply_io._production_build
+
+    def build(args, **kwargs):
+        seen.append((args.entry, args.resume, args.inspect, args.recover, list(args.consent)))
+        return real(args, live=lambda: CONTEXT, bindings=models.bindings, writers=models.writers)
+
+    monkeypatch.setattr(apply_io, "_production_build", build)
+    monkeypatch.setattr(enrollment, "live_context", lambda: CONTEXT)
+    assert cli.main(["requirements-enroll", "--json"]) == 0
+    enrolled = json.loads(capsys.readouterr().out)
+    assert enrolled["status"] == "enrolled" and enrolled["binding"] == enrollment.load_binding()
+    assert cli.main(["requirements-enroll"]) == 2
+    assert json.loads(capsys.readouterr().out)["reason"] == "custody_already_enrolled"
+
+    digest = models.plan["digest"]
+    base = ["requirements", str(models.source), "--apply", digest]
+    assert cli.main([*base, "--entry", "mine"]) == 0
+    done = json.loads(capsys.readouterr().out)
+    assert (done["status"], done["published"]) == ("complete", True)
+    assert cli.main([*base, "--inspect"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "inspected"
+    assert cli.main([*base, "--resume"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "complete"
+    assert seen == [("mine", False, False, False, []), (None, False, True, False, []),
+                    (None, True, False, False, [])]
+    # --resume and --inspect are one choice; apply-only flags need --apply.
+    for argv in ([*base, "--resume", "--inspect"],
+                 ["requirements", str(models.source), "--entry", "mine"],
+                 ["requirements", str(models.source), "--resume"]):
+        assert cli.main(argv) == 2
+        refusal = json.loads(capsys.readouterr().out)
+        assert refusal["status"] == "blocked" and refusal["issues"][0]["code"] == "input_rejected"
+    assert len(seen) == 3
+
+
+def test_cli_help_names_enrollment_entry_and_resume(capsys):
+    from astrid.core.generation import cli
+
+    with pytest.raises(SystemExit):
+        cli.main(["requirements", "--help"])
+    words = " ".join(capsys.readouterr().out.split())
+    for phrase in ("--entry NAME", "--resume", "--inspect", "--recover", "astrid generate requirements-enroll",
+                   "an ENTRY-only form is not supported", "a retry is never a new start",
+                   "On macOS and Windows apply is a beta: the approval protection is not yet proven there."):
+        assert phrase in words, phrase
+    assert "requirements-enroll" in cli.subcommand_names()
+    with pytest.raises(SystemExit):
+        cli.main(["requirements-enroll", "--help"])
+    words = " ".join(capsys.readouterr().out.split())
+    assert "--reenroll" in words and "not carried forward" in words
+    assert "do not protect against other programs running as you" in words

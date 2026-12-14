@@ -4,7 +4,8 @@ VibeComfy owns the public representation and digest. Agent chooses the target,
 checks P56 confirmation, and transports the exact plan; the preview never
 applies it. ``--apply DIGEST`` is handed to ``requirements_apply_io``, which
 recomputes this same public plan through ``apply_snapshot`` before anything
-else and refuses unless the digest matches exactly.
+else and refuses unless the digest matches exactly, then binds RS1.5's
+``OperationRunner`` over the owner-enrolled custody home (WS-3d).
 """
 from __future__ import annotations
 
@@ -766,6 +767,9 @@ def build_preview(args) -> ReadinessEnvelope:
 
 def main(args, *, output=None) -> int:
     requested = getattr(args, "apply", None)
+    if requested is None and any(getattr(args, name, None) for name in ("entry", "resume", "inspect", "recover")):
+        # Apply-only options never turn a read-only preview into anything else.
+        raise _refuse("input_rejected", "--entry, --resume, --inspect and --recover need --apply DIGEST.")
     if requested is not None:
         # Never echo an unadmitted value: a malformed digest is a plain
         # argument refusal, before any source, producer or target read.

@@ -101,6 +101,10 @@ REFUSAL_STEPS = {
         "A custody home or witness already exists where enrollment would create one, without a "
         "binding that names it. Inspect it yourself; Astrid never adopts or deletes it. Nothing "
         "was changed."),
+    **{code: ("The enrolled custody home failed its integrity checks (missing, not owner-only, or "
+              "its witness does not match). Astrid never repairs, replaces or re-creates it on its "
+              "own; inspect it yourself. Nothing was written.")
+       for code in ("untrusted_home", "lost_custody_not_new_home", "currentness_unproved")},
     "runtime_session_unavailable": (
         "Astrid could not open a verified Runtime session, which apply and enrollment need to know "
         "your realm and actor. Start Astrid and try again. Nothing was written."),
