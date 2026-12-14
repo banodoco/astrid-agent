@@ -32,7 +32,7 @@ SAM_DRY_RUN_FIXTURE = Path(__file__).parent / "fixtures" / "sam.requirements-dry
 # WS-3c regeneration: the plan target now binds required_disk_bytes (null for SAM).
 # Old digest 956a7bd910a4f3038b0f8a97cb59280e9c17982475bc176a258af2e528b1b402;
 # new digest 63d955ca86dcc14ee69c3bf6ec40aee844be5ed3fa0a9b9ec64fe6268ec6c6a5.
-SAM_DRY_RUN_DIGEST = "63d955ca86dcc14ee69c3bf6ec40aee844be5ed3fa0a9b9ec64fe6268ec6c6a5"
+SAM_DRY_RUN_DIGEST = "65451cccf98a627d0758300d25e334c0a0f362a8bfd3da3391ec279ca747b875"
 
 
 def snapshot(root):

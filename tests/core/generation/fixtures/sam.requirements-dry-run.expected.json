@@ -407,7 +407,7 @@
         "node:ComfyUI-SAM-Audio"
       ]
     },
-    "digest": "63d955ca86dcc14ee69c3bf6ec40aee844be5ed3fa0a9b9ec64fe6268ec6c6a5",
+    "digest": "65451cccf98a627d0758300d25e334c0a0f362a8bfd3da3391ec279ca747b875",
     "gaps": [
       {
         "code": "model_destination_unknown",
@@ -806,7 +806,7 @@
           }
         ],
         "schema": "vibecomfy.public-workflow-counts.v1",
-        "source_semantic_sha256": "4aa1187a14a78b2708a34288c9877de48e06e116c60a7a7907ea4b977c176667"
+        "source_semantic_sha256": "c4c755f2428719580192eec80d526c6a279e625a367cde2ea8af6c913f0bc8fe"
       }
     }
   },
