@@ -3,8 +3,12 @@
 //
 //   node build.mjs                                  Lantern Valley: writes prepared/, world.json and the
 //                                                   World Explorer's generated module worlds/sample
-//   node build.mjs --src <world.ts> --out <file>.scene.json [--name "My World"] [--duration 10] [--fps 30] [--minify]
+//   node build.mjs --src <world.ts> --out <file>.scene.json [--name "My World"] [--duration 10] [--fps 30] [--minify] [--compress]
 //                                                   any world: bundles the source and writes just that package
+//
+// --minify minifies the bundle. --compress implies --minify and stores the bundle gzip+base64
+// wrapped in a small bootstrap (see compress.mjs): about 3x smaller, so a three.js world fits
+// well under the inline size limit (worlds-authoring.md).
 //
 // --duration must equal the DURATION constant in the world source. When the source declares
 // `const DURATION = <number>` it is read from there (and --duration, if given, must agree).
@@ -15,6 +19,7 @@ import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { build, NODE_PATHS, THREE_VERSION } from './deps.mjs';
+import { compressEntry } from './compress.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const MAX_ENTRY_BYTES = 8_388_608;
@@ -27,6 +32,7 @@ const { values: opts } = parseArgs({
     duration: { type: 'string' },
     fps: { type: 'string', default: '30' },
     minify: { type: 'boolean', default: false },
+    compress: { type: 'boolean', default: false },
   },
 });
 if (Boolean(opts.src) !== Boolean(opts.out)) throw Error('--src and --out go together: node build.mjs --src <world.ts> --out <file>.scene.json');
@@ -34,7 +40,7 @@ const custom = Boolean(opts.src);
 
 const escapeHtml = (text) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;');
 
-async function packageWorld({ entryPoint, title, entryName, duration, authoredFps, minify, credit }) {
+async function packageWorld({ entryPoint, title, entryName, duration, authoredFps, minify, compress, credit }) {
   const result = await build({
     entryPoints: [entryPoint],
     bundle: true,
@@ -72,17 +78,18 @@ async function packageWorld({ entryPoint, title, entryName, duration, authoredFp
   if (firstHead !== html.indexOf('<head>')) throw Error('unexpected <head match');
   if (firstBodyClose !== html.lastIndexOf('</body>')) throw Error('script contains </body>');
 
-  const bytes = Buffer.from(html, 'utf8');
+  const entryHtml = compress ? compressEntry(html) : html;
+  const bytes = Buffer.from(entryHtml, 'utf8');
   if (bytes.length > MAX_ENTRY_BYTES) throw Error(`entry too large: ${bytes.length}`);
   const digest = 'sha256:' + createHash('sha256').update(bytes).digest('hex');
   const pkg = {
     manifest: { formatVersion: 1, entry: entryName, duration, authoredFps },
     entry: { digest, filename: entryName, media_type: 'text/html', size: bytes.length },
     assets: [],
-    html,
+    html: entryHtml,
   };
   const packageJson = JSON.stringify(pkg);
-  return { html, bytes, digest, packageJson };
+  return { html: entryHtml, bytes, digest, packageJson };
 }
 
 if (custom) {
@@ -103,7 +110,8 @@ if (custom) {
     entryName: `${stem}.html`,
     duration,
     authoredFps: Number(opts.fps),
-    minify: opts.minify,
+    minify: opts.minify || opts.compress,
+    compress: opts.compress,
     credit: `three.js r${THREE_VERSION.split('.')[1]} (${THREE_VERSION}), MIT License, Copyright 2010-2026 three.js authors.`,
   });
   mkdirSync(dirname(out), { recursive: true });
@@ -131,6 +139,7 @@ const { html, bytes, digest, packageJson } = await packageWorld({
   duration: DURATION,
   authoredFps: AUTHORED_FPS,
   minify: true,
+  compress: opts.compress,
   credit: `Lantern Valley, an Astrid sample world. three.js r${THREE_VERSION.split('.')[1]} (${THREE_VERSION}), MIT License, Copyright 2010-2026 three.js authors.`,
 });
 

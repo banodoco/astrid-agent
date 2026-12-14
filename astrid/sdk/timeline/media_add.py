@@ -35,6 +35,25 @@ def existing_selectors(transport, project, digest):
     return matches[0] if len(matches) == 1 else None
 
 
+def _with_local_dimensions(verified, source, metadata=None):
+    """Carry probed still dimensions into capture when Runtime omits them."""
+    width, height = verified.get('width'), verified.get('height')
+    if (type(width) is int and type(height) is int and width > 0 and height > 0):
+        return verified
+    if metadata is None:
+        from astrid.core.media import MediaProbeError
+        from astrid.sdk.authoring_media import _metadata
+
+        try:
+            metadata = _metadata(source)
+        except (MediaProbeError, OSError, ValueError):
+            return verified
+    width, height = metadata.get('width'), metadata.get('height')
+    if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+        return verified
+    return {**verified, 'width': width, 'height': height}
+
+
 def _selection(session, bundle, source):
     from astrid.core.media import MediaProbeError
     from astrid.sdk.authoring_media import _metadata, _staged_local_media
@@ -106,7 +125,10 @@ def _selection(session, bundle, source):
                 raise TimelineEditError('media handle catalog selection changed its object identity')
             return _verified(transport, project, pin)
     pin = _plain(transport.get_project_media_selection(project, selectors))
-    return _verified(transport, project, pin)
+    verified = _verified(transport, project, pin)
+    if path.is_file():
+        verified = (verified[0], _with_local_dimensions(verified[1], path, metadata))
+    return verified
 
 
 def _placement_commands(bundle, pin, verified, *, on, duration, track, clip_id, values=None,

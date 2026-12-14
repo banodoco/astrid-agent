@@ -83,5 +83,156 @@
 | `effects/vibe-comfy-bumper` | Procedural Remotion bumper for Vibe Comfy. |
 | `transitions/cross-fade` | Cross fade transition. |
 | `transitions/fade` | Fade-through-black transition. |
+| `transitions/slide-push` | Slide-push transition with the incoming clip entering from the right. |
+| `transitions/wipe` | Wipe transition revealing the incoming clip from left to right. |
+| `transitions/zoom-through` | Zoom-through transition scaling the incoming clip from 1.12 while blending. |
+
+### Generation catalog
+
+This catalog describes declared entries. Run `astrid generate list` for current target readiness and fixes.
+
+Attached readiness means the selected target advertises every exact catalog model role; model bytes and execution remain unverified. Cloud rows check key presence only. The public `z-image-turbo` inventory alias uses the `z-image` registry declaration.
+
+| id | kind | mode | backend | availability | reason |
+| --- | --- | --- | --- | --- | --- |
+| ace-step | audio | music | cloud | available | — |
+| audio/ace_step_1_5_t2a_song | audio | music | local | available | — |
+| audio/hunyuan_video_foley | audio | sfx | local | available | — |
+| audio/minimax_music_3 | audio | music | local | available | — |
+| audio/qwen3_tts_custom_voice | audio | tts | local | available | — |
+| audio/qwen3_tts_voice_clone | audio | — | local | available | kind or mode requires review |
+| audio/qwen3_tts_voice_design | audio | — | local | available | kind or mode requires review |
+| audio/transcribe | generation | — | local | available | kind or mode requires review |
+| deepfilternet3 | audio | sfx | cloud | available | — |
+| edit/flux2_klein_4b_image_edit_base | image | edit | local | available | — |
+| edit/flux2_klein_4b_image_edit_distilled | image | edit | local | available | — |
+| edit/flux2_klein_9b_image_edit_base | image | edit | local | available | — |
+| edit/flux2_klein_9b_image_edit_distilled | image | edit | local | available | — |
+| edit/qwen_image_2_1_turbo_edit | image | edit | local | available | — |
+| edit/qwen_image_edit | image | edit | local | available | — |
+| flux-dev | image | i2i | cloud | available | — |
+| flux-dev | image | i2i | codex | available | — |
+| flux-dev | image | t2i | cloud | available | — |
+| flux-dev | image | t2i | codex | available | — |
+| flux-klein-4b-edit | image | edit | local | available | — |
+| flux-schnell | image | t2i | cloud | available | — |
+| flux-schnell | image | t2i | codex | available | — |
+| flux2-klein-4b | image | edit | cloud | available | — |
+| flux2-klein-4b | image | t2i | cloud | available | — |
+| flux2-klein-4b | image | t2i | codex | available | — |
+| flux2-klein-9b | image | edit | cloud | available | — |
+| flux2-klein-9b | image | t2i | cloud | available | — |
+| flux2-klein-9b | image | t2i | codex | available | — |
+| generation.generate_audio | audio | — | — | available | — |
+| generation.generate_image | image | — | — | available | — |
+| generation.generate_image_cloud_i2i | image | — | — | available | — |
+| generation.generate_image_codex | image | — | — | available | — |
+| generation.generate_image_edit | image | — | — | available | — |
+| generation.generate_image_openai | image | — | — | available | — |
+| generation.generate_image_upscale | image | — | — | available | — |
+| generation.generate_speech | audio | — | — | available | — |
+| generation.generate_video | video | — | — | available | — |
+| gpt-image-1 | image | edit | openai | available | — |
+| gpt-image-1 | image | t2i | openai | available | — |
+| gpt-image-1-mini | image | edit | openai | available | — |
+| gpt-image-1-mini | image | t2i | openai | available | — |
+| gpt-image-1.5 | image | edit | openai | available | — |
+| gpt-image-1.5 | image | t2i | openai | available | — |
+| gpt-image-2 | image | edit | openai | available | — |
+| gpt-image-2 | image | t2i | openai | available | — |
+| h3 | video | i2v | local | available | — |
+| h3 | video | v2v | local | available | — |
+| h3 | video | video-edit | local | available | — |
+| hunyuan-foley-local | audio | sfx | local | available | — |
+| hunyuan-video-foley | audio | sfx | cloud | available | — |
+| ideogram-v4 | image | t2i | cloud | available | — |
+| ideogram-v4 | image | t2i | codex | available | — |
+| image/basic_image_upscale | image | — | local | available | kind or mode requires review |
+| image/flux2_klein_4b_t2i | image | t2i | local | available | — |
+| image/flux2_klein_9b_gguf_t2i | image | t2i | local | available | — |
+| image/flux2_klein_9b_t2i | image | — | local | available | kind or mode requires review |
+| image/qwen_image_2512 | image | t2i | local | available | — |
+| image/qwen_image_2_1_turbo | image | t2i | local | available | — |
+| image/z_image | image | t2i | local | available | — |
+| image/z_image_img2img | image | — | local | available | kind or mode requires review |
+| image/z_image_turbo | image | t2i | local | available | — |
+| lava-sr | audio | sfx | cloud | available | — |
+| ltx-2.3 | video | flf | local | available | — |
+| ltx-2.3 | video | i2v | cloud | available | — |
+| ltx-2.3 | video | i2v | local | available | — |
+| ltx-2.3 | video | t2v | cloud | available | — |
+| ltx-2.3 | video | t2v | local | available | — |
+| ltx-2.3-pro | video | i2v | cloud | available | — |
+| ltx-2.3-pro | video | t2v | cloud | available | — |
+| minimax-h3 | video | t2v | cloud | available | — |
+| minimax-h3 | video | v2v | cloud | available | — |
+| minimax-music-3 | audio | music | cloud | available | — |
+| minimax-music-3.0 | audio | music | wavespeed | available | — |
+| minimax-music-v2.6 | audio | music | cloud | available | — |
+| qwen-image | image | t2i | local | available | — |
+| qwen-image-2.1-turbo | image | t2i | local | available | — |
+| qwen-image-2.1-turbo-edit | image | edit | local | available | — |
+| qwen-image-2512 | image | t2i | cloud | available | — |
+| qwen-image-2512 | image | t2i | codex | available | — |
+| qwen-image-2512 | image | t2i | local | available | — |
+| qwen-image-annotated-edit | image | mask_edit | local | available | — |
+| qwen-image-edit | image | edit | cloud | available | — |
+| qwen-image-edit | image | edit | codex | available | — |
+| qwen-image-edit | image | edit | local | available | — |
+| qwen-image-edit-2511 | image | edit | cloud | available | — |
+| qwen-image-edit-inpaint | image | inpaint | cloud | available | — |
+| qwen-image-inpaint | image | inpaint | local | available | — |
+| qwen-image-style | image | style | local | available | — |
+| scail-2 | video | v2v | cloud | available | — |
+| seedance-2.0 | video | v2v | cloud | available | — |
+| seedream-v5-pro | image | edit | cloud | available | — |
+| seedvr2-upscaler | image | upscale | cloud | available | — |
+| seedvr2-upscaler | image | upscale | local | available | — |
+| smoke/empty_image_red | image | — | local | available | kind or mode requires review |
+| stable-audio-3-medium | audio | music | cloud | available | — |
+| training.checkpoint_review_sampler | image | — | — | unavailable | Training checkpoint review sample generation is not implemented |
+| transcription | audio | transcribe | local | available | — |
+| vibecomfy.character_animation | generation | — | — | unavailable | vibecomfy.character_animation is unavailable because this generation route has not been qualified |
+| video/basic_video_enhance | video | — | local | available | kind or mode requires review |
+| video/ltx2_3_first_last_frame_travel_iclora_control | video | — | local | available | kind or mode requires review |
+| video/ltx2_3_i2v | video | i2v | local | available | unknown loader role |
+| video/ltx2_3_lightricks_first_last_parity | video | — | local | available | kind or mode requires review |
+| video/ltx2_3_lightricks_first_last_two_stage_lowvram | video | — | local | available | kind or mode requires review |
+| video/ltx2_3_lightricks_iclora_hdr | video | — | local | available | kind or mode requires review |
+| video/ltx2_3_lightricks_iclora_motion_track | video | — | local | available | kind or mode requires review |
+| video/ltx2_3_lightricks_iclora_union_control | video | — | local | available | kind or mode requires review |
+| video/ltx2_3_lightricks_two_stage | video | — | local | available | kind or mode requires review |
+| video/ltx2_3_runexx_first_last_frame | video | — | local | available | kind or mode requires review |
+| video/ltx2_3_runexx_first_last_raw_video_guide | video | — | local | available | kind or mode requires review |
+| video/ltx2_3_t2v | video | t2v | local | available | unknown loader role |
+| video/wan22_animate_native_first_stage | video | — | local | unavailable | Wan generation templates are unavailable because they have not been qualified |
+| video/wan22_i2v_comfy_lightx2v | video | — | local | unavailable | Wan generation templates are unavailable because they have not been qualified |
+| video/wan_i2v | video | i2v | local | unavailable | Wan generation templates are unavailable because they have not been qualified |
+| video/wan_t2v | video | t2v | local | unavailable | Wan generation templates are unavailable because they have not been qualified |
+| video/wanvideo_wrapper_13b_control_lora | video | — | local | unavailable | Wan generation templates are unavailable because they have not been qualified |
+| video/wanvideo_wrapper_13b_vace | image | — | local | unavailable | Wan generation templates are unavailable because they have not been qualified |
+| video/wanvideo_wrapper_21_14b_v2v_infinitetalk | video | — | local | unavailable | Wan generation templates are unavailable because they have not been qualified |
+| video/wanvideo_wrapper_21_14b_wanmove_i2v | video | — | local | unavailable | Wan generation templates are unavailable because they have not been qualified |
+| video/wanvideo_wrapper_22_14b_i2v_kijai | video | — | local | unavailable | Wan generation templates are unavailable because they have not been qualified |
+| video/wanvideo_wrapper_22_14b_t2i | image | — | local | unavailable | Wan generation templates are unavailable because they have not been qualified |
+| video/wanvideo_wrapper_22_14b_vace_cocktail | video | — | local | unavailable | Wan generation templates are unavailable because they have not been qualified |
+| video/wanvideo_wrapper_22_5b_i2v_controlnet | video | — | local | unavailable | Wan generation templates are unavailable because they have not been qualified |
+| video/wanvideo_wrapper_22_5b_ovi_audio_i2v | video | — | local | unavailable | Wan generation templates are unavailable because they have not been qualified |
+| video/wanvideo_wrapper_22_5b_t2v_controlnet | video | — | local | unavailable | Wan generation templates are unavailable because they have not been qualified |
+| video/wanvideo_wrapper_22_s2v_context_window | video | — | local | unavailable | Wan generation templates are unavailable because they have not been qualified |
+| video/wanvideo_wrapper_22_s2v_framepack_pose | video | — | local | unavailable | Wan generation templates are unavailable because they have not been qualified |
+| video/wanvideo_wrapper_22_wan_animate_preprocess_kijai | video | — | local | unavailable | Wan generation templates are unavailable because they have not been qualified |
+| wan-2.2 | video | flf | cloud | unavailable | wan-2.2 generation is unavailable because this model has not been qualified |
+| wan-2.2 | video | i2v | cloud | unavailable | wan-2.2 generation is unavailable because this model has not been qualified |
+| wan-2.2 | video | t2v | cloud | unavailable | wan-2.2 generation is unavailable because this model has not been qualified |
+| wan2gp.generate_video | video | — | — | unavailable | wan2gp.generate_video is unavailable because this generation route has not been qualified |
+| z-image | image | i2i | cloud | available | — |
+| z-image | image | i2i | codex | available | — |
+| z-image | image | i2i | local | available | — |
+| z-image | image | t2i | cloud | available | — |
+| z-image | image | t2i | codex | available | — |
+| z-image | image | t2i | local | available | — |
+| z-image-turbo | image | i2i | local | available | — |
+| z-image-turbo | image | t2i | local | available | — |
 
 <!-- END CAPABILITY INDEX -->

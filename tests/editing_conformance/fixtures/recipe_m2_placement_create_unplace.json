@@ -1073,12 +1073,6 @@
           },
           {
             "dependencies": [],
-            "key": "media.owner",
-            "policy": "fixed",
-            "ref": "occurrence:occ-a"
-          },
-          {
-            "dependencies": [],
             "key": "collection.owner:collection.clips",
             "policy": "fixed",
             "ref": "occurrence:occ-a"

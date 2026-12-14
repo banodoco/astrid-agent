@@ -524,6 +524,7 @@ class RemoteTimelines(_RemoteFamily, _RemoteTimelineRevisionMixin):
         timeline_id=None,
         name: str | None = None,
         config: Mapping[str, Any] | None = None,
+        fps: int | float | None = None,
         idempotency_key=None,
     ):
         """Create and initialize a timeline through Runtime's commit door."""
@@ -589,12 +590,17 @@ class RemoteTimelines(_RemoteFamily, _RemoteTimelineRevisionMixin):
             before = session._bundle(state)
             canonical_name = name if name is not None else "Main"
             slug = re.sub(r"[^a-z0-9]+", "-", canonical_name.lower()).strip("-") or "timeline"
-            default_output = {
+            bootstrap_output = {
                 "resolution": "1280x720", "fps": 30, "file": "output.mp4",
                 "background": None, "background_scale": None,
             }
+            authored_output = copy.deepcopy(bootstrap_output)
+            if fps is not None:
+                from .timeline.capture import rate
+                rate(fps)  # validate with the same positive-rational rules as timeline edits
+                authored_output["fps"] = fps
             commands = [capture_initialize(
-                before, name=canonical_name, slug=slug, output=default_output,
+                before, name=canonical_name, slug=slug, output=bootstrap_output,
             )]
             initialized = execute(before, commands).bundle
             authored_config = copy.deepcopy(dict(config)) if config is not None else {}
@@ -618,12 +624,15 @@ class RemoteTimelines(_RemoteFamily, _RemoteTimelineRevisionMixin):
             for field in ("visual", "canvas"):
                 canvas = canvas.get(field) if isinstance(canvas, Mapping) else None
             if canvas:
-                default_output = {
-                    **default_output,
+                authored_output = {
+                    **authored_output,
                     "resolution": f"{canvas.get('width', 1280)}x{canvas.get('height', 720)}",
-                    "fps": canvas.get("fps", 30),
+                    "fps": authored_output["fps"] if fps is not None else canvas.get("fps", 30),
                 }
-            authored_config.setdefault("output", default_output)
+            if "output" not in authored_config:
+                authored_config["output"] = authored_output
+            elif fps is not None and isinstance(authored_config["output"], Mapping):
+                authored_config["output"] = {**authored_config["output"], "fps": fps}
             authored_config.setdefault("clips", [])
             from astrid.core.timeline.authoring_bundle import _collect_media
 

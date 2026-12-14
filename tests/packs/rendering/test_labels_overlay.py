@@ -129,3 +129,29 @@ def test_each_frame_index_row_lists_the_addresses_on_screen_top_first():
     attach_frame_addresses(receipt, snapshot, cards)
     assert receipt["cards"][0]["addresses"] == ["c02.card", "c01.field"]
     assert receipt["cards"][1]["addresses"] == ["c03.late", "c02.card", "c01.field"]
+
+
+def test_a_plain_media_clip_is_listed_without_unknown_bounds_or_opacity(monkeypatch):
+    from astrid.packs.rendering.actions.timeline_visualize.layers import base
+    from astrid.packs.rendering.actions.timeline_visualize.overlays.labels import SceneLabel, overlay_labels_frame
+
+    config = {"theme_overrides": {"visual": {"canvas": CANVAS}}, "tracks": [{"id": "plate", "kind": "visual"}],
+              "clips": [{"id": "occ:c04.plate", "track": "plate", "clipType": "media", "asset": "a", "at": 0,
+                         "from": 0, "to": 2, "app": {"cut": "c04", "layer": "plate"}},
+                        {"id": "occ:c05.inset", "track": "plate", "clipType": "media", "asset": "b", "at": 0,
+                         "from": 0, "to": 2, "app": {"cut": "c05", "layer": "inset"}, "x": 10, "opacity": 0.5}]}
+
+    class Capture:  # the renderer's scene answer: media bounds and alpha are not known to it
+        def labels(self, frame, *, source_identity):
+            return [SceneLabel("c05.inset", 0, "picture", None, None, "unknown", "unknown"),
+                    SceneLabel("c04.plate", 1, "picture", None, None, "unknown", "unknown")], CANVAS
+
+    drawn = []
+    original = base.draw_text
+    monkeypatch.setattr(base, "draw_text", lambda draw, xy, text, size, fill: (drawn.append(text),
+                                                                               original(draw, xy, text, size, fill))[1])
+    overlay_labels_frame(_blank(), config, 3, FPS, capture=Capture())
+    overlay_labels_frame(_blank(), config, 3, FPS)  # the timeline's own model: media bounds unknown too
+
+    assert drawn.count("c04.plate (picture)") == 2  # declares no box or opacity: nothing is unknown
+    assert "c05.inset (picture) bounds unknown opacity unknown visibility unknown" in drawn  # declared, not evaluated

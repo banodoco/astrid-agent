@@ -62,6 +62,47 @@ def test_receipt_warnings_reads_only_the_skill_sync_result():
     assert receipt_warnings(None) == ()
 
 
+def test_already_current_says_nothing_was_changed_only_when_no_step_wrote_anything():
+    from astrid.installer.outcome import receipt_refreshed
+
+    untouched = Outcome("already-current", 12, 12, 12)
+    assert untouched.headline() == ["Astrid is already up to date (Release 12). Nothing was changed."]
+    refreshed = Outcome("already-current", 12, 12, 12, refreshed=receipt_refreshed(
+        {"skills": {"ok": True, "destinations": ["/home/me/.claude/skills/astrid"]}}))
+    assert refreshed.headline() == [
+        "Astrid is already up to date (Release 12). Astrid's skills for your agents were refreshed; "
+        "nothing else was changed."]
+    assert "Nothing was changed" not in refreshed.record()["headline"]
+    removed = Outcome("already-current", 12, 12, 12, refreshed=receipt_refreshed(
+        {"skills": {"ok": True, "destinations": [], "removed": ["/home/me/.claude/skills/astrid"]}}))
+    assert removed.headline()[0] == ("Astrid is already up to date (Release 12). Astrid's skills were "
+                                     "removed from your agents; nothing else was changed.")
+
+
+def test_receipt_refreshed_reads_only_a_skill_sync_that_wrote_something():
+    from astrid.installer.outcome import receipt_refreshed
+
+    assert receipt_refreshed({"skills": {"ok": True, "destinations": ["/a"]}}) == ("skills",)
+    assert receipt_refreshed({"skills": {"ok": True, "destinations": [], "removed": ["/a"]}}) == ("skills-removed",)
+    assert receipt_refreshed({"skills": {"ok": True, "destinations": []}}) == ()
+    assert receipt_refreshed({"skills": {"ok": False, "destinations": []}}) == ()
+    assert receipt_refreshed({"skills": None}) == ()
+    assert receipt_refreshed(None) == ()
+
+
+def test_settle_carries_what_an_already_current_run_refreshed(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    _write_source_pins(old)
+    _write_source_pins(new)
+    out = settle(Request("update", 12), _versioned_state(12, "old", old),
+                 lambda: _versioned_state(12, "new", new), refreshed=("skills",))
+    assert out.kind == "already-current" and out.refreshed == ("skills",)
+    assert "Nothing was changed" not in out.headline()[0]
+    failed = settle(Request("update", 12), _state("runtime", 11), lambda: _state("runtime", 11),
+                    failure=RuntimeError("boom"), refreshed=("skills",))
+    assert failed.refreshed == ()
+
+
 def _state(kind, release):
     return SimpleNamespace(kind=kind, live_release=release, selected_release=release, live_runtimes=())
 

@@ -70,8 +70,10 @@ _OPTIONAL_STRING_FIELDS = frozenset(
         "loras",
         "upscale_mode",
         "target_resolution",
+        "prompt_mode",
     }
 )
+_OPTIONAL_JSON_FIELDS = frozenset({"extra_refs"})
 _REQUIRED_STRING_FIELDS = ("model", "mode", "execution", "prompt")
 
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -301,6 +303,13 @@ def _decode_inputs(
         if value is None:
             continue
         features.append((name, _require_non_empty_string(value, name)))
+    for name in sorted(_OPTIONAL_JSON_FIELDS):
+        value = spec.get(name)
+        if value is None:
+            continue
+        if name == "extra_refs" and (not isinstance(value, list) or len(value) > 4):
+            raise GenerateImageAdapterError("task spec field 'extra_refs' must be a list of at most four references")
+        features.append((name, json.dumps(value, ensure_ascii=False, separators=(",", ":"))))
     for name in sorted(_INTEGER_FIELDS - {"count", "seed"}):
         value = spec.get(name)
         if value is None:

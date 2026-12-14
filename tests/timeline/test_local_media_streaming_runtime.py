@@ -62,8 +62,10 @@ def test_configured_limit_rejects_before_body_and_digest_error_reaches_agent(
             filename=oversized.name, expected_digest="sha256:" + before[oversized][1],
             idempotency_key="oversize",
         )
-    assert size_error.value.code == "protocol_error"
+    assert size_error.value.status == 413
+    assert size_error.value.code == "payload_too_large"
     assert str(size_error.value) == f"request body exceeds {limit} byte limit"
+    assert size_error.value.details == {"limit_bytes": limit, "size_bytes": oversized.stat().st_size}
     assert reads["oversize"] == []
 
     with valid.open("rb") as stream, pytest.raises(WorkspaceClientError) as digest_error:

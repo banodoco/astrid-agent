@@ -89,6 +89,11 @@ profile resolves from the authoritative theme canvas (currently 1920x1080 at
 30 fps); an explicit profile must match that canvas. Use current
 `timelines render` help as the final authority when profiles evolve.
 
+Normally omit `--profile`: `timelines render` then builds the profile from the
+timeline's canvas. For a vertical or custom size, set the canvas when creating
+the timeline (`timelines create --canvas 1080x1920`) rather than hand-writing a
+profile.
+
 The default H.264/AAC output needs an `.mp4` filename. Alpha-stamped timelines
 may use `.mov` for their declared ProRes 4444/PCM contract. Do not infer a
 different extension or codec from a backend alias.
