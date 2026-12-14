@@ -660,3 +660,73 @@ def test_listener_scan_treats_an_unobservable_identity_as_inaccessible(monkeypat
     with pytest.raises(PermissionError, match="identity is not observable"):
         observer._birth(Path("/proc/4321"))
     assert issubclass(PermissionError, OSError)  # callers that catch OSError see no change
+
+
+@pytest.mark.parametrize("case", ["readable-second-holder", "unreadable-second-holder", "unaccounted"])
+def test_listener_scan_skips_an_unobservable_process_only_with_unreadable_descriptors(
+        fake_proc, monkeypatch, case):
+    """38-LR5 review: a same-user process whose identity cannot be scoped (for
+    example a non-UTF-8 name) but whose descriptors are readable may share the
+    listening socket; dropping it would let callers see a single owner."""
+    from astrid.core.execution import process_group
+
+    folder = write_process(fake_proc)
+    fd = folder / "fd"
+    fd.mkdir()
+    if case != "unaccounted":
+        (fd / "5").symlink_to("socket:[123]")
+    other = fake_proc / "4400"
+    (other / "fd").mkdir(parents=True)
+    (other / "fd" / "7").symlink_to("socket:[123]")
+    (fake_proc / "net").mkdir()
+    (fake_proc / "net" / "tcp").write_text("header\n0: 0100007F:2007 00000000:0000 0A 0:0 0:0 0 1000 0 123\n")
+    real_identity = process_group.scoped_linux_identity
+
+    def identity(pid):
+        if pid == 4400:
+            raise OSError("Linux process identity observation malformed")
+        return real_identity(pid)
+
+    monkeypatch.setattr(process_group, "scoped_linux_identity", identity)
+    observer = launch.ProcLaunchObserver()
+    if case != "readable-second-holder":
+        real_inodes = observer._socket_inodes
+
+        def inodes(path, wanted, deadline):
+            if path.name == "4400":
+                raise PermissionError("descriptor table is not readable")
+            return real_inodes(path, wanted, deadline)
+
+        monkeypatch.setattr(observer, "_socket_inodes", inodes)
+    if case == "unreadable-second-holder":
+        assert observer.listeners("http://127.0.0.1:8199", deadline=1) == (observer.process(4321, deadline=1),)
+    else:
+        with pytest.raises(launch.LaunchVerificationError, match="ownership is unknown"):
+            observer.listeners("http://127.0.0.1:8199", deadline=1)
+
+
+def test_listener_owner_whose_identity_becomes_unobservable_leaves_ownership_unknown(fake_proc, monkeypatch):
+    from astrid.core.execution import process_group
+
+    import shutil
+
+    folder = write_process(fake_proc)
+    (folder / "fd").mkdir()
+    (folder / "fd" / "5").symlink_to("socket:[123]")
+    second = fake_proc / "4401"  # an observable second holder of the same inherited socket
+    shutil.copytree(folder, second, symlinks=True)
+    (second / "stat").write_text((folder / "stat").read_text().replace("4321 (", "4401 (", 1))
+    (fake_proc / "net").mkdir()
+    (fake_proc / "net" / "tcp").write_text("header\n0: 0100007F:2007 00000000:0000 0A 0:0 0:0 0 1000 0 123\n")
+    real_identity, reads = process_group.scoped_linux_identity, []
+
+    def identity(pid):
+        if pid == 4321:
+            reads.append(pid)
+            if len(reads) > 2:  # the re-observation of this owner after its descriptors were read
+                raise OSError("Linux process identity scope unavailable")
+        return real_identity(pid)
+
+    monkeypatch.setattr(process_group, "scoped_linux_identity", identity)
+    with pytest.raises(launch.LaunchVerificationError, match="ownership is unknown"):
+        launch.ProcLaunchObserver().listeners("http://127.0.0.1:8199", deadline=1)

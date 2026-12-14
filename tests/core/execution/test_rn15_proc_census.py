@@ -860,3 +860,35 @@ def test_linux_root_only_cleanup_avoids_empty_descendant_signal_sweeps(tmp_path,
     assert len(calls) >= 5 and all(result == 0 for result in calls[3:])
     assert owner._linux_final_dispositions == {(100, _BOUND)}
     assert not getattr(process, "_astrid_tree_uncertain", None)
+
+
+
+def test_reaped_root_refresh_shares_the_bounded_resample_budget(tmp_path, monkeypatch):
+    # 38-LR5 review: a raced first sample, then a refresh-eligible one, then
+    # the same race. The refresh is the one extra read rn15 allows; it must
+    # not restart the bounded re-sample count. 1 + 2 re-samples + 1 refresh.
+    owner, process = _modeled_bound_owner(tmp_path, monkeypatch, reaped=True)
+    process._astrid_tree_members = {100: _BOUND}
+
+    def raced():
+        census = _scoped_snapshot()
+        census.unknown[100] = "process disappeared during census"
+        census.unknown[103] = "unresolved child"
+        return census
+
+    eligible = _scoped_snapshot()
+    eligible.unknown[100] = "process disappeared during census"
+    samples = [raced(), eligible, raced(), raced(), raced(), raced()]
+    calls = []
+
+    def sample():
+        calls.append(1)
+        return samples[len(calls) - 1]
+
+    monkeypatch.setattr(groups, "_process_snapshot", sample)
+    monkeypatch.setattr(groups.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(owner, "signal", lambda *_a, **_k: pytest.fail("observation authorized signal"))
+    with pytest.raises(groups.CleanupUncertainError):
+        groups.verify_tree_absent(process)
+    assert len(calls) == 2 + groups._CENSUS_RESAMPLES
+    assert not owner._linux_final_dispositions

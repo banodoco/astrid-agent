@@ -1220,7 +1220,7 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
                 # inside the same custody guard before recording uncertainty.
                 _validate_linux_private_live(process, snapshot)
                 return _observe_tree(process, deadline=deadline, _transaction=_transaction,
-                                     _refresh_reaped_root=False)
+                                     _refresh_reaped_root=False, _resample=_resample)
             if _resample > 0 and _may_resample(snapshot, deadline):
                 # Keep this sample's ownership checks before a fresh one.
                 _validate_linux_private_live(process, snapshot)

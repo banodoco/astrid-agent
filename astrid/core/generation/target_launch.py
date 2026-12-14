@@ -112,6 +112,10 @@ class LaunchObserver(Protocol):
     def listeners(self, endpoint: str, *, deadline: float) -> tuple[ProcessObservation, ...]: ...
 
 
+class _IdentityUnobservable(PermissionError):
+    """A process whose full scoped identity cannot be observed (an OSError)."""
+
+
 class ProcLaunchObserver:
     """Read-only Linux evidence, including kernel birth and socket ownership."""
 
@@ -136,10 +140,9 @@ class ProcLaunchObserver:
         try:
             identity = scoped_linux_identity(int(folder.name))
         except OSError as exc:
-            # Another user's process: its identity scope is not observable here.
-            # Like its unreadable descriptors, that makes it inaccessible, never
-            # absent; a listener it owns still leaves ownership unknown.
-            raise PermissionError(f"{exc} (process {folder.name} identity is not observable)") from exc
+            # Its identity scope is not observable here. The listener scan
+            # skips such a process only when its descriptors are unreadable too.
+            raise _IdentityUnobservable(f"{exc} (process {folder.name} identity is not observable)") from exc
         if identity is None:
             return None
         birth = identity["birth_id"]
@@ -166,6 +169,20 @@ class ProcLaunchObserver:
             if not folder.exists():
                 return None
             raise LaunchVerificationError("process evidence disappeared") from None
+
+    def _socket_inodes(self, folder, inodes, deadline):
+        owned = set()
+        for fd_index, fd in enumerate((folder / "fd").iterdir()):
+            self._check(deadline)
+            if fd_index > 65536:
+                raise LaunchVerificationError("descriptor scan exceeds its bound")
+            try:
+                link = os.readlink(fd)
+            except FileNotFoundError:
+                continue
+            if link.startswith("socket:[") and link[8:-1] in inodes:
+                owned.add(link[8:-1])
+        return owned
 
     def listeners(self, endpoint, *, deadline):
         self._check(deadline)
@@ -195,22 +212,23 @@ class ProcLaunchObserver:
             if not folder.name.isdigit():
                 continue
             try:
-                before = self.process(int(folder.name), deadline=deadline)
+                try:
+                    before = self.process(int(folder.name), deadline=deadline)
+                except _IdentityUnobservable:
+                    # Inaccessible only if its descriptors are unreadable too;
+                    # a readable table holding a target socket is an owner we
+                    # cannot identify, so ownership is unknown (fail closed).
+                    if self._socket_inodes(folder, inodes, deadline):
+                        raise LaunchVerificationError("listener ownership is unknown") from None
+                    continue
                 if before is None:
                     continue
-                owned = set()
-                for fd_index, fd in enumerate((folder / "fd").iterdir()):
-                    self._check(deadline)
-                    if fd_index > 65536:
-                        raise LaunchVerificationError("descriptor scan exceeds its bound")
-                    try:
-                        link = os.readlink(fd)
-                    except FileNotFoundError:
-                        continue
-                    if link.startswith("socket:[") and link[8:-1] in inodes:
-                        owned.add(link[8:-1])
+                owned = self._socket_inodes(folder, inodes, deadline)
                 if owned:
-                    after = self.process(before.pid, deadline=deadline)
+                    try:
+                        after = self.process(before.pid, deadline=deadline)
+                    except _IdentityUnobservable:
+                        raise LaunchVerificationError("listener ownership is unknown") from None
                     if after != before:
                         raise LaunchVerificationError("listener process changed during observation")
                     found.update(owned)
