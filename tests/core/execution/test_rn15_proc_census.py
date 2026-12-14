@@ -796,6 +796,11 @@ def test_reaped_root_refresh_is_bounded_and_preserves_other_obligations(tmp_path
         fresh.unknown[100] = "process disappeared during census"
     calls = []
     samples = (initial, fresh, final)
+    if fault not in {"none", "unreaped", "first-private", "fresh-private"}:
+        # The fault persists through the bounded re-samples (process_group
+        # _CENSUS_RESAMPLES): a raced row that settles is not this fault.
+        samples = ((initial,) if not fault.startswith("fresh-") else (initial, fresh)) \
+            + ((fresh if fault.startswith("fresh-") else initial),) * groups._CENSUS_RESAMPLES
 
     def sample():
         calls.append(1)
@@ -812,7 +817,11 @@ def test_reaped_root_refresh_is_bounded_and_preserves_other_obligations(tmp_path
     else:
         with pytest.raises(groups.CleanupUncertainError):
             groups.verify_tree_absent(process)
-        assert len(calls) == (2 if fault.startswith("fresh-") else 1)
+        # First sample, the one reaped-root refresh for fresh-* faults, then
+        # the bounded re-samples, each still faulted: refused, never more.
+        assert len(calls) == {
+            "unreaped": 1, "first-private": 1, "fresh-private": 2,
+        }.get(fault, (2 if fault.startswith("fresh-") else 1) + groups._CENSUS_RESAMPLES)
         assert process._astrid_tree_uncertain
         assert not owner._linux_final_dispositions
     assert initial.status == "partial" and 100 in initial.unknown

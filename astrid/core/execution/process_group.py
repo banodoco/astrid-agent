@@ -1221,11 +1221,7 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
                 _validate_linux_private_live(process, snapshot)
                 return _observe_tree(process, deadline=deadline, _transaction=_transaction,
                                      _refresh_reaped_root=False)
-            if (_resample > 0 and _may_resample(snapshot, deadline)
-                    and not (root_previously_observed and process.returncode is not None)):
-                # A reaped root already observed is governed by the reaped-root
-                # refresh above (one fresh read, only after every other row
-                # qualifies); never stack another re-sample on it.
+            if _resample > 0 and _may_resample(snapshot, deadline):
                 # Keep this sample's ownership checks before a fresh one.
                 _validate_linux_private_live(process, snapshot)
                 time.sleep(_CENSUS_RESAMPLE_DELAY_SECONDS)
