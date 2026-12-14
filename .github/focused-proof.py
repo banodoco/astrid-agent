@@ -53,9 +53,12 @@ def deselections(value):
         raise ValueError("deselect is only supported for pytest")
     return chosen
 
-def pytest_command(selector, report, deselect=()):
+def pytest_command(selector, report, deselect=(), exact_node_marker_override=True):
     pytest = [*H3_ENGINE_LANE, 'run'] if uses_h3_engine(selector) else [sys.executable, '-m', 'pytest']
-    return [*pytest, '-q', '-rA', selector, *(arg for node in deselect for arg in ('--deselect', node)), f'--junitxml={report}']
+    # An exact node names one case, so the repository's default marker deselection
+    # must not silently skip it; a whole file keeps that deselection.
+    marker = ['-m', ''] if exact_node_marker_override and '::' in selector else []
+    return [*pytest, '-q', '-rA', *marker, selector, *(arg for node in deselect for arg in ('--deselect', node)), f'--junitxml={report}']
 
 def trailer(message):
     # git's trailer parser excludes lookalikes in the body and handles the final block.
@@ -68,7 +71,7 @@ def trailer(message):
 def uses_h3_engine(selector):
     return selector.split('::', 1)[0] == H3_ENGINE_TEST
 
-def run():
+def run(*, exact_node_marker_override=True):
     explicit = os.environ.get('PROOF_SELECTORS', '')
     message = subprocess.check_output(['git', 'show', '-s', '--format=%B', 'HEAD'], text=True)
     chosen = selectors(explicit if explicit.strip() else trailer(message))
@@ -81,7 +84,7 @@ def run():
     for index, selector in enumerate(chosen):
         report = reports / f'proof-{index + 1}.xml'
         if KIND == 'python':
-            command = pytest_command(selector, report, deselect)
+            command = pytest_command(selector, report, deselect, exact_node_marker_override=exact_node_marker_override)
             env = os.environ.copy()
         else:
             env = dict(os.environ, FOCUSED_PROOF_FILE=selector)
@@ -139,6 +142,11 @@ class SelectorTests(unittest.TestCase):
         self.assertTrue(uses_h3_engine(H3_ENGINE_TEST))
         self.assertTrue(uses_h3_engine(f'{H3_ENGINE_TEST}::test_real_tiny_h3_one_euler_step_and_receipt'))
         self.assertFalse(uses_h3_engine('tests/packs/h3_av/test_socket_receipt_labels.py'))
+    def test_exact_node_clears_marker_deselection(self):
+        node = 'tests/a/test_g.py::test_x[selected]'
+        self.assertEqual(pytest_command(node, 'r.xml'), [sys.executable, '-m', 'pytest', '-q', '-rA', '-m', '', node, '--junitxml=r.xml'])
+        self.assertEqual(pytest_command('tests/a/test_g.py', 'r.xml'), [sys.executable, '-m', 'pytest', '-q', '-rA', 'tests/a/test_g.py', '--junitxml=r.xml'])
+        self.assertNotIn('', pytest_command(node, 'r.xml', exact_node_marker_override=False))
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['--self-test']:
