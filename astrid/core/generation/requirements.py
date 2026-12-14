@@ -70,7 +70,25 @@ def select_public_producer():
         raise _refuse("missing_dependency", "The public requirements producer is not installed.") from None
     if not callable(public_plan) or not callable(plan_digest):
         raise _refuse("missing_dependency", "The public requirements producer is not installed.")
-    return public_plan, plan_digest, PublicPlanRefused
+    return _with_disk_evidence(public_plan), plan_digest, PublicPlanRefused
+
+
+def _with_disk_evidence(public_plan):
+    """Bind the transfer owner's measured disk need into every producer read.
+
+    The producer takes ``required_disk_bytes`` on the selected target. The
+    Agent, not the producer, owns the fetch staging rule, so measure it from
+    the first public plan and let the same producer emit the final plan and
+    digest. Preview and apply reads therefore stay byte-identical.
+    """
+    def plan(source, **options):
+        target = options["target"]
+        value = public_plan(source, **options)
+        required = _required_disk_bytes(value)
+        if required == target.get("required_disk_bytes"):
+            return value
+        return public_plan(source, **{**options, "target": {**target, "required_disk_bytes": required}})
+    return plan
 
 
 def _placement(selector):
@@ -105,7 +123,8 @@ def _placement(selector):
 def _unknown_target(kind, *, owner, location="local", **extra):
     return {"placement_class": kind, "location": location, "owner": owner,
             "root": None, "python": None, "comfyui_root": None, "models_root": None,
-            "custom_nodes_root": None, "capacity_bytes": None, **extra}
+            "custom_nodes_root": None, "capacity_bytes": None,
+            "required_disk_bytes": None, **extra}
 
 
 def _capacity(*roots):
@@ -119,6 +138,36 @@ def _capacity(*roots):
         return min(shutil.disk_usage(path).free for path in paths)
     except (OSError, TypeError, ValueError):
         return None
+
+
+def _required_disk_bytes(plan):
+    """Measure the additional disk the transfer owner needs for pending actions.
+
+    Model downloads stage a copy beside the retained partial, so their peak is
+    the existing fetch rule plus its fixed free-space margin. A node restore
+    has no measured install size, and an unknown destination cannot be measured;
+    either keeps the requirement unknown rather than reporting zero.
+    """
+    from .asset_gaps import DOWNLOAD_MARGIN_BYTES, download_peak_bytes
+
+    target = plan["target"]
+    if not (target.get("placement_class") == "local" and target.get("location", "local") == "local"
+            and target.get("owner") == "astrid"):
+        return None
+    files = []
+    for item in plan["requirements"]:
+        if item["action"]["kind"] == "none":
+            continue
+        if item["kind"] != "model":
+            return None
+        size, destination = item.get("size_bytes"), item.get("destination")
+        if type(size) is not int or size < 0 or not isinstance(destination, str) or not destination:
+            return None
+        files.append({"folder": str(Path(destination).parent), "file": Path(destination).name,
+                      "bytes": size})
+    if not files:
+        return 0
+    return download_peak_bytes(files) + DOWNLOAD_MARGIN_BYTES
 
 
 def _attached_target(endpoint):
@@ -193,6 +242,7 @@ def selected_target(selector: str) -> dict[str, Any]:
         "placement_class": "local", "location": "local", "owner": "astrid",
         "endpoint": actual.url, "device": selected.device,
         "capacity_bytes": _capacity(actual.root, actual.models_root, actual.custom_nodes_root),
+        "required_disk_bytes": None,
         "recipe": {"sha256": recipe_digest(actual.recipe), "receipt_sha256": actual.receipt_sha256,
                    "models_lock_sha256": actual.models_lock_sha256},
     }

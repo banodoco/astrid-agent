@@ -29,7 +29,10 @@ COUNTS = [{"name": "max_tokens", "kind": "nonnegative_integer", "value": 12},
 
 
 SAM_DRY_RUN_FIXTURE = Path(__file__).parent / "fixtures" / "sam.requirements-dry-run.expected.json"
-SAM_DRY_RUN_DIGEST = "956a7bd910a4f3038b0f8a97cb59280e9c17982475bc176a258af2e528b1b402"
+# WS-3c regeneration: the plan target now binds required_disk_bytes (null for SAM).
+# Old digest 956a7bd910a4f3038b0f8a97cb59280e9c17982475bc176a258af2e528b1b402;
+# new digest 63d955ca86dcc14ee69c3bf6ec40aee844be5ed3fa0a9b9ec64fe6268ec6c6a5.
+SAM_DRY_RUN_DIGEST = "63d955ca86dcc14ee69c3bf6ec40aee844be5ed3fa0a9b9ec64fe6268ec6c6a5"
 
 
 def snapshot(root):
@@ -420,6 +423,34 @@ def test_actual_local_model_and_missing_capacity(public_case, capsys):
     assert {"target_capacity_unknown", "required_disk_unknown", "model_size_unknown"} <= {
         gap["code"] for gap in value["gaps"]}
     assert not dest.exists()
+
+
+def test_known_model_size_supplies_required_disk(public_case, monkeypatch):
+    case = public_case
+    source = case.root / "known-size.json"
+    source.write_text("{}")
+    # Capacity is a separate selected-target fact; keep it known so the only
+    # unknown left to resolve is the transfer owner's measured disk need.
+    monkeypatch.setattr(requirements, "_capacity", lambda *roots: 1 << 40)
+    args = cli._parser(include_requirements=True).parse_args(
+        ["requirements", str(source), "--placement", "managed", "--json"])
+    args.add_model = [{"name": "known.safetensors", "subdir": "checkpoints",
+                       "url": "https://example.test/known.safetensors",
+                       "sha256": "a" * 64, "size_bytes": 36}]
+    envelope = requirements.build_preview(args)
+    assert envelope["status"] == "ready" and envelope["issues"] == []
+    plan = envelope["plan"]
+    item, = plan["requirements"]
+    assert item["action"]["kind"] == "download_model" and item["size_bytes"] == 36
+    required = 2 * 36 + (1 << 30)
+    assert plan["target"]["required_disk_bytes"] == required
+    assert plan["bytes"] == {"download": item["size_bytes"], "known_download": item["size_bytes"],
+                             "unknown": [], "additional_disk": required, "capacity": 1 << 40}
+    assert plan["gaps"] == [] and plan["actions"] == [item["action"]]
+    assert plan["digest"] == case.producer.plan_digest(plan) == _digest(plan)
+    # The apply recompute uses the same producer and target and must reproduce it.
+    again = case.producer.public_plan(source, target=plan["target"], add_models=args.add_model)
+    assert again == plan
 
 
 def _sam_dry_run_fixture():

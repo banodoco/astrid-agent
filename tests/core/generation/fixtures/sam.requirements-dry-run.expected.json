@@ -407,7 +407,7 @@
         "node:ComfyUI-SAM-Audio"
       ]
     },
-    "digest": "956a7bd910a4f3038b0f8a97cb59280e9c17982475bc176a258af2e528b1b402",
+    "digest": "63d955ca86dcc14ee69c3bf6ec40aee844be5ed3fa0a9b9ec64fe6268ec6c6a5",
     "gaps": [
       {
         "code": "model_destination_unknown",
@@ -758,7 +758,8 @@
         "receipt_sha256": "987a88d930236823baf26909c127a7a0b1cd83b11f62eec68d5aa70d8549db91",
         "sha256": "92073b800247435e34c7261015dd8a4ab8f2a1f348ea27f486fd17573f657696"
       },
-      "root": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed"
+      "root": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed",
+      "required_disk_bytes": null
     },
     "target_observed": {
       "python": {
@@ -826,7 +827,8 @@
       "receipt_sha256": "987a88d930236823baf26909c127a7a0b1cd83b11f62eec68d5aa70d8549db91",
       "sha256": "92073b800247435e34c7261015dd8a4ab8f2a1f348ea27f486fd17573f657696"
     },
-    "root": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed"
+    "root": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed",
+    "required_disk_bytes": null
   },
   "task_id": null
 }

@@ -500,8 +500,10 @@ def test_production_bindings_map_onto_the_ws3_seams(models, monkeypatch):
     monkeypatch.setattr(asset_alignment, "selected_target", lambda: models.writers.managed_target)
     bindings, writers = apply_io.production_bindings(SimpleNamespace(placement="managed"))
     public_plan, plan_digest, _ = requirements.select_public_producer()
-    assert (bindings.producer, bindings.plan_digest, bindings.import_entry) == (
-        public_plan, plan_digest, import_as_entry)
+    # The producer is the preview's own (WS-3c wraps it to bind the measured
+    # disk need, so compare the function, not the closure object).
+    assert bindings.producer.__qualname__ == public_plan.__qualname__
+    assert (bindings.plan_digest, bindings.import_entry) == (plan_digest, import_as_entry)
     assert bindings.observe_target() == models.live and bindings.producer_options == {}
     assert writers.managed_target is models.writers.managed_target
     assert {kind: writer.writer_ref for kind, writer in bindings.writers.items()} == {
