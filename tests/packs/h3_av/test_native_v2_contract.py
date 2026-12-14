@@ -660,7 +660,7 @@ def test_v2_audio_only_fails_before_graph_composition_on_actual_video_port(
     assert preparation["mask_schedule"]["audio"]["protected_intervals"] == [[1.0, 5.0]]
 
     workflow = load_workflow_any(
-        str(PACK / "workflows/native_h3_continuation/workflow.py")
+        str(PACK / "workflows/native_v2v_discovery/_v2v.py")
     )
     assert workflow.inputs["source_video"].media_semantics == "video"
     api = workflow.compile("api", run_inputs={"source_video": "source.mp4"})
