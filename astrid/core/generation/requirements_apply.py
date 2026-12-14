@@ -21,12 +21,21 @@ its durable A0/journal wire format. Trusted operation lookup, admission origins,
 policy version, lock serialization and complete effect evidence stay with the
 required adapters. Action references bind the full original intent in P0;
 tuple order supplies event sequence and repeated starts preserve attempts.
+
+Boundary B (owner, 13 Dec 2026): the protected issuer/receiver is proven on
+Linux hosted CI first. Apply is never switched off by platform. On macOS,
+Windows and any other platform every outcome is labelled beta and carries a
+notice that the approval protection is not yet proven there, with the
+report link; nothing here claims the protected-boundary proof for them.
+``requirements_apply_io`` composes the existing writers and P56 admission
+behind ``ApplyIO`` and names the RS1.5 seams still to reconcile.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import sys
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -39,6 +48,9 @@ _CODE = re.compile(r"code=[0-9a-f]{12}")
 _PLAN_SCHEMA = "vibecomfy.requirements-plan.v1"
 _PUBLIC_SCHEMA = "vibecomfy.public-workflow-counts.v1"
 _EVENTS = {"started", "done", "failed", "restart_needed", "restart_observed"}
+BETA_REPORT_URL = "https://github.com/banodoco/astrid-dev/issues/4680"
+_PLATFORMS = (("linux", "linux", "Linux"), ("darwin", "macos", "macOS"),
+              ("win32", "windows", "Windows"), ("cygwin", "windows", "Windows"))
 
 
 class ApplyRefused(ValueError):
@@ -48,6 +60,40 @@ class ApplyRefused(ValueError):
         super().__init__(code)
         self.code = code
         self.journal = journal
+        self.platform: ApplyPlatform | None = None
+
+
+@dataclass(frozen=True)
+class ApplyPlatform:
+    """Boundary B label for one apply outcome; it never disables apply.
+
+    ``approval_protection`` is ``linux_hosted_ci`` only on Linux, the platform
+    whose hosted CI carries the protected issuer/receiver proof. Everywhere
+    else it is ``not_proven_on_this_platform`` and the outcome is beta.
+    """
+
+    platform: str
+    beta: bool
+    approval_protection: str
+    notice: str | None
+    report_url: str | None
+
+    def as_dict(self) -> dict:
+        return {"platform": self.platform, "beta": self.beta,
+                "approval_protection": self.approval_protection,
+                "notice": self.notice, "report_url": self.report_url}
+
+
+def apply_platform(system: str | None = None) -> ApplyPlatform:
+    """Label the platform apply runs on. There is no platform switch-off."""
+    system = sys.platform if system is None else str(system)
+    key, name = next(((key, name) for prefix, key, name in _PLATFORMS if system.startswith(prefix)),
+                     ("other", "this platform"))
+    if key == "linux":
+        return ApplyPlatform("linux", False, "linux_hosted_ci", None, None)
+    notice = (f"Apply on {name} is a beta. Astrid's approval protection is not yet proven "
+              f"on {name}. Apply still runs. Please report problems at {BETA_REPORT_URL}")
+    return ApplyPlatform(key, True, "not_proven_on_this_platform", notice, BETA_REPORT_URL)
 
 
 class ActionFailed(Exception):
@@ -212,6 +258,7 @@ class ApplyResult:
     completed: tuple[str, ...]
     remaining: tuple[str, ...]
     reason: str | None = None
+    platform: ApplyPlatform | None = None
 
 
 Guard = Callable[[], Authority]
@@ -389,13 +436,27 @@ def _result(status: str, journal: Journal, actions: tuple[Action, ...],
 
 def apply_requirements(snapshot: ApprovedSnapshot, *, requested_digest: str,
                        plan_digest: Callable[[Mapping], str], io: ApplyIO,
-                       consent: tuple[str, ...] = ()) -> ApplyResult:
+                       consent: tuple[str, ...] = (), platform: str | None = None) -> ApplyResult:
     """Apply one frozen plan, or fail before another mutation is authorized.
 
     Refusal after partial effects carries the newest in-memory journal. It
     never claims that arbitrary pip effects were rolled back. An interrupted
     started action is refused pending explicit target-side reconciliation.
+    Every result and refusal carries the boundary B platform label.
     """
+    label = apply_platform(platform)
+    try:
+        result = _apply(snapshot, requested_digest=requested_digest, plan_digest=plan_digest,
+                        io=io, consent=consent)
+    except ApplyRefused as exc:
+        exc.platform = label
+        raise
+    return replace(result, platform=label)
+
+
+def _apply(snapshot: ApprovedSnapshot, *, requested_digest: str,
+           plan_digest: Callable[[Mapping], str], io: ApplyIO,
+           consent: tuple[str, ...]) -> ApplyResult:
     snapshot.validate(plan_digest)
     if requested_digest != snapshot.digest:
         raise ApplyRefused("plan_changed")
@@ -511,6 +572,12 @@ def apply_requirements(snapshot: ApprovedSnapshot, *, requested_digest: str,
                 if io.restart_ready(snapshot, _load(row.restart_json)) is not True:
                     return _result("restart_needed", journal, actions)
                 save(replace(row, status="restart_observed"))
+        if not actions:
+            # A plan with nothing left to do (for example the second plan
+            # after an apply) is ready once current authority and readiness
+            # hold. It writes no journal, stage or new entry revision.
+            require_ready()
+            return _result("ready", journal, actions, "nothing_to_apply")
         # Persist admission before staging or target effects. Storage must
         # establish A0 custody; a source-authored snapshot is never sufficient.
         if not journal.events:
@@ -603,3 +670,60 @@ def apply_requirements(snapshot: ApprovedSnapshot, *, requested_digest: str,
         if io.verify_publication(snapshot, publication) is not True:
             raise ApplyRefused("publication_unverified", journal=journal)
         return _result("ready", journal, actions)
+
+
+_NEXT_STEPS = {
+    "ready": "The approved plan is applied, verified and recorded in the selected entry.",
+    "nothing_to_apply": "Nothing to apply: every approved requirement is already present and verified.",
+    "failed": ("Run the same --apply DIGEST again to retry only the remaining actions. "
+               "A failed node install is never retried automatically; it needs manual recovery."),
+    "restart_needed": ("Restart the selected ComfyUI yourself, then run the same --apply DIGEST "
+                       "again. Astrid never restarts it."),
+    "refused": ("Nothing further was written. Preview the plan again and approve its current "
+                "digest; actions listed as done remain on the target."),
+}
+
+
+def _progress(journal: Journal | None, snapshot: ApprovedSnapshot | None) -> dict | None:
+    if journal is None or snapshot is None:
+        return None
+    try:
+        actions = _actions(snapshot.plan)
+        states = _states(journal, actions)
+    except ApplyRefused:
+        return None
+    groups = {"done": [], "restart_needed": [], "failed": [], "interrupted": [], "pending": []}
+    names = {"done": "done", "restart_observed": "done", "restart_needed": "restart_needed",
+             "failed": "failed", "started": "interrupted", "pending": "pending"}
+    for action in actions:
+        groups[names[states[action.id].status]].append(action.id)
+    return groups
+
+
+def apply_envelope(outcome: ApplyResult | ApplyRefused, *,
+                   snapshot: ApprovedSnapshot | None = None) -> dict:
+    """User-visible transport for one outcome, with the exact approved plan.
+
+    The original P0/D0 travel unchanged; the platform label and, off Linux,
+    the beta notice and report link are always present.
+    """
+    if isinstance(outcome, ApplyResult):
+        journal, status, reason = outcome.journal, outcome.status, outcome.reason
+    elif isinstance(outcome, ApplyRefused):
+        journal, status, reason = outcome.journal, "refused", outcome.code
+    else:
+        raise TypeError("apply_envelope needs an ApplyResult or ApplyRefused")
+    label = outcome.platform or apply_platform()
+    approved = journal.snapshot if journal is not None else snapshot
+    try:
+        plan = approved.plan if approved is not None else None
+    except ApplyRefused:  # an undecodable snapshot is reported, never repaired
+        approved, plan = None, None
+    step = _NEXT_STEPS["nothing_to_apply" if reason == "nothing_to_apply" else status]
+    return {"schema": "astrid.requirements-apply-outcome.draft1", "status": status,
+            "reason": reason,
+            "approved_digest": plan.get("digest") if isinstance(plan, dict) else None,
+            "plan": plan,
+            "actions": _progress(journal, approved),
+            "published": bool(journal is not None and journal.publication is not None),
+            "platform": label.as_dict(), "notice": label.notice, "next_step": step}

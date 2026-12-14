@@ -9,12 +9,14 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import sys
 import unittest
 from contextlib import contextmanager
 from dataclasses import replace
 from unittest.mock import patch
 
 from astrid.core.generation.requirements_apply import (
+    BETA_REPORT_URL,
     ActionFailed,
     ActionResult,
     ApplyRefused,
@@ -24,6 +26,8 @@ from astrid.core.generation.requirements_apply import (
     Journal,
     Observation,
     StagedEntry,
+    apply_envelope,
+    apply_platform,
     apply_requirements,
 )
 
@@ -156,6 +160,10 @@ class MemoryIO:
         self.before_publish = None
         self.on_verify = None
         self.unsafe_retry = False
+        # Opt-in for the second-plan proof: the selected entry's published P56
+        # record is saved authority, and custody lookup is keyed by snapshot.
+        self.entry_authority = False
+        self.journals_by_snapshot = False
 
     def observe(self, snapshot):
         self.observations += 1
@@ -168,8 +176,12 @@ class MemoryIO:
         offered = {"code=" + r["approval"]["consent_code"] for r in nodes}
         supplied = {s for s in consent if s != "user_env"}
         records = [r["approval"]["record"] for r in nodes]
+        known = list(self.known_records)
+        if (self.entry_authority and self.receipt_set is not None
+                and self.receipt_set.get("selection") == self.binding["selected_entry"]):
+            known.extend(self.receipt_set["code_approvals"])
         allowed = supplied <= offered and all(
-            r["approval"]["record"] in self.known_records
+            r["approval"]["record"] in known
             or "code=" + r["approval"]["consent_code"] in supplied for r in nodes)
         return Authority(encoded(records), encoded(self.binding["grant"]),
                          allowed and self.grant_allowed and snapshot == self.admitted_snapshot)
@@ -187,7 +199,10 @@ class MemoryIO:
 
     def load_journal(self, snapshot):
         # A committed revision receipt recovers a crash after the selection CAS.
-        return self.publication or self.saved
+        saved = self.publication or self.saved
+        if self.journals_by_snapshot and saved is not None and saved.snapshot != snapshot:
+            return None  # RS1.5 lookup binds the exact approved snapshot (D0)
+        return saved
 
     def reconcile(self, snapshot, current, journal):
         done = {e.action_id for e in journal.events
@@ -321,11 +336,12 @@ class RequirementsApplyTests(unittest.TestCase):
                                         selected_entry={"id": "mine", "revision": "old"},
                                         grant=grant, plan_digest=plan_digest)
 
-    def apply(self, *, snapshot=None, digest=None, consent=None):
+    def apply(self, *, snapshot=None, digest=None, consent=None, platform=None):
         value = snapshot or self.snapshot
         return apply_requirements(value, requested_digest=digest or value.digest,
                                   plan_digest=plan_digest, io=self.io,
-                                  consent=self.consents if consent is None else consent)
+                                  consent=self.consents if consent is None else consent,
+                                  platform=platform)
 
     def refuse(self, code, **kwargs):
         writes = list(self.io.mutations)
@@ -829,6 +845,140 @@ class RequirementsApplyTests(unittest.TestCase):
              patch("socket.socket", side_effect=AssertionError("network I/O")), \
              patch("subprocess.Popen", side_effect=AssertionError("process I/O")):
             self.assertEqual(self.apply().status, "ready")
+
+    # Card WS-3 row proofs added with boundary B (owner, 13 Dec 2026).
+
+    def second_plan(self):
+        """The next public plan: all present, the entry's record as input."""
+        plan = copy.deepcopy(self.io.current)
+        plan["inputs"]["approvals"] = self.io.receipt_set["code_approvals"]
+        seal(plan)
+        self.assertEqual(plan["actions"], [])
+        self.io.current = plan
+        second = ApprovedSnapshot.capture(plan, source="/fake/workflow.json",
+                                          selected_entry=self.io.binding["selected_entry"],
+                                          grant=None, plan_digest=plan_digest)
+        self.io.admitted_snapshot = second
+        return second
+
+    def test_second_plan_is_ready_with_no_flag(self):
+        self.io.entry_authority = True
+        self.io.journals_by_snapshot = True
+        self.assertEqual(self.apply().status, "ready")
+        writes, runs = list(self.io.mutations), list(self.io.executions)
+        second = self.second_plan()
+        result = self.apply(snapshot=second, consent=())
+        self.assertEqual((result.status, result.reason), ("ready", "nothing_to_apply"))
+        self.assertEqual((result.completed, result.remaining), ((), ()))
+        self.assertEqual(self.io.mutations, writes)
+        self.assertEqual(self.io.executions, runs)
+        self.assertEqual(self.io.publish_count, 1)
+        # Only the selected entry's recorded approval removes the flag.
+        self.io.entry_authority = False
+        with self.assertRaises(ApplyRefused) as caught:
+            self.apply(snapshot=second, consent=())
+        self.assertEqual(caught.exception.code, "not_authorized")
+        self.assertEqual(self.io.mutations, writes)
+
+    def test_second_plan_still_needs_current_readiness(self):
+        self.io.entry_authority = True
+        self.io.journals_by_snapshot = True
+        self.apply()
+        writes = list(self.io.mutations)
+        second = self.second_plan()
+        self.io.ready = False
+        with self.assertRaises(ApplyRefused) as caught:
+            self.apply(snapshot=second, consent=())
+        self.assertEqual(caught.exception.code, "target_not_ready")
+        self.assertEqual(self.io.mutations, writes)
+
+    def test_conflicting_pin_reported_by_the_producer_is_refused(self):
+        plan = self.snapshot.plan
+        plan["gaps"].append({"code": "conflicting_node_refs", "state": "blocked",
+                             "who": "human", "requirement": "node:first"})
+        self.refuse("plan_blocked", snapshot=self.capture(seal(plan)))
+        self.assertEqual(self.io.observations, 0)
+
+    def test_conflicting_pin_appearing_before_resume_is_refused(self):
+        self.partial()
+        self.io.current["gaps"].append({"code": "conflicting_node_refs", "state": "blocked",
+                                        "who": "human", "requirement": "node:first"})
+        seal(self.io.current)
+        self.refuse("plan_blocked")
+
+    def test_d1_change_to_a_persons_environment_is_refused(self):
+        plan = fixture_plan(owner="human")
+        plan["gaps"].append({"code": "human_environment_change", "state": "blocked",
+                             "who": "human", "requirement": "node:first"})
+        snapshot = self.capture(seal(plan))
+        self.io = MemoryIO(snapshot)
+        self.refuse("plan_blocked", snapshot=snapshot, consent=(*self.consents, "user_env"))
+        self.assertEqual((self.io.observations, self.io.lock_entries), (0, 0))
+
+    def test_every_platform_applies_and_only_linux_is_not_beta(self):
+        for system, name in (("linux", "linux"), ("darwin", "macos"), ("win32", "windows"),
+                             ("freebsd14", "other")):
+            with self.subTest(system=system):
+                self.io = MemoryIO(self.snapshot)
+                result = self.apply(platform=system)
+                self.assertEqual(result.status, "ready")
+                self.assertEqual(len(self.io.executions), 5)
+                self.assertEqual(self.io.publish_count, 1)
+                label = result.platform
+                self.assertEqual(label.platform, name)
+                envelope = apply_envelope(result)
+                self.assertEqual(envelope["platform"], label.as_dict())
+                if name == "linux":
+                    self.assertFalse(label.beta)
+                    self.assertEqual(label.approval_protection, "linux_hosted_ci")
+                    self.assertIsNone(envelope["notice"])
+                else:
+                    self.assertTrue(label.beta)
+                    self.assertEqual(label.approval_protection, "not_proven_on_this_platform")
+                    self.assertEqual(envelope["notice"], label.notice)
+                    self.assertIn("beta", label.notice)
+                    self.assertIn("not yet proven", label.notice)
+                    self.assertIn(BETA_REPORT_URL, label.notice)
+                    self.assertEqual(label.report_url,
+                                     "https://github.com/banodoco/astrid-dev/issues/4680")
+
+    def test_label_on_this_runner_is_the_one_users_see(self):
+        result = self.apply()
+        self.assertEqual(result.status, "ready")
+        self.assertEqual(result.platform, apply_platform())
+        self.assertEqual(result.platform.beta, not sys.platform.startswith("linux"))
+        if result.platform.beta:
+            self.assertIn(BETA_REPORT_URL, apply_envelope(result)["notice"])
+
+    def test_apply_transport_preserves_public_snapshot(self):
+        refused = self.refuse("plan_changed", digest="0" * 64, platform="darwin")
+        envelope = apply_envelope(refused, snapshot=self.snapshot)
+        self.assertEqual((envelope["status"], envelope["reason"]), ("refused", "plan_changed"))
+        self.assertEqual(envelope["plan"], self.snapshot.plan)
+        self.assertEqual(envelope["approved_digest"], self.snapshot.digest)
+        self.assertIn(BETA_REPORT_URL, envelope["notice"])
+        self.io.fail_action = "model:2"
+        partial = apply_envelope(self.apply(platform="win32"))
+        self.assertEqual(partial["status"], "failed")
+        self.assertEqual(partial["actions"], {"done": ["node:first", "model:1"],
+                                              "restart_needed": [], "failed": ["model:2"],
+                                              "interrupted": [], "pending": ["model:3", "model:4"]})
+        self.assertEqual(partial["plan"], self.snapshot.plan)
+        self.assertFalse(partial["published"])
+        self.assertIn(BETA_REPORT_URL, partial["notice"])
+        self.assertNotIn("never-transport", json.dumps(partial))
+        self.io.fail_action = None
+        self.io.restart_action = "model:2"
+        stopped = apply_envelope(self.apply(platform="darwin"))
+        self.assertEqual(stopped["status"], "restart_needed")
+        self.assertEqual(stopped["actions"]["restart_needed"], ["model:2"])
+        self.assertIn("never restarts", stopped["next_step"])
+        self.io.live_instance = "after"
+        done = apply_envelope(self.apply(platform="linux"))
+        self.assertEqual((done["status"], done["published"]), ("ready", True))
+        self.assertEqual(done["approved_digest"], self.snapshot.digest)
+        self.assertEqual(done["plan"], self.snapshot.plan)
+        self.assertIsNone(done["notice"])
 
 
 if __name__ == "__main__":
