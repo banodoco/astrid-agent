@@ -1,7 +1,7 @@
 {
   "pill": {
     "bounded-mask.mkv": "3413ad030aebbae5f861f51a840445b86c2f4a4fe03bf2b7a4409a848ceab58d",
-    "compilation.json": "6b593bf4934b7996e8ed68ec799b392f645f230108c6f8d170b60e06d6f15fb8",
+    "compilation.json": "caec64267ed3400cce49860f9bc0be542d35ed8abefd30e61a21e355c0906e42",
     "managed-assets.zip": "f9f52b075fc3f123ce241b753dd7f491b52b9c8cfaa06d84f6c269cf4c40ac32",
     "native-masked-edit-bundle/.workflow.py.vibe.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "native-masked-edit-bundle/source.json": "7b2369a260e81bb58e97f2d511d645b82e7b31f18abe9b3f18fdf78f3e3741b5",
@@ -15,7 +15,7 @@
   },
   "two_refs": {
     "bounded-mask.mkv": "3413ad030aebbae5f861f51a840445b86c2f4a4fe03bf2b7a4409a848ceab58d",
-    "compilation.json": "3c72b5b393d5066e8100f432df1b0ee0297e331482fb67de40114e58b01aa3be",
+    "compilation.json": "4fce6fdccff7324275e1010aa10af57667364f2b43fc93695571beaa09c7a02f",
     "managed-assets.zip": "dd36b5a879e906d87aac1038fab4b4fa71322d016ac2f688c24e00c4cc66f85b",
     "native-masked-edit-bundle/.workflow.py.vibe.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "native-masked-edit-bundle/source.json": "7b2369a260e81bb58e97f2d511d645b82e7b31f18abe9b3f18fdf78f3e3741b5",
@@ -28,8 +28,8 @@
     "workflow-bundle/workflow.vibe.json": "1dd9598f65ab4279f7b72851d7eb9cfba409fb874f7cbf620c17ce890f98e60b"
   },
   "watermark": {
-    "compilation.json": "6c4fd30f192cf57514d4c63913f30f424ba510ba34464a152c43ef9ed07474f4",
-    "managed-assets.zip": "6b571cbf1ec4e21ca0e552014b0ece71a87082c86975ab4bb2a79f4d0b823229",
+    "compilation.json": "e58378af63626b7157ebcf22ceb074d7d57b076b494fd0e8d0c82e129413a153",
+    "managed-assets.zip": "840ccfcef95fd7baa3b6e39cc762981cdc1d9c448943e98dfc5957c524d3fbd2",
     "native-masked-edit-bundle/.workflow.py.vibe.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "native-masked-edit-bundle/source.json": "7b2369a260e81bb58e97f2d511d645b82e7b31f18abe9b3f18fdf78f3e3741b5",
     "native-masked-edit-bundle/workflow.py": "d812eb6b147008a50eff4b990a56392b1245cad1b0ea32b63a71c1ed4f475285",
