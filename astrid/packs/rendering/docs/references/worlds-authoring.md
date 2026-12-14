@@ -421,12 +421,12 @@ node astrid/packs/rendering/worlds/lantern-valley/build.mjs \
 `LANTERN_VALLEY_DEPS=/abs/path/to/node_modules`. It bundles the source, wraps the
 bundle in the HTML entry below, computes the entry's SHA-256 digest and UTF-8
 size, and writes the prepared package. Options: `--name "My World"` (the page
-title; defaults to the file name), `--duration <s>`, `--fps <n>` (default 30)
-and `--minify`. It prints the output path, duration, entry size and digest.
+title; defaults to the file name), `--duration <s>`, `--fps <n>` (default 30),
+`--minify` and `--compress`. It prints the output path, duration, entry size and digest.
 `--src` and `--out` take relative or absolute paths, and `--out` creates its
 folders, so `mkdir` is optional. `output/worlds/` is just a scratch folder.
 Failures (missing dependency, duration mismatch, a missing `</body>`, an
-entry over 8 MiB) stop the build with a one-line error and write nothing.
+entry over the 8 MiB build ceiling) stop the build with a one-line error and write nothing.
 The `packageChars` it prints is the length of the whole file, which is not
 the 64 KB package-body limit described under "Package and entry contract" above.
 
@@ -439,8 +439,13 @@ The entry is `<!doctype html><html><head><meta charset="utf-8"></head><body>
 <script>…bundle…</script></body></html>`. It needs both a `<head>` and a
 `</body>` tag, because the host injects its CSP into the head and its bridge
 before `</body>`; the build checks this. The bundle stays unminified unless you
-pass `--minify`, so use that only if you are near the 8 MiB entry limit. The
-agent route edits exact text spans, and readable `EVENTS`, `SHOTS` and
+pass `--minify`. Keep the entry under about **500 KB**: a world's whole HTML is
+stored inline in the timeline, so a large world can fail to commit (the commit
+request is limited to 1 MiB, and deleting a world embeds its clip state). A
+world that bundles three.js should use `--minify --compress`. `--compress`
+(which implies `--minify`) stores the bundle gzip+base64 behind a small
+inflating bootstrap; the digest and size are recomputed, and the lantern-valley
+sample drops from about 609 KB to 218 KB. The agent route edits exact text spans, and readable `EVENTS`, `SHOTS` and
 `EXPLORE` blocks with unique names can be found and changed in one step.
 
 The prepared handoff is JSON with the exact manifest, entry

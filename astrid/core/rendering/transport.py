@@ -114,6 +114,7 @@ class CommandTransport:
         cwd: str | os.PathLike[str],
         env: Mapping[str, str] | None = None,
         timeout: float | None = None,
+        stall_timeout: float | None = None,
         required_binaries: Sequence[str | os.PathLike[str]] = (),
     ) -> CommandResult:
         """Execute a v1 verb and return its validated success DTO.
@@ -140,6 +141,14 @@ class CommandTransport:
                 details={"received": verb, "supported": sorted(_VERBS)},
             )
         normalized_timeout = _validate_timeout(timeout, backend=selected_backend)
+        # ``timeout`` is an optional hard wall-clock cap. Health is decided by
+        # liveness: a render only fails after ``stall_timeout`` with no
+        # progress-file change and no stdout/stderr growth.
+        normalized_stall = (
+            DEFAULT_STALL_TIMEOUT_SECONDS
+            if stall_timeout is None
+            else _validate_timeout(stall_timeout, backend=selected_backend)
+        )
         argv_prefix = _normalize_command(command, backend=selected_backend)
         # Source-pack manifests deliberately use a portable bare ``python3``
         # token.  Resolve that generic token to the interpreter that owns this
@@ -174,6 +183,11 @@ class CommandTransport:
                 raise_protocol_error(backend=selected_backend,
                                      message="renderer progress path is outside the retained attempt")
             child_env["ASTRID_PROGRESS_PATH"] = str(progress)
+        # Private liveness file beside the result: renderers that tail a
+        # child's output may touch it so direct CLI callers (no host progress
+        # path) still show liveness.
+        liveness_path = result.with_name(f"{result.name}.liveness")
+        child_env[ASTRID_RENDER_LIVENESS_PATH] = str(liveness_path)
         # The pack-root launcher routes among sibling manifest commands by the
         # transport-selected qualified backend id; empty backend_config in a
         # request must never make it guess from timeline shape.
@@ -194,6 +208,7 @@ class CommandTransport:
             )
 
         _remove_stale_result(result, backend=selected_backend)
+        liveness_path.unlink(missing_ok=True)
         argv = [
             *argv_prefix,
             verb,
@@ -248,12 +263,19 @@ class CommandTransport:
         # both modes and also covers Remotion's detached browser session.
         if os.environ.get("ASTRID_RENDER_INHERIT_PROCESS_GROUP") != "1":
             process._astrid_process_group_id = process.pid
+        stalled_for: float | None = None
         try:
+            started = time.monotonic()
             deadline = (
                 None
                 if normalized_timeout is None
-                else time.monotonic() + normalized_timeout
+                else started + normalized_timeout
             )
+            watched = [liveness_path]
+            if child_env.get("ASTRID_PROGRESS_PATH"):
+                watched.append(Path(child_env["ASTRID_PROGRESS_PATH"]))
+            liveness = _LivenessProbe(process, watched)
+            last_alive = started
             while True:
                 if deadline is not None and normalized_timeout is not None and time.monotonic() >= deadline:
                     raise subprocess.TimeoutExpired(argv, normalized_timeout)
@@ -276,18 +298,39 @@ class CommandTransport:
                     )
                     break
                 except subprocess.TimeoutExpired:
-                    if deadline is not None and normalized_timeout is not None and time.monotonic() >= deadline:
+                    now = time.monotonic()
+                    if deadline is not None and normalized_timeout is not None and now >= deadline:
                         raise
+                    if liveness.changed():
+                        last_alive = now
+                    elif normalized_stall is not None and now - last_alive >= normalized_stall:
+                        stalled_for = now - last_alive
+                        raise subprocess.TimeoutExpired(argv, normalized_stall)
         except subprocess.TimeoutExpired:
             stdout, stderr = _terminate_process_group(
                 process, grace=self.termination_grace
             )
             logs = _redacted_logs(stdout, stderr, secret_values=secret_values)
             self.last_logs = logs
+            if stalled_for is not None:
+                raise_timeout_error(
+                    backend=selected_backend,
+                    message=(
+                        f"renderer made no progress for {normalized_stall:g} seconds"
+                    ),
+                    details={
+                        "kind": "stall",
+                        "stall_timeout_seconds": normalized_stall,
+                        "stalled_for_seconds": round(stalled_for, 3),
+                        "returncode": process.returncode,
+                        **logs,
+                    },
+                )
             raise_timeout_error(
                 backend=selected_backend,
                 message=f"renderer command timed out after {normalized_timeout:g} seconds",
                 details={
+                    "kind": "wall_clock",
                     "timeout_seconds": normalized_timeout,
                     "returncode": process.returncode,
                     **logs,
@@ -323,6 +366,7 @@ class CommandTransport:
         logs = _redacted_logs(stdout, stderr, secret_values=secret_values)
         self.last_logs = logs
         _terminate_leftover_group(process, grace=self.termination_grace)
+        liveness_path.unlink(missing_ok=True)
 
         if process.returncode != 0:
             raise_internal_error(
@@ -342,6 +386,51 @@ class CommandTransport:
             backend=selected_backend,
             logs=logs,
         )
+
+
+DEFAULT_STALL_TIMEOUT_SECONDS = 900.0
+ASTRID_RENDER_LIVENESS_PATH = "ASTRID_RENDER_LIVENESS_PATH"
+
+
+class _LivenessProbe:
+    """Detect renderer liveness: watched-file changes or stdout/stderr growth."""
+
+    def __init__(self, process: Any, paths: Sequence[Path]) -> None:
+        self._process = process
+        self._paths = tuple(paths)
+        self._seen: tuple[Any, ...] = self._sample()
+
+    def _sample(self) -> tuple[Any, ...]:
+        marks: list[Any] = []
+        for path in self._paths:
+            try:
+                info = path.stat()
+                marks.append((info.st_mtime_ns, info.st_size, info.st_ino))
+            except OSError:
+                marks.append(None)
+        marks.append(_captured_output_size(self._process))
+        return tuple(marks)
+
+    def changed(self) -> bool:
+        current = self._sample()
+        moved = current != self._seen
+        self._seen = current
+        return moved
+
+
+def _captured_output_size(process: Any) -> int:
+    """Bytes ``communicate()`` has buffered so far (best effort, 0 if unknown)."""
+    total = 0
+    buffers = getattr(process, "_fileobj2output", None)
+    if isinstance(buffers, dict):  # POSIX: lists of byte chunks per pipe
+        for chunks in buffers.values():
+            if isinstance(chunks, list):
+                total += sum(len(chunk) for chunk in chunks)
+    for name in ("_stdout_buff", "_stderr_buff"):  # Windows reader threads
+        chunks = getattr(process, name, None)
+        if isinstance(chunks, list):
+            total += sum(len(chunk) for chunk in chunks)
+    return total
 
 
 def _validate_backend(backend: str) -> None:

@@ -310,3 +310,55 @@ def test_update_stages_recorded_git_from_restricted_service_environment(tmp_path
     with pytest.raises(Staged):
         installer.stage(pins, installer.root, tmp_path / "data")
     assert captured["ASTRID_GIT_EXECUTABLE"] == str(git)
+
+
+def test_stage_protects_every_folder_the_installed_release_manifest_admits(tmp_path, monkeypatch):
+    """Windows admits the installed release manifest only through protected DACLs.
+
+    installed_release_manifest refuses the program root, versions, version and
+    venv folders unless each is owner-only, and a folder created normally on
+    Windows inherits its DACL, which never qualifies. The installer itself must
+    protect versions and the venv (sys.prefix), the venv before packages fill it.
+    """
+    from astrid.installer import backend as backend_module
+
+    events = []
+
+    class Staged(Exception):
+        pass
+
+    installer = backend_module.Backend(tmp_path / "program", tmp_path / "log", tmp_path / "uv")
+    installer.uv.touch()
+
+    def run(argv, **_kwargs):
+        if argv[1:] == ["--version"]:
+            return "uv 1.0.0"
+        events.append(("run", str(argv[1])))
+        if argv[1] == "venv":
+            Path(argv[-1]).mkdir()
+        return ""
+
+    def install_tools(*_args, **_kwargs):
+        raise Staged
+
+    monkeypatch.setattr(backend_module, "current", lambda _root: None)
+    monkeypatch.setattr(installer, "existing", lambda _data: None)
+    monkeypatch.setattr(backend_module, "require_git", lambda **_kwargs: "git")
+    monkeypatch.setattr(backend_module, "source", lambda _name, _sha, destination, **_kw: destination)
+    monkeypatch.setattr(installer, "_verify_local_timeline_schema", lambda *_args: None)
+    monkeypatch.setattr(installer, "run", run)
+    monkeypatch.setattr(backend_module, "install_tools", install_tools)
+    monkeypatch.setattr(backend_module, "windows_private", lambda path: events.append(("private", Path(path))))
+    pins = manifest()
+    pins.update({"agent": {"sha": "a" * 40}, "runtime": {"sha": "b" * 40}})
+    pins["tools"].update({"uv": {"version": "1.0.0"}, "python": {"version": "3.11.9"}})
+
+    with pytest.raises(Staged):
+        installer.stage(pins, installer.root, tmp_path / "data")
+
+    versions = installer.root / "versions"
+    [folder] = [path for kind, path in events if kind == "private" and path.parent == versions]
+    assert events[:2] == [("private", versions), ("private", folder)]
+    venv = events.index(("run", "venv"))
+    assert events[venv + 1] == ("private", folder / "py")
+    assert all(kind == "run" and action == "pip" for kind, action in events[venv + 2:])

@@ -4,6 +4,25 @@
   "supported_gpu_patterns": [
     "RTX (20|30|40|50)\\d\\d"
   ],
-  "release": null,
-  "note": "No release is pinned until its URL, size and SHA-256 are taken from the official release page (plan 94, ER-L0). Until then the install refuses."
+  "release": {
+    "tag": "v0.46.0",
+    "url": "https://github.com/Comfy-Org/ComfyUI/releases/download/v0.46.0/ComfyUI_windows_portable_nvidia.7z",
+    "archive_name": "ComfyUI_windows_portable_nvidia.7z",
+    "archive_format": "7z",
+    "archive_bytes": 2085169944,
+    "archive_sha256": "6a5255c7ec01fdc54bdbd8e4507073cf6acda2fbeea74ae1829a50681af5fac6",
+    "extracted_bytes": 4568135813,
+    "estimated_minutes": 2,
+    "inner_directory": "ComfyUI_windows_portable",
+    "required_files": [
+      "python_embeded/python.exe",
+      "ComfyUI/main.py",
+      "run_nvidia_gpu.bat"
+    ],
+    "start_script": "run_nvidia_gpu.bat",
+    "launch_args": [
+      "--windows-standalone-build"
+    ]
+  },
+  "note": "Official ComfyUI x64 NVIDIA Portable archive verified and unpacked without launching on hosted windows-2025 CPU, Actions run 47575105467. Estimated minutes are rounded up from the observed hosted download and unpack receipt; actual desktop time varies. Real Windows 11 desktop install remains unqualified."
 }

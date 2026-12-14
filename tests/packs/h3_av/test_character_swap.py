@@ -148,7 +148,6 @@ def test_adapter_defaults_aliases_and_legacy_replay_are_canonical_without_mutati
         "prompt": "Legacy source-free request.", "duration": 1,
         "media": [{"occurrence_id": "image", "asset": "look.png", "role": "reference", "modality": "image", "model_tag": "<Picture 1>"}],
         "settings": {"model": REF2VA_MODEL, "steps": 8, "sampler": "res_multistep", "seed": 123456789, "guidance_scale": 0.35},
-        "continuation": False,
         "model_tags": {"image": "<Picture 1>"},
     }
     payload = json.dumps(legacy, sort_keys=True, separators=(",", ":")).encode()
@@ -160,6 +159,13 @@ def test_adapter_defaults_aliases_and_legacy_replay_are_canonical_without_mutati
     assert sealed.value == legacy
     assert effective_settings(sealed)["turbo"] == {"enabled": True, "lora": "pika_flex_8step", "strength": 0.35}
     assert "turbo" not in sealed.value["settings"]
+    # A sealed replay that still carries the retired switch is refused before
+    # its bytes are verified, even when the digest matches those exact bytes.
+    retired = {**legacy, "continuation": False}
+    retired_digest = hashlib.sha256(json.dumps(retired, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    with pytest.raises(H3RequestError) as caught:
+        read_prepared_request(retired, retired_digest, require_normalized_v2=True)
+    assert str(caught.value) == "request contains unsupported field(s): continuation"
 
     # Construct the identity document from this fixture's authored intent and
     # normalized sampling defaults, independently of the identity helper.
@@ -177,7 +183,6 @@ def test_adapter_defaults_aliases_and_legacy_replay_are_canonical_without_mutati
             "cfg": 1.0, "video_shift": 12.0, "audio_shift": 3.0,
             "adapter": {"id": "character_swap_v1", "strength": 1.0},
         },
-        "continuation": False,
     }
     # Plan 59 selects the compatible default LoRA (2c58a6b21).
     identity_payload = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
@@ -187,14 +192,17 @@ def test_adapter_defaults_aliases_and_legacy_replay_are_canonical_without_mutati
     tampered_identity = copy.deepcopy(identity)
     tampered_identity["continuation"] = True
     tampered_payload = json.dumps(tampered_identity, sort_keys=True, separators=(",", ":")).encode()
+    # A faithful replay under a wrong digest is refused by that digest.
     with pytest.raises(H3RequestError, match="digest does not match"):
-        read_prepared_request(tampered_replay, "0" * 64, require_normalized_v2=True)
-    with pytest.raises(H3RequestError, match="does not support continuation"):
+        read_prepared_request(copy.deepcopy(normalized.value), "0" * 64, require_normalized_v2=True)
+    # Reinstating the retired switch is refused before its recomputed digest is read.
+    with pytest.raises(H3RequestError) as caught:
         read_prepared_request(
             tampered_replay,
             hashlib.sha256(tampered_payload).hexdigest(),
             require_normalized_v2=True,
         )
+    assert str(caught.value) == "request contains unsupported field(s): continuation"
 
 
 def test_request_document_loader_preserves_raw_v2_payload_for_child_handoff(tmp_path: Path) -> None:
@@ -275,7 +283,9 @@ def test_adapter_media_and_branch_limits_fail_before_compile(case: str) -> None:
         raw["media"][0].pop("range")
         raw["media"][0]["asset"] = {"id": "performance.mp4"}
     elif case == "continuation":
-        raw["continuation"] = True
+        # A typed prefix continuation with an end-relative range replaces the retired switch.
+        raw["media"].insert(0, {"id": "prefix", "asset": "prefix.mp4", "role": "timeline", "modality": "video",
+                                "at": {"frame": 0}, "range": [0, "end"]})
     elif case == "implicit_continuation":
         raw = _request(source=True)
         raw["media"][0]["edit"] = []
@@ -505,7 +515,7 @@ def test_silent_timeline_source_does_not_claim_an_audio_baseline(monkeypatch, tm
     raw["media"][0]["edit"].append({
         "stream": "audio", "during": [0, 1], "action": "preserve",
     })
-    with pytest.raises(prepare_module.PreparationError, match="preservation requires an authoritative audio baseline"):
+    with pytest.raises(prepare_module.PreparationError, match="audio preserve edit has no source audio coverage"):
         prepare_module.prepare_request(normalize_request(raw), asset_map=asset_map)
 
 
@@ -891,7 +901,7 @@ def test_resolved_job_retains_authored_continuation_strength(tmp_path):
     assert explicit["job"]["grants"][0]["strength_authored"] is True
     assert explicit["job"] != ordinary["job"]
     bindings = {key: explicit[key] for key in ("assets", "occurrence_bindings", "request_digest")}
-    with pytest.raises(CompilationError, match=r"continuation=true does not support media\[\]\.edit\[\]\.strength or media\[\]\.edit\[\]\.seed; remove those controls or use separate jobs\."):
+    with pytest.raises(CompilationError, match=r"prefix continuation does not support media\[\]\.edit\[\]\.strength or media\[\]\.edit\[\]\.seed; remove those controls or use separate jobs\."):
         compile_job(explicit["job"], bindings, tmp_path / "explicit")
     result = compile_job(ordinary["job"], {key: ordinary[key] for key in bindings}, tmp_path / "ordinary")
     assert result["capabilities"]["source_binding"] == "source_video"

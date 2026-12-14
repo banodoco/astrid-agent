@@ -19,6 +19,19 @@ from astrid.core.generation import engine_facts  # noqa: F401  (the facts the en
 REQUEST = Path(__file__).resolve().parents[2] / "fixtures" / "h3_cpu" / "request.v2.json"
 
 
+def _native_request():
+    request = json.loads(REQUEST.read_text())
+    # The timeline prefix selects continuation without the legacy public switch.
+    del request["continuation"]
+    return request
+
+
+def _write_request(tmp_path, request):
+    path = tmp_path / "request.json"
+    path.write_text(json.dumps(request))
+    return path
+
+
 def _admitted_context(proposal):
     retained = retain_context({"build_commitment": proposal}, task_id="task-1", attempt_id="attempt-1")
     return retained.for_role("vibecomfy_run:0")
@@ -53,9 +66,9 @@ def test_h3_contribution_build_and_after_outputs_end_to_end(tmp_path):
     engine = entries.engine_table()["comfyui"]
     entry = entries.find_entry("h3")
     source = _video(tmp_path / "source.mp4", frames=57)
-    request = json.loads(REQUEST.read_text())
+    request = _native_request()
     asset_map = {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}
-    inputs = {"request": str(REQUEST), "asset_map": asset_map}
+    inputs = {"request": str(_write_request(tmp_path, request)), "asset_map": asset_map}
     job_dir = tmp_path / "job"
 
     built = entries.build_entry(entry, inputs, job_dir)
@@ -118,8 +131,8 @@ def test_the_run_actions_after_outputs_spec_composes_the_candidate(tmp_path):
     import importlib
     entry = entries.find_entry("h3")
     source = _video(tmp_path / "source.mp4", frames=57)
-    request = json.loads(REQUEST.read_text())
-    inputs = {"request": str(REQUEST), "asset_map": {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}}
+    request = _native_request()
+    inputs = {"request": str(_write_request(tmp_path, request)), "asset_map": {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}}
     job_dir = tmp_path / "job"
     built = entries.build_entry(entry, inputs, job_dir)
     job = entries.entry_job(entry, inputs, job_dir, hooks={})
@@ -143,8 +156,8 @@ def test_settled_hook_refuses_same_digest_resolved_view_corruption(tmp_path):
 
     entry = entries.find_entry("h3")
     source = _video(tmp_path / "source.mp4", frames=57)
-    request = json.loads(REQUEST.read_text())
-    inputs = {"request": str(REQUEST),
+    request = _native_request()
+    inputs = {"request": str(_write_request(tmp_path, request)),
               "asset_map": {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}}
     job_dir = tmp_path / "job"
     built = entries.build_entry(entry, inputs, job_dir)
@@ -188,7 +201,7 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
 
     prompt = "A kite with <Image 1>; reference https://example.com/a?q=1"
     source = _video(tmp_path / "source.mp4", frames=57)
-    request = json.loads(REQUEST.read_text())
+    request = _native_request()
     request["prompt"] = prompt
     request["media"].append({"id": "reference", "asset": {"id": "reference", "modality": "image"},
                              "role": "reference", "modality": "image"})
@@ -196,13 +209,22 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
                     "-i", "color=c=red:s=64x64", "-frames:v", "1", str(image)],
                    check=True, timeout=120)
-    request_path = tmp_path / "request.json"
-    request_path.write_text(json.dumps(request))
+    request_path = _write_request(tmp_path, request)
     inputs = {"request": str(request_path),
               "asset_map": {request["media"][0]["asset"]["id"]: str(source), "source": str(source),
                             "reference": str(image)}}
     job_dir = tmp_path / "job"
     engine = entries.engine_table()["comfyui"]
+    stages = hooks["build"].__globals__["_shared"]("stages")
+    serialized = []
+    original_serializer = stages._sealed_plan
+
+    def observe_serializer(*args, **kwargs):
+        plan = original_serializer(*args, **kwargs)
+        serialized.append(plan["resolved_job_view"])
+        return plan
+
+    monkeypatch.setattr(stages, "_sealed_plan", observe_serializer)
     with monkeypatch.context() as host:
         if receipt_case in {"verified", "unverified"}:
             from astrid.packs.h3_av.shared.contributions import snapshot_from_job
@@ -218,9 +240,11 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
                 "h3_av.testkit_proofs": {snapshot.digest: proof},
             }})
             host.setattr(engine_facts, "comfyui_facts", lambda: facts)
+        serialized.clear()  # Exclude the optional test-kit baseline dry run.
         built = engine.dry_run(entries.entry_job(entry, inputs, job_dir, hooks=hooks))
     compilation = json.loads((job_dir / "h3/retained-compilation/compilation.json").read_text())
     dry_view = built["plan"]["resolved_job_view"]
+    assert serialized and all(view == dry_view for view in serialized)
     assert dry_view["canvas"] == {"width": 1024, "height": 576}
     assert dry_view["delivered_frame_count"] == 96
     assert "observed_delivery" not in dry_view
@@ -243,18 +267,9 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
         assert labels["testkit"] is None
     assert dry_view["job"]["contribution_snapshot"]["document"]["combination_status"] == "untested"
 
-    stages = hooks["build"].__globals__["_shared"]("stages")
     # The submitted after_outputs hook must reconstruct the same serialized
     # view from authenticated build state; no alternative view writer.
-    serialized = []
-    original_serializer = stages._sealed_plan
-
-    def observe_serializer(*args, **kwargs):
-        plan = original_serializer(*args, **kwargs)
-        serialized.append(plan["resolved_job_view"])
-        return plan
-
-    monkeypatch.setattr(stages, "_sealed_plan", observe_serializer)
+    serialized.clear()
     proposed = stages.build_commitment_proposal(stages.load_build_state(job_dir / "h3"))
     context = _admitted_context(proposed)
     job = entries.entry_job(entry, inputs, job_dir, hooks={})
@@ -288,7 +303,12 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
     shutil.rmtree(host_root)
     shutil.rmtree(producer_root)
     assert not any(root.exists() for root in (job_dir, host_root, producer_root))
-    stored_manifest = json.loads(cas[association["content_hash"]])
+    stored_bytes = cas[association["content_hash"]]
+    assert hashlib.sha256(stored_bytes).hexdigest() == envelope_digest
+    stored_manifest = json.loads(stored_bytes)
+    assert stored_manifest == managed
+    assert stored_bytes == json.dumps(stored_manifest, sort_keys=True, separators=(",", ":"),
+                                      ensure_ascii=False).encode("utf-8")
     primary_output = next(row for row in stored_manifest["outputs"] if row.get("ordinal") == 0)
     primary_association = {"output_port": "vibecomfy_run", "ordinal": 0, "role": "artifact",
                            "content_hash": f"sha256:{primary_output['sha256']}", "task_id": "task-1",
@@ -333,6 +353,23 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
     assert "/tmp/" not in str(view)
     assert "SENSITIVE_SENTINEL" not in str(reconstructed.to_dict())
 
+    # Output associations alone cannot count as a matching resolved-job view.
+    from copy import deepcopy
+    outputs_only = deepcopy(raw)
+    del outputs_only["task"]["result"]["payload"]
+    fallback = _reconstruct_generation_result(InvocationResult(
+        "vibecomfy.run", "executor", "command", True, kernel_task_id="task-1",
+        kernel_attempt_id="attempt-1", raw_result=outputs_only))
+    assert fallback.manifest is None
+
+    # A declared view with the stored envelope missing must refuse, not fall back.
+    missing = deepcopy(raw)
+    del missing["task"]["result"]["payload"]["manifest"]["managed_generation_result"]
+    with pytest.raises(Exception, match="evidence is unavailable"):
+        _reconstruct_generation_result(InvocationResult(
+            "vibecomfy.run", "executor", "command", True, kernel_task_id="task-1",
+            kernel_attempt_id="attempt-1", raw_result=missing))
+
 
 def test_h3_builds_the_same_request_from_the_kinds_plain_inputs(tmp_path):
     """A prompt with one media file is the request document h3 would be handed: no second path."""
@@ -373,9 +410,9 @@ def test_h3_builds_the_same_request_from_the_kinds_plain_inputs(tmp_path):
 def test_h3_rebuild_refuses_different_input_without_overwriting_custody(tmp_path, change):
     entry = entries.find_entry("h3")
     source = _video(tmp_path / "source.mp4", frames=57)
-    request = json.loads(REQUEST.read_text())
+    request = _native_request()
     asset_map = {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}
-    inputs = {"request": str(REQUEST), "asset_map": asset_map}
+    inputs = {"request": str(_write_request(tmp_path, request)), "asset_map": asset_map}
     job = tmp_path / "job"
     entries.build_entry(entry, inputs, job)
     state_path = job / "h3" / "build-state.json"

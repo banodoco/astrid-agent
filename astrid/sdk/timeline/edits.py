@@ -73,6 +73,7 @@ class _EditMixin:
             raise TimelineEditError("parent text requires a parent clip collection")
         row = {"id": clip_id, "clipType": "text-card", "track": track,
                "at": self.quantize(start), "hold": self.quantize(duration), "params": {"content": text}}
+        self._place_new_visual_track_on_top(track)
         self.track(track, kind="visual")
         command = getattr(self, "command", None)
         if callable(command):

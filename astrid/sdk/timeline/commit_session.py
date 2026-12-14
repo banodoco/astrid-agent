@@ -744,11 +744,8 @@ class Timeline(Checkout):
                         f"media ends {float(overrun) * 1000:.3f} ms after its shot")
 
         if shot is None and track is not None and kind != "audio":
-            tracks = self._parent_track_list() or []
-            top = next((str(row.get("id")) for row in tracks if row.get("kind") == "visual"), None)
-            if top is not None and not any(str(row.get("id")) == track for row in tracks):
-                # A new track is created at the bottom; media added to it would hide under the picture.
-                self.track(track, above=top)
+            # A new track is created at the bottom; media added to it would hide under the picture.
+            self._place_new_visual_track_on_top(track)
         self._capture_free_edits()
         if shot is None:
             commands = _placement_commands(self.bundle, pin, verified, on=on, duration=length,
@@ -765,6 +762,11 @@ class Timeline(Checkout):
                 self._append([{'schema_version': 1, 'op': 'track.create', 'version': '1',
                                'select': owner, 'args': {'row': {'id': lane, 'kind': 'audio' if kind == 'audio' else 'visual', 'label': lane}}}],
                              label="Create shot media track", capture=True)
+                if kind != 'audio':
+                    # track.create appends at the bottom; media added to it would hide under the shot's picture.
+                    self._place_new_shot_track_on_top(shot.shot_id, lane)
+                    # The reorder edits the bundle in memory; record it so the next step's selection check still matches.
+                    self._capture_free_edits()
             verified = {**copy.deepcopy(verified), "object_id": pin["object_id"],
                         "pin": {"media_id": pin["object_id"], "content_digest": pin["object_id"]}}
             media_inputs = [*self._verified_media]
