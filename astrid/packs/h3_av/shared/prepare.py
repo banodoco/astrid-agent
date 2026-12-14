@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from dataclasses import asdict
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Mapping, cast
+from typing import Any, Mapping
 
 from .errors import CompilationError, PreparationError
 from .generation import _BUILDER_SLOT_VALUES, DEFAULT_SIZE, LIMITS
@@ -581,7 +581,8 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                   measurements: Mapping[str, Any], source_conform: Any,
                   source_binding_asset: str | None = None,
                   original_bindings: Mapping[str, str] | None = None,
-                  provider_inputs: Any = None, admitted_snapshot: Any = None) -> dict[str, Any]:
+                  provider_inputs: Any = None, admitted_snapshot: Any = None, *,
+                  out_dir: str | Path | None = None, prepared_files=None) -> dict[str, Any]:
     """Freeze path-free job semantics separately from prepared file bindings."""
     from .compile import _reference_port_order
     from .generation import LIMITS, GenerationInputs, guide_crop
@@ -769,13 +770,16 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
         job["guides"] = timed_guides
     job = json.loads(json.dumps(json_times(job)))
     _admit_bridge_placement(job, bindings, assets)
-    from .contributions import snapshot_for_job, snapshot_from_job
-    if admitted_snapshot is None:
+    from .contributions import ArchivedBindings, snapshot_for_job, snapshot_from_job
+    if admitted_snapshot is None or isinstance(provider_inputs, ArchivedBindings):
         from .generation import native_runtime_requirements
         native_models = _native_model_pins(job)
         snapshot = snapshot_for_job(LIMITS, job, provider_inputs, native_models=native_models,
+            occurrence_bindings=bindings, prepared_assets=assets, out_dir=out_dir, prepared_files=prepared_files,
             native_host_lock_identity=_native_host_lock_identity(native_models),
             native_runtime=native_runtime_requirements(), native_workflow_sources=_native_workflow_sources(job))
+        if admitted_snapshot is not None and snapshot.digest != admitted_snapshot['digest']:
+            raise ValueError('typed input archive differs from the prepared source snapshot')
         job['contribution_snapshot'] = {'document': snapshot.as_dict(), 'digest': snapshot.digest}
     else:
         job['contribution_snapshot'] = admitted_snapshot
@@ -1093,7 +1097,7 @@ def schedule_from_job(preparation: Mapping[str, Any]) -> dict[str, Any]:
         for start, end in zip(boundaries, boundaries[1:]):
             if start >= count or end <= start:
                 continue
-            keep = any(a <= start and end <= b for a, b in cast(Any, kept)) and not any(a <= start and end <= b for a, b in cast(Any, partial))
+            keep = any(a <= start and end <= b for a, b in kept) and not any(a <= start and end <= b for a, b in partial)
             target = protected if keep else generated
             interval = [float(Fraction(start, clock)), float(Fraction(end, clock))]
             if target and target[-1][1] == interval[0]:
@@ -2224,10 +2228,11 @@ def prepare_request(
         try:
             manifest.update(_resolved_job(original_request, resolved_original, original_assets, measurements,
                                           source_conform, source_binding_asset, original_bindings, provider_inputs,
-                                          (frozen_source or {}).get("contribution_snapshot")))
+                                          (frozen_source or {}).get("contribution_snapshot"),
+                                          out_dir=out_dir, prepared_files=manifest["assets"]))
         except CompilationError as exc:
             manifest.update(status="blocked_until_compilation", runtime_submission="blocked_until_compilation")
-            cast(Any, exc).preparation = manifest
+            exc.preparation = manifest
             raise
         _prepare_still_bindings(manifest, out_dir)
         warnings.extend({"limit": "timeline_image_hold", "message": row["still"]["warning"]}

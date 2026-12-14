@@ -114,8 +114,8 @@
       "video_tail": "repeat_last_selected_frame"
     }
   },
-  "compilation_digest": "2cf81de85e2c11b30d6fd90a42b73a305882bb50cc45fb6d2ddb5d7864575484",
-  "contribution_snapshot_digest": "605efce2bdefdb0f2909e574987f95ec652b2f6d21c129993b57d72e9ecea0c9",
+  "compilation_digest": "52104eaf7ed2834b2c76430b7364068527c56d6f34b3eaa80b16f1490b0e7677",
+  "contribution_snapshot_digest": "7dfc89fbcc155153d8d70a03937227832c822a7f6e27a8eede7cb0408ce1554a",
   "effective_settings": {
     "audio_shift": 3.0,
     "cfg": 1.0,
