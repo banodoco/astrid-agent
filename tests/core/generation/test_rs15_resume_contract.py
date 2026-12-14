@@ -206,8 +206,11 @@ def _build(tmp_path, monkeypatch, *, ignore_models=True, entry_present=False, wi
     imports = []
 
     def import_entry(*args, **kwargs):
+        # Count only imports that selected a revision. Validation-only
+        # staging (section 4.1 step 6) aborts in its hook and selects nothing.
+        result = import_as_entry(*args, **kwargs)
         imports.append(args[1])
-        return import_as_entry(*args, **kwargs)
+        return result
 
     bindings = resume.ApplyBindings(
         producer=producer.public_plan, plan_digest=producer.plan_digest,
@@ -567,8 +570,15 @@ def _inject_publication_fault(case, monkeypatch, point):
 
     real_write = resume._write_member
     if point == "staged_bundle_validation":
-        monkeypatch.setattr(node_approvals, "require_approved_nodes",
-                            lambda *a, **k: (_ for _ in ()).throw(ValueError("unapproved")))
+        real_require = node_approvals.require_approved_nodes
+
+        def require(*args, **kwargs):
+            # Pass the pre-action validation; fail the publication-time one.
+            if len(case.models.calls) == 5:
+                raise ValueError("unapproved")
+            return real_require(*args, **kwargs)
+
+        monkeypatch.setattr(node_approvals, "require_approved_nodes", require)
     elif point == "staged_p56_approval_write":
         monkeypatch.setattr(node_approvals, "write_entry_approvals",
                             lambda *a, **k: (_ for _ in ()).throw(OSError("disk")))
@@ -766,3 +776,21 @@ def test_restart_barrier_is_recorded_even_without_an_observer(case):
     case.restart.update(process="process-after", classes=["FixtureNode"])
     _reset(case)
     assert case.resume()["status"] == "restart_required" and _calls(case) == [] and case.imports == []
+
+
+@NODE_CHECKOUT
+def test_unapproved_retained_ref_stops_before_admission_and_target_actions(tmp_path, monkeypatch):
+    from vibecomfy.entries import import_as_entry
+
+    case = _build(tmp_path, monkeypatch)
+    # The saved entry retains a node reference this plan never approved.
+    import_as_entry(case.source, "mine", add=["https://example.test/RetainedPack.git@" + "c" * 40])
+    selected = _selected(case)
+    before = sorted(path.name for path in (case.root / "entries" / "mine").iterdir())
+    with pytest.raises(RecordRefused) as exc:
+        case.start()
+    assert exc.value.code == "staged_bundle_unapproved"
+    assert _calls(case) == [] and _selected(case) == selected
+    assert sorted(path.name for path in (case.root / "entries" / "mine").iterdir()) == before
+    assert case.home.custody_view(None)["issuance_state"] == "never_issued"
+    assert not any((case.home_root / "operations").iterdir())

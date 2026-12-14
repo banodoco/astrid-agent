@@ -67,6 +67,10 @@ class WriterFailed(Exception):
     """An adapter's failed action. Native output is never transported."""
 
 
+class _StageChecked(Exception):
+    """Ends a validation-only import so the importer discards the stage."""
+
+
 @dataclass(frozen=True)
 class WriterOutcome:
     restart_required: bool = False
@@ -293,6 +297,9 @@ class OperationRunner:
         with self.bindings.target_lock(), self.home.serialized():
             # Slow checks happened before the locks: re-read everything now.
             self._check_live(header, publication=None, remaining=_order(header))
+            # Section 4.1 step 6: the actual unpublished bundle must match the
+            # approval before admission and before any target action.
+            self._validate_stage(header)
             envelope = self.home.issue(header)
             loaded = self.home.load(envelope["header"]["operation_id"])
             return self._run(loaded)
@@ -404,6 +411,8 @@ class OperationRunner:
                     verified[row["requirement_id"]] = evidence
             if resume:
                 current_digest = self._reconcile(header, verified)["current_digest"]
+                if any(progress.states[row["action_ref"]] != "done" for row in order):
+                    self._validate_stage(header)
             if witness is not None:
                 self._check_live(header, publication=None,
                                  remaining=[r for r in order if progress.states[r["action_ref"]] != "done"])
@@ -558,6 +567,56 @@ class OperationRunner:
                          effects=["restart_observed"], disposition="not_applicable")
 
     # publication ----------------------------------------------------------------
+    @staticmethod
+    def _staged_approvals(header: dict, staged: dict) -> list:
+        """The actual staged bundle's nodes must be exactly the approved ones."""
+        from . import entries
+        from .node_approvals import require_approved_nodes
+
+        plan = header["original_plan"]
+        basis = header["authority_basis"]
+        records = [*basis["p56_records"], *basis["reviewed_records"]]
+        expected = sorted((row["node"]["repo"], row["node"]["commit"])
+                          for row in plan["requirements"] if row["kind"] == "node")
+        nodes = entries.engine_table()["comfyui"].workflow_requirements(
+            [entries._load_entry_workflow(staged)])["extra"]["nodes"]
+        try:
+            approved = require_approved_nodes(nodes, records, placement_class=plan["target"]["placement_class"])
+        except ValueError:
+            raise RecordRefused("staged_bundle_unapproved") from None
+        if sorted((row["identity"]["repo"], row["identity"]["commit"]) for row in approved) != expected:
+            raise RecordRefused("staged_bundle_changed")
+        return approved
+
+    def _import(self, header: dict, hook: Callable[[dict, Path], None]) -> None:
+        from vibecomfy.custom_node_refs import resolve_added_node_refs
+
+        entry = header["expected_entry_binding"]
+        nodes = sorted((row["node"]["repo"], row["node"]["commit"])
+                       for row in header["original_plan"]["requirements"] if row["kind"] == "node")
+        # Exact approved full commits: never re-resolve a moving reference.
+        refs = resolve_added_node_refs([f"{repo}@{commit}" for repo, commit in nodes])
+        self.bindings.import_entry(header["source_capture"]["locator"], entry["entry_id"],
+                                   directory=Path(entry["entries_root"]),
+                                   replace=entry["selected"]["state"] == "present",
+                                   added_node_refs=refs, before_publish=hook)
+
+    def _validate_stage(self, header: dict) -> None:
+        """Build and check the actual unpublished bundle, then discard it."""
+        def hook(staged: dict, revision: Path) -> None:
+            self._staged_approvals(header, staged)
+            raise _StageChecked
+
+        try:
+            self._import(header, hook)
+        except _StageChecked:
+            return
+        except RecordRefused:
+            raise
+        except Exception:  # noqa: BLE001 - staging failure stops before any effect
+            raise RecordRefused("staging_failed") from None
+        raise RecordRefused("staging_failed")  # pragma: no cover - the hook always ends the import
+
     def _members(self, loaded: LoadedOperation) -> tuple[dict, dict, list]:
         header = loaded.header
         plan = header["original_plan"]
@@ -586,17 +645,13 @@ class OperationRunner:
 
     def _publish(self, loaded: LoadedOperation, *, current_digest: str | None) -> dict:
         """Stage every receipt member beside the actual bundle; select once."""
-        from vibecomfy.custom_node_refs import resolve_added_node_refs
-
-        from . import entries
-        from .node_approvals import require_approved_nodes, write_entry_approvals
+        from .node_approvals import write_entry_approvals
 
         header, operation = loaded.header, loaded.operation_id
         entry = header["expected_entry_binding"]
         root, entry_id = Path(entry["entries_root"]), entry["entry_id"]
-        lock, admission, records = self._members(loaded)
+        lock, admission, _records = self._members(loaded)
         plan = header["original_plan"]
-        placement = plan["target"]["placement_class"]
         requirements = {row["id"]: row for row in plan["requirements"]}
         for row in _order(header):
             # A receipt claims every postcondition; a later action (for example
@@ -604,19 +659,12 @@ class OperationRunner:
             evidence = _verify(row, requirements[row["requirement_id"]])
             if evidence is None or [evidence] != loaded.progress.evidence[row["action_ref"]]:
                 raise self._refuse("completed_effect_unverified", loaded, current_digest=current_digest)
-        approved_nodes = sorted((row["node"]["repo"], row["node"]["commit"])
-                                for row in plan["requirements"] if row["kind"] == "node")
-        refs = resolve_added_node_refs([f"{repo}@{commit}" for repo, commit in approved_nodes])
         prepared: dict[str, Any] = {}
 
         def hook(staged: dict, revision: Path) -> None:
             if entry_selection(root, entry_id) != entry["selected"]:
                 raise RecordRefused("preserve_concurrent_selection")
-            nodes = entries.engine_table()["comfyui"].workflow_requirements(
-                [entries._load_entry_workflow(staged)])["extra"]["nodes"]
-            approved = require_approved_nodes(nodes, records, placement_class=placement)
-            if sorted((row["identity"]["repo"], row["identity"]["commit"]) for row in approved) != approved_nodes:
-                raise RecordRefused("staged_bundle_changed")
+            approved = self._staged_approvals(header, staged)
             write_entry_approvals(revision, approved)
             members = {"code-approvals.json": None, LOCK_MEMBER: lock, ADMISSION_MEMBER: admission}
             for name, value in members.items():
@@ -648,9 +696,7 @@ class OperationRunner:
                                    f"selection-{binding_sha256([str(root), entry_id])[:32]}.lock")
         try:
             with selection_lock:
-                self.bindings.import_entry(header["source_capture"]["locator"], entry_id, directory=root,
-                                           replace=entry["selected"]["state"] == "present",
-                                           added_node_refs=refs, before_publish=hook)
+                self._import(header, hook)
         except RecordRefused as exc:
             raise self._refuse(exc.code, loaded, current_digest=current_digest) from None
         except Exception:  # noqa: BLE001 - an unconfirmed swap is reported, never rolled back
