@@ -83,7 +83,7 @@
       "video_tail": "repeat_last_selected_frame"
     }
   },
-  "compilation_digest": "a6103c77d283cd44aa883d84b14674a81bec335fdaf8a48401dfaa4cb7ca3581",
+  "compilation_digest": "1bc65cfaa1fcab259fd29ada9cde2989d567847041ad8352994b299a01376898",
   "contribution_snapshot_digest": "ba5de55cf7083ea0aad3224466043d8c46dcab8beac340f4b3f8eb1ee415e6ec",
   "effective_settings": {
     "audio_shift": 3.0,
@@ -138,11 +138,11 @@
           "lineage": {
             "filename": "clip.mkv",
             "kind": "source_bytes",
-            "sha256": "sha256:29cb7a9ff5d3217fbb124fd8fdf819c214423efa52ba4f16ed57e2853819580b"
+            "sha256": "sha256:3131d206e3bab30962b7566b688841d950cd129aa15d49c200f85e6101acbf68"
           },
-          "member": "assets/29cb7a9ff5d3217f-clip.mkv",
-          "sha256": "29cb7a9ff5d3217fbb124fd8fdf819c214423efa52ba4f16ed57e2853819580b",
-          "size": 2318005
+          "member": "assets/3131d206e3bab309-clip.mkv",
+          "sha256": "3131d206e3bab30962b7566b688841d950cd129aa15d49c200f85e6101acbf68",
+          "size": 2317998
         }
       ],
       "kind": "vibecomfy_managed_assets",
@@ -155,12 +155,12 @@
         "sampler": "res_multistep",
         "scheduler": "simple",
         "seed": 123456789,
-        "source_video": "29cb7a9ff5d3217f-clip.mkv",
+        "source_video": "3131d206e3bab309-clip.mkv",
         "steps": 8
       }
     },
     "path": "<D>/out/managed-assets.zip",
-    "sha256": "422fe6e373624ba280b4df8d24474b9de159be5628b12a1d19d67cc264d79dcf"
+    "sha256": "0b1d8e21381074be0af6415510a9039ab7e838580cf15c11acb1c7a267721e94"
   },
   "manifest_path": "<D>/out/compilation.json",
   "profile": "h3_av.native.v2",
@@ -646,7 +646,7 @@
     "sampler": "res_multistep",
     "scheduler": "simple",
     "seed": 123456789,
-    "source_video": "29cb7a9ff5d3217f-clip.mkv",
+    "source_video": "3131d206e3bab309-clip.mkv",
     "steps": 8
   }
 }
