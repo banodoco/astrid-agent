@@ -25,6 +25,7 @@ import httpx
 import pytest
 
 from astrid.core.generation import node_approvals
+from astrid.core.generation.requirements_admission import BETA_NOTICE
 from astrid.core.generation.requirements_apply import (
     BETA_REPORT_URL,
     ActionFailed,
@@ -602,8 +603,11 @@ def test_beta_platform_apply_runs_with_notice(tmp_path, monkeypatch, system):
     assert world.files() == ["models/checkpoints/model-1.safetensors"]
     envelope = apply_envelope(result)
     assert envelope["platform"]["beta"] is True
-    assert envelope["platform"]["approval_protection"] == "not_proven_on_this_platform"
-    assert BETA_REPORT_URL in envelope["notice"] and "not yet proven" in envelope["notice"]
+    # WS-3d: pinned on the one label (RS1.5 boundary_status), which replaced
+    # approval_protection == "not_proven_on_this_platform" and "not yet proven".
+    assert envelope["platform"]["protected_boundary"] == "not_proven"
+    assert BETA_REPORT_URL in envelope["notice"] and "not proven" in envelope["notice"]
+    assert envelope["notice"] == BETA_NOTICE
 
 
 def test_this_runner_applies_and_is_labelled_for_its_platform(tmp_path, monkeypatch):
@@ -612,7 +616,7 @@ def test_this_runner_applies_and_is_labelled_for_its_platform(tmp_path, monkeypa
     result = run(world, capture(world))
     assert result.status == "ready" and result.platform == apply_platform()
     linux = sys.platform.startswith("linux")
-    assert result.platform.beta is (not linux)
+    assert result.platform["beta"] is (not linux)
     assert (apply_envelope(result)["notice"] is None) is linux
 
 
@@ -654,16 +658,25 @@ def test_apply_entry_shows_the_notice_and_refuses_until_rs15_custody(world, syst
         assert err.getvalue() == "" and envelope["notice"] is None
     else:
         assert BETA_REPORT_URL in err.getvalue() and envelope["notice"] in err.getvalue()
-    # Bound to the RS1.5 seams (fakes here), the same entry applies the plan.
+    # Bound to the one coordinator (WS-3d: RS1.5's OperationRunner over the
+    # enrolled custody home; fake transfer writers here), the same entry
+    # applies the plan. Replaces the retired WS-3 build tuple and its "ready".
+    from astrid.core.generation.requirements_apply_io import _production_build
+    from astrid.core.generation.requirements_enrollment import enroll
+    from tests.core.generation.test_rs15_resume_contract import _build
+
     out, err = textio.StringIO(), textio.StringIO()
-    model_world = World(world.root.parent / "second", models=("model:1",), tail=(), with_node=False)
-    second = capture(model_world)
-    args = SimpleNamespace(apply=second.digest, consent=[])
-    code = apply_main(args, build=lambda a: (second, io_for(model_world), digest),
+    case = _build(world.root.parent / "second", monkeypatch, with_node=False)
+    enroll(case.context)
+    monkeypatch.setattr(requirements, "apply_snapshot", lambda args: (
+        case.source, copy.deepcopy(case.plan), True, case.producer.plan_digest))
+    args = SimpleNamespace(apply=case.plan["digest"], consent=[], entry="mine")
+    code = apply_main(args, build=lambda a: _production_build(a, live=lambda: case.context,
+                                                                bindings=case.bindings),
                       output=out, errors=err, platform=system)
     envelope = json.loads(out.getvalue())
-    assert (code, envelope["status"], envelope["published"]) == (0, "ready", True)
-    assert envelope["plan"] == second.plan and envelope["approved_digest"] == second.digest
+    assert (code, envelope["status"], envelope["published"]) == (0, "complete", True)
+    assert envelope["plan"] == case.plan and envelope["approved_digest"] == case.plan["digest"]
     assert (BETA_REPORT_URL in err.getvalue()) is (system != "linux")
 
 

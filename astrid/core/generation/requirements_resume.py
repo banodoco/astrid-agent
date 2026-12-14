@@ -56,11 +56,18 @@ _BYTE_GAPS = frozenset({"target_capacity_unknown", "required_disk_unknown", "ins
 
 
 class ApplyRefused(RecordRefused):
-    """A fixed refusal carrying the truthful outcome, including prior effects."""
+    """The one apply refusal: a fixed code and the truthful outcome so far.
 
-    def __init__(self, code: str, outcome: dict | None = None):
+    ``outcome`` is this runner's transport record, including prior effects.
+    ``requirements_apply.ApplyRefused`` is this same class (WS-3d): its
+    ``journal`` and boundary-B ``platform`` label ride on the same instance.
+    """
+
+    def __init__(self, code: str, outcome: dict | None = None, *, journal: Any = None):
         super().__init__(code)
         self.outcome = outcome
+        self.journal = journal
+        self.platform: dict | None = None
 
 
 class WriterFailed(Exception):

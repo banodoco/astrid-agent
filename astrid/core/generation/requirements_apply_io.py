@@ -1,34 +1,46 @@
-"""WS-3: bind exact-plan apply to the writers and P56 admission Agent has.
+"""WS-3 apply as a thin layer over RS1.5's ``OperationRunner`` (WS-3d).
 
-``requirements_apply.apply_requirements`` owns ordering, the journal shape,
-rechecks and refusals. This module implements its ``ApplyIO`` protocol from
-code that already exists, without a second policy loop:
+There is one coordinator: ``requirements_resume.OperationRunner`` drives
+``generate requirements FILE --entry NAME --apply DIGEST``. This module only
+binds it (Lead ruling #2449 7685482696):
 
-- a ``download_model`` action uses the writer under
-  ``asset_gaps.apply_attached_model_download`` (``_fetch_into_folder``: staged
-  in the destination folder, size and SHA-256 verified, published without
-  replacing any file, interrupted bytes kept as a private resume part), and is
-  verified by reading the published bytes (``_verify_confirmed_present``);
-- a ``restore_node`` action uses the installer under
+- custody is the RS1.5 ``OperationHome`` the owner enrolled explicitly with
+  ``astrid generate requirements-enroll`` (``requirements_enrollment``),
+  opened for the realm and actor of a verified Runtime handshake. Without an
+  enrollment apply refuses ``custody_unavailable`` and writes nothing;
+- ``ApplyBindings`` maps onto the existing WS-3 seams: the producer and digest
+  are ``requirements.select_public_producer`` (the same reviewed producer the
+  preview and ``apply_snapshot`` use), the target observer is
+  ``requirements.selected_target(placement)``, the entry publisher is
+  VibeComfy ``import_as_entry`` and the target lock is the selected managed
+  target's install lock;
+- RS1.5's ``ActionWriter`` contract is met by thin adapters over
+  ``ExactActionWriters``: a ``download_model`` action uses the writer under
+  ``asset_gaps.apply_attached_model_download`` (``_fetch_into_folder``:
+  staged in the destination folder, size and SHA-256 verified, published
+  without replacing any file, interrupted bytes kept as a private resume
+  part); a ``restore_node`` action uses the installer under
   ``asset_alignment._align_selected`` (``_install_pack``: VibeComfy
   ``restore_pack`` in the selected target's own interpreter; ``install.py``
-  never runs), only on Astrid's managed target, and is verified with
-  ``_pack_state``. A newly installed node pack stops at ``restart_needed``;
-- node code admission is P56 ``authorize_nodes(..., persist=False)``: an exact
-  displayed ``code=``, the selected saved entry's sidecar or a shipped review.
-  ``user_env`` never authorizes code. A reusable-grant route stays fail-closed
-  until the P35/TR-1 grant seam exists.
+  never runs), only on Astrid's managed target, and always requires a
+  restart. The node writer's approval records come from the admission
+  record's requirement row, because RS1.5's pre-write check returns nothing;
+- there is no production restart observer, so a node install stays at
+  ``restart_required`` (the barrier is recorded and cannot clear);
+- every initial apply gets a fresh ``request_id``; a retry after a failure,
+  restart or crash is ``--resume`` by digest and is never a new start.
 
-The RS1.5 seams listed in ``RS15_SEAMS`` are injected: operation custody (the
-admission record and journal), the effect projection that explains a fresh
-plan after verified effects, the entry publisher that writes the action
-record and lock into the selected entry, and the same-target restart witness.
-RS1.5 is implemented in parallel; this module supplies no production
-implementation for them and refuses rather than inventing one.
+Before custody, an initial apply recomputes the public plan exactly as the
+preview does and refuses a stale digest (``plan_changed``) or code outside the
+catalog and baked pins without ``--consent code=CODE`` (``not_authorized``),
+read-only. A reusable-grant route stays fail-closed until the P35/TR-1 grant
+seam exists. Boundary B is the one RS1.5 label (``boundary_status``): Linux is
+qualified by hosted CI; macOS and Windows run the same apply as a beta with
+the #4680 notice. Nothing here claims protection from same-user code.
 
-Paths go through ``pathlib`` only; nothing here depends on POSIX permissions,
-symlink creation or a platform-specific lock. Boundary B labelling is applied
-by ``apply_requirements`` on every platform; nothing here switches apply off.
+``ComposedApplyIO`` and ``P56Authority.authorize`` remain the WS-3 reference
+binding of ``requirements_apply.ApplyIO`` that its fake-qualified proofs use;
+no command reaches them.
 """
 
 from __future__ import annotations
@@ -37,12 +49,14 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from .requirements_apply import (
     _SHA,
@@ -59,9 +73,15 @@ from .requirements_apply import (
     StagedEntry,
     _json,
     _load,
-    apply_envelope,
     apply_platform,
-    apply_requirements,
+)
+from .requirements_record import RecordRefused
+from .requirements_resume import (
+    OUTCOME_SCHEMA,
+    ApplyBindings,
+    OperationRunner,
+    WriterFailed,
+    WriterOutcome,
 )
 
 # Disclosed producer gaps that do not block apply on their own: node code
@@ -69,23 +89,67 @@ from .requirements_apply import (
 # resolution is the accepted D12 disclosure. Every other gap blocks.
 NONBLOCKING_GAPS = frozenset({"node_code_unapproved", "package_observation_unknown",
                               "package_resolution_unknown", "dependency_tree_incomplete"})
+_ENTRY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+_INTENTS = ("initial", "resume", "inspect")
 
 RS15_SEAMS = (
     {"seam": "OperationCustody", "contract": "RS1.5 65b5deba §3, §3.3, §11.2-§11.6",
-     "used_for": "ApplyIO.load_journal and ApplyIO.checkpoint: immutable admission A0 and the "
-                 "append-only journal J in the issuer's trusted home"},
+     "used_for": "the immutable admission and append-only journal in the issuer's trusted home",
+     "bound_to": "requirements_custody.OperationHome, enrolled by requirements_enrollment and "
+                 "opened for the verified Runtime realm and actor"},
     {"seam": "EffectProjection", "contract": "RS1.5 65b5deba §3.3, §4.2 transition table",
-     "used_for": "ApplyIO.reconcile: explain every difference between P0 and a fresh Pt from "
-                 "independently verified receipts"},
+     "used_for": "explain every difference between P0 and a fresh Pt from independently verified "
+                 "effects", "bound_to": "requirements_resume.reconcile, inside OperationRunner"},
     {"seam": "EntryPublisher", "contract": "RS1.5 65b5deba §7, §11.7-§11.8; F5",
-     "used_for": "ApplyIO.stage, finalize_stage, verify_stage, publish and verify_publication: "
-                 "the action record, P56 sidecar and lock staged with the bundle and selected once"},
+     "used_for": "the action record, P56 sidecar and lock staged with the bundle and selected once",
+     "bound_to": "OperationRunner._publish over VibeComfy import_as_entry"},
     {"seam": "RestartWitness", "contract": "RS1.5 65b5deba §5 restart gate, §9 F4 row",
-     "used_for": "the prior live instance in a restart boundary and ApplyIO.restart_ready"},
+     "used_for": "the prior live process in a restart barrier and its replacement",
+     "bound_to": "ApplyBindings.restart_observer; no production witness exists, so a node "
+                 "install stays restart_required"},
     {"seam": "PlanObserver", "contract": "RS1.5 65b5deba §2, §4.1 step 1, §4.2 step 4",
-     "used_for": "ApplyIO.observe: the same public producer and options as the WS-9 preview, "
-                 "the selected entry and the required grant bindings"},
+     "used_for": "the same public producer and options as the WS-9 preview and the selected target",
+     "bound_to": "ApplyBindings.producer/plan_digest/observe_target: requirements."
+                 "select_public_producer and requirements.selected_target"},
 )
+
+# Fixed next steps for the command transport. None names a refusal's input
+# values; every refusal says nothing further was written.
+_STEPS = {
+    "complete": ("The approved plan is applied, verified and recorded in the entry. Publication "
+                 "is not readiness: check readiness separately."),
+    "inspected": "This is a read-only view of the recorded operation; nothing ran.",
+    "replayed": "This request was already admitted; nothing ran again. Use --resume or --inspect.",
+    "partial": ("Run the same command with --resume to retry only the remaining actions. A failed "
+                "node install is never retried automatically."),
+    "restart_required": ("Restart the selected ComfyUI yourself, then run the same command with "
+                         "--resume. Astrid never restarts it."),
+    "manual_recovery": ("This action's effects are unknown; recover them by hand. Astrid will not "
+                        "clear an incomplete state, replace a file or reinstall."),
+    "published_unacknowledged": ("The entry was published but the publication is not yet "
+                                 "acknowledged; run the same command with --resume --recover."),
+}
+_REFUSAL_STEPS = {
+    "confirmation_required": "Use --apply with the exact 64-character plan digest. Nothing was read or written.",
+    "invalid_intent": "Use --recover only with --resume. Nothing was read or written.",
+    "entry_required": ("Name the destination entry with --entry NAME (letters, digits, '.', '_' and "
+                       "'-'); apply imports FILE into that entry. The ENTRY-only form is not "
+                       "supported. Nothing was written."),
+    "fresh_reset_forbidden": ("An operation for this approved digest already exists. Continue it with "
+                              "--resume or look at it with --inspect; a retry is never a new start. "
+                              "Nothing was written."),
+    "completed_operation_not_new": ("This approved digest was already applied. Preview again; a new "
+                                    "plan has a new digest. Nothing was written."),
+    "missing_resume_never_fresh": ("No recorded operation matches this digest in the enrolled custody "
+                                   "home, so there is nothing to resume or inspect. Operations from a "
+                                   "custody home replaced by re-enrollment are not carried forward. "
+                                   "Nothing was written."),
+    "plan_changed": ("The plan changed since this digest was approved. Preview again and approve its "
+                     "current digest. If an earlier apply of this digest stopped part way, continue it "
+                     "with --resume instead; a retry is never a new start. Nothing was written."),
+    "not_applicable": ("The selected target cannot take this plan with the writers Astrid has (for "
+                       "example a node pack on a ComfyUI you manage yourself). Nothing was written."),
+}
 
 
 class OperationCustody(Protocol):
@@ -119,7 +183,8 @@ class UnprovenRestartWitness:
 
     Without one a restart can never be observed, so a node install stays at
     ``restart_needed``; elapsed time, an open port or an unchanged schema
-    response are not evidence.
+    response are not evidence. ``observe`` has the shape of RS1.5's
+    ``ApplyBindings.restart_observer`` and likewise observes nothing.
     """
 
     def instance(self, target: dict) -> dict | None:
@@ -127,6 +192,10 @@ class UnprovenRestartWitness:
 
     def ready(self, boundary: dict) -> bool:
         return False
+
+    def observe(self) -> dict | None:
+        """RS1.5 shape ``{process, target_binding_sha256, classes}``; ``None``: unknown."""
+        return None
 
 
 def _sha256_text(value: str) -> str:
@@ -195,13 +264,16 @@ class ExactActionWriters:
                 and target.get("custom_nodes_root") == str(managed.custom_nodes_root))
 
     def target_lock(self, snapshot: ApprovedSnapshot) -> AbstractContextManager:
+        return self.lock_for(snapshot.plan["target"])
+
+    def lock_for(self, target: dict) -> AbstractContextManager:
         """The selected managed target's existing install lock.
 
         The attached fetch-models route has no Astrid target lock today; the
         same no-lock behaviour is kept for a model-only plan on a person's
         ComfyUI, where no node writer is offered.
         """
-        if _managed(snapshot.plan["target"]) and self.managed_target is not None:
+        if _managed(target) and self.managed_target is not None:
             return self.managed_target.install_lock(deadline=time.monotonic() + self.deadline_seconds)
         return contextlib.nullcontext()
 
@@ -230,6 +302,11 @@ class ExactActionWriters:
         return {"folder": str(path.parent), "file": path.name, "url": url, "sha256": sha, "bytes": size}
 
     def _download(self, snapshot: ApprovedSnapshot, action: Action, before_write) -> ActionResult:
+        observed = self.fetch_model(snapshot.plan["target"], action.requirement, before_write)
+        return ActionResult(_json(self._receipt(action, observed["sha256"], observed["bytes"])))
+
+    def fetch_model(self, target: dict, requirement: dict, before_write) -> dict:
+        """Fetch one approved model through the fetch-models writer; never replace a file."""
         from .asset_gaps import (
             DOWNLOAD_MARGIN_BYTES,
             _fetch_into_folder,
@@ -238,15 +315,15 @@ class ExactActionWriters:
             download_peak_bytes,
         )
 
-        item = self._model_item(snapshot.plan, action.requirement)
+        item = self._model_item({"target": target}, requirement)
         folder, final = Path(item["folder"]), Path(item["folder"]) / item["file"]
-        root = Path(snapshot.plan["target"]["models_root"])
+        root = Path(target["models_root"])
         before_write()
         try:
             if os.path.lexists(final):
                 raise ActionFailed  # never replaced; the person's file stays as it is
             if not folder.is_dir():
-                if not _managed(snapshot.plan["target"]):
+                if not _managed(target):
                     raise ActionFailed  # a person's model folder is never created for them
                 folder.mkdir(parents=True, exist_ok=True)
             if not _within(folder.resolve(strict=True), root.resolve(strict=True)):
@@ -260,12 +337,11 @@ class ExactActionWriters:
                 raise ActionFailed
             item["hard_links"] = _hard_links_supported(folder)
             _fetch_into_folder(item, self.http_client)
-            observed = _verify_confirmed_present(item)
+            return _verify_confirmed_present(item)
         except ApplyRefused:
             raise
         except Exception:  # noqa: BLE001 - the coordinator records a fixed failure code
             raise ActionFailed from None
-        return ActionResult(_json(self._receipt(action, observed["sha256"], observed["bytes"])))
 
     @staticmethod
     def _receipt(action: Action, sha256: str, size: int) -> dict:
@@ -276,10 +352,9 @@ class ExactActionWriters:
 
     # -- node packs ------------------------------------------------------------
 
-    def _pack(self, action: Action, records: list) -> dict:
+    def _pack(self, requirement: dict, records: list) -> dict:
         from .node_approvals import approval_record, reviewed_approvals
 
-        requirement = action.requirement
         node = requirement["node"]
         destination = Path(requirement["destination"])
         pack = {"name": destination.name, "repository": node["repo"], "revision": node["commit"],
@@ -296,19 +371,38 @@ class ExactActionWriters:
         return {**pack, "code_approvals": approved}
 
     def _restore(self, snapshot: ApprovedSnapshot, action: Action, before_write) -> ActionResult:
+        target = snapshot.plan["target"]
+        prior, pack = self.install_node(target, action.requirement, before_write)
+        receipt = {"action": _load(action.reference_json), "kind": "restore_node",
+                   "destination": str(Path(action.requirement["destination"])),
+                   "requirement_sha256": _sha256_text(action.requirement_json),
+                   "repo": pack["repository"], "commit": pack["revision"],
+                   "recipe_sha256": action.requirement.get("recipe_sha256"), "state": "verified"}
+        boundary = {"target": target, "prior_instance": prior, "action": _load(action.reference_json)}
+        return ActionResult(_json(receipt), _json(boundary))
+
+    def install_node(self, target: dict, requirement: dict, before_write, *,
+                     records: list | None = None) -> tuple[dict | None, dict]:
+        """Install one approved pack on the managed target; never replace a checkout.
+
+        ``records`` are the admitted P56 records. When omitted (the WS-3
+        reference coordinator), they come from ``before_write()``'s current
+        authority instead.
+        """
         from . import asset_alignment
 
-        target = snapshot.plan["target"]
         managed = self.managed_target
         if not _managed(target) or managed is None or not self._managed_binding_matches(target):
             raise ApplyRefused("node_writer_unavailable")
-        destination = Path(action.requirement["destination"])
+        destination = Path(requirement["destination"])
         if destination != Path(managed.custom_nodes_root) / destination.name:
             raise ApplyRefused("target_changed")
         state = self.pack_state or asset_alignment._pack_state
         prior = self.restart_witness.instance(target)
         authority = before_write()
-        pack = self._pack(action, _load(authority.records_json))
+        if records is None:
+            records = _load(authority.records_json)
+        pack = self._pack(requirement, records)
         try:
             if destination.exists() and state(managed, pack) != "verified":
                 raise ActionFailed  # D1: an existing different checkout is never replaced
@@ -323,15 +417,9 @@ class ExactActionWriters:
             raise
         except Exception:  # noqa: BLE001 - uncertain pip effects stay a recorded failure
             raise ActionFailed from None
-        receipt = {"action": _load(action.reference_json), "kind": "restore_node",
-                   "destination": str(destination),
-                   "requirement_sha256": _sha256_text(action.requirement_json),
-                   "repo": pack["repository"], "commit": pack["revision"],
-                   "recipe_sha256": action.requirement.get("recipe_sha256"), "state": "verified"}
-        boundary = {"target": target, "prior_instance": prior, "action": _load(action.reference_json)}
-        return ActionResult(_json(receipt), _json(boundary))
+        return prior, pack
 
-    # -- ApplyIO action methods -------------------------------------------------
+    # -- ApplyIO action methods (the WS-3 reference coordinator) ----------------
 
     def execute(self, snapshot: ApprovedSnapshot, action: Action, *, before_write) -> ActionResult:
         kind = action.requirement["action"]["kind"]
@@ -396,8 +484,113 @@ class ExactActionWriters:
         return self.restart_witness.ready(boundary) is True
 
 
+# -- RS1.5 ActionWriter adapters --------------------------------------------------
+
+class _RunnerWriter:
+    """Shared shape: RS1.5 hands the frozen descriptor and the admitted row."""
+
+    kind = ""
+    writer_ref = ""
+
+    def __init__(self, writers: ExactActionWriters, observe_target: Callable[[], dict]):
+        self.writers = writers
+        self.observe_target = observe_target
+
+    def _check(self, action: dict, requirement: dict) -> None:
+        if action.get("kind") != self.kind or requirement.get("action") != action:
+            raise ApplyRefused("unsupported_action")
+
+
+class ModelFetchWriter(_RunnerWriter):
+    """RS1.5 ``ActionWriter`` for ``download_model`` over the fetch-models writer.
+
+    The runner's guard (its live-binding recheck) runs immediately before the
+    transfer; RS1.5 then verifies the published bytes independently.
+    """
+
+    kind = "download_model"
+    writer_ref = "astrid.fetch-models"
+
+    def execute(self, action: dict, requirement: dict, *, before_write) -> WriterOutcome:
+        self._check(action, requirement)
+        try:
+            self.writers.fetch_model(self.observe_target(), requirement, before_write)
+        except ActionFailed:
+            raise WriterFailed() from None
+        return WriterOutcome()
+
+
+class NodeRestoreWriter(_RunnerWriter):
+    """RS1.5 ``ActionWriter`` for ``restore_node`` over the managed installer.
+
+    RS1.5's pre-write check returns nothing, so the exact P56 record comes
+    from the admission record: the admitted requirement row's approval, which
+    the issuer matched against current exact consent or a shipped review. A
+    new node always needs a restart before anything after it runs.
+    """
+
+    kind = "restore_node"
+    writer_ref = "astrid.restore-node"
+
+    def execute(self, action: dict, requirement: dict, *, before_write) -> WriterOutcome:
+        self._check(action, requirement)
+        record = (requirement.get("approval") or {}).get("record")
+        try:
+            self.writers.install_node(self.observe_target(), requirement, before_write,
+                                      records=[record] if isinstance(record, dict) else [])
+        except ActionFailed:
+            raise WriterFailed() from None
+        return WriterOutcome(restart_required=True, required_classes=())
+
+
+def action_writers(writers: ExactActionWriters, observe_target: Callable[[], dict]) -> dict:
+    return {"download_model": ModelFetchWriter(writers, observe_target),
+            "restore_node": NodeRestoreWriter(writers, observe_target)}
+
+
+def restart_observer(witness: Any) -> Callable[[], dict | None] | None:
+    """RS1.5 ``restart_observer`` from a witness with that shape, else none."""
+    observe = getattr(witness, "observe", None)
+    return observe if callable(observe) else None
+
+
+def _managed_target(target: dict):
+    """The selected managed target for the node writer, read-only, or ``None``."""
+    if not _managed(target):
+        return None
+    from . import asset_alignment
+
+    try:
+        return asset_alignment.selected_target()
+    except Exception:  # noqa: BLE001 - an unavailable writer is a named pre-admission refusal
+        return None
+
+
+def production_bindings(args, *, writers: ExactActionWriters | None = None) -> tuple[ApplyBindings,
+                                                                                    ExactActionWriters]:
+    """``ApplyBindings`` from the seams Agent has; every read is read-only."""
+    from vibecomfy.entries import import_as_entry
+
+    from . import requirements
+
+    public_plan, plan_digest, _ = requirements.select_public_producer()
+    placement = getattr(args, "placement", "auto")
+
+    def observe_target() -> dict:
+        return requirements.selected_target(placement)
+
+    if writers is None:
+        writers = ExactActionWriters(managed_target=_managed_target(observe_target()))
+    bindings = ApplyBindings(
+        producer=public_plan, plan_digest=plan_digest, observe_target=observe_target,
+        writers=action_writers(writers, observe_target), import_entry=import_as_entry,
+        target_lock=lambda: writers.lock_for(observe_target()),
+        restart_observer=restart_observer(writers.restart_witness))
+    return bindings, writers
+
+
 class P56Authority:
-    """Current P56 admission for one snapshot; it never persists approval."""
+    """Current P56 admission for one plan; it never persists approval."""
 
     def __init__(self, *, entry: dict | None = None, retry_argv=("astrid", "generate", "requirements")):
         self.entry = entry
@@ -405,10 +598,12 @@ class P56Authority:
 
     def authorize(self, snapshot: ApprovedSnapshot, observation: Observation,
                   consent: tuple[str, ...]) -> Authority:
+        return self.authorize_plan(snapshot.plan, consent, grant=snapshot.binding["grant"])
+
+    def authorize_plan(self, plan: dict, consent: tuple[str, ...], *, grant: dict | None = None) -> Authority:
         from .node_approvals import authorize_nodes
         from .preflight import GenerationReadinessError
 
-        plan, grant = snapshot.plan, snapshot.binding["grant"]
         denied = Authority(_json([]), _json(grant), False)
         if grant is not None:
             return denied  # reusable trust (P35/TR-1) is not available: fail closed
@@ -425,7 +620,11 @@ class P56Authority:
 
 
 class ComposedApplyIO:
-    """``ApplyIO`` from the composed writers, P56 admission and RS1.5 seams."""
+    """WS-3 reference implementation of ``requirements_apply.ApplyIO``.
+
+    Its fake-qualified proofs keep using it. No command reaches it: the apply
+    command is bound to ``OperationRunner`` by ``production_bindings``.
+    """
 
     def __init__(self, *, observer: Callable[[ApprovedSnapshot], Observation], authority: P56Authority,
                  writers: ExactActionWriters, custody: OperationCustody, projection: EffectProjection,
@@ -491,86 +690,189 @@ class ComposedApplyIO:
         return self.publisher.verify_publication(snapshot, publication)
 
 
-def rs15_custody() -> OperationCustody:
-    """The RS1.5 issuer/receiver binding point; unbound until RS1.5 merges.
+def rs15_custody(context=None, *, environ=None):
+    """The RS1.5 custody apply binds: the owner-enrolled ``OperationHome``.
 
-    Until then there is no trusted operation home, so apply refuses before any
-    read of progress or any write, on every platform alike (never a platform
-    switch-off). A JSON file or app-state key is not a substitute.
+    Until the owner runs ``astrid generate requirements-enroll`` there is no
+    trusted operation home, so this refuses ``custody_unavailable`` before
+    any Runtime contact, read of progress or write, on every platform alike
+    (never a platform switch-off). A JSON file or app-state key is not a
+    substitute, and apply never enrolls on its own.
     """
-    raise ApplyRefused("custody_unavailable")
+    from .requirements_enrollment import live_context, load_binding, open_home
+
+    if load_binding(environ) is None:
+        raise ApplyRefused("custody_unavailable")
+    return open_home(context if context is not None else live_context(), environ=environ)
 
 
 def describe_seams() -> str:
     return json.dumps(RS15_SEAMS, indent=2, sort_keys=True)
 
 
-def _production_build(args):
-    """Read-only admission for one CLI invocation, then the RS1.5 binding.
+# -- the apply command --------------------------------------------------------------
 
-    In order, with no write: recompute the public plan exactly as the preview
-    does (same producer, options and consent retry) and require the requested
-    digest; refuse a bare or stale code; admit node code through P56 (code
-    outside the catalog or baked pins needs ``--consent code=CODE``). Only
-    then bind RS1.5 custody, which refuses ``custody_unavailable`` until RS1.5
-    merges. Plan applicability, pins and target checks run under custody in
-    ``apply_requirements``.
+def _intent(args) -> str:
+    resume, inspect = bool(getattr(args, "resume", False)), bool(getattr(args, "inspect", False))
+    if resume and inspect:
+        raise ApplyRefused("invalid_intent")
+    if getattr(args, "recover", False) and not resume:
+        raise ApplyRefused("invalid_intent")
+    return "resume" if resume else "inspect" if inspect else "initial"
+
+
+@dataclass
+class BoundApply:
+    """One apply invocation bound to the one coordinator, ready to run."""
+
+    runner: OperationRunner
+    intent: str
+    requested_digest: str
+    plan: dict | None = None
+    consent: tuple[str, ...] = ()
+    source: str | None = None
+    entry_id: str | None = None
+    request_id: str | None = None
+    issuer: Any = None
+    recover: bool = False
+
+    def run(self) -> dict:
+        if self.intent == "initial":
+            return self.runner.start(self.plan, requested_digest=self.requested_digest,
+                                     consent=list(self.consent), source=self.source,
+                                     entry_id=self.entry_id, request_id=self.request_id,
+                                     issuer=self.issuer)
+        if self.intent == "resume":
+            return self.runner.resume(requested_digest=self.requested_digest, recover=self.recover)
+        if self.intent == "inspect":
+            return self.runner.inspect(requested_digest=self.requested_digest)
+        raise ApplyRefused("invalid_intent")
+
+
+def _production_build(args, *, live: Callable[[], Any] | None = None, environ=None, bindings=None,
+                      writers: ExactActionWriters | None = None) -> BoundApply:
+    """Read-only admission for one invocation, then the RS1.5 binding.
+
+    Initial intent, in order and with no write: recompute the public plan
+    exactly as the preview does and require the requested digest; refuse a
+    bare or stale code; admit node code through P56 (code outside the catalog
+    or baked pins needs ``--consent code=CODE``). Every intent then requires
+    the owner's enrollment (``custody_unavailable`` without one, before any
+    Runtime contact), a destination entry for a new apply, the verified
+    Runtime context and the enrolled home, and refuses a plan the available
+    writers cannot apply. ``live`` (the verified-context provider),
+    ``environ``, ``bindings`` and ``writers`` are test seams; production reads
+    the live handshake and binds the real seams.
     """
     from . import requirements
+    from .requirements_admission import current_issuer
+    from .requirements_enrollment import live_context, load_binding, open_home
 
-    source, value, valid, plan_digest = requirements.apply_snapshot(args)
-    if value["digest"] != args.apply:
-        raise ApplyRefused("plan_changed")
-    snapshot = ApprovedSnapshot.capture(
-        value, source=str(source), plan_digest=plan_digest, grant=None,
-        # Which saved entry receives the action record is the RS1.5
-        # publisher's binding; a FILE apply names none yet.
-        selected_entry={"entry": None, "binding": "rs1.5_publisher"})
+    intent = _intent(args)
+    requested = args.apply
+    plan, source, consent = None, None, tuple(getattr(args, "consent", ()) or ())
     try:
-        if not valid:
-            raise ApplyRefused("needs_code_consent")
-        consent = tuple(getattr(args, "consent", ()) or ())
-        authority = P56Authority(retry_argv=("astrid", "generate", "requirements", str(source)))
-        if authority.authorize(snapshot, None, consent).allowed is not True:
-            raise ApplyRefused("not_authorized")
-        rs15_custody()
-        raise ApplyRefused("custody_unavailable")  # pragma: no cover - rs15_custody raises
+        if intent == "initial":
+            source, plan, valid, _digest = requirements.apply_snapshot(args)
+            if plan["digest"] != requested:
+                plan = None  # a stale digest transports no plan
+                raise ApplyRefused("plan_changed")
+            if not valid:
+                raise ApplyRefused("needs_code_consent")
+            authority = P56Authority(retry_argv=("astrid", "generate", "requirements", str(source)))
+            if authority.authorize_plan(plan, consent).allowed is not True:
+                raise ApplyRefused("not_authorized")
+        if load_binding(environ) is None:
+            raise ApplyRefused("custody_unavailable")
+        entry_id = getattr(args, "entry", None)
+        if intent == "initial" and (not isinstance(entry_id, str) or not _ENTRY_ID.fullmatch(entry_id)):
+            raise ApplyRefused("entry_required")
+        issuer = current_issuer()
+        home = open_home((live or live_context)(), issuer=issuer, environ=environ)
+        if bindings is None:
+            bindings, writers = production_bindings(args, writers=writers)
+        runner = OperationRunner(home, bindings)
+        approved = plan
+        if intent != "initial":
+            approved = runner.inspect(requested_digest=requested)["approved_plan"]
+        if writers is not None and approved is not None and writers.blockers(approved):
+            raise ApplyRefused("not_applicable")
     except ApplyRefused as exc:
-        exc.snapshot = snapshot
+        exc.plan = plan
         raise
+    return BoundApply(runner, intent, requested, plan=plan, consent=consent,
+                      source=None if source is None else str(source), entry_id=entry_id,
+                      request_id=os.urandom(16).hex() if intent == "initial" else None,
+                      issuer=issuer, recover=bool(getattr(args, "recover", False)))
+
+
+def command_envelope(*, status: str, reason: str | None, label: dict, outcome: dict | None = None,
+                   plan: dict | None = None, request_id: str | None = None) -> dict:
+    """The command transport: RS1.5's outcome plus the one boundary B label.
+
+    The approved P0 and its digest travel unchanged. Off Linux the beta
+    notice and report link are always present; on Linux there is no notice.
+    """
+    envelope = dict(outcome) if outcome is not None else {}
+    if outcome is not None:
+        plan = outcome.get("approved_plan")
+        envelope["boundary"] = label
+    publication = (outcome or {}).get("publication") or {}
+    if status == "refused":
+        step = _REFUSAL_STEPS.get(reason) or _enrollment_step(reason)
+    else:
+        step = _STEPS.get(status) or (outcome or {}).get("next_step")
+    envelope.update({
+        "schema": OUTCOME_SCHEMA, "status": status, "reason": reason,
+        "approved_digest": plan.get("digest") if isinstance(plan, dict) else None,
+        "plan": plan, "published": publication.get("state") == "observed",
+        "platform": label, "notice": label["notice"], "request_id": request_id, "next_step": step})
+    return envelope
+
+
+def _enrollment_step(reason: str | None) -> str:
+    from .requirements_enrollment import REFUSAL_STEPS
+
+    return REFUSAL_STEPS.get(reason) or (
+        "Nothing further was written. Preview the plan again and approve its current digest; "
+        "effects listed as done remain on the target.")
 
 
 def apply_main(args, *, build=None, output=None, errors=None, platform: str | None = None) -> int:
-    """Handler for ``generate requirements FILE --apply DIGEST [--consent code=...]``.
+    """Handler for ``generate requirements FILE --entry NAME --apply DIGEST``.
 
-    The beta notice goes to stderr before any work, and the outcome envelope
-    (with the same notice) to stdout, on every outcome. Exit 0 only when the
-    outcome is ``ready``.
+    ``--resume`` and ``--inspect`` route the same digest to the runner's
+    resume and inspect. The beta notice goes to stderr before any work, and
+    the outcome envelope (with the same notice) to stdout, on every outcome.
+    Exit 0 only for ``complete`` and ``inspected``.
     """
     import sys
 
     output = sys.stdout if output is None else output
     errors = sys.stderr if errors is None else errors
-    label = apply_platform(platform)
-    if label.notice:
-        print(label.notice, file=errors, flush=True)
-    snapshot = None
+    label = dict(apply_platform(platform))
+    if label["notice"]:
+        print(label["notice"], file=errors, flush=True)
+    bound = None
     try:
         requested = getattr(args, "apply", None)
         if not isinstance(requested, str) or not _SHA.fullmatch(requested):
             raise ApplyRefused("confirmation_required")
-        snapshot, io, plan_digest = (build or _production_build)(args)
-        result = apply_requirements(snapshot, requested_digest=requested, plan_digest=plan_digest,
-                                    io=io, consent=tuple(getattr(args, "consent", ()) or ()),
-                                    platform=platform)
-        envelope = apply_envelope(result)
-    except ApplyRefused as exc:
-        exc.platform = exc.platform or label
-        envelope = apply_envelope(exc, snapshot=snapshot or getattr(exc, "snapshot", None))
+        bound = (build or _production_build)(args)
+        outcome = bound.run()
+        envelope = command_envelope(status=outcome["status"], reason=outcome.get("reason"), label=label,
+                                  outcome=outcome, request_id=bound.request_id)
+    except RecordRefused as exc:
+        envelope = command_envelope(status="refused", reason=exc.code, label=label,
+                                  outcome=getattr(exc, "outcome", None),
+                                  plan=getattr(exc, "plan", None) if bound is None else bound.plan,
+                                  request_id=None if bound is None else bound.request_id)
     print(json.dumps(envelope, indent=2, sort_keys=True), file=output)
-    return 0 if envelope["status"] == "ready" else 2
+    return 0 if envelope["status"] in ("complete", "inspected") else 2
 
 
-__all__ = ["ComposedApplyIO", "EffectProjection", "EntryPublisher", "ExactActionWriters",
-           "NONBLOCKING_GAPS", "OperationCustody", "P56Authority", "RS15_SEAMS", "RestartWitness",
-           "UnprovenRestartWitness", "apply_main", "describe_seams", "rs15_custody"]
+__all__ = ["BoundApply", "ComposedApplyIO", "EffectProjection", "EntryPublisher", "ExactActionWriters",
+           "ModelFetchWriter", "NONBLOCKING_GAPS", "NodeRestoreWriter", "OperationCustody",
+           "P56Authority", "RS15_SEAMS", "RestartWitness", "UnprovenRestartWitness", "action_writers",
+           "apply_main", "command_envelope", "describe_seams", "production_bindings", "restart_observer",
+           "rs15_custody"]

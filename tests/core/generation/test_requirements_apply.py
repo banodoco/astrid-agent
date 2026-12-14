@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from unittest.mock import patch
 
+from astrid.core.generation.requirements_admission import BETA_NOTICE, boundary_status
 from astrid.core.generation.requirements_apply import (
     BETA_REPORT_URL,
     ActionFailed,
@@ -916,8 +917,11 @@ class RequirementsApplyTests(unittest.TestCase):
         self.assertEqual((self.io.observations, self.io.lock_entries), (0, 0))
 
     def test_every_platform_applies_and_only_linux_is_not_beta(self):
+        # WS-3d: the one boundary B label is RS1.5's boundary_status. The
+        # retired ApplyPlatform attributes are pinned on it key for key
+        # (approval_protection -> protected_boundary, report_url -> report).
         for system, name in (("linux", "linux"), ("darwin", "macos"), ("win32", "windows"),
-                             ("freebsd14", "other")):
+                             ("freebsd14", "freebsd14")):
             with self.subTest(system=system):
                 self.io = MemoryIO(self.snapshot)
                 result = self.apply(platform=system)
@@ -925,29 +929,31 @@ class RequirementsApplyTests(unittest.TestCase):
                 self.assertEqual(len(self.io.executions), 5)
                 self.assertEqual(self.io.publish_count, 1)
                 label = result.platform
-                self.assertEqual(label.platform, name)
+                self.assertEqual(label, boundary_status(system))
+                self.assertEqual(label["platform"], name)
                 envelope = apply_envelope(result)
-                self.assertEqual(envelope["platform"], label.as_dict())
+                self.assertEqual(envelope["platform"], label)
                 if name == "linux":
-                    self.assertFalse(label.beta)
-                    self.assertEqual(label.approval_protection, "linux_hosted_ci")
+                    self.assertFalse(label["beta"])
+                    self.assertEqual(label["protected_boundary"], "qualified_on_linux_hosted_ci")
                     self.assertIsNone(envelope["notice"])
                 else:
-                    self.assertTrue(label.beta)
-                    self.assertEqual(label.approval_protection, "not_proven_on_this_platform")
-                    self.assertEqual(envelope["notice"], label.notice)
-                    self.assertIn("beta", label.notice)
-                    self.assertIn("not yet proven", label.notice)
-                    self.assertIn(BETA_REPORT_URL, label.notice)
-                    self.assertEqual(label.report_url,
+                    self.assertTrue(label["beta"])
+                    self.assertEqual(label["protected_boundary"], "not_proven")
+                    self.assertEqual(envelope["notice"], label["notice"])
+                    self.assertEqual(label["notice"], BETA_NOTICE)
+                    self.assertIn("Beta", label["notice"])
+                    self.assertIn("not proven", label["notice"])
+                    self.assertIn(BETA_REPORT_URL, label["notice"])
+                    self.assertEqual(label["report"],
                                      "https://github.com/banodoco/astrid-dev/issues/4680")
 
     def test_label_on_this_runner_is_the_one_users_see(self):
         result = self.apply()
         self.assertEqual(result.status, "ready")
         self.assertEqual(result.platform, apply_platform())
-        self.assertEqual(result.platform.beta, not sys.platform.startswith("linux"))
-        if result.platform.beta:
+        self.assertEqual(result.platform["beta"], not sys.platform.startswith("linux"))
+        if result.platform["beta"]:
             self.assertIn(BETA_REPORT_URL, apply_envelope(result)["notice"])
 
     def test_apply_transport_preserves_public_snapshot(self):

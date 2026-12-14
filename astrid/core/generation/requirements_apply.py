@@ -25,17 +25,23 @@ tuple order supplies event sequence and repeated starts preserve attempts.
 Boundary B (owner, 13 Dec 2026): the protected issuer/receiver is proven on
 Linux hosted CI first. Apply is never switched off by platform. On macOS,
 Windows and any other platform every outcome is labelled beta and carries a
-notice that the approval protection is not yet proven there, with the
-report link; nothing here claims the protected-boundary proof for them.
-``requirements_apply_io`` composes the existing writers and P56 admission
-behind ``ApplyIO`` and names the RS1.5 seams still to reconcile.
+notice that the approval protection is not proven there, with the report
+link; nothing here claims the protected-boundary proof for them.
+
+WS-3d (Lead ruling #2449 7685482696): there is one coordinator, one refusal
+class and one platform label. The ``generate requirements --apply`` command
+is driven only by RS1.5's ``requirements_resume.OperationRunner``, bound in
+``requirements_apply_io``. ``apply_requirements`` below is retained as the
+fake-qualified WS-3 reference over the abstract ``ApplyIO`` protocol (its
+proofs stay whole); no command or production module calls it, and a test
+pins that. ``ApplyRefused`` here *is* ``requirements_resume.ApplyRefused``,
+and ``apply_platform`` *is* RS1.5's ``boundary_status``.
 """
 
 from __future__ import annotations
 
 import json
 import re
-import sys
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -43,57 +49,20 @@ from typing import Any, Protocol
 
 from astrid.core.contracts.errors import redact_credential_data
 
+from .requirements_admission import BETA_ISSUE_URL, boundary_status
+from .requirements_resume import ApplyRefused
+
 _SHA = re.compile(r"[0-9a-f]{64}")
 _CODE = re.compile(r"code=[0-9a-f]{12}")
 _PLAN_SCHEMA = "vibecomfy.requirements-plan.v1"
 _PUBLIC_SCHEMA = "vibecomfy.public-workflow-counts.v1"
 _EVENTS = {"started", "done", "failed", "restart_needed", "restart_observed"}
-BETA_REPORT_URL = "https://github.com/banodoco/astrid-dev/issues/4680"
-_PLATFORMS = (("linux", "linux", "Linux"), ("darwin", "macos", "macOS"),
-              ("win32", "windows", "Windows"), ("cygwin", "windows", "Windows"))
 
-
-class ApplyRefused(ValueError):
-    """A fixed public reason and, if effects occurred, their in-memory journal."""
-
-    def __init__(self, code: str, *, journal: Journal | None = None):
-        super().__init__(code)
-        self.code = code
-        self.journal = journal
-        self.platform: ApplyPlatform | None = None
-
-
-@dataclass(frozen=True)
-class ApplyPlatform:
-    """Boundary B label for one apply outcome; it never disables apply.
-
-    ``approval_protection`` is ``linux_hosted_ci`` only on Linux, the platform
-    whose hosted CI carries the protected issuer/receiver proof. Everywhere
-    else it is ``not_proven_on_this_platform`` and the outcome is beta.
-    """
-
-    platform: str
-    beta: bool
-    approval_protection: str
-    notice: str | None
-    report_url: str | None
-
-    def as_dict(self) -> dict:
-        return {"platform": self.platform, "beta": self.beta,
-                "approval_protection": self.approval_protection,
-                "notice": self.notice, "report_url": self.report_url}
-
-
-def apply_platform(system: str | None = None) -> ApplyPlatform:
-    """Label the platform apply runs on. There is no platform switch-off."""
-    system = sys.platform if system is None else str(system)
-    key, name = next(((key, name) for prefix, key, name in _PLATFORMS if system.startswith(prefix)),
-                     ("other", "this platform"))
-    if key == "linux":
-        return ApplyPlatform("linux", False, "linux_hosted_ci", None, None)
-    notice = (f"Apply on {name} is a beta. Astrid's approval protection is not yet proven "
-              f"on {name}. Apply still runs. Please report problems at {BETA_REPORT_URL}")
-    return ApplyPlatform(key, True, "not_proven_on_this_platform", notice, BETA_REPORT_URL)
+# One boundary B label (WS-3d): RS1.5's ``boundary_status`` and its notice.
+# These names are kept only so existing importers resolve to that one label;
+# there is no second vocabulary. Apply is never switched off by platform.
+BETA_REPORT_URL = BETA_ISSUE_URL
+apply_platform = boundary_status
 
 
 class ActionFailed(Exception):
@@ -258,7 +227,7 @@ class ApplyResult:
     completed: tuple[str, ...]
     remaining: tuple[str, ...]
     reason: str | None = None
-    platform: ApplyPlatform | None = None
+    platform: dict | None = None
 
 
 Guard = Callable[[], Authority]
@@ -713,7 +682,7 @@ def apply_envelope(outcome: ApplyResult | ApplyRefused, *,
         journal, status, reason = outcome.journal, "refused", outcome.code
     else:
         raise TypeError("apply_envelope needs an ApplyResult or ApplyRefused")
-    label = outcome.platform or apply_platform()
+    label = dict(outcome.platform or apply_platform())
     approved = journal.snapshot if journal is not None else snapshot
     try:
         plan = approved.plan if approved is not None else None
@@ -726,4 +695,4 @@ def apply_envelope(outcome: ApplyResult | ApplyRefused, *,
             "plan": plan,
             "actions": _progress(journal, approved),
             "published": bool(journal is not None and journal.publication is not None),
-            "platform": label.as_dict(), "notice": label.notice, "next_step": step}
+            "platform": label, "notice": label["notice"], "next_step": step}
