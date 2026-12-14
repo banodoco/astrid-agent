@@ -380,12 +380,24 @@ def _parser(
     command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[])
     command.add_argument('--json', action='store_true')
     if include_requirements:
-        command = sub.add_parser('requirements', help='Preview the exact requirements of a JSON workflow file; never install or run it.')
+        from .requirements_apply import BETA_REPORT_URL
+        # Raw epilog: the report link must reach the reader unbroken.
+        command = sub.add_parser('requirements', help='Preview the exact requirements of a JSON workflow file '
+                                 '(read-only), or apply an approved plan with --apply DIGEST.',
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog='On macOS and Windows apply is a beta: the approval protection is not '
+                                        'yet proven there.\nReport problems at ' + BETA_REPORT_URL)
         command.add_argument('source', metavar='FILE', help='JSON workflow file (ENTRY and Python are not supported).')
         command.add_argument('--placement', action=_Once, default='auto')
         command.add_argument('--add', action='append', default=[], metavar='URL[@REF]')
         command.add_argument('--add-model', action='append', default=[], metavar='DEST=URL#sha256')
-        command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[])
+        command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[],
+                             help='user_env, or --consent code=CODE from the plan to approve node code outside '
+                                  'the catalog or baked pins.')
+        command.add_argument('--apply', action=_Once, metavar='DIGEST',
+                             help='Install exactly the approved plan with this digest. Code outside the catalog '
+                                  'or baked pins also needs --consent code=CODE. Beta on macOS and Windows '
+                                  '(see below).')
         command.add_argument('--dry-run', action='store_true', help='Preview only (also the default).')
         command.add_argument('--json', action='store_true', help='Print the exact plan as JSON (also the default).')
     command = sub.add_parser('fetch-models', help='Show, then download on confirmation, the models an entry lacks on your own ComfyUI.')

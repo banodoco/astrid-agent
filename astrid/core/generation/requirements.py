@@ -1,7 +1,10 @@
-"""Read-only public requirements preview for the RS1.4 JSON-FILE contract.
+"""Public requirements preview for the RS1.4 JSON-FILE contract.
 
 VibeComfy owns the public representation and digest. Agent chooses the target,
-checks P56 confirmation, and transports the exact plan; it never applies it.
+checks P56 confirmation, and transports the exact plan; the preview never
+applies it. ``--apply DIGEST`` is handed to ``requirements_apply_io``, which
+recomputes this same public plan through ``apply_snapshot`` before anything
+else and refuses unless the digest matches exactly.
 """
 from __future__ import annotations
 
@@ -25,6 +28,8 @@ _PUBLIC_SCHEMA = "vibecomfy.public-workflow-counts.v1"
 _PLAN_SCHEMA = "vibecomfy.requirements-plan.v1"
 _SHA = re.compile(r"[0-9a-f]{64}")
 _CODE = re.compile(r"code=[0-9a-f]{12}")
+APPLY_BOUNDARY = ("This preview is read-only. Only --apply with the exact digest of an approved "
+                  "plan changes the target, and apply refuses while this issue remains.")
 _PUBLIC_REFUSALS = {
     "public_plan_unsupported_mode": "Requirements preview supports only a JSON workflow file; ENTRY and Python or in-memory workflows are not supported.",
     "public_plan_invalid_count": "Public count inputs must be nonnegative JSON-safe integers.",
@@ -733,13 +738,53 @@ def _readiness(value, args, source, *, consent_valid=True, node_evidence=None, m
                              "model source and destination with --add-model DEST=URL#sha256.")
             step += " Preview again; do not reuse consent after changes."
         if code == "node_code_unapproved" or issue_code in ("pin_conflict", "protected_change"):
-            step += " This preview is read-only. Grant-dependent apply is unavailable in Release 17."
+            step += " " + APPLY_BOUNDARY
         issues.append({"code": issue_code, "severity": "error",
                        "message": message, "details": details,
                        "fix_ids": [fix_id]})
         fixes.append({"id": fix_id, "who": who, "scope": "read_only",
                       "instruction": {"step": step, "then_argv": retry}, "details": fix_details})
     return issues, fixes
+
+
+def _public_value(args, source, public_plan, digest):
+    """One public read, then the exact P56 consent retry; shared with apply."""
+    target = selected_target(args.placement)
+    options = {"target": target, "add": args.add, "add_models": args.add_model}
+    value = _public_plan(public_plan(source, approvals=[], **options), digest)
+    records, valid = _consent_records(value, args.consent)
+    if valid and records:
+        if selected_target(args.placement) != target:
+            raise _refuse("requirements_preview_changed", "Selected target changed during confirmation; recheck the plan.")
+        updated = _public_plan(public_plan(source, approvals=records, **options), digest)
+        if not _same_retry_evidence(value, updated, records):
+            raise _refuse("requirements_preview_changed", "Source, selected target or requirement evidence changed during confirmation; recheck the plan.")
+        value = updated
+    return value, valid
+
+
+def apply_snapshot(args):
+    """The fresh public plan an ``--apply DIGEST`` must match, read-only.
+
+    Same producer, options and consent retry as the preview. Returns the
+    resolved source, the exact public plan, whether supplied consent was
+    well formed and current, and the producer's digest function.
+    """
+    raw = [args.source, args.placement, *args.add, *args.add_model, *args.consent]
+    if redact_credential_data(raw) != raw:
+        raise _refuse("public_plan_credentials", _PUBLIC_REFUSALS["public_plan_credentials"])
+    source = resolve_source(args.source)
+    public_plan, digest, refused_type = select_public_producer()
+    try:
+        value, valid = _public_value(args, source, public_plan, digest)
+    except refused_type as exc:
+        code = exc.code if exc.code in _PUBLIC_REFUSALS else "public_plan_invalid_data"
+        raise _refuse(code, _PUBLIC_REFUSALS[code]) from None
+    except GenerationReadinessError:
+        raise
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError, ImportError):
+        raise _refuse("public_plan_invalid_data", _PUBLIC_REFUSALS["public_plan_invalid_data"]) from None
+    return source, value, valid, digest
 
 
 def build_preview(args) -> ReadinessEnvelope:
@@ -750,17 +795,7 @@ def build_preview(args) -> ReadinessEnvelope:
     source = resolve_source(args.source)
     public_plan, digest, refused_type = select_public_producer()
     try:
-        target = selected_target(args.placement)
-        options = {"target": target, "add": args.add, "add_models": args.add_model}
-        value = _public_plan(public_plan(source, approvals=[], **options), digest)
-        records, valid = _consent_records(value, args.consent)
-        if valid and records:
-            if selected_target(args.placement) != target:
-                raise _refuse("requirements_preview_changed", "Selected target changed during confirmation; recheck the plan.")
-            updated = _public_plan(public_plan(source, approvals=records, **options), digest)
-            if not _same_retry_evidence(value, updated, records):
-                raise _refuse("requirements_preview_changed", "Source, selected target or requirement evidence changed during confirmation; recheck the plan.")
-            value = updated
+        value, valid = _public_value(args, source, public_plan, digest)
         # Reconciliation is advisory envelope evidence, never part of the
         # producer plan/digest or the consent retry identity.
         node_evidence = _node_reconciliation(value, source)
@@ -780,6 +815,15 @@ def build_preview(args) -> ReadinessEnvelope:
 
 
 def main(args, *, output=None) -> int:
+    requested = getattr(args, "apply", None)
+    if requested is not None:
+        # Never echo an unadmitted value: a malformed digest is a plain
+        # argument refusal, before any source, producer or target read.
+        if not isinstance(requested, str) or not _SHA.fullmatch(requested) or args.dry_run:
+            raise _refuse("input_rejected", "Use --apply with the exact 64-character plan digest "
+                                            "and without --dry-run.")
+        from .requirements_apply_io import apply_main
+        return apply_main(args, output=output)
     envelope = build_preview(args)
     print(json.dumps(envelope, indent=2, sort_keys=True), file=sys.stdout if output is None else output)
     return 0
