@@ -178,7 +178,7 @@ def test_admitted_reload_cannot_downgrade_to_an_uncompiled_proposal(admitted_bui
 def test_outer_take_controls_cannot_replace_admitted_intent(admitted_build, field):
     root, state = admitted_build
     expected = _context(state)
-    state["request"]["continuation"] = True
+    # A typed continuation: the placed second leaves a generated suffix.
     state["request"]["duration"] = 2
     state["request"]["output"]["size"] = [1024, 576]
     state["request"]["media"][0]["edit"] = []

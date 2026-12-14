@@ -115,6 +115,32 @@ def test_up_live_owner_only_verifies(managed, monkeypatch):
     assert managed.events == ['settings', 'verify']
 
 
+def test_up_live_owner_timeout_reports_starting_without_starting_again(managed, monkeypatch):
+    from runtime_protocol import platform
+    from astrid.installer.core import VerificationError
+    write(managed.data / 'runtime' / 'discovery.json',
+          {'runtime_instance_id': 'old', 'pid': 42, 'process_birth_id': 'birth',
+           'endpoint': 'http://127.0.0.1:1234', 'door_endpoint': 'http://127.0.0.1:1235'})
+    monkeypatch.setattr(platform, 'process_identity', lambda _pid: {'birth_id': 'birth'})
+    def slow_verify(*_args, **kwargs):
+        assert kwargs['timeout'] == 180
+        raise VerificationError('deadline')
+    managed.events.clear()
+    # Replace just verification so the fake backend still records the request.
+    from astrid.installer import backend
+    original = backend.Backend
+    class SlowBackend(original):
+        pass
+    monkeypatch.setattr(backend, 'Backend', lambda *a, **kw: SimpleNamespace(
+        service=SimpleNamespace(settings=lambda: managed.events.append('settings'), system='darwin',
+                                login_service_exists=lambda: True, autostart_enabled=lambda: True),
+        verify=slow_verify, start=lambda *_: managed.events.append('start')))
+    result = managed_runtime_lifecycle(action='up', source_checkout=managed.source, data_root=managed.data)
+    assert result['status'] == 'starting'
+    assert result['endpoint'] == 'http://127.0.0.1:1234'
+    assert managed.events == ['settings']
+
+
 def test_up_stale_owner_uses_fenced_cleanup(managed, monkeypatch):
     from runtime_protocol import platform
     write(managed.data / 'runtime' / 'discovery.json',

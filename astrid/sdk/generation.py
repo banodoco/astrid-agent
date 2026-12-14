@@ -2650,10 +2650,14 @@ class GenerationFacade:
         if entry is not None:
             if registry is None:
                 registry = command_registry()
+            codex_inputs = {}
+            if modality == "image" and execution == "codex":
+                codex_inputs = {name: inputs.pop(name) for name in ("codex_model", "reasoning") if name in inputs}
             description, inputs = timed_call("entry lookup", self._resolve_public_entry,
                 entry=entry, model=model, mode=mode, modality=modality,
                 inputs=inputs, registry=registry, discovery=discovery,
             )
+            inputs.update(codex_inputs)
             entry_source = description["source"]
             model, mode = entry, description["mode"]
         if entry_source == "workflow" and placement is None:
@@ -2745,11 +2749,35 @@ class GenerationFacade:
                 execution,
                 model=model,
             )
-        if resolved_execution == "codex" and inputs.get("image_ref") is not None:
-            inputs["image_ref"], project = _prepare_codex_image_ref(
-                inputs["image_ref"], client=client, project=project,
-                project_root=project_root, dry_run=dry_run,
-            )
+        if resolved_execution == "codex":
+            if inputs.get("image_ref") is not None:
+                inputs["image_ref"], project = _prepare_codex_image_ref(
+                    inputs["image_ref"], client=client, project=project,
+                    project_root=project_root, dry_run=dry_run,
+                )
+            extra_refs = inputs.get("extra_refs") or []
+            if not isinstance(extra_refs, list) or len(extra_refs) > 4:
+                raise CapabilityValidationError("Codex extra_refs must be a list of at most four references")
+            prepared_refs = []
+            for index, reference in enumerate(extra_refs):
+                role = reference.get("role") if isinstance(reference, Mapping) else None
+                ref_value = (
+                    reference.get("ref") or reference.get("path") or reference.get("digest")
+                    or reference.get("object_id")
+                    if isinstance(reference, Mapping) else reference
+                )
+                if ref_value is None:
+                    raise CapabilityValidationError(f"Codex extra_refs[{index}] needs a managed descriptor or path")
+                prepared, project = _prepare_codex_image_ref(
+                    ref_value, client=client, project=project,
+                    project_root=project_root, dry_run=dry_run,
+                )
+                prepared_item = dict(prepared) if isinstance(prepared, Mapping) else {"digest": prepared}
+                if role is not None:
+                    prepared_item["role"] = role
+                prepared_refs.append(prepared_item)
+            if "extra_refs" in inputs:
+                inputs["extra_refs"] = prepared_refs
         from astrid.core.generation.preflight import (
             require_local_generation_readiness,
             validate_generation_request,

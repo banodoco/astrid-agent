@@ -317,3 +317,93 @@ def test_install_with_default_steps(tmp_path, payload, interrupted):
     assert portable.missing_files(destination / INNER, pin) == []
     for name, data in ENTRIES.items():
         assert (destination / name).read_bytes() == data
+
+@pytest.mark.parametrize("change", ["unchanged", "same-size", "different-size"])
+def test_resume_verifies_retained_archive_before_extraction(tmp_path, change):
+    # Stored members with fixed metadata make a same-length, valid ZIP with
+    # changed executable bytes deterministic, rather than just a broken ZIP.
+    def make_archive(entries, *, comment=b""):
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w") as archive:
+            for name, data in entries.items():
+                archive.writestr(zipfile.ZipInfo(name), data)
+            archive.comment = comment
+        return output.getvalue()
+
+    original = make_archive(ENTRIES)
+    changed_entries = {**ENTRIES, f"{INNER}/{REQUIRED[0]}": b"Python executable"}
+    retained = original if change == "unchanged" else make_archive(
+        changed_entries, comment=b"extra" if change == "different-size" else b"",
+    )
+    if change != "unchanged":
+        assert hashlib.sha256(retained).digest() != hashlib.sha256(original).digest()
+        assert (len(retained) == len(original)) is (change == "same-size")
+        with zipfile.ZipFile(io.BytesIO(retained)) as replacement:
+            assert set(replacement.namelist()) == set(ENTRIES)
+            assert all(replacement.read(name) == data for name, data in changed_entries.items())
+
+    destination = tmp_path / "destination"
+    metadata = destination / ".astrid-install"
+    archive_path = metadata / "archive" / ARCHIVE
+    journal = metadata / "journal.json"
+    with serve_release({ARCHIVE: original}) as (base, server), local_client(base) as client:
+        pin = pin_for(base, original)
+        kwargs = {
+            "pin": pin,
+            "platform": "win32",
+            "gpu": fake_gpu("rtx4090"),
+            "disk_usage": fake_disk_usage(30_000_000_000),
+        }
+        consent = portable.build_offer(destination, **kwargs)["offer_sha256"]
+        real = portable.default_steps(client)
+
+        def install(steps):
+            return portable.install_portable(destination, consent, steps=steps, **kwargs)
+
+        def interrupt_before_extract(*args):
+            raise InterruptedError("interrupted after download")
+
+        with pytest.raises(InterruptedError, match="interrupted after download"):
+            install(portable.Steps(real.download, interrupt_before_extract, real.missing))
+        assert json.loads(journal.read_text())["phase"] == "downloaded"
+        assert archive_path.read_bytes() == original
+        assert not (destination / INNER).exists()
+        assert not (metadata / "staging").exists()
+        journal_before = journal.read_bytes()
+        personal = destination / "my-notes.txt"
+        personal.write_bytes(b"keep this")
+        personal_before = personal.stat().st_mtime_ns
+        if change != "unchanged":
+            archive_path.write_bytes(retained)
+
+        calls = []
+
+        def observe_extract(*args):
+            calls.append(args[0])
+            real.extract(*args)
+
+        resume_steps = portable.Steps(real.download, observe_extract, real.missing)
+        if change != "unchanged":
+            with pytest.raises(portable.PortableError) as caught:
+                install(resume_steps)
+            assert caught.value.code == "archive_mismatch"
+            assert calls == []
+            assert archive_path.read_bytes() == retained
+            assert journal.read_bytes() == journal_before
+            assert not (metadata / "staging").exists()
+            assert not (destination / INNER).exists()
+            assert not (metadata / "receipt.json").exists()
+        else:
+            result = install(resume_steps)
+            assert result["status"] == "installed"
+            assert result["resumed_from"] == "downloaded"
+            assert calls == [archive_path]
+            assert json.loads(journal.read_text())["phase"] == "complete"
+            assert (metadata / "receipt.json").is_file()
+            assert not archive_path.exists()
+            for name, data in ENTRIES.items():
+                assert (destination / name).read_bytes() == data
+
+        assert server.requests == [(f"/{ARCHIVE}", None)]
+        assert personal.read_bytes() == b"keep this"
+        assert personal.stat().st_mtime_ns == personal_before

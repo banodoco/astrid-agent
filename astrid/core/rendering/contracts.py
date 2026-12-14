@@ -1994,6 +1994,7 @@ class _CommandManifest:
     required_binaries: tuple[str, ...] = ()
     timeout_seconds: int | None = None
     metadata: dict[str, str] = field(default_factory=dict)
+    stall_timeout_seconds: int | None = None
 
     REQUIRED_OPERATION: ClassVar[str]
     ALLOWED_OPERATIONS: ClassVar[frozenset[str]]
@@ -2064,26 +2065,34 @@ class _CommandManifest:
                 "timeout_seconds",
                 _require_int(self.timeout_seconds, "timeout_seconds", minimum=1),
             )
+        if self.stall_timeout_seconds is not None:
+            object.__setattr__(
+                self,
+                "stall_timeout_seconds",
+                _require_int(self.stall_timeout_seconds, "stall_timeout_seconds", minimum=1),
+            )
         object.__setattr__(self, "metadata", _require_string_mapping(self.metadata, "metadata"))
 
     def to_dict(self) -> dict[str, Any]:
-        return _json_safe_mapping(
-            {
-                "schema_version": self.schema_version,
-                "id": self.id,
-                "name": self.name,
-                "version": self.version,
-                "protocol_version": self.protocol_version,
-                "command": self.command,
-                "operations": self.operations,
-                "description": self.description,
-                "capabilities": self.capabilities,
-                "required_permissions": self.required_permissions,
-                "required_binaries": self.required_binaries,
-                "timeout_seconds": self.timeout_seconds,
-                "metadata": self.metadata,
-            }
-        )
+        payload = {
+            "schema_version": self.schema_version,
+            "id": self.id,
+            "name": self.name,
+            "version": self.version,
+            "protocol_version": self.protocol_version,
+            "command": self.command,
+            "operations": self.operations,
+            "description": self.description,
+            "capabilities": self.capabilities,
+            "required_permissions": self.required_permissions,
+            "required_binaries": self.required_binaries,
+            "timeout_seconds": self.timeout_seconds,
+            "metadata": self.metadata,
+        }
+        if self.stall_timeout_seconds is not None:
+            # Optional: omitted when unset so existing manifests round-trip unchanged.
+            payload["stall_timeout_seconds"] = self.stall_timeout_seconds
+        return _json_safe_mapping(payload)
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> _CommandManifest:
@@ -2102,6 +2111,7 @@ class _CommandManifest:
                 "required_permissions",
                 "required_binaries",
                 "timeout_seconds",
+                "stall_timeout_seconds",
                 "metadata",
             }
             _validate_object_keys(
@@ -2131,6 +2141,7 @@ class _CommandManifest:
                 required_permissions=data.get("required_permissions", ()),
                 required_binaries=data.get("required_binaries", ()),
                 timeout_seconds=data.get("timeout_seconds"),
+                stall_timeout_seconds=data.get("stall_timeout_seconds"),
                 metadata=data.get("metadata", {}),
             )
         except Exception as exc:

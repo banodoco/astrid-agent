@@ -83,8 +83,8 @@
       "video_tail": "repeat_last_selected_frame"
     }
   },
-  "compilation_digest": "c810a9aa959331f16afe80f8471b2951627097f5b653be01fea771a9e6955d1d",
-  "contribution_snapshot_digest": "402fb119954332afa709b137bb4c50100fa5c1f974918277c2b2ceecd4d903d2",
+  "compilation_digest": "a6fd69470eab32d744e96e5f3697bd63071826f6e1cbf8af8e6c2e4ac2545589",
+  "contribution_snapshot_digest": "1f337449d50d6ead2ed859302121bab6b01b6a7cd80af45b8449be9609af38ef",
   "effective_settings": {
     "audio_shift": 3.0,
     "cfg": 1.0,
@@ -264,7 +264,7 @@
       "api": 1,
       "id": "h3_av.lora",
       "provenance": {
-        "digest": "6056f79f6340e0b2a62cda47abe484b3ff5c7b380a6048ddea1073f43bbc1a35",
+        "digest": "c076c72ec9e74730dc2db6ae21cc2dcb10a3d3f45cc2b30416a1b6afcce1c24e",
         "pack": "h3_av",
         "version": "1"
       }
@@ -273,7 +273,7 @@
       "api": 1,
       "id": "h3_av.place",
       "provenance": {
-        "digest": "b9e75c3f0babb4262c831befd1aa1fbf12969db516491fd56ed0a8e371944a41",
+        "digest": "c6dc1aef410489429e3b50bd15fe964ffb0c2120df7496f332af41c67fdf9c0f",
         "pack": "h3_av",
         "version": "1"
       }
@@ -282,7 +282,7 @@
       "api": 1,
       "id": "h3_av.prompt",
       "provenance": {
-        "digest": "3239c13d7e3e28cd434dc05c919770d4cea4efa19bd09c9513a1644c9bbfd48d",
+        "digest": "02d6bf0ce7d9f15fd340266b04e35ba16f3c0b7e1e43bd2f4faca18c1a7fd738",
         "pack": "h3_av",
         "version": "1"
       }
@@ -297,7 +297,7 @@
       }
     }
   ],
-  "request_digest": "23887bff97f61cf2a4937883ccb3f1c04d9554a8d7e1e47ab32f2c7385649fbc",
+  "request_digest": "8910787b07365f5f989bb3752d573f6b60fe281b8822d371da33b88812f3e5df",
   "schema_version": 1,
   "size": {
     "height": 576,

@@ -180,6 +180,7 @@ def test_create_uses_empty_head_route_and_preserves_v3_config(capsys) -> None:
             "tracks": [],
             "theme_overrides": {"visual": {"canvas": {"width": 1280, "height": 720, "fps": 24}}},
         },
+        "fps": 24,
         "idempotency_key": "create-key",
     }
 

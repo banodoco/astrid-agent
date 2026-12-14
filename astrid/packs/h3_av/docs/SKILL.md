@@ -9,8 +9,8 @@ Picture the moment on screen: perhaps a speaker turns toward someone off
 camera, or a captured gesture carries into a new beat. Decide what must stay,
 what must be generated, and what should steer the result. H3 makes a short
 video with sound at 24 fps; set `duration` in seconds. For a whole scene,
-start with [Recast and re-voice](recast-scene/SKILL.md) and its
-[scene checklist](recast-scene/checklist.md), which tracks progress and
+start with [Retake](retake/SKILL.md) and its
+[scene checklist](retake/checklist.md), which tracks progress and
 decisions while the guide explains how to do the work.
 
 ## Three families of choices

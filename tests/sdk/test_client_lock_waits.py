@@ -105,8 +105,10 @@ def test_bootstrap_wait_without_collector(tmp_path, monkeypatch, capsys):
     holder.start()
     try:
         assert ready.wait(5)
-        with pytest.raises(autobootstrap.AutoBootstrapError, match="in-process Runtime acquisition lock timed out"):
+        with pytest.raises(autobootstrap.AutoBootstrapError, match="in-process Runtime acquisition lock timed out") as timed_out:
             autobootstrap.ensure_runtime(data_root=tmp_path, start_pack_host=False)
+        assert timed_out.value.next_action == autobootstrap.RUNTIME_BUSY_ACTION
+        assert "install line" not in str(timed_out.value)
         assert capsys.readouterr().err.count("Waiting for in-process Runtime acquisition lock...") == 1
         assert holder.is_alive()
         assert not _ACQUISITION_LOCK.acquire(blocking=False)

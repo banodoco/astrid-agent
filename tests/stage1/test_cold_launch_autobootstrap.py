@@ -19,7 +19,7 @@ from astrid_runtime_client.contract_metadata import SCHEMA_DIGEST
 
 def test_launcher_wait_outlasts_runtime_admission(monkeypatch):
     monkeypatch.delenv("ASTRID_RUNTIME_ADMISSION_TIMEOUT_SECONDS", raising=False)
-    assert autobootstrap._launcher_timeout() == 135.0
+    assert autobootstrap._launcher_timeout() == 615.0
     monkeypatch.setenv("ASTRID_RUNTIME_ADMISSION_TIMEOUT_SECONDS", "300")
     assert autobootstrap._launcher_timeout() == 315.0
 
@@ -813,6 +813,9 @@ def test_identity_mismatch_refuses_connect_first_without_fallback_or_metadata_wr
     monkeypatch.setenv("ASTRID_RUNTIME_LAUNCHER", "/usr/bin/astrid-runtime")
     monkeypatch.setattr(autobootstrap.subprocess, "run", fake_run)
     monkeypatch.setattr(autobootstrap, "_discovery_present", lambda _root: True)
+    # Not an installed version's Python: the Runtime's own refusal is what the caller sees,
+    # whichever interpreter runs the test.
+    monkeypatch.setattr(autobootstrap.sys, "prefix", str(tmp_path / "venv"))
 
     with pytest.raises(autobootstrap.AutoBootstrapError) as caught:
         autobootstrap.ensure_runtime(start_pack_host=False, data_root=data_root)

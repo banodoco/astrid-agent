@@ -52,6 +52,43 @@ print([(row["occurrence_id"], canonical[row["occurrence_id"]]["shot_id"],
 
 The repeated occurrence shares the stored shot, so edits to that shot appear in both placements.
 
+## Build a production timeline from shots
+
+```python
+from astrid.sdk.timeline import Timeline
+
+# Create the timeline at the frame rate used for shot snapping.
+# `project` and `timeline` are the project id and the timeline id created here.
+# CLI: astrid timelines create "$TIMELINE" --project "$PROJECT" --fps 24
+tl = Timeline.open(project, timeline)
+
+def build(t):
+    opening = t.add_shot(
+        "Opening", at=0, duration=3,
+        plan={"method": ["V"], "line": "A voice calls from the doorway."},
+    )
+    # Use seconds into the source; the three-second source window fits the shot.
+    opening.add("opening.mp4", at=0, range=(4, 7))
+    opening.add("vo.wav", at=0.5, track="A1", hold=1.5)
+
+    closing = t.add_shot("Closing", at=3, duration=2)
+    closing.plan({"method": ["K"], "status": "approved"})
+    closing.add("closing.mp4", at=0, range=(1, 3))
+
+tl.commit(build, label="Build production shots", key="build-production-shots")
+```
+
+```sh
+astrid timelines shots plan list --timeline "$TIMELINE"
+```
+
+Media `at` is measured inside its shot; `range` is measured in seconds into the
+source. The ranged length is checked against the shot boundary. A voice line is
+shot-owned media on an audio track, so it moves with the shot. Plans added by
+`add_shot(..., plan=...)` or `shot.plan(...)` are validated and saved in the same
+commit. Grouping existing parent clips into a shot is not supported; rebuild the
+timeline shot-first instead.
+
 ## Shot plans
 
 A shot's plan (what it shows, how it will be made, its inputs, status and takes) lives in one place:
@@ -77,7 +114,7 @@ The shape (`version` 1; every other key is optional; any other key is refused):
 }
 ```
 
-- `method`: one or more of the recast method codes `V LC LM R M E K` (see the [recast skill](../../../h3_av/docs/recast-scene/SKILL.md#s3--choose-a-method)); `K` (keep) stands alone.
+- `method`: one or more of the Retake method codes `V LC LM R M E K` (see the [Retake shots skill](../../../h3_av/docs/retake/shots/SKILL.md#s3--choose-a-method)); `K` (keep) stands alone.
 - `status`: `planned`, `in_progress`, `take_ready` or `approved`. `take_ready` and `approved` require one take covering every planned method. A `K` shot can be approved without a take.
   After checking a take in visualize, record the verified method codes in its `covers` list.
 - `line` is a label for planning. The narration itself is the shot's `voiceover_script` text

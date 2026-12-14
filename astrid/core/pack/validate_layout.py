@@ -199,7 +199,7 @@ def validate_pack_layout(
         if isinstance(resource, dict)
         and resource.get("kind") == "skill"
         and isinstance(resource.get("path"), str)
-        and re.fullmatch(r"docs/[a-z0-9][a-z0-9-]*/SKILL\.md", resource["path"])
+        and re.fullmatch(r"docs/(?:[a-z0-9][a-z0-9-]*/)+SKILL\.md", resource["path"])
     } if isinstance(resources, list) else set()
     for path in skill_paths:
         if path == "docs/SKILL.md" and declared_skill:
@@ -210,7 +210,7 @@ def validate_pack_layout(
             LayoutValidationIssue(
                 path,
                 "v3 pack skills must be declared as documentation at docs/SKILL.md or "
-                "as a skill resource at docs/<name>/SKILL.md",
+                "as a skill resource at docs/<name>/SKILL.md or docs/<name>/<part>/SKILL.md",
             )
         )
     return issues

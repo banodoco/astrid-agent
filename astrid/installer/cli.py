@@ -47,6 +47,7 @@ from .outcome import (
     Request,
     clear_record,
     journal_before_stop,
+    receipt_refreshed,
     receipt_warnings,
     settle,
     write_record,
@@ -110,7 +111,19 @@ def _prompt_choices(*, input_fn=None, output=None):
             return choices, False
 
 
-def _way_back_command(choices: dict[str, bool] | None, *, mode: str) -> str:
+def _shell_argument(value: Path) -> str:
+    """One path argument for the public install line, quoted for its shell."""
+    text = str(value)
+    if sys.platform == "win32":
+        return text if re.fullmatch(r"[\w@%+=:,./\\-]+", text) else "'" + text.replace("'", "''") + "'"
+    import shlex
+
+    return shlex.quote(text)
+
+
+def _way_back_command(choices: dict[str, bool] | None, *, mode: str, root: Path | None = None,
+                      manifest: Path | None = None) -> str:
+    """The public install line with this run's choices, and its --root and --manifest when it was given them."""
     selected = resolve_choices(prompt=choices, accept_recommended=choices is None)
     flags = ["--yes"]
     if mode == "update":
@@ -119,6 +132,10 @@ def _way_back_command(choices: dict[str, bool] | None, *, mode: str) -> str:
         f"--{'skill-copies' if name == 'skill_copies' else name} {'on' if selected[name] else 'off'}"
         for name in CHOICE_NAMES
     )
+    # Without them the line installs the hosted build into the default root, not what this run used.
+    for flag, path in (("--root", root), ("--manifest", manifest)):
+        if path is not None:
+            flags.append(f"{flag} {_shell_argument(path)}")
     arguments = " ".join(flags)
     if sys.platform == "win32":
         return f"& ([scriptblock]::Create((irm https://astrid.haus/install.ps1))) {arguments}"
@@ -155,7 +172,7 @@ def _receipt_outcomes(installer, *, rolled_back: bool = False) -> dict | None:
 
 
 def _setup_summary(choices, *, mode, outcome=None, outcomes=None, failure=None,
-                   install_root: Path | None = None) -> list[str]:
+                   install_root: Path | None = None, way_back: dict | None = None) -> list[str]:
     """The full setup summary. It goes to install.log, never after the receipt in the terminal."""
     safe = _safe
     lines = ["Astrid setup summary:"]
@@ -243,7 +260,7 @@ def _setup_summary(choices, *, mode, outcome=None, outcomes=None, failure=None,
     if not selected["skill_copies"]:
         print("  Skill copies recovery: to enable skill copies later, rerun the install line with --skill-copies on (replace this flag in the Way back line).")
     print("  Maintenance: rerun the install line to repair or restart; add --update to update, or --uninstall to remove Astrid. Uninstall keeps the workspace unless --delete-data is added.")
-    print("  Way back: " + _way_back_command(choices, mode=mode))
+    print("  Way back: " + _way_back_command(choices, mode=mode, **(way_back or {})))
     return lines
 
 # One terminal line for each choice the user changed from the recommended setup.
@@ -288,7 +305,8 @@ def _append_log(log: Path | None, lines: list[str]) -> bool:
 
 
 def _print_run_summary(choices, *, mode, outcome=None, outcomes=None, failure=None,
-                       install_root: Path | None = None, log: Path | None = None) -> None:
+                       install_root: Path | None = None, log: Path | None = None,
+                       way_back: dict | None = None) -> None:
     """Point to detail, never dump it: the receipt's outcome lines are the last lines printed.
 
     The setup summary (startup, command, skill paths, failure class, maintenance and
@@ -296,7 +314,7 @@ def _print_run_summary(choices, *, mode, outcome=None, outcomes=None, failure=No
     above the receipt, which then says the details are shown above in this window.
     """
     summary = _setup_summary(choices, mode=mode, outcome=outcome, outcomes=outcomes,
-                             failure=failure, install_root=install_root)
+                             failure=failure, install_root=install_root, way_back=way_back)
     if not _append_log(log, summary):
         print("\n" + "\n".join(summary))
     changed = changed_choice_lines(choices, install_root=install_root)
@@ -445,6 +463,7 @@ class _Run:
         self.started_at: int | None = None
         self.protected: list[Path] = []
         self.log: Path | None = None  # the installer log, once it is known to be outside every root
+        self.way_back: dict[str, Path] = {}  # the --root and --manifest this run was given
 
     def observe(self, home: Path, system: str, root: Path | None) -> None:
         import secrets
@@ -502,7 +521,8 @@ class _Run:
                                   Installation.resolve(self.home, system=self.system, root=self.root)),
                          failure=failure, rolled_back=rolled_back,
                          warnings=receipt_warnings(_receipt_outcomes(self.installer, rolled_back=rolled_back)),
-                         details=None if self.log is None else str(self.log), before_stop=before_stop)
+                         details=None if self.log is None else str(self.log), before_stop=before_stop,
+                         refreshed=receipt_refreshed(_receipt_outcomes(self.installer, rolled_back=rolled_back)))
         from dataclasses import replace
 
         # Every non-zero outcome ends with Next and Details (outcome.next_steps).
@@ -516,7 +536,7 @@ class _Run:
                          run={"operation_id": self.operation_id, "started_at": self.started_at})
         _print_run_summary(self.choices, mode=self.mode, outcome=outcome,
                            outcomes=_receipt_outcomes(self.installer, rolled_back=rolled_back), failure=failure,
-                           install_root=self.root, log=self.log)
+                           install_root=self.root, log=self.log, way_back=self.way_back)
         return outcome.exit_code
 
 
@@ -570,6 +590,9 @@ def main(argv: list[str] | None = None) -> int:
     mode = ("rollback" if args.rollback else "update-recovery" if args.update_recovery else "app-update" if args.update_app else "update" if args.update else "uninstall" if args.uninstall
             else "doctor" if args.doctor is not None else "install")
     run = _Run(mode)
+    # As given, before a default manifest is filled in below.
+    run.way_back = {name: Path(os.path.abspath(path.expanduser()))
+                    for name, path in (("root", args.root), ("manifest", args.manifest)) if path is not None}
     settled = mode in {"install", "update", "app-update"}
     if args.apply and mode != "update-recovery":
         parser().error("--apply is only valid with --update-recovery.")

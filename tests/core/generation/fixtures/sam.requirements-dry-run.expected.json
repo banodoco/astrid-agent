@@ -106,7 +106,7 @@
       "details": {},
       "id": "requirements-6",
       "instruction": {
-        "step": "Show the person https://github.com/ethanfel/ComfyUI-SAM-Audio.git@3cfbd03da3019c7252ba13efd5694b1b2ff487e5 and recipe 80091985392dba37d3d0cba262d4fbc5b5ec7f003fc51307d4fa7be569787616 on the local target. Third-party code can access that target's files, credentials and network. Dependencies are resolved at install time; install.py is never run. Preview runs no code. Only after informed approval, recheck with code=11d957e8c71d; this is not a saved approval or Runtime grant.",
+        "step": "Approval is required before installing or loading this code. Show the person https://github.com/ethanfel/ComfyUI-SAM-Audio.git@3cfbd03da3019c7252ba13efd5694b1b2ff487e5 and recipe 80091985392dba37d3d0cba262d4fbc5b5ec7f003fc51307d4fa7be569787616 on the local target. Review the declared dependencies. If installed or loaded, third-party code can access files, credentials and network available to the target process. Dependencies may be resolved at install time. Astrid will not run install.py, even with a matching code. Review any extra setup separately. Only after informed approval, recheck the preview with code=11d957e8c71d; matching the code is not proof of human approval, a saved approval or a Runtime grant. Otherwise stop. This preview is read-only. Grant-dependent apply is unavailable in Release 17.",
         "then_argv": [
           "astrid",
           "generate",
@@ -308,7 +308,7 @@
       "fix_ids": [
         "requirements-6"
       ],
-      "message": "node_code_unapproved: unapproved",
+      "message": "No matching reviewed pin or approval is shown for this exact node pack.",
       "severity": "error"
     },
     {

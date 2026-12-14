@@ -163,19 +163,32 @@ def _cmd_import(parsed: argparse.Namespace) -> int:
 
 
 def _cmd_list(parsed: argparse.Namespace) -> int:
-    result = parsed.client.media.list(
-        parsed.project,
-        **{
-            name: value
-            for name, value in (
-                ("kind", parsed.kind),
-                ("model", parsed.model),
-                ("target", parsed.target),
-                ("tag", parsed.tag),
-            )
-            if value is not None
-        },
-    )
+    filters = {
+        name: value
+        for name, value in (
+            ("kind", parsed.kind),
+            ("model", parsed.model),
+            ("target", parsed.target),
+            ("tag", parsed.tag),
+        )
+        if value is not None
+    }
+    if parsed.all:
+        from astrid.sdk.contracts import DomainResult, ErrorObject
+        from astrid.sdk.pagination import paged_rows
+
+        rows = paged_rows(parsed.client.media.list, parsed.project, cursor=parsed.cursor, **filters)
+        if rows is None:
+            result = DomainResult.failure(ErrorObject(
+                "unavailable", "Runtime project media listing could not be read to the end",
+                {"project": str(parsed.project)}))
+        else:
+            # Same page shape as one page, with no further cursor.
+            result = DomainResult.success([rows, None])
+        return print_result(result, as_json=parsed.json)
+    if parsed.cursor is not None:
+        filters["cursor"] = parsed.cursor
+    result = parsed.client.media.list(parsed.project, **filters)
     return print_result(result, as_json=parsed.json)
 
 
@@ -354,6 +367,8 @@ def _configure_list(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--model", default=None, help="Exact generation model filter.")
     subparser.add_argument("--placement", dest="target", default=None, help="Exact generation placement filter.")
     subparser.add_argument("--tag", default=None, help="Exact generation tag filter.")
+    subparser.add_argument("--cursor", default=None, help="Continue from the next_cursor of a previous page.")
+    subparser.add_argument("--all", action="store_true", help="Follow every cursor and print all rows as one page.")
     _add_json_flag(subparser)
     subparser.set_defaults(handler=_cmd_list)
 

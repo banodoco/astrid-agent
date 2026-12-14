@@ -582,6 +582,169 @@ def test_actual_sam_p56_initial_stale_and_matching_retry(public_case, capsys, mo
     assert refused["issues"][0]["code"] == "requirements_preview_changed" and "plan" not in refused
 
 
+@pytest.mark.parametrize("scenario", [
+    "unallocated_runpod", "unverified_attached", "non_git_destination", "observed_checkout",
+])
+def test_actual_sam_protected_target_warning(public_case, capsys, monkeypatch, scenario):
+    """Use recorded SAM source reads, the real public producer and actual local checkout reads."""
+    from astrid.core.generation import placement
+    from astrid.core.generation.backends import comfy_target
+    from astrid.packs.runpod.machine import RunPodMachine
+    from astrid.packs.vibecomfy import local
+
+    case = public_case
+    source = case.root / "sam.api.json"
+    source.write_bytes((case.files / "sam.workflow.api.json").read_bytes())
+    endpoint = "http://127.0.0.1:8188"
+    selector = "runpod" if scenario == "unallocated_runpod" else endpoint
+    attached = case.root / "attached"
+    nodes = attached / "custom_nodes"
+    python = attached / "python"
+    destination = nodes / "ComfyUI-SAM-Audio"
+    observed_commit = None
+    known_destination = scenario in ("non_git_destination", "observed_checkout")
+    if known_destination:
+        destination.mkdir(parents=True)
+        python.symlink_to(Path(sys.executable).resolve())
+        (destination / "keep.txt").write_text("protected fixture content")
+        if scenario == "observed_checkout":
+            # A real, local fixture checkout of a different pin. Do not fetch
+            # SAM or fabricate an observed checkout of its recorded commit.
+            env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+            env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_CONFIG_SYSTEM=os.devnull, GIT_TERMINAL_PROMPT="0")
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", "-c", f"core.hooksPath={os.devnull}", "-c", "commit.gpgsign=false",
+                     "-c", "user.name=Preview fixture", "-c", "user.email=fixture@example.test",
+                     "-C", str(destination), *args],
+                    check=True, capture_output=True, text=True, env=env,
+                ).stdout.strip()
+
+            git("init", "--quiet", "--template=")
+            git("remote", "add", "origin", SAM_REPO)
+            git("add", "keep.txt")
+            git("commit", "--quiet", "-m", "Local protected checkout fixture")
+            observed_commit = git("rev-parse", "HEAD")
+            assert observed_commit != SAM_COMMIT
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("read-only preview attempted allocation, launch or live HTTP")
+
+    # public_case already guards installation, alignment, Runtime launches
+    # and live HTTPX traffic, and _command snapshots all protected paths.
+    monkeypatch.setattr(placement, "_runpod_leases", forbidden)
+    monkeypatch.setattr(RunPodMachine, "claim", forbidden)
+    monkeypatch.setattr(RunPodMachine, "start", forbidden)
+    monkeypatch.setattr(comfy_target, "open_comfy_http", forbidden)
+    target_reads, launch_reads = [], []
+
+    def recorded_target(self, path, payload=None, **kwargs):
+        assert self.target.kind == "attached" and self.target.url == endpoint
+        assert payload is None and scenario != "unallocated_runpod"
+        target_reads.append(path)
+        if path == "/system_stats":
+            return {"system": {}} if known_destination else {}
+        assert known_destination and path == "/internal/folder_paths"
+        return {"custom_nodes": [str(nodes)]}
+
+    def recorded_launch(server):
+        assert known_destination and server == {"url": endpoint, "base_dir": str(attached)}
+        launch_reads.append(server)
+        return {"python": str(python)}
+
+    # Only the selected attached endpoint/process evidence is recorded.
+    # Agent still resolves the target, and VibeComfy observes the real local path.
+    monkeypatch.setattr(comfy_target.ComfyTargetClient, "request_json", recorded_target)
+    monkeypatch.setattr(local, "_observed_launch_facts", recorded_launch)
+    before = snapshot(case.root)
+    result = _command(case, capsys, str(source), "--placement", selector,
+                      "--add", SAM_REPO + "@main", "--json", "--dry-run")
+    assert snapshot(case.root) == before
+    assert result["status"] == "blocked" and len(case.calls) == 1 and case.git_calls
+    value = result["plan"]
+    assert value == case.calls[0]["plan"] and value["digest"] == _digest(value)
+    target = value["target"]
+    node, = [item for item in value["requirements"] if item["kind"] == "node"]
+    assert node["source"] == {"repo": SAM_REPO, "commit": SAM_COMMIT}
+    assert node["source_tree"] == _json(case.files / "sam.source-inspection.json")
+    assert node["packages"] and all(package["observed"] == "unknown" for package in node["packages"])
+    assert node["action"]["kind"] == "manual" and node["action"]["install_py"] == "never"
+
+    if scenario == "unallocated_runpod":
+        assert target["placement_class"] == "runpod" and target["owner"] is None
+        assert target["machine"] is None and not target_reads and not launch_reads
+        assert "remote_apply_out_of_scope" in {gap["code"] for gap in value["gaps"]}
+    else:
+        assert target["placement_class"] == "attached" and target["owner"] == "human"
+        assert target["endpoint"] == endpoint
+        assert target_reads == (["/system_stats", "/internal/folder_paths"]
+                                if known_destination else ["/system_stats"])
+        assert len(launch_reads) == int(known_destination)
+    observation = node["observed"]
+    if not known_destination:
+        assert target["root"] is None and target["python"] is None
+        assert target["custom_nodes_root"] is None and node["destination"] is None
+        assert value["target_observed"]["root"]["state"] == "unknown"
+        assert observation["state"] == "unknown" and observation["reason"] == "destination_unknown"
+        assert observation["repo"] is None and observation["commit"] is None
+        assert not attached.exists()
+    else:
+        assert target["root"] == str(attached) and target["custom_nodes_root"] == str(nodes)
+        assert value["target_observed"]["root"]["state"] == "present"
+        assert node["destination"] == str(destination) and observation["state"] == "conflict"
+        if scenario == "non_git_destination":
+            assert observation["reason"] == "not_git_checkout"
+            assert observation["repo"] is None and observation["commit"] is None
+            assert not (destination / ".git").exists()
+        else:
+            assert observation["reason"] == "commit_mismatch"
+            assert observation["repo"] == SAM_REPO and observation["commit"] == observed_commit
+            assert observation["dirty"] is False
+            assert (destination / ".git").is_dir()
+
+    def warning(gap_code, issue_code):
+        gap, = [row for row in value["gaps"] if row["code"] == gap_code]
+        assert gap["requirement"] == node["id"] and gap["state"] == "blocked" and gap["who"] == "human"
+        issue, = [row for row in result["issues"] if row["details"].get("gap") == gap]
+        assert issue["code"] == issue_code and issue["severity"] == "error"
+        fix, = [row for row in result["fixes"] if row["id"] in issue["fix_ids"]]
+        assert fix["who"] == "human" and fix["scope"] == "read_only" and "argv" not in fix
+        assert fix["instruction"]["then_argv"] == [
+            "astrid", "generate", "requirements", str(source), "--placement", selector,
+            "--add", SAM_REPO + "@" + SAM_COMMIT, "--json",
+        ]
+        step = fix["instruction"]["step"]
+        assert "This preview is read-only. Grant-dependent apply is unavailable in Release 17." in step
+        return issue["message"], step
+
+    message, step = warning("human_environment_change", "protected_change")
+    if scenario == "observed_checkout":
+        assert message == "A potential change affecting the observed checkout on the user-owned target is blocked."
+        assert "Keep the observed checkout intact and leave any existing dependencies unchanged." in step
+    else:
+        assert message == "A potential change to a protected or unverified environment is blocked."
+        assert "Verify the target and its ownership." in step
+        assert "Leave any existing node pack and dependencies intact." in step
+        assert "the user's existing environment" not in message and "Keep the existing node pack" not in step
+    assert "choose a separate suitable target, then preview again" in step
+    assert "This is not permission to override protection." in step
+    if known_destination:
+        message, step = warning("node_target_conflict", "pin_conflict")
+        assert message == "The selected target has a node pack conflict."
+        if scenario == "observed_checkout":
+            assert "Keep the observed checkout intact." in step
+        else:
+            assert "Leave the conflicting destination intact." in step
+            assert "Check whether it is a checkout" in step
+            assert "Keep the existing checkout" not in step
+        assert "choose a separate suitable target" in step
+        assert "do not reuse consent after changes" in step
+        assert (destination / "keep.txt").read_text() == "protected fixture content"
+    assert not case.actual.custom_nodes_root.exists() and not (case.root / "entries").exists()
+
+
 @pytest.mark.parametrize("bad_count", [True, -1, 1.5, "12", 2**53])
 def test_actual_public_count_refusals(public_case, capsys, bad_count):
     case = public_case

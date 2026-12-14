@@ -11,8 +11,9 @@ def checkout(rows, *, parent_clips=None):
     return SimpleNamespace(
         bundle={
             "placements": deepcopy(rows),
-            "parent": {"clips": deepcopy(parent_clips or [])},
+            "parent": {"clips": deepcopy(parent_clips or []), "config": {"output": {"fps": 24}}},
         },
+        fps=24,
         _mcache=None,
         clips=lambda: (),
     )
@@ -57,12 +58,14 @@ def test_arrange_refuses_unknown_duration_without_mutation():
     assert tl.bundle["placements"] == original
 
 
-def test_arrange_keeps_fractional_duration_and_exact_adjacency():
+def test_arrange_snaps_starts_to_integer_millisecond_frame_grid():
     tl = checkout([row("occ-a", "shot-a", 0, duration=1000.5), row("occ-b", "shot-b", 1000)])
 
-    _EditMixin.arrange(tl, ["occ-a", "occ-b"], at=0, gap=0)
+    _EditMixin.arrange(tl, ["occ-a", "occ-b"], at=1.01, gap=0)
 
-    assert [r["placement"]["start_ms"] for r in tl.bundle["placements"]] == [0, 1000.5]
+    starts = [r["placement"]["start_ms"] for r in tl.bundle["placements"]]
+    assert starts == [1000, 2000]
+    assert all(isinstance(start, int) for start in starts)
     assert [r["duration_ms"] for r in tl.bundle["placements"]] == [1000.5, 1000]
 
 

@@ -1317,6 +1317,8 @@ def test_held_resume_refuses_unusable_state_or_binding(tmp_path, monkeypatch, fa
 
 
 def test_job_list_constructs_install_sanity_hook_without_preinstall_probe(tmp_path, monkeypatch):
+    assert Path(ps.__file__).resolve() == SCRIPT
+    assert ps.SANITY_CMD == f"/opt/astrid/bin/python {ps.SRC_DIR}/astrid-agent/astrid/packs/runpod/gpu_sanity.py"
     manifest, _document = make_manifest(tmp_path / "manifest")
     session = ps.JobListSession(Namespace(jobs=str(manifest), workdir=str(tmp_path / "session")),
                                 cli=lambda *_args: pytest.fail("unexpected provider call"),
