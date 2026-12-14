@@ -106,7 +106,7 @@ def _invoke(root, capsys, args):
     capture = capsys.readouterr()
     assert snapshot(root) == before
     payload = json.loads(capture.out)
-    assert rc == (2 if payload["status"] == "blocked" else 0)
+    assert rc == (2 if payload["status"] in ("blocked", "refused") else 0)
     return payload, capture
 
 
