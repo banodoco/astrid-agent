@@ -126,6 +126,10 @@ _STEPS = {
                          "--resume. Astrid never restarts it."),
     "manual_recovery": ("This action's effects are unknown; recover them by hand. Astrid will not "
                         "clear an incomplete state, replace a file or reinstall."),
+    "restart_unwitnessed": ("The node pack is installed and verified; the remaining actions did not run "
+                            "and the entry was not published. Astrid never restarts ComfyUI, and it cannot "
+                            "yet verify a restart (there is no restart witness), so --resume stays stopped "
+                            "here until one exists."),
     "published_unacknowledged": ("The entry was published but the publication is not yet "
                                  "acknowledged; run the same command with --resume --recover."),
 }
@@ -827,8 +831,11 @@ def command_envelope(*, status: str, reason: str | None, label: dict, outcome: d
         plan = outcome.get("approved_plan")
         envelope["boundary"] = label
     publication = (outcome or {}).get("publication") or {}
+    barrier = ((outcome or {}).get("restart") or {}).get("barrier") or {}
     if status == "refused":
         step = _REFUSAL_STEPS.get(reason) or _enrollment_step(reason)
+    elif status == "restart_required" and barrier.get("prior_process") is None:
+        step = _STEPS["restart_unwitnessed"]  # an unknown prior process can never be shown replaced
     else:
         step = _STEPS.get(status) or (outcome or {}).get("next_step")
     envelope.update({

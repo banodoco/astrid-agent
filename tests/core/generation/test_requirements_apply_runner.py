@@ -16,7 +16,6 @@ from __future__ import annotations
 import ast
 import contextlib
 import copy
-import hashlib
 import io
 import json
 import os
@@ -35,13 +34,18 @@ from astrid.core.generation import requirements_resume as resume
 from astrid.core.generation.requirements_admission import (
     AuthenticatedContext,
     IssuerIdentity,
-    binding_sha256,
     current_issuer,
     entry_selection,
-    target_binding,
 )
 from astrid.core.generation.requirements_record import RecordRefused
-from tests.core.generation.test_rs15_resume_contract import PAYLOADS, REPO, _git, _models, _upstream, _workflow
+from tests.core.generation.test_rs15_resume_contract import (
+    PAYLOADS,
+    REPO,
+    _git,
+    _models,
+    _upstream,
+    _workflow,
+)
 
 ASTRID = Path(apply_io.__file__).resolve().parents[2]
 CONTEXT = AuthenticatedContext("realm-ws3d", "actor-ws3d", "session-1")
@@ -470,6 +474,7 @@ def test_node_adapter_uses_admitted_records_and_stops_at_an_unproven_restart(tmp
     assert case.installs[0]["code_approvals"] == case.records  # from the admission record
     assert first["restart"]["barrier"]["prior_process"] is None  # no production witness
     assert "--resume" in first["next_step"] and "never restarts" in first["next_step"]
+    assert "cannot yet verify a restart" in first["next_step"]  # no claim that resume will finish
     assert "lock" in case.log and entry_selection(case.root / "entries", "mine") == {"state": "absent"}
     remaining = len(first["blocked"])
     case.requests.clear()

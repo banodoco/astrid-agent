@@ -56,7 +56,13 @@ from .requirements_custody import (
     _read,
     _write_new,
 )
-from .requirements_record import RecordRefused, canonical, check_hex32, check_identifier, strict_loads
+from .requirements_record import (
+    RecordRefused,
+    canonical,
+    check_hex32,
+    check_identifier,
+    strict_loads,
+)
 from .requirements_resume import ApplyRefused
 
 BINDING_SCHEMA = "astrid.requirements-custody-binding.draft1"
