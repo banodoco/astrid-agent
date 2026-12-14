@@ -506,18 +506,46 @@ def describe_seams() -> str:
 
 
 def _production_build(args):
-    """Bind the RS1.5 seams for one invocation; refuses until RS1.5 merges."""
-    rs15_custody()
-    raise ApplyRefused("custody_unavailable")  # pragma: no cover - rs15_custody raises
+    """Read-only admission for one CLI invocation, then the RS1.5 binding.
+
+    In order, with no write: recompute the public plan exactly as the preview
+    does (same producer, options and consent retry) and require the requested
+    digest; refuse a bare or stale code; admit node code through P56 (code
+    outside the catalog or baked pins needs ``--consent code=CODE``). Only
+    then bind RS1.5 custody, which refuses ``custody_unavailable`` until RS1.5
+    merges. Plan applicability, pins and target checks run under custody in
+    ``apply_requirements``.
+    """
+    from . import requirements
+
+    source, value, valid, plan_digest = requirements.apply_snapshot(args)
+    if value["digest"] != args.apply:
+        raise ApplyRefused("plan_changed")
+    snapshot = ApprovedSnapshot.capture(
+        value, source=str(source), plan_digest=plan_digest, grant=None,
+        # Which saved entry receives the action record is the RS1.5
+        # publisher's binding; a FILE apply names none yet.
+        selected_entry={"entry": None, "binding": "rs1.5_publisher"})
+    try:
+        if not valid:
+            raise ApplyRefused("needs_code_consent")
+        consent = tuple(getattr(args, "consent", ()) or ())
+        authority = P56Authority(retry_argv=("astrid", "generate", "requirements", str(source)))
+        if authority.authorize(snapshot, None, consent).allowed is not True:
+            raise ApplyRefused("not_authorized")
+        rs15_custody()
+        raise ApplyRefused("custody_unavailable")  # pragma: no cover - rs15_custody raises
+    except ApplyRefused as exc:
+        exc.snapshot = snapshot
+        raise
 
 
 def apply_main(args, *, build=None, output=None, errors=None, platform: str | None = None) -> int:
     """Handler for ``generate requirements FILE --apply DIGEST [--consent code=...]``.
 
-    It is not registered on the CLI yet: the retained Release 17 preview
-    asserts that ``requirements`` has no ``--apply`` (see the WS-3 blockers).
     The beta notice goes to stderr before any work, and the outcome envelope
-    (with the same notice) to stdout, on every outcome.
+    (with the same notice) to stdout, on every outcome. Exit 0 only when the
+    outcome is ``ready``.
     """
     import sys
 
@@ -538,7 +566,7 @@ def apply_main(args, *, build=None, output=None, errors=None, platform: str | No
         envelope = apply_envelope(result)
     except ApplyRefused as exc:
         exc.platform = exc.platform or label
-        envelope = apply_envelope(exc, snapshot=snapshot)
+        envelope = apply_envelope(exc, snapshot=snapshot or getattr(exc, "snapshot", None))
     print(json.dumps(envelope, indent=2, sort_keys=True), file=output)
     return 0 if envelope["status"] == "ready" else 2
 

@@ -626,14 +626,30 @@ def test_rs15_seams_are_named_and_custody_is_unbound_until_rs15_merges():
 
 
 @pytest.mark.parametrize("system", ["linux", "darwin", "win32"])
-def test_apply_entry_shows_the_notice_and_refuses_until_rs15_custody(world, system):
+def test_apply_entry_shows_the_notice_and_refuses_until_rs15_custody(world, system, monkeypatch):
+    from astrid.core.generation import requirements
+
+    # The fresh public plan stands in for the WS-9 producer read.
+    monkeypatch.setattr(requirements, "apply_snapshot",
+                        lambda args: (Path(world.source), copy.deepcopy(world.plan), True, digest))
     out, err = textio.StringIO(), textio.StringIO()
     snapshot = capture(world)
     args = SimpleNamespace(apply=snapshot.digest, consent=[world.code])
     assert apply_main(args, output=out, errors=err, platform=system) == 2
     envelope = json.loads(out.getvalue())
     assert (envelope["status"], envelope["reason"]) == ("refused", "custody_unavailable")
+    assert envelope["plan"] == world.plan and envelope["approved_digest"] == world.plan["digest"]
     assert world.files() == [] and world.requests == []
+    # Before custody, read-only: digest mismatch, then P56 code admission.
+    for consent, requested, reason in (([world.code], "0" * 64, "plan_changed"),
+                                       ([], snapshot.digest, "not_authorized"),
+                                       (["user_env"], snapshot.digest, "not_authorized"),
+                                       (["code=000000000000"], snapshot.digest, "not_authorized")):
+        out = textio.StringIO()
+        args = SimpleNamespace(apply=requested, consent=consent)
+        assert apply_main(args, output=out, errors=textio.StringIO(), platform=system) == 2
+        assert json.loads(out.getvalue())["reason"] == reason
+    assert world.files() == [] and world.requests == [] and world.installs == []
     if system == "linux":
         assert err.getvalue() == "" and envelope["notice"] is None
     else:
