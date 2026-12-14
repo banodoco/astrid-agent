@@ -312,18 +312,30 @@ def _linux_ancestor_chain(snapshot, start: int):
     would drop a real ancestor. A parent the producer could not verify only
     because it is not a live identity row is answered by its own validated
     topology and the same ordering. A cycle or an overlong walk proves nothing.
+
+    One exception to strict ordering: a parent started in the same clock tick
+    as its child (a shell that forks its command at once) is accepted only
+    when the producer itself verified that edge: both are live identity rows
+    of this census and the child's parent edge is not unverified. A pid
+    reused by another process within that same tick is not excluded by the
+    census; it would need the pid space to wrap inside one tick.
     """
-    chain, node, child_ticks = [], start, None
+    chain, node, child, child_ticks = [], start, None, None
     limit = len(getattr(snapshot, "topology", {})) + len(snapshot) + 1
     unknown = getattr(snapshot, "unknown", {})
+    unverified = getattr(snapshot, "unverified_parents", ())
     while node != 0:
         if len(chain) > limit or any(node == pid for pid, _ in chain) or node in unknown:
             return None
         record = _linux_chain_record(snapshot, node)
-        if record is None or (child_ticks is not None and not record[1] < child_ticks):
+        if record is None:
+            return None
+        if child_ticks is not None and not record[1] < child_ticks and not (
+                record[1] == child_ticks and child in snapshot and node in snapshot
+                and child not in unverified):
             return None
         chain.append((node, record[1]))
-        node, child_ticks = record[0], record[1]
+        node, child, child_ticks = record[0], node, record[1]
     return chain
 
 

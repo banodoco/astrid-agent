@@ -1349,3 +1349,21 @@ def test_l5_coverage_without_a_launch_record_still_names_the_row(l4):
                         classified=[L4_INIT, L4_KTHREADD, L4_SUBREAPER, L4_AGENT, (901, 150, 150, 150, 2001)])
     assert not _l4_complete(census, recorded=None)
     assert census.coverage_detail.startswith("row 901 ") and "launcher adopter chain unknown" in census.coverage_detail
+
+
+def test_l5_launcher_chain_accepts_a_same_tick_parent_only_on_a_verified_edge(l4):
+    from astrid.core.execution import platform_helpers
+
+    # CI: a step shell forks pytest in the same tick; both live rows, edge verified.
+    shell = (200, 1, 200, 200, 500)
+    census = _l4_census(live=[L4_LAUNCHER, L4_ROOT, shell], classified=[L4_INIT])
+    assert platform_helpers._linux_ancestor_chain(census, LAUNCHER) == [(LAUNCHER, 500), (200, 500), (1, 2)]
+    flagged = _l4_census(live=[L4_LAUNCHER, L4_ROOT, shell], classified=[L4_INIT], edges=[LAUNCHER])
+    assert platform_helpers._linux_ancestor_chain(flagged, LAUNCHER) is None  # the producer did not verify it
+    classified = _l4_census(live=[L4_LAUNCHER, L4_ROOT], classified=[L4_INIT, shell])
+    assert platform_helpers._linux_ancestor_chain(classified, LAUNCHER) is None  # parent not a live identity
+    younger = _l4_census(live=[L4_LAUNCHER, L4_ROOT, (200, 1, 200, 200, 501)], classified=[L4_INIT])
+    assert platform_helpers._linux_ancestor_chain(younger, LAUNCHER) is None  # a younger parent never
+    via_classified = _l4_census(live=[(LAUNCHER, 210, LAUNCHER, LAUNCHER, 500), L4_ROOT, (220, 1, 220, 220, 400)],
+                                classified=[L4_INIT, (210, 220, 210, 210, 400)])
+    assert platform_helpers._linux_ancestor_chain(via_classified, LAUNCHER) is None  # child not a live identity
