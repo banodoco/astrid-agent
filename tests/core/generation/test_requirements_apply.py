@@ -937,6 +937,7 @@ class RequirementsApplyTests(unittest.TestCase):
                     self.assertFalse(label["beta"])
                     self.assertEqual(label["protected_boundary"], "qualified_on_linux_hosted_ci")
                     self.assertIsNone(envelope["notice"])
+                    self.assertIsNone(label["notice"])
                 else:
                     self.assertTrue(label["beta"])
                     self.assertEqual(label["protected_boundary"], "not_proven")
@@ -955,6 +956,9 @@ class RequirementsApplyTests(unittest.TestCase):
         self.assertEqual(result.platform["beta"], not sys.platform.startswith("linux"))
         if result.platform["beta"]:
             self.assertIn(BETA_REPORT_URL, apply_envelope(result)["notice"])
+            self.assertEqual(apply_envelope(result)["notice"], BETA_NOTICE)
+        else:
+            self.assertIsNone(apply_envelope(result)["notice"])
 
     def test_apply_transport_preserves_public_snapshot(self):
         refused = self.refuse("plan_changed", digest="0" * 64, platform="darwin")

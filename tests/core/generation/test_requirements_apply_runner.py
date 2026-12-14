@@ -583,3 +583,68 @@ def test_cli_help_names_enrollment_entry_and_resume(capsys):
     words = " ".join(capsys.readouterr().out.split())
     assert "--reenroll" in words and "not carried forward" in words
     assert "do not protect against other programs running as you" in words
+
+
+def test_no_cli_apply_path_reaches_the_ws3_reference_coordinator(models, monkeypatch, capsys):
+    """Lead ruling #2449 7687896902 (2): profile the actual call path.
+
+    Every apply route is driven through the real ``astrid generate`` argparse
+    wiring (console -> gateway -> generation CLI -> requirements.main ->
+    apply_main); only the Runtime handshake and the transfer edge are seams.
+    No function of the retained WS-3 reference coordinator or its ApplyIO
+    runs on any of them, and RS1.5's runner does.
+    """
+    import sys
+    import threading
+
+    from astrid import console
+
+    real = apply_io._production_build
+    monkeypatch.setattr(apply_io, "_production_build", lambda args, **kw: real(
+        args, live=lambda: CONTEXT, bindings=models.bindings, writers=models.writers))
+    monkeypatch.setattr(enrollment, "live_context", lambda: CONTEXT)
+    seen: set[tuple[str, str]] = set()
+
+    def profile(frame, event, arg):
+        if event == "call":
+            seen.add((Path(frame.f_code.co_filename).name, frame.f_code.co_qualname))
+
+    def generate(*argv):
+        rc = console.main(["generate", *argv])
+        return rc, json.loads(capsys.readouterr().out)
+
+    digest = models.plan["digest"]
+    base = ("requirements", str(models.source), "--placement", "managed", "--apply", digest)
+    first = _first_model(models)
+    outcomes = []
+    sys.setprofile(profile)
+    threading.setprofile(profile)
+    try:
+        outcomes.append(generate(*base, "--entry", "mine"))           # before enrollment
+        outcomes.append(generate("requirements-enroll"))
+        models.blobs[first] = b"d" * len(PAYLOADS[first])
+        outcomes.append(generate(*base, "--entry", "mine"))           # initial -> partial
+        models.blobs[first] = PAYLOADS[first]
+        outcomes.append(generate(*base, "--entry", "mine"))           # never a new start
+        outcomes.append(generate(*base, "--inspect"))
+        outcomes.append(generate(*base, "--resume"))
+    finally:
+        sys.setprofile(None)
+        threading.setprofile(None)
+    assert [(rc, out["status"], out.get("reason")) for rc, out in outcomes] == [
+        (2, "refused", "custody_unavailable"), (0, "enrolled", None), (2, "partial", "action_failed"),
+        (2, "refused", "fresh_reset_forbidden"), (0, "inspected", None), (0, "complete", None)]
+    reference = {("requirements_apply.py", name) for name in (
+        "apply_requirements", "_apply", "apply_envelope", "ApprovedSnapshot.capture", "_states", "_result")}
+    reference |= {("requirements_apply_io.py", name) for name in (
+        "P56Authority.authorize", "ExactActionWriters.execute", "ExactActionWriters._download",
+        "ExactActionWriters._restore", "ExactActionWriters.verify", "ExactActionWriters.retryable",
+        "ExactActionWriters.restart_ready", "ExactActionWriters.target_lock")}
+    reference |= {key for key in seen if key[0] == "requirements_apply_io.py"
+                  and key[1].startswith("ComposedApplyIO.")}
+    assert seen & reference == set()
+    assert {("requirements_resume.py", f"OperationRunner.{name}") for name in ("start", "resume", "inspect")
+            } <= seen
+    assert {("requirements_apply_io.py", "apply_main"), ("requirements_apply_io.py", "_production_build"),
+            ("requirements_apply_io.py", "ModelFetchWriter.execute"), ("requirements.py", "main"),
+            ("requirements_enrollment.py", "main")} <= seen

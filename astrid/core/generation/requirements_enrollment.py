@@ -105,8 +105,15 @@ REFUSAL_STEPS = {
         "and nothing was changed."),
     "home_already_provisioned": (
         "A custody home or witness already exists where enrollment would create one, without a "
-        "binding that names it. Inspect it yourself; Astrid never adopts or deletes it. Nothing "
-        "was changed."),
+        "binding that names it (for example an earlier enrollment that stopped before writing "
+        "its binding). Astrid never adopts or deletes it: remove it by hand and enroll again, or "
+        "adopt it by hand. Nothing was changed."),
+    # Formatted with the two paths of the home this enrollment just created.
+    "custody_enrollment_incomplete": (
+        "Enrollment created the custody home at {home_root} and its witness at {witness_root}, "
+        "but could not write the binding that names them, so apply cannot use them. Astrid never "
+        "adopts or deletes a home on its own: remove both directories by hand and run `"
+        + ENROLL_COMMAND + "` again, or adopt them by hand. Nothing else was changed."),
     **{code: ("The enrolled custody home failed its integrity checks (missing, not owner-only, or "
               "its witness does not match). Astrid never repairs, replaces or re-creates it on its "
               "own; inspect it yourself. Nothing was written.")
@@ -234,7 +241,10 @@ def enroll(context: AuthenticatedContext, *, issuer: IssuerIdentity | None = Non
     ``reenroll`` is only for an upgrade: the binding must exist, belong to
     the same realm and actor, and name a different issuer. It creates a fresh
     home at the next epoch and switches the binding; the old home and its
-    operations stay where they are, untouched and not carried forward.
+    operations stay where they are, untouched and not carried forward. If the
+    binding cannot be written after the home was created, this refuses
+    ``custody_enrollment_incomplete`` naming that unbound home, which is left
+    in place for the owner to remove or adopt by hand.
     """
     issuer = current_issuer() if issuer is None else issuer
     root = custody_root(environ)
@@ -262,12 +272,18 @@ def enroll(context: AuthenticatedContext, *, issuer: IssuerIdentity | None = Non
                "home_id": home_id, "home_epoch": epoch, "realm_id": context.realm_id,
                "actor_id": context.actor_id, "issuer": issuer.as_dict()}
     payload = canonical(_validate_binding(binding))
-    if previous is None:
-        _write_new(path, payload)
-        from runtime_protocol import platform as native
-        native.fsync_directory(os.fspath(root))
-    else:
-        _atomic_write(path, payload)
+    try:
+        if previous is None:
+            _write_new(path, payload)
+            from runtime_protocol import platform as native
+            native.fsync_directory(os.fspath(root))
+        else:
+            _atomic_write(path, payload)
+    except OSError:
+        # The home now exists without a binding. Name it; never remove it.
+        refusal = ApplyRefused("custody_enrollment_incomplete")
+        refusal.paths = {"home_root": str(home_root), "witness_root": str(witness_root)}
+        raise refusal from None
     return binding
 
 
@@ -288,13 +304,17 @@ def live_context() -> AuthenticatedContext:
 
 
 def enrollment_envelope(binding: dict | None, *, refused: str | None = None,
-                        previous_epoch: int | None = None, platform: str | None = None) -> dict:
+                        previous_epoch: int | None = None, platform: str | None = None,
+                        paths: dict | None = None) -> dict:
     """The command's JSON output: what was created, or the named refusal."""
     label = boundary_status(platform)
     if refused is not None:
+        step = REFUSAL_STEPS.get(refused, "Nothing was changed.")
+        if paths:
+            step = step.format(**paths)
         return {"schema": ENROLLMENT_SCHEMA, "status": "refused", "reason": refused,
-                "binding": None, "next_step": REFUSAL_STEPS.get(refused, "Nothing was changed."),
-                "platform": label, "notice": label["notice"]}
+                "binding": None, "next_step": step, "platform": label, "notice": label["notice"],
+                **({"unbound_home": dict(paths)} if paths else {})}
     statement = (f"Enrolled a custody home for requirements --apply at {binding['home_root']}, with its "
                  f"witness at {binding['witness_root']}, for realm {binding['realm_id']} and actor "
                  f"{binding['actor_id']}. Apply uses it from now on. These are owner-only files of "
@@ -328,7 +348,8 @@ def main(args, *, output=None, errors=None, context: Callable[[], AuthenticatedC
         envelope = enrollment_envelope(binding, previous_epoch=previous["home_epoch"] if previous else None,
                                        platform=platform)
     except ApplyRefused as exc:
-        envelope = enrollment_envelope(None, refused=exc.code, platform=platform)
+        envelope = enrollment_envelope(None, refused=exc.code, platform=platform,
+                                       paths=getattr(exc, "paths", None))
     print(json.dumps(envelope, indent=2, sort_keys=True), file=output)
     if envelope["status"] == "enrolled":
         print(envelope["next_step"], file=errors)

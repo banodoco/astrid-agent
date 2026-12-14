@@ -244,3 +244,49 @@ def test_enroll_command_without_a_runtime_session_creates_nothing():
     envelope = json.loads(out.getvalue())
     assert (rc, envelope["reason"]) == (2, "runtime_session_unavailable")
     assert not enrollment.custody_root().exists()
+
+
+@pytest.mark.parametrize("reenroll", [False, True])
+def test_a_failed_binding_write_refuses_and_names_the_unbound_home(reenroll):
+    # Lead ruling #2449 7687896902 (3): OperationHome.enroll has created the
+    # home, then the binding write fails. A named refusal with the paths and
+    # the next step; Astrid never adopts or deletes that home.
+    if reenroll:
+        first = enrollment.enroll(CONTEXT, issuer=OLD_ISSUER)
+    real_write, real_atomic = enrollment._write_new, enrollment._atomic_write
+
+    def failing(real):
+        def write(path, data):
+            if Path(path).name == enrollment.BINDING_NAME:
+                raise OSError("disk full")
+            return real(path, data)
+        return write
+
+    root = enrollment.custody_root()
+    epoch = 2 if reenroll else 1
+    home, witness = root / f"home-{epoch}", root / f"witness-{epoch}"
+    out = io.StringIO()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(enrollment, "_write_new", failing(real_write))
+        patch.setattr(enrollment, "_atomic_write", failing(real_atomic))
+        rc = enrollment.main(SimpleNamespace(reenroll=reenroll), output=out, errors=io.StringIO(),
+                             context=lambda: CONTEXT)
+    envelope = json.loads(out.getvalue())
+    assert (rc, envelope["status"], envelope["reason"]) == (2, "refused", "custody_enrollment_incomplete")
+    assert envelope["unbound_home"] == {"home_root": str(home), "witness_root": str(witness)}
+    step = envelope["next_step"]
+    assert str(home) in step and str(witness) in step
+    assert "remove both directories by hand" in step and "adopt them by hand" in step
+    assert "never adopts or deletes" in step
+    # The created home stays exactly where it is; nothing points at it.
+    assert home.is_dir() and witness.is_dir() and (home / "home.json").is_file()
+    if reenroll:
+        assert enrollment.load_binding() == first  # the old binding is unchanged
+    else:
+        assert not enrollment.binding_path().exists()
+        _refused("custody_unavailable", enrollment.open_home, CONTEXT)
+    # A later enrollment neither adopts nor deletes it.
+    created = _tree(root)
+    _refused("home_already_provisioned", enrollment.enroll, CONTEXT, reenroll=reenroll)
+    assert "remove it by hand" in enrollment.REFUSAL_STEPS["home_already_provisioned"]
+    assert _tree(root) == created

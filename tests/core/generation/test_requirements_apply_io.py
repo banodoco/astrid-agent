@@ -618,6 +618,7 @@ def test_this_runner_applies_and_is_labelled_for_its_platform(tmp_path, monkeypa
     linux = sys.platform.startswith("linux")
     assert result.platform["beta"] is (not linux)
     assert (apply_envelope(result)["notice"] is None) is linux
+    assert apply_envelope(result)["notice"] == (None if linux else BETA_NOTICE)
 
 
 def test_rs15_seams_are_named_and_custody_is_unbound_until_rs15_merges():
@@ -658,26 +659,45 @@ def test_apply_entry_shows_the_notice_and_refuses_until_rs15_custody(world, syst
         assert err.getvalue() == "" and envelope["notice"] is None
     else:
         assert BETA_REPORT_URL in err.getvalue() and envelope["notice"] in err.getvalue()
+    # WS-3d (Lead ruling #2449 7687896902): Linux is non-beta with no notice;
+    # every other platform carries exactly the one BETA_NOTICE.
+    assert envelope["platform"]["beta"] is (system != "linux")
+    assert envelope["notice"] == (None if system == "linux" else BETA_NOTICE)
     # Bound to the one coordinator (WS-3d: RS1.5's OperationRunner over the
     # enrolled custody home; fake transfer writers here), the same entry
     # applies the plan. Replaces the retired WS-3 build tuple and its "ready".
     from astrid.core.generation.requirements_apply_io import _production_build
-    from astrid.core.generation.requirements_enrollment import enroll
+    from astrid.core.generation.requirements_enrollment import custody_root, enroll
     from tests.core.generation.test_rs15_resume_contract import _build
 
     out, err = textio.StringIO(), textio.StringIO()
     case = _build(world.root.parent / "second", monkeypatch, with_node=False)
-    enroll(case.context)
     monkeypatch.setattr(requirements, "apply_snapshot", lambda args: (
         case.source, copy.deepcopy(case.plan), True, case.producer.plan_digest))
     args = SimpleNamespace(apply=case.plan["digest"], consent=[], entry="mine")
-    code = apply_main(args, build=lambda a: _production_build(a, live=lambda: case.context,
-                                                                bindings=case.bindings),
-                      output=out, errors=err, platform=system)
+    contexts = []
+
+    def build(a):
+        return _production_build(a, live=lambda: contexts.append(1) or case.context, bindings=case.bindings)
+
+    # Same seams, before enrollment: a named refusal, non-zero exit, no
+    # Runtime contact and no writes on the target, entry or custody.
+    targets = sorted(p for p in Path(case.target["root"]).rglob("*"))
+    assert apply_main(args, build=build, output=out, errors=textio.StringIO(), platform=system) == 2
+    refused_envelope = json.loads(out.getvalue())
+    assert (refused_envelope["status"], refused_envelope["reason"]) == ("refused", "custody_unavailable")
+    assert contexts == [] and case.models.calls == [] and case.imports == []
+    assert sorted(p for p in Path(case.target["root"]).rglob("*")) == targets
+    assert not (case.root / "entries" / "mine").exists() and not custody_root().exists()
+    out = textio.StringIO()
+    enroll(case.context)
+    code = apply_main(args, build=build, output=out, errors=err, platform=system)
     envelope = json.loads(out.getvalue())
     assert (code, envelope["status"], envelope["published"]) == (0, "complete", True)
     assert envelope["plan"] == case.plan and envelope["approved_digest"] == case.plan["digest"]
     assert (BETA_REPORT_URL in err.getvalue()) is (system != "linux")
+    assert envelope["platform"]["beta"] is (system != "linux")
+    assert envelope["notice"] == (None if system == "linux" else BETA_NOTICE)
 
 
 def test_apply_entry_refuses_a_malformed_digest_without_reading(world):
