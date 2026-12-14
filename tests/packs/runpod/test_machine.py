@@ -1193,10 +1193,11 @@ def test_the_selection_ships_only_collection_packs_a_committed_group_admits(tmp_
     assert read_pin(pack / "PIN") == pin and pack_digest(pack) == digest
 
     def commit(*, admitted_digest=digest, removals=()):
+        revision = 1
         state = {"version": 1, "revision": revision, "transaction_id": "c" * 32, "removals": list(removals),
                  "refresh": None, "admissions": {"dropin": {
                      "packId": "dropin", "sourceDigest": admitted_digest,
-                     "committedRevision": 1, "transactionId": "c" * 32}}}
+                     "committedRevision": revision, "transactionId": "c" * 32}}}
         (collection / ".group.json").write_text(json.dumps(state))
 
     # A listed folder with a PIN, but no committed transaction, selects nothing.
