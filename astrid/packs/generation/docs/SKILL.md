@@ -262,9 +262,11 @@ refuses `plan_changed`; recheck and show the new plan. After a failure,
 restart or interruption, run the same command with `--resume` (only remaining
 actions run; a retry is never a new start) or `--inspect` (read-only). Astrid
 never restarts ComfyUI and cannot yet verify a restart, so a plan that installs
-a node pack stops at `restart_required` and does not finish through apply yet.
-A plan the writers cannot apply (for example an unknown download size or a
-model inside a node pack) refuses `not_applicable` and lists its `blockers`.
+a node pack does not finish through apply yet: today its install size is not
+measured, so it refuses up front, and it would otherwise stop at
+`restart_required`. A plan the writers cannot apply (for example an unknown
+disk need or a model inside a node pack) refuses `not_applicable` and lists
+its `blockers`.
 After an Astrid or VibeComfy upgrade apply refuses `untrusted_issuer`;
 `astrid generate requirements-enroll --reenroll` starts a new custody home and
 does not carry old operations forward. On macOS and Windows apply is a beta

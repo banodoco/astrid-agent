@@ -79,8 +79,13 @@ def _with_disk_evidence(public_plan):
     The producer takes ``required_disk_bytes`` on the selected target. The
     Agent, not the producer, owns the fetch staging rule, so measure it from
     the first public plan and let the same producer emit the final plan and
-    digest. Preview and apply reads therefore stay byte-identical.
+    digest. Preview and apply reads therefore stay byte-identical. The raw
+    producer stays reachable as ``__wrapped__``: a resume rereads the plan for
+    the approved target, which already carries the measured need (WS-3d).
     """
+    from functools import wraps
+
+    @wraps(public_plan)
     def plan(source, **options):
         target = options["target"]
         value = public_plan(source, **options)

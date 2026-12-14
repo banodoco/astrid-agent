@@ -85,10 +85,16 @@ def _case(tmp_path, monkeypatch, *, with_node=False, in_pack_model=False):
     python.parent.mkdir(parents=True)
     python.write_bytes(b"#!fixture interpreter bytes\n")
     python.chmod(0o755)
+    # Download-only plans use the real WS-3c measurement: the selected target
+    # reports required_disk_bytes None, exactly as selected_target() does, and
+    # the preview's producer binds the measured need into the plan. Node plans
+    # keep a fixed fixture value (WS-3c cannot measure a node install yet).
+    measured = not with_node
     target = {"placement_class": "local", "location": "local", "owner": "astrid", "root": str(managed),
               "python": str(python), "comfyui_root": str(comfy), "models_root": str(comfy / "models"),
-              "custom_nodes_root": str(comfy / "custom_nodes"), "capacity_bytes": 10**9,
-              "required_disk_bytes": 4096}
+              "custom_nodes_root": str(comfy / "custom_nodes"),
+              "capacity_bytes": 10**12 if measured else 10**9,
+              "required_disk_bytes": None if measured else 4096}
 
     def inspect_source(repo, revision, **kwargs):
         assert (repo, revision) == (REPO, commit)
@@ -101,14 +107,15 @@ def _case(tmp_path, monkeypatch, *, with_node=False, in_pack_model=False):
     models = _models(target)
     options = {"target": target, "add": [f"{REPO}@{commit}"] if with_node else [],
                "add_models": models if in_pack_model else models[:3], "source_inspector": inspect_source}
-    unapproved = producer.public_plan(source, **options)
+    read = requirements.select_public_producer()[0] if measured else producer.public_plan
+    unapproved = read(source, **options)
     records, code = [], None
     if with_node:
         node, = [row for row in unapproved["requirements"] if row["kind"] == "node"]
         code = "code=" + node["approval"]["consent_code"]
         records, valid = requirements._consent_records(unapproved, [code])
         assert valid and records
-    plan = producer.public_plan(source, approvals=records, **options) if records else unapproved
+    plan = read(source, approvals=records, **options) if records else unapproved
     assert plan["gaps"] == []
     log, requests, installs = [], [], []
     blobs = dict(PAYLOADS)
@@ -132,28 +139,32 @@ def _case(tmp_path, monkeypatch, *, with_node=False, in_pack_model=False):
         return "verified" if _git("rev-parse", "HEAD", cwd=path) == pack["revision"] else "mismatch"
 
     live = dict(target)
+    monkeypatch.setattr(requirements, "selected_target", lambda placement: dict(live))
     writers = apply_io.ExactActionWriters(
         managed_target=FakeManaged(target, log), installer=install, pack_state=pack_state,
         http_client=httpx.Client(transport=httpx.MockTransport(serve)))
 
-    def observe_target():
-        return dict(live)
+    if measured:
+        # The production binding: raw producer for RS1.5's reread, LiveTarget observer.
+        bindings, _ = apply_io.production_bindings(SimpleNamespace(placement="managed"), writers=writers)
+    else:
+        def observe_target():
+            return dict(live)
 
-    bindings = resume.ApplyBindings(
-        producer=producer.public_plan, plan_digest=producer.plan_digest, observe_target=observe_target,
-        writers=apply_io.action_writers(writers, observe_target), import_entry=import_as_entry,
-        target_lock=lambda: writers.lock_for(observe_target()),
-        restart_observer=apply_io.restart_observer(writers.restart_witness),
-        producer_options={"source_inspector": inspect_source})
+        bindings = resume.ApplyBindings(
+            producer=producer.public_plan, plan_digest=producer.plan_digest, observe_target=observe_target,
+            writers=apply_io.action_writers(writers, observe_target), import_entry=import_as_entry,
+            target_lock=lambda: writers.lock_for(observe_target()),
+            restart_observer=apply_io.restart_observer(writers.restart_witness),
+            producer_options={"source_inspector": inspect_source})
     case = SimpleNamespace(root=root, source=source, plan=plan, unapproved=unapproved, code=code,
                            records=records, target=target, live=live, writers=writers, bindings=bindings,
                            requests=requests, installs=installs, blobs=blobs, log=log, producer=producer,
-                           contexts=[])
+                           contexts=[], measured=measured)
 
     def snapshot(args):
         # The fresh public plan, as the preview computes it now.
-        fresh = producer.public_plan(source, approvals=records, **options) if records else (
-            producer.public_plan(source, **options))
+        fresh = read(source, approvals=records, **options) if records else read(source, **options)
         return source, fresh, True, producer.plan_digest
 
     monkeypatch.setattr(requirements, "apply_snapshot", snapshot)
@@ -405,6 +416,44 @@ def test_beta_label_on_every_runner_outcome(models):
     assert (rc, envelope["status"]) == (0, "complete")
     assert envelope["platform"] == envelope["boundary"] == admission.boundary_status("darwin")
     assert envelope["notice"] == admission.BETA_NOTICE and envelope["notice"] in err
+
+
+# -- WS-3c's measured disk need under the runner ---------------------------------------
+
+def test_downloads_apply_with_the_real_measured_disk_need(models):
+    measured = models.plan["target"]["required_disk_bytes"]
+    assert models.measured and measured == requirements._required_disk_bytes(models.plan) > 1 << 30
+    assert requirements.selected_target("managed")["required_disk_bytes"] is None
+    # RS1.5 rereads the approved target with the raw producer, never re-measuring.
+    assert models.bindings.producer is requirements.select_public_producer()[0].__wrapped__
+    observer = models.bindings.observe_target
+    assert isinstance(observer, apply_io.LiveTarget) and observer()["required_disk_bytes"] is None
+    enrollment.enroll(CONTEXT)
+    rc, envelope, _ = models.apply()
+    assert (rc, envelope["status"], envelope["published"]) == (0, "complete", True)
+    assert envelope["plan"]["target"]["required_disk_bytes"] == measured
+    assert observer.approved == models.plan and observer()["required_disk_bytes"] == measured
+    # The comparison is not loosened: a changed live target measures differently.
+    models.live["owner"] = "human"
+    assert observer()["required_disk_bytes"] is None
+
+
+def test_resume_after_verified_progress_completes_with_the_measured_target(models):
+    enrollment.enroll(CONTEXT)
+    rows = {row["id"]: row for row in models.plan["requirements"]}
+    last = rows[models.plan["actions"][-1]["requirement"]]["model"]["name"].split(".")[0]
+    models.blobs[last] = b"d" * len(PAYLOADS[last])
+    rc, first, _ = models.apply()
+    assert (rc, first["status"], first["counts"]) == (2, "partial", {"done": 2, "failed": 1, "pending": 0})
+    models.blobs[last] = PAYLOADS[last]
+    models.requests.clear()
+    rc, done, _ = models.apply(resume=True)
+    assert (rc, done["status"], done["published"]) == (0, "complete", True)
+    assert models.requests == [last] and done["operation_id"] == first["operation_id"]
+    assert done["current_digest"] not in (None, models.plan["digest"])
+    header = enrollment.open_home(CONTEXT).load(done["operation_id"]).header
+    assert header["selected_target_binding"]["target"]["required_disk_bytes"] == (
+        models.plan["target"]["required_disk_bytes"])
 
 
 # -- the WS-3 writers as RS1.5 ActionWriter adapters --------------------------------

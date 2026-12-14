@@ -10,10 +10,14 @@ binds it (Lead ruling #2449 7685482696):
   enrollment apply refuses ``custody_unavailable`` and writes nothing;
 - ``ApplyBindings`` maps onto the existing WS-3 seams: the producer and digest
   are ``requirements.select_public_producer`` (the same reviewed producer the
-  preview and ``apply_snapshot`` use), the target observer is
-  ``requirements.selected_target(placement)``, the entry publisher is
-  VibeComfy ``import_as_entry`` and the target lock is the selected managed
-  target's install lock;
+  preview and ``apply_snapshot`` use; for RS1.5's reread of the approved
+  target it is the raw producer, because that target already carries WS-3c's
+  measured ``required_disk_bytes`` and a fresh plan must not re-measure it),
+  the target observer is ``LiveTarget`` over
+  ``requirements.selected_target(placement)``, reporting the measured disk
+  need as the preview displays it, the entry publisher is VibeComfy
+  ``import_as_entry`` and the target lock is the selected managed target's
+  install lock;
 - RS1.5's ``ActionWriter`` contract is met by thin adapters over
   ``ExactActionWriters``: a ``download_model`` action uses the writer under
   ``asset_gaps.apply_attached_model_download`` (``_fetch_into_folder``:
@@ -558,6 +562,31 @@ def restart_observer(witness: Any) -> Callable[[], dict | None] | None:
     return observe if callable(observe) else None
 
 
+class LiveTarget:
+    """RS1.5's live target observer: the selected target as the plan displays it.
+
+    WS-3c binds the transfer owner's measured disk need into the displayed
+    target (``required_disk_bytes``); ``selected_target`` itself reports
+    ``None`` for it. RS1.5 rechecks the displayed target bytes before every
+    write, so once the approved plan is known this observer measures that
+    plan's need on the live target with WS-3c's own rule. It never copies the
+    approved value and never loosens RS1.5's comparison: a changed target
+    measures differently (or unknown) and refuses.
+    """
+
+    def __init__(self, placement: str):
+        self.placement = placement
+        self.approved: dict | None = None
+
+    def __call__(self) -> dict:
+        from . import requirements
+
+        live = dict(requirements.selected_target(self.placement))
+        if self.approved is not None:
+            live["required_disk_bytes"] = requirements._required_disk_bytes({**self.approved, "target": live})
+        return live
+
+
 def _managed_target(target: dict):
     """The selected managed target for the node writer, read-only, or ``None``."""
     if not _managed(target):
@@ -578,15 +607,15 @@ def production_bindings(args, *, writers: ExactActionWriters | None = None) -> t
     from . import requirements
 
     public_plan, plan_digest, _ = requirements.select_public_producer()
-    placement = getattr(args, "placement", "auto")
-
-    def observe_target() -> dict:
-        return requirements.selected_target(placement)
-
+    # RS1.5 rereads the plan for the approved target, which already carries
+    # the measured need; re-measuring would change the target, so the reread
+    # uses the raw producer under WS-3c's wrapper.
+    producer = getattr(public_plan, "__wrapped__", public_plan)
+    observe_target = LiveTarget(getattr(args, "placement", "auto"))
     if writers is None:
         writers = ExactActionWriters(managed_target=_managed_target(observe_target()))
     bindings = ApplyBindings(
-        producer=public_plan, plan_digest=plan_digest, observe_target=observe_target,
+        producer=producer, plan_digest=plan_digest, observe_target=observe_target,
         writers=action_writers(writers, observe_target), import_entry=import_as_entry,
         target_lock=lambda: writers.lock_for(observe_target()),
         restart_observer=restart_observer(writers.restart_witness))
@@ -801,6 +830,8 @@ def _production_build(args, *, live: Callable[[], Any] | None = None, environ=No
         approved = plan
         if intent == "resume":
             approved = runner.inspect(requested_digest=requested)["approved_plan"]
+        if isinstance(bindings.observe_target, LiveTarget):
+            bindings.observe_target.approved = approved
         blockers = writers.blockers(approved) if writers is not None and approved is not None else ()
         if intent != "inspect" and blockers:
             refusal = ApplyRefused("not_applicable")
@@ -889,6 +920,7 @@ def apply_main(args, *, build=None, output=None, errors=None, platform: str | No
 
 
 __all__ = ["BoundApply", "ComposedApplyIO", "EffectProjection", "EntryPublisher", "ExactActionWriters",
+           "LiveTarget",
            "ModelFetchWriter", "NONBLOCKING_GAPS", "NodeRestoreWriter", "OperationCustody",
            "P56Authority", "RS15_SEAMS", "RestartWitness", "UnprovenRestartWitness", "action_writers",
            "apply_main", "command_envelope", "describe_seams", "production_bindings", "restart_observer",
