@@ -197,6 +197,8 @@ def _intent_groups(description: dict[str, Any]) -> str:
             lines.append(f"  {contribution['id']}: {contribution['skill_section']}")
             lines.append(f"    Choose when: {contribution['choose_when']}")
             lines.append(f"    Gives up: {contribution['gives_up']}")
+            if 'library' in contribution:
+                lines.append(f"    Library: {json.dumps(contribution['library'], sort_keys=True, ensure_ascii=False)}")
         lines.append('')
     return '\n'.join(lines).rstrip() or 'No intent sections declared.'
 
