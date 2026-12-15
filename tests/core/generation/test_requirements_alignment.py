@@ -1,4 +1,5 @@
 """Executable WS-16 draft contract, with fake F4 and WS-3 only."""
+import json
 from dataclasses import replace
 from typing import Any
 
@@ -162,3 +163,73 @@ def test_shared_apply_error_is_not_rewritten_or_retried(shared: Shared) -> None:
     assert caught.value is failure
     assert len(shared.calls) == 1
     assert not shared.writes
+
+
+def test_fetch_models_command_reads_and_applies_through_the_shared_seam(monkeypatch, capsys):
+    """The fetch-models command calls the seam's plan and apply, not a second path."""
+    from types import SimpleNamespace
+
+    from astrid.core.generation import asset_gaps
+
+    plan = {'entry': 'z-image', 'mode': 't2i', 'target': 'http://127.0.0.1:8188',
+            'files': [{'file': 'a.bin', 'folder': '/tmp/models', 'url': 'https://huggingface.co/x/a.bin',
+                       'bytes': 3, 'sha256': 'b' * 64}],
+            'present': [], 'manual': [], 'total_bytes': 3, 'margin_bytes': 1, 'free_bytes': 9,
+            'peak_bytes': 6, 'partial_bytes': [], 'space_ok': True, 'plan_sha256': 'c' * 64}
+    applied, reads = [], []
+    monkeypatch.setattr(asset_gaps, 'plan_attached_model_download',
+                        lambda *args, **kwargs: reads.append('plan') or plan)
+    monkeypatch.setattr(asset_gaps, 'apply_attached_model_download',
+                        lambda *args, plan_sha256, **kwargs: applied.append(plan_sha256) or {
+                            'downloaded': [{'file': 'a.bin', 'folder': '/tmp/models'}], 'next_step': 'done'})
+    args = SimpleNamespace(entry='z-image', mode='t2i', comfy_url='http://127.0.0.1:8188',
+                           apply='c' * 64, json=True)
+
+    assert asset_gaps.main(args) == 0
+    assert applied == ['c' * 64]
+    assert len(reads) == 2  # the binding read, then the seam's own plan read
+    assert json.loads(capsys.readouterr().out)['next_step'] == 'done'
+
+
+def test_fetch_models_command_keeps_its_refusal_for_a_stale_digest(monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from astrid.core.generation import asset_gaps
+
+    plan = {'entry': 'z-image', 'mode': 't2i', 'target': 'http://127.0.0.1:8188', 'files': [],
+            'plan_sha256': 'c' * 64}
+    monkeypatch.setattr(asset_gaps, 'plan_attached_model_download', lambda *args, **kwargs: plan)
+    monkeypatch.setattr(asset_gaps, 'apply_attached_model_download',
+                        lambda *args, **kwargs: pytest.fail('stale plan applied'))
+    args = SimpleNamespace(entry='z-image', mode='t2i', comfy_url='http://127.0.0.1:8188',
+                           apply='d' * 64, json=True)
+
+    assert asset_gaps.main(args) == 1
+    assert json.loads(capsys.readouterr().err)['error']['code'] == 'plan_changed'
+
+
+def test_align_command_reads_and_applies_through_the_shared_seam(monkeypatch, capsys):
+    """The align command calls the same seam for its read-only report and its apply."""
+    from types import SimpleNamespace
+
+    from astrid.core.generation import asset_alignment as alignment
+
+    report = {'target': {'root': '/tmp/engine', 'models_lock_sha256': 'e' * 64},
+              'entries': [{'id': 'fake', 'modes': [{
+                  'mode': 't2i',
+                  'models': [{'destination': 'diffusion_models/a.safetensors', 'status': 'missing',
+                               'source_url': 'https://huggingface.co/x/a.safetensors'}],
+                  'node_packs': [], 'unlocked': [], 'missing_nodes': [], 'missing_model_choices': []}]}],
+              'status': 'not_ready', 'applied': False}
+    calls = []
+
+    def fake_align(**kwargs):
+        calls.append(kwargs['apply'])
+        return {**report, 'applied': kwargs['apply'], 'status': 'ready' if kwargs['apply'] else 'not_ready'}
+
+    monkeypatch.setattr(alignment, 'align', fake_align)
+    args = SimpleNamespace(entry='fake', all=False, apply=True, consent=['user_env'], json=True)
+
+    assert alignment.main(args) == 0
+    assert calls == [False, False, True]  # the binding read, the seam's plan, its apply
+    assert json.loads(capsys.readouterr().out)['applied'] is True

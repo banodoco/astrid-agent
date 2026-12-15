@@ -851,18 +851,46 @@ def apply_attached_model_download(client, entry_id: str, mode: str, *, plan_sha2
                          'open ComfyUI page, or reload it).'}
 
 
+def _attached_binding(plan: dict[str, Any]):
+    """The fetch-models plan as one shared binding: exact sources and destinations."""
+    from .requirements_alignment import Binding, DesiredRow
+
+    return Binding(('attached', plan['target'], plan['entry'], plan['mode']),
+                   tuple(DesiredRow(row['url'], str(Path(row['folder']) / row['file']), 'verify', 'missing')
+                         for row in plan['files']))
+
+
 def main(args) -> int:
+    from . import requirements_alignment
     from .backends.comfy_target import ComfyTarget, ComfyTargetClient
 
     try:
         client = ComfyTargetClient(ComfyTarget(args.comfy_url, 'attached'))
+        shared = requirements_alignment.CommandPlanApply(
+            binding=_attached_binding,
+            digest=lambda binding, report: report['plan_sha256'],
+            plan=lambda: plan_attached_model_download(client, args.entry, args.mode),
+            apply=lambda report, *, approved_digest, consent: apply_attached_model_download(
+                client, args.entry, args.mode, plan_sha256=approved_digest),
+            status=lambda report: 'ready' if not report['files'] else 'missing',
+            verified=lambda report: not report['files'],
+        )
         if args.apply:
-            result = apply_attached_model_download(client, args.entry, args.mode, plan_sha256=args.apply)
+            binding = _attached_binding(plan_attached_model_download(client, args.entry, args.mode))
+            result = requirements_alignment.fetch_models(shared, binding, approved_digest=args.apply)
             text = '\n'.join([*(f"Downloaded {d['file']} -> {d['folder']}" for d in result['downloaded']),
                               result['next_step']])
         else:
-            result = plan_attached_model_download(client, args.entry, args.mode)
+            result = requirements_alignment.fetch_models(shared).report
             text = render_attached_download_plan(result)
+    except requirements_alignment.DraftRefusal:
+        # The shared seam refuses a changed binding or digest before any
+        # write; this command keeps its own typed refusal and exit code.
+        refusal = AttachedDownloadRefused('plan_changed', 'The plan changed since it was shown (files, sources or folders); '
+                                          'review the new plan and confirm it. Nothing was written.')
+        print(json.dumps({'error': {'code': refusal.code, 'message': str(refusal)}},
+                         sort_keys=True), file=sys.stderr)
+        return 1
     except (AttachedDownloadRefused, ValueError, OSError, KeyError, RuntimeError) as exc:
         print(json.dumps({'error': {'code': getattr(exc, 'code', 'download_failed'), 'message': str(exc)}},
                          sort_keys=True), file=sys.stderr)

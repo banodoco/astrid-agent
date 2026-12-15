@@ -765,11 +765,30 @@ def inspect_assets(manifests, target: ManagedAssetTarget, *, observed=None, dead
                if code_next_action or model_next_action else {})}
 
 
-def align(*, entry_id=None, all_entries=False, apply=False, consent=(), target=None, manifests=None,
-              client=None, installer=None, deadline_seconds=3600) -> dict[str, Any]:
-    # Check consent before target selection, probing, network or writes.
+def _require_consent(apply, consent, entry_id=None):
+    """Check consent before target selection, probing, network or writes."""
     if apply and (not isinstance(consent, (tuple, list, set, frozenset)) or 'user_env' not in consent):
         raise AlignmentError('Applying locked assets requires explicit consent; run ' + shlex.join(align_argv(entry_id)))
+
+
+def _alignment_binding(report: dict[str, Any]):
+    """The alignment report as one shared binding: exact sources, destinations and packs."""
+    from .requirements_alignment import Binding, DesiredRow
+
+    rows = []
+    for entry in report['entries']:
+        for mode in entry['modes']:
+            rows.extend(DesiredRow(row.get('source_url') or '', row['destination'], 'verify', row['status'])
+                        for row in mode['models'])
+            rows.extend(DesiredRow(pack['repository'] + '@' + pack['revision'], pack['name'], 'restore', pack['status'])
+                        for pack in mode['node_packs'])
+    target = report['target']
+    return Binding(('managed', target['root'], target['models_lock_sha256']), tuple(rows))
+
+
+def align(*, entry_id=None, all_entries=False, apply=False, consent=(), target=None, manifests=None,
+              client=None, installer=None, deadline_seconds=3600) -> dict[str, Any]:
+    _require_consent(apply, consent, entry_id)
     if entry_id is not None and all_entries:
         raise AlignmentError('Choose --entry ID or --all')
     manifests = catalog_manifests(entry_id) if manifests is None else manifests
@@ -907,9 +926,38 @@ def _align_selected(manifests, target, *, entry_id, apply, deadline, client=None
 
 
 def main(args) -> int:
+    from . import requirements_alignment
     from .preflight import GenerationReadinessError
+
     try:
-        report = align(entry_id=args.entry, all_entries=args.all, apply=args.apply, consent=args.consent)
+        # The same consent gate as align(): it precedes every target read.
+        _require_consent(args.apply, args.consent, args.entry)
+        shared = requirements_alignment.CommandPlanApply(
+            binding=_alignment_binding,
+            digest=lambda binding, report: requirements_alignment.binding_digest(binding),
+            plan=lambda: align(entry_id=args.entry, all_entries=args.all, apply=False,
+                               consent=args.consent),
+            apply=lambda report, *, approved_digest, consent: align(
+                entry_id=args.entry, all_entries=args.all, apply=True, consent=consent),
+            status=lambda report: report['status'],
+            verified=lambda report: report['status'] == 'ready',
+        )
+        if args.apply:
+            # --apply --consent user_env is this command's explicit consent and
+            # stays the approval. The digest only binds the plan just read; the
+            # shared apply re-reads and refuses a changed binding before writing.
+            binding = _alignment_binding(align(entry_id=args.entry, all_entries=args.all,
+                                                apply=False, consent=args.consent))
+            report = requirements_alignment.cli_align(
+                shared, binding, apply=True,
+                approved_digest=requirements_alignment.binding_digest(binding), consent=args.consent)
+        else:
+            report = requirements_alignment.cli_align(shared).report
+    except requirements_alignment.DraftRefusal as exc:
+        message = str(exc) + '; retry ' + shlex.join(align_argv(args.entry))
+        print(json.dumps({'error': {'code': 'asset_alignment_failed', 'message': message}},
+                         sort_keys=True), file=sys.stderr)
+        return 1
     except GenerationReadinessError:
         # The CLI owns the envelope: keep the human warning and token retry.
         raise
