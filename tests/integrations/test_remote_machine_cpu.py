@@ -133,6 +133,7 @@ class MachineProviderHTTP:
     def _new_pod_state(self):
         self.pod_state, self.active_job, self.template = "absent", None, False
         self.watchdog_publications = []
+        self.terminations = []  # sleep seconds of every accepted M6 self-termination arm
 
     def kinds(self, *names):
         return [c for c in self.commands if any(name in c for name in names)]
@@ -220,6 +221,27 @@ class MachineProviderHTTP:
                 assert (generation > previous_generation
                         or (generation == previous_generation and deadline == previous_deadline))
             self.watchdog_publications.append((deadline, generation))
+            return 0, ""
+        if command.startswith("command -v runpodctl"):
+            # Plan 133 M6: the one expected self-termination arm, bounded by
+            # the claim's self-stop deadline (the watchdog's deadline). Any
+            # other shape is refused by the assertion; every other
+            # unexpected command still reaches the refusal at the end.
+            match = re.fullmatch(
+                r"command -v runpodctl >/dev/null \|\| exit 97; "
+                r"setsid nohup sh -c 'sleep (\d+); exec runpodctl remove pod "
+                r"\"\$RUNPOD_POD_ID\"' </dev/null >/dev/null 2>&1 &",
+                command)
+            assert match is not None, command
+            seconds = int(match.group(1))
+            assert command == remote_placement.self_termination_command(seconds)
+            assert seconds > 0
+            record = json.loads(self.claim_path.read_text())
+            deadline = record["self_stop"]["deadline"]
+            # Ceiled at arming; the handler runs a tick later, so the arm
+            # must land on the deadline within that tick, never past it.
+            assert abs((time.time() + seconds) - deadline) <= 2, (seconds, deadline)
+            self.terminations.append(seconds)
             return 0, ""
         if command == "true":
             return 0, ""  # the claim's authenticated readiness probe

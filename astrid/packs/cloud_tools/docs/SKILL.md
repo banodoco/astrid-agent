@@ -114,3 +114,25 @@ that the manifest does not declare are never fetched. The verified
 import happens once: the publication receipt lets a restarted host
 reconcile the attempt from the journal without fetching or publishing
 again.
+
+## Verifying a result
+
+Check three digests separately, and do not conflate them:
+
+- **Build digest.** The job the worker staged must be the job the host
+  admitted: the envelope's `worker_sha256` is the digest of the worker
+  job document, and the worker refuses a payload whose document does
+  not match it. For an H3 job, the build's own compilation digest (in
+  its build state) pins the compiled workflow the same way.
+- **Output digest.** Each imported file must match its manifest
+  `content_hash` and byte count, as above. Record the encoder the media
+  actually carries (for example H.264 video and AAC audio, probed from
+  the imported bytes) together with that digest, and probe the
+  dimensions, frame rate, duration and sample rate against the request.
+- **Provider digest.** Record the result document's `manifest_sha256`
+  with the publication receipt. Plan 34 pins provider results by it;
+  a restarted host reconciles from it without fetching again.
+
+A digest mismatch at any step refuses the attempt and publishes
+nothing. There is no fallback provider and no automatic resubmission:
+fix the named cause, then submit a new job with a fresh approval.

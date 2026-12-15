@@ -1,20 +1,25 @@
 """Ordinary H3 generation through the Modal machine (Plan 133 M5).
 
-The real pinned Modal SDK spawns onto a recorded gRPC stand-in (no
-credential, network, deployment or spend is real); the generic per-call
-host journals, submits, polls and imports exactly as for any machine;
-and the stand-in hands each spawned payload to the shipped worker
-(``modal_worker.stage_job`` / ``result_document``), deletes the producer
-staging, and only then lets the host fetch — so the host imports solely
-the manifest-listed bytes the worker returned, verified against the
+The approved offline H3 request fixture is embedded below byte for byte
+(128 UTF-8 bytes, no trailing newline, pinned by digest). The ordinary
+H3 build (``entries.build_entry`` for entry ``h3``) compiles it into its
+workflow bundle; that build digest is checked separately from the media
+digest. The generic per-call host then journals, submits, polls and
+imports exactly as for any machine, over the pinned Modal SDK against
+an intercepted control plane (no credential, network, deployment or
+spend is real). The stand-in hands each spawned payload to the shipped
+worker (``modal_worker.stage_job`` / ``result_document``), writes the
+generated clip into the producer spool, deletes the staging, and only
+then lets the host fetch — so the host imports solely the
+manifest-listed bytes the worker returned, verified against the
 manifest, once.
 
-The H3 job ships the approved tiny request fixture
-``tests/fixtures/h3_cpu/request.v2.json`` (pinned by digest below) as its
-``source`` input and a tiny real ``source_video``; the CPU preflight
-checks the shipped graph against the pinned RunPod object-info closure
-fixture. RunPod's own machine path is proven by the companion file in
-the same focused run, ``test_remote_machine_cpu.py``.
+The generated media is a real three-second blue 608x352 clip at 24 fps
+with a 440 Hz tone at 48000 Hz (H.264 video, AAC audio). Its encoder
+(codecs as probed) and its actual SHA-256 are recorded and checked
+against the manifest entry, the final spool bytes and the import.
+RunPod's own machine path is proven by the companion file in the same
+focused run, ``test_remote_machine_cpu.py``.
 """
 from __future__ import annotations
 
@@ -44,32 +49,92 @@ from tests.packs.cloud_tools.test_submit import PRICED, load_machine, pin, run  
 pytestmark = pytest.mark.integration
 
 REPO = Path(__file__).resolve().parents[2]
-H3_REQUEST = REPO / "tests/fixtures/h3_cpu/request.v2.json"
-#: The approved tiny H3 request fixture, pinned by the digest of its exact bytes.
-H3_REQUEST_SHA256 = "97cc2eef68e7b38c85d849847d5a0acc3fc5feae7dd139429a05f0f3a892f92f"
+#: The approved offline H3 request fixture, embedded exactly: 128 UTF-8
+#: bytes, no trailing newline. This is the source-free generation request
+#: (empty media); the continuation fixture is deliberately not used.
+H3_REQUEST_BYTES = b'{"version":2,"prompt":"A steady blue field with a soft tone.","duration":3,"media":[],"settings":{},"output":{"size":[608,352]}}'
+H3_REQUEST_SHA256 = "c975062e4a4af5c1d4c19ad7c5850a471e2f5d0ff9cd742924f8c5738c01faa9"
+#: The ordinary H3 build of that request, pinned for Plan 34. Checked
+#: separately from the request digest and from the generated-media digest.
+H3_BUILD_COMPILATION_SHA256 = "c71043d6d8fa2da5eb7e38d501a47d860fe528fe79c023a2e965a79a0f16e26e"
+H3_BUILD_JOB_SHA256 = "sha256:b8364ac39e2c192f1ee9b31d6119ffdbfa2b7f5019ccefb2ec698c41a111c961"
+H3_BUILD_REQUEST_DIGEST = "5b2a71f403f5ac585f3b0a65a439e089210fbac1e86a1f8029cbd90434efc6ad"
 CLOSURE = REPO / "tests/fixtures/h3_cpu/object_info_h3_runpod_graph_closure.json"
 CLOSURE_SHA256 = "dcb0bc876df8d9e9ee173497bc1cbb3a148353de52cab54070da576ec6537623"
 CLOSURE_PROVENANCE = REPO / "tests/fixtures/h3_cpu/object_info_h3_runpod_graph_closure.provenance.json"
 #: The filtered object-info digest the closure's provenance pins (for Plan 34).
 CLOSURE_FILTERED_SHA256 = "af9271339890a3dcc36f1068a51eadb4f5a3ccb67652e7ec63c3ec41926b0e55"
 OUTPUT_NAME = "artifacts/h3-output.mp4"
+#: The generated clip the stand-in worker publishes: H.264/AAC, as probed.
+GENERATED_ENCODER = {"video": "h264", "audio": "aac"}
 
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _tiny_mp4(path: Path, *, size: str, color: str) -> bytes:
-    """A tiny real video file, so delivery and manifest checks probe real bytes."""
+def _probe(path: Path) -> dict:
+    """The media facts of one file, probed from its real bytes with ffprobe."""
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
+        check=True, capture_output=True, text=True, timeout=60).stdout
+    doc = json.loads(out)
+    video = next(s for s in doc["streams"] if s["codec_type"] == "video")
+    audio = next(s for s in doc["streams"] if s["codec_type"] == "audio")
+    rate = video["avg_frame_rate"]
+    fps = int(rate.split("/")[0]) // int(rate.split("/")[1]) if "/" in rate else int(float(rate))
+    return {
+        "video": video["codec_name"], "audio": audio["codec_name"],
+        "width": int(video["width"]), "height": int(video["height"]), "fps": fps,
+        "sample_rate": int(audio["sample_rate"]), "duration": round(float(doc["format"]["duration"])),
+        "encoder": (doc["format"].get("tags") or {}).get("encoder"),
+    }
+
+
+def _generate_clip(path: Path) -> dict:
+    """Generate the three-second blue clip; record its encoder and actual digest."""
     subprocess.run([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-        "-f", "lavfi", "-i", f"color=c={color}:s={size}:r=24:d=1", "-pix_fmt", "yuv420p", str(path),
-    ], check=True, timeout=60)
-    return path.read_bytes()
+        "-f", "lavfi", "-i", "color=c=blue:s=608x352:r=24:d=3",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=3",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(path),
+    ], check=True, timeout=120)
+    data = path.read_bytes()
+    probed = _probe(path)
+    assert probed["video"] == GENERATED_ENCODER["video"] and probed["audio"] == GENERATED_ENCODER["audio"], probed
+    assert (probed["width"], probed["height"], probed["fps"]) == (608, 352, 24), probed
+    assert probed["sample_rate"] == 48000 and probed["duration"] == 3, probed
+    return {"bytes": data, "sha256": _sha256(data), **probed}
 
 
-def _closure_object_info() -> dict:
-    return json.loads(CLOSURE.read_text(encoding="utf-8"))
+def _ordinary_h3_build(job_dir: Path) -> dict:
+    """Compile the embedded request through the ordinary H3 entry build.
+
+    Returns the build-state digests. The compilation and job digests are
+    pinned above; the request digest the build seals is pinned too, and
+    the H3 node classes the built graph needs are in the closure fixture.
+    """
+    from astrid.core.generation import entries
+
+    job_dir.mkdir(parents=True, exist_ok=True)
+    request = job_dir / "request.json"
+    request.write_bytes(H3_REQUEST_BYTES)
+    built = entries.build_entry(
+        entries.find_entry("h3"), {"request": str(request), "asset_map": {}}, job_dir / "built")
+    assert built["assets"] == {}  # source-free: the fixture carries no media
+    assert built["bindings"]["prompt"] == "A steady blue field with a soft tone."
+    assert built["plan"]["compilation_digest"] == H3_BUILD_COMPILATION_SHA256
+    assert built["plan"]["job_digest"] == H3_BUILD_JOB_SHA256
+    classes = {node.class_type for node in built["workflow"].runtime_nodes().values()}
+    assert {"MiniMaxH3AudioVAECompatibility", "MiniMaxH3ReferenceToVideo",
+            "MiniMaxH3SigmaShift"} <= classes
+    closure_classes = set(json.loads(CLOSURE.read_text(encoding="utf-8")))
+    assert {name for name in classes if name.startswith("MiniMaxH3")} <= closure_classes
+    state = json.loads((job_dir / "built" / "h3" / "build-state.json").read_text(encoding="utf-8"))
+    assert state["request_digest"] == H3_BUILD_REQUEST_DIGEST
+    return {"compilation_sha256": built["plan"]["compilation_digest"],
+            "job_sha256": built["plan"]["job_digest"],
+            "request_digest": state["request_digest"], "classes": sorted(classes)}
 
 
 def _spawned_payload(request) -> bytes:
@@ -105,18 +170,18 @@ class H3WorkerStub(GpuStub):
     A spawn of ``check_job`` runs the shipped CPU preflight
     (``modal_worker.check_report``) against the pinned object-info
     closure. A spawn of ``run_job`` runs ``stage_job`` — which refuses
-    any byte differing from an admitted digest — writes the tiny H3
-    output plus undeclared files into the producer spool, bundles the
+    any byte differing from an admitted digest — writes the generated
+    clip plus undeclared files into the producer spool, bundles the
     result with ``result_document`` (manifest-listed outputs only) and
     deletes the staging tree, all before the host ever fetches.
     """
 
-    def __init__(self, worker_root: Path, source_bytes: bytes, output_bytes: bytes):
+    def __init__(self, worker_root: Path, generated: dict):
         super().__init__()
         self.worker_root = Path(worker_root)
-        self.source_bytes = source_bytes
-        self.output_bytes = output_bytes
+        self.generated = generated
         self.payloads: list[bytes] = []
+        self.worker_digests: list[str] = []
         self.results: dict[str, object] = {}  # function id -> result bytes or the worker's exception
         self.staged_jobs: list[dict] = []
         self.check_reports: list[dict] = []
@@ -128,6 +193,7 @@ class H3WorkerStub(GpuStub):
         payload = _spawned_payload(request)
         function_id = self.maps[-1]
         self.payloads.append(payload)
+        self.worker_digests.append(json.loads(payload)["worker_sha256"])
         try:
             self.results[function_id] = self._execute(function_id, payload)
         except Exception as exc:  # noqa: BLE001 - the worker's failure surfaces as the call's failure
@@ -139,19 +205,20 @@ class H3WorkerStub(GpuStub):
             empty = self.worker_root.parent / "empty-models"
             empty.mkdir(parents=True, exist_ok=True)
             report = modal_worker.check_report(
-                payload, object_info=_closure_object_info(), models_root=empty)
+                payload, object_info=json.loads(CLOSURE.read_text(encoding="utf-8")),
+                models_root=empty)
             self.check_reports.append(report)
             return json.dumps(report).encode("utf-8")
         if self.tamper_input:
             envelope = json.loads(payload)
-            remote = next(name for name in envelope["files"] if name.endswith("source_video.mp4"))
-            envelope["files"][remote] = base64.b64encode(b"tampered source").decode("ascii")
+            remote = next(name for name in envelope["files"] if name.endswith("source.json"))
+            envelope["files"][remote] = base64.b64encode(b"tampered request").decode("ascii")
             payload = json.dumps(envelope, sort_keys=True).encode("utf-8")
         staged = modal_worker.stage_job(payload, self.worker_root)
         self.staged_jobs.append(staged["job"])
         out = staged["out"]
         (out / "artifacts").mkdir(parents=True)
-        (out / OUTPUT_NAME).write_bytes(self.output_bytes)
+        (out / OUTPUT_NAME).write_bytes(self.generated["bytes"])
         (out / "logs").mkdir()
         (out / "logs" / "engine.log").write_text("not a declared output")
         (out / "artifacts" / "undeclared.bin").write_bytes(b"never fetched")
@@ -192,8 +259,7 @@ class H3WorkerStub(GpuStub):
 def stub(monkeypatch, tmp_path):
     stand_in = H3WorkerStub(
         worker_root=tmp_path / "worker-home",
-        source_bytes=_tiny_mp4(tmp_path / "source-input.mp4", size="64x64", color="blue"),
-        output_bytes=_tiny_mp4(tmp_path / "h3-output-input.mp4", size="32x32", color="red"),
+        generated=_generate_clip(tmp_path / "generated-input.mp4"),
     )
     client = modal.client._Client("https://fake.invalid", pb.CLIENT_TYPE_CLIENT, ("id", "secret"))
     client._control_plane_stub = stand_in
@@ -218,28 +284,29 @@ def h3_setup(tmp_path, monkeypatch, stub, pin):  # noqa: F811 - stub/pin fixture
     policy = {"kind": "modal", "engine": "comfyui", "machine_ref": "cloud_tools.modal",
               "pack_digest": "d" * 64, "lifecycle": "per_call", "paid": True, "approval_ref": reference,
               "max_lifetime_s": PRICED["max_run_seconds"]}
-    source_video = tmp_path / "source.mp4"
-    source_video.write_bytes(stub.source_bytes)
+    request = tmp_path / "request.json"
+    request.write_bytes(H3_REQUEST_BYTES)
+    assert len(H3_REQUEST_BYTES) == 128 and _sha256(request.read_bytes()) == H3_REQUEST_SHA256
     job = MachineJob(
         entry="h3", mode=None, policy=policy,
-        inputs={"source_video": str(source_video), "source": str(H3_REQUEST), "workflow_inputs": "{}"},
+        inputs={"source": str(request), "workflow_inputs": "{}"},
         invocation_id="i", task_id="t", attempt_id="a", scratch=tmp_path / "scratch",
         progress_path=tmp_path / "progress.json", attempt=attempt,
         requirements={"engine": "comfyui"},
-        input_identity={"source_video": _sha256(stub.source_bytes), "source": H3_REQUEST_SHA256})
+        input_identity={"source": H3_REQUEST_SHA256})
     # Runtime admits the attempt against the digest of the worker's request document.
-    request = MachineJob.worker_digest({
+    digest = MachineJob.worker_digest({
         "entry": job.entry, "mode": job.mode, "align": job.align, "policy": job.policy,
         "requirements": job.requirements, "files": job.input_identity, "code_approvals": job.code_approvals,
         "execution": {k: v for k, v in job.inputs.items() if k not in job.files}})
-    attempt = replace(attempt, approval_sha256=request)
+    attempt = replace(attempt, approval_sha256=digest)
     job = replace(job, attempt=attempt)
     job.scratch.mkdir(parents=True, exist_ok=True)
     host = selected.for_host(owner, attempt=attempt)
     journal = _PaidCallJournal(attempt, approval_ref=reference, excluded_roots=(job.scratch,))
     return SimpleNamespace(attempt=attempt, job=job, policy=policy, host=host, owner=owner,
                            journal=journal, approver=approver, selected=selected, pin=pin,
-                           output=job.scratch / "outputs")
+                           output=job.scratch / "outputs", generated=stub.generated)
 
 
 def _receipt(s) -> object:
@@ -253,16 +320,25 @@ def _destination_files(destination: Path) -> set[str]:
     return {path.relative_to(destination).as_posix() for path in destination.rglob("*") if path.is_file()}
 
 
-def test_the_approved_h3_fixtures_are_pinned_by_digest_for_plan_34():
-    """The tiny request and the object-info closure the preflight reads, by digest."""
-    assert _sha256(H3_REQUEST.read_bytes()) == H3_REQUEST_SHA256
+def test_the_offline_fixture_h3_build_and_closure_are_pinned_for_plan_34(tmp_path):
+    """Embedded request bytes, ordinary H3 build digest, and the closure preflight reads."""
+    assert len(H3_REQUEST_BYTES) == 128 and not H3_REQUEST_BYTES.endswith(b"\n")
+    assert _sha256(H3_REQUEST_BYTES) == H3_REQUEST_SHA256
+    assert json.loads(H3_REQUEST_BYTES) == {
+        "version": 2, "prompt": "A steady blue field with a soft tone.", "duration": 3,
+        "media": [], "settings": {}, "output": {"size": [608, 352]}}
+    build = _ordinary_h3_build(tmp_path / "h3-build")
+    assert build["compilation_sha256"] == H3_BUILD_COMPILATION_SHA256
+    assert build["job_sha256"] == H3_BUILD_JOB_SHA256
+    assert build["request_digest"] == H3_BUILD_REQUEST_DIGEST
     assert _sha256(CLOSURE.read_bytes()) == CLOSURE_SHA256
     provenance = json.loads(CLOSURE_PROVENANCE.read_text(encoding="utf-8"))
     assert provenance["filtered_object_info_sha256"] == CLOSURE_FILTERED_SHA256
-    assert provenance["required_class_count"] == len(_closure_object_info()) == 18
+    assert provenance["required_class_count"] == len(
+        json.loads(CLOSURE.read_text(encoding="utf-8"))) == 18
 
 
-def test_ordinary_h3_path_imports_valid_media_once_from_the_result_document(h3_setup, stub):
+def test_ordinary_h3_path_imports_valid_media_once_from_the_result_document(h3_setup, stub, tmp_path):
     s = h3_setup
     result = run(s)
 
@@ -273,13 +349,15 @@ def test_ordinary_h3_path_imports_valid_media_once_from_the_result_document(h3_s
     assert [json.loads(payload)["job"]["entry"] for payload in stub.payloads] == ["h3", "h3"]
     assert stub.check_reports == [
         {"schema": modal_worker.CHECK_SCHEMA, "checked": True, "problems": []}]
+    # The payload build digest, checked separately from the media digest:
+    # every spawn carried the admitted worker digest of its job document.
+    assert stub.worker_digests == [MachineJob.worker_digest(json.loads(p)["job"]) for p in stub.payloads]
 
     # The shipped worker staged the H3 job by admitted digest and refused nothing.
     staged = stub.staged_jobs[0]
     assert staged["entry"] == "h3"
     digests = staged["admission"]["file_sha256"]
-    assert digests[modal_worker.JOB_ROOT + "/in/source.v2.json"] == H3_REQUEST_SHA256
-    assert digests[modal_worker.JOB_ROOT + "/in/source_video.mp4"] == _sha256(stub.source_bytes)
+    assert digests[modal_worker.JOB_ROOT + "/in/source.json"] == H3_REQUEST_SHA256
     # Producer staging was deleted before the host fetched.
     assert not stub.worker_root.exists()
 
@@ -288,14 +366,24 @@ def test_ordinary_h3_path_imports_valid_media_once_from_the_result_document(h3_s
     assert result["files"] == {name: str(s.output / name) for name in files}
     assert _destination_files(s.output) == {"manifest.json", OUTPUT_NAME}
     imported = (s.output / OUTPUT_NAME).read_bytes()
-    assert imported == stub.output_bytes
+    assert imported == s.generated["bytes"]
+    # Final spool and import both name the generated bytes, by digest and probe.
+    assert _sha256(imported) == s.generated["sha256"]
+    probed = _probe(s.output / OUTPUT_NAME)
+    assert probed["video"] == s.generated["video"] == GENERATED_ENCODER["video"]
+    assert probed["audio"] == s.generated["audio"] == GENERATED_ENCODER["audio"]
+    assert (probed["width"], probed["height"], probed["fps"], probed["sample_rate"]) == (608, 352, 24, 48000)
     manifest = json.loads((s.output / "manifest.json").read_text(encoding="utf-8"))
     assert manifest == stub.manifest
-    assert manifest["outputs"][0]["content_hash"] == "sha256:" + _sha256(imported)
+    assert manifest["outputs"][0]["content_hash"] == "sha256:" + s.generated["sha256"]
     assert manifest["outputs"][0]["bytes"] == len(imported)
-    # The provider/result digest the publication is recorded under.
+    # The provider/result digest the publication is recorded under (Plan 34).
     assert result["manifest_sha256"] == _sha256((s.output / "manifest.json").read_bytes())
     assert _receipt(s)
+    # The H3 build digest, checked separately from the media and result digests.
+    build = _ordinary_h3_build(tmp_path / "h3-build-check")
+    assert build["job_sha256"] == H3_BUILD_JOB_SHA256 and build["compilation_sha256"] == H3_BUILD_COMPILATION_SHA256
+    assert len({build["job_sha256"], result["manifest_sha256"], s.generated["sha256"]}) == 3
 
 
 def test_h3_input_digest_mismatch_refuses_in_the_worker_and_never_falls_back(h3_setup, stub):
@@ -303,7 +391,7 @@ def test_h3_input_digest_mismatch_refuses_in_the_worker_and_never_falls_back(h3_
     stub.tamper_input = True
     with pytest.raises(MachineRunError, match="admitted digest"):
         run(s)
-    # The preflight passed, the worker refused the tampered source, and no
+    # The preflight passed, the worker refused the tampered request, and no
     # second spawn (on Modal or anywhere else) followed the refusal.
     assert stub.maps == ["fu-check", "fu-job"]
     assert _destination_files(s.output) == set() and _receipt(s) is None
@@ -363,7 +451,8 @@ def test_restart_after_the_durable_call_id_reattaches_and_imports_once(
     assert stub.maps == ["fu-check", "fu-job"] and publications == [s.output]
     files = _verified_files(s.output, result["manifest_sha256"], s.attempt)
     assert result["files"] == {name: str(s.output / name) for name in files}
-    assert (s.output / OUTPUT_NAME).read_bytes() == stub.output_bytes
+    assert (s.output / OUTPUT_NAME).read_bytes() == s.generated["bytes"]
+    assert _sha256((s.output / OUTPUT_NAME).read_bytes()) == s.generated["sha256"]
     assert not stub.worker_root.exists()
 
     # The publication is durable: another restart imports nothing again.
