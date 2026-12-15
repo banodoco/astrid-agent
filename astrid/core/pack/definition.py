@@ -59,6 +59,7 @@ class PackDefinition:
     pack_api: str | None = None
     dependencies: dict[str, Any] = field(default_factory=dict)
     cli: dict[str, Any] = field(default_factory=dict)
+    default_addons: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         taxonomy = {
@@ -104,6 +105,8 @@ class PackDefinition:
             payload["pack_api"] = self.pack_api
         if self.dependencies:
             payload["dependencies"] = _normalize_json_value(self.dependencies, path="pack.dependencies")
+        if self.default_addons:
+            payload["default_addons"] = list(self.default_addons)
         if self.cli:
             payload["cli"] = _normalize_json_value(self.cli, path="pack.cli")
         return payload

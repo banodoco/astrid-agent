@@ -41,7 +41,9 @@ if behavior == "fail-after-browser" and surface == "update" and action == "butto
     raise SystemExit(71)
 
 if behavior == "slow-handoff" and action == "button-update-lost-ack":
-    time.sleep(0.12)
+    # Each surface alone fits inside the action deadline, with a wide margin for
+    # interpreter start-up and adapter bookkeeping; only the sum exceeds it.
+    time.sleep(0.6)
 
 if behavior == "invalid-json" and surface == "update":
     print("two json values {}")
@@ -446,9 +448,10 @@ def test_multisurface_action_uses_one_deadline_not_one_timeout_per_surface(tmp_p
             row,
             browser_behavior="slow-handoff",
             update_behavior="slow-handoff",
-            timeout=0.18,
+            timeout=1.0,
         )
-    assert time.monotonic() - started < 2
+    # Hang guard only: a per-surface timeout would not raise at all.
+    assert time.monotonic() - started < 4
 
     journal = json.loads(
         (tmp_path / "data root with spaces" / "installed-browser-adapter.json").read_text()

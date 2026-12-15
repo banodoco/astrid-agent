@@ -1,4 +1,6 @@
-"""CPU-only Phase B view. Public documents still use the v1/v2 normalizers.
+"""CPU intent view, including the fenced ordered-v1 planner dependencies.
+
+Lead #7253564917 retains ordered v1 until Plan 107 supplies v2 ordering.
 
 The typed input below is an adapter to that validation path, not another JSON
 request grammar. It describes intent and ordered dependencies, never GPU proof.
@@ -410,11 +412,11 @@ def _normalize_spec(
         )
     from .generation import LIMITS
     conditioning = [ref for ref in refs.values() if ref.use != "replacement"]
-    slot_limits = LIMITS["builder_slots"]["value"]
+    slot_limits = LIMITS["reference"]["limits"]["builder_slots"]["value"]
     for modality, limit in slot_limits.items():
         if sum(ref.modality == modality for ref in conditioning) > limit:
             _fail("unsupported_reference", f"builder slots: at most {limit} {modality} references", "refs", "Reduce references for this modality")
-    file_limit = LIMITS["conditioning_files"]["value"]
+    file_limit = LIMITS["reference"]["limits"]["conditioning_files"]["value"]
     if len(conditioning) > file_limit:
         _fail("unsupported_reference", f"conditioning files: at most {file_limit} references", "refs", "Reduce the number of conditioning occurrences")
     for index, op in enumerate(ops):
@@ -461,12 +463,11 @@ def _normalize_spec(
         "duration": spec.duration,
         "media": media,
         "settings": dict(spec.settings),
-        "continuation": bool(generators and generators[0].op == "extend"),
     }
     request = normalize_request(document, asset_modalities=modalities)
     if request_document is not None:
         request_document.update(json_times(document))
-    result = _from_v2(request)
+    result = _from_v2(request, extension=bool(generators and generators[0].op == "extend"))
     return replace(result, prompt=spec.prompt, refs=spec.refs if spec.allow_v2_audio_regeneration else result.refs,
                    allow_v2_audio_regeneration=spec.allow_v2_audio_regeneration)  # v1's prompt bytes remain significant.
 
@@ -575,7 +576,7 @@ def _region(mask: Mapping, regions: list[Region]) -> str | None:
     return name
 
 
-def _from_v2(request: H3Request) -> H3Spec:
+def _from_v2(request: H3Request, *, extension: bool | None = None) -> H3Spec:
     value = request.value
     from .request_v2 import timeline_image_limit_error
     still_error = timeline_image_limit_error(value)
@@ -644,7 +645,7 @@ def _from_v2(request: H3Request) -> H3Spec:
             ):
                 _fail(
                     "unsupported_op",
-                    "Dialogue and channel conditioning are outside SPEC-MIN",
+                    "Dialogue and audio edits for individual channels are unavailable",
                     "media.edit",
                     "Use video edits or whole-stream preservation",
                 )
@@ -668,7 +669,9 @@ def _from_v2(request: H3Request) -> H3Spec:
         ops = [
             Operation("generate", (Fraction(0), _fraction(value["duration"], "duration")), refs=tuple(names.values()), stream="av")
         ]
-    elif value["continuation"]:
+    elif (extension if extension is not None else (
+            source.modality == "video" and source.range[1] - source.range[0] < _fraction(value["duration"], "duration")
+            and all(op.op == "preserve" for op in ops))):
         if any(op.op != "preserve" for op in ops):
             _fail(
                 "unsupported_op",
@@ -731,7 +734,7 @@ def canonical_spec(
                                   else {"during", "action"}):
                     _fail(
                         "unsupported_op",
-                        "Advanced legacy changes are outside SPEC-MIN",
+                        "These v1 edit fields are unavailable; rewrite the request as request v2",
                         "changes",
                         "Use static video permissions or whole-stream preservation",
                     )

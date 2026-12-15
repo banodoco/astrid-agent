@@ -1831,6 +1831,100 @@ def test_cli_writes_terminal_correlated_registration_failure_marker(
     assert '"terminal": true' in capsys.readouterr().err
 
 
+class _PendingRegistrationHost:
+    """Registers after `pending` verification refusals; records waits instead of sleeping."""
+
+    def __init__(self, failures, *, stop_after_wait=False):
+        self.failures = list(failures)
+        self.calls = 0
+        self.waits = []
+        self.stop_after_wait = stop_after_wait
+        self.stopped = False
+        outer = self
+
+        class Shutdown:
+            def is_set(self):
+                return outer.stopped
+
+            def wait(self, seconds):
+                outer.waits.append(seconds)
+                if outer.stop_after_wait:
+                    outer.stopped = True
+                return outer.stopped
+
+        self._shutdown = Shutdown()
+
+    def register(self):
+        self.calls += 1
+        if self.failures:
+            raise self.failures.pop(0)
+        return {"registration": "ok"}
+
+
+def _admission_refusal(state=None, *, code="realm_admission_failed"):
+    from astrid.core.execution.generic_host import HostRegistrationError
+
+    details = {"verification": {"state": state}} if state else {"issues": ["history"]}
+    return HostRegistrationError(
+        "verification in progress, retry in a moment", code=code, status=409, details=details
+    )
+
+
+def test_registration_waits_while_runtime_verification_pending_then_registers():
+    from astrid.core.execution import generic_host
+
+    host = _PendingRegistrationHost([_admission_refusal("pending")] * 12)
+
+    assert generic_host._register_when_runtime_ready(host) == {"registration": "ok"}
+    assert host.calls == 13
+    assert host.waits == [generic_host._REGISTRATION_PENDING_POLL_SECONDS] * 12
+
+
+def test_registration_progress_is_logged_occasionally(caplog):
+    from astrid.core.execution import generic_host
+
+    host = _PendingRegistrationHost([_admission_refusal("pending")] * 12)
+    with caplog.at_level("WARNING", logger=generic_host._LOGGER.name):
+        generic_host._register_when_runtime_ready(host)
+
+    assert len([r for r in caplog.records if "registration waiting" in r.getMessage()]) == 2
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        _admission_refusal(),  # failed verification: admission report, not pending
+        _admission_refusal("failed"),
+        _admission_refusal("pending", code="registration_unavailable"),
+        RuntimeError("boom"),
+    ],
+)
+def test_registration_does_not_retry_other_failures(failure):
+    from astrid.core.execution import generic_host
+
+    host = _PendingRegistrationHost([failure])
+
+    with pytest.raises(type(failure)) as raised:
+        generic_host._register_when_runtime_ready(host)
+
+    assert raised.value is failure
+    assert host.calls == 1
+    assert host.waits == []
+
+
+def test_registration_stops_waiting_when_host_shuts_down():
+    from astrid.core.execution import generic_host
+
+    pending = _admission_refusal("pending")
+    host = _PendingRegistrationHost([pending] * 5, stop_after_wait=True)
+
+    with pytest.raises(type(pending)):
+        generic_host._register_when_runtime_ready(host)
+
+    assert host.calls == 1
+    assert len(host.waits) == 1
+
+
 def test_runtime_protocol_client_settlement_preserves_structured_result(monkeypatch):
     class WorkerGenerated:
         def __init__(self, endpoint, token, *, timeout=30.0):
@@ -2918,7 +3012,8 @@ def _selected_render_host(tmp_path, monkeypatch, *, remotion_ok: bool, argv_exit
     root.mkdir(parents=True)
     (root / "executor.yaml").write_text(json.dumps({
         "schema_version": 1, "id": "test.render", "name": "Render", "kind": "external", "version": "1.0",
-        "inputs": [{"name": "selector", "type": "string", "required": False}],
+        "inputs": [{"name": "selector", "type": "string", "required": False},
+                   {"name": "timeline", "type": "string", "required": False}],
         "command": {
             "argv": ["{python_exec}", "-c", code],
             "input_args": [{"input": "selector", "flag": "--selector", "optional": True}],
@@ -2937,8 +3032,12 @@ def _selected_render_host(tmp_path, monkeypatch, *, remotion_ok: bool, argv_exit
     host = GenericPackHost(pack_roots=[tmp_path / "packs"], client=runtime)
     host.register()
 
-    def run(selector=None, *, name="task-1"):
+    def run(selector=None, *, name="task-1", timeline=None):
         inputs = {} if selector is None else {"selector": selector}
+        if timeline is not None:
+            timeline_file = tmp_path / f"{name}-timeline.json"
+            timeline_file.write_text(json.dumps(timeline), encoding="utf-8")
+            inputs["timeline"] = str(timeline_file)
         task = {"task": {"id": name, "capability": "test.render", "project_id": "demo",
                          "attempt_id": f"attempt-{name}", "fence": 1, "spec": {"spec": {"inputs": inputs}}}}
         runtime.tasks[name] = task
@@ -2989,6 +3088,76 @@ def test_an_omitted_selector_renders_with_remotion_when_available(tmp_path, monk
     assert result["renderer_selection"] == {
         "selector": "rendering.remotion", "chosen_by": "host", "remotion_ok": True, "remotion_reason": None,
     }
+
+
+def test_an_omitted_selector_is_chosen_by_the_timeline_content(tmp_path, monkeypatch):
+    from tests.packs.rendering.test_ffmpeg_sdk_shapes import _sdk_cut_list
+
+    world = _selected_render_host(tmp_path, monkeypatch, remotion_ok=True)
+    media = _sdk_cut_list(24, [24, 48, 24], audio=True)
+    world.run(timeline=media, name="media")
+    assert world.child_argv()[:2] == ["--selector", "rendering.ffmpeg"]
+    selection = world.runtime.settlements[0][2]["result"]["renderer_selection"]
+    assert (selection["selector"], selection["chosen_by"]) == ("rendering.ffmpeg", "host")
+
+    titled = _sdk_cut_list(24, [48], audio=False)
+    titled["clips"].append({
+        "id": "title", "at": 0, "track": "V1", "clipType": "text", "text": "Hello",
+        "hold": 1, "entrance": {"type": "fade", "duration": 0.3},
+    })
+    world.run(timeline=titled, name="titled")
+    assert world.child_argv()[:2] == ["--selector", "rendering.remotion"]
+    selection = world.runtime.settlements[1][2]["result"]["renderer_selection"]
+    assert (selection["selector"], selection["chosen_by"]) == ("rendering.remotion", "content")
+    assert "entrance" in selection["selector_reason"]
+
+
+def test_default_ffmpeg_skips_remotion_probe_until_timeline_requires_it(tmp_path, monkeypatch):
+    from astrid.core.rendering import remotion_runtime
+    from tests.packs.rendering.test_ffmpeg_sdk_shapes import _sdk_cut_list
+
+    world = _selected_render_host(tmp_path, monkeypatch, remotion_ok=True)
+    counts = {"validation": 0, "status": 0}
+
+    def validate():
+        counts["validation"] += 1
+
+    def status(*, require_explicit_project=False):
+        counts["status"] += 1
+        return remotion_runtime.RemotionRuntimeStatus(True, tmp_path)
+
+    monkeypatch.setattr(remotion_runtime, "ensure_remotion_validation", validate)
+    monkeypatch.setattr(remotion_runtime, "remotion_runtime_status", status)
+
+    media = _sdk_cut_list(24, [24, 48, 24], audio=True)
+    world.run(timeline=media, name="media")
+    assert world.child_argv()[:2] == ["--selector", "rendering.ffmpeg"]
+    assert counts == {"validation": 0, "status": 0}
+    selection = world.runtime.settlements[0][2]["result"]["renderer_selection"]
+    assert selection["remotion_ok"] is None
+    assert selection["remotion_reason"] is None
+
+    titled = _sdk_cut_list(24, [48], audio=False)
+    titled["clips"].append({
+        "id": "title", "at": 0, "track": "V1", "clipType": "text", "text": "Hello",
+        "hold": 1, "entrance": {"type": "fade", "duration": 0.3},
+    })
+    world.run(timeline=titled, name="titled")
+    assert world.child_argv()[:2] == ["--selector", "rendering.remotion"]
+    assert counts["validation"] >= 1
+    assert counts["status"] >= 1
+
+
+def test_unreadable_timeline_requires_availability_check(tmp_path):
+    from astrid.core.execution.generic_host import _route_omitted_selector
+
+    selection = {"chosen_by": "host", "remotion_ok": None}
+    invalid = tmp_path / "invalid.json"
+    invalid.write_text("not json", encoding="utf-8")
+    non_object = tmp_path / "array.json"
+    non_object.write_text("[]", encoding="utf-8")
+    for timeline in (None, tmp_path / "missing.json", invalid, non_object):
+        assert _route_omitted_selector(selection, timeline) is True
 
 
 @pytest.mark.parametrize("remotion_ok", [True, False])

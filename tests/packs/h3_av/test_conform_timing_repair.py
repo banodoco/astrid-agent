@@ -12,9 +12,10 @@ import pytest
 
 from astrid.core.generation.engine_facts import comfyui_facts
 from astrid.packs.h3_av.shared import engine_facts
+from astrid.packs.h3_av.shared.conform import conform_source
 from astrid.packs.h3_av.shared.errors import PreparationError
 from astrid.packs.h3_av.shared.prepare import prepare_request
-from astrid.packs.h3_av.shared.request import normalize_request
+from astrid.packs.h3_av.shared.request import H3RequestError, normalize_request
 
 
 FPS = 24
@@ -106,15 +107,12 @@ def _source_with_internal_aac_gap(path: Path) -> Path:
 
 def _request(start: float, end: float) -> dict:
     return {
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": "source", "range": [start, end]},
-        "output": {"duration": end - start},
-        "content": {"prompt": "Preserve the source interval."},
-        "changes": {"video": [], "audio": []},
-        "references": [],
-        "overrides": {"seed": 7, "steps": 8},
+        "version": 2, "duration": end - start, "prompt": "Preserve the source interval.",
+        "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [start, end]}],
+        "settings": {"seed": 7, "steps": 8},
     }
+
 
 
 def _prepare(tmp_path: Path, source: Path, start: float, end: float) -> dict:
@@ -180,15 +178,18 @@ def _decoded_audio_samples(path: Path, target_samples: int) -> int:
 def test_rounded_range_uses_rounded_duration_and_retains_public_request(tmp_path: Path) -> None:
     source = _source(tmp_path / "source.mov")
     public = _request(0.5, 2.502)  # 48.048 frames: non-tie rounds to 48.
-    request = normalize_request(public)
-    original = json.loads(json.dumps(request.value))
-    engine_facts.install(comfyui_facts())
-    preparation = prepare_request(request, asset_map={"source": str(source)}, out_dir=tmp_path / "prepared")
-    record = preparation["source_conform"]
+    with pytest.raises(H3RequestError) as caught:
+        normalize_request(public)
+    assert str(caught.value) == "media[0].range[1] is not representable on the native clock"
+    assert not (tmp_path / "prepared").exists()
+
+    from astrid.packs.h3_av.shared.conform import conform_source
+    record = conform_source(
+        source, tmp_path / "prepared" / "conformed-source", start="0.5", end="2.502", fit="fill",
+        validate=comfyui_facts().measure_source_av,
+    )
     expected_frames = round((2.502 - 0.5) * FPS)
 
-    assert preparation["original_request"] == original
-    assert preparation["original_request_digest"] == request.digest
     assert record["source"]["range_seconds"] == ["0.5", "2.502"]
     assert record["output"]["frames"] == expected_frames == 48
     assert record["output"]["range_seconds"] == [0, expected_frames / FPS]
@@ -199,6 +200,19 @@ def test_rounded_range_uses_rounded_duration_and_retains_public_request(tmp_path
     assert timing["requested_duration_seconds"] == pytest.approx(2.002)
     assert timing["prepared_duration_seconds"] == pytest.approx(2.0)
     assert timing["rounding_delta_seconds"] == pytest.approx(-0.002)
+
+
+@pytest.mark.ffmpeg
+def test_native_clock_request_retains_public_identity_during_conform(tmp_path: Path) -> None:
+    import copy
+
+    source = _source(tmp_path / "source.mov")
+    request = normalize_request(_request(0.5, 2.5))
+    original = copy.deepcopy(request.value)
+    engine_facts.install(comfyui_facts())
+    preparation = prepare_request(request, asset_map={"source": str(source)}, out_dir=tmp_path / "prepared")
+    assert preparation["original_request"] == original
+    assert preparation["original_request_digest"] == request.digest
 
 
 @pytest.mark.ffmpeg
@@ -344,8 +358,17 @@ def test_matroska_missing_stream_durations_measures_each_stream(
     assert all("duration" not in row and "duration_ts" not in row for row in info["streams"])
     assert float(info["format"]["duration"]) == pytest.approx(1)
     if expected_error:
-        with pytest.raises(PreparationError, match=expected_error):
-            _prepare(tmp_path, source, 0, 1)
+        if video_duration == 0.5:
+            with pytest.raises(PreparationError) as caught:
+                _prepare(tmp_path, source, 0, 1)
+            assert str(caught.value) == "source.range[1] is past the measured end or before zero"
+            assert not (tmp_path / "prepared").exists()
+            with pytest.raises(PreparationError, match=expected_error):
+                conform_source(source, tmp_path / "direct-conform", start="0", end="1", fit="fill",
+                               validate=comfyui_facts().measure_source_av)
+        else:
+            with pytest.raises(PreparationError, match=expected_error):
+                _prepare(tmp_path, source, 0, 1)
     else:
         result = _prepare(tmp_path, source, 0, 1)["source_conform"]
         assert result["output"]["frames"] == 24
@@ -364,8 +387,13 @@ def test_matroska_video_gap_is_rejected(tmp_path: Path) -> None:
         "-vf", "select='not(between(t,0.4,0.8))'", "-fps_mode:v", "passthrough",
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", str(source),
     )
-    with pytest.raises(PreparationError, match="video has a timestamp gap"):
+    with pytest.raises(PreparationError) as caught:
         _prepare(tmp_path, source, 0, 1)
+    assert str(caught.value) == "source.range[1] is past the measured end or before zero"
+    assert not (tmp_path / "prepared").exists()
+    with pytest.raises(PreparationError, match="video has a timestamp gap"):
+        conform_source(source, tmp_path / "direct-conform", start="0", end="1", fit="fill",
+                       validate=comfyui_facts().measure_source_av)
 
 
 @pytest.mark.ffmpeg

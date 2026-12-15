@@ -11,6 +11,7 @@ from typing import Any
 
 import yaml
 
+from astrid import pack_api
 from astrid.core.env_vars import ASTRID_PACKS_PATH
 from astrid.core.pack._common import (
     PackValidationError,
@@ -27,7 +28,6 @@ from astrid.core.pack.permissions import (
     _normalize_pack_permissions,
     _optional_pack_extensions,
 )
-from astrid import pack_api
 from astrid.pack_api import VERSION as PACK_API_VERSION
 from astrid.pack_imports import ImportContract, check_pack_imports
 from astrid.pack_validation import validate_pack as validate_pack_compatibility
@@ -213,8 +213,13 @@ def scan_pack_roots(
     strict: bool = False, required_pack_ids: frozenset[str] = REQUIRED_PACK_IDS,
     _validate: bool = True, source_records: dict[str, Any] | None = None,
     personal_packs_root: str | Path | None = None,
+    named_roots: dict[Path, str] | None = None,
 ) -> PackScan:
-    """Collect and collision-check all roots before resolving dependencies."""
+    """Collect and collision-check all roots before resolving dependencies.
+
+    ``named_roots`` maps a root that is itself one pack, in a folder not
+    named after it, to the pack id its manifest declares.
+    """
     if source_records is None:
         from astrid.core.pack.source_setup import active_source_inventory
         inventory = active_source_inventory()
@@ -222,6 +227,7 @@ def scan_pack_roots(
     managed_ids = {
         Path(record.pack_root).resolve(): record.pack_id for record in source_records.values()
     }
+    managed_ids.update({Path(path).resolve(): pack_id for path, pack_id in (named_roots or {}).items()})
     scans = [scan_packs(path, include_hidden=include_hidden, strict=strict,
                         required_pack_ids=required_pack_ids, _validate=False,
                         expected_pack_id=managed_ids.get(path))
@@ -231,13 +237,15 @@ def scan_pack_roots(
     if _validate:
         packs, rejected = _isolate_incompatible_packs(
             packs, required_pack_ids=required_pack_ids, source_records=source_records,
-            personal_packs_root=personal_packs_root)
+            personal_packs_root=personal_packs_root,
+            named_roots=frozenset(Path(path).resolve() for path in (named_roots or {})))
         quarantined.extend(rejected)
     return PackScan(tuple(packs), tuple(quarantined))
 
 
 def scan_configured_packs(
     extra_roots: tuple[str | Path, ...] = (), *, include_hidden: bool = False,
+    named_roots: dict[Path, str] | None = None,
 ) -> PackScan:
     """Scan configured and managed roots together with optional caller roots."""
     from astrid.core.pack.source_setup import active_source_inventory
@@ -247,6 +255,7 @@ def scan_configured_packs(
     return scan_pack_roots(
         (*_default_pack_roots(), *(source.pack_root for source in sources), *extra_roots),
         include_hidden=include_hidden, source_records={source.pack_id: source for source in sources},
+        named_roots=named_roots,
     )
 
 def _legacy_schema_refusal(manifest_path: Path | None) -> int | None:
@@ -270,8 +279,13 @@ def _isolate_incompatible_packs(
     required_pack_ids: frozenset[str] = REQUIRED_PACK_IDS,
     source_records: dict[str, Any] | None = None,
     personal_packs_root: str | Path | None = None,
+    named_roots: frozenset[Path] = frozenset(),
 ) -> tuple[list[PackDefinition], list[QuarantinedPack]]:
-    """Apply the shared pure compatibility validator to external pack inventory."""
+    """Apply the shared pure compatibility validator to external pack inventory.
+
+    ``named_roots`` are packs checked on their own, named by their manifest,
+    so their folder name is not held to the pack id.
+    """
     seen: dict[str, Path] = {}
     for pack in packs:
         root = pack.root.resolve()
@@ -310,11 +324,24 @@ def _isolate_incompatible_packs(
     from packaging.markers import default_environment
 
     python_environment = dict(default_environment())
-    # The existing managed-source policy is the only default pin authority on
-    # this base; the release-manifest packs mechanism is a later integration.
+    # Managed installs consume their own selected version manifest. Acquisition
+    # declarations remain the explicit source-checkout/legacy policy only.
+    from astrid.core.pack.identity import read_pin
+    from astrid.core.pack.install import PackInstallError
+    from astrid.core.pack.release_manifest import (
+        admitted_pack_pin,
+        installed_release_manifest,
+        verify_release_default,
+    )
+    from astrid.core.pack.release_manifest import (
+        release_pins as manifest_pins,
+    )
     from astrid.core.pack.source_setup import declarations_from_json
-    release_pins = {item.pack_id: {"commit": item.revision, "digest": item.tree_sha256 or ""}
-                    for item in declarations_from_json()}
+    installed = installed_release_manifest()
+    installed_pins = manifest_pins(installed[1]) if installed is not None and "packs" in installed[1] else None
+    release_pins = (installed_pins if installed_pins is not None else
+                    {item.pack_id: {"commit": item.revision, "digest": item.tree_sha256 or ""}
+                     for item in declarations_from_json()})
     from astrid import sdk
     contract = ImportContract(
         facade_exports=frozenset(pack_api.__all__), facade_version=PACK_API_VERSION,
@@ -349,6 +376,7 @@ def _isolate_incompatible_packs(
             pack.id: {
                 "id": pack.id,
                 "canonical_root": identity_root(pack),
+                "named_by_manifest": pack.root.resolve() in named_roots,
                 "schema_version": int(pack.schema_version),
                 "pack_api": pack.pack_api or "",
                 "dependencies": pack.dependencies,
@@ -360,6 +388,35 @@ def _isolate_incompatible_packs(
         rejected: dict[str, QuarantinedPack] = {}
         for pack in active:
             if pack.id not in external_ids:
+                continue
+            try:
+                pin_path = pack.root / "PIN"
+                pin = read_pin(pin_path) if pin_path.exists() else {}
+                # A canonical admission binds provenance independently of the
+                # mutable PIN. Missing/relabelled PINs cannot opt an admitted
+                # default out of the selected release's authority. A genuinely
+                # unadmitted user folder keeps ordinary inventory semantics.
+                admitted = None
+                if installed_pins is not None and pack.root.parent == Path.home() / "Astrid/packs":
+                    admitted = admitted_pack_pin(pack.root)
+                    if admitted is not None and pin != admitted:
+                        raise ValueError("Pack PIN differs from its independently bound canonical admission.")
+                if pin:
+                    selected[pack.id].update(origin=pin["origin"], commit=pin["commit"],
+                                             installed_digest=pin["digest"])
+                if installed_pins is not None and (admitted or pin).get("origin") == "default":
+                    expected = installed[1]["packs"].get(pack.id)
+                    if expected is None or pack.root.parent != Path.home() / "Astrid/packs":
+                        raise ValueError("Installed defaults require the selected release's canonical collection.")
+                    verify_release_default(pack.root, expected)
+            except (OSError, ValueError, PackInstallError) as exc:
+                rejected[pack.id] = QuarantinedPack(pack_id=pack.id, pack_dir=pack.root,
+                                                   manifest_path=pack.manifest_path, error=str(exc))
+                continue
+        # Populate every selected PIN before checking any dependency. Otherwise
+        # inventory order could make an earlier pack see an unpinned dependency.
+        for pack in active:
+            if pack.id not in external_ids or pack.id in rejected:
                 continue
             manifest = pack.to_dict()
             manifest["schema_version"] = int(pack.schema_version)
@@ -505,6 +562,7 @@ def load_pack_manifest(path: str | Path, *, expected_pack_id: str | None = None)
         documentation=dict(data.get("documentation", {})),
         pack_api=data.get("pack_api"),
         dependencies=dict(data.get("dependencies", {})),
+        default_addons=definition.default_addons,
         cli=dict(data.get("cli", {})),
         **taxonomy,
     )

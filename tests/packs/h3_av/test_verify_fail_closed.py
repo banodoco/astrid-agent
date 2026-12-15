@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import subprocess
 from pathlib import Path
 
@@ -12,27 +13,21 @@ from astrid.packs.h3_av.shared.verify import VerificationError, verify_candidate
 from astrid.packs.h3_av.shared.compose import compose_candidate
 
 from astrid.packs.h3_av.shared.request import normalize_request
+from astrid.packs.h3_av.shared.request_v2 import json_times
 
 pytestmark = pytest.mark.ffmpeg
 
 
 def _request(*, protected_all: bool = False):
-    changes = {"video": [], "audio": []} if protected_all else {
-        "video": [{"during": [1, 2], "area": {"full_frame": True}, "action": "generate"}],
-        "audio": [{"during": [1, 2], "action": "generate"}],
-    }
-    return normalize_request(
-        {
-            "version": 1,
-            "operation": "edit",
-            "source": {"asset": "source", "range": [0, 2 if protected_all else 1]},
-            "output": {"duration": 2},
-            "content": {"prompt": "preserve the protected source"},
-            "changes": changes,
-            "references": [],
-            "overrides": {},
-        }
-    )
+    return normalize_request({
+        "version": 2, "duration": 2, "prompt": "preserve the protected source",
+        "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 2 if protected_all else 1],
+                   "edit": [] if protected_all else [
+                       {"stream": "video", "during": [1, 2], "mask": {"full_frame": True}},
+                       {"stream": "audio", "during": [1, 2]}]}],
+    })
+
 
 
 def _av(path: Path, *, color: str, freq: int, seconds: int) -> None:
@@ -103,13 +98,18 @@ def test_partial_preservation_route_fails_closed_when_source_probe_fails(partial
     preparation, composition, source = partial
     # Candidate probe succeeds, only the source probe breaks.
     _fail_probe(monkeypatch, "exit", only=source.resolve())
-    with pytest.raises(VerificationError, match="ffprobe"):
+    with pytest.raises(VerificationError) as caught:
         verify_candidate(preparation=preparation, composition=composition, source=source)
+    assert str(caught.value) == "source.mp4: exactly one audio stream is required"
 
 
 def test_wholly_protected_route_fails_closed_when_ffprobe_fails(tmp_path: Path, monkeypatch) -> None:
-    source = tmp_path / "source.mp4"
-    _av(source, color="blue", freq=440, seconds=2)
+    source = tmp_path / "source.mkv"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=1024x576:r=24:d=2",
+         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+         "-c:v", "ffv1", "-c:a", "pcm_s16le", str(source)], check=True, capture_output=True,
+    )
     preparation = prepare_request(_request(protected_all=True), asset_map={"source": str(source)})
     composition = compose_candidate(
         preparation=preparation, generated=source, source=source, out_dir=tmp_path / "composition"
@@ -169,8 +169,19 @@ def test_changed_mask_schedule_cannot_reuse_old_digest(partial, stream: str) -> 
     tampered = copy.deepcopy(preparation)
     tampered["mask_schedule"][stream]["protected_intervals"] = []
     tampered["mask_schedule"][stream]["generated_intervals"] = [[0, 2]]
-    with pytest.raises(VerificationError, match="mask schedule digest"):
-        verify_candidate(preparation=tampered, composition=composition, source=source)
+    # The derived projection is reconstructed from the authenticated job.
+    original = verify_candidate(preparation=preparation, composition=composition, source=source)
+    reconstructed = verify_candidate(preparation=tampered, composition=composition, source=source)
+    assert json.dumps(json_times(reconstructed), sort_keys=True).encode() == json.dumps(json_times(original), sort_keys=True).encode()
+
+    # Both generation permissions and exact source ownership must remain sealed.
+    for field in ("grants", "placed"):
+        sealed_tamper = copy.deepcopy(preparation)
+        row = next(row for row in sealed_tamper["job"][field] if row["stream"] == stream)
+        row["interval"][1] -= 1
+        with pytest.raises(VerificationError) as caught:
+            verify_candidate(preparation=sealed_tamper, composition=composition, source=source)
+        assert str(caught.value) == "resolved job or occurrence bindings digest mismatch"
 
 
 def test_changed_nested_schedule_provenance_is_rejected(partial) -> None:
@@ -217,12 +228,11 @@ def regional(tmp_path: Path):
     image = Image.new("L", (1024, 576), 0)
     image.paste(255, (0, 0, 512, 576))
     image.save(mask)
-    raw = copy.deepcopy(_request().value)
-    raw["source"]["range"] = [0, 2]
-    raw["changes"] = {
-        "video": [{"during": [0, 2], "area": {"rectangle": [0, 0, 1024, 576]},
-                   "mask_asset": "region.png", "action": "generate"}],
-        "audio": [],
+    raw = {
+        "version": 2, "duration": 2, "prompt": "preserve the protected source",
+        "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 2],
+                   "edit": [{"stream": "video", "during": [0, 2], "mask": {"asset": "region.png"}}]}],
     }
     preparation = prepare_request(normalize_request(raw), asset_map={"source": str(source), "region.png": str(mask)})
     composition = compose_candidate(
@@ -261,8 +271,9 @@ def test_changed_mask_bytes_cannot_be_attested_by_changed_segment(regional) -> N
     # Making the mask all white would otherwise vacuously protect no pixels.
     Image.new("L", (1024, 576), 255).save(mask)
     composition["composition"]["video_segments"][0]["mask_sha256"] = hashlib.sha256(mask.read_bytes()).hexdigest()
-    with pytest.raises(VerificationError, match="mask provenance.*preparation asset"):
+    with pytest.raises(VerificationError) as caught:
         verify_candidate(preparation=preparation, composition=composition, source=source)
+    assert str(caught.value) == "grant source.edit[0] mask asset 'region.png' differs from its sealed digest"
 
 
 def test_mask_size_must_match_preparation_asset_evidence(regional) -> None:

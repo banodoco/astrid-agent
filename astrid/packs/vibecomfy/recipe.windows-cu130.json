@@ -4,7 +4,7 @@
   "platform": "windows-x86_64-cu130",
   "pins": {
     "path": "packs/runpod/pins.json",
-    "sha256": "e21983c11f7ea64f7f66fcb6e63b3e35d2ee84b4e8fa6b03e06d4283fd3ac499"
+    "sha256": "f14cda84dd6746d266556db2c088f66d67c5ca265fa5628213336288acfb80f1"
   },
   "source_bindings": [
     {

@@ -75,7 +75,9 @@ def _gateway_commands() -> frozenset[str]:
 
 # Kept as a compatibility view for callers/tests that import the old name.
 _TOOLKIT_FAMILIES = _PRODUCT_TOOLKIT_FAMILIES
-_AUTH_ALIASES = frozenset(AUTH_COMMANDS)
+# Top-level ``status`` is the gateway's Runtime status (``astrid status
+# --json``); contributor login status stays under ``astrid auth status``.
+_AUTH_ALIASES = frozenset(AUTH_COMMANDS) - {"status"}
 
 _LAUNCHER_CANDIDATES: tuple[Path, ...] = (Path.home() / ".bun" / "bin" / "agent",)
 _PATH_FALLBACK_BLOCKLIST: tuple[str, ...] = (".grok",)
@@ -136,7 +138,8 @@ when you want to make the agent route explicit.
   astrid agent key set openrouter save an OpenRouter key read from stdin
   astrid <toolkit> ...           product toolkit gateway
   astrid login                   log in for Hivemind contributions
-  astrid status                  show Hivemind contributor login status
+  astrid status [--json]         Runtime, current project, recent timelines
+  astrid auth status             show Hivemind contributor login status
   astrid logout                  remove the local Hivemind login
   astrid revoke                  revoke the Hivemind contributor login
   astrid help                    product toolkit help
@@ -769,6 +772,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_auth(rest[1:])
     if rest and rest[0] in _AUTH_ALIASES:
         return run_auth(rest)
+    if rest and rest[0] == "status":
+        return _dispatch_toolkit(rest)
     if rest and (
         not rest[0].startswith("-")
         and (rest[0] in _gateway_commands() or rest[0] in _installed_pack_families())

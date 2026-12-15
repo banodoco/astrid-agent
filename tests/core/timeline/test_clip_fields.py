@@ -115,6 +115,13 @@ def test_fade_out_visual_is_exit_and_audio_is_params_fadeout():
     assert cf.coerce("fade_out", "0.5", audio=True) == ("params.fadeOut", 0.5)
 
 
+def test_visual_fade_accepts_a_number_of_seconds():
+    assert cf.coerce("fade_out", 1.5) == ("exit", {"type": "fade", "duration": 1.5})
+    assert cf.coerce("fade_in", 2) == ("entrance", {"type": "fade", "duration": 2.0})
+    with pytest.raises(ClipFieldError):
+        cf.coerce("fade_out", True)
+
+
 def test_fade_in_none_removes():
     assert cf.coerce("fade_in", "none") == ("entrance", None)
     assert cf.coerce("fade_in", "none", audio=True) == ("params.fadeIn", None)

@@ -21,26 +21,24 @@ def _install_engine_facts() -> None:
 
 def _v1(operation: str) -> Any:
     raw: dict[str, Any] = {
-        "version": 1,
-        "operation": operation,
-        "output": {"duration": 1},
-        "content": {"prompt": "Keep the source second intact."},
-        "changes": {"video": [], "audio": []},
-        "references": [],
-        "overrides": {"seed": 42, "steps": 8},
+        "version": 2, "duration": 1, "prompt": "Keep the source second intact.",
+        "media": [], "settings": {"seed": 42, "steps": 8},
     }
     if operation == "generate":
-        raw["references"] = [{"asset": "image-0", "purpose": "appearance"}]
+        raw["media"] = [{"asset": "image-0", "role": "reference", "modality": "image"}]
     else:
-        raw["source"] = {"asset": "source", "range": [0, 1]}
+        raw["media"] = [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                         "at": {"frame": 0}, "range": [0, 1]}]
     return normalize_request(raw)
 
 
-def _v2(*, continuation: bool) -> Any:
+
+def _v2(*, extension: bool) -> Any:
+    """A typed extension places the one-second source and generates a second second."""
     raw: dict[str, Any] = {
         "version": 2,
         "prompt": "Keep the source second intact.",
-        "duration": 1,
+        "duration": 2 if extension else 1,
         "media": [
             {
                 "id": "source",
@@ -53,8 +51,6 @@ def _v2(*, continuation: bool) -> Any:
         ],
         "settings": {},
     }
-    if continuation:
-        raw["continuation"] = True
     return normalize_request(raw)
 
 
@@ -139,8 +135,8 @@ def _assert_prepared_conform(
 ROUTES = [
     pytest.param(lambda: _v1("continue"), "source", id="v1-continue"),
     pytest.param(lambda: _v1("edit"), "source", id="v1-edit"),
-    pytest.param(lambda: _v2(continuation=False), "source.mp4", id="v2-source-backed"),
-    pytest.param(lambda: _v2(continuation=True), "source.mp4", id="v2-extension-context"),
+    pytest.param(lambda: _v2(extension=False), "source.mp4", id="v2-source-backed"),
+    pytest.param(lambda: _v2(extension=True), "source.mp4", id="v2-extension-context"),
 ]
 
 

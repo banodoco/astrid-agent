@@ -57,17 +57,16 @@ def test_h3_digest_handle_is_admitted_with_prepared_source_receipt(
     _source_markers_and_pulse(source)
     source_digest = "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()
     request = {
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": source_digest, "range": [0.5, 2.5]},
-        "output": {"duration": 2},
-        "content": {"prompt": "Keep the source outside the short generated interval."},
-        "changes": {
-            "video": [{"during": [0.25, 0.5], "area": {"full_frame": True}, "action": "generate"}],
-            "audio": [],
-        },
-        "references": [],
-        "overrides": {},
+        "version": 2,
+        "prompt": "Keep the source outside the short generated interval.",
+        "duration": 2,
+        "media": [{
+            "asset": source_digest, "role": "timeline", "modality": "video",
+            "at": {"frame": 0}, "range": [0.5, 2.5],
+            "edit": [{"stream": "video", "during": [0.25, 0.5],
+                      "mask": {"full_frame": True}, "action": "generate"}],
+        }],
+        "settings": {},
     }
     request_path = tmp_path / "request.json"
     request_path.write_text(json.dumps(request))
@@ -163,7 +162,7 @@ def test_h3_digest_handle_is_admitted_with_prepared_source_receipt(
             assert source_row["sha256"] == prepared_sha256, source_row
             assert source_row["lineage"]["kind"] == "h3_source_conform", source_row
             assert source_row["lineage"]["source_sha256"] == source_digest, source_row
-            assert source_row["lineage"]["source_range_seconds"] == ["0.5", "2.5"], source_row
+            assert source_row["lineage"]["source_range_seconds"] == ["1/2", "5/2"], source_row
 
         # Reconstruct the exact uploaded machine job from its preserved bytes,
         # then exercise the real worker build and after_outputs hook locally.

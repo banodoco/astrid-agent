@@ -1,12 +1,10 @@
-# Offline filmstrip inspection
+# Offline visualization inspection
 
-For render-free current-input inspection, use
-`python3 -m astrid timelines visualize <timeline> --project <project> --mode inputs`.
-It projects declared placements without decoding rendered pixels or starting a
-provider call. The default/`--mode auto` rendered view reuses a matching
-successful render when available and otherwise captures bounded composed frames
-from the pinned timeline snapshot. Use the exact `--render-run <run-id>` when
-the conclusions must remain scoped to a particular frozen run.
+Use `timelines visualize` to capture composed frames. No window shows one tile
+per cut; `--range` makes a scan, and `--at` or `--frame` shows one frame. Add
+time-aligned details with `--show audio,words,tracks`. Use the returned local
+inspection command to query materialized evidence without starting the
+workspace runtime or regenerating frames.
 
 Use the materialized bundle's returned inspection command to query evidence without starting the workspace runtime or regenerating frames:
 
@@ -26,8 +24,7 @@ New `astrid.filmstrip.v2` frame indexes are compact receipts: sampled image path
 Placement metadata declares sources and intervals; it does not establish the
 appearance of the rendered composition. Boundary records report whether
 adjacent frames were actually captured. Missing adjacent evidence requires a
-pinned `timelines visualize --render-run RUN --range START..END --every-frames 1`
-refinement. Low energy is a measurement, not perceptual silence. Shot scripts
+`timelines visualize --range START..END --show audio,words` refinement. Low energy is a measurement, not perceptual silence. Shot scripts
 do not establish word-aligned speech.
 
 Python callers can use `inspect_filmstrip(manifest, section='cards', frame=120)` from `astrid.packs.rendering.executors.timeline_visualize.inspection_contract`; it returns the same bounded five-key envelope without a runtime client. SDK visualization results include `outputs.inspection` with a copyable local command.

@@ -1150,10 +1150,12 @@ def _write_extension_pack(root: Path, *, backend_id: str) -> None:
     (pack_dir / "pack.yaml").write_text(
         json.dumps(
             {
-                "schema_version": 2,
+                "schema_version": 3,
                 "id": "extension_pack",
                 "name": "Extension Pack",
                 "version": "0.1.0",
+                "pack_api": "2.0",
+                "documentation": {"kind": "none", "reason": "Test extension pack."},
                 "extensions": {
                     "generation": {
                         "backends": [

@@ -13,11 +13,9 @@ from PIL import Image
 
 from astrid.core.generation.engine_recipe import load_recipe
 from astrid.packs.h3_av.shared.compile import compile_preparation
-from astrid.packs.h3_av.shared.generation import build_generation_workflow
+from astrid.packs.h3_av.shared.generation import build_generation_workflow, native_runtime_requirements
 from astrid.packs.h3_av.shared.prepare import prepare_request
 from astrid.packs.h3_av.shared.request import normalize_request
-from astrid.packs.h3_av.workflows.native_h3_continuation.workflow import READY_METADATA as CONTINUATION
-from astrid.packs.h3_av.workflows.native_h3_continuation_refs.workflow import READY_METADATA as CONTINUATION_REFS
 
 
 PACK = Path(__file__).resolve().parents[3] / "astrid/packs/h3_av"
@@ -59,8 +57,9 @@ def _compile_v2_context(tmp_path: Path, *, with_reference: bool):
     source = tmp_path / "source.mp4"
     subprocess.run(
         ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
-         "color=c=blue:s=1024x576:r=24:d=2", "-an", "-c:v", "libx264", "-pix_fmt",
-         "yuv420p", str(source)],
+         "color=c=blue:s=1024x576:r=24:d=2", "-f", "lavfi", "-i",
+         "sine=frequency=440:sample_rate=48000:duration=2", "-c:v", "libx264", "-pix_fmt",
+         "yuv420p", "-c:a", "aac", "-ar", "48000", str(source)],
         check=True,
         capture_output=True,
     )
@@ -76,7 +75,7 @@ def _compile_v2_context(tmp_path: Path, *, with_reference: bool):
         asset_map["reference.png"] = str(reference)
     request = normalize_request({
         "version": 2, "prompt": "Continue the source.", "duration": 2,
-        "continuation": True, "media": media, "settings": {},
+        "media": media, "settings": {},
     })
     prepared = prepare_request(request, asset_map=asset_map)
     return compile_preparation(prepared, out_dir=tmp_path / "compiled")
@@ -95,18 +94,16 @@ def test_active_h3_runtime_declarations_match_the_shared_recipe_and_lock(tmp_pat
     reference.parent.mkdir(parents=True)
     Image.new("RGB", (16, 16), color=(32, 64, 128)).save(reference)
     v1_request = normalize_request({
-        "version": 1, "operation": "generate", "output": {"duration": 1},
-        "content": {"prompt": "A scene."}, "changes": {"video": [], "audio": []},
-        "references": [{"asset": "reference.png", "purpose": "appearance"}],
-        "overrides": {"steps": 8, "seed": 1},
+        "version": 2, "duration": 1, "prompt": "A scene.",
+        "media": [{"asset": "reference.png", "role": "reference", "modality": "image"}],
+        "settings": {"steps": 8, "seed": 1},
     })
     v1_preparation = prepare_request(v1_request, asset_map={"reference.png": str(reference)})
     v1_compiled = compile_preparation(v1_preparation, out_dir=tmp_path / "generated/compiled")
     assert v1_compiled["workflow"]["workflow.py"]["path"].endswith("workflow-bundle/workflow.py")
 
-    # Native-v1 continuation copies its primary scaffold; native-v2 chooses the
-    # reference scaffold only when references exist. These compile paths prove
-    # the metadata consumed by the engine, rather than only checking source text.
+    # Compile the maintained prefix graph both with and without a reference.
+    # Check the emitted runtime declarations against the pinned engine recipe.
     no_reference = _compile_v2_context(tmp_path / "without-reference", with_reference=False)
     with_reference = _compile_v2_context(tmp_path / "with-reference", with_reference=True)
     assert no_reference["workflow"]["workflow.py"]["path"].endswith(
@@ -123,15 +120,13 @@ def test_active_h3_runtime_declarations_match_the_shared_recipe_and_lock(tmp_pat
     )
     _assert_runtime(selected_generated.workflow.metadata["requirements"]["runtime"], expected)
 
-    for compiled, expected_metadata in (
-        (no_reference, CONTINUATION),
-        (with_reference, CONTINUATION_REFS),
-    ):
+    _assert_runtime(native_runtime_requirements(), expected)
+    for compiled in (no_reference, with_reference):
         selected = load_bundle(
-            compiled["workflow"]["workflow.py"]["path"], trust=Provenance.USER_CONFIRMED
+            compiled["workflow"]["workflow.py"]["path"], trust=Provenance.AGENT_AUTHORED
         )
         _assert_runtime(selected.workflow.metadata["requirements"]["runtime"], expected)
-        _assert_runtime(expected_metadata["requirements"]["runtime"], expected)
+        assert "MiniMaxH3AssembleExtension" in {node.class_type for node in selected.workflow.nodes.values()}
 
     profile = yaml.safe_load((PACK / "profiles/native-v1.yaml").read_text(encoding="utf-8"))
     assert profile["runtime"]["comfy_version"] == expected["comfy_version"]
@@ -139,7 +134,17 @@ def test_active_h3_runtime_declarations_match_the_shared_recipe_and_lock(tmp_pat
         assert profile["runtime"][package] == version
 
     contribution = yaml.safe_load((PACK / "extensions/vibecomfy.workflows/h3.yaml").read_text())
-    assert contribution["entries"][0]["bundle"] == "native_h3_continuation"
+    manifest = PACK / "extensions/vibecomfy.workflows/h3.yaml"
+    bundle = (manifest.parent / contribution["ready_root"] / contribution["entries"][0]["bundle"]).resolve()
+    assert bundle == PACK / "workflows/native_v2v_discovery/_v2v.py"
+    assert bundle.is_file() and bundle.with_suffix(".vibe.json").is_file()
+    assert bundle.with_name("source.json").is_file()
+    # Keep the independent three-file guard for the original archive.
+    bundle = PACK / "workflows/lanpaint_h3_av_generalized"
+    assert all((bundle / name).is_file() for name in ("source.json", "workflow.py", "workflow.vibe.json"))
+    assert contribution["build"] == "hooks.py:build"
+    assert not (PACK / "workflows/native_h3_continuation").exists()
+    assert not (PACK / "workflows/native_h3_continuation_refs").exists()
 
 
 def test_engine_facts_positional_compatibility_and_canonical_custom_node_sources():
@@ -156,3 +161,35 @@ def test_engine_facts_positional_compatibility_and_canonical_custom_node_sources
                 if PurePosixPath(source.relative_path).parent.name == "custom_nodes"}
     assert actual == expected
     assert {"ComfyUI-H3-Motion-Context-MultiRef", "ComfyUI-VideoHelperSuite"} <= set(actual)
+
+
+def test_nkd_cache_join_is_exact_and_not_a_worker_checkout(tmp_path):
+    import os
+    import runpy
+    import subprocess
+    from pathlib import PurePosixPath
+
+    import vibecomfy
+
+    root = Path(os.environ.get("ASTRID_VIBECOMFY_CHECKOUT",
+                              Path(vibecomfy.__file__).resolve().parents[1]))
+    from astrid.core.generation.vibecomfy_dependency import VIBECOMFY_ENGINE_REVISION
+
+    expected = VIBECOMFY_ENGINE_REVISION
+    assert subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"],
+                                   text=True).strip() == expected
+    assert Path(vibecomfy.__file__).resolve().is_relative_to(root.resolve())
+    assert hashlib.sha256((root / "custom_nodes.lock").read_bytes()).hexdigest() == "dd399bb8c0953afd19cfe998e2b67c94cfbffb758dee70717509d25fa1ae2bd9"
+    for platform in ("linux-x86_64-cu130", "windows-x86_64-cu130"):
+        recipe = load_recipe("comfyui", platform)
+        vibe = next(row for row in recipe.sources if row.name == "vibecomfy")
+        assert vibe.pin.revision == expected
+        assert "ComfyUI-NKD-Basic-Tools" not in {
+            PurePosixPath(row.relative_path).name for row in recipe.sources
+        }
+        assert all("NKD" not in row.name for row in recipe.sources)
+    # Execute the pinned VibeComfy capture-reproduction and consumer tests in
+    # the exact dependency checkout used by the existing focused-proof job.
+    tests = runpy.run_path(str(root / "tests/test_nkd_object_info_cache.py"))
+    tests["test_nkd_capture_reproduces_shipped_cache"](tmp_path / "cache")
+    tests["test_nkd_cache_consumer_preserves_runtime_node_contract"]()

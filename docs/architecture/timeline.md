@@ -5,7 +5,7 @@ M4 foundation is not complete: this page does not claim milestone or gate
 completion, a
 delivery ZIP, or zero fallback writers. Historical R4 control documents remain
 archived. See the [editing guide](../timeline-editing-guide.md) and
-[authoring capabilities](../timeline-authoring-capabilities.md) for usage.
+[session-level API](../timeline-authoring-capabilities.md) for usage.
 
 Timeline has one accepted authored model and three surfaces. **Read** is a
 revision-pinned projection: Agent owns timeline meaning and text/CLI views,

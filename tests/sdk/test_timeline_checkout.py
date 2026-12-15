@@ -86,6 +86,32 @@ def test_parent_text_track_order_move_and_remove_are_thin_checkout_edits():
     assert [clip.id for clip in tl.clips() if clip.shot_id == ""] == ["chapter-one"]
 
 
+def test_new_text_track_on_a_shot_timeline_paints_above_the_picture():
+    data = bundle()
+    data["parent"]["config"]["tracks"] = [
+        {"id": "picture", "kind": "visual", "role": "output"},
+        {"id": "music", "kind": "audio", "role": "output"},
+    ]
+    data["parent"]["clips"] = [
+        {"id": "parent-clip", "clipType": "media", "track": "picture", "at": 0, "hold": 2}
+    ]
+    tl = Checkout(data)
+
+    tl.add_text("Chapter one", at=1, hold=3, track="titles", id="chapter-one")
+    assert [row["id"] for row in tl._parent_track_list()] == ["titles", "picture", "music"]
+
+    # Shot-built timelines project each shot's visual tracks just above its occurrence row (here "picture").
+    from astrid.core.timeline.shot_composition_projection import project_shot_composition
+
+    graph = json.loads((Path(__file__).resolve().parents[1] / "fixtures" / "timeline" / "shot-layering-v1.json")
+                       .read_text(encoding="utf-8"))
+    film = next(case for case in graph["cases"] if case["id"] == "film-picture-over-type")["input"]
+    film["parent_composition"]["config"]["tracks"] = copy.deepcopy(tl._parent_track_list())
+    film["parent_composition"]["config"]["clips"] = []
+    projected = [row["id"] for row in project_shot_composition(film).config["tracks"]]
+    assert projected == ["titles", "occ-vision~plate", "occ-vision~type", "occ-vision~source-plate", "picture", "music", "audio"]
+
+
 def test_hold_for_replaces_stale_duration_intent():
     data = bundle()
     clip = data["shots"]["B"]["internal_timeline"]["clips"][1]

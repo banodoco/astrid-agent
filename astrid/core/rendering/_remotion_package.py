@@ -22,13 +22,26 @@ _REQUIRED_COMPOSITION_EXPORTS = (
 )
 
 
+INSTALL_COMMAND = "python3 scripts/reshape/remotion_gate.py install"
+
+
+def install_fix(project: Path) -> str:
+    """The provisioning command, the exact Node pin and the required restart."""
+    from astrid.core.rendering.node_pin import node_pin
+
+    pin = node_pin(project)
+    node = f"Node {pin.removeprefix('v')}" if pin else "the pinned Node"
+    return (f"run `{INSTALL_COMMAND}` from the Astrid source checkout with {node} on PATH, "
+            "then restart the Astrid Runtime")
+
+
 def composition_package_problem(project: Path) -> str | None:
     """Validate the locked Composition package without importing JavaScript."""
 
     package = project / "node_modules" / "@banodoco" / "timeline-composition"
     manifest_path = package / "package.json"
     if not manifest_path.is_file():
-        return f"installed Remotion package is missing: {manifest_path}"
+        return f"installed Remotion package is missing: {manifest_path}; {install_fix(project)}"
     try:
         package_root = package.resolve(strict=True)
         project_root = project.resolve(strict=True)

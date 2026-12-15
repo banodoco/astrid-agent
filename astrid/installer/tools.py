@@ -104,7 +104,16 @@ def validate_manifest(value: dict) -> dict:
     omp_source(value["tools"]["omp"])
     if value["tools"]["node"]["version"] != "20.19.4":
         raise ValueError("Remotion requires Node 20.19.4.")
-    validate_default_packs(value.get("packs", {}))
+    packs = value.get("packs", {})
+    validate_default_packs(packs)
+    # Requested IDs are roots. The canonical transaction expands approved
+    # companions; installed recovery verifies the resulting selected closure.
+    if "requested_packs" in value:
+        requested = value["requested_packs"]
+        if (not isinstance(requested, (list, tuple))
+                or any(not isinstance(pack_id, str) for pack_id in requested)
+                or len(requested) != len(set(requested)) or not set(requested) <= set(packs)):
+            raise ValueError("Installed release manifests require requested_packs to name unique approved pins.")
     if "pack_build" in value:
         validate_pack_build(value["pack_build"])
     return value
@@ -185,10 +194,28 @@ def download(url: str, target: Path, *, sha256: str | None = None) -> None:
     from .tls_fallback import urlopen_with_tls_fallback
 
     request = urllib.request.Request(url, headers={"User-Agent": f"astrid-installer/{ASTRID_VERSION}"})
-    with urlopen_with_tls_fallback(request, timeout=120) as response, target.open("wb") as output:
-        shutil.copyfileobj(response, output)
+    try:
+        with urlopen_with_tls_fallback(request, timeout=120) as response, target.open("wb") as output:
+            shutil.copyfileobj(response, output)
+    except (urllib.error.URLError, OSError) as exc:
+        exc.add_note(_download_error_message(url, exc))
+        raise
     if sha256 and hashlib.sha256(target.read_bytes()).hexdigest() != sha256:
         raise ValueError(f"Download checksum mismatch: {url}")
+
+
+def _download_error_message(url: str, error: BaseException) -> str:
+    """Describe a failed installer request without exposing URL credentials."""
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname or "unknown host"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    if parsed.port is not None:
+        host = f"{host}:{parsed.port}"
+    safe_url = urllib.parse.urlunsplit((parsed.scheme, host, parsed.path, "", ""))
+    status = (f"HTTP {error.code}" if isinstance(error, urllib.error.HTTPError)
+              else str(getattr(error, "reason", error)))
+    return f"Installer download failed for {safe_url}: {status}"
 
 
 def archive_path(name: str) -> Path:

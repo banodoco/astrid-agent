@@ -93,7 +93,7 @@ class _RecordingMedia:
             idempotency_key=key,
         )
 
-    def import_directory(self, *, project, directory, realm="managed_local", idempotency_key=None):
+    def import_directory(self, *, project, directory, realm="managed_local", idempotency_key=None, include=None, recursive=True, dry_run=False):
         self._owner.calls.append(
             (
                 "media.import_directory",
@@ -102,6 +102,9 @@ class _RecordingMedia:
                     "directory": str(directory),
                     "realm": realm,
                     "idempotency_key": idempotency_key,
+                    "include": include,
+                    "recursive": recursive,
+                    "dry_run": dry_run,
                 },
             )
         )
@@ -558,11 +561,29 @@ def test_media_import_directory_is_one_sdk_call(tmp_path, capsys) -> None:
         "directory": str(directory),
         "realm": "managed_local",
         "idempotency_key": "dir-key",
+        "include": None,
+        "recursive": True,
+        "dry_run": False,
     }
     envelope = json.loads(capsys.readouterr().out)
     assert envelope["ok"] is True
     assert envelope["data"][0]["idempotency_key"] == "dir-key#0"
     assert envelope["idempotency_key"] == "dir-key"
+
+
+def test_media_import_directory_forwards_filters(tmp_path) -> None:
+    directory = tmp_path / "in"
+    directory.mkdir()
+    client = _FakeClient()
+    rc = _run(
+        "media",
+        ["import", str(directory), "--project", "demo", "--include", "*.mp4", "--include", "*.mov", "--dry-run", "--no-recursive"],
+        client=client,
+    )
+    assert rc == 0
+    assert client.calls[0][1]["include"] == ["*.mp4", "*.mov"]
+    assert client.calls[0][1]["recursive"] is False
+    assert client.calls[0][1]["dry_run"] is True
 
 
 def test_media_import_rejects_non_file_or_directory(tmp_path) -> None:
@@ -617,6 +638,57 @@ def test_media_list_forwards_all_exact_filters(capsys) -> None:
     assert json.loads(capsys.readouterr().out)["data"] == [
         {"id": "M-1", "project_id": "P-1"}
     ]
+
+
+class _PagedMedia:
+    """Runtime-shaped media pages: ``(items, next_cursor)``."""
+
+    def __init__(self, pages: dict[str | None, tuple[list[dict[str, Any]], str | None]]) -> None:
+        self.pages = pages
+        self.calls: list[dict[str, Any]] = []
+
+    def list(self, project, **kwargs):
+        self.calls.append({"project": project, **kwargs})
+        page = self.pages.get(kwargs.get("cursor"))
+        if page is None:
+            return DomainResult.failure(ErrorObject("not_found", "unknown cursor", {}))
+        return DomainResult.success(list(page))
+
+
+def _paged_client(pages) -> types.SimpleNamespace:
+    return types.SimpleNamespace(media=_PagedMedia(pages))
+
+
+_TWO_PAGES = {
+    None: ([{"object_id": "M-1"}, {"object_id": "M-2"}], "C1"),
+    "C1": ([{"object_id": "M-3"}], None),
+}
+
+
+def test_media_list_cursor_reads_the_next_page(capsys) -> None:
+    client = _paged_client(_TWO_PAGES)
+    rc = run_product_family("media", ["list", "--project", "demo", "--cursor", "C1", "--json"], client=client)
+    assert rc == 0
+    assert client.media.calls == [{"project": "demo", "cursor": "C1"}]
+    assert json.loads(capsys.readouterr().out)["data"] == [[{"object_id": "M-3"}], None]
+
+
+def test_media_list_all_follows_every_cursor(capsys) -> None:
+    client = _paged_client(_TWO_PAGES)
+    rc = run_product_family("media", ["list", "--project", "demo", "--kind", "video", "--all", "--json"], client=client)
+    assert rc == 0
+    assert [call["cursor"] for call in client.media.calls] == [None, "C1"]
+    assert all(call["kind"] == "video" for call in client.media.calls)
+    assert json.loads(capsys.readouterr().out)["data"] == [
+        [{"object_id": "M-1"}, {"object_id": "M-2"}, {"object_id": "M-3"}], None,
+    ]
+
+
+def test_media_list_all_fails_closed_on_a_broken_page(capsys) -> None:
+    client = _paged_client({None: ([{"object_id": "M-1"}], "C-missing")})
+    rc = run_product_family("media", ["list", "--project", "demo", "--all", "--json"], client=client)
+    assert rc == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
 
 
 def test_media_list_rejects_target() -> None:

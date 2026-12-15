@@ -5,25 +5,34 @@ executor inherits it, and the host fixes the executable and helper directory.
 """
 from __future__ import annotations
 
-import json
 import hashlib
-import shutil
-import stat
+import json
 import os
+import shutil
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
 import time
+from contextvars import copy_context
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Mapping
 
 from astrid.core.subprocess_env import build_child_subprocess_env
+
 from .pipe_io import PipeReader, PipeWriter, close_pipe_workers
-from .process_group import popen_owned_group, observe_tree, verify_tree_absent, release_group, terminate_tree
+from .process_group import (
+    observe_tree,
+    popen_owned_group,
+    release_group,
+    terminate_tree,
+    verify_tree_absent,
+)
 from .warm_hold import WarmHolds, idle_seconds
 
 _LIMIT = 8 * 1024 * 1024
+_STDERR_TAIL = 2048
 _client = None
 # Environment a render request may carry. Each key is checked in _validate_request;
 # the project itself is already the host-fixed projectDir and is not repeated here.
@@ -184,6 +193,32 @@ class HostRemotionSession:
         # Retain only bounded original-child diagnostics, never env values.
         self._stderr.extend(chunk)
         del self._stderr[:-65536]
+
+    def _stderr_tail(self, limit=_STDERR_TAIL):
+        """Last *limit* bytes of the child's stderr, redacted.
+
+        A reader thread drains the pipe into the buffer, so this never blocks
+        on the live pipe.
+        """
+        text = bytes(self._stderr[-limit:]).decode("utf-8", "replace").strip()
+        if not text:
+            return ""
+        from astrid.core.rendering.transport import _redact_log
+        return _redact_log(text, secret_values=())
+
+    def _settle_stderr(self, timeout=1.0):
+        """Give a just-exited child's stderr reader a bounded moment to hit EOF."""
+        try:
+            self.process.wait(timeout=timeout)
+        except Exception:  # noqa: BLE001 - settling stderr is best-effort and must never raise
+            return
+        thread = getattr(self._stderr_reader, "_thread", None)
+        if thread is not None:
+            thread.join(timeout=timeout)
+
+    def _with_stderr(self, message):
+        tail = self._stderr_tail()
+        return f"{message}\nRemotion child stderr (last {_STDERR_TAIL} bytes):\n{tail}" if tail else message
 
     def _close_pipes(self):
         close_pipe_workers(self._stdout_reader, self._stderr_reader, self._stdin_writer)
@@ -388,7 +423,9 @@ class HostRemotionSession:
             if lease not in self._leases or self._closed:
                 raise RuntimeError("renderer task lease is not active")
             if self.uncertain:
-                raise RuntimeError("original host renderer cleanup is unresolved") from self.uncertain
+                raise RuntimeError(self._with_stderr("original host renderer cleanup is unresolved")) from self.uncertain
+            if frame == {"type": "prepare"}:
+                return {"ok": True}
             if set(frame) != {"identity", "request"} or not isinstance(frame["identity"], str):
                 raise ValueError("invalid renderer lease request")
             request = frame["request"]
@@ -406,6 +443,13 @@ class HostRemotionSession:
                 # A failed transport/start never authorizes replacement.
                 if self.process is not None and self.uncertain is None:
                     self.uncertain = error
+                if isinstance(error, EOFError) and self.process is not None:
+                    # The child died mid-exchange: say why, to the user and the host log.
+                    self._settle_stderr()
+                    detailed = self._with_stderr(f"{error}: the Remotion child exited unexpectedly"
+                                                 f" (exit status {self.process.poll()})")
+                    self._report(detailed)
+                    raise EOFError(detailed) from error
                 raise
 
     def release(self, lease):
@@ -537,15 +581,72 @@ class _HostLease:
             raise RuntimeError("original renderer lease handler remains active")
 
 
+class DeferredRemotionLease:
+    """An inherited task channel; acquire the host lease before the render lock.
+
+    The factory and all renderer authority stay in the host. No task-selected
+    source or environment is accepted by the preparation handshake.
+    """
+    def __init__(self, acquire):
+        self.acquire = acquire
+        self.context = copy_context()
+        self.lease = None
+        self.parent, self.child = socket.socketpair()
+        self.parent.settimeout(300.0)
+        self.child.settimeout(300.0)
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    inherited_fd = _HostLease.inherited_fd
+    launched = _HostLease.launched
+    close = _HostLease.close
+
+    def _serve(self):
+        try:
+            while True:
+                frame = _read(self.parent)
+                try:
+                    if frame == {"type": "prepare"}:
+                        if self.lease is None:
+                            self.lease = self.context.run(self.acquire)
+                        response = {"ok": True}
+                    elif self.lease is None:
+                        raise ValueError("renderer lease must be prepared before taking the render lock")
+                    else:
+                        # Forward through the original lease's host-owned channel.
+                        _write(self.lease.child, frame)
+                        response = _read(self.lease.child)
+                except BaseException as error:  # noqa: BLE001 - any failure is returned to the lease as a structured error
+                    response = {"ok": False, "error": str(error)}
+                _write(self.parent, response)
+        except (EOFError, OSError):
+            pass
+        finally:
+            self.parent.close()
+            if self.lease is not None:
+                self.lease.close()
+
+
 class HostRemotionClient:
     def __init__(self, channel):
         self.channel, self.lock = channel, threading.RLock()
+        self.prepared = False
 
     def close(self):
         global _client
         self.channel.close()
         if _client is self:
             _client = None
+
+    def prepare(self):
+        with self.lock:
+            if self.prepared:
+                return
+            _write(self.channel, {"type": "prepare"})
+            response = _read(self.channel)
+            if response.get("ok") is not True:
+                raise RuntimeError(response.get("error", "renderer lease preparation failed"))
+            self.prepared = True
 
     def request(self, identity, request, parser):
         with self.lock:

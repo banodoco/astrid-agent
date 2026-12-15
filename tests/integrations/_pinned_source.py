@@ -6,6 +6,7 @@ real. The HTTP peer and model-weight I/O remain CPU test inputs.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -119,7 +120,8 @@ def attached_comfy(comfy, port=0):
 
 
 @contextlib.contextmanager
-def pinned_cpu_install(session, monkeypatch, tmp_path, comfy_source):
+def pinned_cpu_install(session, monkeypatch, tmp_path, comfy_source, *, include_custom_sources=False,
+                       include_h3_model_inventory=False):
     """Reuse the verified native CPU installation with both real source pins.
 
     The shared fixture supplies an isolated environment, its hash-bound lock,
@@ -149,7 +151,9 @@ def pinned_cpu_install(session, monkeypatch, tmp_path, comfy_source):
     pinned_session = (*session[:2], recipe, *session[3:])
     profile = SimpleNamespace(comfy_source=comfy_source,
         extra_launch_flags=('--use-ck-attention', '--disable-comfy-compiler'),
-        standin_distributions={'torch': '2.10.0+cu130', 'comfy-kitchen': '0.2.35', 'comfy-aimdo': '0.5.5'})
+        standin_distributions={'torch': '2.10.0+cu130', 'comfy-kitchen': '0.2.35', 'comfy-aimdo': '0.5.5'},
+        include_custom_sources=include_custom_sources,
+        include_h3_model_inventory=include_h3_model_inventory)
     installation = managed_install.__wrapped__(pinned_session, monkeypatch, profile, tmp_path)
     installed = next(installation)
     try:
@@ -163,9 +167,41 @@ def pinned_cpu_install(session, monkeypatch, tmp_path, comfy_source):
 
 
 @contextlib.contextmanager
+def independent_pinned_cpu_install(tmp_path, comfy_source, *, canonical_sources,
+                                  include_custom_sources=False,
+                                  include_h3_model_inventory=False):
+    """Run the same real CPU installation fixture in an independent root.
+
+    This is for public worker simulations that need a valid path-bound install
+    receipt separate from the controller's host engine root.
+    """
+    import pytest
+    from dataclasses import replace
+    from tests.core.generation.test_engine_custody import session as session_fixture
+
+    isolated_monkeypatch = pytest.MonkeyPatch()
+    session_generator = session_fixture.__wrapped__(tmp_path, isolated_monkeypatch)
+    session = next(session_generator)
+    try:
+        session = (*session[:2], replace(session[2], sources=tuple(canonical_sources)), *session[3:])
+        with pinned_cpu_install(
+            session, isolated_monkeypatch, tmp_path, comfy_source,
+            include_custom_sources=include_custom_sources,
+            include_h3_model_inventory=include_h3_model_inventory,
+        ) as installed:
+            yield installed
+    finally:
+        try:
+            next(session_generator)
+        except StopIteration:
+            pass
+        isolated_monkeypatch.undo()
+
+
+@contextlib.contextmanager
 def owned_cpu_peer(provider, pinned_install, monkeypatch, *, extra_files=()):
     """Serve the slot schemas through the real pinned engine supervisor on CPU."""
-    client_engine, _payload, recipe, root, _started, _bootstrap = pinned_install
+    client_engine, _payload, recipe, root, started, _bootstrap = pinned_install
     from astrid.core.generation import entries
     from astrid.core.generation.engine_local_endpoint import record_engine_root
     from astrid.core.generation.engine_recipe import load_recipe_model_lock
@@ -206,11 +242,14 @@ def observed_object_info():
  pending.write_text(json.dumps(value));pending.replace(Path({str(records)!r})/'object-info.json')
  return value
 peer.object_info=observed_object_info
-port={recipe.start.port!r}; Path(sys.argv[3]).write_text(str(os.getpid())+'\\n')
+port={recipe.start.port!r}
+with Path({str(started)!r}).open('a') as out: out.write(str(os.getpid())+'\\n')
 with attached_comfy(peer,port): threading.Event().wait()
 '''
-    (root / "tiny_http.py").write_text(program)
+    # H3's outer install launches cpu-fixture/http-server.py, not tiny_http.py.
+    # Replace the actual fixture launcher after stopping its current owner.
     client_engine.stop_owned(deadline=__import__("time").monotonic() + 15)
+    Path(recipe.start.argv[1]).write_text(program)
     try:
         yield records
     finally:
@@ -253,7 +292,7 @@ def managed_cpu_engine(provider, folder, monkeypatch):
             pass
 
 
-def _sparse_model_inventory(provider, installed, monkeypatch):
+def _sparse_model_inventory(provider, installed, monkeypatch, *, transcript_checkpoint=None):
     """Retain the matrix's sparse weights and model-I/O doubles.
 
     Source repositories, environment/lock checks and supervisor custody stay
@@ -273,8 +312,27 @@ def _sparse_model_inventory(provider, installed, monkeypatch):
     for entry in entries.ready_entries():
         declared += [(model.destination, model.bytes, model.sha256)
                      for model in declared_model_specs(entry.get('model_assets', []), require_complete=False)]
+    # Only the transcript case may supply a runner-local, real checkpoint.
+    # This file must never be truncated or entered in the model-I/O doubles.
+    transcript = 'stt/whisper/large-v3-turbo.pt'
+    if transcript_checkpoint is not None:
+        source = Path(transcript_checkpoint)
+        expected = {(size, sha) for destination, size, sha in declared
+                    if destination.removeprefix('models/') == transcript}
+        assert len(expected) == 1, 'inconsistent or missing transcript model declaration'
+        size, sha = expected.pop()
+        assert source.is_file() and not source.is_symlink()
+        assert source.stat().st_size == size
+        path = models_root / transcript
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, path)
+        assert path.stat().st_size == size
+        with path.open('rb') as stream:
+            assert hashlib.file_digest(stream, 'sha256').hexdigest() == sha
     sizes = {}
     for destination, size, sha in declared:
+        if transcript_checkpoint is not None and destination.removeprefix('models/') == transcript:
+            continue
         path = models_root / destination.removeprefix('models/')
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open('wb') as stream:

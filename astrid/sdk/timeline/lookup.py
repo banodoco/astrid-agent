@@ -197,6 +197,28 @@ class _LookupMixin:
 
         return _TrackRef(self, track, row)
 
+    def _place_new_visual_track_on_top(self, track: str) -> None:
+        """Put a visual track that an add is about to create above the top visual track, so the added
+        content paints over the picture. An existing track keeps its place; with no visual track yet, nothing moves."""
+        tracks = self._parent_track_list() or []
+        top = next((str(row.get("id")) for row in tracks if row.get("kind") == "visual"), None)
+        if top is not None and not any(str(row.get("id")) == track for row in tracks):
+            self.track(track, above=top)
+
+    def _place_new_shot_track_on_top(self, shot_id: str, track: str) -> None:
+        """Move a visual track just created inside a shot above the shot's top visual track. Visual tracks
+        render in reversed array order, and track.create appends, so without this a take added on a new
+        shot track is drawn under the shot's own picture."""
+        tracks = self._internal(shot_id).get("tracks") or []
+        row = next((item for item in tracks if str(item.get("id")) == track), None)
+        if row is None:
+            return
+        top = next((i for i, item in enumerate(tracks) if item.get("kind") == "visual" and item is not row), None)
+        if top is None or tracks.index(row) < top:
+            return
+        tracks.remove(row)
+        tracks.insert(top, row)
+
     def _matches(self, c: Clip, query: str) -> bool:
         text = str(query).strip()
         return (c.id == text or c.address == text or c.layer_name == text or c.id.startswith(text) or (c.asset or "").lower() == text.lower()

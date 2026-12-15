@@ -10,6 +10,7 @@ import pytest
 
 from astrid.core.generation import entries
 from astrid.core.generation import engine_facts  # noqa: F401
+from astrid.core.generation.local_job import _admit_local_build
 from astrid.packs.h3_av.shared.compose import _sample_digest
 from astrid.packs.h3_av.shared.request import normalize_request
 
@@ -54,17 +55,16 @@ def test_h3_build_binds_middle_conform_and_after_outputs_verifies_protected_av(t
     entry = entries.find_entry("h3")
     source = _source(tmp_path / "source.mp4")
     public = {
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": "source", "range": [0.5, 3.0]},
-        "output": {"duration": 2.5},
-        "content": {"prompt": "Change the middle interval."},
-        "changes": {
-            "video": [{"during": [1.0, 2.0], "area": {"full_frame": True}, "action": "generate"}],
-            "audio": [],
-        },
-        "references": [],
-        "overrides": {"seed": 7, "steps": 8},
+        "version": 2,
+        "prompt": "Change the middle interval.",
+        "duration": 2.5,
+        "media": [{
+            "asset": "source", "role": "timeline", "modality": "video",
+            "at": {"frame": 0}, "range": [0.5, 3.0],
+            "edit": [{"stream": "video", "during": [1.0, 2.0],
+                      "mask": {"full_frame": True}, "action": "generate"}],
+        }],
+        "settings": {"seed": 7, "steps": 8},
     }
     request = normalize_request(public)
     request_path = tmp_path / "request.json"
@@ -79,8 +79,8 @@ def test_h3_build_binds_middle_conform_and_after_outputs_verifies_protected_av(t
     source_conform = preparation["source_conform"]
     prepared_source = Path(state["source"])
     assert preparation["original_request_digest"] == request.digest
-    assert preparation["original_request"]["source"]["range"] == [0.5, 3.0]
-    assert source_conform["source"]["range_seconds"] == ["0.5", "3.0"]
+    assert preparation["original_request"]["media"][0]["range"] == ["1/2", 3]
+    assert source_conform["source"]["range_seconds"] == ["1/2", "3"]
     assert source_conform["output"]["frames"] == 60
     assert source_conform["output"]["range_seconds"] == [0, 2.5]
     assert hashlib.sha256(prepared_source.read_bytes()).hexdigest() == source_conform["output"]["sha256"]
@@ -94,9 +94,14 @@ def test_h3_build_binds_middle_conform_and_after_outputs_verifies_protected_av(t
     source_loader = next(row for row in api_graph.values() if row["class_type"] == "VHS_LoadVideoFFmpeg")
     assert source_loader["inputs"]["video"] == built["bindings"]["source_video"]
 
+    # fd28408f requires the original build proposal to be retained by the
+    # trusted local admission boundary before any after_outputs call.
+    context = _admit_local_build(built["transport"].build_commitment,
+                                 task="middle-conform-task", attempt="middle-conform-attempt")
     hooks = entries.entry_hooks(entry)
     job = {**entries.entry_job(entry, inputs, job_dir, hooks=hooks),
-           "manifest": {"models": [], "extra": {"nodes": []}}}
+           "manifest": {"models": [], "extra": {"nodes": []}},
+           "execution_context": context}
     generated = _clip(tmp_path / "generated.mp4", color="red", frequency=880, duration="2.5")
     engine = entries.engine_table()["comfyui"]
     # Build already ran above; finish is the same engine-owned after_outputs

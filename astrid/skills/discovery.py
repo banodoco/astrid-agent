@@ -5,7 +5,8 @@ A ``SkillDescriptor`` is a Claude-style frontmatter document (``name`` and
 ``documentation: {kind: skill, path: ...}`` declaration chooses the source;
 supporting files beside it remain available through the existing directory-link
 sync. Additional skills are discovered only from declared ``kind: skill``
-resources under ``docs/<name>/SKILL.md``. Hermes-only extras live under an
+resources under ``docs/<name>[/<part>...]/SKILL.md``; a nested skill is named
+by its path parts joined with ``-``. Hermes-only extras live under an
 optional ``metadata.hermes.*`` block in the same file; Claude/Codex ignore
 unknown keys.
 """
@@ -334,14 +335,13 @@ def capability_index(descriptors: list[SkillDescriptor]) -> str:
     return "\n".join(lines)
 
 
-_EXTRA_SKILL_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
 
 def list_extras(mains: list[SkillDescriptor]) -> list[SkillDescriptor]:
     """Discover manifest-declared extra skills belonging to *mains*.
 
-    Extras are resources with ``kind: skill`` at exactly
-    ``docs/<name>/SKILL.md``. They use strict skill frontmatter and must remain
+    Extras are resources with ``kind: skill`` under
+    ``docs/<name>/.../SKILL.md``. They use strict skill frontmatter and must remain
     within their declared directory after resolving symlinks.
     """
     extras: list[SkillDescriptor] = []
@@ -371,18 +371,20 @@ def list_extras(mains: list[SkillDescriptor]) -> list[SkillDescriptor]:
             raw_path = resource.get("path")
             if not isinstance(raw_path, str):
                 continue
-            match = re.fullmatch(r"docs/([a-z0-9][a-z0-9-]*)/SKILL\.md", raw_path)
-            if not match or not _EXTRA_SKILL_NAME.fullmatch(match.group(1)):
+            match = re.fullmatch(r"docs/((?:[a-z0-9][a-z0-9-]*/)*[a-z0-9][a-z0-9-]*)/SKILL\.md", raw_path)
+            if not match:
                 continue
-            skill_name = match.group(1)
-            skill_dir = pack_dir / "docs" / skill_name
+            skill_path = match.group(1)
+            skill_name = skill_path.replace("/", "-")
+            skill_dir = pack_dir / "docs" / skill_path
             skill_md = skill_dir / "SKILL.md"
             pack_root = pack_dir.resolve()
             resolved_dir = skill_dir.resolve()
             resolved_skill = skill_md.resolve()
             if (
                 (pack_dir / "docs").is_symlink()
-                or skill_dir.is_symlink()
+                or any((pack_dir / "docs" / Path(*Path(skill_path).parts[:i])).is_symlink()
+                       for i in range(1, len(Path(skill_path).parts) + 1))
                 or skill_md.is_symlink()
                 or not resolved_dir.is_relative_to(pack_root)
                 or resolved_skill.parent != resolved_dir

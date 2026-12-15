@@ -45,11 +45,17 @@ def test_installed_launch_proof_survives_worker_and_render_environment_filters(t
     monkeypatch.setenv("ASTRID_HOST_EXECUTION_PROFILE", "installed")
     project, _, _, env, reference, _ = _owned_validation_fixture(
         tmp_path, monkeypatch,
-        environment_overrides={"ASTRID_HOST_EXECUTION_PROFILE": "installed"},
+        environment_overrides={
+            "ASTRID_HOST_EXECUTION_PROFILE": "installed",
+            "XDG_CACHE_HOME": str(tmp_path / "cache"),
+            "NODE_EXTRA_CA_CERTS": str(tmp_path / "proxy-ca.pem"),
+        },
     )
     worker = build_child_subprocess_env(base=env, parent={**env, **reference})
     worker["ASTRID_REMOTION_VALIDATION_ROLE"] = "worker"
     render = build_child_subprocess_env(base=worker, parent=worker)
+    assert render["XDG_CACHE_HOME"] == str(tmp_path / "cache")
+    assert render["NODE_EXTRA_CA_CERTS"] == str(tmp_path / "proxy-ca.pem")
     # A separate process cannot see the launcher's ambient profile.
     monkeypatch.setattr(os, "environ", {k: v for k, v in os.environ.items() if k != "ASTRID_HOST_EXECUTION_PROFILE"})
     entry = runtime._validated_runtime(project, environment=render)

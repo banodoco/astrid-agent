@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "pack_api": "2.0",
+  "id": "h3_nkd_steering",
+  "name": "H3 NKD steering",
+  "version": "0.1.0",
+  "status": "experimental",
+  "visibility": "visible",
+  "domain": "generation",
+  "stability": "experimental",
+  "support": "project",
+  "description": "Independent metadata-only companion for pinned NKD Basic Tools nodes used by future H3 steering tooling.",
+  "keywords": [
+    "h3",
+    "nkd",
+    "steering",
+    "audio",
+    "comfyui"
+  ],
+  "permissions": [],
+  "dependencies": {
+    "packs": [
+      "h3_av"
+    ]
+  },
+  "agent": {
+    "purpose": "Identify the pinned optional NKD provider and its current availability.",
+    "do_not_use_for": "Executing a curve action, installing nodes, adding guides, or promising dialogue timing. No executable capability is shipped in this release.",
+    "normal_entrypoints": []
+  },
+  "documentation": {
+    "kind": "skill",
+    "path": "docs/SKILL.md"
+  },
+  "resources": [
+    {
+      "kind": "documentation",
+      "path": "docs/templates/nkd-availability.md"
+    },
+    {
+      "kind": "profile",
+      "path": "node-source.json"
+    }
+  ]
+}

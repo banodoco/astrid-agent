@@ -55,7 +55,13 @@ def _identity(value: str) -> str:
 
 
 def authoring_root() -> Path:
-    root = Path(os.environ.get(ROOT_ENV) or Path(os.environ.get("XDG_DATA_HOME",Path.home()/".local/share"))/"astrid/project-packs").expanduser().absolute()
+    configured = os.environ.get(ROOT_ENV)
+    if configured:
+        root = Path(configured).expanduser().absolute()
+    else:
+        from astrid.sdk.storage_root import resolve_runtime_data_root
+
+        root = (resolve_runtime_data_root() / "project-packs").expanduser().absolute()
     if any(p in {".otto", "site-packages"} for p in root.parts) or root.resolve().is_relative_to(REPO_ROOT.resolve()):
         raise ValueError("Project authoring root must be durable user data outside checkouts, .otto and site-packages")
     return root

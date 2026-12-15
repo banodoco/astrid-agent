@@ -38,6 +38,7 @@ def test_job_runs_h3_build_and_after_outputs_once_each(tmp_path, monkeypatch, pr
     action = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
     source = _video(tmp_path / "source.mp4", 3)
     request = json.loads(REQUEST.read_text())
+    del request["continuation"]
     request["media"][0]["asset"]["id"] = "source"
     source_id = "source"
     request_path = tmp_path / "controller-request.json"
@@ -55,7 +56,8 @@ def test_job_runs_h3_build_and_after_outputs_once_each(tmp_path, monkeypatch, pr
     prepared_source = Path(controller_preparation["assets"][0]["path"])
     prepared_sha256 = controller_preparation["source_conform"]["output"]["sha256"]
     handoff = {
-        "version": 1,
+        "version": 2,
+        "contribution_snapshot": controller_preparation["job"]["contribution_snapshot"],
         "request_digest": normalized_request.digest,
         "asset": source_id,
         "managed_source": {

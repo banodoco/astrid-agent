@@ -10,7 +10,6 @@ from astrid.packs.rendering.actions.timeline_visualize import filmstrip_executio
 @pytest.mark.parametrize(
     ("view", "extra"),
     (
-        ("filmstrip", []),
         ("contact", ["--cuts", "1,3"]),
     ("motion", ["--cut", "2", "--layer", "sync,curves", "--preview"]),
         ("diff", [
@@ -51,21 +50,6 @@ def test_canonical_run_forwards_each_supported_view_without_render(
     assert args["project_slug"] == "demo"
 
 
-def test_input_only_rejects_rendered_view_selection(monkeypatch, tmp_path):
-    monkeypatch.delenv(run._AUTHORITY_CONTEXT_ENV, raising=False)
-    args = run.build_parser().parse_args(
-        [
-            "--out",
-            str(tmp_path),
-            "--project-slug",
-            "demo",
-            "--view",
-            "contact",
-        ]
-    )
-
-    with pytest.raises(ValueError, match="input-only mode supports only view=filmstrip"):
-        filmstrip_execution.execute_input_only(args, {})
 
 
 def test_diff_is_a_host_compiled_v3_action_view():

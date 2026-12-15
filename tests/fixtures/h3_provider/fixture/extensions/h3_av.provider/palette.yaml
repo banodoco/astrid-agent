@@ -1,0 +1,24 @@
+api: 1
+summary: A separately authored preprocessing action reference with no graph lowering.
+example: Make a palette image, then bind the image as an ordinary H3 reference.
+version: 1.0.0
+effects: none
+sockets: []
+nodes: []
+ports: {}
+parameters_schema: {type: object, additionalProperties: false}
+clocks: {}
+footprint:
+  writes: []
+  requirements: [fixture.make_palette.image]
+  refuses: []
+  cost: 0
+dependencies: []
+capabilities: {}
+actions: [fixture.make_palette]
+intent:
+  line: Make a palette reference before requesting H3 generation.
+  choose_when: A normal reference image should carry the palette.
+  gives_up: Does not patch conditioning, models or samplers.
+templates: [fixture.palette-reference]
+skill_section: docs/fixture.md#palette

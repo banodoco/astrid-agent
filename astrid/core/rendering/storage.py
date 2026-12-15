@@ -312,7 +312,7 @@ def managed_render_window(
     duration = Fraction(total_frames, 1) / fps
     if end > duration:
         raise StorageEstimateError(
-            f"range ends at {float(end):g}s, beyond timeline duration {float(duration):g}s"
+            f"range ends at {float(end):.9g}s, beyond timeline duration {float(duration):.9g}s"
         )
     # Match the timeline compositor's Math.round (ties toward +infinity).
     start_frame = (2 * start * fps + 1) // 2
