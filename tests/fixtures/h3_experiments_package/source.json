@@ -1,0 +1,17 @@
+{
+  "repository": "banodoco/poms_packs",
+  "commit": "9cd012022cd3381010a991761d47b152dd55e3a5",
+  "subpath": "h3_experiments",
+  "blobs": {
+    "actions/mask_profile.py": "526f77dd555c158c540b2740b55bcd35ebf8b58c",
+    "admit.py": "a6c09d5e7f406053c3aeb4ca8bfbea1a80c0f511",
+    "docs/SKILL.md": "db303e2f57073fc6a27933f8e3e69942b092c4b8",
+    "docs/templates/steer-generated-timeline.md": "d92329ba175530f395f9e8c12f83b9a7e4e14066",
+    "extensions/h3_av.provider/mask_profile.yaml": "d8bd6e99289a8f69e9cca91c21d13bc9ae2bcda7",
+    "extensions/h3_av.provider/omni_reference_blend.yaml": "386eeccf97c837d09b0055e9c25b9b7ecfbf9be2",
+    "extensions/h3_av.provider/timeline_offset.yaml": "3cd9dd87e3d8e165e72bf67b0740957f5b97eec2",
+    "extensions/h3_av.provider/virtual_head_start.yaml": "9fa9296764e65118d9a561b47e0f37eac1fa023f",
+    "node-source.json": "3f89512f9d64cec80196875f9a9165845d82d9ef",
+    "pack.yaml": "497429fff58e33e52f50de89455b918b06da632d"
+  }
+}

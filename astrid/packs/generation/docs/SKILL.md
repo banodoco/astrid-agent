@@ -245,9 +245,34 @@ an approval or a grant. Do not copy recognized inline credentials into a file
 or command. A missing public producer is a block, not a reason to fall back to
 a different plan. Show P56 warnings and obtain the person's exact code before
 rechecking; the matching record is transient, not saved authorization. The
-preview has no apply command. Do not substitute an installer or fetch-models
-apply for this plan; if capacity, model placement or dependencies are unknown,
-keep them unknown.
+preview itself never applies (see WS-3 below). Do not substitute an installer
+or fetch-models apply for this plan; if capacity, model placement or
+dependencies are unknown, keep them unknown.
+
+### WS-3 — Apply an approved plan
+
+Apply needs a one-time custody home that only the person creates, with
+`astrid generate requirements-enroll`; apply never creates it and refuses
+`custody_unavailable` (exit 2, nothing written) until it exists. Then
+`astrid generate requirements FILE --placement TARGET --entry NAME --apply DIGEST`
+applies exactly the previewed plan with that digest and imports FILE into the
+saved entry NAME, with its action record and lock. Code outside the catalog or
+baked pins also needs the person's `--consent code=CODE`. A stale digest
+refuses `plan_changed`; recheck and show the new plan. After a failure,
+restart or interruption, run the same command with `--resume` (only remaining
+actions run; a retry is never a new start) or `--inspect` (read-only). Astrid
+never restarts ComfyUI and cannot yet verify a restart, so a plan that installs
+a node pack does not finish through apply yet: today its install size is not
+measured, so it refuses up front, and it would otherwise stop at
+`restart_required`. A plan the writers cannot apply (for example an unknown
+disk need or a model inside a node pack) refuses `not_applicable` and lists
+its `blockers`.
+After an Astrid or VibeComfy upgrade apply refuses `untrusted_issuer`;
+`astrid generate requirements-enroll --reenroll` starts a new custody home and
+does not carry old operations forward. On macOS and Windows apply is a beta
+with a notice linking the tracking issue. The custody files are owner-only:
+they keep other users out, not other programs running as the same user. Do not
+claim more.
 
 ### WS-0a — Audio workflow readiness
 

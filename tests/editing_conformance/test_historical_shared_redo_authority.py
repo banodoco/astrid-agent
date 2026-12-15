@@ -268,17 +268,18 @@ def test_shared_redo_rechecks_source_archive_at_acceptance(source_copy, monkeypa
     service, document, request, commit, call, _, undone, _ = retained_redo(source_copy)
     project = call['args']['source_ref']['project_id']
     before = document('destination')
-    capture = RequestCommitPort.source_revision_closure
+    capture = RequestCommitPort.shot_closure
     snapshots = []
 
-    def archive_after_capture(port, ref):
-        result = capture(port, ref)
-        row = service.get_project_timeline(project, 'source')
-        service.archive_timeline('source', {'expected_version': row['version']}, idempotency_key='archive-captured')
-        snapshots.append(tuple(service.store.conn.iterdump()))
+    def archive_after_capture(port, shot_id, revision_id):
+        result = capture(port, shot_id, revision_id)
+        if not snapshots:
+            row = service.get_project_timeline(project, 'source')
+            service.archive_timeline('source', {'expected_version': row['version']}, idempotency_key='archive-captured')
+            snapshots.append(tuple(service.store.conn.iterdump()))
         return result
 
-    monkeypatch.setattr(RequestCommitPort, 'source_revision_closure', archive_after_capture)
+    monkeypatch.setattr(RequestCommitPort, 'shot_closure', archive_after_capture)
     with pytest.raises(RuntimeErrorBase, match='timeline not found'):
         commit('destination', request('destination', [inverse(undone)]), 'redo-archived-capture')
     assert snapshots and tuple(service.store.conn.iterdump()) == snapshots[-1]

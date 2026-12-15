@@ -210,7 +210,7 @@ def test_injected_provider_refusals_precede_public_graph_compilation(tmp_path, m
         injected = replace(injected, admitted_actions=())
         expected = 'preprocessing action is absent or unadmitted'
     engine = _engine(monkeypatch, injected)
-    monkeypatch.setattr(host_facts, 'comfyui_facts', lambda: engine)
+    monkeypatch.setattr(host_facts, 'comfyui_facts', lambda *a, **k: engine)
     import astrid.packs.vibecomfy.extensions  # noqa: F401
     entry = entries.find_entry('h3')
     hook = entries.entry_hooks(entry)['build']

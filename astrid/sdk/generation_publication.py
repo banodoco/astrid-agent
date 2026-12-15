@@ -182,7 +182,9 @@ def _validate_params(raw: Any) -> dict[str, Any]:
     return normalized
 
 
-def _stable_generation_intent(count: int, *, metadata: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def _stable_generation_intent(
+    count: int, *, metadata: Mapping[str, Any] | None = None, modality: str = "image",
+) -> dict[str, Any]:
     """Build the sole GEN-owned group and its explicit output identities."""
     selectors = []
     for ordinal in range(count):
@@ -198,13 +200,13 @@ def _stable_generation_intent(count: int, *, metadata: Mapping[str, Any] | None 
         )
     intent = {
         "version": 1,
-        "modality": "image",
+        "modality": modality,
         "partial_success_policy": PARTIAL_SUCCESS_POLICY,
         "groups": [{"group_key": GROUP_KEY, "selectors": selectors}],
     }
     if metadata is not None:
         intent["metadata"] = metadata
-    return _validate_generation_intent(intent, modality="image")
+    return _validate_generation_intent(intent, modality=modality)
 
 
 def _capability_digest(capability: Any) -> str:
