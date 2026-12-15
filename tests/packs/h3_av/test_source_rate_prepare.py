@@ -33,11 +33,12 @@ def _v1(operation: str) -> Any:
 
 
 
-def _v2(*, continuation: bool) -> Any:
+def _v2(*, extension: bool) -> Any:
+    """A typed extension places the one-second source and generates a second second."""
     raw: dict[str, Any] = {
         "version": 2,
         "prompt": "Keep the source second intact.",
-        "duration": 1,
+        "duration": 2 if extension else 1,
         "media": [
             {
                 "id": "source",
@@ -50,8 +51,6 @@ def _v2(*, continuation: bool) -> Any:
         ],
         "settings": {},
     }
-    if continuation:
-        raw["continuation"] = True
     return normalize_request(raw)
 
 
@@ -136,8 +135,8 @@ def _assert_prepared_conform(
 ROUTES = [
     pytest.param(lambda: _v1("continue"), "source", id="v1-continue"),
     pytest.param(lambda: _v1("edit"), "source", id="v1-edit"),
-    pytest.param(lambda: _v2(continuation=False), "source.mp4", id="v2-source-backed"),
-    pytest.param(lambda: _v2(continuation=True), "source.mp4", id="v2-extension-context"),
+    pytest.param(lambda: _v2(extension=False), "source.mp4", id="v2-source-backed"),
+    pytest.param(lambda: _v2(extension=True), "source.mp4", id="v2-extension-context"),
 ]
 
 
