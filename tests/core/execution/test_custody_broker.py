@@ -1549,13 +1549,22 @@ def test_observed_census_does_not_change_linux_pidfd_admission(observed_descenda
     from astrid.core.execution import process_group as groups
     owner, _, census = _ordinary_census_fixture(observed_descendant)
     monkeypatch.setattr(custody.sys, "platform", "linux")
-    monkeypatch.setattr(groups, "process_birth_identity", lambda *_: "birth-103")
+    # The shared fixture starts as a Darwin observation. Model Linux's
+    # canonical identity and retained parent instead of consulting host PID 100.
+    scope = ";boot:12345678-1234-4234-8234-123456789abc;pidns:42"
+    root_birth = "proc-start-ticks:100" + scope
+    child_birth = "proc-start-ticks:103" + scope
+    owner._handles[100] = (root_birth, 76)
+    census[100].update(pid=100, birth_id=root_birth, uid=501)
+    census[103].update(pid=103, birth_id=child_birth, uid=501)
+    monkeypatch.setattr(groups.platform, "process_identity",
+                        lambda pid: dict(census[pid]))
     monkeypatch.setattr(custody.platform, "pidfd_open", lambda *_: 77, raising=False)
     inherited = []
     monkeypatch.setattr(custody.os, "set_inheritable", lambda *args: inherited.append(args))
-    assert owner.observe_census({103: "birth-103"}, census=census,
-                                fresh_census=lambda: pytest.fail("Linux gained candidate reconciliation")) == {103: "birth-103"}
-    assert owner._handles[103] == ("birth-103", 77) and inherited == [(77, False)]
+    assert owner.observe_census({103: child_birth}, census=census,
+                                fresh_census=lambda: pytest.fail("Linux gained candidate reconciliation")) == {103: child_birth}
+    assert owner._handles[103] == (child_birth, 77) and inherited == [(77, False)]
     assert not owner._unadmitted_absent
 
 
@@ -5075,37 +5084,168 @@ def test_handled_first_census_identity_stays_exact_without_freezing_ancestry(obs
     assert len(retained) == 1 and owner._handles[102] is retained[0]
 
 
-def test_linux_descendant_gone_before_registration_is_absent_not_a_violation(observed_descendant, monkeypatch):
+def _linux_terminal_fixture(observed_descendant, monkeypatch):
     from astrid.core.execution import process_group as groups
-    owner, _, census = _ordinary_census_fixture(observed_descendant)
+    owner, _, _ = _ordinary_census_fixture(observed_descendant)
     monkeypatch.setattr(custody.sys, "platform", "linux")
-    monkeypatch.setattr(groups, "process_birth_identity", lambda *_: "")  # reaped or zombie
+    clock = {"boot_id": "12345678-1234-4234-8234-123456789abc", "pidns_inode": 42,
+             "time_ns_inode": 91, "boottime_offset_ns": 0, "clock_ticks_per_second": 100}
+    scope = ";boot:" + clock["boot_id"] + ";pidns:42"
+    root_birth, child_birth, replacement = ("proc-start-ticks:" + tick + scope
+                                           for tick in ("100", "103", "200"))
+    root = groups._ProcessInfo(100, 1, 100, root_birth, uid=501, session=100)
+    child = groups._ProcessInfo(103, 100, 103, child_birth, uid=501, session=103)
+    initial = groups._Census({100: root, 103: child})
+    fresh = groups._Census({100: root})
+    for snapshot in (initial, fresh):
+        snapshot.topology_clock = dict(clock)
+        snapshot.topology_scope = {key: clock[key] for key in ("boot_id", "pidns_inode")}
+    native = {100: groups._census_evidence(initial)[100],
+              103: groups._census_evidence(initial)[103]}
+    monkeypatch.setattr(groups.process_binding, "observation_clock", lambda: dict(clock), raising=False)
+    monkeypatch.setattr(groups.platform, "process_identity", lambda pid: native.get(pid))
+    zombies = {}
+    monkeypatch.setattr(groups.process_binding, "zombie_birth", lambda pid: zombies.get(pid))
+    # Model the original root binding observation before storing provenance.
+    bound, provenance = groups._capture_linux_birth(groups.process_birth_identity, 100)
+    assert bound == root_birth and provenance == clock
+    owner._handles[100] = (bound, 76)
+    groups._remember_linux_birth(owner, 100, bound, provenance)
+    owner.process._astrid_custody = owner
+    owner.process._astrid_tree_members = {100: root_birth}
+    return owner, groups, initial, fresh, native, zombies, child_birth, replacement, clock
+
+
+def test_linux_descendant_gone_before_registration_is_absent_not_a_violation(observed_descendant, monkeypatch):
+    owner, groups, initial, fresh, native, zombies, birth, _, _ = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    native.pop(103)
+    zombies[103] = birth
+    fresh.exited[103] = birth
     monkeypatch.setattr(custody.platform, "pidfd_open", lambda *_: pytest.fail("bound a pidfd to a gone process"), raising=False)
-    assert owner.observe_census({103: "birth-103"}, census=census,
-                                fresh_census=lambda: pytest.fail("no reconciliation on Linux")) == {103: "birth-103"}
+    # The original returned observation is preserved as evidence, not as a
+    # signalable member. The separate admitted mapping must exclude it.
+    assert owner.observe_census({103: birth}, census=groups._census_evidence(initial),
+                                fresh_census=lambda: groups._census_evidence(fresh)) == {}
+    assert owner._linux_unadmitted_terminal[103]["birth_id"] == birth
+    assert owner._linux_unadmitted_terminal[103]["witness"] == "exact-zombie"
+    assert owner._linux_unadmitted_terminal[103]["subtree"] == "UNPROVED"
     assert 103 not in owner._handles and owner._uncertain is None
+    with pytest.raises(custody.CustodyError, match="retained exact"):
+        owner.signal(103, birth, signal.SIGTERM)
 
 
 def test_linux_descendant_pid_reused_before_registration_is_absent(observed_descendant, monkeypatch):
-    from astrid.core.execution import process_group as groups
-    owner, _, census = _ordinary_census_fixture(observed_descendant)
-    monkeypatch.setattr(custody.sys, "platform", "linux")
-    monkeypatch.setattr(groups, "process_birth_identity", lambda *_: "another-incarnation")
+    owner, groups, initial, fresh, native, _, birth, replacement, _ = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    fresh[103] = groups._ProcessInfo(103, 1, 103, replacement, uid=501, session=103)
+    native[103] = groups._census_evidence(fresh)[103]
     monkeypatch.setattr(custody.platform, "pidfd_open", lambda *_: pytest.fail("bound a pidfd to a reused pid"), raising=False)
-    owner.observe_census({103: "birth-103"}, census=census, fresh_census=lambda: pytest.fail("unexpected"))
+    assert owner.observe_census({103: birth}, census=groups._census_evidence(initial),
+                                fresh_census=lambda: groups._census_evidence(fresh)) == {}
     assert 103 not in owner._handles and owner._uncertain is None
+    assert owner._linux_unadmitted_terminal[103]["replacement_birth"] == replacement
+    assert owner._linux_unadmitted_terminal[103]["subtree"] == "UNPROVED"
+    with pytest.raises(custody.CustodyError, match="retained exact"):
+        owner.signal(103, replacement, signal.SIGTERM)
 
 
 def test_linux_descendant_exiting_during_pidfd_bind_is_absent(observed_descendant, monkeypatch):
-    from astrid.core.execution import process_group as groups
-    owner, _, census = _ordinary_census_fixture(observed_descendant)
-    monkeypatch.setattr(custody.sys, "platform", "linux")
-    monkeypatch.setattr(groups, "process_birth_identity", lambda *_: "birth-103")
-    def gone(*_):
+    owner, groups, initial, fresh, native, zombies, birth, _, _ = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    opened = []
+    def gone(pid):
+        opened.append(pid)
+        native.pop(pid)
+        zombies[pid] = birth
+        fresh.exited[pid] = birth
         raise ProcessLookupError
     monkeypatch.setattr(custody.platform, "pidfd_open", gone, raising=False)
-    owner.observe_census({103: "birth-103"}, census=census, fresh_census=lambda: pytest.fail("unexpected"))
+    assert owner.observe_census({103: birth}, census=groups._census_evidence(initial),
+                                fresh_census=lambda: groups._census_evidence(fresh)) == {}
+    assert opened == [103]
     assert 103 not in owner._handles and owner._uncertain is None
+    assert owner._linux_unadmitted_terminal[103]["witness"] == "exact-zombie"
+    assert owner._linux_unadmitted_terminal[103]["capability"] == "NONE"
+
+
+@pytest.mark.parametrize("fault", [
+    "empty", "denied", "unscoped", "earlier", "equal", "wrong-boot", "wrong-pidns",
+    "missing-clock", "negative-clock", "positive-clock", "changed-clock", "esrch-only",
+    "first-child", "fresh-child", "opaque-child", "first-opaque", "parent-reuse", "replacement-under-root",
+])
+def test_linux_terminal_candidate_ambiguity_never_grants_authority(observed_descendant, monkeypatch, fault):
+    owner, groups, initial, fresh, native, zombies, birth, replacement, clock = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    opened = []
+    def no_open(pid):
+        opened.append(pid)
+        if fault == "esrch-only":
+            native.pop(pid)
+            raise ProcessLookupError
+        pytest.fail("ambiguous candidate captured")
+    monkeypatch.setattr(custody.platform, "pidfd_open", no_open, raising=False)
+    if fault == "esrch-only":
+        pass  # Actual bind failure; no independent witness follows.
+    elif fault == "denied":
+        real = groups.platform.process_identity
+        def denied(pid):
+            if pid == 103:
+                raise PermissionError("identity denied")
+            return real(pid)
+        monkeypatch.setattr(groups.platform, "process_identity", denied)
+    elif fault in {"first-child", "fresh-child", "opaque-child", "first-opaque", "parent-reuse"}:
+        native.pop(103)
+        zombies[103] = birth
+        fresh.exited[103] = birth
+        child = groups._ProcessInfo(104, 103, 103, replacement, uid=501, session=103)
+        if fault == "first-child":
+            initial[104] = child
+        elif fault == "fresh-child":
+            fresh[104] = child
+        elif fault in {"opaque-child", "first-opaque"}:
+            partial = initial if fault == "first-opaque" else fresh
+            partial.status = "partial"
+            partial.failure = "unknown row"
+            partial.unknown[104] = "denied"
+        else:
+            native[100] = {**native[100], "birth_id": replacement}
+    elif fault == "empty":
+        native.pop(103)
+    else:
+        candidate = replacement
+        if fault == "unscoped":
+            candidate = "proc-start-ticks:200"
+        elif fault == "earlier":
+            candidate = birth.replace("ticks:103", "ticks:102")
+        elif fault == "equal":
+            candidate = birth.replace("ticks:103", "ticks:0103")
+        elif fault == "wrong-boot":
+            candidate = replacement.replace(clock["boot_id"], "another-boot")
+        elif fault == "wrong-pidns":
+            candidate = replacement.replace("pidns:42", "pidns:43")
+        parent = 100 if fault == "replacement-under-root" else 1
+        fresh[103] = groups._ProcessInfo(103, parent, 103, candidate, uid=501, session=103)
+        native[103] = groups._census_evidence(fresh)[103]
+        if fault == "missing-clock":
+            monkeypatch.setattr(groups.process_binding, "observation_clock", lambda: None, raising=False)
+        elif fault in {"negative-clock", "positive-clock"}:
+            offset = -40500000000 if fault == "negative-clock" else 1
+            initial.topology_clock = {**clock, "boottime_offset_ns": offset}
+            monkeypatch.setattr(groups.process_binding, "observation_clock",
+                                lambda: dict(initial.topology_clock), raising=False)
+        elif fault == "changed-clock":
+            monkeypatch.setattr(groups.process_binding, "observation_clock",
+                                lambda: {**clock, "time_ns_inode": 92}, raising=False)
+    with pytest.raises((custody.CustodyError, OSError)):
+        owner.observe_census({103: birth}, census=groups._census_evidence(initial),
+                             fresh_census=lambda: groups._census_evidence(fresh))
+    assert set(owner._handles) == {100}
+    assert owner._uncertain is not None
+    assert opened == ([103] if fault == "esrch-only" else [])
+    with pytest.raises(custody.CustodyError, match="unresolved"):
+        owner.observe_census({}, census=groups._census_evidence(fresh),
+                             fresh_census=lambda: groups._census_evidence(fresh))
 
 
 def test_observation_transaction_construction_failure_releases_lock(
@@ -5138,3 +5278,199 @@ def test_observation_transaction_construction_failure_releases_lock(
     assert not thread.is_alive()
     assert acquired == [True]
     assert owner._uncertain is failure
+
+
+def _terminal_zombie_row(snapshot, pid, birth, parent, group=103, session=103):
+    from astrid.core.execution import process_group as groups
+    snapshot.exited[pid] = birth
+    snapshot.topology[pid] = {"pid": pid, "parent_pid": parent, "process_group": group,
+                              "session_id": session, "start_ticks": groups.linux_birth_scope(birth)[0],
+                              "kind": "exited"}
+
+
+@pytest.mark.parametrize("fault", ["initial-child", "fresh-child", "fresh-replacement", "fresh-parent"])
+def test_linux_terminal_reconciliation_preserves_canonical_zombie_ancestry(
+    observed_descendant, monkeypatch, fault,
+):
+    owner, groups, initial, fresh, native, zombies, birth, replacement, _ = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    owner.process._astrid_process_birth = initial[100].birth
+    owner.process._astrid_process_group_id = 100
+    if fault == "fresh-replacement":
+        # The independent native observation proves a later incarnation;
+        # the fresh canonical Z is the old birth and contradicts that proof.
+        fresh[103] = groups._ProcessInfo(103, 1, 103, replacement, uid=501, session=103)
+        native[103] = groups._census_evidence(fresh)[103]
+        del fresh[103]
+        _terminal_zombie_row(fresh, 103, birth, 1)
+    else:
+        native.pop(103)
+        zombies[103] = birth
+        _terminal_zombie_row(fresh, 103, birth, 100)
+        if fault in {"initial-child", "fresh-child"}:
+            target = initial if fault == "initial-child" else fresh
+            _terminal_zombie_row(target, 104, replacement, 103)
+        else:
+            # A nonempty fresh sample reports a contradictory retained parent Z.
+            del fresh[100]
+            fresh[1] = groups._ProcessInfo(1, 0, 1, birth.replace("ticks:103", "ticks:1"),
+                                           uid=0, session=1)
+            _terminal_zombie_row(fresh, 100, replacement, 1, group=100, session=100)
+    monkeypatch.setattr(custody.platform, "pidfd_open",
+                        lambda *_: pytest.fail("zombie evidence granted a pidfd"), raising=False)
+    monkeypatch.setattr(custody.platform, "pidfd_send_signal",
+                        lambda *_: pytest.fail("zombie evidence granted a signal"), raising=False)
+    with pytest.raises(custody.CustodyError, match="zombie|terminal"):
+        owner.observe_census({103: birth}, census=groups._census_evidence(initial),
+                             fresh_census=lambda: groups._census_evidence(fresh))
+    first_error = owner._uncertain
+    assert first_error is not None
+    assert set(owner._handles) == {100}
+    with pytest.raises(custody.CustodyError, match="unresolved"):
+        owner.observe_census({}, census=groups._census_evidence(fresh),
+                             fresh_census=lambda: groups._census_evidence(fresh))
+    assert owner._uncertain is first_error
+
+
+def test_linux_terminal_exact_zombie_with_scoped_ancestry_keeps_no_admission(observed_descendant, monkeypatch):
+    owner, groups, initial, fresh, native, zombies, birth, _, _ = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    owner.process._astrid_process_birth = initial[100].birth
+    owner.process._astrid_process_group_id = 100
+    native.pop(103)
+    zombies[103] = birth
+    _terminal_zombie_row(fresh, 103, birth, 100)
+    monkeypatch.setattr(custody.platform, "pidfd_open",
+                        lambda *_: pytest.fail("zombie evidence granted a pidfd"), raising=False)
+    evidence = groups._census_evidence(fresh)
+    assert evidence.exited == {103: birth}
+    assert 103 not in evidence  # Canonical Z is not a live admission row.
+    assert owner.observe_census({103: birth}, census=groups._census_evidence(initial),
+                                fresh_census=lambda: evidence) == {}
+    assert owner._linux_unadmitted_terminal[103]["witness"] == "exact-zombie"
+    assert owner._linux_unadmitted_terminal[103]["subtree"] == "UNPROVED"
+    assert set(owner._handles) == {100} and owner._uncertain is None
+
+
+@pytest.mark.parametrize("stage", ["discovery", "prebind"])
+@pytest.mark.parametrize("outcome", ["exact-zombie", "later-birth", "changed-parent", "unresolved-child",
+                                     "reappeared"])
+def test_public_tree_reconciles_declined_child_without_admission(observed_descendant, monkeypatch, stage, outcome):
+    owner, groups, initial, fresh, native, zombies, birth, replacement, _ = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    process = owner.process
+    process._astrid_process_birth = initial[100].birth
+    process._astrid_process_group_id = 100
+    initial[103] = groups._ProcessInfo(103, 100, 100, birth, uid=501, session=100)
+    native[103] = groups._census_evidence(initial)[103]
+    if outcome == "later-birth":
+        fresh[103] = groups._ProcessInfo(103, 1, 700, replacement, uid=501, session=700)
+    elif outcome != "reappeared":
+        _terminal_zombie_row(fresh, 103, birth, 100, group=100, session=100)
+    if outcome == "unresolved-child":
+        initial[104] = groups._ProcessInfo(104, 103, 100, replacement, uid=501, session=100)
+    child_reads = []
+    def identify(pid):
+        if pid != 103:
+            return native.get(pid)
+        child_reads.append(pid)
+        transition = 1 if stage == "discovery" else 3
+        if len(child_reads) < transition:
+            return native[103]
+        if outcome == "reappeared":
+            return None if len(child_reads) == transition else native[103]
+        if outcome == "changed-parent":
+            native[100] = {**native[100], "birth_id": replacement}
+        if outcome == "later-birth":
+            return groups._census_evidence(fresh)[103]
+        zombies[103] = birth
+        return None
+    monkeypatch.setattr(groups.platform, "process_identity", identify)
+    monkeypatch.setattr(custody.platform, "pidfd_open",
+                        lambda *_: pytest.fail("declined child admitted"), raising=False)
+    monkeypatch.setattr(custody.platform, "pidfd_send_signal",
+                        lambda *_: pytest.fail("declined child signalled"), raising=False)
+    samples = iter((initial, fresh))
+    monkeypatch.setattr(groups, "_process_snapshot", lambda: next(samples))
+    if outcome in {"exact-zombie", "later-birth"}:
+        assert groups.observe_tree(process) == {100: initial[100].birth}
+        record = owner._linux_unadmitted_terminal[103]
+        assert record["birth_id"] == birth and record["witness"] == (
+            "exact-zombie" if outcome == "exact-zombie" else "verified-later-birth")
+        assert record["capability"] == "NONE" and record["subtree"] == "UNPROVED"
+        assert owner._uncertain is None and not getattr(process, "_astrid_tree_uncertain", None)
+        assert process._astrid_tree_members[103] == birth
+    else:
+        with pytest.raises((custody.CustodyError, OSError)):
+            groups.observe_tree(process)
+        assert process._astrid_tree_uncertain
+        with pytest.raises(custody.CustodyError):
+            groups.observe_tree(process)
+    assert set(owner._handles) == {100}
+    assert 104 not in process._astrid_tree_members
+    assert len(child_reads) >= (1 if stage == "discovery" else 3)
+
+
+@pytest.mark.parametrize("kind", ["live", "zombie"])
+@pytest.mark.parametrize("when", ["fresh", "subsequent"])
+@pytest.mark.parametrize("fault", ["unrelated", "group", "session", "missing-clock",
+                                   "changed-clock", "nonzero-clock", "wrong-scope"])
+def test_terminal_replacement_requires_same_clock_and_private_ancestry(
+    observed_descendant, monkeypatch, kind, when, fault,
+):
+    owner, groups, initial, fresh, native, _, birth, replacement, clock = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    process = owner.process
+    process._astrid_process_birth = initial[100].birth
+    process._astrid_process_group_id = 100
+    replacement_row = groups._ProcessInfo(103, 1, 700, replacement, uid=501, session=700)
+    fresh[103] = replacement_row
+    native[103] = groups._census_evidence(fresh)[103]
+    if kind == "zombie":
+        del fresh[103]
+        _terminal_zombie_row(fresh, 103, replacement, 1, group=700, session=700)
+    monkeypatch.setattr(custody.platform, "pidfd_open",
+                        lambda *_: pytest.fail("replacement admitted"), raising=False)
+    monkeypatch.setattr(custody.platform, "pidfd_send_signal",
+                        lambda *_: pytest.fail("replacement signalled"), raising=False)
+    def mutate():
+        if fault in {"group", "session"}:
+            group = 100 if fault == "group" else 700
+            session = 100 if fault == "session" else 700
+            if kind == "live":
+                fresh[103] = groups._ProcessInfo(103, 1, group, replacement, uid=501, session=session)
+            else:
+                _terminal_zombie_row(fresh, 103, replacement, 1, group=group, session=session)
+        elif fault == "missing-clock":
+            fresh.topology_clock = None
+        elif fault == "changed-clock":
+            fresh.topology_clock = {**clock, "time_ns_inode": 92}
+        elif fault == "nonzero-clock":
+            fresh.topology_clock = {**clock, "boottime_offset_ns": 1}
+        elif fault == "wrong-scope":
+            fresh.topology_scope = {**fresh.topology_scope, "pidns_inode": 43}
+    def initial_call():
+        return owner.observe_census({103: birth}, census=groups._census_evidence(initial),
+                                    fresh_census=lambda: groups._census_evidence(fresh))
+    if when == "fresh":
+        mutate()
+        call = initial_call
+    else:
+        assert initial_call() == {}
+        mutate()
+        call = lambda: owner.observe_census({100: initial[100].birth}, census=groups._census_evidence(fresh),
+                                           fresh_census=lambda: pytest.fail("unexpected reconciliation"))
+    if fault == "unrelated":
+        assert call() == ({} if when == "fresh" else {100: initial[100].birth})
+        assert owner._uncertain is None
+        assert owner._linux_unadmitted_terminal[103]["replacement_clock"] == clock
+    else:
+        with pytest.raises(custody.CustodyError, match="replacement|private ancestry|zombie"):
+            call()
+        first = owner._uncertain
+        assert first is not None
+        with pytest.raises(custody.CustodyError, match="unresolved"):
+            owner.observe_census({}, census=groups._census_evidence(fresh),
+                                 fresh_census=lambda: groups._census_evidence(fresh))
+        assert owner._uncertain is first
+    assert set(owner._handles) == {100}

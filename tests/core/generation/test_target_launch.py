@@ -524,8 +524,15 @@ def test_health_probe_checks_comfy_shape_and_uses_bounded_existing_client(monkey
     assert not REAL_HEALTH_PROBE("http://127.0.0.1:8199", timeout=0.2)
 
 
+# A scoped, synthetic proc tree consumed by both the launch observer and
+# the actual Runtime reader. Never resolve a fixture PID against host proc.
+_FAKE_PROC_BOOT = "12345678-1234-4234-8234-123456789abc"
+
+
 @pytest.fixture
 def fake_proc(tmp_path, monkeypatch):
+    from runtime_protocol import platform, linux_process_binding
+
     root = tmp_path / "proc"
     root.mkdir()
     native_path = Path
@@ -533,19 +540,26 @@ def fake_proc(tmp_path, monkeypatch):
         value = str(value)
         return native_path(str(root) + value[5:] if value == "/proc" or value.startswith("/proc/") else value)
     monkeypatch.setattr(launch, "Path", path)
+    monkeypatch.setattr(platform, "Path", path)
+    monkeypatch.setattr(linux_process_binding, "_proc_root", lambda: root)
     monkeypatch.setattr(launch.sys, "platform", "linux")
     monkeypatch.setattr(launch.time, "monotonic", lambda: 0)
     boot = root / "sys/kernel/random/boot_id"
     boot.parent.mkdir(parents=True)
-    boot.write_text("fake-boot\n")
+    boot.write_text(_FAKE_PROC_BOOT + "\n")
+    monkeypatch.setattr(launch.subprocess, "run",
+                        lambda *_a, **_kw: pytest.fail("native observation spawned a helper"))
     return root
 
 
 def write_process(root, *, ticks="1234"):
     folder = root / "4321"
     folder.mkdir(exist_ok=True)
-    fields = ["S"] + ["0"] * 18 + [ticks]
+    fields = ["S", "1", "4321", "4321"] + ["0"] * 15 + [ticks]
     (folder / "stat").write_text("4321 (Python with spaces) " + " ".join(fields))
+    (folder / "status").write_text("Uid:\t501\t501\t501\t501\n")
+    (folder / "ns").mkdir(exist_ok=True)
+    (folder / "ns/pid").touch(exist_ok=True)
     (folder / "cmdline").write_bytes(b"/human/python\0/human/main.py\0")
     for name, value in (("cwd", "/human"), ("exe", "/human/python")):
         link = folder / name
@@ -557,8 +571,11 @@ def write_process(root, *, ticks="1234"):
 def test_native_observer_brackets_process_birth_without_starting_process(fake_proc, monkeypatch):
     folder = write_process(fake_proc)
     observer = launch.ProcLaunchObserver()
+    # The canonical scope is independently derived from fixture bytes, not
+    # from the observer's result or a patched birth function.
+    birth = f"proc-start-ticks:1234;boot:{_FAKE_PROC_BOOT};pidns:{(folder / 'ns/pid').stat().st_ino}"
     assert observer.process(4321, deadline=1) == launch.ProcessObservation(
-        4321, "fake-boot:1234", ("/human/python", "/human/main.py"), "/human", "/human/python")
+        4321, birth, ("/human/python", "/human/main.py"), "/human", "/human/python")
     original_read = observer._read
     def changed(path, *args):
         result = original_read(path, *args)
@@ -573,6 +590,39 @@ def test_native_observer_brackets_process_birth_without_starting_process(fake_pr
     with pytest.raises(launch.LaunchVerificationError):
         observer.process(4321, deadline=1)
     assert observer.process(9876, deadline=1) is None
+
+
+@pytest.mark.parametrize("change", ["boot", "namespace", "missing-boot", "missing-namespace", "malformed-stat"])
+def test_native_observer_keeps_provider_scope_and_refuses_unavailable_birth(fake_proc, monkeypatch, change):
+    folder = write_process(fake_proc)
+    observer = launch.ProcLaunchObserver()
+    original_read = observer._read
+    boot = fake_proc / "sys/kernel/random/boot_id"
+
+    def changed(path, *args):
+        result = original_read(path, *args)
+        if Path(path).name == "cmdline":
+            if change == "boot":
+                boot.write_text("87654321-4321-4321-8321-cba987654321\n")
+            elif change == "namespace":
+                # Keep the original inode allocated so it cannot be reused.
+                (folder / "ns/pid").rename(folder / "ns/previous-pid")
+                (folder / "ns/pid").touch()
+        return result
+
+    if change in {"boot", "namespace"}:
+        monkeypatch.setattr(observer, "_read", changed)
+        with pytest.raises(launch.LaunchVerificationError, match="birth changed"):
+            observer.process(4321, deadline=1)
+    else:
+        if change == "missing-boot":
+            boot.unlink()
+        elif change == "missing-namespace":
+            (folder / "ns/pid").unlink()
+        else:
+            (folder / "stat").write_text("malformed")
+        with pytest.raises(OSError, match="scope unavailable|observation.*malformed"):
+            observer.process(4321, deadline=1)
 
 
 def test_native_listener_requires_socket_owner_not_http_or_pid_alone(fake_proc):
