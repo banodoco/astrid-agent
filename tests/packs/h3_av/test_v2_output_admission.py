@@ -1,6 +1,6 @@
 """Public v2 output intent must be admitted before any executable effects."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import importlib.util
 import json
 from pathlib import Path
@@ -14,7 +14,7 @@ from astrid.packs.h3_av.shared import conform, engine_facts, prepare, stages
 from astrid.packs.h3_av.shared.compile import compile_preparation
 from astrid.packs.h3_av.shared.errors import CompilationError, PreparationError
 from astrid.packs.h3_av.shared.planner import plan_request
-from astrid.packs.h3_av.shared.request import H3RequestError, normalize_request
+from astrid.packs.h3_av.shared.request import H3Request, H3RequestError, normalize_request
 from astrid.packs.h3_av.shared.request_v2 import json_times, read_prepared_request
 
 
@@ -317,3 +317,24 @@ def test_resolved_job_keeps_final_guard():
         with pytest.raises(PreparationError) as error:
             prepare._resolved_job(intent, resolved, [], {}, None)
         assert str(error.value) == ERROR
+
+
+def test_pending_output_check_accessor_default_true_and_round_trip():
+    omitted = normalize_request(_document())
+    assert omitted.pending_output_check is False
+    assert normalize_request(_document({"size": SIZE})).pending_output_check is False
+    assert H3Request(value=omitted.value, digest=omitted.digest).pending_output_check is False
+    pending = H3Request(value=omitted.value, digest=omitted.digest, _pending_output_check=True)
+    assert pending.pending_output_check is True
+    assert pending == omitted and repr(pending) == repr(omitted)
+    assert asdict(pending) == asdict(omitted) and set(asdict(pending)) == {"value", "digest"}
+    assert replace(omitted).pending_output_check is False
+    replaced = replace(pending, digest=pending.digest)
+    assert replaced == pending and asdict(replaced) == asdict(pending)
+    for output in PREFIX_ONLY:
+        intent = normalize_request(_document(output, duration=6))
+        assert intent.pending_output_check is True
+        wire = json_times(asdict(intent))
+        assert set(wire) == {"value", "digest"}
+        restored = read_prepared_request(wire["value"], wire["digest"])
+        assert restored == intent and restored.pending_output_check is False

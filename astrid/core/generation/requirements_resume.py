@@ -63,6 +63,10 @@ class ApplyRefused(RecordRefused):
     ``journal`` and boundary-B ``platform`` label ride on the same instance.
     """
 
+    blockers: list[str]
+    plan: dict | None
+    paths: dict[str, str]
+
     def __init__(self, code: str, outcome: dict | None = None, *, journal: Any = None):
         super().__init__(code)
         self.outcome = outcome
