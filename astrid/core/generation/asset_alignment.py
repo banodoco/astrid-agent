@@ -775,25 +775,32 @@ def _alignment_binding(report: dict[str, Any]):
     """The alignment report as one shared binding: exact sources, destinations and packs."""
     from .requirements_alignment import Binding, DesiredRow
 
+    def identity(value):
+        return json.dumps(value, sort_keys=True, separators=(',', ':'))
+
+    actions = {action.destination: action for action in report.get('_actions', ())}
     rows = []
     for entry in report['entries']:
         for mode in entry['modes']:
-            rows.extend(DesiredRow(row.get('source_url') or '', row['destination'], 'verify', row['status'])
-                        for row in mode['models'])
-            rows.extend(DesiredRow(pack['repository'] + '@' + pack['revision'], pack['name'], 'restore', pack['status'])
+            context = (entry['id'], mode['mode'], mode['unlocked'])
+            for row in mode['models']:
+                action = actions.get(row['destination'])
+                rows.append(DesiredRow(identity((context, row)), row['destination'],
+                                       action.policy if action else 'verify', row['status']))
+            rows.extend(DesiredRow(identity((context, pack)), pack['name'], 'restore', pack['status'])
                         for pack in mode['node_packs'])
     target = report['target']
-    return Binding(('managed', target['root'], target['models_lock_sha256']), tuple(rows))
+    key = ('managed', target['root'], target['models_lock_sha256'])
+    if '_target' in report:
+        managed = report['_target']
+        selection = selected_actions.SelectedTarget.from_managed(managed)
+        key += (identity(asdict(selection)), str(managed.schema_cache), str(managed.vibecomfy_root))
+    return Binding(key, tuple(rows))
 
 
-def align(*, entry_id=None, all_entries=False, apply=False, consent=(), target=None, manifests=None,
-              client=None, installer=None, deadline_seconds=3600) -> dict[str, Any]:
-    _require_consent(apply, consent, entry_id)
-    if entry_id is not None and all_entries:
-        raise AlignmentError('Choose --entry ID or --all')
-    manifests = catalog_manifests(entry_id) if manifests is None else manifests
+def _authorize_packs(manifests, entry_id, consent):
     packs = [pack for manifest in manifests for mode in manifest['modes'] for pack in mode['node_packs']]
-    if apply and packs:
+    if packs:
         from .entries import find_entry
         from .node_approvals import approval_record, authorize_nodes, reviewed_approvals
         manifests = [{**manifest, 'modes': [{**mode, 'node_packs': [dict(pack) for pack in mode['node_packs']]}
@@ -820,13 +827,39 @@ def align(*, entry_id=None, all_entries=False, apply=False, consent=(), target=N
             else:
                 pack['code_approvals'] = [row for row in approvals if row == current]
             pack.pop('requires_code_consent', None)
+    return manifests
+
+
+def align(*, entry_id=None, all_entries=False, apply=False, consent=(), target=None, manifests=None,
+          client=None, installer=None, deadline_seconds=3600, _plan=False, _approved=None,
+          approved_digest=None) -> dict[str, Any]:
+    _require_consent(apply, consent, entry_id)
+    if entry_id is not None and all_entries:
+        raise AlignmentError('Choose --entry ID or --all')
+    if apply and _approved is not None:
+        from .requirements_alignment import DraftRefusal
+
+        # Lock only the approved target. Reselect inside its lock and validate
+        # the very manifests we will use before persisting any node approval.
+        deadline = time.monotonic() + deadline_seconds
+        with _approved['_target'].install_lock(deadline=deadline):
+            target = selected_target()
+            if (selected_actions.SelectedTarget.from_managed(target) !=
+                    selected_actions.SelectedTarget.from_managed(_approved['_target'])):
+                raise DraftRefusal('Selected target changed')
+            return _align_selected(catalog_manifests(entry_id), target, entry_id=entry_id, apply=True,
+                                   deadline=deadline, approval=(_approved, approved_digest, consent))
+
+    manifests = catalog_manifests(entry_id) if manifests is None else manifests
+    if apply:
+        manifests = _authorize_packs(manifests, entry_id, consent)
     target = selected_target() if target is None else target
     deadline = time.monotonic() + deadline_seconds
     if apply:
         with target.install_lock(deadline=deadline):
             return _align_selected(manifests, target, entry_id=entry_id, apply=True,
                 client=client, installer=installer, deadline=deadline)
-    return _align_selected(manifests, target, entry_id=entry_id, apply=False, deadline=deadline)
+    return _align_selected(manifests, target, entry_id=entry_id, apply=False, deadline=deadline, plan=_plan)
 
 
 def _bundle_alignment_code_problem(pack, state):
@@ -843,17 +876,34 @@ def _check_bundle_alignment_code(pack, state, retry):
         raise AlignmentError(problem + retry)
 
 
-def _align_selected(manifests, target, *, entry_id, apply, deadline, client=None, installer=None):
+def _align_selected(manifests, target, *, entry_id, apply, deadline, client=None, installer=None,
+                    plan=False, approval=None):
     selection = selected_actions.SelectedTarget.from_managed(target)
     planned = selected_actions.cli_actions(selection, manifests)
     selected_actions.require_current_target(selection)
     observed = target.cached_object_info()
     report = inspect_assets(manifests, target, observed=observed, deadline=deadline)
+    if approval is not None:
+        from .requirements_alignment import DraftRefusal, binding_digest
+
+        approved, digest, consent = approval
+        current = _alignment_binding(dict(report, _target=target, _actions=planned))
+        if binding_digest(current) != digest:
+            raise DraftRefusal('Approved plan digest changed')
+        selected_actions.require_same_actions(approved['_actions'], planned)
+        authorized = _authorize_packs(manifests, entry_id, consent)
+        if authorized is not manifests:
+            # Refresh only after node consent changed the pack annotations.
+            manifests = authorized
+            report = inspect_assets(manifests, target, observed=observed, deadline=deadline)
     report['align_command'] = shlex.join(align_argv(entry_id))
     report['applied'] = False
     if observed is not None:
         report['object_info'] = 'cached'
     if not apply:
+        if plan:
+            # Command-local only. Never include these in a printed preview.
+            report.update(_target=target, _actions=planned)
         return report
     # Refuse all corrupt/existing assets before any downloads or node installs.
     for entry in report['entries']:
@@ -936,9 +986,10 @@ def main(args) -> int:
             binding=_alignment_binding,
             digest=lambda binding, report: requirements_alignment.binding_digest(binding),
             plan=lambda: align(entry_id=args.entry, all_entries=args.all, apply=False,
-                               consent=args.consent),
+                               consent=args.consent, _plan=args.apply),
             apply=lambda report, *, approved_digest, consent: align(
-                entry_id=args.entry, all_entries=args.all, apply=True, consent=consent),
+                entry_id=args.entry, all_entries=args.all, apply=True, consent=consent,
+                _approved=report, approved_digest=approved_digest),
             status=lambda report: report['status'],
             verified=lambda report: report['status'] == 'ready',
         )
@@ -947,7 +998,7 @@ def main(args) -> int:
             # stays the approval. The digest only binds the plan just read; the
             # shared apply re-reads and refuses a changed binding before writing.
             binding = _alignment_binding(align(entry_id=args.entry, all_entries=args.all,
-                                                apply=False, consent=args.consent))
+                                                apply=False, consent=args.consent, _plan=True))
             report = requirements_alignment.cli_align(
                 shared, binding, apply=True,
                 approved_digest=requirements_alignment.binding_digest(binding), consent=args.consent)
