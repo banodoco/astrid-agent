@@ -61,6 +61,8 @@ class ApplyRefused(RecordRefused):
     ``outcome`` is this runner's transport record, including prior effects.
     ``requirements_apply.ApplyRefused`` is this same class (WS-3d): its
     ``journal`` and boundary-B ``platform`` label ride on the same instance.
+    A refusal raised before admission may carry ``blockers``, and the apply
+    handler adds ``plan``; a failed enrollment names its ``paths``.
     """
 
     def __init__(self, code: str, outcome: dict | None = None, *, journal: Any = None):
@@ -68,6 +70,9 @@ class ApplyRefused(RecordRefused):
         self.outcome = outcome
         self.journal = journal
         self.platform: dict | None = None
+        self.blockers: list[str] | None = None
+        self.plan: dict | None = None
+        self.paths: dict[str, str] | None = None
 
 
 class WriterFailed(Exception):
