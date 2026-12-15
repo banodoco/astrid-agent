@@ -51,26 +51,8 @@
     "ports": {
       "type": "object",
       "additionalProperties": {
-        "enum": [
-          "GRAPH",
-          "IMAGE",
-          "AUDIO",
-          "LATENT",
-          "CURVE",
-          "DATA",
-          "CONDITIONING",
-          "CONDITIONING[]",
-          "MODEL",
-          "GUIDER",
-          "SAMPLER",
-          "SIGMAS",
-          "NOISE",
-          "INT",
-          "FLOAT",
-          "STRING",
-          "BOOLEAN",
-          "MASK"
-        ]
+        "type": "string",
+        "pattern": "^[A-Z][A-Z0-9_]{0,63}(?:\\[\\])?$"
       }
     },
     "parameters_schema": {
@@ -844,6 +826,71 @@
   "$defs": {
     "input_binding": {
       "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "admitted_asset": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_]*$"
+            },
+            "expected_type": {
+              "type": "string",
+              "pattern": "^[A-Z][A-Z0-9_]{0,63}$"
+            },
+            "loader": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "repository": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "commit": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$"
+                },
+                "class": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "input": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z][a-zA-Z0-9_]*$"
+                },
+                "output": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z][a-zA-Z0-9_]*$"
+                }
+              },
+              "required": [
+                "repository",
+                "commit",
+                "class",
+                "input",
+                "output"
+              ]
+            }
+          },
+          "required": [
+            "admitted_asset",
+            "expected_type",
+            "loader"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "audio_occurrence": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_]*$"
+            }
+          },
+          "required": [
+            "audio_occurrence"
+          ]
+        },
         {
           "type": "object",
           "additionalProperties": false,

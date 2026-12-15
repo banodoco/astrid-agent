@@ -1,0 +1,59 @@
+{
+  "repository": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment.git",
+  "commit": "14cc4824d965f7c900b427b4d2d0241c8e7df58c",
+  "license": "MIT",
+  "exports": {
+    "path": "__init__.py",
+    "git_blob": "1ea36f268c2a6a570d9d91619eea90dcee17fb92",
+    "source_ref": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/__init__.py#L14-L19"
+  },
+  "prior_four_class_capture": {
+    "declaration": "node-source.json",
+    "receipt": "https://github.com/banodoco/astrid-dev/issues/2090#issuecomment-7340144285",
+    "retained": true
+  },
+  "object_info_capture": null,
+  "disposition": "static pinned source review only; no runtime object-info, measured footprint or node-install claim for these four classes",
+  "classes": {
+    "H3ExperimentsMaskedConditioningGuider": {
+      "contribution": "h3_experiments.masked_conditioning_guider",
+      "file": "sampling/masked_guider.py",
+      "git_blob": "349a08619b733b35729fc0d3a57a276614917733",
+      "source_ref": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/masked_guider.py#L101-L121",
+      "status": "refused_before_claim",
+      "reason": "Masked Conditioning Guider requires joint H3 AV latents, refuses area conditioning, and expects separate full-canvas mask-bearing entries for masked blending; embedding_overlap requires at least two entries and adds data-dependent pairwise model evaluations. No admitted CPU runtime schema and branch/cost witness establish those inputs and evaluations; refuse before claim. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/masked_guider.py#L13-L98 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/masked_guider.py#L101-L121",
+      "source_footprint": "Guider-local conditioning preparation and separate calc_cond_batch calls, no model patch or direct noise_mask write. H3MaskedGuider packs mask weights over joint AV and restores its positive conditioning after sampling. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/masked_guider.py#L27-L98",
+      "live_only": "Native joint AV shapes, mask-space mapping, overlap activation and data-dependent call count; no measured per-step cost or regional quality claim."
+    },
+    "H3ExperimentsRegionalAttentionGuider": {
+      "contribution": "h3_experiments.regional_attention_guider",
+      "file": "sampling/regional_attention.py",
+      "git_blob": "6bb36c4e2ba1d9bc3998c90db423e0f64e17d8c8",
+      "source_ref": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/regional_attention.py#L208-L239",
+      "status": "refused_before_claim",
+      "reason": "Regional Attention Guider requires the native MiniMaxH3Model, compatible batch-one I2V conditioning entries with per-source masks and no Omni references, area, hooks, control, gligen or percent gating. The cloned native attention and text-embedding patches have no admitted CPU runtime schema and footprint witness for this provider. Refuse before claim. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/regional_attention.py#L18-L46 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/regional_attention.py#L227-L239",
+      "source_footprint": "object_patch:diffusion_model.preprocess_text_embeds and object_patch:diffusion_model.blocks.<i>.attn.forward on a clone; sampling-scoped transformer_options.h3_regional_attention. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/regional_attention.py#L192-L204 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/regional_attention.py#L227-L239",
+      "live_only": "Native joint AV latent shapes, guide ordering and packed layout correspondence, attention chunk/cache memory and actual spatial routing; no runtime patch or cost observation."
+    },
+    "H3ExperimentsRegionalInteractionGuider": {
+      "contribution": "h3_experiments.regional_interaction_guider",
+      "file": "sampling/regional_interaction.py",
+      "git_blob": "a01bbc81e356d94f5e596fb6e2529948d6e51f88",
+      "source_ref": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/regional_interaction.py#L67-L94",
+      "status": "refused_before_claim",
+      "reason": "Regional Interaction Guider requires the native MiniMaxH3Model and the same compatible masked I2V conditioning as Regional Attention Guider, with interaction in [0,1]. Its cloned attention/text patches and sampling-scoped routing have no admitted CPU runtime schema and footprint witness. Refuse before claim. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/regional_attention.py#L18-L46 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/regional_interaction.py#L49-L63 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/regional_interaction.py#L67-L94",
+      "source_footprint": "object_patch:diffusion_model.preprocess_text_embeds and object_patch:diffusion_model.blocks.<i>.attn.forward on a clone; sampling-scoped transformer_options.h3_regional_attention. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/regional_interaction.py#L49-L63 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/regional_interaction.py#L79-L94",
+      "live_only": "Native joint AV shapes and packed routing, interaction-dependent attention weights, cache memory and actual spatial/temporal effects; no measured patch or cost."
+    },
+    "H3ExperimentsContinuationSampler": {
+      "contribution": "h3_experiments.continuation_sampler",
+      "file": "sampling/continuation.py",
+      "git_blob": "719c6a6bc497ca3be73b173b9ee868ce6a05fcea",
+      "source_ref": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L280-L378",
+      "status": "refused_before_claim",
+      "reason": "Continuation Sampler requires an admitted Regional Attention or Regional Interaction guider, a wrapped sampler, native joint AV latents, a schedule ending at zero and a verified cycles arrangement with length/time map and per-cycle seed receipt. Neither regional guider is admitted. Later cycles directly construct a joint noise_mask in carry_prefix, contrary to H3's sole-writer contract; https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L182-L195. Upstream checkpoint saving defaults to true; no executable loop or explicit false checkpoint binding has been proved. Refuse before claim, with no checkpoint, resume or other file output. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L280-L320 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L330-L378",
+      "source_footprint": "wrapper:PREPARE_SAMPLING/h3_continuation_prepare and object_patch:diffusion_model.preprocess_text_embeds during preparation; wrapper:DIFFUSION_MODEL/h3_continuation_clock for subsequent windows, removed at cleanup. carry_prefix also directly constructs noise_mask on subsequent cycles (forbidden for an H3 provider); https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L182-L195. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L73-L146 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L340-L359",
+      "live_only": "Native PackedLayout, joint AV shape, schedule and protected-prefix equality, actual seed receipts, clock map and file-write isolation. No live execution."
+    }
+  }
+}

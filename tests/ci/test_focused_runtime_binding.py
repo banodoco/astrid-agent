@@ -93,8 +93,11 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(dispatch["runtime_ref"]["type"], "string")
         self.assertEqual(data["permissions"], {"contents": "read"})
         job = data["jobs"]["proof"]
-        self.assertEqual(job["runs-on"], "ubuntu-latest")
-        self.assertEqual(job["env"]["ASTRID_CI_JOB"], "unit-shard-ubuntu-latest")
+        # The os input picks the runner; a push run has no inputs and keeps ubuntu-latest.
+        self.assertEqual(dispatch["os"]["default"], "ubuntu-latest")
+        self.assertEqual(dispatch["os"]["options"], ["ubuntu-latest", "macos-latest", "windows-latest"])
+        self.assertEqual(job["runs-on"], "${{ inputs.os || 'ubuntu-latest' }}")
+        self.assertEqual(job["env"]["ASTRID_CI_JOB"], "unit-shard-${{ inputs.os || 'ubuntu-latest' }}")
         self.assertEqual(job["env"]["ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS"], 1)
         self.assertEqual(job["env"]["PYTEST_ADDOPTS"], "-rA")
         checkout = next(row for row in job["steps"] if row.get("with", {}).get("path") == "astrid-runtime")

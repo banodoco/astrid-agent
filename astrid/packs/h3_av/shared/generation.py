@@ -45,17 +45,18 @@ LIMITS = {
                    "hold": {"default": "chunk", "values": ["chunk", "frame"], "when": "timeline image",
                             "source_kind": "astrid_rule", "source_ref": "Plan 68 CC-8",
                             "frame_warning": "A single exact frame uses soft guidance; a small jump is possible."}},
-        "conflicts": [{"pair_kind": "arrangement_limit", "features": ["continuation=true", "media[].edit"], "reason": "a video edit overlaps the continuation prefix", "fix": "Edit the prefix in one job, then continue the result in a second job.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2"}],
+        "conflicts": [{"pair_kind": "arrangement_limit", "features": ["prefix continuation", "media[].edit"], "reason": "a video edit overlaps the continuation prefix", "fix": "Edit the prefix in one job, then continue the result in a second job.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2"}],
         "node_requirements": [{'when': 'continuation', 'source': 'ComfyUI-H3-Motion-Context-MultiRef', 'repository': 'https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git', 'commit': '361624fb406b63eb6694442eac6c895fc1533a70', 'classes': ['MiniMaxH3AudioVAECompatibility', 'MiniMaxH3ExistingVideoMaskedContext', 'MiniMaxH3AssembleExtension'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}, {'when': 'continuation', 'source': 'ComfyUI-VideoHelperSuite', 'repository': 'https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git', 'commit': '4ee72c065db22c9d96c2427954dc69e7b908444b', 'classes': ['VHS_LoadVideoFFmpeg', 'VHS_VideoCombine'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}],
         "source_kind": "astrid_rule",
         "source_ref": "Plan 66 CC-2",
         "status": "compiles",
         "control_rules": {
-            "legacy_continuation": {"pair_kind": "request_validation", "features": ["continuation=true", "media[].edit[].seed or strength"], "reason": "per-operation controls are not bound", "fix": "Remove the per-operation controls or use separate jobs.", "seed": "present", "strength": "present", "boundary": "_compile_continuation_context", "message": "continuation=true does not support media[].edit[].strength or media[].edit[].seed; remove those controls or use separate jobs.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
-            "sealed_continuation": {"pair_kind": "request_validation", "features": ["continuation=true", "media[].edit[].seed or strength"], "reason": "per-operation controls are not bound", "fix": "Remove the per-operation controls or use separate jobs.", "seed": "authored", "strength": "authored", "boundary": "compile_job", "message": "continuation=true does not support media[].edit[].strength or media[].edit[].seed; remove those controls or use separate jobs.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
+            "legacy_continuation": {"pair_kind": "request_validation", "features": ["prefix continuation", "media[].edit[].seed or strength"], "reason": "per-operation controls are not bound", "fix": "Remove the per-operation controls or use separate jobs.", "seed": "present", "strength": "present", "boundary": "_compile_continuation_context", "message": "prefix continuation does not support media[].edit[].strength or media[].edit[].seed; remove those controls or use separate jobs.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
+            "sealed_continuation": {"pair_kind": "request_validation", "features": ["prefix continuation", "media[].edit[].seed or strength"], "reason": "per-operation controls are not bound", "fix": "Remove the per-operation controls or use separate jobs.", "seed": "authored", "strength": "authored", "boundary": "compile_job", "message": "prefix continuation does not support media[].edit[].strength or media[].edit[].seed; remove those controls or use separate jobs.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
         },
         "limits": {
-            "continuation_references": {"value": {"image": 2, "video": 0, "audio": 0}, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
+            "continuation_references": {"value": {"image": 9, "video": 3, "audio": 3}, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3",
+                                        "description": "A frame-zero prefix continuation admits the reference builder slots and the conditioning file limit of reference.limits."},
             "continuation_canvas": {"value": list(DEFAULT_SIZE), "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
             "timeline_image_frame": {"value": {"min": 0, "max_exclusive": "delivered_frame_count"},
                                      "status": "compiles", "source_kind": "astrid_rule", "source_ref": "Plan 68 CC-8 and CC-11",
@@ -168,7 +169,7 @@ LIMITS = {
             },
         },
         "params": {"id": {"required": True}},
-        "conflicts": [{"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "captured continuation=true"], "reason": "character_swap_v1 does not support continuation", "fix": "Remove settings.adapter or continue the result in a separate job.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "settings.model"], "reason": "settings.adapter requires its supported base model", "fix": "Select the supported settings.model or remove settings.adapter.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality=audio"], "reason": "character_swap_v1 does not support an audio-only timeline", "fix": "Remove the adapter or use a supported video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality other than video"], "reason": "character_swap_v1 supports at most one video timeline source; separate timeline audio or image anchors are unsupported", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "multiple media[].role=timeline videos"], "reason": "character_swap_v1 supports at most one timeline video source", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}],
+        "conflicts": [{"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "prefix continuation with an unresolved media[].range"], "reason": "character_swap_v1 continues only a frame-zero video prefix whose range resolves before preparation; an omitted or end-relative range does not", "fix": "Give the prefix an explicit [start, end] media[].range shorter than duration, or remove settings.adapter.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3; Plan 70 R1.2"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "settings.model"], "reason": "settings.adapter requires its supported base model", "fix": "Select the supported settings.model or remove settings.adapter.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality=audio"], "reason": "character_swap_v1 does not support an audio-only timeline", "fix": "Remove the adapter or use a supported video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality other than video"], "reason": "character_swap_v1 supports at most one video timeline source; separate timeline audio or image anchors are unsupported", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "multiple media[].role=timeline videos"], "reason": "character_swap_v1 supports at most one timeline video source", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}],
         "node_requirements": [],
         "source_kind": "astrid_rule",
         "source_ref": "Plan 66 CC-2",
@@ -267,15 +268,15 @@ LIMITS["place"]["node_requirements"].extend([
      "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7b"},
 ])
 LIMITS["place"]["conflicts"].extend([
-    {"pair_kind": "arrangement_limit", "features": ["continuation=true", "exact end still"],
+    {"pair_kind": "arrangement_limit", "features": ["prefix continuation", "exact end still"],
      "reason": "the prefix context cannot also preserve an exact end still",
      "fix": "Use two jobs for the prefix continuation and the exact still placement.",
      "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7a"},
-    {"pair_kind": "arrangement_limit", "features": ["continuation=true", "prefix audio edit or replacement"],
+    {"pair_kind": "arrangement_limit", "features": ["prefix continuation", "prefix audio edit or replacement"],
      "reason": "prefix continuation keeps both source streams unchanged",
      "fix": "Edit the prefix in one job, then continue that result in a second job.",
      "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7a"},
-    {"pair_kind": "arrangement_limit", "features": ["continuation=true", "guide outside sampled segment"],
+    {"pair_kind": "arrangement_limit", "features": ["prefix continuation", "guide outside sampled segment"],
      "reason": "a guide outside the retained context and requested new span cannot map to this sample",
      "fix": "Move the guide into the sampled span or use a separate job.",
      "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7a"},
@@ -377,7 +378,8 @@ def describe_intent_index(snapshot: Any) -> list[dict[str, Any]]:
                     'Control contributions are unavailable in the native table.', []),
     }
     groups: dict[str, list[dict[str, Any]]] = {}
-    for provider in snapshot.as_dict()['providers']:
+    document = snapshot.as_dict()
+    for provider in document['providers']:
         fields = provider['fields']
         if 'intent' not in fields:
             for kind, row in fields['capabilities'].items():
@@ -398,6 +400,15 @@ def describe_intent_index(snapshot: Any) -> list[dict[str, Any]]:
                                      for kind, row in sorted(fields.get('capabilities', {}).items())],
                     'actions': fields.get('actions', [])}
             groups.setdefault(intent['line'], []).append(item)
+    for library in document.get('libraries', []):
+        fields = library['fields']
+        intent = fields['intent']
+        item = {'id': library['id'], 'point': library['point'], 'api': library['api'],
+                'status': library['status'], 'choose_when': intent['choose_when'],
+                'gives_up': intent['gives_up'], 'skill_section': fields['skill_section'],
+                'templates': fields['templates'], 'provenance': library['provenance'],
+                'library': fields['entries']}
+        groups.setdefault(intent['line'], []).append(item)
     return [{'intent': line, 'contributions': sorted(items, key=lambda item: item['id'])}
             for line, items in sorted(groups.items())]
 
@@ -1008,6 +1019,7 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
     """Resolve admitted data once, without provider imports or re-admission."""
     from .contributions import (
         SOCKET_OUTPUTS,
+        _binding_key,
         resolve_provider_parameters,
         validate_lowering_records,
         validate_socket_data,
@@ -1061,6 +1073,17 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                     arrangement=arrangement, path=f'{owner}.{record["id"]}')
             resolved = {}
             for port, binding in record['inputs'].items():
+                if 'admitted_asset' in binding or 'audio_occurrence' in binding:
+                    ident = _binding_key(owner, record['id'], port)
+                    receipt = document.get('asset_bindings', {}).get(ident)
+                    if 'audio_occurrence' in binding and binding['audio_occurrence'] not in parameters:
+                        continue
+                    if receipt is None or receipt['binding_type'] != fields['ports'][port]:
+                        raise ValueError(f'{owner}.{port}: admitted asset binding is missing or has the wrong type')
+                    resolved[port] = {'binding': ident, 'binding_type': receipt['binding_type']}
+                    if 'loader' in binding:
+                        resolved[port]['loader'] = binding['loader']
+                    continue
                 if 'parameter' in binding:
                     name = binding['parameter']
                     if name not in parameters:
@@ -1104,8 +1127,29 @@ def _apply_socket_lowerings(assembly: Mapping[str, Any], socket: str, values: Ma
                 or row.get('branch') is not None and row['branch'] != branch):
             continue
         ident = row['node_id'] + (f'::{branch}' if stage == 'per_branch' else '')
-        bound = {port: result[binding['source']] if 'source' in binding else binding['value']
-                 for port, binding in row['inputs'].items()}
+        bound = {}
+        for port, binding in row['inputs'].items():
+            if 'binding' in binding:
+                from vibecomfy.workflow_context import active_workflow
+
+                workflow = active_workflow()
+                name = binding['binding']
+                loader = binding.get('loader')
+                if loader is None:
+                    from vibecomfy.nodes.core import LoadAudio
+                    handle = LoadAudio(audio="", _id=name).out('audio')
+                    workflow.register_input(name, name, 'audio', '', type='CHOICE', default='',
+                                            required=True, media_semantics='audio')
+                else:
+                    field, output = loader['input'], loader['output']
+                    handle = node(loader['class'], _id=name, _outputs=(output,),
+                        _native_ports={'native_input_names': [field], 'native_input_types': ['STRING'],
+                                       'native_output_names': [output],
+                                       'native_output_types': [binding['binding_type']]}, **{field: ''}).out(output)
+                    workflow.register_input(name, name, field, '', type='STRING', default='', required=True)
+                bound[port] = handle
+            else:
+                bound[port] = result[binding['source']] if 'source' in binding else binding['value']
         built = node(row['node']['class'], _id=ident, _outputs=tuple(row['outputs']),
             _native_ports={'native_input_names': list(bound),
                            'native_input_types': [row['ports'][port] for port in bound],

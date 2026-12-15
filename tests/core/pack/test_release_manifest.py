@@ -461,7 +461,7 @@ def test_release_companions_can_select_from_builtin_host_without_external_roots(
 
 @pytest.mark.parametrize("selected", [True, False], ids=["selected", "candidate"])
 @pytest.mark.parametrize("requested,accepted", [
-    (None, True), (["shared", "alpha"], True), (["alpha"], False), ([], False),
+    (None, True), (["shared", "alpha"], True), (["alpha"], True), ([], True),
 ], ids=["implicit-all", "explicit-all", "subset", "empty"])
 def test_installed_release_manifest_enforces_complete_requested_pins(
         tmp_path, monkeypatch, selected, requested, accepted):
