@@ -66,7 +66,8 @@ def comfy(tmp_path, monkeypatch):
     user_output = tmp_path / "user-output"
     user_output.mkdir()
     state = SimpleNamespace(schema=schema, calls=[], prompts=[], pending=False,
-                            output=user_output, histories={}, output_hashes={}, history_images=None)
+                            output=user_output, histories={}, output_hashes={}, history_images=None,
+                            history_node_outputs=None)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -117,8 +118,10 @@ def comfy(tmp_path, monkeypatch):
                 Image.new("RGB", (16, 16), (len(state.prompts), 10, 20)).save(user_output / filename)
                 state.output_hashes[filename] = hashlib.sha256((user_output / filename).read_bytes()).hexdigest()
                 images = state.history_images or [{"filename": filename, "subfolder": "", "type": "output"}]
+                outputs = state.history_node_outputs or {
+                    str(index + 2): {"images": [image]} for index, image in enumerate(images)}
                 state.histories[prompt_id] = {
-                    "outputs": {str(index + 2): {"images": [image]} for index, image in enumerate(images)},
+                    "outputs": outputs,
                     "status": {"status_str": "success", "completed": True, "messages": []},
                 }
                 self.send({"prompt_id": prompt_id, "number": len(state.prompts), "node_errors": {}})
@@ -412,7 +415,8 @@ def test_local_server_rejects_non_loopback_before_execution(comfy, tmp_path, com
     assert not comfy.prompts
 
 
-def test_multiple_outputs_without_filename_prefix_fail_closed(comfy, tmp_path):
+def _workflow_with_second_save_image():
+    """Two SaveImage sinks; the second has an empty filename prefix."""
     workflow = _workflow()
     workflow["last_node_id"] = 3
     source = workflow["nodes"][0]
@@ -423,18 +427,58 @@ def test_multiple_outputs_without_filename_prefix_fail_closed(comfy, tmp_path):
         "outputs": [], "properties": {"Node name for S&R": "SaveImage"}, "widgets_values": [""],
     })
     workflow["links"].append([2, source["id"], 0, 3, 0, "IMAGE"])
-    comfy.workflow.write_text(json.dumps(workflow))
+    return workflow
+
+
+def test_multiple_outputs_without_filename_prefix_attribute_each_node(comfy, tmp_path):
+    comfy.workflow.write_text(json.dumps(_workflow_with_second_save_image()))
     Image.new("RGB", (16, 16), (50, 20, 10)).save(comfy.output / "second.png")
     comfy.history_images = [
         {"filename": "astrid_1.png", "subfolder": "", "type": "output"},
         {"filename": "second.png", "subfolder": "", "type": "output"},
     ]
 
+    result = production_engine.run_workflow_result_path(
+        comfy.workflow, tmp_path / "attempt" / "outputs", task_identity="task-1",
+        comfy_url=comfy.url, comfy_output_dir=str(comfy.output), profile_id="local_server",
+    )
+
+    # VibeComfy ebce92ab keys Comfy history by the producing node, so each
+    # artifact is attributed to the sink that produced it without a prefix.
+    assert result.managed_generation_result_path is not None
+    managed = result.managed_generation_result
+    record = managed["evidence"]["producer"]["metadata"]["record"]
+    assert [(row["node_id"], row["declaration_ordinal"]) for row in record["declared_outputs"]] == [
+        ("2", 0), ("3", 1)]
+    rows = managed["outputs"]
+    assert [(row["ordinal"], row["producer_output_id"]) for row in rows] == [
+        (0, "vibecomfy:SaveImage:0"), (1, "vibecomfy:SaveImage:1")]
+    assert [Path(row["path"]).name for row in rows] == ["astrid_1.png", "second.png"]
+
+
+def test_ambiguous_output_producer_fails_closed(comfy, tmp_path):
+    comfy.workflow.write_text(json.dumps(_workflow_with_second_save_image()))
+    Image.new("RGB", (16, 16), (50, 20, 10)).save(comfy.output / "second.png")
+    descriptor = {"filename": "second.png", "subfolder": "", "type": "output"}
+    # The same output descriptor under two node ids names no unique producer.
+    comfy.history_node_outputs = {"2": {"images": [descriptor]}, "3": {"images": [descriptor]}}
+
     with pytest.raises(production_engine.ProductionEngineError, match="managed_generation_result_path"):
         production_engine.run_workflow_result_path(
             comfy.workflow, tmp_path / "attempt" / "outputs", task_identity="task-1",
             comfy_url=comfy.url, comfy_output_dir=str(comfy.output), profile_id="local_server",
         )
+
+    out = tmp_path / "attempt" / "outputs"
+    assert not list(out.glob("**/managed-generation-result.json"))
+    assert not list(out.glob("**/manifest.json"))
+    states = [json.loads(journal.read_text()).get("managed_generation_result")
+              for journal in out.glob("**/attempt.json")]
+    recorded = [state for state in states if state]
+    assert recorded
+    assert all(state["status"] == "unavailable"
+               and state["reason"] == "artifact attribution did not resolve to one declared VibeOutput"
+               for state in recorded)
 
 
 @pytest.mark.parametrize("escape_kind", ["parent", "symlink"])
