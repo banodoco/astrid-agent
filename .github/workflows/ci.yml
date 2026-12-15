@@ -24,8 +24,11 @@ on:
         default: "1"
         type: string
 
+# A push to release/<N>/main is never cancelled. Its group also carries the commit SHA so that pushes of different
+# commits run side by side instead of queueing behind each other (one push waited 1h53 in a shared per-ref group, and
+# a shared group keeps only one pending run). Every other ref keeps the per-ref group and its cancel-in-progress rule.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main')) && format('-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/int/r1' && !(startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main')) }}
 
 env:
@@ -387,10 +390,12 @@ jobs:
         if: ${{ inputs.tests == '' && (inputs.repeat == '' || inputs.repeat == '1') }}
         # Read the committed baseline for selection; write only this shard's
         # measured tests so the eight artifacts can be merged without stale entries.
+        # least_duration balances shards by estimated time; the default duration_based_chunks keeps collection order,
+        # so one slow directory (tests/core/generation) piled into shard 1 whenever the baseline went stale.
         env:
           PYTHONUNBUFFERED: 1
           ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS: 1
-        run: python -m pytest -v -rA --durations=40 --splits 8 --group ${{ matrix.group }} --durations-path tests/.test_durations --store-durations --clean-durations
+        run: python -m pytest -v -rA --durations=40 --splits 8 --group ${{ matrix.group }} --splitting-algorithm least_duration --durations-path tests/.test_durations --store-durations --clean-durations
 
       - name: Unit tests (default lane shard) (dispatch selection)
         if: ${{ !(inputs.tests == '' && (inputs.repeat == '' || inputs.repeat == '1')) }}
@@ -448,6 +453,63 @@ jobs:
         with:
           path: "${{ runner.os == 'Windows' && '~/AppData/Local/pip/Cache' || runner.os == 'macOS' && '~/Library/Caches/pip' || '~/.cache/pip' }}"
           key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('pyproject.toml', 'requirements/*.lock') }}
+
+  # On a release/<N>/main push, fold the eight shards' measured timings over the committed baseline into one artifact,
+  # test-durations-merged. Refreshing tests/.test_durations is then: download that artifact from a full push run and
+  # commit it as the file. CI never commits it itself.
+  unit-durations:
+    name: unit test durations (merged)
+    if: ${{ always() && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [unit-shard]
+    steps:
+      - name: Check out the committed durations baseline
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: tests/.test_durations
+          sparse-checkout-cone-mode: false
+
+      - name: Download the shard durations
+        uses: actions/download-artifact@v4
+        with:
+          pattern: test-durations-[0-9]*
+          path: shard-durations
+
+      - name: Merge the shard durations over the baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+          baseline = Path("tests/.test_durations")
+          merged = json.loads(baseline.read_text())
+          before = len(merged)
+          shards = sorted(Path("shard-durations").glob("test-durations-*/.test_durations"))
+          if not shards:
+              raise SystemExit("no test-durations-* shard artifacts were downloaded")
+          measured = {}
+          for shard in shards:
+              measured.update(json.loads(shard.read_text()))
+          merged.update(measured)
+          Path("test-durations-merged").mkdir()
+          Path("test-durations-merged/.test_durations").write_text(json.dumps(merged, sort_keys=True, separators=(",", ":")) + "\n")
+          print("## Unit test durations")
+          print(f"- shard artifacts merged: {len(shards)} of 8")
+          print(f"- tests measured in this run: {len(measured)} ({sum(measured.values()) / 60:.0f} min)")
+          print(f"- entries: baseline {before}, merged {len(merged)}")
+          PY
+
+      - name: Upload the merged durations
+        uses: actions/upload-artifact@v4
+        with:
+          retention-days: 30
+          name: test-durations-merged
+          path: test-durations-merged/.test_durations
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
 
   unit:
     name: unit
