@@ -29,11 +29,25 @@ def _continue(**output: object) -> dict[str, object]:
 
 
 def _v2(**extra: object) -> dict[str, object]:
+    # A typed continuation: the source is placed at frame zero for 3.25 s of an
+    # 8 s output, leaving a generated suffix. No continuation switch exists.
     raw = {"version": 2, "prompt": "Continue.", "duration": 8,
-           "media": [{"id": "src", "asset": "source.mp4", "role": "timeline", "modality": "video", "at": {"frame": 0}}],
-           "settings": {}, "continuation": True}
+           "media": [{"id": "src", "asset": "source.mp4", "role": "timeline", "modality": "video", "at": {"frame": 0},
+                      "range": [0, 3.25]}],
+           "settings": {}}
     raw.update(extra)
     return raw
+
+
+def _generation(**extra: object) -> dict[str, object]:
+    """A non-continuation: source-free generation with no placed video."""
+    return _v2(media=[], **extra)
+
+
+def _full_length(**extra: object) -> dict[str, object]:
+    """A non-continuation: the whole source is placed, leaving no generated suffix."""
+    return _v2(media=[{"id": "src", "asset": "source.mp4", "role": "timeline", "modality": "video",
+                       "at": {"frame": 0}, "range": [0, 8]}], **extra)
 
 
 # -- request knobs ----------------------------------------------------------
@@ -54,11 +68,16 @@ def test_lead_in_validates_and_schema_agrees() -> None:
     jsonschema.validate(_continue(lead_in="keep"), SCHEMA_V2)
     with pytest.raises(H3RequestError, match="one of"):
         normalize_request(_continue(lead_in="trim"))
-    edit = _v2(continuation=False, output={"lead_in": "keep"})
+    # A full-length placement is not a continuation once its range resolves.
+    full_length = _full_length(output={"lead_in": "keep"})
     with pytest.raises(H3RequestError, match="only for a continuation"):
-        normalize_request(edit)
+        normalize_request(full_length)
+    # The schema settles structure only: a generation output has no placed video.
+    generation = _generation(output={"lead_in": "keep"})
+    with pytest.raises(H3RequestError, match="only for a continuation"):
+        normalize_request(generation)
     with pytest.raises(Exception):
-        jsonschema.validate(_v2(continuation=False, output={"lead_in": "keep"}), SCHEMA_V2)
+        jsonschema.validate(generation, SCHEMA_V2)
 
 
 @pytest.mark.parametrize("flag", [True, False])
@@ -82,10 +101,16 @@ def test_v2_output_is_continuation_only() -> None:
     value = normalize_v2(_v2(output={"lead_in": "keep"}))
     assert value.value["output"] == {"lead_in": "keep"}
     jsonschema.validate(_v2(output={"lead_in": "keep"}), SCHEMA_V2)
+    # A full-length placement is not a continuation once its range resolves.
+    full_length = _full_length(output={"lead_in": "keep"})
     with pytest.raises(H3RequestError, match="only for a continuation"):
-        normalize_v2(_v2(continuation=False, output={"lead_in": "keep"}))
+        normalize_v2(full_length)
+    # The schema settles structure only: a generation output has no placed video.
+    generation = _generation(output={"lead_in": "keep"})
+    with pytest.raises(H3RequestError, match="only for a continuation"):
+        normalize_v2(generation)
     with pytest.raises(Exception):
-        jsonschema.validate(_v2(continuation=False, output={"lead_in": "keep"}), SCHEMA_V2)
+        jsonschema.validate(generation, SCHEMA_V2)
 
 
 # -- range derivation -------------------------------------------------------
@@ -126,8 +151,6 @@ def _install_hook_fakes(monkeypatch, tmp_path: Path, candidate: Path, calls: lis
     hooks._pack()  # registers the private package the hook's shared modules load from
 
     document = deepcopy(document)
-    if document.get("continuation"):
-        document["media"][0]["range"] = [0, 3.25]
     request_path = tmp_path / "request.json"
     request_path.write_text(json.dumps(document))
     built = hooks.build({"request": str(request_path), "asset_map": {"source.mp4": str(candidate)}},
@@ -197,7 +220,7 @@ def test_no_take_json_for_a_non_continuation(tmp_path, monkeypatch) -> None:
     source = _source(tmp_path / "candidate.mkv")
     job = tmp_path / "job"
     job.mkdir()
-    hooks, context = _install_hook_fakes(monkeypatch, tmp_path, source, [], _v2(continuation=False, media=[]))
+    hooks, context = _install_hook_fakes(monkeypatch, tmp_path, source, [], _generation())
     outputs = hooks.after_outputs(str(job), {}, {}, [str(source)], execution_context=context)
     assert outputs == [str(source)]
     assert not (job / "h3" / "take.json").exists()
