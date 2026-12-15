@@ -382,14 +382,56 @@ def _parser(
     command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[])
     command.add_argument('--json', action='store_true')
     if include_requirements:
-        command = sub.add_parser('requirements', help='Preview the exact requirements of a JSON workflow file; never install or run it.')
+        # The one boundary B label's report link (RS1.5 boundary_status).
+        from .requirements_admission import BETA_ISSUE_URL as BETA_REPORT_URL
+        # Raw epilog: the report link must reach the reader unbroken.
+        command = sub.add_parser('requirements', help='Preview the exact requirements of a JSON workflow file '
+                                 '(read-only), or apply an approved plan with --apply DIGEST.',
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog='Apply imports FILE into the saved entry named by --entry NAME and\n'
+                                        'records its action record and lock there (an ENTRY-only form is not\n'
+                                        'supported). It needs a one-time custody enrollment first:\n'
+                                        '  astrid generate requirements-enroll\n'
+                                        'A failed, restarted or interrupted apply continues with --resume;\n'
+                                        'a retry is never a new start.\n'
+                                        'On macOS and Windows apply is a beta: the approval protection is not '
+                                        'yet proven there.\nReport problems at ' + BETA_REPORT_URL)
         command.add_argument('source', metavar='FILE', help='JSON workflow file (ENTRY and Python are not supported).')
         command.add_argument('--placement', action=_Once, default='auto')
         command.add_argument('--add', action='append', default=[], metavar='URL[@REF]')
         command.add_argument('--add-model', action='append', default=[], metavar='DEST=URL#sha256')
-        command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[])
+        command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[],
+                             help='user_env, or --consent code=CODE from the plan to approve node code outside '
+                                  'the catalog or baked pins.')
+        command.add_argument('--apply', action=_Once, metavar='DIGEST',
+                             help='Install exactly the approved plan with this digest. Code outside the catalog '
+                                  'or baked pins also needs --consent code=CODE. Needs --entry NAME. Beta on '
+                                  'macOS and Windows (see below).')
+        command.add_argument('--entry', action=_Once, metavar='NAME',
+                             help='With --apply: the saved entry that receives FILE, the action record and '
+                                  'the lock.')
+        intent = command.add_mutually_exclusive_group()
+        intent.add_argument('--resume', action='store_true',
+                            help='With --apply: continue the recorded operation for DIGEST after a failure, '
+                                 'restart or interruption; only remaining actions run.')
+        intent.add_argument('--inspect', action='store_true',
+                            help='With --apply: show the recorded operation for DIGEST (read-only).')
+        command.add_argument('--recover', action='store_true',
+                             help='With --apply --resume: recover an interrupted download or acknowledge a '
+                                  'publication only from independently verified evidence.')
         command.add_argument('--dry-run', action='store_true', help='Preview only (also the default).')
         command.add_argument('--json', action='store_true', help='Print the exact plan as JSON (also the default).')
+        command = sub.add_parser('requirements-enroll',
+                                 help='Enroll the one-time custody home that requirements --apply needs.',
+                                 description='Create the owner-only custody home and witness that '
+                                             '`generate requirements --apply` records its operations in, for the '
+                                             'Runtime realm and actor of this verified session. Apply never '
+                                             'enrolls on its own. These files keep other users out; they do not '
+                                             'protect against other programs running as you.')
+        command.add_argument('--reenroll', action='store_true',
+                             help='After an Astrid or VibeComfy upgrade: enroll a new custody home. Operations '
+                                  'in the old home are not carried forward.')
+        command.add_argument('--json', action='store_true', help='Print the result as JSON (also the default).')
     command = sub.add_parser('fetch-models', help='Show, then download on confirmation, the models an entry lacks on your own ComfyUI.')
     command.add_argument('entry')
     command.add_argument('mode')
@@ -840,6 +882,9 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
     if parsed.modality == 'requirements':
         from astrid.core.generation.requirements import main as requirements_main
         return requirements_main(parsed, output=output)
+    if parsed.modality == 'requirements-enroll':
+        from astrid.core.generation.requirements_enrollment import main as enroll_main
+        return enroll_main(parsed, output=output)
     if parsed.modality == 'fetch-models':
         from astrid.core.generation.asset_gaps import main as fetch_models_main
         return fetch_models_main(parsed)
