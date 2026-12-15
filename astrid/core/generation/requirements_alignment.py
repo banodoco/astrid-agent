@@ -7,7 +7,7 @@ Do not use these provisional types as a new persisted plan schema.
 import hashlib
 import json
 from dataclasses import asdict, dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, overload
 
 
 @dataclass(frozen=True)
@@ -48,7 +48,7 @@ class DraftRefusal(ValueError):
 
 
 class SharedPlanApply(Protocol):
-    def plan(self, requested: Binding) -> Plan:
+    def plan(self, requested: Binding | None) -> Plan:
         """Read only: observe current selected binding and producer plan."""
 
     def apply(
@@ -80,7 +80,7 @@ class CommandPlanApply:
         self._status = status
         self._verified = verified
 
-    def plan(self, requested: Binding) -> Plan:
+    def plan(self, requested: Binding | None) -> Plan:
         report = self._plan()
         binding = self._binding(report)
         return Plan(binding, self._digest(binding, report),
@@ -116,6 +116,20 @@ def _dispatch(
     return shared.apply(current, approved_digest=approved_digest, consent=consent)
 
 
+@overload
+def cli_align(
+    shared: SharedPlanApply, requested: Binding | None = None, *, apply: Literal[False] = False,
+    approved_digest: str | None = None, consent: object = (),
+) -> Preview: ...
+
+
+@overload
+def cli_align(
+    shared: SharedPlanApply, requested: Binding | None = None, *, apply: Literal[True],
+    approved_digest: str | None = None, consent: object = (),
+) -> dict[str, Any]: ...
+
+
 def cli_align(
     shared: SharedPlanApply, requested: Binding | None = None, *, apply: bool = False,
     approved_digest: str | None = None, consent: object = (),
@@ -130,6 +144,20 @@ def engine_align(
 ) -> Preview | dict[str, Any]:
     return _dispatch(shared, requested, mode,
                      approved_digest=approved_digest, consent=consent)
+
+
+@overload
+def fetch_models(
+    shared: SharedPlanApply, requested: Binding | None = None, *, approved_digest: str,
+    consent: object = (),
+) -> dict[str, Any]: ...
+
+
+@overload
+def fetch_models(
+    shared: SharedPlanApply, requested: Binding | None = None, *, approved_digest: None = None,
+    consent: object = (),
+) -> Preview: ...
 
 
 def fetch_models(

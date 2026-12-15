@@ -1197,6 +1197,9 @@ LocalLinuxExecutionContext.run=run
     engine_recipe.load_recipe, engine_recipe._read_ref = previous_loader, previous_ref
     LocalLinuxExecutionContext.run = previous_run
     # Undo bootstrap's interpreter-local patches via pytest's normal teardown.
+    # Target selection binds the loader at import. Patch that alias first so
+    # teardown also restores the packaged loader on a cold import.
+    monkeypatch.setattr("astrid.core.generation.asset_alignment.load_recipe", namespace["load_cpu_recipe"])
     monkeypatch.setattr(engine_recipe, "load_recipe", namespace["load_cpu_recipe"])
     monkeypatch.setattr(engine_recipe, "_read_ref", namespace["read_ref"])
     monkeypatch.setattr(LocalLinuxExecutionContext, "run", namespace["run"])

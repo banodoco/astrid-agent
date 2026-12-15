@@ -72,6 +72,7 @@ def engine_action(target: SelectedTarget, row: dict[str, Any], *, allow_observed
     size = row.get("size")
     if allow_observed and digest in (None, ""):
         from urllib.parse import urlsplit
+
         from vibecomfy.model_assets import _strip_download_true
 
         source = row.get("url")
@@ -169,7 +170,9 @@ def require_current_target(target: SelectedTarget) -> None:
 def observed_receipt(action: ModelAction):
     """Report a current resolution receipt, not a publisher-supplied digest."""
     import json
+
     from vibecomfy import fetch
+
     from .asset_alignment import _safe_path
 
     root, path = _root_and_destination(action.target.models_root, _safe_relative(action.destination))

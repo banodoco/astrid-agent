@@ -267,7 +267,7 @@ def fetch_verified(entry: dict[str, Any], path: Path, *, root: Path, part: Path,
     finally:
         if owned is not None:
             owned.close()
-    if not retain_prefix:
+    if resuming is None:
         # The native worker budgets one full transfer. Its pinned downloader
         # verifies its own stream and records the resolving URL and stat.
         if error is not None:
@@ -790,7 +790,7 @@ def _alignment_binding(report: dict[str, Any]):
             rows.extend(DesiredRow(identity((context, pack)), pack['name'], 'restore', pack['status'])
                         for pack in mode['node_packs'])
     target = report['target']
-    key = ('managed', target['root'], target['models_lock_sha256'])
+    key: tuple[str, ...] = ('managed', target['root'], target['models_lock_sha256'])
     if '_target' in report:
         managed = report['_target']
         selection = selected_actions.SelectedTarget.from_managed(managed)
