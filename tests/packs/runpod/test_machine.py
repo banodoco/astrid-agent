@@ -1173,6 +1173,62 @@ def test_the_selection_ships_active_sources_and_the_user_entry_folder(tmp_path):
     assert "ASTRID_SOURCE_STATE=" in env and "ASTRID_USER_PACKS=" in env
 
 
+def test_the_selection_ships_only_collection_packs_a_committed_group_admits(tmp_path, monkeypatch):
+    """LAND-0b: ~/Astrid/packs is a commit record; a listed folder or a PIN alone never ships."""
+    import tarfile
+    from types import SimpleNamespace
+
+    from astrid.core.pack.identity import pack_digest, read_pin
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    collection = tmp_path / "home" / "Astrid" / "packs"
+    pack = collection / "dropin"
+    (pack / "actions").mkdir(parents=True)
+    (pack / "pack.yaml").write_text("id: dropin\n")
+    (pack / "actions" / "run.py").write_text("RUN = True\n")
+    digest = pack_digest(pack)  # the tree digest excludes the root PIN
+    pin = {"version": 1, "source": "file:///studio", "commit": "a" * 40, "digest_rule": "pack-tree-v1",
+           "digest": digest, "origin": "user"}
+    (pack / "PIN").write_text(json.dumps(pin) + "\n")
+    assert read_pin(pack / "PIN") == pin and pack_digest(pack) == digest
+
+    def commit(*, admitted_digest=digest, removals=()):
+        revision = 1
+        state = {"version": 1, "revision": revision, "transaction_id": "c" * 32, "removals": list(removals),
+                 "refresh": None, "admissions": {"dropin": {
+                     "packId": "dropin", "sourceDigest": admitted_digest,
+                     "committedRevision": revision, "transactionId": "c" * 32}}}
+        (collection / ".group.json").write_text(json.dumps(state))
+
+    # A listed folder with a PIN, but no committed transaction, selects nothing.
+    archive, manifest = rm.build_selection(None, tmp_path / "listed")
+    assert manifest["packs"] == [] and rm.group_admitted_packs() == ()
+    # A committed group that admits other bytes than the folder holds now selects nothing.
+    commit(admitted_digest="0" * 64)
+    assert rm.group_admitted_packs() == ()
+    archive, manifest = rm.build_selection(None, tmp_path / "stale")
+    assert manifest["packs"] == []
+    # A committed removal tombstone outranks the folder, its PIN and its admission.
+    commit(removals=["dropin"])
+    assert rm.group_admitted_packs() == ()
+    # Only a committed group admitting exactly these bytes ships the pack, pinned as installed.
+    commit()
+    archive, manifest = rm.build_selection(None, tmp_path / "admitted")
+    assert [(row["pack_id"], row["revision"], row["repository"], row["tree_sha256"]) for row in manifest["packs"]] == [
+        ("dropin", "a" * 40, "file:///studio", digest)]
+    row = manifest["packs"][0]
+    assert row["manifest_sha256"] == rm.sha256_file(pack / "pack.yaml")
+    assert set(row["files"]) == {"PIN", "actions/run.py", "pack.yaml"}
+    with tarfile.open(archive) as handle:
+        assert json.load(handle.extractfile("selection.json")) == manifest
+        assert json.load(handle.extractfile("packs/dropin/PIN")) == pin
+    # Explicit sources are the whole selection; the owner's discovery is not consulted.
+    source = SimpleNamespace(pack_id="studio", pack_root=pack, revision="a" * 40, repository="file:///studio",
+                             tree_sha256="b" * 64, manifest_sha256="c" * 64)
+    archive, manifest = rm.build_selection(None, tmp_path / "explicit", sources=[source])
+    assert [row["pack_id"] for row in manifest["packs"]] == ["studio"]
+
+
 def test_the_job_records_its_run_and_agent_folders_in_active_job_json(tmp_path):
     """T5f follow-up: the active-job line, run by bash as the agent runs command.sh, names both folders."""
     import subprocess

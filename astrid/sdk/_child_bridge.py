@@ -97,35 +97,39 @@ def _bridge_io_failure_frame(*, endpoint: str, phase: str, operation: Any,
         return None
 
 
+# Serializes this module's own fd2 flag changes; other writers make none.
+_stderr_flag_lock = threading.Lock()
+
+
 def _write_bridge_io_failure(frame: bytes | None) -> None:
     """One best-effort write AFTER mandatory local bridge cleanup.
 
     Pipe backpressure must not hold cleanup. The brief O_NONBLOCK change is
-    shared with concurrent writers; they may observe EAGAIN, and restoration
-    can overwrite a concurrent flag change. No exclusive-FD claim is made.
-    Only the blocking flag is restored; other descriptor flags are preserved.
-    Regular-file writes occur after cleanup; filesystem latency is not bounded.
-    Never close fd2, retry, create a sink or leave a diagnostic thread behind.
+    shared with every writer of fd2; foreign writers may observe EAGAIN. The
+    host serve thread and an SDK exchange in one process can both reach this
+    write, so the observe/change/restore sequence is serialized: each restores
+    the mode its own call observed, never a mode borrowed from another writer.
+    No exclusive-FD claim is made. Only the blocking flag is restored; other
+    descriptor flags are preserved. Regular-file writes occur after cleanup;
+    filesystem latency is not bounded. Never close fd2, retry, create a sink
+    or leave a diagnostic thread behind.
     """
     if type(frame) is not bytes or not frame or len(frame) > 512:
         return
-    was_blocking = None
     try:
         mode = os.fstat(2).st_mode
         if stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
-            was_blocking = os.get_blocking(2)
-            os.set_blocking(2, False)
-            os.write(2, frame)
+            with _stderr_flag_lock:
+                was_blocking = os.get_blocking(2)
+                os.set_blocking(2, False)
+                try:
+                    os.write(2, frame)
+                finally:
+                    os.set_blocking(2, was_blocking)
         elif stat.S_ISREG(mode):
             os.write(2, frame)
     except Exception:
         pass
-    finally:
-        if was_blocking is not None:
-            try:
-                os.set_blocking(2, was_blocking)
-            except Exception:
-                pass
 
 
 def _emit_bridge_io_failure(**metadata: Any) -> None:
