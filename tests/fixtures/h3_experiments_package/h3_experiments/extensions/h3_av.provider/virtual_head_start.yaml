@@ -1,0 +1,97 @@
+{
+  "api": 1,
+  "version": "0.1.0",
+  "summary": "Beta — Virtual Head Start",
+  "example": "See the Virtual Head Start section in docs/SKILL.md.",
+  "effects": "none",
+  "status": "experimental",
+  "sockets": [
+    "conditioning"
+  ],
+  "nodes": [
+    {
+      "repository": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment.git",
+      "commit": "14cc4824d965f7c900b427b4d2d0241c8e7df58c",
+      "classes": [
+        "H3ExperimentsVirtualHeadStart"
+      ]
+    }
+  ],
+  "ports": {
+    "conditioning": "CONDITIONING"
+  },
+  "parameters_schema": {
+    "type": "object",
+    "properties": {
+      "head_start_seconds": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 15,
+        "default": 5
+      }
+    },
+    "additionalProperties": false
+  },
+  "clocks": {
+    "head_start_seconds": {
+      "clock": "out_of_canvas_position",
+      "kept_policy": "allow",
+      "unsampled_policy": "refuse"
+    }
+  },
+  "footprint": {
+    "writes": [],
+    "requirements": [],
+    "refuses": [],
+    "cost": 0,
+    "node_classes": [
+      "H3ExperimentsVirtualHeadStart"
+    ],
+    "noise_mask": false
+  },
+  "dependencies": [],
+  "capabilities": {
+    "h3_experiments.virtual_head_start": {
+      "family": "Context",
+      "shared_fields": {},
+      "params": {
+        "head_start_seconds": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 15,
+          "default": 5
+        }
+      },
+      "limits": {
+        "reason": "Virtual Head Start requires a real frame-zero latent anchor for a nonzero offset; the current out_of_canvas_position clock has no explicit source/spatial mapping in H3. A FirstFrame branch label alone is not proof of that mapping. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/timeline/virtual_head_start.py#L7-L38",
+        "conditioning_write": "minimax_keyframes[].resolved_frame_index for frame-zero latent anchors only",
+        "clock": "out_of_canvas_position",
+        "live_only": "Actual frame-zero latent metadata"
+      },
+      "conflicts": [],
+      "node_requirements": [],
+      "status": "unavailable",
+      "source_kind": "node_schema",
+      "source_ref": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/timeline/virtual_head_start.py#L7-L38",
+      "footprint": {
+        "writes": [],
+        "requirements": [],
+        "refuses": [],
+        "cost": 0,
+        "node_classes": [],
+        "noise_mask": false
+      }
+    }
+  },
+  "actions": [],
+  "admit": "admit.py:admit_virtual_head_start",
+  "intent": {
+    "line": "Beta — Virtual Head Start",
+    "choose_when": "Choose when a first-frame anchor needs a virtual negative-time position without changing generated duration.",
+    "gives_up": "Virtual Head Start requires a real frame-zero latent anchor for a nonzero offset; the current out_of_canvas_position clock has no explicit source/spatial mapping in H3. A FirstFrame branch label alone is not proof of that mapping. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/timeline/virtual_head_start.py#L7-L38"
+  },
+  "templates": [
+    "docs/templates/steer-generated-timeline.md"
+  ],
+  "skill_section": "docs/SKILL.md#virtual-head-start"
+}
