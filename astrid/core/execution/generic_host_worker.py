@@ -20,7 +20,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Mapping
 
-from .generic_host import _capability_digest, _source_digest_for_roots, _verify_action_admission
+from .worker_admission import _capability_digest, _source_digest_for_roots, _verify_action_admission
 
 
 def _read_captured_source(fd: int):

@@ -223,7 +223,7 @@ def _summary_lines(ctx: LayerContext) -> list[str]:
         if element is None:
             continue
         enters = element.start - float(cut["start"])
-        layers.append(element.label + (f" @+{enters:.2f}" if enters > 1 / ctx.fps else ""))
+        layers.append(_element_name(element) + (f" @+{enters:.2f}" if enters > 1 / ctx.fps else ""))
     lo, hi = float(cut["start"]), float(cut["end"])
     where = "this window" if cut.get("window") else "this cut"
     if cut.get("window"):  # a window (--at, --range): the words spoken IN it, however short it is
@@ -234,28 +234,28 @@ def _summary_lines(ctx: LayerContext) -> list[str]:
     voices = [e for e in ctx.elements if e.audio and e.track not in ("music", "sfx")
               and e.end > lo + 1e-6 and e.start < max(hi, lo + 1 / ctx.fps) - 1e-6]
     if voices:
-        names = ", ".join(dict.fromkeys(e.short_id for e in voices))
+        names = ", ".join(dict.fromkeys(_element_name(e) for e in voices))
         silent = f"VO: {names} plays in {where}; no words stored (timelines transcripts run)"
     else:
         silent = f"VO: no voice clip in {where}"
-    picture = next((e.label for e in ctx.elements if e.id == cut.get("clip_id")), cut.get("clip_id") or "(no picture clip)")
+    picture = next((_element_name(e) for e in ctx.elements if e.id == cut.get("clip_id")), cut.get("clip_id") or "(no picture clip)")
     sequence = cut.get("sequence") or {}
     if sequence:
         picture = f"sequence {sequence.get('id')}, {sequence.get('steps')} steps (from {picture})"
-    lines = [
-        _what_line(ctx),
-        f"picture {picture}" + (f"  +  {' · '.join(layers)}" if layers else ""),
-        f'VO "{said}"' if said else silent,
-    ]
+    plays = f"picture {picture}" + (f"  +  {' · '.join(layers)}" if layers else "")
+    lines = [plays, f'VO "{said}"' if said else silent]
     if ctx.shared.get("revision_short"):
         lines.append(f"revision {ctx.shared['revision_short']}")
-    if ctx.frame_size and ctx.frame_size[0]:
-        w, h = ctx.frame_size
-        cw, ch = timeline_canvas(ctx)
-        scale = round(cw / float(w), 2)
-        lines.append(f"canvas {cw}×{ch} px, frames shown at {w}×{h}: one shown px = {scale:g} canvas px "
-                     "(every position is in canvas px; one art px of a sprite = its scale in canvas px)")
     return lines
+
+
+def _element_name(element: model.Element) -> str:
+    """Readable basename for an asset-backed clip, with a compact identity fallback."""
+    if element.asset:
+        name = element.asset.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+        if name:
+            return name
+    return element.short_id
 
 
 def _wrap(draw, text: str, size: int, width: int) -> list[str]:
@@ -310,7 +310,7 @@ def compose_motion_sheet(
     """
     import json
 
-    from .window import fit_columns, navigation
+    from .window import fit_columns, navigation, scan_layout
 
     layers = resolve_layers(layer_names, view="motion")
     ctx.shared["layer_names"] = tuple(layer.name for layer in layers)
@@ -319,6 +319,9 @@ def compose_motion_sheet(
     columns = int(ctx.shared.get("columns") or 8)
     tile_w = int(ctx.shared.get("tile_w") or ctx.frame_size[0])
     count = max(1, len(ctx.frames))
+    window_preset = (ctx.shared.get("window") or {}).get("preset")
+    if window_preset == "scan" and not ctx.shared.get("columns_explicit") and not ctx.shared.get("size_explicit"):
+        columns, tile_w = scan_layout(count)
     columns, shown_w = fit_columns(count, columns, tile_w, int(tile_w * ctx.frame_size[1] / max(1, ctx.frame_size[0])))
     ctx.shared["columns"], ctx.shared["tile_w"] = columns, shown_w
     ctx.width = max(SHEET_WIDTH, columns * shown_w + 20 + (columns - 1) * 8)
@@ -343,6 +346,10 @@ def compose_motion_sheet(
                 f"{span} · {cut.get('shot') or ''}")
         findings = [f"VIEW   {preset} {float(cut['start']):.2f}–{float(cut['end']):.2f}s ({span}); "
                     f"{len(ctx.frames)} frames at {ctx.frame_size[0]}x{ctx.frame_size[1]}, {columns} per row"]
+        cw, ch = timeline_canvas(ctx)
+        scale = round(cw / float(max(1, ctx.frame_size[0])), 2)
+        findings.append(f"INFO   canvas {cw}×{ch} px, frames shown at {ctx.frame_size[0]}×{ctx.frame_size[1]}: "
+                        f"one shown px = {scale:g} canvas px")
         stem = f"view-{preset}-{float(cut['start']):.2f}-{float(cut['end']):.2f}"
     else:
         number = int(cut["index"])

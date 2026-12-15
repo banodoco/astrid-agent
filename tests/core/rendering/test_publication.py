@@ -277,3 +277,40 @@ def test_sidecar_write_failure_leaves_recoverable_uncommitted_video(
     assert output.read_bytes() == b"complete-video"
     assert not sidecar.exists()
     assert not is_render_result_committed(output, sidecar_path=sidecar)
+
+
+def test_publication_reuses_only_its_unchanged_destination_hash(tmp_path, monkeypatch):
+    source = tmp_path / "source.mp4"
+    output = tmp_path / "published.mp4"
+    source.write_bytes(b"video bytes")
+    counted = Mock(wraps=publication.sha256_file)
+    monkeypatch.setattr(publication, "sha256_file", counted)
+
+    publish_render_result(source, {}, out_path=output, sidecar_path=_sidecar(output))
+
+    assert counted.call_count == 1
+    assert counted.call_args.args == (output,)
+    assert read_committed_provenance(output) is not None
+    assert counted.call_count == 2  # No evidence survives into an independent reader.
+
+
+def test_publication_rehashes_destination_changed_after_hash(tmp_path, monkeypatch):
+    import os
+
+    source = tmp_path / "source.mp4"
+    output = tmp_path / "published.mp4"
+    source.write_bytes(b"video bytes")
+    counted = Mock(wraps=publication.sha256_file)
+    monkeypatch.setattr(publication, "sha256_file", counted)
+    original_write = publication.write_json_atomic
+
+    def tamper(path, payload):
+        original_write(path, payload)
+        stat = output.stat()
+        output.write_bytes(b"other bytes")  # Same length, restored mtime; ctime still changes.
+        os.utime(output, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    monkeypatch.setattr(publication, "write_json_atomic", tamper)
+    with pytest.raises(RendererInvalidArtifactError):
+        publish_render_result(source, {}, out_path=output, sidecar_path=_sidecar(output))
+    assert counted.call_count == 2

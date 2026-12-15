@@ -914,7 +914,9 @@ def test_timeline_main_skill_stays_under_budget_and_covers_first_run():
     assert "same Python that runs Astrid" in " ".join(body.split())
     assert "timelines create" in body and "t.add(path, at=at" in body
     assert 'Timeline.open("<project>", "<timeline>")' in body
-    assert "timelines visualize" in body and 'r[\"data\"][\"editor_url\"]' in body
+    assert "timelines visualize" in body and "editor_url" not in body
+    assert "/tools/video-editor?project=<project-id>&timeline=<timeline>" in body
+    assert "imports or reuses media by digest" in body
     assert "`timeline-series`" in body
     assert "astrid-timeline-series" not in body
     assert "Not possible yet" not in body
@@ -987,6 +989,11 @@ def test_timeline_main_skill_code_blocks_run_with_scratch_runtime(real_runtime, 
         replacements["<timeline>"] = "intro" if block.startswith("from astrid.sdk") else "new-opening"
         for marker, value in replacements.items():
             block = block.replace(marker, value)
+        if " timelines visualize " in block:
+            # Capturing frames needs the renderer, which a scratch runtime does not
+            # register (the render-free --mode inputs route is retired); --plan
+            # resolves the same command's view, window and layout without capturing.
+            block = f"{block.rstrip()} --plan"
         if block.startswith("from astrid.sdk"):
             exec(compile(block, str(skill), "exec"), {"__name__": "__main__"})
         else:

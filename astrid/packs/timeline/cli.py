@@ -41,7 +41,7 @@ parallel product store):
 - ``diff`` — exact canonical revision comparisons or explicit legacy version diffs (read).
 - ``visualize`` — the single public native timeline visualization operation
   (the default captures composed frames from the saved revision with
-  synchronized input lanes; ``--mode inputs`` is the render-free declared-input view).
+  optional time-aligned information strips).
 - ``render`` — version-pinned kernel timeline render through the explicit
   ``rendering.render`` `timeline_ref` mode.
 
@@ -117,13 +117,27 @@ def _cmd_create(parsed: argparse.Namespace) -> int:
         timeline_id=parsed.slug or parsed.timeline_id,
         **({"name": parsed.name} if parsed.name is not None else {}),
         config=config,
+        fps=parsed.fps,
         idempotency_key=parsed.idempotency_key,
     )
+    if result.ok:
+        from astrid.sdk.contracts import DomainResult
+
+        data = dict(result.data) if isinstance(result.data, Mapping) else {}
+        timeline_id = data.get("timeline_id") or parsed.slug or parsed.timeline_id
+        timeline_name = data.get("name") or parsed.name or "Main"
+        if timeline_id is not None:
+            data["timeline_id"] = timeline_id
+        data["name"] = timeline_name
+        result = DomainResult.success(
+            data, receipt=result.receipt, idempotency_key=result.idempotency_key
+        )
     if result.ok and not parsed.json:
         data = result.data if isinstance(result.data, Mapping) else {}
-        print(f"Created timeline {data.get('timeline_id') or parsed.slug or parsed.timeline_id}")
+        timeline_id = data.get('timeline_id') or parsed.slug or parsed.timeline_id
+        print(f"Created timeline {timeline_id} ({data.get('name')})")
         print(f"project: {parsed.project}")
-        print(f"next: astrid timelines show {data.get('timeline_id') or parsed.slug or parsed.timeline_id} --project {parsed.project}")
+        print(f"next: astrid timelines show {timeline_id} --project {parsed.project}")
         return 0
     return print_result(result, as_json=parsed.json)
 
@@ -148,6 +162,29 @@ def _cmd_export(parsed: argparse.Namespace) -> int:
         return print_result(DomainResult.failure(ErrorObject(
             _transfer_error_code(exc), str(exc), {"timeline": parsed.ref, "out": str(parsed.out)}
         )), as_json=parsed.json)
+
+
+def _cmd_import_scene(parsed: argparse.Namespace) -> int:
+    from astrid.sdk.contracts import DomainResult, ErrorObject
+    from astrid.sdk.timeline import import_prepared_scene
+    from astrid.sdk.timeline._common import TimelineEditError
+
+    try:
+        data = import_prepared_scene(parsed.project, parsed.timeline, parsed.path, at=parsed.at,
+                                     track=parsed.track, clip_id=parsed.clip_id, client=parsed.client,
+                                     from_=parsed.from_s, to=parsed.to_s)
+    except (ValueError, OSError, WorkspaceClientError, TimelineEditError) as exc:
+        return print_result(DomainResult.failure(ErrorObject(
+            _transfer_error_code(exc), str(exc), {"path": str(parsed.path), "project": parsed.project}
+        )), as_json=parsed.json)
+    # The clip is committed from here on: nothing below may report a failed import.
+    try:
+        return print_result(DomainResult.success(data), as_json=parsed.json)
+    except Exception as exc:  # noqa: BLE001 - the commit landed; say so whatever broke printing
+        print(f"The clip {data.get('clip_id')} WAS committed to timeline {data.get('timeline_id')} "
+              f"(project {data.get('project_id')}), but the result could not be printed: {exc}. "
+              "Do not import again; check with `astrid timelines show`.", file=sys.stderr)
+        return 0
 
 
 def _cmd_import(parsed: argparse.Namespace) -> int:
@@ -203,10 +240,26 @@ def _cmd_list(parsed: argparse.Namespace) -> int:
             print("No timelines yet. Create one with: astrid timelines create --name NAME")
             return 0
         print("TIMELINE  NAME  PROJECT")
+        project = _listed_project_label(parsed)
         for row in rows:
-            print(f"{row.get('timeline_id') or row.get('slug') or row.get('id', '')}  {row.get('name', '')}  {parsed.project or ''}")
+            print(f"{row.get('timeline_id') or row.get('slug') or row.get('id', '')}  {row.get('name', '')}  {project}")
         return 0
     return print_result(result, as_json=parsed.json)
+
+
+def _listed_project_label(parsed: argparse.Namespace) -> str:
+    """Name the project the listed rows belong to.
+
+    An explicit ``--project`` wins. Without it the SDK lists the runtime's
+    current project, so report that same selection.
+    """
+    if parsed.project:
+        return str(parsed.project)
+    current = parsed.client.projects.current()
+    project = current.data.get("project") if current.ok and isinstance(current.data, Mapping) else None
+    if not isinstance(project, Mapping):
+        return ""
+    return str(project.get("slug") or project.get("project_id") or project.get("id") or "")
 
 
 def _list_rows(data: Any) -> list[dict[str, Any]]:
@@ -1098,20 +1151,56 @@ def _cmd_show(parsed: argparse.Namespace) -> int:
         # ``summary`` remains accepted as a presentation flag for CLI
         # compatibility, but both forms read the same bounded canonical
         # projection and never expose the legacy document.
-        result = opener(
-            parsed.project,
-            parsed.ref,
-            limit=values.get("limit") or 50,
-            cursor=values.get("cursor"),
-            clip=normalized["clip"],
-            occurrence=normalized["occurrence"],
-            shot=normalized["shot"],
-            track=normalized["tracks"],
-            asset=normalized["asset"],
-            range_value=values.get("range"),
-            detail=normalized["detail"],
-            revision_id=values.get("revision_id"),
-        )
+        limit = getattr(parsed, "page_size", None) or values.get("limit") or 50
+        cursor = values.get("cursor")
+        page = getattr(parsed, "page", None)
+        result = None
+        requested_page = max(1, page or 1)
+        actual_page = 0
+        for _ in range(requested_page):
+            result = opener(
+                parsed.project,
+                parsed.ref,
+                limit=limit,
+                cursor=cursor,
+                clip=normalized["clip"],
+                occurrence=normalized["occurrence"],
+                shot=normalized["shot"],
+                track=normalized["tracks"],
+                asset=normalized["asset"],
+                range_value=values.get("range"),
+                detail=normalized["detail"],
+                revision_id=values.get("revision_id"),
+            )
+            actual_page += 1
+            if not result.ok or not isinstance(result.data, Mapping):
+                break
+            pagination = result.data.get("pagination")
+            next_cursor = pagination.get("next_cursor") if isinstance(pagination, Mapping) else None
+            if not next_cursor:
+                break
+            cursor = next_cursor
+        if (
+            result is not None
+            and result.ok
+            and isinstance(result.data, Mapping)
+            and page is not None
+            and actual_page < requested_page
+        ):
+            data = dict(result.data)
+            if isinstance(data.get("clips"), list):
+                data["clips"] = []
+            page_info = data.get("page")
+            if isinstance(page_info, Mapping):
+                data["page"] = {**page_info, "returned_clips": 0}
+            pagination = data.get("pagination")
+            if isinstance(pagination, Mapping):
+                data["pagination"] = {**pagination, "next_cursor": None}
+            result = DomainResult.success(
+                data,
+                receipt=result.receipt,
+                idempotency_key=result.idempotency_key,
+            )
     if result.ok and isinstance(result.data, Mapping):
         data = dict(result.data)
         data["navigation"] = _show_navigation_help(
@@ -2006,7 +2095,7 @@ def _visualization_navigation_help(
         return [str(value)] if value not in (None, "") else []
 
     def base(*, components: bool = True, sampling: bool = True, resolution: bool = True) -> list[str]:
-        argv = identity + ["--view", str(inputs.get("view") or "filmstrip")]
+        argv = identity.copy()
         if components:
             shown = tokens(inputs.get("show"))
             hidden = tokens(inputs.get("hide"))
@@ -2053,28 +2142,13 @@ def _visualization_navigation_help(
 
     # Build replacement commands from a clean base so mutually-exclusive
     # selectors (show/hide, every/every-frames, range/at) never duplicate.
-    input_only = base(components=False, sampling=True, resolution=False) + [
-        "--show", "inputs", "--hide", "output"
-    ]
     clean = base(sampling=False, resolution=False)
     zoom_detail = [] if inputs.get("detail") else ["--detail"]
     pages = outputs.get("pages")
     primary_page = pages[0] if isinstance(pages, list) and pages else outputs.get("png")
     manifest_ref = outputs.get("manifest_path") or "MANIFEST"
     inspect_base = [*astrid_command, "timelines", "inspect", "--manifest", str(manifest_ref)]
-    output_components = outputs.get("components")
-    if not isinstance(output_components, (list, tuple)):
-        surface = outputs.get("static_surface")
-        output_components = surface.get("components") if isinstance(surface, Mapping) else None
-    effective_components = tokens(output_components)
-    paired = (
-        "output" in effective_components and "inputs" in effective_components
-    ) or (
-        not inputs.get("show") and not inputs.get("hide")
-    )
     page_status = None
-    if paired and isinstance(pages, list) and len(pages) > 1:
-        page_status = f"Paired view generated {len(pages)} bite-sized pages; open them in numbered order."
     show_range = _visualization_show_range(inputs=inputs, outputs=outputs)
     show_selectors = [
         [flag, str(inputs[name])]
@@ -2116,7 +2190,7 @@ def _visualization_navigation_help(
         "status": page_status,
         "keyboard": [
             "Open the primary PNG page for visual inspection; use the bounded inspect command for exact card, placement, lane, or timing lookup.",
-            "Use the rerun commands below to zoom, change sampling intervals, or narrow to input lanes.",
+            "Use the rerun commands below to zoom, change sampling intervals, or add information strips.",
         ],
         "filters": [
             "Use Shot, Track, From/To, Samples, and Density by rerunning with the matching flags.",
@@ -2132,7 +2206,6 @@ def _visualization_navigation_help(
             "interval_frames": shlex.join(clean + ["--every-frames", "12"]),
             "exact_frame": shlex.join(clean + ["--frame", "FRAME"]),
             "resolution": shlex.join(base(resolution=False) + ["--resolution", "960x540"]),
-            "inputs_only": shlex.join(input_only),
             "pages": shlex.join(clean + ["--columns", "5", "--page-size", "10"]),
             "inspect_summary": shlex.join(inspect_base + ["--section", "summary"]),
             "inspect_cards": shlex.join(inspect_base + ["--section", "cards"]),
@@ -2144,7 +2217,6 @@ def _visualization_navigation_help(
             "--range uses a half-open START..END seconds window.",
             "--every and --every-frames are mutually exclusive.",
             "--columns/--page-size change static layout; --track narrows input lanes.",
-            "paired output+inputs pages show one row by default (five cards across); use --columns 6 for six across, or pass --page-size N explicitly for a denser two-row page.",
         ],
     }
 
@@ -2516,10 +2588,11 @@ def _render_video_handle(result: Any, project: Any) -> dict[str, str]:
     for row in (outputs.get("managed_outputs") or []) if isinstance(outputs, Mapping) else []:
         if isinstance(row, Mapping) and str(row.get("output_port")) == "video" and run_id:
             handle = f"run:{run_id}/video#{row.get('ordinal') or 0}"
+            # `media open` resolves only project media rows, not render runs;
+            # `runs open --no-open` materializes the render and prints its path.
             return {
                 "video": handle,
-                "export": f"media open --project {shlex.quote(str(project))} {shlex.quote(handle)} "
-                          "--materialize --cache-root ./rendered-video",
+                "export": f"runs open {shlex.quote(str(run_id))} --project {shlex.quote(str(project))} --no-open",
             }
     return {}
 
@@ -3453,6 +3526,7 @@ _core_timelines.provide_handlers({
     '_cmd_export': _cmd_export,
     '_cmd_history': _cmd_history,
     '_cmd_import': _cmd_import,
+    '_cmd_import_scene': _cmd_import_scene,
     '_cmd_inspect': _cmd_inspect,
     '_cmd_list': _cmd_list,
     '_cmd_place_element': _cmd_place_element,

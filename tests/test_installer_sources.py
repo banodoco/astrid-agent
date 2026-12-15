@@ -63,6 +63,30 @@ def test_first_tool_archive_creates_its_missing_parent(tmp_path, monkeypatch):
     assert not destination.with_name("bun.download").exists()
 
 
+def test_download_error_names_sanitized_url_and_preserves_http_error(tmp_path, monkeypatch):
+    url = "https://secret-user:secret-pass@example.invalid/releases/tool.tar.gz?token=secret"
+    original = tools.urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+
+    def blocked(_request, *, timeout):
+        assert timeout == 120
+        raise original
+
+    # download imports its opener locally, so patch the source helper module.
+    from astrid.installer import tls_fallback
+
+    monkeypatch.setattr(tls_fallback, "urlopen_with_tls_fallback", blocked)
+    with pytest.raises(tools.urllib.error.HTTPError) as failure:
+        tools.download(url, tmp_path / "tool.tar.gz")
+
+    assert failure.value is original
+    notes = "\n".join(failure.value.__notes__)
+    assert "example.invalid" in notes
+    assert "/releases/tool.tar.gz" in notes
+    assert "secret-user" not in notes
+    assert "secret-pass" not in notes
+    assert "token=secret" not in notes
+
+
 def manifest():
     value = {
         "schema_version": 1,
@@ -1135,3 +1159,78 @@ def test_every_windows_source_git_command_enables_long_paths(repository, tmp_pat
         result = real_run([executable, "-C", str(destination), "config", "--get", "core.longpaths"],
                           check=True, capture_output=True, text=True)
         assert result.stdout.strip() == "true"
+
+
+@pytest.mark.parametrize(("pack_ids", "requested"), [
+    pytest.param(("alpha", "toolkit"), None, id="omitted"),
+    pytest.param(("alpha", "toolkit"), ["toolkit", "alpha"], id="all-pins"),
+    pytest.param((), [], id="empty-pin-list"),
+])
+def test_installed_manifest_accepts_complete_requested_pins(pack_ids, requested):
+    value = manifest()
+    value["release"] = 16
+    value["packs"] = {
+        pack_id: {"repo": "https://github.com/example/packs.git", "commit": "a" * 40,
+                  "digest_rule": "pack-tree-v1", "digest": "b" * 64}
+        for pack_id in pack_ids
+    }
+    if requested is not None:
+        value["requested_packs"] = requested
+    before = json.dumps(value, sort_keys=True)
+    assert tools.validate_manifest(value) is value
+    assert json.dumps(value, sort_keys=True) == before
+
+
+@pytest.mark.parametrize("requested", [
+    pytest.param(["alpha", "alpha"], id="duplicate"),
+    pytest.param(["alpha", "other"], id="unknown"),
+    pytest.param(["alpha", "toolkit", "other"], id="extra"),
+    pytest.param("alpha", id="string"),
+    pytest.param(None, id="null"),
+    pytest.param(["alpha", {}], id="nonstring"),
+])
+def test_installed_manifest_refuses_incomplete_requested_pins(requested):
+    value = manifest()
+    value["release"] = 16
+    value["packs"] = {
+        pack_id: {"repo": "https://github.com/example/packs.git", "commit": "a" * 40,
+                  "digest_rule": "pack-tree-v1", "digest": "b" * 64}
+        for pack_id in ("alpha", "toolkit")
+    }
+    value["requested_packs"] = requested
+    before = json.dumps(value, sort_keys=True)
+    with pytest.raises(ValueError, match="requested_packs to name unique approved pins"):
+        tools.validate_manifest(value)
+    assert json.dumps(value, sort_keys=True) == before
+
+
+@pytest.mark.parametrize("requested", [
+    pytest.param(["alpha"], id="strict-subset"),
+    pytest.param([], id="empty-selection"),
+])
+def test_installed_manifest_accepts_selected_requested_pins(requested):
+    # Lead #7328802427: these formerly refused selections are now roots for
+    # the closure proved by test_installer_installed_subset.py's real entry.
+    value = manifest()
+    value["release"] = 16
+    value["packs"] = {
+        pack_id: {"repo": "https://github.com/example/packs.git", "commit": "a" * 40,
+                  "digest_rule": "pack-tree-v1", "digest": "b" * 64}
+        for pack_id in ("alpha", "toolkit")
+    }
+    value["requested_packs"] = requested
+    before = json.dumps(value, sort_keys=True)
+    assert tools.validate_manifest(value) is value
+    assert json.dumps(value, sort_keys=True) == before
+
+
+def test_installed_manifest_all_pins_still_requires_exact_pin_identity():
+    value = manifest()
+    value["release"] = 16
+    value["packs"] = {
+        "alpha": {"repo": "https://github.com/example/packs.git", "commit": "a" * 40,
+                  "digest_rule": "pack-tree-v1", "digest": "invalid"}
+    }
+    value["requested_packs"] = ["alpha"]
+    with pytest.raises(ValueError, match="full SHA-256 digest|and digest"):
+        tools.validate_manifest(value)

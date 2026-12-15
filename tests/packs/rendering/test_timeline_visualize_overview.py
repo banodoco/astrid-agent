@@ -237,7 +237,6 @@ def test_contact_options_default_to_cut_tiles_and_drop_input_lanes():
     assert options['columns'] == 10
     assert 'inputs' not in options['components']
     assert filmstrip_options({'view': 'contact', 'every': 5})['sample'] == 'interval'
-    assert filmstrip_options({'view': 'filmstrip'})['columns'] == 5
     with pytest.raises(ValueError, match='view must be'):
         filmstrip_options({'view': 'structural'})
 
@@ -299,7 +298,7 @@ def _execute(tmp_path, snapshot, values, monkeypatch):
         include_media=False, range_value=None, at=None, frame=None, every=None, every_frames=None,
         sample=None, include_cuts=False, columns=None, page_size=None, resolution=None, shot=None,
         clip=None, occurrence=None, asset=None, context=3.0, neighbors=0, show=None, hide=None,
-        track=None, detail=False, formats=None, view='filmstrip',
+        track=None, detail=False, formats=None, view='contact',
     )
     defaults.update(values)
     args = SimpleNamespace(**defaults)

@@ -150,12 +150,18 @@ def _write_view_file(target: Path, text: str) -> None:
     target.write_text(text, encoding="utf-8")
 
 
+def _sdk_runner_command() -> str:
+    """Return the installed launcher passthrough, or this checkout's Python."""
+    return "run-astrid python" if os.environ.get("ASTRID_INSTALL_PROGRAM_ROOT") else sys.executable
+
+
 def _materialise(source: Path, target: Path, links: _ViewLinks, *, pre: dict[str, str] | None = None) -> None:
     text = source.read_text(encoding="utf-8")
     for old, new in (pre or {}).items():
         text = text.replace(old, new)
     if target.name == "SKILL.md":
-        binding = f"Run SDK scripts with `{sys.executable}`.\n\n"
+        command = _sdk_runner_command()
+        binding = f"Run SDK scripts with `{command}`.\n\n"
         frontmatter = re.match(r"\A---\n.*?\n---\n", text, re.DOTALL)
         if frontmatter:
             text = text[:frontmatter.end()] + "\n" + binding + text[frontmatter.end():]

@@ -27,11 +27,11 @@ sys.modules[spec.name] = ps
 spec.loader.exec_module(ps)
 
 REQUEST = {
-    "version": 1, "operation": "generate", "source": None, "output": {"duration": 9},
-    "content": {"prompt": "A short shot."}, "changes": {"video": [], "audio": []},
-    "references": [{"asset": "img1", "purpose": "appearance"}, {"asset": "img2", "purpose": "style"}],
-    "overrides": {},
+    "version": 2, "duration": 9, "prompt": "A short shot.",
+    "media": [{"id": "img1", "asset": "img1", "role": "reference", "modality": "image"},
+              {"id": "img2", "asset": "img2", "role": "reference", "modality": "image"}],
 }
+
 TOKEN_HOLDER = {}
 
 
@@ -237,8 +237,12 @@ def make_args(tmp_path, extra=()):
         (sources / name).mkdir(parents=True, exist_ok=True)
         (sources / name / "file.txt").write_text(name)
     agent = tmp_path / "agent"
-    (agent / "scripts").mkdir(parents=True, exist_ok=True)
-    (agent / "scripts" / "gpu_sanity.py").write_text("print('x')")
+    # Track the shipped sanity program and its package-relative helper in the fixture.
+    for relative in ("astrid/packs/runpod/gpu_sanity.py",
+                     "astrid/core/generation/_engine_python_bootstrap.py"):
+        target = agent / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(SCRIPT.parents[1] / relative, target)
     (agent / "tests").mkdir(exist_ok=True)
     (agent / "tests" / "t.py").write_text("t")
     git_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
@@ -883,8 +887,13 @@ def test_bundle_contents_and_size_check(tmp_path, video):
     assert code == 0
     with tarfile.open(tmp_path / "work" / "pod-src.tgz") as tar:
         names = tar.getnames()
+        for relative in ("astrid/packs/runpod/gpu_sanity.py",
+                         "astrid/core/generation/_engine_python_bootstrap.py"):
+            assert tar.extractfile(f"astrid-agent/{relative}").read() == (SCRIPT.parents[1] / relative).read_bytes()
     assert {n.split("/")[0] for n in names} == set(ps.BUNDLE_TREES) | {".pod-source.json"}
-    assert "astrid-agent/scripts/gpu_sanity.py" in names
+    assert "astrid-agent/astrid/packs/runpod/gpu_sanity.py" in names
+    assert "astrid-agent/astrid/core/generation/_engine_python_bootstrap.py" in names
+    assert "astrid-agent/scripts/gpu_sanity.py" not in names
     assert "astrid-agent/tests/t.py" in names
     assert all(f"{name}/.git/HEAD" in names for name in ps.BUNDLE_TREES)
     assert not any("/.git/config.worktree" in n or "/.git/hooks/" in n for n in names)
@@ -999,11 +1008,11 @@ def test_clip_and_s0_requests_are_derived(tmp_path):
     clip, smoke = ps.derive_requests(path)
     assert clip == path.read_bytes()
     clip_json, smoke_json = json.loads(clip), json.loads(smoke)
-    assert clip_json["output"]["duration"] == 9 and smoke_json["output"]["duration"] == 1
-    assert smoke_json | {"output": clip_json["output"]} == clip_json
+    assert clip_json["duration"] == 9 and smoke_json["duration"] == 1
+    assert smoke_json | {"duration": clip_json["duration"]} == clip_json
     assert list(smoke_json) == list(clip_json)
     for bad in (1, 8, 9.5, "9", None):
-        path.write_text(json.dumps(REQUEST | {"output": {"duration": bad}}))
+        path.write_text(json.dumps(REQUEST | {"duration": bad}))
         with pytest.raises(ps.SessionError):
             ps.derive_requests(path)
 
@@ -1011,8 +1020,8 @@ def test_clip_and_s0_requests_are_derived(tmp_path):
 def test_uploaded_requests_and_asset_map(tmp_path, video):
     session, pod, code, _ = run_session(tmp_path, video)
     assert code == 0
-    assert json.loads(pod.puts[f"{ps.CLIP_DIR}/request.json"])["output"]["duration"] == 9
-    assert json.loads(pod.puts[f"{ps.CLIP_DIR}/smoke-request.json"])["output"]["duration"] == 1
+    assert json.loads(pod.puts[f"{ps.CLIP_DIR}/request.json"])["duration"] == 9
+    assert json.loads(pod.puts[f"{ps.CLIP_DIR}/smoke-request.json"])["duration"] == 1
     amap = json.loads(pod.puts[f"{ps.CLIP_DIR}/asset-map.json"])
     assert amap == {"img1": "/root/clip/inputs/img1.png", "img2": "/root/clip/inputs/img2.png"}
     assert all(path in pod.puts for path in amap.values())
@@ -1032,19 +1041,45 @@ def test_asset_map_must_cover_the_request(tmp_path):
         ps.remote_asset_map(tmp_path / "m.json", REQUEST)
 
 
+@pytest.mark.parametrize("role,modality", [("timeline", "video"), ("timeline", "audio"),
+                                          ("reference", "image"), ("reference", "audio")])
+def test_v2_asset_map_covers_every_media_binding(tmp_path, role, modality):
+    request = REQUEST | {"media": [{"id": "bound", "asset": "bound", "role": role,
+                                    "modality": modality}]}
+    asset = tmp_path / "bound.bin"
+    asset.write_bytes(b"preserve asset bytes")
+    mapping = tmp_path / "map.json"
+    mapping.write_text(json.dumps({"different": str(asset)}))
+    with pytest.raises(ps.SessionError, match="bound"):
+        ps.remote_asset_map(mapping, request)
+    mapping.write_text(json.dumps({"bound": str(asset)}))
+    remote, uploads = ps.remote_asset_map(mapping, request)
+    assert remote == {"bound": "/root/clip/inputs/bound.bin"}
+    assert uploads == {remote["bound"]: asset}
+
+
+def test_v1_clip_refuses_before_derivation(tmp_path):
+    path = tmp_path / "request.json"
+    path.write_text(json.dumps({"version": 1, "output": {"duration": 9}}))
+    with pytest.raises(ps.SessionError, match="version 2"):
+        ps.derive_requests(path)
+
+
 # ---- (e) sanity command and the remote scripts ---------------------------------------------------
 
 def test_install_sets_the_gpu_sanity_command(tmp_path, video):
     session, pod, code, _ = run_session(tmp_path, video)
     assert code == 0
     install = job_commands(pod, "install")[0]
-    sanity = "/opt/astrid/bin/python /root/bundle/src/astrid-agent/scripts/gpu_sanity.py"
+    sanity = "/opt/astrid/bin/python /root/bundle/src/astrid-agent/astrid/packs/runpod/gpu_sanity.py"
     assert f"export ASTRID_ENGINE_SANITY_CMD='{sanity}'" in install
     assert ("--root /root/astrid/engines/comfyui" in install and "--deadline 14400" in install
             and "engines install comfyui --placement local" in install)
     # the export comes before the install command, and the script the command names ships in this repo
     assert install.index("ASTRID_ENGINE_SANITY_CMD") < install.index("astrid engines install")
-    assert (SCRIPT.parent / "gpu_sanity.py").is_file()
+    assert (SCRIPT.parents[1] / "astrid/packs/runpod/gpu_sanity.py").is_file()
+    assert Path(ps.__file__).resolve() == SCRIPT
+    print(f"legacy caller source={ps.__file__}; sanity command={sanity}")
     assert "ASTRID_ENGINE_SANITY_CMD" in job_commands(pod, "rerun")[0]
     assert "ASTRID_ENGINE_SANITY_CMD" not in job_commands(pod, "status")[0]
 
@@ -2001,3 +2036,56 @@ raise SystemExit(cli.main())
     report = (Path(args.workdir) / "pod-session-progress.json").read_text()
     assert "secret-provider-response" not in report + "\n".join(messages)
     assert "private-id" not in report + "\n".join(messages)
+
+
+@pytest.mark.parametrize("binding", ["source", {"id": "source", "modality": "video"},
+                                     {"asset": "source", "inspection": {"modality": "video"}}])
+@pytest.mark.parametrize("mask", ["mask", {"asset": "mask"},
+                                  {"asset": {"id": "mask", "modality": "image"}},
+                                  {"asset": {"asset": "mask", "inspection": {"modality": "image"}}}])
+def test_public_v2_media_and_mask_assets_are_required(tmp_path, binding, mask):
+    from astrid.packs.h3_av.shared.request_v2 import normalize_v2
+    request = {"version": 2, "duration": 9, "prompt": "Edit the shot.", "media": [
+        {"id": "shot", "asset": binding, "role": "timeline", "modality": "video", "at": 0,
+         "range": [0, 9], "edit": [{"stream": "video", "during": [1, 2], "mask": mask}]},
+        {"id": "voice", "asset": {"asset": "voice", "modality": "audio"}, "role": "reference"}]}
+    normalize_v2(request)
+    assert ps.request_assets(request) == {"source", "mask", "voice"}
+    local = tmp_path / "asset.bin"
+    local.write_bytes(b"asset")
+    mapping = tmp_path / "map.json"
+    mapping.write_text(json.dumps({"source": str(local), "voice": str(local)}))
+    with pytest.raises(ps.SessionError, match="mask"):
+        ps.remote_asset_map(mapping, request)
+    mapping.write_text(json.dumps({key: str(local) for key in ("source", "mask", "voice")}))
+    remote, uploads = ps.remote_asset_map(mapping, request)
+    assert set(remote) == {"source", "mask", "voice"}
+    assert set(uploads) == set(remote.values())
+
+
+def test_review_video_infers_local_modality_without_authored_metadata(tmp_path, video):
+    source = tmp_path / "opaque-input"
+    source.write_bytes(video)
+    image = tmp_path / "still.png"
+    image.write_bytes(b"unused image")
+    request = {"version": 2, "duration": 9, "prompt": "Keep shot.", "media": [
+        {"asset": "image", "role": "timeline", "at": 0},
+        {"asset": {"id": "clip"}, "role": "timeline", "at": 0}]}
+    from astrid.packs.h3_av.shared.request_v2 import normalize_v2
+    normalize_v2(request)
+    assert ps.timeline_video_asset(request, {"image": image, "clip": source}) == "clip"
+
+
+def test_review_video_probes_generic_binary_object_asset(tmp_path):
+    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        pytest.skip("ffmpeg/ffprobe not available")
+    source = tmp_path / "source.bin"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                    "color=c=blue:s=32x24:r=24:d=1", "-c:v", "libx264",
+                    "-preset", "ultrafast", "-f", "mp4", str(source)], check=True)
+    assert ps.probe_video(source)["frames"] == 24
+    request = {"version": 2, "duration": 9, "prompt": "Keep the shot.", "media": [
+        {"asset": {"id": "source"}, "role": "timeline", "at": 0}]}
+    from astrid.packs.h3_av.shared.request_v2 import normalize_v2
+    normalize_v2(request)
+    assert ps.timeline_video_asset(request, {"source": source}) == "source"

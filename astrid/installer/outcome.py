@@ -79,6 +79,14 @@ WARNINGS: dict[str, dict[str, Any]] = {
 }
 
 
+# What a run that kept its release still wrote, for the already-current headline:
+# it says "Nothing was changed" only when no step wrote anything.
+REFRESHED = {
+    "skills": "Astrid's skills for your agents were refreshed",
+    "skills-removed": "Astrid's skills were removed from your agents",
+}
+
+
 def _install_line() -> str:
     return PUBLIC_INSTALL_LINE_WINDOWS if sys.platform == "win32" else PUBLIC_INSTALL_LINE
 
@@ -141,6 +149,8 @@ class Outcome:
     skills: bool = True
     command: bool = True
     build: str | None = None
+    # REFRESHED keys: what this run wrote although the release stayed the same.
+    refreshed: tuple[str, ...] = ()
 
     @property
     def exit_code(self) -> int:
@@ -171,6 +181,9 @@ class Outcome:
                 return [f"Astrid installed: {release(self.target)}{build}{notes}.", self._handoff()]
             return [f"Astrid updated: {release(self.start)} → {release(self.target)}{build}{notes}."]
         if self.kind == "already-current":
+            if self.refreshed:
+                wrote = "; ".join(REFRESHED[name] for name in self.refreshed)
+                return [f"Astrid is already up to date ({release(self.still)}){notes}. {wrote}; nothing else was changed."]
             return [f"Astrid is already up to date ({release(self.still)}){notes}. Nothing was changed."]
         if self.kind == "repaired":
             lines = [f"Astrid is installed and running ({release(self.still)}){notes}."]
@@ -326,6 +339,21 @@ def _live(state) -> int | None:
     return state.live_release
 
 
+def _selected_build(state) -> tuple[str, str] | None:
+    """Return the source pins for the selected version when its manifest is readable."""
+    version = getattr(state, "selected_version", None) if state is not None else None
+    root = getattr(version, "root", None)
+    if not isinstance(root, Path):
+        return None
+    try:
+        from .core import read_json
+
+        manifest = read_json(root / "manifest.json")
+        return tuple(manifest[component]["sha"] for component in ("agent", "runtime"))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
 def receipt_warnings(outcomes: dict | None) -> tuple[str, ...]:
     """The warnings a settled run's own steps raised; they never change the exit code."""
     skills = (outcomes or {}).get("skills")
@@ -336,6 +364,16 @@ def receipt_warnings(outcomes: dict | None) -> tuple[str, ...]:
     if isinstance(renderer, dict) and not renderer.get("ok"):
         warnings.append("renderer-browser-missing" if renderer.get("reason") == "browser" else "renderer-incomplete")
     return tuple(warnings)
+
+
+def receipt_refreshed(outcomes: dict | None) -> tuple[str, ...]:
+    """What a successful skill sync wrote (REFRESHED keys); a failed or empty sync wrote nothing to report."""
+    skills = (outcomes or {}).get("skills")
+    if not isinstance(skills, dict) or not skills.get("ok"):
+        return ()
+    if skills.get("destinations"):
+        return ("skills",)
+    return ("skills-removed",) if skills.get("removed") else ()
 
 
 def _safe_refusal(failure: BaseException) -> bool:
@@ -371,7 +409,8 @@ def journal_before_stop(path: Path, started: dict | None) -> bool:
 
 def settle(request: Request, before, resolver, *, failure: BaseException | None = None,
            rolled_back: bool = False, warnings: tuple[str, ...] = (),
-           details: str | None = None, before_stop: bool = True) -> Outcome:
+           details: str | None = None, before_stop: bool = True,
+           refreshed: tuple[str, ...] = ()) -> Outcome:
     """Observe the world after a run and classify it against the request.
 
     ``before_stop`` is False when the update journal shows the run went past the old Runtime's stop
@@ -417,16 +456,20 @@ def settle(request: Request, before, resolver, *, failure: BaseException | None 
     if request.mode == "update":
         # --update: the target is the manifest release, or the activated release when the manifest names none.
         if live is not None and target is not None and live == target:
-            kind = "updated" if start != target else "already-current"
+            before_build, after_build = _selected_build(before), _selected_build(after)
+            unchanged = start == target if before_build is None or after_build is None else before_build == after_build
+            kind = "already-current" if unchanged else "updated"
             return Outcome(kind, live, start, target, None, request.mode, warnings=success_warnings,
-                           target_source=source, details=details, runtime_running=runtime_running)
+                           target_source=source, details=details, runtime_running=runtime_running,
+                           refreshed=tuple(refreshed))
     elif live is not None and after is not None and live == after.selected_release:
         # A plain install or repair (including Pinokio finishing an interrupted
         # update): the target is "the selected version is live and healthy".
         # A recovery that ends healthy is repaired; its reason stays as detail.
         kind = "repaired" if recovered or start == live else "updated"
         return Outcome(kind, live, start, live, request.reason, request.mode, warnings=success_warnings,
-                       target_source=source, details=details, runtime_running=runtime_running)
+                       target_source=source, details=details, runtime_running=runtime_running,
+                       refreshed=tuple(refreshed))
     if others:
         reason = request.reason or "other-runtime-running"
         return Outcome("not-updated", live if live is not None else start, start, target, reason, request.mode,

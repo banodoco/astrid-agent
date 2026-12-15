@@ -30,7 +30,10 @@ def user_entries() -> list[dict[str, Any]]:
     try:
         from vibecomfy.entries import discover_entries
     except ImportError:
-        return []
+        # Workflow contributions are still discoverable as metadata when the
+        # optional VibeComfy runtime is not installed. Their public declaration
+        # and capability hooks do not require loading a workflow graph.
+        return contributed_entries()
     from astrid.sdk.generation import _explicit_workflow_needs
     rows = discover_entries()
     # A raw audio manifest deliberately has no catalog slot. Project the
@@ -91,8 +94,11 @@ def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
                     bundle = Path(str(raw.get("bundle", "")))
                     declared = [name for name in ("build", "after_outputs") if data.get(name)]
                     rows.append({"needs": [], "binds": {}, "defaults": {}, **raw,
+                                 **({"producer_evidence": dict(data["producer_evidence"])}
+                                    if isinstance(data.get("producer_evidence"), Mapping) else {}),
                                  **({"hooks_declared": declared} if declared else {}),
                                  **({"inspect_inputs_declared": True} if data.get("inspect_inputs") else {}),
+                                 **({"capabilities_declared": True} if data.get("capabilities") else {}),
                                  "bundle": str(bundle if bundle.is_absolute() else (ready / bundle).resolve()),
                                  "contribution": f"{pack.name}.{manifest.stem}", "contribution_scope": root.scope,
                                  "pack_root": str(pack.resolve())})
@@ -373,6 +379,47 @@ def _ready_ids() -> set[str]:
     return {item['id'] for item in resources.template_index()['templates']}
 
 
+def declared_source_member(workflow: Any) -> str | None:
+    """The bundle member the workflow metadata declares as its source, if any.
+
+    Mirrors the snapshot reader in ``astrid.sdk.generation``: a declared
+    member is required evidence, not an optional adjacent convenience file.
+    """
+    metadata = getattr(workflow, 'metadata', None)
+    if not isinstance(metadata, Mapping):
+        return None
+    declared = (metadata.get('source_workflow_path') or metadata.get('source_path')
+                or metadata.get('source_workflow'))
+    return str(declared) if declared else None
+
+
+def require_declared_source_member(workflow: Any, bundle_dir: Path) -> None:
+    """Refuse a staged bundle that lacks the source member it declares.
+
+    VibeComfy's entry writer emits only ``workflow.py``/``workflow.vibe.json``
+    for a Python source bundle, dropping a sibling ``source.json`` that the
+    emitted metadata still declares. Loading alone does not notice; the
+    generation snapshot reader requires the declared member and fails.
+    Publication must fail with that reason instead of installing a revision
+    no later read can use.
+    """
+    declared = declared_source_member(workflow)
+    if declared is None:
+        return
+    archive = Path(declared)
+    if not archive.is_absolute():
+        if archive.parts and archive.parts[0] == 'ready_templates':
+            from vibecomfy.registry.ready import repo_ready_template_root
+            archive = repo_ready_template_root().parent / archive
+        else:
+            archive = Path(bundle_dir) / archive
+    if not archive.is_file():
+        raise ValueError(
+            f"workflow bundle declares source member {declared!r} but it is "
+            f"missing from the staged bundle at {archive}; refusing to "
+            "publish an entry revision that cannot be read")
+
+
 def _load_entry_workflow(entry: dict[str, Any]) -> Any:
     from vibecomfy.schema import get_authoring_schema_provider
     from vibecomfy.security.provenance import Provenance
@@ -575,7 +622,8 @@ def _declared_inputs(entry: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def describe_entry(entry_id: str, mode: str | None = None, *, registry: Any = None,
-                   _native: bool = False, _discovery: _EntryDiscovery | None = None) -> dict[str, Any]:
+                   _native: bool = False, _discovery: _EntryDiscovery | None = None,
+                   intent: bool = False) -> dict[str, Any]:
     """Project the shared entry contract using local declarations only.
 
     No target inventory, readiness checks, Runtime client, provider or installer
@@ -653,6 +701,13 @@ def describe_entry(entry_id: str, mode: str | None = None, *, registry: Any = No
         (row for row in rows.values() if row['availability'] == 'available'),
         next(iter(rows.values()), availability_projection({'available': True})))
     description.update({key: projection[key] for key in ('availability', 'reason', 'fix')})
+    if base['source'] == 'workflow' and entry.get('capabilities_declared'):
+        if intent:
+            description.update(_entry_capabilities(entry, intent=True))
+        else:
+            description['capabilities'] = _entry_capabilities(entry)
+    elif intent:
+        description['intent_index'] = []
     return description if _native else public_description(description)
 
 
@@ -1462,6 +1517,38 @@ def _entry_contribution(entry: Mapping[str, Any], registry: Any = None) -> Any:
     return None
 
 
+def _entry_capabilities(entry: Mapping[str, Any], *, intent: bool = False) -> dict[str, Any]:
+    """Project an optional contribution-owned capability mapping."""
+    from astrid.core.extensions.registry import ExtensionRegistry
+    from astrid.core.generation import workflows
+    from astrid.core.generation.engine_facts import comfyui_facts
+
+    registry = ExtensionRegistry().load()
+    contribution = _entry_contribution(entry, registry)
+    if contribution is None:
+        raise ValueError(f"workflow capabilities are unavailable for entry {entry['id']!r}")
+    provider = workflows.hook(registry, contribution, 'capabilities')
+    if provider is None:
+        raise ValueError(f"workflow capabilities are unavailable for entry {entry['id']!r}")
+    options = {}
+    if intent:
+        from inspect import signature
+        if 'intent' in signature(provider).parameters:
+            options['intent'] = True
+    result = provider(engine=comfyui_facts(registry), **options)
+    if not isinstance(result, Mapping):
+        raise ValueError('workflow capabilities must be a mapping')
+    if intent:
+        if not options:
+            return {'capabilities': dict(result), 'intent_index': []}
+        if (set(result) != {'capabilities', 'intent_index'}
+                or not isinstance(result['capabilities'], Mapping)
+                or not isinstance(result['intent_index'], list)):
+            raise ValueError('workflow intent projection requires capabilities and an intent_index array')
+        return {'capabilities': dict(result['capabilities']), 'intent_index': result['intent_index']}
+    return dict(result)
+
+
 def inspect_entry_inputs(
     entry: str | Mapping[str, Any] | None, inputs: Mapping[str, Any], *, registry: Any = None,
 ) -> InputRequirements | None:
@@ -1480,7 +1567,18 @@ def inspect_entry_inputs(
     if inspect_inputs is None:
         raise ValueError(f"workflow input inspection is unavailable for entry {entry['id']!r}")
     try:
-        inspected = inspect_inputs(dict(inputs))
+        import inspect
+        if "host" in inspect.signature(inspect_inputs).parameters:
+            from types import SimpleNamespace
+
+            from astrid.sdk.exceptions import CapabilityValidationError
+            host = SimpleNamespace(read_file_map_document=read_file_map_document,
+                                   input_requirements=workflows.InputRequirements,
+                                   validation_error=CapabilityValidationError,
+                                   is_media_handle=is_media_handle)
+            inspected = inspect_inputs(dict(inputs), host=host)
+        else:
+            inspected = inspect_inputs(dict(inputs))
     except (ValueError, OSError) as exc:
         if not callable(getattr(exc, 'astrid_error_fields', None)):
             raise
@@ -1549,15 +1647,36 @@ def attach_hooks(entry: Mapping[str, Any], inputs: Mapping[str, Any], job_dir: A
     return {**entry, 'hooks': hooks, 'files': job['files'], 'job_dir': job_dir, 'job_inputs': job['inputs']}
 
 
+def _current_build_registry() -> Any:
+    """The registry scoped to the current synchronous engine preparation call."""
+    from astrid.core.generation.engine_facts import _BUILD_REGISTRY
+
+    return _BUILD_REGISTRY.get()
+
+
 def build_entry(entry: Mapping[str, Any], inputs: Mapping[str, Any], job_dir: Any, *, registry: Any = None,
-                check_runtime: bool = False, publish_source: Any = None) -> dict[str, Any] | None:
+                check_runtime: bool = False, publish_source: Any = None,
+                execution_context: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
     """Run the entry's ``build`` through the engine's ``prepare``: ``{workflow, bindings, plan, ...}``, or None."""
+    from astrid.core.extensions.registry import ExtensionRegistry
+    from astrid.core.generation.engine_facts import _BUILD_REGISTRY
+
+    if registry is None and entry.get('hooks_declared') and not entry.get('hooks'):
+        registry = ExtensionRegistry().load()
     attached = entry if entry.get('hooks') else attach_hooks(entry, inputs, job_dir, registry=registry)
     if not attached.get('hooks'):
+        if execution_context is not None:
+            raise ValueError("build execution context requires a workflow build hook")
         return None
     job = entry_job(entry, inputs, job_dir, hooks=attached['hooks'])
     if check_runtime:
         job['check_runtime'] = True
     if publish_source is not None:
         job['publish_source'] = publish_source
-    return engine_table()[entry.get('engine') or 'comfyui'].prepare(job)
+    if execution_context is not None:
+        job['execution_context'] = dict(execution_context)
+    token = _BUILD_REGISTRY.set(registry)
+    try:
+        return engine_table()[entry.get('engine') or 'comfyui'].prepare(job)
+    finally:
+        _BUILD_REGISTRY.reset(token)

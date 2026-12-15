@@ -222,6 +222,7 @@ class FakeTransport:
         self.plan: RenderPlan | None = None
         self.fail_render: str | None = None
         self.fail_support: str | None = None
+        self.refuse_render: str | None = None
         self.fail_finalize: str | None = None
         self.render_frames: dict[str, int] = {}
         self.render_ownership: dict[str, AudioOwnership] = {}
@@ -266,6 +267,14 @@ class FakeTransport:
                 backend=backend,
                 message="fixture renderer crashed",
                 recovery_command="retry fixture renderer",
+            )
+        if verb == "render" and self.refuse_render == backend:
+            from astrid.core.rendering.errors import raise_unsupported_error
+            raise_unsupported_error(
+                backend=backend,
+                message=f"{backend} does not support this render request",
+                recovery_command="resolve the reported support reasons and retry",
+                details={"reasons": ["unsupported timeline"], "features": {"probes": 1}},
             )
         output = workspace / "outputs" / payload["output_name"]
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -441,9 +450,16 @@ def test_full_qualified_remotion_render_observes_frozen_service_order(
     assert Path(f"{output}.provenance.json").is_file()
 
 
-def test_qualified_ffmpeg_is_strict(tmp_path: Path) -> None:
+def test_qualified_ffmpeg_is_strict(tmp_path: Path, monkeypatch) -> None:
     transport = FakeTransport()
     service = _service(tmp_path, transport)
+    order = [{"id": "fixture", "root": str(tmp_path), "source_kind": "source", "priority_index": 0}]
+    service.renderers.active_pack_order = order
+    evidence = [{"identity": ["fixture"], "probe": {}}]
+    transport.support["rendering.ffmpeg"] = replace(_support("rendering.ffmpeg"), features={"input_probes_json": json.dumps(evidence)})
+    from astrid.core.pack import discovery
+    monkeypatch.setattr(discovery, "discover_pack_metadata",
+                        lambda **kwargs: pytest.fail("service must reuse discovered pack order"))
 
     service.render_request(
         _request(tmp_path),
@@ -455,6 +471,9 @@ def test_qualified_ffmpeg_is_strict(tmp_path: Path) -> None:
         ("support", "rendering.ffmpeg"),
         ("render", "rendering.ffmpeg"),
     ]
+
+    assert transport.payloads[-1][2]["backend_config"]["rendering.ffmpeg"]["active_pack_order"] == order
+    assert transport.payloads[-1][2]["backend_config"]["rendering.ffmpeg"]["input_probes_json"] == json.dumps(evidence)
 
 
 def test_direct_renderer_does_not_require_an_executable_finalizer(
@@ -545,6 +564,36 @@ def test_unsupported_support_report_is_structured_with_reported_alternative(
     assert caught.value.error.details["reasons"] == [
         "fixture timeline is unsupported"
     ]
+
+
+def test_renderer_declaring_render_time_support_uses_one_child_and_preserves_refusal(tmp_path):
+    renderers = RendererRegistry([
+        _candidate(
+            tmp_path,
+            "rendering.ffmpeg",
+            "renderer",
+            capabilities={"supports_windows": True, "support_during_render": True},
+        ),
+        _candidate(tmp_path, "fixture.fallback", "renderer", priority_index=1),
+    ])
+    transport = FakeTransport()
+    transport.refuse_render = "rendering.ffmpeg"
+    service = _service(tmp_path, transport, renderer_ids=(), renderer_registry=renderers)
+
+    with pytest.raises(RendererUnsupportedError) as caught:
+        service.render_request(
+            _request(tmp_path), selector="rendering.ffmpeg", out_path=tmp_path / "unsupported.mp4"
+        )
+
+    assert transport.calls == [("render", "rendering.ffmpeg")]
+    assert not (tmp_path / "unsupported.mp4").exists()
+    assert caught.value.error.message == "rendering.ffmpeg does not support this render request"
+    assert caught.value.error.details == {
+        "reasons": ["unsupported timeline"],
+        "features": {"probes": 1},
+        "alternatives": ["fixture.fallback"],
+    }
+    assert caught.value.error.recovery_command == "select one of these alternatives and retry: fixture.fallback"
 
 
 def test_renderer_without_support_operation_fails_closed_on_missing_hints(
@@ -795,6 +844,26 @@ def test_hype_mp4_default_output_name_is_preserved(tmp_path: Path) -> None:
     assert payload["sha256"] == hashlib.sha256(output.read_bytes()).hexdigest()
 
 
+def test_service_adds_profile_suffix_to_bare_output_name(tmp_path: Path) -> None:
+    transport = FakeTransport()
+    service = _service(tmp_path, transport)
+    output = tmp_path / "published" / "recast-cut-r16.mp4"
+
+    service.render_request(
+        replace(_request(tmp_path), output_name="recast-cut-r16"),
+        selector="rendering.ffmpeg",
+        out_path=output,
+    )
+
+    render_payloads = [
+        payload
+        for verb, backend, payload in transport.payloads
+        if verb == "render" and backend == "rendering.ffmpeg"
+    ]
+    assert len(render_payloads) == 1
+    assert render_payloads[0]["output_name"] == "recast-cut-r16.mp4"
+
+
 @pytest.mark.parametrize(
     (
         "selector",
@@ -853,7 +922,11 @@ def test_builtin_paths_commit_exactly_one_video_and_sidecar(
     assert payload["audio_ownership"] == "none"
     for _verb, backend, payload_data in transport.payloads:
         if backend in backend_config:
-            assert payload_data["backend_config"][backend] == backend_config[backend]
+            actual_config = dict(payload_data["backend_config"][backend])
+            if backend == "rendering.ffmpeg" and _verb == "render":
+                assert isinstance(actual_config.pop("active_pack_order"), list)
+                assert isinstance(actual_config.pop("input_probes_json"), str)
+            assert actual_config == backend_config[backend]
     if expect_finalize:
         assert ("finalize", "rendering.ffmpeg-finalizer") in transport.calls
     else:
@@ -1664,3 +1737,37 @@ class _TimelineCaptureTransport(FakeTransport):
             cwd=cwd,
             **kwargs,
         )
+
+
+def test_support_and_render_share_one_discovery_scope(tmp_path: Path, monkeypatch) -> None:
+    from astrid.core.pack import discovery, loader
+    from tests.core.pack.test_cli_discovery_scope import _fixture
+
+    manifest = _fixture(tmp_path, monkeypatch)
+    loaded = []
+    original_load = loader.load_pack_manifest
+
+    def counted(path, *args, **kwargs):
+        if path == manifest:
+            loaded.append(path)
+        return original_load(path, *args, **kwargs)
+
+    monkeypatch.setattr(loader, "load_pack_manifest", counted)
+    service = _service(tmp_path, FakeTransport())
+    service.renderers.active_pack_order = []
+    original_select = service._select
+    original_render = service._render_in_workspace
+
+    def select(*args, **kwargs):
+        discovery.discover_pack_metadata(project_root=tmp_path)
+        return original_select(*args, **kwargs)
+
+    def render(*args, **kwargs):
+        discovery.discover_pack_metadata(project_root=tmp_path)
+        return original_render(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_select", select)
+    monkeypatch.setattr(service, "_render_in_workspace", render)
+    for expected_count in (1, 2):
+        service.render_request(_request(tmp_path), selector="rendering.ffmpeg", out_path=tmp_path / "scoped.mp4")
+        assert len(loaded) == expected_count

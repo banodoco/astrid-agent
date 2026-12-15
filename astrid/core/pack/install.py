@@ -320,6 +320,14 @@ def _git_source(source: str) -> str:
     return _directory(Path(source)).as_uri()
 
 
+def _with_violations(reason: str, violations, *, limit: int = 10) -> str:
+    """Name the imports a refusal is about, so the author can fix them."""
+    lines = [f"  {v.path}:{v.line} imports {v.module}: {v.fix}" for v in violations[:limit]]
+    if len(violations) > limit:
+        lines.append(f"  ... and {len(violations) - limit} more")
+    return "\n".join([reason, *lines]) if lines else reason
+
+
 def _fetch_tree(work: Path, source: str, revision: str, subpath: str, stage: Path,
                 provenance: dict[str, str] | None = None) -> str:
     if not revision or revision.startswith("-") or not re.fullmatch(r"[A-Za-z0-9_./-]+", revision):
@@ -329,6 +337,12 @@ def _fetch_tree(work: Path, source: str, revision: str, subpath: str, stage: Pat
     # server may allow fetching dangling SHAs; that does not establish trust.
     _git(work, "fetch", "--no-tags", "--no-recurse-submodules", "--", source,
          "+refs/*:refs/declared/*")
+    if not _git(work, "for-each-ref", "--count=1", "--format=%(refname)", "refs/declared/").strip():
+        # Git exits 0 when it rejects every ref, as it does for a shallow clone.
+        raise PackInstallError(
+            "unreachable_revision",
+            "The declared source gave no branches or tags: it is empty, or it is a shallow clone, "
+            "which Git will not fetch from. Use the repository URL or a full clone.")
     if revision == "HEAD":
         try:
             _git(work, "fetch", "--no-tags", "--no-recurse-submodules", "--", source,
@@ -620,13 +634,17 @@ def install_pack(*, source: str | Path, pack_id: str, revision: str | None = Non
                     "installed_digest": digest if commit else None, "observed_digest": digest,
                     "pack_api": manifest.get("pack_api"), "dependencies": manifest.get("dependencies", {}),
                 }
+                violations = check_pack_imports(stage, contract=contract, manifest=manifest)
                 compatibility = validate_pack(
                     mode="install", manifest=manifest, candidate=candidate, selected=selected,
                     core_api=pack_api.VERSION, release_pins=release_pins, python_packages=packages,
-                    import_violations=check_pack_imports(stage, contract=contract, manifest=manifest),
+                    import_violations=violations,
                 )
                 if not compatibility["ok"]:
-                    raise PackInstallError(compatibility["code"], compatibility["reason"], compatibility=compatibility)
+                    reason = compatibility["reason"]
+                    if compatibility["code"] == "import_violation":
+                        reason = _with_violations(reason, violations)
+                    raise PackInstallError(compatibility["code"], reason, compatibility=compatibility)
                 phase = "write_pin"
                 write_pin(stage / "PIN", pin)
                 if before_swap is not None:

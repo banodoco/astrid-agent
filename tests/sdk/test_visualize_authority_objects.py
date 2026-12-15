@@ -79,7 +79,7 @@ def frozen_authority(monkeypatch):
 def _admit(runtime) -> dict:
     # timeline_visualize is a private backend of `timelines visualize`
     result = _invoke_internal_result("rendering.timeline_visualize", kind="executor", project="p",
-                                     client=runtime, inputs={"view": "filmstrip"})
+                                     client=runtime, inputs={"view": "contact"})
     assert runtime.created, result.error
     return runtime.created[-1]
 
@@ -135,7 +135,7 @@ def test_working_copy_with_candidate_stays_inline_for_runtime_certification(monk
 def test_snapshot_admission_without_object_ingestion_is_refused():
     runtime = Runtime(can_import=False)
     result = _invoke_internal_result("rendering.timeline_visualize", kind="executor", project="p",
-                                     client=runtime, inputs={"view": "filmstrip"})
+                                     client=runtime, inputs={"view": "contact"})
     assert runtime.created == []
     assert result.ok is False
     assert result.error["message"] == "snapshot reference admission requires Runtime object ingestion"

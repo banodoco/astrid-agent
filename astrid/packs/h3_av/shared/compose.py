@@ -177,6 +177,32 @@ def _audio_coverage(path: Path) -> dict[str, Any]:
     }
 
 
+def _has_continuation_video(preparation: Mapping[str, Any]) -> bool:
+    job = preparation.get("job")
+    if isinstance(job, Mapping):
+        video = [row for row in job.get("placed", ()) if row.get("stream") == "video"]
+        return (len(video) == 1 and video[0].get("modality") == "video"
+                and not any(row.get("stream") == "video" and row.get("action") == "generate"
+                            for row in job.get("grants", ()))
+                and video[0].get("source_offset") == 0
+                and video[0]["interval"][0] == 0
+                and video[0]["interval"][1] < job["canvas"]["frames"])
+    from .request_v2 import has_preserved_video_prefix
+
+    request = preparation.get("request", {})
+    return (isinstance(request, Mapping) and request.get("version") == 2
+            and has_preserved_video_prefix(request.get("media", []), request.get("duration")))
+
+
+def _has_editable_timeline(preparation: Mapping[str, Any]) -> bool:
+    request = preparation.get("request", {})
+    if not isinstance(request, Mapping) or request.get("version") != 2:
+        return False
+    timelines = [item for item in request.get("media", []) if item.get("role") == "timeline"]
+    return (bool(timelines) and not all(item.get("modality") == "audio" for item in timelines)
+            and not _has_continuation_video(preparation))
+
+
 def _continuation_timing(preparation: Mapping[str, Any]) -> ContinuationTiming | None:
     try:
         timing = plan_from_preparation(preparation)
@@ -188,7 +214,7 @@ def _continuation_timing(preparation: Mapping[str, Any]) -> ContinuationTiming |
             not isinstance(request, Mapping)
             or request.get("version") != 2
             or not isinstance(schedule, Mapping)
-            or schedule.get("branch") != "extension_context"
+            or not _has_continuation_video(preparation)
         ):
             return None
         videos = [
@@ -200,12 +226,12 @@ def _continuation_timing(preparation: Mapping[str, Any]) -> ContinuationTiming |
         ]
         if len(videos) != 1:
             raise ContinuationTimingError(
-                "native-v2 continuation preparation requires one timeline video"
+                "continuation=true requires exactly one video timeline; remove extra video timelines."
             )
         source_range = videos[0].get("range")
         if not isinstance(source_range, list) or len(source_range) != 2:
             raise ContinuationTimingError(
-                "native-v2 continuation preparation requires a bounded timeline video range"
+                "continuation=true requires media[].range=[start, end] for its video timeline."
             )
         return plan_continuation(
             source_end=float(source_range[1]) - float(source_range[0]),
@@ -225,7 +251,8 @@ def _is_source_free_generation(preparation: Mapping[str, Any]) -> bool:
     return (
         request.get("version") == 2
         and isinstance(schedule, Mapping)
-        and schedule.get("branch") == "source_free"
+        and "media" in request
+        and not any(item.get("role") == "timeline" for item in request["media"])
     )
 
 
@@ -256,6 +283,32 @@ def _validate_video_size(preparation: Mapping[str, Any], video: Mapping[str, Any
         )
 
 
+def _has_insert_video(preparation: Mapping[str, Any]) -> bool:
+    job = preparation.get("job")
+    if not isinstance(job, Mapping):
+        return False
+    pictures = [row for row in job.get("placed", ()) if row.get("stream") == "video"]
+    return (len(pictures) == 1 and pictures[0].get("modality") == "video"
+            and 0 < pictures[0]["interval"][0] < pictures[0]["interval"][1] < job["canvas"]["frames"]
+            and not any(grant.get("action") == "generate" and grant.get("strength", 1) > 0
+                        for grant in job.get("grants", ())))
+
+
+def _validate_insert_generated_coverage(preparation, generated_video, generated_audio):
+    """Require both generated sides before exact occurrence restoration."""
+    from .generation import generation_timing
+
+    timing = generation_timing(Fraction(preparation["job"]["canvas"]["frames"], 24))
+    video = _video_coverage(generated_video)
+    _validate_video_size(preparation, video, role="generated")
+    if video["fps"] != 24 or video["frames"] != timing["raw_frames"]:
+        raise CompositionError("H3 insert frame coverage does not match the compiled timeline")
+    pcm, channels = _decode_exact_pcm(generated_audio or generated_video, generated=True)
+    if len(pcm) < timing["requested_frames"] * 2000 * channels * 2:
+        raise CompositionError("insert generated audio is short; no PCM padding is allowed")
+    return {"video": video, "audio": _audio_coverage(generated_audio or generated_video), "timing": timing}
+
+
 def _validate_generated_coverage(
     *,
     preparation: Mapping[str, Any],
@@ -264,6 +317,8 @@ def _validate_generated_coverage(
 ) -> dict[str, Any]:
     """Reject a no-op/short H3 result before attempting final composition."""
 
+    if _has_insert_video(preparation):
+        return _validate_insert_generated_coverage(preparation, generated_video, generated_audio)
     if _is_source_free_generation(preparation):
         from .generation import generation_timing
         plan = generation_timing(_generation_duration(preparation))
@@ -278,7 +333,7 @@ def _validate_generated_coverage(
     timing = _continuation_timing(preparation)
     if timing is None:
         schedule = preparation.get("mask_schedule")
-        if isinstance(schedule, Mapping) and schedule.get("branch") == "source_backed_v2v":
+        if isinstance(schedule, Mapping) and _has_editable_timeline(preparation):
             video = _video_coverage(generated_video)
             _validate_video_size(preparation, video, role="generated")
             return {"video": video}
@@ -293,16 +348,20 @@ def _validate_generated_coverage(
             "H3 continuation produced no net new frames "
             f"({video['frames']} observed, {timing.source_frames} source)"
         )
-    if video["frames"] != timing.expected_graph_output_frames:
+    # Native assembly returns exactly the requested timeline. Retain the
+    # bounded captured-capacity stand-in until captured workflows retire in
+    # CC-7d; both contracts trim to the same requested delivery.
+    if video["frames"] not in {timing.requested_output_frames, timing.expected_graph_output_frames}:
         raise CompositionError(
             "H3 continuation frame coverage does not match the compiled raw/context plan: "
             f"observed {video['frames']}, expected {timing.expected_graph_output_frames}"
         )
     tolerance = 1.0 / timing.fps
-    if abs(audio["duration"] - timing.expected_graph_output_duration) > tolerance:
+    expected_audio_duration = video["frames"] / timing.fps
+    if abs(audio["duration"] - expected_audio_duration) > tolerance:
         raise CompositionError(
             "H3 continuation audio does not cover the compiled raw/context timeline: "
-            f"observed {audio['duration']:.6f}s, expected {timing.expected_graph_output_duration:.6f}s"
+            f"observed {audio['duration']:.6f}s, expected {expected_audio_duration:.6f}s"
         )
     return {"video": video, "audio": audio, "timing": timing.to_dict()}
 
@@ -335,20 +394,20 @@ def _validate_candidate_coverage(
         if not isinstance(schedule, Mapping):
             raise CompositionError("preparation is missing mask_schedule")
         requested_duration = float(schedule["duration"])
-        if schedule.get("branch") == "source_backed_v2v":
+        if _has_editable_timeline(preparation):
             native_fps = 24.0
             if abs(video["fps"] - native_fps) > 1e-6:
                 raise CompositionError(
-                    f"source-backed native-v2 candidate must be {native_fps:g} fps"
+                    f"video timeline candidate must be {native_fps:g} fps; provide a 24 fps candidate."
                 )
             requested_frames = round(requested_duration * native_fps)
             if abs(requested_frames / native_fps - requested_duration) > 1e-6:
                 raise CompositionError(
-                    "source-backed native-v2 duration is not representable on the 24 fps frame grid"
+                    "video timeline duration is not representable on the 24 fps frame grid; use a whole-frame duration."
                 )
             if video["frames"] != requested_frames:
                 raise CompositionError(
-                    "source-backed native-v2 candidate does not match requested frame coverage: "
+                    "video timeline candidate does not match requested frame coverage: "
                     f"observed {video['frames']}, expected {requested_frames}"
                 )
             requested_duration = requested_frames / native_fps
@@ -568,7 +627,11 @@ def _spatial_video_masks(
     preparation: Mapping[str, Any], source: Path | None = None
 ) -> list[dict[str, Any]]:
     """Resolve generated-region masks needed to preserve unedited pixels."""
-
+    from .prepare import validate_prepared_permissions
+    try:
+        validate_prepared_permissions(preparation)
+    except ValueError as exc:
+        raise CompositionError(str(exc)) from exc
     schedule = preparation.get("mask_schedule")
     video = schedule.get("video") if isinstance(schedule, Mapping) else None
     changes = video.get("changes") if isinstance(video, Mapping) else None
@@ -1052,6 +1115,12 @@ def _compose_media(
         video_format = "gbrp"
     else:
         video_format = None
+
+    def video_trim(first: float, last: float) -> str:
+        if video_fps is not None:
+            return f"trim=start_frame={round(first * video_fps)}:end_frame={round(last * video_fps)}"
+        return f"trim=start={first}:end={last}"
+
     for stream_type, segments, label in (("video", video_segments, "v"), ("audio", audio_segments, "a")):
         if stream_type == "audio" and exact_audio_path is not None:
             filters.append(f"[{exact_audio_index}:a:0]asetpts=PTS-STARTPTS[aout]")
@@ -1106,10 +1175,10 @@ def _compose_media(
                         current_label = merged_label
                     mask_filters.append(f"[{current_label}]null[{mask_label}]")
                     filters.extend([
-                        f"[0:v:0]trim=start={source_offset + start}:end={source_offset + end},"
+                        f"[0:v:0]{video_trim(source_offset + start, source_offset + end)},"
                         f"scale={output_width}:{output_height}:flags=lanczos,setsar=1,fps={mask_fps},"
                         f"format=gbrp,setpts=PTS-STARTPTS[{base}]",
-                        f"[1:v:0]trim=start={start}:end={end},"
+                        f"[1:v:0]{video_trim(start, end)},"
                         f"scale={output_width}:{output_height}:flags=lanczos,setsar=1,fps={mask_fps},"
                         f"format=gbrp,setpts=PTS-STARTPTS[{overlay}]",
                         *mask_filters,
@@ -1118,7 +1187,7 @@ def _compose_media(
                     ])
                 else:
                     filters.append(
-                        f"[{input_index}:v:0]trim=start={trim_start}:end={trim_end},"
+                        f"[{input_index}:v:0]{video_trim(trim_start, trim_end)},"
                         f"scale={output_width}:{output_height}:flags=lanczos,setsar=1,"
                         f"{f'format={video_format},' if video_format else ''}setpts=PTS-STARTPTS[{piece}]"
                     )
@@ -1219,17 +1288,21 @@ def _normalize_full_replacement(
     if requested_frames <= 0 or abs(requested_frames / float(rate) - duration) > 1 / float(rate):
         raise CompositionError("requested full-replacement duration is not representable at the generated frame rate")
 
-    if generated_audio is None:
-        if len(_streams(video_probe, "audio")) != 1:
-            raise CompositionError("full-replacement candidate has no generated audio stream")
-        inputs = ["-i", str(generated_video)]
-        audio_map = "0:a:0"
-    else:
-        audio_probe = _probe(generated_audio)
-        if audio_probe is None or len(_streams(audio_probe, "audio")) != 1:
-            raise CompositionError("full-replacement generated audio is not decodable")
-        inputs = ["-i", str(generated_video), "-i", str(generated_audio)]
-        audio_map = "1:a:0"
+    pcm, channels = _decode_exact_pcm(generated_audio or generated_video, generated=True)
+    total = round(duration * 48000)
+    mux_floor = (_muxed_audio_tail_floor(generated_audio or generated_video, total)
+                 if len(pcm) < total * channels * 2 else None)
+    available = len(pcm) // (channels * 2)
+    pcm = _splice_exact_pcm(b"", channels=channels, total_samples=total,
+                            generated=pcm, generated_spans=[(0, total)], generated_mux_floor=mux_floor)
+    audio = destination.with_suffix(".delivery.wav")
+    with wave.open(str(audio), "wb") as output:
+        output.setnchannels(channels)
+        output.setsampwidth(2)
+        output.setframerate(48000)
+        output.writeframes(pcm)
+    inputs = ["-i", str(generated_video), "-i", str(audio)]
+    audio_map = "1:a:0"
 
     fps = f"{rate.numerator}/{rate.denominator}"
     duration_text = f"{duration:.12g}"
@@ -1239,32 +1312,36 @@ def _normalize_full_replacement(
         "-vf", f"trim=end_frame={requested_frames},setpts=N/({fps}*TB)",
         "-af", f"atrim=end={duration_text},asetpts=PTS-STARTPTS",
         "-r", fps, "-fps_mode", "cfr", "-map_metadata", "-1",
-        "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", str(destination),
+        "-c:v", "ffv1", "-level", "3", "-pix_fmt", "gbrp",
+        "-c:a", "pcm_s16le", str(destination),
     ]
     try:
         subprocess.run(command, check=True, capture_output=True, text=True)
     except (OSError, subprocess.SubprocessError) as exc:
         detail = getattr(exc, "stderr", "") or str(exc)
         raise CompositionError(f"full-replacement AV normalization failed: {detail[-500:]}") from exc
-    return {
+    result: dict[str, Any] = {
         "method": "h3-full-replacement-trim-v1",
         "requested_duration": duration,
         "fps": float(rate),
         "requested_frames": requested_frames,
     }
+    if mux_floor is not None and mux_floor <= available < total:
+        result["generated_mux_tail_silence"] = [available, total]
+    return result
 
 
 
 def _decode_exact_pcm(path: Path, *, expected_channels: int | None = None, generated: bool = False,
-                      model_context: bool = False) -> tuple[bytes, int]:
-    """Decode the named baseline as 48 kHz interleaved signed 16-bit PCM.
+                      model_context: bool = False, sample_rate: int = 48000) -> tuple[bytes, int]:
+    """Decode interleaved signed 16-bit PCM at the required rate (48 kHz by default).
 
-    Kept and supplied inputs must already have a 48 kHz mono or stereo layout;
+    Kept and supplied inputs must already have the required mono or stereo rate/layout;
     the generated input alone may be conformed to the baseline sample rate.
     Stereo generated audio is mixed to mono as (left + right) / 2 when the
     prepared source is mono. Optional model context may also duplicate mono
     to stereo; no kept or supplied delivery channel is transformed.
+    An untouched whole video soundtrack may explicitly retain its native rate.
     """
     probe = _probe(path)
     streams = _streams(probe, "audio") if probe else []
@@ -1282,12 +1359,12 @@ def _decode_exact_pcm(path: Path, *, expected_channels: int | None = None, gener
     if (allowed_layout is None or layout not in (None, "unknown", allowed_layout)
             or (expected_channels is not None and channels != expected_channels and not (downmix or duplicate_context))):
         raise CompositionError(f"{path.name}: audio layout must match the source mono or stereo layout")
-    if rate != 48000 and not (generated or model_context):
-        raise CompositionError(f"{path.name}: kept and supplied audio must be 48000 Hz; prepare a 48000 Hz source")
+    if rate != sample_rate and not (generated or model_context):
+        raise CompositionError(f"{path.name}: kept and supplied audio must be {sample_rate} Hz; prepare a {sample_rate} Hz source")
     channel_filter = ("pan=mono|c0=0.5*c0+0.5*c1" if downmix else
                       "pan=stereo|c0=c0|c1=c0" if duplicate_context else None)
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(path),
-               "-map", "0:a:0", "-vn", *( ["-ar", "48000"] if generated or model_context else [] ),
+               "-map", "0:a:0", "-vn", *( ["-ar", str(sample_rate)] if generated or model_context else [] ),
                *( ["-af", channel_filter] if channel_filter else [] ),
                "-c:a", "pcm_s16le", "-f", "s16le", "-"]
     try:
@@ -1303,15 +1380,63 @@ def _decode_exact_pcm(path: Path, *, expected_channels: int | None = None, gener
     return pcm, channels
 
 
+# Samples per coded frame for packetized generated audio. The H3 workflow's
+# VHS_VideoCombine encodes AAC-LC (1024 samples per frame).
+_MUXED_AUDIO_FRAME_SAMPLES = {("aac", "LC"): 1024}
+
+
+def _muxed_audio_tail_floor(path: Path, needed: int) -> int | None:
+    """Return the 48 kHz sample a picture-bounded generated audio mux must reach.
+
+    The H3 workflow decodes model audio past the last picture (32 kHz, 40 Hz
+    latent ticks) and VHS_VideoCombine muxes it as AAC with ``apad`` and
+    ``-shortest``. ffmpeg then keeps only the whole AAC frames that end at or
+    before the last picture, so the decoded file can stop up to one codec frame
+    (< 1536 samples at 48 kHz) before the video end, e.g. 247296 of 248000
+    samples for 124 frames. Those samples were never deliverable from this
+    file. Returns the exact cut, or ``None`` when ``path`` is not such a mux,
+    ``needed`` extends past its pictures, or the shortfall from ``needed`` to
+    the cut would be 1536 or more samples at 48 kHz (possible at low sample
+    rates, where one codec frame spans more than 1536 samples at 48 kHz), so
+    only a shortfall under one 48 kHz codec frame is ever accepted; a tail
+    short of the cut is a real truncation and stays refused.
+    """
+    probe = _probe(path)
+    audio, video = _streams(probe, "audio"), _streams(probe, "video")
+    if len(audio) != 1 or len(video) != 1:
+        return None
+    frame = _MUXED_AUDIO_FRAME_SAMPLES.get((audio[0].get("codec_name"), audio[0].get("profile")))
+    try:
+        rate = int(audio[0]["sample_rate"])
+        fps = Fraction(str(video[0].get("avg_frame_rate") or video[0].get("r_frame_rate")))
+        frames = int(video[0].get("nb_read_frames") or video[0]["nb_frames"])
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
+    if frame is None or rate <= 0 or fps <= 0 or frames <= 0:
+        return None
+    picture_end = Fraction(frames) / fps
+    if needed > picture_end * 48000:
+        return None
+    whole_frames = math.floor(picture_end * rate / frame)
+    cut = math.floor(Fraction(whole_frames * frame * 48000, rate))
+    if needed - cut >= 1536:
+        return None
+    return cut
+
+
 def _splice_exact_pcm(source: bytes, *, channels: int, total_samples: int,
                       source_start: int = 0, generated: bytes | None = None,
                       generated_spans: list[tuple[int, int]] | None = None,
                       fixed_spans: list[tuple[int, int, bytes, int]] | None = None,
-                      unfilled_generated_spans: list[tuple[int, int]] | None = None) -> bytes:
+                      unfilled_generated_spans: list[tuple[int, int]] | None = None,
+                      generated_mux_floor: int | None = None) -> bytes:
     """Resolve each sample owner, then copy only the owner's available PCM.
 
     Unfilled generated spans reserve ownership during pre-splice and retain
     compatible source context when available. Fixed audio wins over both.
+    ``generated_mux_floor`` is the sample the generated container's own
+    picture-bounded audio mux is guaranteed to reach (see
+    ``_muxed_audio_tail_floor``); a shorter generated tail is refused.
     """
     generated_spans = generated_spans or []
     fixed_spans = fixed_spans or []
@@ -1355,7 +1480,11 @@ def _splice_exact_pcm(source: bytes, *, channels: int, total_samples: int,
         if available < needed:
             # A 40 Hz H3 tick can be at most 600 samples short of the video end.
             nearest_tick = round(total_samples / 1200) * 1200
-            if available != nearest_tick or needed - available > 600:
+            tick_rounded = available == nearest_tick and needed - available <= 600
+            # The generated MP4 keeps only whole AAC frames that end by its
+            # last picture; the model's audio beyond that cut is not in the file.
+            mux_cut = generated_mux_floor is not None and generated_mux_floor <= available
+            if not (tick_rounded or mux_cut):
                 raise CompositionError("generated audio does not cover its requested sample spans")
             generated += bytes((needed - available) * stride)
     result = bytearray(total_samples * stride)
@@ -1395,10 +1524,6 @@ def _exact_audio_for_request(preparation: Mapping[str, Any], *, source: Path, ge
     edits = [edit for item in media if item.get("role") == "timeline" for edit in item.get("edit", [])
              if edit.get("stream") == "audio" and edit.get("action") == "generate" and edit.get("strength", 1) > 0]
     mask_schedule = preparation.get("mask_schedule", {})
-    # Continuations already have an established suffix composition path; their
-    # source is intentionally shorter than the output timeline.
-    if mask_schedule.get("branch") == "extension_context":
-        return None
     schedule = mask_schedule.get("audio", {})
     scheduled_generated = schedule.get("generated_intervals") if isinstance(schedule, Mapping) else None
     if not edits and not scheduled_generated:
@@ -1521,10 +1646,30 @@ def _exact_audio_for_request(preparation: Mapping[str, Any], *, source: Path, ge
         source_start = 0
     else:
         source_start = round(source_offset * 48000)
+    mux_floor = None
+    unavailable_tail = None
+    if generated_spans and candidate_pcm is not None:
+        needed = max(last for _, last in generated_spans)
+        available = len(candidate_pcm) // (channels * 2)
+        if available < needed:
+            # The workflow's -shortest AAC mux keeps only whole codec frames that
+            # end by the last picture, so the file can stop up to one AAC frame
+            # (< 1536 samples at 48 kHz) before the timeline end even though the
+            # model decoded every sample (MiniMaxH3AssembleExtension delivers the
+            # exact timeline). That cut is the most the file can carry; audio
+            # short of it was really truncated.
+            mux_floor = _muxed_audio_tail_floor(generated, needed)
+            if _has_continuation_video(preparation) and (mux_floor is None or available < mux_floor):
+                # A continuation's tail has no other owner, so only the mux's own
+                # sub-frame cut may be filled; anything shorter stays refused.
+                raise CompositionError("prefix continuation generated audio is short; no PCM padding is allowed")
+            if mux_floor is not None and mux_floor <= available:
+                unavailable_tail = (available, needed)
     pcm = _splice_exact_pcm(source_pcm, channels=channels, total_samples=total,
                             source_start=source_start, generated=candidate_pcm,
                             generated_spans=generated_spans, fixed_spans=decoded_fixed,
-                            unfilled_generated_spans=owned_generated_spans if pre_splice_only else [])
+                            unfilled_generated_spans=owned_generated_spans if pre_splice_only else [],
+                            generated_mux_floor=mux_floor)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(destination), "wb") as wav:
         wav.setnchannels(channels)
@@ -1537,7 +1682,12 @@ def _exact_audio_for_request(preparation: Mapping[str, Any], *, source: Path, ge
     for first, last in zip(boundaries, boundaries[1:]):
         owner = "fixed" if any(a <= first and last <= b for a, b, _, _ in decoded_fixed) else (
             "generated" if any(a <= first and last <= b for a, b in owned_generated_spans) else "source")
-        spans.append({"samples": [first, last], "source": owner})
+        span: dict[str, Any] = {"samples": [first, last], "source": owner}
+        if unavailable_tail is not None and owner == "generated" and last > unavailable_tail[0]:
+            # Record, never hide, the generated samples the AAC mux dropped and
+            # silence now stands in for. Every delivered sample keeps its index.
+            span["generated_mux_tail_silence"] = [max(first, unavailable_tail[0]), min(last, unavailable_tail[1])]
+        spans.append(span)
     return destination, pcm, channels, spans
 
 
@@ -1689,6 +1839,351 @@ def _auto_sample_evidence(
     return result
 
 
+def _occurrence_source(preparation: Mapping[str, Any], row: Mapping[str, Any]) -> tuple[Path, int]:
+    """Resolve one sealed prepared occurrence, never an asset-level trim."""
+    bindings = {item["occurrence"]: item for item in preparation["occurrence_bindings"]}
+    binding = bindings[row["occurrence"]]
+    assets = {item["asset"]: item for item in preparation.get("assets", [])}
+    asset = assets.get(binding.get("prepared_asset", binding["asset"]))
+    if not asset or asset.get("status") != "resolved" or not asset.get("path"):
+        raise CompositionError(f"{row['id']}: exact occurrence is unresolved")
+    path = Path(asset["path"])
+    digest = binding.get("prepared_sha256")
+    if not digest or not path.is_file() or _sha256(path) != digest:
+        raise CompositionError(f"{row['id']}: prepared occurrence digest mismatch")
+    return path, binding.get("prepared_offsets", {}).get(row["stream"], row["source_offset"])
+
+
+def _decoded_rgb(path: Path, *, first: int, count: int, width: int, height: int,
+                 still: bool = False):
+    """Stream canonical RGB on integer prepared-local frame boundaries."""
+    if still:
+        from PIL import Image
+        with Image.open(path) as image:
+            if image.size != (width, height):
+                raise CompositionError("prepared still dimensions do not match the canvas")
+            frame = image.convert("RGB").tobytes()
+        for _ in range(count):
+            yield frame
+        return
+    video_filter = (f"trim=start_frame={first}:end_frame={first + count},"
+                    + _CANONICAL_RGB_FILTER.format(size=f"{width}:{height}"))
+    process = subprocess.Popen(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-vf", video_filter,
+         "-an", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        assert process.stdout is not None
+        for _ in range(count):
+            frame = process.stdout.read(width * height * 3)
+            if len(frame) != width * height * 3:
+                raise CompositionError(f"{path.name}: prepared RGB does not cover its owned frames")
+            yield frame
+        if process.stdout.read(1):
+            raise CompositionError("canonical RGB decoder returned extra frames")
+        if process.wait(timeout=30) != 0:
+            raise CompositionError(f"{path.name}: canonical RGB decode failed")
+    finally:
+        if process.stdout is not None:
+            process.stdout.close()
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        if process.stderr is not None:
+            process.stderr.close()
+
+
+def _occurrence_audio_baseline(preparation: Mapping[str, Any], source: Path,
+                               destination: Path) -> tuple[Path, bool]:
+    """Build the authoritative RGB/PCM timeline from each occurrence's bytes.
+
+    The historical name is retained for callers. Both streams use their own
+    integer prepared offsets; generated gaps are left empty for paste-over.
+    """
+    job = preparation.get("job")
+    if not isinstance(job, Mapping):
+        return source, False
+    from .prepare import _remaining_ownership
+    owners = _remaining_ownership(job["placed"], job["grants"])
+    timeline = [item for item in preparation["request"].get("media", [])
+                if item.get("role") == "timeline"]
+    # The ordinary one-clip baseline already has the correct coordinate system.
+    if (len(timeline) == 1 and timeline[0].get("modality") == "video"
+            and timeline[0].get("resolved_at", {}).get("value") == 0):
+        row = next(row for row in job["placed"] if row["occurrence"] == timeline[0]["occurrence_id"])
+        prepared_source, _ = _occurrence_source(preparation, row)
+        needs_trim = _probe(prepared_source) is not None and (
+            _source_offset(preparation) != 0
+            or _video_coverage(prepared_source)["frames"] != job["canvas"]["frames"]
+        )
+        return prepared_source, needs_trim
+    if not owners:
+        return source, False
+    width, height = _video_dimensions(_probe(source), role="source")
+    source_frame = round(_source_offset(preparation) * 24)
+    frames = max(_video_coverage(source)["frames"], source_frame + job["canvas"]["frames"])
+    destination.mkdir(parents=True, exist_ok=True)
+    raw = destination / "occurrence-source.rgb"
+    audio = destination / "occurrence-source-audio.wav"
+    stride = width * height * 3
+    with raw.open("w+b") as output:
+        output.truncate(frames * stride)
+        for row, span in owners:
+            if row["stream"] != "video":
+                continue
+            path, offset = _occurrence_source(preparation, row)
+            first = offset + span[0] - row["interval"][0]
+            output.seek((source_frame + span[0]) * stride)
+            for frame in _decoded_rgb(path, first=first, count=span[1] - span[0],
+                                      width=width, height=height, still=row["modality"] == "image"):
+                output.write(frame)
+    decoded = {}
+    channels = None
+    pieces = []
+    for row, span in owners:
+        if row["stream"] != "audio":
+            continue
+        path, offset = _occurrence_source(preparation, row)
+        if path not in decoded:
+            pcm, channels = _decode_exact_pcm(path, expected_channels=channels)
+            decoded[path] = pcm
+        pcm = decoded[path]
+        first = offset + span[0] - row["interval"][0]
+        count = span[1] - span[0]
+        if first < 0 or len(pcm) < (first + count) * channels * 2:
+            raise CompositionError(f"{row['id']}: prepared audio does not cover its owned samples")
+        pieces.append((source_frame * 2000 + span[0], pcm[first * channels * 2:(first + count) * channels * 2]))
+    channels = channels or 2
+    baseline_pcm = bytearray(frames * 2000 * channels * 2)
+    for first, pcm in pieces:
+        baseline_pcm[first * channels * 2:first * channels * 2 + len(pcm)] = pcm
+    with wave.open(str(audio), "wb") as output:
+        output.setnchannels(channels)
+        output.setsampwidth(2)
+        output.setframerate(48000)
+        output.writeframes(baseline_pcm)
+    baseline = destination / "occurrence-source-baseline.mkv"
+    try:
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pixel_format", "rgb24",
+                        "-video_size", f"{width}x{height}", "-framerate", "24", "-i", str(raw),
+                        "-i", str(audio), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "ffv1",
+                        "-level", "3", "-pix_fmt", "gbrp", "-c:a", "pcm_s16le", str(baseline)],
+                       check=True, capture_output=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CompositionError("could not bind occurrence-owned RGB/PCM for composition") from exc
+    finally:
+        raw.unlink(missing_ok=True)
+    actual, _ = _decode_exact_pcm(baseline, expected_channels=channels)
+    if actual != baseline_pcm:
+        raise CompositionError("occurrence baseline did not preserve its prepared PCM")
+    return baseline, source_frame != 0 or frames != job["canvas"]["frames"]
+
+
+def _exact_delivery_owners(preparation: Mapping[str, Any]):
+    """Include supplied PCM references as exact delivery owners."""
+    from .prepare import _remaining_ownership
+    job = preparation["job"]
+    owners = _remaining_ownership(job["placed"], job["grants"])
+    references = {row["occurrence"]: row for row in job["conditioning"]
+                  if row.get("use") == "replacement" and row.get("modality") == "audio"}
+    for grant in job["grants"]:
+        if grant["stream"] != "audio" or grant["action"] != "generate" or grant["strength"] == 0:
+            continue
+        fixed = [references[row["occurrence"]] for row in grant["references"] if row["occurrence"] in references]
+        if fixed:
+            if len(fixed) != 1 or len(grant["references"]) != 1:
+                raise CompositionError(f"{grant['id']}: supplied PCM requires one exact reference")
+            reference = fixed[0]
+            row = {"id": grant["id"], "occurrence": reference["occurrence"], "stream": "audio",
+                   "modality": "audio", "interval": grant["interval"], "source_offset": 0}
+            owners.append((row, list(grant["interval"])))
+    return owners
+
+
+def _exact_delivery_audio_clock(preparation: Mapping[str, Any], owners=None, *,
+                                defer_unmeasured: bool = False) -> tuple[int, int]:
+    """Resolve the delivery clock without rounding native source endpoints."""
+    job = preparation["job"]
+    total = job["canvas"]["frames"] * 2000
+    owners = _exact_delivery_owners(preparation) if owners is None else owners
+    audio_owners = [(row, span) for row, span in owners if row["stream"] == "audio"]
+    audio_rate = 48000
+    if (len(audio_owners) == 1 and audio_owners[0][0]["modality"] == "video"
+            and audio_owners[0][1] == [0, total]
+            and not any(grant["stream"] == "audio" and grant["action"] == "generate"
+                        and grant["strength"] > 0 for grant in job["grants"])):
+        row, span = audio_owners[0]
+        if defer_unmeasured:
+            binding = next(item for item in preparation["occurrence_bindings"]
+                           if item["occurrence"] == row["occurrence"])
+            asset = next((item for item in preparation["assets"]
+                          if item["asset"] == binding.get("prepared_asset", binding["asset"])), {})
+            if not asset.get("path") or not Path(asset["path"]).is_file():
+                return 48000, total
+            if not binding.get("prepared_sha256") and _probe(Path(asset["path"])) is None:
+                # Metadata-only provisional inputs cannot establish a native
+                # clock yet. Known or measurable sources still authenticate.
+                return 48000, total
+        audio_source, offset = _occurrence_source(preparation, row)
+        streams = _streams(_probe(audio_source), "audio")
+        if len(streams) == 1:
+            try:
+                audio_rate = int(streams[0]["sample_rate"])
+                if audio_rate <= 0:
+                    raise ValueError
+            except (KeyError, TypeError, ValueError):
+                if defer_unmeasured:
+                    return 48000, total
+                raise CompositionError("untouched source audio has no measurable native rate") from None
+        native_total = Fraction(total * audio_rate, 48000)
+        if native_total.denominator != 1:
+            raise CompositionError(f"{row['id']}: untouched native-rate audio has non-integral sample endpoints (destination end)")
+        first = offset + span[0] - row["interval"][0]
+        for name, point in (("source start", first), ("source end", first + span[1] - span[0]),
+                            ("destination start", span[0]), ("destination end", span[1])):
+            if Fraction(point * audio_rate, 48000).denominator != 1:
+                raise CompositionError(f"{row['id']}: untouched native-rate audio has non-integral sample endpoints ({name})")
+    return audio_rate, int(Fraction(total * audio_rate, 48000))
+
+
+def _verify_occurrence_delivery(preparation: Mapping[str, Any], candidate: Path,
+                                masks: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
+    """Compare the final file to each named prepared RGB/PCM owner.
+
+    Counts and bytes are exact; channel comparisons never downmix. Regional
+    permission is binary and changes which pixels are compared, not tolerance.
+    This oracle is shared with the publication verifier.
+    Without owners, only decoded delivery claims are checked, not content identity.
+    """
+    job = preparation.get("job")
+    if not isinstance(job, Mapping):
+        return {}
+    from PIL import Image, ImageChops
+    owners = _exact_delivery_owners(preparation)
+    width, height = _video_dimensions(_probe(candidate), role="candidate")
+    expected_frames = job["canvas"]["frames"]
+    coverage = _video_coverage(candidate)
+    if coverage["frames"] != expected_frames or coverage["fps"] != 24:
+        raise CompositionError("published RGB count differs from the resolved canvas")
+    audio_rate, native_total = _exact_delivery_audio_clock(preparation, owners)
+    actual_pcm, channels = _decode_exact_pcm(candidate, sample_rate=audio_rate)
+    if len(actual_pcm) != native_total * channels * 2:
+        raise CompositionError("published PCM count differs from the resolved canvas")
+    decoded_rgb_bytes = None
+    if not owners:
+        # Generated pixels have no source-content oracle. Decode only to
+        # establish the published RGB representation and frame-byte count.
+        decoded_rgb_bytes = sum(len(frame) for frame in _decoded_rgb(
+            candidate, first=0, count=expected_frames, width=width, height=height))
+    decoded_audio = {}
+    results = []
+    for row, span in owners:
+        path, offset = _occurrence_source(preparation, row)
+        first = offset + span[0] - row["interval"][0]
+        count = span[1] - span[0]
+        evidence = {"occurrence": row["occurrence"], "stream": row["stream"],
+                    "destination": list(span), "prepared_offset": first, "count": count}
+        if row["stream"] == "audio":
+            native_points = [Fraction(value * audio_rate, 48000)
+                             for value in (first, span[0], span[1])]
+            if any(value.denominator != 1 for value in native_points):
+                raise CompositionError("untouched native-rate audio has non-integral sample endpoints")
+            first, destination_first, destination_last = map(int, native_points)
+            count = destination_last - destination_first
+            if audio_rate != 48000:
+                evidence.update(job_destination_samples=list(span), destination=[destination_first, destination_last],
+                                prepared_offset=first, count=count)
+            if path not in decoded_audio:
+                decoded_audio[path], _ = _decode_exact_pcm(path, expected_channels=channels, sample_rate=audio_rate)
+            expected = decoded_audio[path][first * channels * 2:(first + count) * channels * 2]
+            actual = actual_pcm[destination_first * channels * 2:destination_last * channels * 2]
+            if len(expected) != count * channels * 2 or actual != expected:
+                raise CompositionError(f"{row['id']}: published PCM differs from its prepared occurrence")
+            evidence["channel_sha256"] = [
+                hashlib.sha256(memoryview(expected).cast("h")[channel::channels].tobytes()).hexdigest()
+                for channel in range(channels)]
+        else:
+            expected = _decoded_rgb(path, first=first, count=count, width=width, height=height,
+                                    still=row["modality"] == "image")
+            actual = _decoded_rgb(candidate, first=span[0], count=count, width=width, height=height)
+            static = {}
+            moving = {}
+            pixel_count = 0
+            digest = hashlib.sha256()
+            try:
+                for local, (left, right) in enumerate(zip(expected, actual, strict=True)):
+                    frame_index = span[0] + local
+                    permission = Image.new("L", (width, height), 0)
+                    for mask_index, mask in enumerate(masks):
+                        if not round(mask["during"][0] * 24) <= frame_index < round(mask["during"][1] * 24):
+                            continue
+                        key = mask_index
+                        if mask.get("kind") == "video":
+                            if key not in moving:
+                                moving[key] = iter_mask_frames(Path(mask["path"]), start_frame=frame_index,
+                                                               count=min(span[1], round(mask["during"][1] * 24)) - frame_index,
+                                                               width=width, height=height)
+                            channel = Image.frombytes("RGB", (width, height), next(moving[key])).getchannel("R")
+                        else:
+                            if key not in static:
+                                with Image.open(mask["path"]) as opened:
+                                    channel = opened.convert("RGB").getchannel("R")
+                                    static[key] = channel if mask.get("prepared") else channel.resize((width, height), Image.Resampling.NEAREST)
+                            channel = static[key]
+                        # The prepared static raster is already binary. Moving
+                        # red-channel permissions use the same nonzero rule.
+                        permission = ImageChops.lighter(permission, channel.point(lambda value: 255 if value else 0))
+                    protected = ImageChops.invert(permission)
+                    difference = ImageChops.difference(Image.frombytes("RGB", (width, height), left),
+                                                      Image.frombytes("RGB", (width, height), right))
+                    if Image.composite(difference, Image.new("RGB", (width, height)), protected).getbbox():
+                        raise CompositionError(f"{row['id']}: published RGB differs from its prepared occurrence at frame {frame_index}")
+                    pixel_count += protected.histogram()[255]
+                    digest.update(Image.composite(Image.frombytes("RGB", (width, height), left),
+                                                  Image.new("RGB", (width, height)), protected).tobytes())
+            finally:
+                expected.close()
+                actual.close()
+                for iterator in moving.values():
+                    iterator.close()
+            evidence.update(protected_pixels=pixel_count, protected_rgb_sha256=digest.hexdigest())
+        results.append(evidence)
+    return {"video": {"fps": 24, "frames": expected_frames,
+                      "conversion": _CANONICAL_RGB_FILTER.format(size=f"{width}:{height}"),
+                      **({"decoded_rgb_bytes": decoded_rgb_bytes} if not owners else {})},
+            "audio": {"rate": audio_rate, "channels": channels, "layout": "mono" if channels == 1 else "stereo",
+                      **({"job_sample_rate": 48000, "policy": "untouched-source-native-rate"}
+                         if audio_rate != 48000 else {}),
+                      "representation": "interleaved signed 16-bit little endian", "samples": len(actual_pcm) // (channels * 2)},
+            "occurrences": results, "owner_bytes_compared": bool(owners),
+            "status": "byte_identical" if owners else "decoded_delivery_claims_match"}
+
+
+def _validate_bridge_generated_coverage(preparation: Mapping[str, Any], video: Path, audio: Path | None) -> None:
+    """A raw bridge is assembled with both complete owners before delivery."""
+    from .generation import _bridge_context_plan, _is_bridge_job
+    job = preparation.get("job")
+    if not isinstance(job, Mapping) or not _is_bridge_job(job):
+        return
+    try:
+        context = _bridge_context_plan(job["canvas"], job["placed"], job["grants"])
+    except ValueError as exc:
+        raise CompositionError(str(exc)) from exc
+    coverage = _video_coverage(video)
+    _validate_video_size(preparation, coverage, role="bridge generated")
+    if coverage["fps"] != 24 or coverage["frames"] != context.delivered_frames:
+        raise CompositionError(f"bridge assembled AV must cover {context.delivered_frames} frames at 24 fps; "
+                               f"raw {context.raw_frames}-frame context is not the complete owner timeline")
+    pcm, channels = _decode_exact_pcm(audio or video, generated=True)
+    needed = context.delivered_frames * 2000
+    if len(pcm) < needed * channels * 2:
+        # The workflow's -shortest AAC mux stops at the last whole codec frame
+        # before the final picture; that cut is the most the file can carry.
+        floor = _muxed_audio_tail_floor(audio or video, needed)
+        if floor is None or len(pcm) < floor * channels * 2:
+            raise CompositionError("bridge generated audio is short; no PCM padding is allowed")
+
+
 def compose_candidate(
     *,
     preparation: Mapping[str, Any],
@@ -1713,15 +2208,35 @@ def compose_candidate(
     schedule = preparation.get("mask_schedule")
     if not isinstance(schedule, Mapping):
         raise CompositionError("preparation is missing mask_schedule")
+    if "job" in preparation:
+        from .prepare import schedule_from_job
+        try:
+            schedule = schedule_from_job(preparation)
+        except ValueError as exc:
+            raise CompositionError(str(exc)) from exc
+        preparation = {**preparation, "mask_schedule": schedule}
     if source is not None and baseline is not None:
         raise CompositionError("source and baseline are mutually exclusive")
     if source is None:
         source = baseline
+    if source is None:
+        from .generation import _bridge_context_plan, _is_bridge_job
+        job = preparation.get("job", {})
+        if _is_bridge_job(job):
+            # A bridge has two authenticated owners, not one authored baseline.
+            # Seed the existing occurrence compositor from their sealed binding;
+            # it then resolves and verifies every owner's independent AV trim.
+            context = _bridge_context_plan(job["canvas"], job["placed"], job["grants"])
+            source, _ = _occurrence_source(preparation, context.sources[0])
     source_path: Path | None = None
     if source is not None:
         source_path = Path(source).expanduser().resolve()
         if not source_path.is_file():
             raise CompositionError(f"source does not exist: {source_path}")
+    trim_occurrence_baseline = False
+    if source_path is not None:
+        source_path, trim_occurrence_baseline = _occurrence_audio_baseline(
+            preparation, source_path, Path(out_dir).expanduser().resolve())
     spatial_video_masks = _spatial_video_masks(preparation, source_path)
     protected = (
         any(schedule[domain]["protected_intervals"] for domain in ("video", "audio"))
@@ -1738,6 +2253,7 @@ def compose_candidate(
     destination = Path(out_dir).expanduser().resolve()
     destination.mkdir(parents=True, exist_ok=True)
     with _generated_inputs(generated_path) as (generated_video, generated_audio, generated_manifest):
+        _validate_bridge_generated_coverage(preparation, generated_video, generated_audio)
         generated_coverage = _validate_generated_coverage(
             preparation=preparation,
             generated_video=generated_video,
@@ -1747,17 +2263,13 @@ def compose_candidate(
         candidate = destination / generated_video.name
         if _is_source_free_generation(preparation):
             plan = generated_coverage["timing"]
-            candidate = destination / "candidate.mp4"
-            command = ["ffmpeg", "-v", "error", "-y", "-i", str(generated_video),
-                       "-map", "0:v:0", "-map", "0:a:0",
-                       "-vf", f"trim=end_frame={plan['requested_frames']},setpts=N/(24*TB)",
-                       "-af", f"atrim=end={plan['duration']},asetpts=PTS-STARTPTS",
-                       "-r", "24", "-fps_mode", "cfr",
-                       "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
-                       "-c:a", "aac", str(candidate)]
-            subprocess.run(command, check=True, capture_output=True)
+            candidate = destination / "candidate.mkv"
+            normalized = _normalize_full_replacement(generated_video=generated_video, generated_audio=generated_audio,
+                                        destination=candidate, duration=plan["duration"])
             composition_method = {"method": "h3-generation-tail-trim-v1", **plan}
-        elif source_path is not None and protected and not any(
+            if "generated_mux_tail_silence" in normalized:
+                composition_method["generated_mux_tail_silence"] = normalized["generated_mux_tail_silence"]
+        elif source_path is not None and protected and not trim_occurrence_baseline and not any(
             schedule[domain]["generated_intervals"] for domain in ("video", "audio")
         ):
             # An admitted preserve-only request has no generated permissions.
@@ -1765,9 +2277,9 @@ def compose_candidate(
             candidate = destination / f"{source_path.stem}.preserved{source_path.suffix}"
             shutil.copy2(source_path, candidate)
             composition_method = {"method": "h3-source-preservation-v1"}
-        elif source_path is not None and (protected or exact_audio_requested) and any(
+        elif source_path is not None and (protected or exact_audio_requested) and (trim_occurrence_baseline or any(
             schedule[domain]["generated_intervals"] for domain in ("video", "audio")
-        ):
+        )):
             if _probe(source_path) is not None and _probe(generated_video) is not None:
                 candidate = destination / f"{generated_video.stem}.composed.mkv"
                 exact_audio = _exact_audio_for_request(
@@ -1784,11 +2296,10 @@ def compose_candidate(
                     generated_video=list(schedule["video"]["generated_intervals"]),
                     generated_audio=list(schedule["audio"]["generated_intervals"]),
                     source_offset=_source_offset(preparation),
-                    video_fps=24.0 if schedule.get("branch") == "source_backed_v2v" else None,
+                    video_fps=24.0 if preparation.get("job") or _has_editable_timeline(preparation) else None,
                     spatial_video_masks=spatial_video_masks,
                     exact_audio_path=exact_audio[0] if exact_audio is not None else None,
-                    preserve_rgb=any(item.get("role") == "timeline" and item.get("modality") == "image"
-                                     for item in request_value.get("media", [])),
+                    preserve_rgb=bool(preparation.get("job", {}).get("placed")),
                 )
                 if exact_audio is not None:
                     decoded, channels = _decode_exact_pcm(candidate, expected_channels=exact_audio[2])
@@ -1811,7 +2322,7 @@ def compose_candidate(
                 # but verification will not accept interval-only preservation.
                 shutil.copy2(generated_video, candidate)
         elif source_path is not None and not protected:
-            candidate = destination / f"{generated_video.stem}.full-replacement.mp4"
+            candidate = destination / f"{generated_video.stem}.full-replacement.mkv"
             composition_method = _normalize_full_replacement(
                 generated_video=generated_video,
                 generated_audio=generated_audio,
@@ -1837,6 +2348,8 @@ def compose_candidate(
             raise CompositionError("H3 continuation result is not decodable audiovisual media")
 
         evidence = dict(preservation_evidence or {})
+        if preparation.get("job") and _probe(candidate) is not None:
+            evidence["exact_delivery"] = _verify_occurrence_delivery(preparation, candidate, spatial_video_masks)
         if source_path is not None and protected and _probe(source_path) is not None and _probe(candidate) is not None:
             try:
                 auto = _auto_sample_evidence(

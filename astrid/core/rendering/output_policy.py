@@ -116,9 +116,25 @@ def validate_render_output_policy(
     """
 
     name = validate_output_basename(output_name)
-    lowered = name.lower()
     profile_data = _profile_mapping(profile)
     alpha = timeline_is_alpha_stamped(timeline)
+
+    # The selected container is authoritative when present.  Otherwise the
+    # public default is MP4, except for the canonical alpha timeline route.
+    expected = ".mp4"
+    if profile_data is not None:
+        container = profile_data.get("container")
+        if isinstance(container, str) and container:
+            expected = f".{container.lower()}"
+    elif alpha:
+        expected = ".mov"
+
+    # A basename without a suffix is a convenient stem.  Normalize it here,
+    # at the shared policy boundary, so admission and direct service calls
+    # publish the same truthful filename.
+    if not Path(name).suffix:
+        name = f"{name}{expected}"
+    lowered = name.lower()
 
     if lowered.endswith(".mov"):
         if not alpha:
@@ -163,11 +179,6 @@ def validate_render_output_policy(
                 )
         return name
 
-    expected = ".mp4"
-    if profile_data is not None:
-        container = profile_data.get("container")
-        if isinstance(container, str) and container:
-            expected = f".{container.lower()}"
     if not lowered.endswith(expected):
         raise RenderOutputPolicyError(
             f"output_name must end in {expected} for the selected render profile; got {name!r}",

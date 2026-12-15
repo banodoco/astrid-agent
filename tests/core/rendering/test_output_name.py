@@ -27,7 +27,6 @@ from astrid.packs.rendering.actions.render.run import (
         "clip_01.mp4",
         "alpha-layer.mov",
         "future.webm",
-        "extensionless",
     ],
 )
 def test_valid_output_names_preserved(name: str) -> None:
@@ -81,6 +80,20 @@ def test_shared_policy_allows_only_alpha_stamped_mov() -> None:
         validate_render_output_policy("opaque.mp4", timeline=opaque, profile=None)
         == "opaque.mp4"
     )
+
+
+def test_shared_policy_adds_profile_suffix_to_bare_names() -> None:
+    opaque = {"tracks": [], "clips": []}
+    alpha = {"metadata": {"astrid_layer": {"alpha": True}}}
+    mp4 = {"container": "mp4"}
+
+    assert validate_render_output_policy("cut", timeline=opaque, profile=mp4) == "cut.mp4"
+    assert validate_render_output_policy("cut", timeline=alpha, profile=None) == "cut.mov"
+
+
+def test_shared_policy_still_rejects_wrong_extension() -> None:
+    with pytest.raises(RenderOutputPolicyError, match="must end in .mp4"):
+        validate_render_output_policy("cut.webm", timeline={"tracks": []}, profile=None)
 
 
 def test_shared_policy_rejects_incompatible_explicit_alpha_mov_profile() -> None:

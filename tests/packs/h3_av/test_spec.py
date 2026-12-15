@@ -28,25 +28,62 @@ CASES = json.loads((Path(__file__).parent / "fixtures/spec_min.json").read_text(
 
 # Generated with the original normalizers read with git show from Agent base
 # 1784da3e903cbe2943039e0c2c9f95cab9827e7d, before adding the canonical view.
-# V2 pins follow the normalized generation defaults introduced by 2c58a6b21.
+# The two non-extension V2 pins now follow the removal of the
+# continuation:false field. The extension fixture no longer carries the
+# retired continuation:true switch (its frame-zero prefix is the typed
+# continuation), so its V2 pin follows deleting only that entry.
 LEGACY_DIGESTS = {
     "source_free_generate": (
         "de3ab4d9992d03c5b5005fa6134810f878a8f2e9d259d08d6e8e0f08f9bb4b12",
-        "38e6449e0e5e7e89d051f97bac5fdac5ada777d843f1574ca87dd9b45ccc340b",
+        "7ae44f832fdac10be6a2f10ccaa82fc8f84ea05ac1f365628048559233403220",
     ),
     "source_backed_regenerate": (
         "c5017b87fe2a1fba981c067cfe3d57b70824f7f9268a3cd094e27aa257d3919e",
-        "e117dfea50f3ab8e1cb46b211d2fdd84c1b260a52759c8b65dddad9fe10e6a14",
+        "d5b998932e0dc107c4c12f10881cd16f59a79023fb9012e02b38ee2939007721",
     ),
     "source_backed_extend": (
         "0207316b50a13d1e573cd0f5dc13c9d8a963688076b226d272020a6f6e97009b",
-        "c2661a323a72a23c20353f6c211ee3b34d46d545dda80fe95ca5e0cd505be672",
+        "aa3c4a4092a8931b7ad2cbc2a6f6a77fbafe97bf141615e4ed4e78ffd517095e",
     ),
 }
 SCHEMA_DIGESTS = {
     1: "bfe29da1691178d78d3c7b6664909fdc7fa707ab1db6acca7e946bd0620b053b",
-    2: "b5501572b5d519dad8eb63f06c95d9e0eeb47ecc95b63ab009e66227223245f7",
+    2: "c97329520920eb0ea2bc2cb19c349b074efd92c06e8ebad531076453bd5d9f53",
 }
+
+# Frozen pre-change identity evidence for the two non-extension cases. The
+# old bytes are the compact sorted UTF-8 identity payloads pinned before the
+# default continuation:false entry was removed; deleting only that entry
+# must reproduce the new payload and digest byte for byte.
+_FROZEN_OLD_IDENTITY = {
+    "source_free_generate": (
+        b'{"continuation":false,"duration":5,"media":[{"asset":"look.png","id":"look","modality":"image","occurrence_id":"occurrence-1","role":"reference"}],"prompt":"A quiet caf\xc3\xa9 scene.","settings":{"audio_shift":3.0,"cfg":1.0,"model":"minimax_h3_ref2va_pruned_int8_convrot.safetensors","sampler":"res_multistep","scheduler":"simple","seed":123456789,"steps":8,"turbo":{"enabled":true,"lora":"pika_flex_8step","strength":1.0},"video_shift":12.0},"version":2}',
+        "38e6449e0e5e7e89d051f97bac5fdac5ada777d843f1574ca87dd9b45ccc340b",
+        "7ae44f832fdac10be6a2f10ccaa82fc8f84ea05ac1f365628048559233403220",
+    ),
+    "source_backed_regenerate": (
+        b'{"continuation":false,"duration":4,"media":[{"asset":"source.mp4","at":{"frame":0},"edit":[{"action":"generate","during":[1,2],"guides":["look"],"mask":{"polarity":"black_preserve_white_edit","rectangle":[8.0,12.0,32.0,24.0]},"stream":"video"}],"hard":false,"id":"source","modality":"video","occurrence_id":"occurrence-1","range":[0,4],"role":"timeline"},{"asset":"look.png","id":"look","modality":"image","occurrence_id":"occurrence-2","role":"reference"}],"prompt":"A quiet caf\xc3\xa9 scene.","settings":{"audio_shift":3.0,"cfg":1.0,"model":"minimax_h3_ref2va_pruned_int8_convrot.safetensors","sampler":"res_multistep","scheduler":"simple","seed":123456789,"steps":8,"turbo":{"enabled":true,"lora":"pika_flex_8step","strength":1.0},"video_shift":12.0},"version":2}',
+        "e117dfea50f3ab8e1cb46b211d2fdd84c1b260a52759c8b65dddad9fe10e6a14",
+        "d5b998932e0dc107c4c12f10881cd16f59a79023fb9012e02b38ee2939007721",
+    ),
+}
+# Frozen pre-PL-3 identity payload of the extension case, when its fixture
+# still sent the retired continuation:true switch.
+_FROZEN_OLD_EXTEND_IDENTITY = (
+    b'{"continuation":true,"duration":5,"media":[{"asset":"source.mp4","at":{"frame":0},"edit":[],"hard":false,"id":"source","modality":"video","occurrence_id":"occurrence-1","range":[0,2],"role":"timeline"},{"asset":"look.png","id":"look","modality":"image","occurrence_id":"occurrence-2","role":"reference"}],"prompt":"A quiet caf\xc3\xa9 scene.","settings":{"audio_shift":3.0,"cfg":1.0,"model":"minimax_h3_ref2va_pruned_int8_convrot.safetensors","sampler":"res_multistep","scheduler":"simple","seed":123456789,"steps":8,"turbo":{"enabled":true,"lora":"pika_flex_8step","strength":1.0},"video_shift":12.0},"version":2}'
+)
+_FROZEN_V2_SCHEMA_OLD_DIGEST = "9b56de39b35f7c527c53129116692d14b92e5a3ae1b0f9af3f2f48fb0978390a"
+_FROZEN_V2_SCHEMA_NEW_IF = (
+    b'  "if": {"not": {"properties": {"media": {"allOf": [\n'
+    b'    {"contains": {"required": ["role"], "properties": {"role": {"const": "timeline"}}}, "minContains": 1, "maxContains": 1},\n'
+    b'    {"contains": {"required": ["role"], "properties": {"role": {"const": "timeline"}, "modality": {"const": "video"}}}}\n'
+    b'  ]}}}},\n'
+)
+_FROZEN_V2_SCHEMA_OLD_IF = (
+    b'  "if": {"not": {"properties": {"continuation": {"const": true}}, "required": ["continuation"]}},' b"\n"
+)
+_FROZEN_V2_SCHEMA_DURATION_LINE = b'    "duration": {"type": ["number", "string"], "exclusiveMinimum": 0},\n'
+_FROZEN_V2_SCHEMA_CONTINUATION_LINE = b'    "continuation": {"type": "boolean"},\n'
 
 
 def _typed_case(name: str) -> H3Spec:
@@ -114,19 +151,18 @@ def _assert_g21(error: BaseException, code: str | None = None) -> None:
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case["name"])
-def test_v1_v2_and_typed_spec_have_equal_semantics_without_changing_identity(case: dict) -> None:
-    requests = [normalize_request(case[f"v{version}"]) for version in (1, 2)]
+def test_v2_and_typed_spec_have_equal_semantics_without_changing_identity(case: dict) -> None:
+    requests = [normalize_request(case["v2"])]
     snapshots = [copy.deepcopy(request.value) for request in requests]
     semantics = [request.canonical for request in requests]
     expected = normalize_spec(_typed_case(case["name"]))
 
-    assert semantics == [expected, expected]
+    assert semantics == [expected]
     assert all(spec.sampling_passes() == expected.sampling_passes() for spec in semantics)
     assert normalize_spec(expected) == expected
     assert [request.value for request in requests] == snapshots
-    assert tuple(request.digest for request in requests) == LEGACY_DIGESTS[case["name"]]
-    assert requests[0].digest != requests[1].digest
-    assert [request.value["version"] for request in requests] == [1, 2]
+    assert requests[0].digest == LEGACY_DIGESTS[case["name"]][1]
+    assert requests[0].value["version"] == 2
     assert expected.refs == (Reference("ref-1", "look.png"),)
     if case["name"] == "source_free_generate":
         assert expected.source is None
@@ -149,27 +185,413 @@ def test_versioned_schema_bytes_and_legacy_fixture_validation(version: int) -> N
         jsonschema.validate(case[f"v{version}"], schema)
 
 
-def test_canonical_view_preserves_v1_prompt_bytes_and_legacy_digest() -> None:
-    raw = copy.deepcopy(CASES[0]["v1"])
-    raw["content"]["prompt"] = " \tA café scene.  \n"
+@pytest.mark.parametrize("name", tuple(_FROZEN_OLD_IDENTITY))
+def test_frozen_old_identity_bytes_derive_new_digest_by_deleting_only_default_false(
+    name: str,
+) -> None:
+    from astrid.packs.h3_av.shared.request import _normalize_v1
+    from astrid.packs.h3_av.shared.request_v2 import (
+        _identity_value,
+        json_times,
+        read_prepared_request,
+    )
+
+    old_bytes, old_digest, new_digest = _FROZEN_OLD_IDENTITY[name]
+    segment = b'"continuation":false,'
+    assert hashlib.sha256(old_bytes).hexdigest() == old_digest
+    assert old_digest != new_digest
+    assert LEGACY_DIGESTS[name][1] == new_digest
+    assert old_bytes.count(segment) == 1 and old_bytes.count(b"continuation") == 1
+    derived = old_bytes.replace(segment, b"", 1)
+    assert derived == b"{" + old_bytes[1 + len(segment) :]
+    assert len(old_bytes) - len(derived) == len(segment) == 21
+    assert b"continuation" not in derived
+    assert hashlib.sha256(derived).hexdigest() == new_digest
+
+    case = next(item for item in CASES if item["name"] == name)
+    request = normalize_request(copy.deepcopy(case["v2"]))
+    encoded = json.dumps(
+        json_times(_identity_value(request.value)),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    assert encoded == derived
+    assert request.digest == new_digest
+    assert "continuation" not in request.value
+
+    all_digests = [
+        digest for _, old, new in _FROZEN_OLD_IDENTITY.values() for digest in (old, new)
+    ]
+    assert len(set(all_digests)) == 4
+    assert request.digest not in {old_digest} | (set(all_digests) - {new_digest})
+    for refused in sorted(set(all_digests) - {new_digest}):
+        with pytest.raises(H3RequestError, match="digest does not match"):
+            read_prepared_request(copy.deepcopy(request.value), refused)
+    assert read_prepared_request(copy.deepcopy(request.value), new_digest).digest == new_digest
+    assert _normalize_v1(copy.deepcopy(case["v1"])).digest == LEGACY_DIGESTS[name][0]
+
+
+def test_unaffected_v1_and_extend_identities_are_preserved() -> None:
+    from astrid.packs.h3_av.shared.request import _normalize_v1
+
+    for case in CASES:
+        assert _normalize_v1(copy.deepcopy(case["v1"])).digest == LEGACY_DIGESTS[case["name"]][0]
+    assert LEGACY_DIGESTS["source_backed_extend"] == (
+        "0207316b50a13d1e573cd0f5dc13c9d8a963688076b226d272020a6f6e97009b",
+        "aa3c4a4092a8931b7ad2cbc2a6f6a77fbafe97bf141615e4ed4e78ffd517095e",
+    )
+    frozen = {digest for _, old, new in _FROZEN_OLD_IDENTITY.values() for digest in (old, new)}
+    assert frozen.isdisjoint(LEGACY_DIGESTS["source_backed_extend"])
+    # The extension V2 identity moved only by deleting the retired switch: the
+    # pre-PL-3 bytes (digest c2661a32...) less '"continuation":true,' are the new payload.
+    old_extend = _FROZEN_OLD_EXTEND_IDENTITY
+    segment = b'"continuation":true,'
+    assert hashlib.sha256(old_extend).hexdigest() == (
+        "c2661a323a72a23c20353f6c211ee3b34d46d545dda80fe95ca5e0cd505be672")
+    assert old_extend.count(segment) == 1 and old_extend.count(b"continuation") == 1
+    derived = old_extend.replace(segment, b"", 1)
+    assert hashlib.sha256(derived).hexdigest() == LEGACY_DIGESTS["source_backed_extend"][1]
+    case = next(item for item in CASES if item["name"] == "source_backed_extend")
+    assert "continuation" not in case["v2"]
+    assert normalize_request(copy.deepcopy(case["v2"])).digest == LEGACY_DIGESTS["source_backed_extend"][1]
+
+
+def test_v2_schema_change_is_exactly_two_separately_justified_hunks() -> None:
+    data = (PACK / "schemas/request.v2.json").read_bytes()
+    new_digest = hashlib.sha256(data).hexdigest()
+    assert new_digest == SCHEMA_DIGESTS[2] == "c97329520920eb0ea2bc2cb19c349b074efd92c06e8ebad531076453bd5d9f53"
+    assert new_digest != _FROZEN_V2_SCHEMA_OLD_DIGEST
+    assert data.count(_FROZEN_V2_SCHEMA_NEW_IF) == 1
+    assert data.count(_FROZEN_V2_SCHEMA_DURATION_LINE) == 1
+    assert data.count(_FROZEN_V2_SCHEMA_CONTINUATION_LINE) == 0
+
+    restored_boolean_only = data.replace(
+        _FROZEN_V2_SCHEMA_DURATION_LINE,
+        _FROZEN_V2_SCHEMA_DURATION_LINE + _FROZEN_V2_SCHEMA_CONTINUATION_LINE,
+    )
+    assert hashlib.sha256(restored_boolean_only).hexdigest() == (
+        "f6f37d3ddae67d6753b53cf4a0f9428e57a1548a5f4c650c669afb723f57388c"
+    )
+    restored_conditional_only = data.replace(
+        _FROZEN_V2_SCHEMA_NEW_IF, _FROZEN_V2_SCHEMA_OLD_IF
+    )
+    assert hashlib.sha256(restored_conditional_only).hexdigest() == (
+        "5191aa8fabc36094d6c11ecea847433b5a7c6082229c33094c471c7c018dbc40"
+    )
+    old_bytes = restored_conditional_only.replace(
+        _FROZEN_V2_SCHEMA_DURATION_LINE,
+        _FROZEN_V2_SCHEMA_DURATION_LINE + _FROZEN_V2_SCHEMA_CONTINUATION_LINE,
+    )
+    assert hashlib.sha256(old_bytes).hexdigest() == _FROZEN_V2_SCHEMA_OLD_DIGEST
+    assert old_bytes.replace(
+        _FROZEN_V2_SCHEMA_OLD_IF, _FROZEN_V2_SCHEMA_NEW_IF
+    ).replace(
+        _FROZEN_V2_SCHEMA_DURATION_LINE + _FROZEN_V2_SCHEMA_CONTINUATION_LINE,
+        _FROZEN_V2_SCHEMA_DURATION_LINE,
+    ) == data
+
+    new_schema = json.loads(data)
+    old_schema = json.loads(old_bytes)
+    assert "continuation" not in new_schema["properties"]
+    assert old_schema["properties"]["continuation"] == {"type": "boolean"}
+    assert old_schema["if"] == {
+        "not": {
+            "properties": {"continuation": {"const": True}},
+            "required": ["continuation"],
+        }
+    }
+    assert "media" in new_schema["if"]["not"]["properties"]
+    assert new_schema["then"] == old_schema["then"]
+
+    plain = copy.deepcopy(CASES[0]["v2"])
+    for flag in (True, False):
+        flagged = copy.deepcopy(plain)
+        flagged["continuation"] = flag
+        jsonschema.validate(flagged, old_schema)
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(flagged, new_schema)
+    prefix = {
+        "version": 2,
+        "prompt": "Continue.",
+        "duration": 5,
+        "settings": {},
+        "media": [
+            {
+                "id": "src",
+                "asset": "src.mp4",
+                "role": "timeline",
+                "modality": "video",
+                "at": {"frame": 0},
+                "range": [0, 2],
+            }
+        ],
+        "output": {"lead_in": "keep"},
+    }
+    jsonschema.validate(prefix, new_schema)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(prefix, old_schema)
+
+
+def _matrix_media(shape: str) -> list[dict]:
+    def timeline(identifier: str, modality: str, at: object, span: object = None) -> dict:
+        item = {
+            "id": identifier,
+            "asset": f"{identifier}.png" if modality == "image" else f"{identifier}.mp4",
+            "role": "timeline",
+            "modality": modality,
+            "at": at,
+        }
+        if span is not None:
+            item["range"] = span
+        return item
+
+    shapes = {
+        "no_timeline": [{"id": "look", "asset": "look.png", "role": "reference", "modality": "image"}],
+        "prefix_video": [timeline("src", "video", {"frame": 0}, [0, 2])],
+        "full_span_video": [timeline("src", "video", {"frame": 0}, [0, 5])],
+        "shifted_video": [timeline("src", "video", {"frame": 24}, [1, 3])],
+        "timeline_image": [timeline("src", "image", {"frame": 0})],
+        "timeline_audio": [
+            {
+                "id": "src",
+                "asset": "src.wav",
+                "role": "timeline",
+                "modality": "audio",
+                "at": {"frame": 0},
+                "range": [0, 2],
+            }
+        ],
+        "two_timelines": [
+            timeline("first", "video", {"frame": 0}, [0, 2]),
+            timeline("second", "video", {"frame": 0}, [0, 2]),
+        ],
+    }
+    return copy.deepcopy(shapes[shape])
+
+
+def test_v2_output_matrix_structural_shape_vs_resolved_prefix_eligibility(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Columns: output omitted, size only, lead_in drop, lead_in keep, size+keep.
+    # Rows prove prefix geometry, omission, size, modality and cardinality.
+    # Schema success describes a possible prefix shape only; normalization
+    # re-derives eligibility from resolved placement and duration.
+    outputs = {
+        "omitted": None,
+        "size_only": {"size": [1024, 576]},
+        "lead_drop": {"lead_in": "drop"},
+        "lead_keep": {"lead_in": "keep"},
+        "size_lead_keep": {"size": [1024, 576], "lead_in": "keep"},
+    }
+    expected = {
+        "no_timeline": [(True, True), (True, True), (False, False), (False, False), (False, False)],
+        "prefix_video": [(True, True)] * 5,
+        "full_span_video": [(True, True), (True, True), (True, False), (True, False), (True, False)],
+        "shifted_video": [(True, True), (True, True), (True, False), (True, False), (True, False)],
+        "timeline_image": [(True, True), (True, True), (False, False), (False, False), (False, False)],
+        "timeline_audio": [(True, True), (True, True), (False, False), (False, False), (False, False)],
+        "two_timelines": [(True, True), (True, True), (False, False), (False, False), (False, False)],
+    }
+    assert len(expected) == 7 and len(outputs) == 5
+    schema = json.loads((PACK / "schemas/request.v2.json").read_text())
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("matrix admission attempted media or provider work")
+
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden)
+    structure_only_failures = []
+    for shape, cells in expected.items():
+        for (output_name, output), (schema_pass, normalize_pass) in zip(outputs.items(), cells):
+            raw = {
+                "version": 2,
+                "prompt": "Matrix probe.",
+                "duration": 5,
+                "media": _matrix_media(shape),
+                "settings": {},
+            }
+            if output is not None:
+                raw["output"] = copy.deepcopy(output)
+            if schema_pass:
+                jsonschema.validate(raw, schema)
+            else:
+                with pytest.raises(jsonschema.ValidationError):
+                    jsonschema.validate(raw, schema)
+            if normalize_pass:
+                normalized = normalize_request(copy.deepcopy(raw))
+                if output_name in ("lead_keep", "size_lead_keep"):
+                    assert normalized.value["output"] == {"lead_in": "keep"}
+                elif output_name == "lead_drop":
+                    assert "lead_in" not in normalized.value.get("output", {})
+            else:
+                with pytest.raises(H3RequestError, match="only for a continuation"):
+                    normalize_request(copy.deepcopy(raw))
+            if schema_pass and not normalize_pass:
+                structure_only_failures.append((shape, output_name))
+    assert structure_only_failures == [
+        ("full_span_video", "lead_drop"),
+        ("full_span_video", "lead_keep"),
+        ("full_span_video", "size_lead_keep"),
+        ("shifted_video", "lead_drop"),
+        ("shifted_video", "lead_keep"),
+        ("shifted_video", "size_lead_keep"),
+    ]
+    assert len(structure_only_failures) == 6
+
+
+@pytest.mark.parametrize("flag", (True, False))
+def test_both_retired_flags_are_refused_by_schema_and_normalizer(flag: bool) -> None:
+    from astrid.packs.h3_av.shared.request_v2 import read_prepared_request
+
+    schema = json.loads((PACK / "schemas/request.v2.json").read_text())
+    base = {
+        "version": 2,
+        "prompt": "Retired flags.",
+        "duration": 5,
+        "settings": {},
+        "media": _matrix_media("prefix_video"),
+    }
+    flagged = copy.deepcopy(base)
+    flagged["continuation"] = flag
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(flagged, schema)
+    with pytest.raises(H3RequestError, match=r"unsupported field\(s\): continuation"):
+        normalize_request(copy.deepcopy(flagged))
+
+    prepared = normalize_request(copy.deepcopy(base))
+    stale = copy.deepcopy(prepared.value)
+    stale["continuation"] = flag
+    with pytest.raises(H3RequestError, match=r"unsupported field\(s\): continuation"):
+        read_prepared_request(stale, prepared.digest)
+
+    clipped = copy.deepcopy(base)
+    clipped["output"] = {"clip_lead_in": flag}
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(clipped, schema)
+    with pytest.raises(H3RequestError, match=r"unsupported field\(s\): clip_lead_in.*astrid media trim"):
+        normalize_request(copy.deepcopy(clipped))
+
+
+def test_empty_output_omission_and_prefix_generate_edit_stay_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    schema = json.loads((PACK / "schemas/request.v2.json").read_text())
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("admission attempted media or provider work")
+
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden)
+    prefix_empty = {
+        "version": 2,
+        "prompt": "Empty output.",
+        "duration": 5,
+        "settings": {},
+        "media": _matrix_media("prefix_video"),
+        "output": {},
+    }
+    jsonschema.validate(prefix_empty, schema)
+    normalize_request(copy.deepcopy(prefix_empty))
+
+    plain_empty = copy.deepcopy(prefix_empty)
+    plain_empty["media"] = _matrix_media("no_timeline")
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(plain_empty, schema)
+    with pytest.raises(H3RequestError, match="generation output must declare size"):
+        normalize_request(copy.deepcopy(plain_empty))
+
+    edited_prefix = copy.deepcopy(prefix_empty)
+    del edited_prefix["output"]
+    edited_prefix["media"][0]["edit"] = [{"stream": "video", "during": [0, 1]}]
+    jsonschema.validate(edited_prefix, schema)
+    with pytest.raises(H3RequestError, match="overlaps the continuation prefix"):
+        normalize_request(copy.deepcopy(edited_prefix))
+
+
+def test_deferred_inspection_then_resolved_media_recheck_before_job_side_effects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from astrid.packs.h3_av.shared.prepare import PreparationError, _resolved_job
+    from astrid.packs.h3_av.shared.request import H3Request
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("resolved recheck attempted media or provider work")
+
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden)
+    deferred = {
+        "version": 2,
+        "prompt": "Deferred inspection.",
+        "duration": 5,
+        "settings": {},
+        "media": [{"id": "src", "asset": "src.bin", "role": "timeline", "at": {"frame": 0}}],
+        "output": {"lead_in": "keep"},
+    }
+    schema = json.loads((PACK / "schemas/request.v2.json").read_text())
+    jsonschema.validate(deferred, schema)
+    admitted = normalize_request(copy.deepcopy(deferred))
+    assert admitted.value["media"][0].get("inspection") == "deferred"
+    assert admitted.value["output"] == {"lead_in": "keep"}
+    inspected_video = normalize_request(
+        copy.deepcopy(deferred), asset_modalities={"src.bin": "video"}
+    )
+    assert inspected_video.digest == admitted.digest
+    with pytest.raises(H3RequestError, match="only for a continuation"):
+        normalize_request(copy.deepcopy(deferred), asset_modalities={"src.bin": "image"})
+
+    def resolved_request(mutation: dict) -> H3Request:
+        value = copy.deepcopy(admitted.value)
+        value["media"][0].update(mutation)
+        return H3Request(value=value, digest=admitted.digest)
+
+    for mutation in (
+        {"modality": "image"},
+        {"modality": "video", "resolved_range": [0, 120]},
+        {"modality": "audio", "resolved_range": [0, 240000]},
+    ):
+        with pytest.raises(PreparationError, match="only for a continuation"):
+            _resolved_job(resolved_request(mutation), resolved_request(mutation), [], {}, None)
+    try:
+        _resolved_job(
+            resolved_request({"modality": "video", "resolved_range": [0, 48]}),
+            resolved_request({"modality": "video", "resolved_range": [0, 48]}),
+            [],
+            {},
+            None,
+        )
+    except PreparationError as error:
+        assert "only for a continuation" not in str(error)
+
+
+def test_canonical_view_preserves_v2_prompt_bytes_and_digest() -> None:
+    raw = copy.deepcopy(CASES[0]["v2"])
+    raw["prompt"] = " \tA café scene.  \n"
     request = normalize_request(raw)
     digest = request.digest
-    assert request.canonical.prompt == raw["content"]["prompt"]
+    assert request.canonical.prompt.encode("utf-8") == raw["prompt"].encode("utf-8")
+    trimmed = copy.deepcopy(raw)
+    trimmed["prompt"] = raw["prompt"].strip()
+    assert request.digest != normalize_request(trimmed).digest
     assert request.digest == digest
-    assert request.digest != normalize_request(CASES[0]["v1"]).digest
+    assert request.digest != normalize_request(CASES[0]["v2"]).digest
 
 
-def test_legacy_edit_uses_native_model_and_keeps_sampling_defaults_and_explicit_settings() -> None:
-    raw = copy.deepcopy(CASES[1]["v1"])
-    raw["overrides"] = {}
+def test_v2_edit_uses_native_model_and_keeps_sampling_defaults_and_explicit_settings() -> None:
+    raw = copy.deepcopy(CASES[1]["v2"])
+    raw["settings"] = {}
     legacy = normalize_request(raw).canonical
     native = normalize_request(CASES[1]["v2"]).canonical
     assert legacy.settings["model"] == native.settings["model"]
     assert legacy.settings["model"] == "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
     assert legacy.settings["steps"] == 8
-    assert legacy.settings["seed"] == 0
-    assert legacy != native
-    raw["overrides"] = {"model": native.settings["model"], "steps": 12, "seed": 42}
+    assert legacy.settings["seed"] == 123456789
+    assert legacy == native
+    raw["settings"] = {"model": native.settings["model"], "steps": 12, "seed": 42}
     customized = normalize_request(raw).canonical
     assert customized.settings["model"] == native.settings["model"]
     assert customized.settings["steps"] == 12
@@ -221,10 +643,9 @@ def test_legacy_v2_dangling_guides_have_the_g21_error_fields() -> None:
     assert "dangling" in str(error.value)
 
 
-@pytest.mark.parametrize("version", (1, 2))
-def test_legacy_import_rejects_overlapping_edit_and_preservation(version: int) -> None:
-    raw = copy.deepcopy(CASES[1][f"v{version}"])
-    edits = raw["changes"]["video"] if version == 1 else raw["media"][0]["edit"]
+def test_v2_import_rejects_overlapping_edit_and_preservation() -> None:
+    raw = copy.deepcopy(CASES[1]["v2"])
+    edits = raw["media"][0]["edit"]
     preserve = copy.deepcopy(edits[0])
     preserve["action"] = "preserve"
     preserve.pop("guides", None)
@@ -234,15 +655,14 @@ def test_legacy_import_rejects_overlapping_edit_and_preservation(version: int) -
     _assert_g21(error.value, "conflicting_permissions")
 
 
-def test_mask_file_v1_v2_and_typed_spec_are_equivalent() -> None:
-    v1, v2 = (copy.deepcopy(CASES[1][f"v{version}"]) for version in (1, 2))
-    v1["changes"]["video"][0]["area"] = {"mask_asset": "area.png"}
+def test_mask_file_v2_and_typed_spec_are_equivalent() -> None:
+    v2 = copy.deepcopy(CASES[1]["v2"])
     v2["media"][0]["edit"][0]["mask"] = {"asset": "area.png"}
     typed = replace(
         _typed_case(CASES[1]["name"]), regions=(Region("subject", mask_asset="area.png"),)
     )
     assert (
-        normalize_request(v1).canonical == normalize_request(v2).canonical == normalize_spec(typed)
+        normalize_request(v2).canonical == normalize_spec(typed)
     )
 
 
@@ -545,14 +965,13 @@ def test_reference_occurrences_preserve_trims_and_uses() -> None:
 
 
 def test_pre_sr1_sealed_request_verifies_original_bytes() -> None:
-    from astrid.packs.h3_av.shared.request_v2 import read_prepared_request
+    from astrid.packs.h3_av.shared.request_v2 import verify_historical_request
     fixture = json.loads((Path(__file__).parent / "fixtures/pre_sr1_sealed.json").read_text())
-    result = read_prepared_request(fixture["request"], fixture["request_digest"])
-    assert result.digest == fixture["request_digest"]
-    assert result.value["media"][0]["model_tag"] == "<Audio 1>"
+    assert verify_historical_request(fixture["request"], fixture["request_digest"]) == fixture["request_digest"]
+    assert fixture["request"]["media"][0]["model_tag"] == "<Audio 1>"
     fixture["request"]["prompt"] = "tampered"
     with pytest.raises(H3RequestError, match="digest"):
-        read_prepared_request(fixture["request"], fixture["request_digest"])
+        verify_historical_request(fixture["request"], fixture["request_digest"])
 
 
 def test_identity_ignores_inspection_but_keeps_authored_intent() -> None:
@@ -580,12 +999,12 @@ def test_pre_sr1_settled_receipt_returns_existing_result(tmp_path: Path, monkeyp
     from astrid.sdk.invocation import _resume_receipt_invocation
     from astrid.sdk.recovery import AdmissionReceipt
     from astrid.sdk.results import _reconstruct_generation_result
-    from astrid.packs.h3_av.shared.request_v2 import read_prepared_request
+    from astrid.packs.h3_av.shared.request_v2 import verify_historical_request
     import astrid.packs.h3_av.shared.request as request_module
 
     sealed = json.loads((Path(__file__).parent / "fixtures/pre_sr1_sealed.json").read_text())
     # Verify the exact stored pre-break format before attempting result readback.
-    assert read_prepared_request(sealed["request"], sealed["request_digest"]).digest == sealed["request_digest"]
+    assert verify_historical_request(sealed["request"], sealed["request_digest"]) == sealed["request_digest"]
     saved_result = {"seed_used": 42, "model_actual": "old-h3", "manifest": {"request_digest": sealed["request_digest"], "outputs": []}}
     task = {"task_id": "old-task", "run_id": "old-run", "state": "succeeded",
             "capability_id": "h3", "result": {"payload": {"generation_result": saved_result}, "outputs": []}}
@@ -647,13 +1066,18 @@ def test_multi_pass_planner_preserves_requested_canvas(tmp_path):
                        {"stream": "video", "during": [0, 1], "mask": {"rectangle": [0, 0, 256, 144]}},
                        {"stream": "video", "during": [0, 1], "mask": {"rectangle": [512, 288, 256, 144]}}]}]})
     plan = plan_request(request, asset_map={"source": str(source)}, out_dir=tmp_path / "plan")
-    assert plan["pass_count"] == 2
+    assert plan["pass_count"] == 1
     # Owner ruling 21 Nov: 3badab4d6, 461c4d91f, Plan 64 R1.1.
     assert request.value["canvas"] == {"width": 512, "height": 288}
     assert plan["compilation"]["status"] == "compiled"
     assert plan["compilation"]["size"] == {"width": 512, "height": 288}
-    for item in plan["passes"]:
-        child = json.loads(Path(item["preparation_path"]).read_text())
+    from vibecomfy.cli_loader import load_workflow_any
+    manifest = json.loads(Path(plan["compilation"]["manifest_path"]).read_text())
+    workflow = load_workflow_any(manifest["workflow"]["workflow.py"]["path"])
+    graph = workflow.compile("api", run_inputs=plan["compilation"]["workflow_inputs"])
+    assert sum(node["class_type"] == "SamplerCustomAdvanced" for node in graph.values()) == 1
+    for index in (1, 2):
+        child = json.loads((tmp_path / "plan" / "passes" / f"{index:02d}" / "preparation.json").read_text())
         assert child["request"]["canvas"] == {"width": 512, "height": 288}
         assert child["runtime_submission"] == "blocked_inspection_only"
 
@@ -681,7 +1105,7 @@ def test_multi_pass_root_preparation_rejects_composition_and_verification(tmp_pa
     assert request.value["canvas"] == {"width": 512, "height": 288}
     assert plan["compilation"]["status"] == "compiled"
     assert plan["compilation"]["size"] == {"width": 512, "height": 288}
-    for item in plan["passes"]:
-        handoff = json.loads(Path(item["preparation_path"]).read_text())
+    for index in (1, 2):
+        handoff = json.loads((tmp_path / "plan" / "passes" / f"{index:02d}" / "preparation.json").read_text())
         assert handoff["request"]["canvas"] == {"width": 512, "height": 288}
         assert handoff["runtime_submission"] == "blocked_inspection_only"

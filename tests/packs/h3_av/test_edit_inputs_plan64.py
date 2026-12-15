@@ -16,22 +16,27 @@ def test_character_swap_minimum_and_additional_references_are_admitted():
         {"role": "reference", "modality": "image"},
         {"role": "reference", "modality": "video"},
         {"role": "reference", "modality": "image"},
-    ], False)
+    ])
     with pytest.raises(H3RequestError, match="at least one video"):
         _validate_character_swap_media({"adapter": {"id": "character_swap_v1"}}, [
             {"role": "reference", "modality": "image"},
-        ], False)
+        ])
 
 
 def test_shared_limits_table_has_node_and_lowering_sources():
-    assert LIMITS["builder_slots"] == {"value": {"image": 9, "video": 3, "audio": 3}, "source": "node"}
-    assert LIMITS["continuation_references"]["source"] == "Astrid lowering"
-    assert LIMITS["conditioning_files"]["value"] == 12
+    builder_slots = LIMITS["reference"]["limits"]["builder_slots"]
+    assert builder_slots["value"] == {"image": 9, "video": 3, "audio": 3}
+    assert builder_slots["source_kind"] == "node_schema"
+    assert builder_slots["source_ref"] == "vibecomfy@pinned/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.optional.ref_images,ref_videos,ref_audios.template.max"
+    continuation_references = LIMITS["place"]["limits"]["continuation_references"]
+    assert continuation_references["source_kind"] == "astrid_rule"
+    assert continuation_references["source_ref"] == "Plan 64 SR-3"
+    assert LIMITS["reference"]["limits"]["conditioning_files"]["value"] == 12
     # Builder validation is pinned to the cached MiniMaxH3ReferenceToVideo schema.
     from astrid.packs.h3_av.shared import generation
 
-    assert generation.IMAGE_REFERENCE_CAPACITY == LIMITS["builder_slots"]["value"]["image"]
-    assert generation.VIDEO_REFERENCE_CAPACITY == LIMITS["builder_slots"]["value"]["video"]
+    assert generation.IMAGE_REFERENCE_CAPACITY == LIMITS["reference"]["limits"]["builder_slots"]["value"]["image"]
+    assert generation.VIDEO_REFERENCE_CAPACITY == LIMITS["reference"]["limits"]["builder_slots"]["value"]["video"]
 
 
 def _request(items):
@@ -104,7 +109,10 @@ def test_replacement_audio_reference_is_excluded_from_conditioning_admission():
 
 @pytest.mark.parametrize("dimension, accepted", [(32, True), (16384, True), (31, False), (16385, False), (34, False)])
 def test_canvas_dimension_limits_are_enforced_at_prepare_boundary(monkeypatch, dimension: int, accepted: bool):
-    request = _request([])
+    raw = {"version": 2, "prompt": "A scene", "duration": 6, "media": [], "settings": {}}
+    if accepted:
+        raw["output"] = {"size": [dimension, 32]}
+    request = normalize_v2(raw)
     monkeypatch.setattr(prepare, "_resolve_assets", lambda *_: [])
     monkeypatch.setattr(prepare, "_admit_conditioning", lambda *_: [])
     monkeypatch.setattr(prepare, "_validate_mask_assets", lambda *_: None)
@@ -299,20 +307,59 @@ def test_conditioning_file_boundary(extra, accepted):
             prepare._admit_conditioning(_request(items), [])
 
 
-@pytest.mark.parametrize("modality, count, accepted", [("image", 2, True), ("image", 3, False), ("video", 0, True), ("video", 1, False), ("audio", 0, True), ("audio", 1, False)])
-def test_continuation_reference_boundaries(modality, count, accepted):
-    items = [{"occurrence_id": str(i), "asset": str(i), "role": "reference", "modality": modality} for i in range(count)]
-    req = H3Request({"version": 2, "media": items, "continuation": True}, "test")
-    if accepted:
-        assert len(prepare._admit_conditioning(req, [])) == count
-    else:
-        with pytest.raises(prepare.PreparationError, match="continuation references"):
-            prepare._admit_conditioning(req, [])
+@pytest.mark.parametrize("modality, limit", [("image", 9), ("video", 3), ("audio", 3)])
+def test_public_reference_only_slot_boundaries(tmp_path, modality, limit):
+    """Public reference-only requests: each modality is admitted to its builder limit and refused one past it."""
+    import wave
+
+    from PIL import Image
+
+    from astrid.packs.h3_av.shared.request import H3RequestError, normalize_request
+
+    assert LIMITS["reference"]["limits"]["builder_slots"]["value"][modality] == limit
+    files = {}
+    media = []
+    for index in range(limit + 1):
+        name = f"{modality}-{index}"
+        reference = {"id": name, "asset": name, "role": "reference", "modality": modality}
+        if modality == "image":
+            path = tmp_path / f"{name}.png"
+            Image.new("RGB", (64, 32), (32 + index * 20, 64, 128)).save(path)
+        elif modality == "video":
+            path = tmp_path / f"{name}.mkv"
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=64x32:r=24",
+                            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-frames:v", "48",
+                            "-t", "2", "-c:v", "ffv1", "-c:a", "pcm_s16le", str(path)], check=True, capture_output=True)
+            reference.update(range=[0, 2], audio=False)
+        else:
+            path = tmp_path / f"{name}.wav"
+            with wave.open(str(path), "wb") as audio:
+                audio.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+                audio.writeframes(b"\0\0" * 96000)
+            reference["range"] = [0, 2]
+        files[name] = str(path)
+        media.append(reference)
+
+    def request(items):
+        return {"version": 2, "prompt": "Use every declared reference.", "duration": 6, "media": items}
+
+    prepared = prepare.prepare_request(normalize_request(request(media[:limit])), asset_map=files)
+    plural = {"image": "images", "video": "videos", "audio": "audios"}[modality]
+    assert [row["slot"] for row in prepared["conditioning_measurements"]] == [
+        f"ref_{plural}.ref_{modality}_{index}" for index in range(limit)]
+    with pytest.raises(prepare.PreparationError,
+                       match=rf"builder slots .*{modality} has {limit + 1} references \(limit {limit}\)"):
+        prepare.prepare_request(normalize_request(request(media)), asset_map=files, out_dir=tmp_path / "refused")
+    assert not list((tmp_path / "refused").rglob("workflow.py"))
+    for flag in (True, False):
+        with pytest.raises(H3RequestError) as exc:
+            normalize_request({**request(media), "continuation": flag})
+        assert str(exc.value) == "request contains unsupported field(s): continuation"
 
 
 @pytest.mark.parametrize("frames, warned", [(123, True), (124, False), (362, False), (363, True)])
 def test_preparation_reports_duration_warning(monkeypatch, frames, warned):
-    req = H3Request({"version": 2, "media": [], "continuation": False, "duration": frames / 24}, "test")
+    req = normalize_v2({"version": 2, "prompt": "A scene", "media": [], "duration": f"{frames}/24"})
     monkeypatch.setattr(prepare, "_resolve_assets", lambda *_: [])
     monkeypatch.setattr(prepare, "_validate_mask_assets", lambda *_: None)
     monkeypatch.setattr(prepare, "_check_source_av_rates", lambda *_: None)
@@ -328,8 +375,8 @@ def test_character_swap_requires_each_minimum_reference():
     for missing in ("image", "video"):
         refs = [{"role": "reference", "modality": kind} for kind in ("image", "video") if kind != missing]
         with pytest.raises(H3RequestError, match="references"):
-            _validate_character_swap_media(settings, refs, False)
-    _validate_character_swap_media(settings, [{"role": "reference", "modality": kind} for kind in ("image", "video")], False)
+            _validate_character_swap_media(settings, refs)
+    _validate_character_swap_media(settings, [{"role": "reference", "modality": kind} for kind in ("image", "video")])
 
 
 @pytest.mark.parametrize("modality", ["video", "audio"])
@@ -443,7 +490,7 @@ def test_exact_trim_ticks_refuse_short_clip_and_excess_total(monkeypatch, tmp_pa
 
 @pytest.mark.parametrize("frames, accepted", [(3592, True), (3593, False), (3600, False)])
 def test_preparation_rejects_lengths_outside_node_grid(monkeypatch, frames, accepted):
-    req = H3Request({"version": 2, "media": [], "continuation": False, "duration": frames / 24}, "test")
+    req = normalize_v2({"version": 2, "prompt": "A scene", "media": [], "duration": f"{frames}/24"})
     monkeypatch.setattr(prepare, "_resolve_assets", lambda *_: [])
     monkeypatch.setattr(prepare, "_validate_mask_assets", lambda *_: None)
     monkeypatch.setattr(prepare, "_check_source_av_rates", lambda *_: None)
@@ -461,19 +508,24 @@ def test_masked_reference_bindings_are_provisional_and_audio_total_unknown(monke
     Image.new("RGB", (32, 32)).save(image)
     video = tmp_path / "reference.mp4"
     video.touch()
-    items = [
-        {"occurrence_id": "a", "asset": "a", "role": "reference", "modality": "image"},
-        {"occurrence_id": "b", "asset": "b", "role": "reference", "modality": "image"},
-        {"occurrence_id": "v", "asset": "v", "role": "reference", "modality": "video", "audio": True},
-        {"occurrence_id": "source", "asset": "s", "role": "timeline", "modality": "video", "edit": [{"guides": ["b"]}]},
-    ]
+    request = normalize_v2({
+        "version": 2, "prompt": "Edit the selected source region.", "duration": 6,
+        "media": [
+            {"id": "a", "asset": "a", "role": "reference", "modality": "image"},
+            {"id": "b", "asset": "b", "role": "reference", "modality": "image"},
+            {"id": "v", "asset": "v", "role": "reference", "modality": "video", "audio": True},
+            {"id": "source", "asset": "s", "role": "timeline", "modality": "video", "at": 0,
+             "range": [0, 6], "edit": [{"stream": "video", "during": [0, 6],
+                                         "mask": {"full_frame": True}, "guides": ["b"]}]},
+        ],
+    })
     records = [{"asset": name, "status": "resolved", "path": str(path)} for name, path in [("a", image), ("b", image), ("v", video), ("s", video)]]
     monkeypatch.setattr(prepare, "_resolve_assets", lambda *_: records)
     monkeypatch.setattr(prepare, "_probe_conditioning", lambda path: {"streams": [{"codec_type": "video", "width": 32, "height": 32}] if path == image else [{"codec_type": "video", "duration": "3"}, {"codec_type": "audio", "duration": "3"}]})
     monkeypatch.setattr(prepare, "_validate_mask_assets", lambda *_: None)
     monkeypatch.setattr(prepare, "_check_source_av_rates", lambda *_: None)
     monkeypatch.setattr(prepare, "_v2_mask_schedule", lambda *_args, **_kwargs: {"status": "ready"})
-    result = prepare.prepare_request(H3Request({"version": 2, "media": items, "continuation": False, "duration": 6}, "test"))
+    result = prepare.prepare_request(request)
     assert result["conditioning_measurements"][1]["tag"] is None
     assert result["conditioning_measurements"][1]["slot"] is None
     assert result["conditioning_measurements"][1]["binding_status"] == "provisional_until_lowering"
@@ -509,8 +561,11 @@ def test_exact_trim_totals_with_nonzero_starts(monkeypatch, tmp_path):
 def test_continuation_resource_estimate_uses_actual_raw_extension(monkeypatch):
     from fractions import Fraction
     from astrid.packs.h3_av.shared.timing import plan_continuation
-    timeline = {"occurrence_id": "source", "asset": "clip", "role": "timeline", "modality": "video", "resolved_range": [0, 120]}
-    request = H3Request({"version": 2, "media": [timeline], "continuation": True, "duration": 8}, "test")
+    request = normalize_v2({
+        "version": 2, "prompt": "Continue the source clip.", "duration": 8,
+        "media": [{"id": "source", "asset": "clip", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 5]}],
+    })
     monkeypatch.setattr(prepare, "_resolve_assets", lambda *_: [])
     monkeypatch.setattr(prepare, "_validate_mask_assets", lambda *_: None)
     monkeypatch.setattr(prepare, "_check_source_av_rates", lambda *_: None)
@@ -624,7 +679,7 @@ def test_planner_persists_and_reloads_classified_uses_for_each_pass(tmp_path):
         {"id": "speaker", "asset": "voice", "role": "reference", "modality": "audio", "range": [2, 4]},
     ]}
     result = plan_request(normalize_request(raw), asset_map={"scene": str(source), "voice": str(voice)}, out_dir=tmp_path / "plan")
-    assert result["pass_count"] == 3
+    assert result["pass_count"] == 1
     from astrid.packs.h3_av.shared.compose import CompositionError, compose_candidate
     joint = json.loads(Path(result["preparation_path"]).read_text())
     assert joint["status"] == "prepared"

@@ -882,6 +882,74 @@ def test_engine_survives_two_finite_client_exits_and_uses_existing_vibe_registry
     assert len(list(Path(client.control).glob("*.json"))) == 1
 
 
+def _cpu_source_patch_operation(root, recipe, source, operation):
+    from astrid.core.generation.engine_runner import _HELPER_SCHEMA
+    from astrid.core.generation.engine_runner_target import dispatch
+
+    payload = {"schema": _HELPER_SCHEMA, "engine": recipe.engine, "platform": recipe.platform,
+               "root": str(root), "recipe_sha256": recipe_digest(recipe),
+               "helper_sha256": _sha(helper_manifest(recipe)), "source": source}
+    result = dispatch(operation, payload)
+    assert result["schema"] == _HELPER_SCHEMA and result["operation"] == operation
+    return result["facts"]
+
+
+def _stage_cpu_custom_source_patches(root, recipe):
+    for source in sorted({patch.source for patch in recipe.source_patches}):
+        _cpu_source_patch_operation(root, recipe, source, "apply-source-patches")
+        assert _cpu_source_patch_operation(root, recipe, source, "verify-source-patches") == {"changed": False}
+
+
+def test_cpu_custom_source_patches_before_receipt(tmp_path, monkeypatch):
+    from astrid.core.generation import engine_recipe
+    from astrid.core.generation.engine_contracts import DataRef, IntegrityError
+
+    canonical = load_recipe("comfyui", PLATFORM)
+    assert canonical.source_patches
+    sources = {source.name: source for source in canonical.sources}
+    # Independent, offline before-byte witnesses. Keep the actual packaged
+    # replacement references and after digests, not synthetic replacements.
+    before = {patch: (patch.path + "\nCPU before witness\n").encode() for patch in canonical.source_patches}
+    recipe = replace(canonical, source_patches=tuple(
+        replace(patch, sha256_before=hashlib.sha256(before[patch]).hexdigest())
+        for patch in canonical.source_patches))
+    monkeypatch.setattr(engine_recipe, "load_recipe", lambda engine, platform: recipe)
+    paths = {}
+    for patch, data in before.items():
+        path = tmp_path / sources[patch.source].relative_path / patch.path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        paths[patch] = path
+
+    for source in sorted({patch.source for patch in canonical.source_patches}):
+        with pytest.raises(IntegrityError, match="source patch digest mismatch"):
+            _cpu_source_patch_operation(tmp_path, recipe, source, "verify-source-patches")
+    assert all(path.read_bytes() == before[patch] for patch, path in paths.items())
+
+    _stage_cpu_custom_source_patches(tmp_path, recipe)
+    after = {}
+    for patch, path in paths.items():
+        _, expected = engine_recipe._read_ref(DataRef(patch.replacement, patch.sha256_after))
+        after[patch] = expected
+        assert path.read_bytes() == expected
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == patch.sha256_after
+    for source in sorted({patch.source for patch in canonical.source_patches}):
+        assert _cpu_source_patch_operation(tmp_path, recipe, source, "verify-source-patches") == {"changed": False}
+
+    patch = canonical.source_patches[0]
+    unexpected = b"unexpected CPU source bytes"
+    paths[patch].write_bytes(unexpected)
+    for operation in ("verify-source-patches", "apply-source-patches"):
+        with pytest.raises(IntegrityError, match="source patch digest mismatch"):
+            _cpu_source_patch_operation(tmp_path, recipe, patch.source, operation)
+        assert paths[patch].read_bytes() == unexpected
+    with pytest.raises(IntegrityError, match="source patch digest mismatch"):
+        _stage_cpu_custom_source_patches(tmp_path, recipe)
+    assert all(path.read_bytes() == (unexpected if p == patch else after[p])
+               for p, path in paths.items())
+    assert not (tmp_path / ".astrid-engine" / "install.json").exists()
+
+
 @pytest.fixture
 def cpu_h3_install(session, monkeypatch, request):
     """CPU inventory for the real receipt/preflight path, without GPU downloads.
@@ -1004,7 +1072,8 @@ def cpu_h3_install(session, monkeypatch, request):
         "bytes": len(model), "sha256": hashlib.sha256(model).hexdigest(),
     }]}
     model_results = [DownloadResult("cpu-model", str(model_path), "skipped", len(model), hashlib.sha256(model).hexdigest(), True, 0)]
-    if getattr(request, "param", None) == "outer":
+    if (getattr(request, "param", None) == "outer"
+            or getattr(request, "include_h3_model_inventory", False)):
         from tests.helpers.h3_native_engine import prepare_outer_service
 
         # The outer profile replaces this one-model resolver inventory with
@@ -1016,7 +1085,12 @@ def cpu_h3_install(session, monkeypatch, request):
         # validates those pins before resolving the local, hash-checked bytes.
         for model in model_lock["models"]:
             pinned = pinned_models[model["destination"]]
-            model.update(repository=pinned.repository, revision=pinned.revision, path=pinned.path, url=pinned.url)
+            model.update(repository=pinned.repository, revision=pinned.revision, path=pinned.path, url=pinned.url,
+                         bytes=pinned.bytes, sha256=pinned.sha256)
+        results_by_name = {row["name"]: row for row in model_lock["models"]}
+        model_results = [replace(result, bytes=results_by_name[result.model]["bytes"],
+                                 sha256=results_by_name[result.model]["sha256"])
+                         for result in model_results]
     model_bytes = _json(model_lock).encode()
     (fixture / "models.json").write_bytes(model_bytes)
     source = root / "runtime/vibecomfy"
@@ -1048,6 +1122,28 @@ def cpu_h3_install(session, monkeypatch, request):
                        else ["git", "remote", "add", "origin", spec.pin.repository])
             subprocess.run(command,
                            cwd=root / spec.relative_path, check=True, capture_output=True, timeout=5)
+        elif getattr(request, "include_custom_sources", False):
+            # An opt-in public managed-route fixture keeps the exact pinned
+            # custom-node source trees, while retaining the CPU-only lock and
+            # model-free install profile below. These are real shallow Git
+            # checkouts at the product recipe revisions, not receipt-only
+            # declarations or generated output stand-ins.
+            checkout = root / spec.relative_path
+            checkout.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "clone", "--quiet", "--filter=blob:none", "--no-checkout",
+                            "--depth=1", spec.pin.repository, str(checkout)],
+                           check=True, capture_output=True, timeout=180)
+            subprocess.run(["git", "-C", str(checkout), "fetch", "--quiet", "--depth=1",
+                            "origin", spec.pin.revision], check=True, capture_output=True, timeout=180)
+            subprocess.run(["git", "-C", str(checkout), "checkout", "--quiet", "--detach",
+                            spec.pin.revision], check=True, capture_output=True, timeout=60)
+    if getattr(request, "include_custom_sources", False):
+        # The receipt claims an installed source, not a pristine checkout.
+        # Apply the canonical checked patches before any receipt or service.
+        _stage_cpu_custom_source_patches(root, engine_recipe.load_recipe("comfyui", PLATFORM))
+    source_names = {s.name for s in original.sources}
+    if not getattr(request, "include_custom_sources", False):
+        source_names &= {"comfyui", "vibecomfy"}
     program_path = fixture / "bootstrap.py"
     # Real helper dispatch independently recomputes identities against these
     # hash-checked CPU inputs. No service/status/health result is fabricated.
@@ -1060,7 +1156,7 @@ from astrid.core.generation.engine_contracts import DataRef,RequirementsSpec,Sta
 from astrid.core.generation.engine_execution import LocalLinuxExecutionContext
 base=recipes.load_recipe('comfyui',{PLATFORM!r})
 recipe=replace(base,
- sources=tuple(replace(s,pin=replace(s.pin,revision=({comfy_revision!r} if s.name=='comfyui' else {revision!r}))) for s in base.sources if s.name in {{'comfyui','vibecomfy'}}),
+ sources=tuple(replace(s,pin=replace(s.pin,revision=({comfy_revision!r} if s.name=='comfyui' else {revision!r} if s.name=='vibecomfy' else s.pin.revision))) for s in base.sources if s.name in {source_names!r}),
  environments=(replace(base.environments[0],name='cpu',relative_path={environment_relative!r},python_version={sys.version.split()[0]!r},uv_version={uv_version!r},requirements=RequirementsSpec('packaged',DataRef('cpu-fixture/requirements.lock',{hashlib.sha256(lock).hexdigest()!r}),(),(),None),final_wheels=(),node_lock=None,source_installs=()),),
  primary_environment='cpu',models_lock=DataRef('cpu-fixture/models.json',{hashlib.sha256(model_bytes).hexdigest()!r}),
  start=StartSpec({original.start.argv!r},{str(comfy)!r},{{'VIBECOMFY_HEADLESS':'1','VIBECOMFY_MODELS_ROOT':'{{models_root}}'}},'127.0.0.1',{original.start.port}),

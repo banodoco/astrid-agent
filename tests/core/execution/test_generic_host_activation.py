@@ -305,9 +305,9 @@ def test_remote_socket_receiver_rejects_overlong_unix_path(tmp_path) -> None:
 
 
 def test_remote_socket_receiver_refuses_windows_before_socket_creation(monkeypatch) -> None:
-    attrs = vars(generic_host.os).copy()
+    attrs = vars(generic_host.filesystem).copy()
     attrs["name"] = "nt"
-    monkeypatch.setattr(generic_host, "os", SimpleNamespace(**attrs))
+    monkeypatch.setattr(generic_host, "filesystem", SimpleNamespace(**attrs))
     calls = []
 
     def allocate_socket(*args, **kwargs):

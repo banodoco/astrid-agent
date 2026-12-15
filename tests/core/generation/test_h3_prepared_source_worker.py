@@ -25,6 +25,7 @@ def frozen_source(tmp_path: Path) -> dict[str, object]:
     engine_facts.install(comfyui_facts())
     source = _video(tmp_path / "source.mp4", 3)
     document = json.loads(REQUEST.read_text(encoding="utf-8"))
+    del document["continuation"]
     document["media"][0]["asset"]["id"] = "source"
     request = normalize_request(document)
     request_path = tmp_path / "request.json"
@@ -36,7 +37,8 @@ def frozen_source(tmp_path: Path) -> dict[str, object]:
     source_path = Path(prepared["assets"][0]["path"])
     prepared_sha256 = conform["output"]["sha256"]
     envelope = {
-        "version": 1,
+        "version": 2,
+        "contribution_snapshot": prepared["job"]["contribution_snapshot"],
         "request_digest": request.digest,
         "asset": "source",
         "managed_source": {
@@ -132,7 +134,7 @@ def test_h3_worker_trusts_sealed_measurement_without_probing_again(
     calls = []
     source_path = Path(frozen_source["source_path"])
     expected_command = [shutil.which("ffprobe"), "-v", "error", "-select_streams", "v:0",
-                        "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x",
+                        "-show_entries", "stream=width,height", "-of", "json",
                         str(source_path)]
     expected_kwargs = {"check": True, "capture_output": True, "text": True, "timeout": 30}
 

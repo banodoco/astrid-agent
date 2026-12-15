@@ -47,6 +47,23 @@ Controls whether the pack is installed by default or must be opted into.
 - `default` — Installed by default but can be removed. Most scaffolded packs.
 - `optional` — Must be explicitly installed.
 
+### Soft default companions
+
+A v3 pack may declare a list of canonical pack IDs in `default_addons`.
+This is a soft installation preference, separate from taxonomy and
+`dependencies.packs`. It does not declare a repository, version, permission
+or hard dependency. An independently installed companion can hard-require
+its host without creating a hard dependency cycle. Missing or unapproved
+optional companions do not make a host incompatible. An installer may select
+a new companion only from the same exact approved source group; removal,
+disable and existing user ownership take precedence. Shared companions
+are selected once; soft cycles are diagnostic, not dependency errors.
+The frozen release pin map is the sole approval source. Optional
+`requested_packs` distinguishes requested roots from approved candidates;
+without it the existing all-roots behavior is retained. The group removal
+record is also the group opt-out (disable) record; a deliberate explicit
+re-add clears it. Managed-source disable state is not a group-choice store.
+
 ### `pack_type`
 
 Describes the pack's structural role:

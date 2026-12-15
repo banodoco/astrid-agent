@@ -1,4 +1,5 @@
 from __future__ import annotations
+from dataclasses import replace
 
 import dataclasses
 import json
@@ -164,7 +165,7 @@ def test_manifest_registers_static_raw_command_backend() -> None:
     assert manifest.operations == ("render", "support")
     assert manifest.required_permissions == ("project_files", "subprocess")
     assert manifest.required_binaries == ("ffmpeg", "ffprobe")
-    assert manifest.capabilities["clip_types"] == ["media", "text"]
+    assert manifest.capabilities["clip_types"] == ["media", "audio", "text"]
     assert manifest.capabilities["features"] == {
         "media_only": False,
         "text_overlay": True,
@@ -321,7 +322,8 @@ def test_build_render_command_encodes_visual_only_without_synthesizing_silence(
         "[0:v]trim=start=0.000000:end=2.000000,setpts=PTS-STARTPTS,"
         "scale=1920:1080:force_original_aspect_ratio=decrease:out_color_matrix=bt709:out_range=tv,"
         "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,"
-        "fps=30,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv[v0]" in filters
+        "fps=30,tpad=stop_mode=clone:stop_duration=1,trim=end_frame=60,setpts=PTS-STARTPTS,"
+        "format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv[v0]" in filters
     )
     # The film says what it is: BT.709, limited range, the whole description (an incomplete one is decoded as BT.709 by Chrome).
     colour = argv[argv.index("-colorspace"):argv.index("-colorspace") + 8]
@@ -340,14 +342,14 @@ def test_protocol_render_returns_explicit_rendered_audio_result(
     tmp_path: Path,
 ) -> None:
     timeline_path, assets_path = _write_inputs(tmp_path)
-    seen: dict[str, list[str]] = {}
+    seen: dict[str, object] = {"calls": []}
 
     def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         # Only the ffmpeg call writes its output. Other subprocess calls (e.g. a
         # `git ... HEAD` provenance check) must not write "ffmpeg-video" to a
         # file named HEAD in the working directory; they get empty output.
         if Path(str(argv[0])).name.startswith("ffmpeg"):
-            seen["argv"] = argv
+            seen["calls"].append(argv)
             output = Path(argv[-1])
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_bytes(b"ffmpeg-video")
@@ -377,18 +379,27 @@ def test_protocol_render_returns_explicit_rendered_audio_result(
         mock.patch.object(ffmpeg, "ffprobe_metadata_strict", return_value=probe),
         mock.patch.object(ffmpeg, "validate_render_result") as validate,
         mock.patch.object(
+            ffmpeg.remotion_backend.gen_effect_registry,
+            "compute_generated_registry_state",
+            side_effect=AssertionError("FFmpeg must not generate registry state"),
+        ),
+        mock.patch.object(
             ffmpeg.remotion_backend,
             "_effective_registry_state",
-            return_value={"hash": "registry"},
+            side_effect=AssertionError("FFmpeg must not compute Remotion registry state"),
         ),
         mock.patch.object(
             ffmpeg.remotion_backend._shared,
             "_active_pack_order_for_provenance",
-            return_value=[],
+            side_effect=AssertionError("FFmpeg child must use handed-off pack order"),
         ),
     ):
         result = ffmpeg._protocol_render(
-            _request(timeline_path, assets_path),
+            replace(_request(timeline_path, assets_path), backend_config={ffmpeg.BACKEND_ID: {"active_pack_order": []}}),
+            workspace=tmp_path,
+        )
+        ffmpeg._protocol_render(
+            replace(_request(timeline_path, assets_path), backend_config={ffmpeg.BACKEND_ID: {"active_pack_order": []}}),
             workspace=tmp_path,
         )
 
@@ -398,9 +409,16 @@ def test_protocol_render_returns_explicit_rendered_audio_result(
     assert result.audio_ownership is AudioOwnership.RENDERED
     assert result.video.profile.audio_sample_rate == 48000
     assert result.video.duration_frames == 60
-    assert result.backend_fragments[ffmpeg.BACKEND_ID]["renderer"] == "ffmpeg"
-    assert seen["argv"][-1] == str(tmp_path / "outputs" / "result.mp4")
-    validate.assert_called_once()
+    fragment = result.backend_fragments[ffmpeg.BACKEND_ID]
+    assert fragment["registry_hash"] is None
+    assert fragment["registry_state"] == {"hash": None, "reason": "rendering.ffmpeg uses no Remotion elements"}
+    assert fragment["active_pack_order"] == []
+    assert fragment["renderer"] == "ffmpeg"
+    assert seen["calls"][0][-1] == str(tmp_path / "outputs" / "result.mp4")
+    assert seen["calls"][0][seen["calls"][0].index("-c:a") + 1] == "aac"
+    assert len(seen["calls"]) == 2  # One render per invocation; no AAC extraction.
+    assert seen["calls"][1][seen["calls"][1].index("-c:a") + 1] == "aac"
+    assert validate.call_count == 2
 
 
 def test_raw_render_adapter_writes_render_result_json(tmp_path: Path) -> None:

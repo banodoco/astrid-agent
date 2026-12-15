@@ -52,12 +52,12 @@ def test_plain_video_ref_selects_and_conforms_whole_target_frames(tmp_path: Path
         {"prompt": "Preserve the audiovisual scene."}, {"video_ref": str(source)}, facts,
     )
     request = normalize_request(document)
-    start, end = request.value["source"]["range"]
+    start, end = request.value["media"][0]["range"]
     selected_frames = Fraction(str(end)) * 24
     assert start == 0
     assert selected_frames.denominator == 1
     assert selected_frames == 78
-    assert request.value["output"]["duration"] == 78 / 24
+    assert request.value["duration"] == 78 / 24
     assert assets == {"video_ref": str(source)}
 
     preparation = prepare_request(request, asset_map=assets, out_dir=tmp_path / "prepared")

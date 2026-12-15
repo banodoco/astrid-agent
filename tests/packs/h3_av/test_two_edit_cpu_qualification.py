@@ -78,14 +78,12 @@ def test_two_edit_local_action_cpu_qualification(tmp_path, monkeypatch, capfd):
                     "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
                     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
                     "-shortest", str(source)], check=True, capture_output=True)
-    spec = {"version": 2, "duration": 1, "prompt": "Change the selected regions.",
-            "media": [{"id": "source", "asset": "source.mp4", "role": "timeline",
-                       "modality": "video", "at": {"frame": 0}, "range": [0, 1],
-                       "edit": [{"stream": "video", "during": [0, 1],
-                                 "mask": {"rectangle": [0, 0, 256, 256]}},
-                                {"stream": "video", "during": [0, 1],
-                                 "mask": {"rectangle": [768, 320, 256, 256]}}]}],
-            "settings": {}}
+    spec = {"version": 1, "operation": "edit", "source": {"asset": "source.mp4", "range": [0, 1]},
+            "output": {"duration": 1}, "content": {"prompt": "Change the selected regions."},
+            "changes": {"video": [
+                {"during": [0, 1], "area": {"rectangle": [0, 0, 256, 256]}, "action": "generate"},
+                {"during": [0, 1], "area": {"rectangle": [768, 320, 256, 256]}, "action": "generate"}],
+                "audio": []}, "references": [], "overrides": {}}
     request = tmp_path / "spec.json"
     request.write_text(json.dumps(spec))
     asset_map = tmp_path / "assets.json"

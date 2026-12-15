@@ -176,6 +176,8 @@ def _dispatch_status(args: list[str]) -> int:
         print(json.dumps(diagnostic, indent=2, sort_keys=True))
         return 0 if diagnostic["problemCode"] is None else 1
     from astrid.core.gateway.diagnostics import redact_for_shared
+    from astrid.core.rendering.remotion_runtime import renderer_status
+    renderer = renderer_status()
     workspace_data = redact_for_shared(dict(workspace.data)) if parsed.shared and workspace else (dict(workspace.data) if workspace else {})
     status_data = redact_for_shared(dict(status.data)) if parsed.shared and status else (dict(status.data) if status else {})
     payload = {
@@ -188,6 +190,7 @@ def _dispatch_status(args: list[str]) -> int:
             "compute_worker": "unavailable",
             "optional_contribution_auth": "local-present-unverified" if contributor_key_present() else "no-local-key",
         },
+        "renderer": renderer,
         "effects": ["observe"],
         "authorization_required": False,
         "diagnostic": diagnostic,
@@ -198,6 +201,7 @@ def _dispatch_status(args: list[str]) -> int:
         print("Astrid status")
         for key, value in payload["readiness"].items():
             print(f"{key.replace('_', ' ')}: {value}")
+        print(f"renderer: {renderer['detail']}")
         if payload["ok"]:
             try:
                 from astrid.sdk.client import AstridClient

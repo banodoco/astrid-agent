@@ -33,3 +33,22 @@ def test_effect_diff_rejects_contradictory_bool_numeric_mirrors():
         effect_diff(closure({'registry': {'flag': True}, 'config': {'registry': {'flag': 1}}}),
                     closure({'config': {}}))
     assert error.value.kind == 'capture_mismatch'
+
+
+def test_effect_diff_preserves_numeric_representation_and_divergent_mirrors():
+    old = {'config': {'clips': [{'id': 'a', 'from': 0.0}]},
+           'clips': [{'id': 'a', 'from': 0.0}]}
+    new = copy.deepcopy(old)
+    new['clips'][0]['from'] = 0
+    effects = effect_diff(closure(old), closure(new))
+    assert len(effects) == 1
+    assert effects[0]['path'] == []
+    assert type(effects[0]['value']['clips'][0]['from']) is int
+    assert type(effects[0]['value']['config']['clips'][0]['from']) is float
+    assert effect_diff(closure(new), closure(new)) == []
+
+    same_mirrors = copy.deepcopy(old)
+    same_mirrors['clips'][0]['from'] = same_mirrors['config']['clips'][0]['from'] = -0.0
+    effects = effect_diff(closure(old), closure(same_mirrors))
+    assert effects[0]['path'] == ['config', 'clips', 'id:a', 'from']
+    assert str(effects[0]['value']) == '-0.0'

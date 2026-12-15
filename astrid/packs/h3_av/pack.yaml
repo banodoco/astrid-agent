@@ -27,6 +27,8 @@ description: Prepare, compile, execute, compose, and verify flexible MiniMax H3 
 dependencies:
   packs:
   - vibecomfy
+default_addons:
+- h3_nkd_steering
 keywords:
 - h3
 - minimax
@@ -45,14 +47,41 @@ agent:
   normal_entrypoints:
   - generate video --entry h3
   required_context:
-  - schemas/request.v1.json
-  - profiles/native-v1.yaml
+  - docs/SKILL.md
+  - docs/reference.md
+  - docs/recipes/source-free.json
 documentation:
   kind: skill
   path: docs/SKILL.md
 resources:
 - kind: skill
-  path: docs/recast-scene/SKILL.md
+  path: docs/retake/SKILL.md
+- kind: skill
+  path: docs/retake/setup/SKILL.md
+- kind: skill
+  path: docs/retake/story/SKILL.md
+- kind: skill
+  path: docs/retake/previs/SKILL.md
+- kind: skill
+  path: docs/retake/shots/SKILL.md
+- kind: skill
+  path: docs/retake/materials/SKILL.md
+- kind: skill
+  path: docs/retake/voice/SKILL.md
+- kind: skill
+  path: docs/retake/takes/SKILL.md
+- kind: skill
+  path: docs/retake/finish/SKILL.md
+- kind: documentation
+  path: docs/retake/previs/playbook.md
+- kind: documentation
+  path: docs/retake/previs/staging.md
+- kind: documentation
+  path: docs/retake/shots/shot-types.md
+- kind: documentation
+  path: docs/reference.md
+- kind: documentation
+  path: docs/retake/checklist.md
 - kind: documentation
   path: README.md
 - kind: implementation
@@ -91,15 +120,3 @@ resources:
   path: workflows/lanpaint_h3_av_generalized/workflow.py
 - kind: workflow
   path: workflows/lanpaint_h3_av_generalized/workflow.vibe.json
-- kind: workflow
-  path: workflows/native_h3_continuation/source.json
-- kind: workflow
-  path: workflows/native_h3_continuation/workflow.py
-- kind: workflow
-  path: workflows/native_h3_continuation/workflow.vibe.json
-- kind: workflow
-  path: workflows/native_h3_continuation_refs/source.json
-- kind: workflow
-  path: workflows/native_h3_continuation_refs/workflow.py
-- kind: workflow
-  path: workflows/native_h3_continuation_refs/workflow.vibe.json

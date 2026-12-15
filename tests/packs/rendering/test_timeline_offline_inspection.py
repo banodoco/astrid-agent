@@ -114,7 +114,7 @@ def test_receipt_keeps_event_omission_counts_and_window_details(tmp_path):
     assert event_coverage["omissions"][0]["requested_window_frames"] == [24, 48]
 
 
-def test_receipt_keeps_component_and_paired_surface_settings(tmp_path):
+def test_receipt_keeps_component_settings(tmp_path):
     snapshot = {
         "project_slug": "demo", "timeline_id": "main", "render_run_id": "run",
         "video_digest": "sha256:video", "fps_rational": [30, 1], "duration_frames": 90,
@@ -132,17 +132,6 @@ def test_receipt_keeps_component_and_paired_surface_settings(tmp_path):
                 "step_frames_rational": [6, 1], "resolution": [640, 360],
             },
             "coverage": {},
-            "static_surface": {
-                "schema": "astrid.timeline-static-surface.v2", "mode": "paired_rows",
-                "components": ["output", "inputs"], "columns": 5, "page_size": 5,
-                "page_count": 1, "row_count": 1, "axis": "linear_half_open_seconds",
-                "canonical_input_tracks": ["picture", "audio"],
-                "rows": [{
-                    "index": 1, "start_seconds": 0.0, "end_seconds": 2.0,
-                    "output_card_count": 5, "card_ids": ["frame-1"],
-                    "input_tracks": ["picture"],
-                }],
-            },
         },
         snapshot,
         tmp_path,
@@ -152,11 +141,9 @@ def test_receipt_keeps_component_and_paired_surface_settings(tmp_path):
     assert receipt["sampling"]["density"] == {"mode": "every_frames", "value": 6}
     assert receipt["sampling"]["step_frames_rational"] == [6, 1]
     assert receipt["sampling"]["resolution"] == [640, 360]
-    assert receipt["static_surface"]["mode"] == "paired_rows"
-    assert receipt["static_surface"]["rows"][0]["input_tracks"] == ["picture"]
 
 
-def test_summary_exposes_sampling_and_surface_contract(tmp_path):
+def test_summary_exposes_sampling(tmp_path):
     manifest, _ = make_bundle(
         tmp_path,
         count=1,
@@ -167,10 +154,6 @@ def test_summary_exposes_sampling_and_surface_contract(tmp_path):
                 "mode": "interval", "density": {"mode": "every_frames", "value": 6},
                 "step_frames_rational": [6, 1], "resolution": [640, 360],
             },
-            "static_surface": {
-                "mode": "paired_rows", "columns": 5, "page_count": 1,
-                "canonical_input_tracks": ["picture"],
-            },
         },
     )
 
@@ -179,7 +162,6 @@ def test_summary_exposes_sampling_and_surface_contract(tmp_path):
     assert record["components"] == ["output", "inputs"]
     assert record["sampling"]["step_frames_rational"] == [6, 1]
     assert record["sampling"]["resolution"] == [640, 360]
-    assert record["static_surface"]["mode"] == "paired_rows"
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -273,3 +255,4 @@ def test_cli_does_not_bootstrap_runtime_and_errors_stay_small(tmp_path, monkeypa
     assert json.loads(output)["data"]["records"][0]["frame"] == 4
     assert dispatch._dispatch_timelines(["inspect", "--manifest", str(manifest), "--bogus", "x" * 10000]) == 2
     assert len(capsys.readouterr().out.encode()) < 1024
+

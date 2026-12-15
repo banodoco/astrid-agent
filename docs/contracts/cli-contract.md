@@ -101,6 +101,7 @@ The gateway families and their verbs:
   pack, while `render` accepts a pinned canonical timeline and follows its
   task to terminal completion by default. `--detach` is the explicit
   admission-only mode and reports `state=admitted`.
+
 - **`media`** — `import`, `list`, `show`, `verify`, `relate`.
   The only supported realm is the runtime-managed `managed_local` CAS;
   reference-in-place (`external_local`), `remote`, and `relocate` are not
@@ -144,6 +145,13 @@ Nested mounts (manifest-declared, never top-level):
 - **`media references`** — `create`, `update`, `archive`, `associate`,
   `link`, `set-primary`, `list`, `show`.
 - **`timelines shots`** — project-level reusable `list`, `create`, `show`, `add`, `remove`, `reorder`.
+
+`timelines visualize` shows one overview tile per cut when no window is given.
+Use `--range A..B` for a scan, `--at T` or `--frame N` for one frame, and
+`--cut N` for a cut's motion sheet. `--show audio,words,tracks` adds aligned
+strips below the frames; `--hide` removes strips. Use `--columns N`,
+`--size WxH`, and `--layer NAME` to customize the page. `--plan` reports the
+requested evidence without capture.
 
 There is no `next` / `status` / `attach` / `start` / `ack` surface: the
 legacy task-mode CLI was retired with the filesystem task-run store. Pack

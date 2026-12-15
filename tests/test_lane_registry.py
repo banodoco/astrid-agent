@@ -33,7 +33,12 @@ def _jobs_by_name() -> dict[str, dict]:
 
 
 def _pytest_commands(job: dict) -> list[str]:
-    return [step["run"] for step in job["steps"] if "pytest" in step.get("run", "")]
+    """The pytest command lines of a job: a step's own, or the one in the engine lane's script that a step runs."""
+    commands = [step["run"] for step in job["steps"] if "pytest" in step.get("run", "")]
+    for step in job["steps"]:
+        for script in re.findall(r"(scripts/worker-env/h3-engine-deps\.sh)\s+run\b", step.get("run", "")):
+            commands += [line for line in (REPO / script).read_text(encoding="utf-8").splitlines() if "-m pytest" in line]
+    return commands
 
 
 def _marker_expression(command: str) -> str | None:
@@ -89,3 +94,13 @@ def test_windows_native_job_is_blocking() -> None:
     for job_name in lanes.LANES["windows_native"].jobs:
         job = _jobs_by_name()[job_name]
         assert not job.get("continue-on-error", False), f"{job_name} must fail CI when native Windows checks fail"
+
+
+def test_engine_deps_job_runs_the_lane_and_leaves_only_the_lock_versioned_checks_to_the_preflight() -> None:
+    job = _jobs_by_name()[lanes.ENGINE_DEPS]
+    run = next(step["run"] for step in job["steps"] if "h3-engine-deps.sh run" in step.get("run", ""))
+    marked = {str(path.relative_to(REPO)) for path in (REPO / "tests").rglob("test_*.py")
+              if "pytest.mark.engine_deps" in path.read_text(encoding="utf-8")}
+    left = set(re.findall(r"--ignore=(\S+)", run))
+    assert left < marked
+    assert left == {"tests/core/generation/test_source_patch_config_cpu.py", "tests/core/generation/test_source_patch_equivalence_cpu.py"}

@@ -60,8 +60,20 @@ elif args[:2] == ["engines", "status"]:
 elif args[:2] == ["action", "run"]:
     request = json.loads(pathlib.Path(option("--request")).read_text())
     assets = json.loads(pathlib.Path(option("--asset-map")).read_text())
+    assert request["version"] == 2
+    def asset_id(value):
+        return value.get("id", value.get("asset")) if isinstance(value, dict) else value
+    needed = {asset_id(row["asset"]) for row in request["media"]}
+    for row in request["media"]:
+        for edit in row.get("edit", []):
+            mask = edit.get("mask")
+            if isinstance(mask, str):
+                needed.add(mask)
+            elif isinstance(mask, dict) and "asset" in mask:
+                needed.add(asset_id(mask["asset"]))
+    assert needed <= assets.keys()
     assert assets and all(pathlib.Path(value).is_file() for value in assets.values())
-    seconds = request["output"]["duration"]
+    seconds = request["duration"]
     record("h3:" + str(seconds))
     prompt = {"1":{"class_type":"VHS_VideoCombine", "inputs":{"save_output":True, "seconds":seconds}}}
     base = os.environ["POD_JOBS_COMFY_URL"]
@@ -80,7 +92,7 @@ elif args[:2] == ["action", "run"]:
     receipt.write_text(json.dumps({"states":{"final_composition_publication":{"status":"verified", "evidence":{"publication":{"object_id":"sha256:" + hashlib.sha256(video).hexdigest()}}}}, "publication_contract":{"final_composition_publication":"verified"}}))
     manifest = out / "05-compose/retrieved/composition-manifest.json"
     manifest.parent.mkdir(parents=True)
-    manifest.write_text(json.dumps({"fixture":"fake-comfy-cpu", "prompt":request["content"]["prompt"], "duration":seconds}))
+    manifest.write_text(json.dumps({"fixture":"fake-comfy-cpu", "prompt":request["prompt"], "duration":seconds}))
     print(json.dumps({"ok":True, "out":str(out), "receipt":str(receipt), "manifest":str(manifest)}))
 else:
     raise SystemExit("unexpected fixture action " + repr(args))
@@ -193,13 +205,15 @@ class LoopbackPod:
             'request = json.loads(base64.b64decode(sys.argv[1]))\n'
             'with pathlib.Path(os.environ["POD_JOBS_SETUP_LOG"]).open("a") as log: log.write("runtime-ready\\n")\n'
             + f'print(json.dumps({{**request, "ready": {not runtime_fail!r}, "stopped": True}}))\n')
-        (scripts / "gpu_sanity.py").write_text(
+        sanity = self.agent_root / "astrid" / "packs" / "runpod" / "gpu_sanity.py"
+        sanity.parent.mkdir(parents=True)
+        sanity.write_text(
             'import argparse,os,pathlib,sys\n'
             'parser = argparse.ArgumentParser()\nparser.add_argument("--venv", required=True)\n'
             'venv = pathlib.Path(parser.parse_args().venv)\nassert venv.is_dir() and venv.parts[-2:] == ("runtime", "venv")\n'
             'with pathlib.Path(os.environ["POD_JOBS_SETUP_LOG"]).open("a") as log: log.write("sanity\\n")\n'
             + f'sys.exit({2 if sanity_fail else 0})\n')
-        monkeypatch.setattr(module, "SANITY_CMD", f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(module.SRC_DIR) / 'astrid-agent/scripts/gpu_sanity.py'))}")
+        monkeypatch.setattr(module, "SANITY_CMD", f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(module.SRC_DIR) / 'astrid-agent/astrid/packs/runpod/gpu_sanity.py'))}")
         self.sources = self.root / "sources"
         for name in module.BUNDLE_TREES[1:]:
             source = self.sources / name

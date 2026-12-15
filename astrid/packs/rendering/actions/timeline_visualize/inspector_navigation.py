@@ -63,7 +63,6 @@ def _base(snapshot: Mapping) -> list[str]:
         args += ['--project', snapshot['project_slug']]
     if isinstance(snapshot.get('timeline_id'), str) and snapshot['timeline_id']:
         args += ['--timeline-slug', snapshot['timeline_id']]
-    args += ['--view', 'filmstrip']
     exact_keys = ('project_slug', 'timeline_id', 'render_run_id', 'video_digest')
     metadata = snapshot.get('metadata') if isinstance(snapshot.get('metadata'), Mapping) else {}
     if metadata.get('selection') == 'composed_frame_capture':

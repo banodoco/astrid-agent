@@ -90,6 +90,30 @@ def test_absolute_launcher_works_with_clean_home_and_unchanged_path(tmp_path):
     assert json.loads(result.stdout)["managed"] == "new"
 
 
+def test_launcher_python_passthrough_uses_current_version_environment(tmp_path):
+    root = tmp_path / "program"
+    version_root = root / "versions" / "v1"
+    python = version_root / "py" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    record = {"root": str(version_root), "python": str(python),
+              "env": {"ASTRID_TEST_MANAGED": "yes", "ASTRID_INSTALL_RELEASE": "13",
+                      "ASTRID_INSTALL_MANAGED_BY": ""}}
+    write_json(version_root / "version.json", record)
+    (root / "current").write_text("v1\n", encoding="utf-8")
+    generated, runner = install(root)
+    source_root = str(Path(__file__).resolve().parents[1])
+    python.write_text(
+        f"#!{sys.executable}\nimport json, os, runpy, sys\n"
+        "if len(sys.argv) > 4 and sys.argv[1:4] == ['-X', 'utf8', '-I']:\n"
+        f"    sys.path.insert(0, {source_root!r})\n"
+        "    script = sys.argv[4]; sys.argv = [script, *sys.argv[5:]]; runpy.run_path(script, run_name='__main__')\n"
+        "else: print(json.dumps([sys.argv[1:], os.environ.get('ASTRID_TEST_MANAGED'), os.environ.get('ASTRID_INSTALL_PROGRAM_ROOT')]))\n",
+        encoding="utf-8")
+    python.chmod(0o755)
+    result = subprocess.run([str(generated), "python", "script.py", "arg"], check=True, capture_output=True, text=True)
+    assert json.loads(result.stdout) == [["script.py", "arg"], "yes", str(root)]
+
+
 def test_generated_runner_windows_handoff_waits_and_keeps_argv_and_environment(tmp_path, monkeypatch):
     root = tmp_path / "Astrid Program Folder"
     version_root = root / "versions" / "v1"

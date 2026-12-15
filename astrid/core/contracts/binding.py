@@ -165,7 +165,12 @@ def _expand_one_input_arg(
         if bool(_field(mapping, "optional", False)):
             return []
         raise BindingError(f"missing mapped input {name!r}")
-    items = _input_items(value)
+    # A json port carries one JSON document; a list value is that document
+    # (e.g. Codex ``extra_refs``), not a set of repeated flag values.
+    if _port_type(port_by_name.get(name)) == "json":
+        items: tuple[Any, ...] = (value,)
+    else:
+        items = _input_items(value)
     if len(items) > 1 and not bool(_field(mapping, "repeatable", False)):
         raise BindingError(f"input {name!r} is not repeatable")
 
