@@ -28,6 +28,7 @@ def test_h3_evidence_survives_cleanup_and_tasks_logs_lists_it(tmp_path, monkeypa
     source = _video(tmp_path / "source.mp4", 3, frames=57)
     generated = _video(tmp_path / "generated.mp4", 4.5)
     request = json.loads(REQUEST.read_text())
+    del request["continuation"]
     request["media"][0]["asset"]["id"] = "source"
     request_path = tmp_path / "request.json"
     request_path.write_text(json.dumps(request), encoding="utf-8")
