@@ -103,10 +103,12 @@ def test_bundle_pin_overrides_same_named_shipped_pin_and_unpinned_is_reported(us
     }]
 
 
-def test_unfamiliar_bundle_pack_apply_refuses_before_mutation(user_bundle, monkeypatch):
+def test_unfamiliar_bundle_pack_apply_refuses_before_mutation(user_bundle, tmp_path, monkeypatch):
     manifests = alignment.catalog_manifests("bundle-align")
     [pack] = manifests[0]["modes"][0]["node_packs"]
-    target = SimpleNamespace(cached_object_info=lambda: None)
+    target = SimpleNamespace(root=tmp_path, models_root=tmp_path, custom_nodes_root=tmp_path / "nodes",
+                             python=sys.executable, url="http://127.0.0.1:8188",
+                             models_lock_sha256="a" * 64, receipt_sha256=None, cached_object_info=lambda: None)
     monkeypatch.setattr(alignment, "inspect_assets", lambda *args, **kwargs: {
         "entries": [{"modes": [{"models": [], "node_packs": [{**pack, "status": "missing"}]}]}],
     })
@@ -190,10 +192,12 @@ def test_wrong_placement_or_recipe_approval_does_not_authorize_bundle(user_bundl
     assert pack["requires_code_consent"]
 
 
-def test_unapproved_verified_bundle_pack_still_refuses_apply(user_bundle, monkeypatch):
+def test_unapproved_verified_bundle_pack_still_refuses_apply(user_bundle, tmp_path, monkeypatch):
     manifests = alignment.catalog_manifests("bundle-align")
     [pack] = manifests[0]["modes"][0]["node_packs"]
-    target = SimpleNamespace(cached_object_info=lambda: None)
+    target = SimpleNamespace(root=tmp_path, models_root=tmp_path, custom_nodes_root=tmp_path / "nodes",
+                             python=sys.executable, url="http://127.0.0.1:8188",
+                             models_lock_sha256="a" * 64, receipt_sha256=None, cached_object_info=lambda: None)
     monkeypatch.setattr(alignment, "inspect_assets", lambda *args, **kwargs: {
         "entries": [{"modes": [{"models": [], "node_packs": [{**pack, "status": "verified"}]}]}],
     })
@@ -204,8 +208,9 @@ def test_unapproved_verified_bundle_pack_still_refuses_apply(user_bundle, monkey
 def test_inspection_never_calls_unapproved_verified_pack_ready(user_bundle, tmp_path, monkeypatch):
     manifests = alignment.catalog_manifests("bundle-align")
     manifests[0]["modes"][0]["unlocked"] = []
-    target = SimpleNamespace(root=tmp_path, models_root=tmp_path, url="http://127.0.0.1:8188",
-                             models_lock_sha256="a" * 64)
+    target = SimpleNamespace(root=tmp_path, models_root=tmp_path, custom_nodes_root=tmp_path / "nodes",
+                             python=sys.executable, url="http://127.0.0.1:8188",
+                             models_lock_sha256="a" * 64, receipt_sha256=None)
     monkeypatch.setattr(alignment, "_pack_state", lambda *args: "verified")
     monkeypatch.setattr(alignment, "workflow_asset_gaps", lambda *args: ([], []))
     report = alignment.inspect_assets(manifests, target, observed={})
