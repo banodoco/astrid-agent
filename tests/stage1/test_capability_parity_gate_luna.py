@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -123,7 +124,14 @@ def _run_proofs(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
         for part in (str(ROOT), str(runtime), str(runtime / "packages" / "python"), proof_env.get("PYTHONPATH", ""))
         if part
     )
+    group_started = time.monotonic()
     for selector in sorted(selectors):
+        child_started = time.monotonic()
+        print(
+            f"proof child start selector={selector} "
+            f"group_elapsed={child_started - group_started:.3f}",
+            flush=True,
+        )
         completed = subprocess.run(
             # The representatives live in the integration lane; -m "" keeps addopts from deselecting them.
             [sys.executable, "-m", "pytest", "-q", "-m", "", selector],
@@ -133,6 +141,13 @@ def _run_proofs(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
             capture_output=True,
             check=False,
             timeout=240,
+        )
+        child_finished = time.monotonic()
+        print(
+            f"proof child end selector={selector} returncode={completed.returncode} "
+            f"child_elapsed={child_finished - child_started:.3f} "
+            f"group_elapsed={child_finished - group_started:.3f}",
+            flush=True,
         )
         output = f"{completed.stdout}\n{completed.stderr}"
         # A successful pytest exit is not sufficient: a skipped representative
