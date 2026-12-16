@@ -287,6 +287,33 @@ def test_find_entry_loads_only_the_requested_ready_workflow(monkeypatch):
     assert calls == ["image/example"]
 
 
+def test_find_entry_uses_one_discovery_walk_per_lookup(corpus, monkeypatch):
+    """One standalone lookup admits packs once; the next lookup re-admits edits."""
+    _pack(corpus, "demo", entry_id="paint")
+    monkeypatch.setattr(entries, "user_entries", lambda: [])
+    monkeypatch.setattr(ModelRegistry, "load_default", classmethod(lambda cls: ModelRegistry([])))
+    walks = []
+    original = loader.scan_packs
+
+    def scan(root=None, *args, **kwargs):
+        if root is not None and Path(root).resolve() == corpus.resolve():
+            walks.append(root)
+        return original(root, *args, **kwargs)
+
+    monkeypatch.setattr(loader, "scan_packs", scan)
+    with discovery.pack_discovery_scope():
+        scoped = entries.find_entry("paint")
+    assert len(walks) == 1
+    walks.clear()
+    assert entries.find_entry("paint") == scoped
+    assert len(walks) == 1
+    _pack(corpus, "demo", entry_id="newid")
+    walks.clear()
+    assert entries.find_entry("newid")["id"] == "newid"
+    assert len(walks) == 1
+    assert entries.find_entry("paint") is None
+
+
 @pytest.mark.parametrize("lookup", ["packs", "actions"])
 def test_managed_checkout_is_verified_even_on_snapshot_hits(corpus, tmp_path, monkeypatch, lookup):
     from tests.core.pack.test_source_setup import _fixture_repo
