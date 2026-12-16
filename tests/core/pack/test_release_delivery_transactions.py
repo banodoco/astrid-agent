@@ -8,10 +8,11 @@ import sys
 
 import pytest
 
-from astrid.core.pack.identity import read_pin
-from astrid.core.pack.install import PackInstallError
+from astrid.core.pack.identity import pack_digest, read_pin
+from astrid.core.pack.install import PackInstallError, resolve_bundle
 from astrid.core.pack.release_manifest import install_release_manifest
-from astrid.core.pack.transaction import read_group, rollback_group
+from astrid.core.pack.transaction import install_bundle, install_group, read_group, rollback_group
+from tests.core.pack.test_bundle_sources import Bundle
 from tests.core.pack.test_defaults import Repository
 
 
@@ -275,6 +276,36 @@ def test_rollback_preserves_the_prior_binding_format_and_every_restored_byte(tmp
     assert restored["admissions"] == prior["admissions"]
     assert {name: _all_user_bytes(path) for name, path in read_group(root).paths.items()} == original
     assert (root / "protected-user.bin").read_bytes() == b"preserve unrelated user bytes\x00\xff"
+
+
+def test_update_and_rollback_keep_each_child_at_its_own_bundle_subpath(tmp_path):
+    bundle = Bundle(tmp_path / "bundle")
+    root = tmp_path / "home/Astrid/packs"
+    first = install_bundle(source=bundle.bare, revision=bundle.commit, packs_root=root,
+                           pack_ids=("nkd",), python_packages={})
+    child_source = f"{bundle.bare.as_uri()}#subpacks/nkd"
+    assert read_pin(root / "nkd/PIN")["source"] == child_source
+    original = pack_digest(root / "nkd")
+    host = pack_digest(root / "steerable_motion")
+
+    bundle.write_child("nkd", "nkd v2\n")
+    bundle.publish()
+    layout = resolve_bundle(bundle.bare, revision=bundle.commit)
+    receipts = []
+    changed = install_group(source=bundle.bare, revision=bundle.commit, packs=layout.roots(("nkd",)),
+                            bundle=layout, packs_root=root, python_packages={}, intent="update",
+                            on_prepared=receipts.append)
+    record, = receipts
+    assert (root / "nkd/payload.txt").read_text() == "nkd v2\n"
+    assert read_pin(root / "nkd/PIN")["source"] == child_source
+    assert pack_digest(root / "nkd") == layout.digests["nkd"]
+
+    rollback_group(packs_root=root, transaction_id=changed.transaction_id, pack_ids=record["pack_ids"],
+                   expected_pins=record["pins"], expected_previous=(first.transaction_id, first.revision))
+    assert read_pin(root / "nkd/PIN")["source"] == child_source
+    assert pack_digest(root / "nkd") == original
+    assert pack_digest(root / "steerable_motion") == host
+    assert read_pin(root / "steerable_motion/PIN")["source"] == bundle.bare.as_uri()
 
 
 def test_partial_legacy_rollback_keeps_every_untouched_independent_pin(tmp_path):
