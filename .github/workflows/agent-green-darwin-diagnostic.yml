@@ -1,0 +1,141 @@
+name: Agent Green Darwin paired diagnostic
+on:
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: Exact approved base or g1 merge SHA
+        required: true
+        type: string
+permissions:
+  contents: read
+env:
+  PYTEST_ADDOPTS: -rA
+jobs:
+  darwin-native:
+    name: darwin native
+    if: github.event_name != 'pull_request'
+    runs-on: macos-latest
+    timeout-minutes: 120
+    env:
+      ASTRID_CI_JOB: darwin-native
+      # A test in both the integration and a darwin lane starts real Runtime daemons from this checkout (tests/helpers/runtime.py).
+      ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/astrid-runtime
+      ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_sha }}
+
+      - name: Verify exact requested commit
+        env:
+          EXPECTED: ${{ inputs.target_sha }}
+        run: |
+          case "$EXPECTED" in
+            071537de40df1e04005ede995447e1cf7b5fdc9b|d77ac632ddddd524171315ec4d51796d03466241) ;;
+            *) echo "Unexpected target" >&2; exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+
+      - name: Read the pinned Runtime commit
+        id: runtime-pin
+        run: echo "commit=$(python3 -c 'import json; print(json.load(open("runtime.lock.json"))["source_commit"])')" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the Runtime (astrid-runtime)
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-runtime
+          ref: ${{ steps.runtime-pin.outputs.commit }}
+          path: astrid-runtime
+
+      - name: Restore pip cache (C-08)
+        id: c08-agent-ci-2
+        uses: actions/cache/restore@v4
+        with:
+          path: "${{ runner.os == 'Windows' && '~/AppData/Local/pip/Cache' || runner.os == 'macOS' && '~/Library/Caches/pip' || '~/.cache/pip' }}"
+          key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('pyproject.toml', 'requirements/*.lock') }}
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore npm cache (C-08)
+        id: c08-agent-ci-1
+        uses: actions/cache/restore@v4
+        with:
+          path: "${{ runner.os == 'Windows' && '~/AppData/Local/npm-cache' || '~/.npm' }}"
+          key: npm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('remotion/package-lock.json') }}
+      - name: Set up Node.js from .node-version
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - name: Install ffmpeg
+        run: brew install ffmpeg
+
+      - name: Install Remotion dependencies
+        run: npm ci --prefix remotion
+
+      - name: Install package with dev extras
+        run: python -m pip install -e '.[dev]'
+
+      - name: Install the Runtime and client from the checkout
+        run: python -m pip install --no-deps -e ./astrid-runtime -e ./astrid-runtime/packages/python
+
+      - name: Read the pinned VibeComfy revision
+        id: vibecomfy-pin
+        run: |
+          rev="$(python3 scripts/vibecomfy_pin.py)"
+          if [[ ! "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "VibeComfy engine recipe must resolve to a full lowercase 40-hex revision" >&2
+            exit 1
+          fi
+          echo "revision=$rev" >> "$GITHUB_OUTPUT"
+
+      - name: Check out VibeComfy at the pinned engine revision
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/VibeComfy
+          ref: ${{ steps.vibecomfy-pin.outputs.revision }}
+          path: vibecomfy-checkout
+
+      - name: Record VibeComfy checkout
+        shell: bash
+        env:
+          VIBECOMFY_REVISION: ${{ steps.vibecomfy-pin.outputs.revision }}
+        run: |
+          set -euo pipefail
+          checked_out="$(git -C "$ASTRID_VIBECOMFY_CHECKOUT" rev-parse HEAD)"
+          test "$checked_out" = "$VIBECOMFY_REVISION"
+          echo "- VibeComfy: $checked_out" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install VibeComfy
+        run: python -m pip install -e ./vibecomfy-checkout
+
+      - name: Provision the Remotion browser
+        run: npx remotion browser ensure
+        working-directory: remotion
+
+      - name: Install the Codex CLI (the codex_cli lane starts its native binary in the host sandbox)
+        run: npm install -g @openai/codex@0.163.0
+
+      # The lanes the default run deselects and only this job provides: native macOS, the Remotion install, headless Chromium, the Codex CLI.
+      - name: Darwin native, Remotion and browser tests
+        run: python -m pytest -q -rA -m "darwin_native or remotion or chrome or codex_cli" tests/packs/test_text_card_render.py::TextCardRenderTest::test_text_card_render_smoke
+
+  # Release wheel (testing plan R-1: kept from the old m8 artifact job). Hashed build tools, one wheel,
+  # installed with only the hashed runtime lock, and the toolchain recorded next to it. It is also the
+  # one check that every Python pyproject.toml admits (>=3.11) installs and imports Astrid.
+      - name: Save npm cache on main or int branches (C-08)
+        if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/int/') || (startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main'))) && steps.c08-agent-ci-1.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: "${{ runner.os == 'Windows' && '~/AppData/Local/npm-cache' || '~/.npm' }}"
+          key: npm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('remotion/package-lock.json') }}
+      - name: Save pip cache on main or int branches (C-08)
+        if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/int/') || (startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main'))) && steps.c08-agent-ci-2.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: "${{ runner.os == 'Windows' && '~/AppData/Local/pip/Cache' || runner.os == 'macOS' && '~/Library/Caches/pip' || '~/.cache/pip' }}"
+          key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('pyproject.toml', 'requirements/*.lock') }}
+
