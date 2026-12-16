@@ -78,7 +78,7 @@ def test_actual_locked_command_selects_original_frames_once(tmp_path,monkeypatch
  monkeypatch.setattr(remotion,'_resolved_theme_for_render',lambda *a:{'id':'banodoco-default','visual':{'canvas':{'width':320,'height':180,'fps':30000/1001}}})
  monkeypatch.setattr(remotion,'_stage_effect_assets_for_timeline',lambda *a,**k:{'root':None,'effects':[],'animations':[],'transitions':[]})
  monkeypatch.setattr(remotion,'_available_remotion_port',lambda:32101)
- monkeypatch.setenv('ASTRID_REMOTION_STREAM_MEMORY_BUDGET_BYTES',allocation);monkeypatch.delenv('ASTRID_PROGRESS_PATH',raising=False)
+ monkeypatch.delenv('ASTRID_PROGRESS_PATH',raising=False)
  class StopBeforeNativeAllocation(Exception):pass
  def command(argv,**kwargs):
   flags=[x for x in argv if x.startswith('--frames=')]
@@ -92,7 +92,7 @@ def test_actual_locked_command_selects_original_frames_once(tmp_path,monkeypatch
   raise StopBeforeNativeAllocation()
  monkeypatch.setattr(remotion.subprocess,'run',command)
  w=None if end is None else FrameWindow(150,end,(30000,1001))
- with pytest.raises(StopBeforeNativeAllocation):remotion._execute_remotion_locked(p,assets,output,provenance_out_path=output,project_dir=project,composition_id='TimelineComposition',theme_path=None,min_free_gb=None,window=w,review=review)
+ with pytest.raises(StopBeforeNativeAllocation):remotion._execute_remotion_locked(p,assets,output,provenance_out_path=output,project_dir=project,composition_id='TimelineComposition',theme_path=None,min_free_gb=None,window=w,review=review,streaming_memory_budget_bytes=int(allocation))
  assert p.read_bytes()==before
 
 

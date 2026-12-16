@@ -15,7 +15,7 @@ from astrid.core.timeline.authoring_bundle import (
     preview_authoring_candidate,
     publish_authoring_candidate,
 )
-from astrid.sdk.timeline.commit import RuntimeCommitService, bundle_from_document
+from astrid.sdk.timeline.commit import RuntimeCommitService, _digest, bundle_from_document
 from tests.sdk.test_timeline_commit_provider_document import document_fixture
 
 
@@ -98,6 +98,28 @@ def test_projection_is_detached_json_deterministic_without_io(monkeypatch, candi
         assert marker["candidate_digest"] == preview["candidate_digest"]
         assert marker["publication_digest"] == preview["publication_digest"]
         assert marker["candidate_parent_revision_id"] != document["parent_revision"]["revision_id"]
+
+
+def test_projection_prunes_stale_unused_asset_like_capture():
+    # Runtime certifies a capture by comparing its registry with this
+    # projection (banodoco/astrid-dev#1238). The projection must drop the
+    # same unused retired-locator entry the SDK capture prunes, or the
+    # certified snapshot could never equal the authoritative projection.
+    document = document_fixture()
+    parent_registry = copy.deepcopy(document["parent_revision"]["payload"]["registry"])
+    parent_registry["assets"]["stale"] = {
+        "file": "/tmp/stale.mp4",
+        "media_id": parent_registry["assets"]["picture"]["media_id"],
+    }
+    document["parent_revision"]["payload"]["registry"] = parent_registry
+    document["parent_revision"]["content_digest"] = _digest(
+        document["parent_revision"]["payload"])
+
+    result = RuntimeCommitService("unused-by-pure-capture").project_capture(
+        document, normalize_appearance=False)
+
+    assert "stale" not in result["registry"]["assets"]
+    assert any(key.endswith("picture") for key in result["registry"]["assets"])
 
 
 @pytest.mark.parametrize("damage", ["parent_digest", "shot_digest", "internal_digest", "missing_shot",
