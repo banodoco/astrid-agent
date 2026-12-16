@@ -64,9 +64,9 @@ def _owned_cpu_engine(provider, installed, monkeypatch):
     """Use the same pinned native install and owned HTTP peer as the matrix."""
     from tests.integrations._pinned_source import owned_cpu_peer, read_peer_events
 
-    with owned_cpu_peer(provider, installed, monkeypatch) as records:
+    with owned_cpu_peer(provider, installed, monkeypatch, record_producer_digests=True) as records:
         try:
-            yield
+            yield records
         finally:
             read_peer_events(provider, records)
 
@@ -182,8 +182,30 @@ def test_controller_shipped_default_job_runs_on_the_real_local_path(
     provider = SlotPod(tmp_path / 'claim.json', tmp_path / 'attempts', _slot_classes(slot))
     progress = _export_progress(started[0], monkeypatch)
     executed = _observe_engine("comfyui", monkeypatch)
-    with _owned_cpu_engine(provider, pinned_managed_install, monkeypatch):
+    # The fetch runs in this process (run_job -> engine.execute -> local_server
+    # retrieval), so this client-side patch fires; only the peer is a subprocess,
+    # which is why its digests arrive through the records file instead.
+    from astrid.core.generation.backends.comfy_target import ComfyTargetClient
+    original_download = ComfyTargetClient.download_output
+    fetched = []
+
+    def observe_download(self, descriptor, destination, **kwargs):
+        result = original_download(self, descriptor, destination, **kwargs)
+        fetched.append((descriptor['filename'], hashlib.sha256(Path(result).read_bytes()).hexdigest()))
+        return result
+
+    monkeypatch.setattr(ComfyTargetClient, 'download_output', observe_download)
+    with _owned_cpu_engine(provider, pinned_managed_install, monkeypatch) as records:
         manifest = run_job(identifier, job_path, Path(remote.remote_root) / 'out', mode=mode)
+        producer_path = records / 'producer-digests'
+        assert producer_path.is_file(), 'peer recorded no producer digests'
+        producer = [json.loads(line) for line in producer_path.read_text().splitlines()]
+    assert fetched, ('client-side download_output never fired in this process; '
+                     'first-fetch comparison would be vacuous')
+    assert producer, 'peer recorded no producer digests'
+    producer_by_name = {row['name']: row['sha256'] for row in producer}
+    assert fetched[0][0] in producer_by_name, 'first fetched output was not produced by the peer'
+    assert fetched[0][1] == producer_by_name[fetched[0][0]]
     # Plan 12 E1: the shipped job ran through ComfyUI's own execute, once, under its attached identity.
     assert executed == [("comfyui", identifier, "task", "attempt")]
     assert json.loads(progress.read_text())["phase"]
