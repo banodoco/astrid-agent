@@ -3,14 +3,25 @@
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
+import tomllib
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 KIND = 'python'
 ENGINE_DEPS_LANE = ['bash', 'scripts/worker-env/h3-engine-deps.sh']
+# Legacy names from the single-file H3 routing; the lane itself is unchanged.
+H3_ENGINE_TEST = 'tests/packs/h3_av/test_pack_testkit.py'
+H3_ENGINE_LANE = ENGINE_DEPS_LANE
+# Whole files whose integration tests are offline CPU proof; exact paths only.
+OFFLINE_CPU_INTEGRATION_FILES = frozenset({
+    'tests/integrations/test_machine_provider_contract_cpu.py',
+    'tests/integrations/test_remote_machine_cpu.py',
+    'tests/integrations/test_workflow_file_placements_cpu.py',
+})
 
 if KIND == "python":
     SIMPLE = r"tests/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.py(?:::[A-Za-z0-9_][A-Za-z0-9_]*(?:\[[A-Za-z0-9_.-]+\])?)*"
@@ -53,23 +64,6 @@ def deselections(value):
         raise ValueError("deselect is only supported for pytest")
     return chosen
 
-def pytest_command(selector, report, deselect=(), *, declared, exact_node_marker_override=True):
-    engine = uses_engine_deps(selector, declared)
-    pytest = [*ENGINE_DEPS_LANE, 'run'] if engine else [sys.executable, '-m', 'pytest']
-    command = [*pytest, '-q', '-rA']
-    # An explicit ordinary node opts in only for this run. Keep the engine lane's marker.
-    if not engine and exact_node_marker_override and '::' in selector:
-        command.extend(['-m', ''])
-    return [*command, selector, *(arg for node in deselect for arg in ('--deselect', node)), f'--junitxml={report}']
-
-def trailer(message):
-    # git's trailer parser excludes lookalikes in the body and handles the final block.
-    p = subprocess.run(['git', 'interpret-trailers', '--parse'], input=message, text=True, capture_output=True, check=True)
-    values = [line[6:].strip() for line in p.stdout.splitlines() if line.lower().startswith('proof:')]
-    if len(values) != 1:
-        raise ValueError('expected exactly one Proof: trailer')
-    return values[0]
-
 def engine_deps_files(root):
     """Read pack-local test declarations; only files within that pack may route."""
     declared = set()
@@ -90,6 +84,72 @@ def engine_deps_files(root):
 
 def uses_engine_deps(selector, declared):
     return selector.split('::', 1)[0] in declared
+
+def _default_marker_expression():
+    """The -m filter from pyproject addopts (the single source); fail closed if unrecognized."""
+    config = Path.cwd() / 'pyproject.toml'
+    if not config.is_file():
+        raise ValueError(f'missing default pytest configuration: {config}')
+    try:
+        data = tomllib.loads(config.read_text(encoding='utf-8'))
+        addopts = data['tool']['pytest']['ini_options']['addopts']
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, KeyError, TypeError) as exc:
+        raise ValueError(f'unrecognized default pytest configuration: {config}') from exc
+    if isinstance(addopts, str):
+        words = shlex.split(addopts)
+    elif isinstance(addopts, list) and all(isinstance(word, str) for word in addopts):
+        words = [word for item in addopts for word in shlex.split(item)]
+    else:
+        raise ValueError(f'unrecognized default marker filter: {addopts!r}')
+    if words.count('-m') != 1 or words.index('-m') + 1 >= len(words):
+        raise ValueError(f'unrecognized default marker filter: {addopts!r}')
+    expression = words[words.index('-m') + 1]
+    terms = re.split(r'\s+and\s+', expression.strip())
+    names = []
+    for term in terms:
+        match = re.fullmatch(r'not\s+([A-Za-z_][A-Za-z0-9_]*)', term.strip())
+        if match is None:
+            raise ValueError(f'unrecognized default marker filter: {expression!r}')
+        names.append(match.group(1))
+    if names.count('integration') != 1 or len(set(names)) != len(names):
+        raise ValueError(f'unrecognized default marker filter: {expression!r}')
+    return ' and '.join('integration' if name == 'integration' else f'not {name}' for name in names)
+
+def marker_override(selector, declared=()):
+    """Allowlist override for an exact listed whole file; None keeps the original argv.
+
+    Engine-deps declarations win over the allowlist (the engine lane applies
+    its own marker), so a selector declared there gets no override here.
+    """
+    if KIND != 'python' or uses_engine_deps(selector, declared) or selector not in OFFLINE_CPU_INTEGRATION_FILES:
+        return None
+    return _default_marker_expression()
+
+def pytest_command(selector, report, deselect=(), *, declared=None, exact_node_marker_override=True):
+    if declared is None:
+        declared = engine_deps_files(Path(__file__).resolve().parents[1]) if KIND == 'python' else set()
+    engine = uses_engine_deps(selector, declared)
+    pytest = [*ENGINE_DEPS_LANE, 'run'] if engine else [sys.executable, '-m', 'pytest']
+    command = [*pytest, '-q', '-rA']
+    if not engine:
+        override = marker_override(selector, declared)
+        # An explicit ordinary node opts in only for this run. Keep the engine lane's marker.
+        if override is None and exact_node_marker_override and '::' in selector:
+            override = ''
+        if override is not None:
+            command.extend(['-m', override])
+    return [*command, selector, *(arg for node in deselect for arg in ('--deselect', node)), f'--junitxml={report}']
+
+def trailer(message):
+    # git's trailer parser excludes lookalikes in the body and handles the final block.
+    p = subprocess.run(['git', 'interpret-trailers', '--parse'], input=message, text=True, capture_output=True, check=True)
+    values = [line[6:].strip() for line in p.stdout.splitlines() if line.lower().startswith('proof:')]
+    if len(values) != 1:
+        raise ValueError('expected exactly one Proof: trailer')
+    return values[0]
+
+def uses_h3_engine(selector):
+    return selector.split('::', 1)[0] == H3_ENGINE_TEST
 
 def run(*, exact_node_marker_override=True):
     explicit = os.environ.get('PROOF_SELECTORS', '')
@@ -162,6 +222,31 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(trailer('Subject\n\nProof: one two\n'), 'one two')
         for message in ('Subject\n\nbody Proof: nope\n', 'Subject\n\nProof: a\nProof: b\n'):
             with self.assertRaises(ValueError): trailer(message)
+    def test_allowlist_applies_to_exact_whole_files_only(self):
+        listed = sorted(OFFLINE_CPU_INTEGRATION_FILES)[0]
+        for selector in (f'{listed}::test_x', 'tests/test_example.py'):
+            with self.subTest(selector=selector):
+                self.assertIsNone(marker_override(selector))
+        # The whole listed file keeps every other default exclusion.
+        expression = marker_override(listed)
+        self.assertIsNotNone(expression)
+        terms = expression.split(' and ')
+        self.assertIn('integration', terms)
+        self.assertTrue(all(term.startswith('not ') for term in terms if term != 'integration'))
+        self.assertEqual(pytest_command(listed, 'r.xml', declared=set()),
+                         [sys.executable, '-m', 'pytest', '-q', '-rA', '-m', expression, listed, '--junitxml=r.xml'])
+        self.assertEqual(pytest_command('tests/test_example.py', 'r.xml', declared=set()),
+                         [sys.executable, '-m', 'pytest', '-q', '-rA', 'tests/test_example.py', '--junitxml=r.xml'])
+    def test_allowlisted_node_is_an_explicit_node(self):
+        # marker_override stays None for nodes; the exact-node rule then applies.
+        node = f'{sorted(OFFLINE_CPU_INTEGRATION_FILES)[0]}::test_x'
+        self.assertIsNone(marker_override(node))
+        self.assertEqual(pytest_command(node, 'r.xml', declared=set()),
+                         [sys.executable, '-m', 'pytest', '-q', '-rA', '-m', '', node, '--junitxml=r.xml'])
+    def test_h3_engine_file_and_node(self):
+        self.assertTrue(uses_h3_engine(H3_ENGINE_TEST))
+        self.assertTrue(uses_h3_engine(f'{H3_ENGINE_TEST}::test_real_tiny_h3_one_euler_step_and_receipt'))
+        self.assertFalse(uses_h3_engine('tests/packs/h3_av/test_socket_receipt_labels.py'))
     def test_pack_engine_file_and_node(self):
         declared = engine_deps_files(Path(__file__).resolve().parents[1])
         h3 = 'tests/packs/h3_av/test_pack_testkit.py'
@@ -183,6 +268,11 @@ class SelectorTests(unittest.TestCase):
                     self.assertEqual(pytest_command(selector, 'r.xml', [node], declared=declared),
                                      [*ENGINE_DEPS_LANE, 'run', '-q', '-rA', selector,
                                       '--deselect', node, '--junitxml=r.xml'])
+    def test_engine_declaration_wins_over_allowlist(self):
+        listed = sorted(OFFLINE_CPU_INTEGRATION_FILES)[0]
+        self.assertIsNone(marker_override(listed, {listed}))
+        self.assertEqual(pytest_command(listed, 'r.xml', declared={listed}),
+                         [*ENGINE_DEPS_LANE, 'run', '-q', '-rA', listed, '--junitxml=r.xml'])
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['--self-test']:
