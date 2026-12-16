@@ -60,6 +60,7 @@ from runtime_protocol.errors import ConflictError
 from runtime_protocol.storage import free_disk_floor_bytes
 
 from astrid.core.execution import execution_contract_helpers as _contract_helpers
+from astrid.core.execution import machine_host_custody as _machine_host_custody
 from astrid.core.execution.execution_contract_helpers import (
     _admitted_spec_envelope,
     _assert_verified_placement_binding,
@@ -246,6 +247,7 @@ from astrid.core.execution.provider_route_grant import (
 )
 from astrid.core.execution.task_scope import TaskScopeUnresolved
 from astrid.core.execution.task_scope import spawn as spawn_task_scope
+from astrid.core.execution.terminal_publication import publish_before_cleanup
 from astrid.core.execution.terminal_result import serialize_terminal_result
 from astrid.core.execution.thumbnails import (
     THUMBNAIL_RECIPE_VERSION,
@@ -290,20 +292,18 @@ def _remotion_readiness_message(exc: BaseException) -> str:
     return message
 
 
+def _settlement_error(error: object) -> AstridError:
+    """Keep uncertainty even when a chained transport error normally suggests retrying."""
+    from .machine_attempts import SubmissionUncertain
+
+    return error if isinstance(error, SubmissionUncertain) else coerce_astrid_error(error)
+
+
 def _structured_failure_kwargs(error: object) -> dict[str, Any]:
     """Carry coded error metadata through the existing failure boundary."""
-    normalized = coerce_astrid_error(error)
-    if not (normalized.code or normalized.field or normalized.fix):
-        return {}
-    return {
-        "structured_error": {
-            "code": normalized.code,
-            "field": normalized.field,
-            "fix": normalized.fix,
-        }
-    }
-
-
+    normalized = _settlement_error(error)
+    fields = {"code": normalized.code, "field": normalized.field, "fix": normalized.fix}
+    return {"structured_error": fields} if any(fields.values()) else {}
 
 
 class HostLeaseLost(HostError):
@@ -5688,7 +5688,7 @@ class RuntimeProtocolClient:
         if isinstance(error, str):
             payload: dict[str, Any] = {"code": "executor_failed", "message": error, "retryable": bool(retryable)}
         else:
-            normalized = coerce_astrid_error(error)
+            normalized = _settlement_error(error)
             payload = {"code": "executor_failed", "message": normalized.message, "retryable": bool(retryable)}
             payload.update(_structured_failure_kwargs(normalized).get("structured_error", {}))
         if structured_error:
@@ -6452,13 +6452,15 @@ class GenericPackHost:
         personal_collection: bool = False,
     ):
         self._pack_capture: Callable[..., Any] = _select_pack_capture() if pack_capture is None else pack_capture
-        configured_roots = [Path(root).expanduser().resolve() for root in pack_roots]
+        configured_roots = [Path(root).expanduser() for root in pack_roots]
         # ASTRID_PACKS_PATH is an explicit discovery input, never an implicit
         # directory. Keep it in the same admitted root set so env-only packs
         # receive identical discovery, digest, and child import treatment.
         for raw_root in filesystem.environ.get(ASTRID_PACKS_PATH, "").split(filesystem.pathsep):
             if raw_root:
-                configured_roots.append(Path(raw_root).expanduser().resolve())
+                configured_roots.append(Path(raw_root).expanduser())
+        self._target_link_roots = {root.resolve() for root in configured_roots if root.is_symlink()}
+        configured_roots = [root.resolve() for root in configured_roots]
         self._explicit_pack_roots = tuple(dict.fromkeys(configured_roots))
         # Under retained Runtime custody the Runtime owns the installed collection:
         # it passes the installed root in pack_roots and derives its grants, so the
@@ -6582,9 +6584,9 @@ class GenericPackHost:
         from astrid.core.execution.local_engine_idle import LocalEngineIdle
         self._local_engine_idle = LocalEngineIdle(on_change=self._publish_evidence_status,
             release_blocked=lambda: bool(getattr(self, "recovery_blocked", None)))
-        self._target_bindings = None
-        self._target_bindings_kind = None
-        self._machines_observed_at: float = float("-inf")
+        self._target_bindings = None  # legacy single-owner diagnostics only
+        self._target_owners: dict[str, Any] = {}
+        self._target_cleanup_errors: list[BaseException] = []
         self._target_bindings_lock = threading.RLock()
         # A request's lifecycle.idle_timeout_seconds, for the task in flight.
         self._requested_idle_seconds: float | None = None
@@ -6735,8 +6737,14 @@ class GenericPackHost:
             self._private_attempt_base_identity = (base, identity)
         return base
 
-    def _allocate_attempt_root(self, task_id: str, attempt_id: str) -> Path:
-        """Allocate the filesystem namespace for one claimed attempt."""
+    def _allocate_attempt_root(self, task_id: str, attempt_id: str, *, retry: bool = False) -> Path:
+        """Allocate the filesystem namespace for one claimed attempt.
+
+        ``retry`` is the host's own claimed-attempt path. A fresh host that
+        reruns the same Runtime attempt gets a new sibling spool and leaves
+        the original, private spool in place: the machine journal recovers
+        a reserved publication from it under the admitted owner and fence.
+        """
         from astrid.sdk.storage_ownership import ATTEMPT_ROOT_PREFIX
         if self.attempt_base is not None:
             self.attempt_base.mkdir(parents=True, exist_ok=True)
@@ -6744,7 +6752,13 @@ class GenericPackHost:
                 raise HostError("attempt_base must be an absolute non-symlink directory")
             root = self.attempt_base / f"{task_id}-{attempt_id}"
             if root.exists() or root.is_symlink():
-                raise HostError(f"attempt-base allocation already exists: {root.name}")
+                if not retry:
+                    raise HostError(f"attempt-base allocation already exists: {root.name}")
+                metadata = root.lstat()
+                if not stat.S_ISDIR(metadata.st_mode) or not platform.is_owner_only(root, directory=True):
+                    raise HostError(f"attempt-base spool custody uncertain: {root.name} is not a private "
+                                    "directory; inspect it before retrying this attempt")
+                root = self.attempt_base / f"{task_id}-{attempt_id}.retry-{secrets_module.token_hex(8)}"
             if sys.platform == "win32":
                 platform.private_directory(root)
             else:
@@ -7297,11 +7311,18 @@ class GenericPackHost:
                 graph.abort()
             except BaseException as exc:
                 errors.append(exc)
-        if self._handoff_accounting_owner is self and self._target_bindings is not None:
-            try:
-                self._target_bindings.close()
-            except BaseException as exc:
-                errors.append(exc)
+        if self._handoff_accounting_owner is self:
+            with self._target_bindings_lock:
+                targets = tuple(self._target_owners.values())
+            for target in targets:
+                with target.lock:
+                    if not target.closed:
+                        target.closed = True
+                        try:
+                            target.bindings.close()
+                        except BaseException as exc:
+                            self._target_cleanup_errors.append(exc)
+            errors.extend(self._target_cleanup_errors)
         with self._handoff_condition:
             self._invalidate_ready_registration()
         if errors:
@@ -7320,104 +7341,76 @@ class GenericPackHost:
 
     def _run_machine_job_in_scope(self, record, task_data, policy, target_context, inputs, *, root, output_root,
                                   cancelled, cancel_signal, task_id, attempt_id, fence, terminal):
-        """Run the admitted generation on a ``generation.machine`` and land its outputs here.
-
-        claim -> start -> poll (the remote progress file is copied into this
-        attempt's, which the heartbeat already sends) -> fetch into
-        ``outputs`` -> release, warm only on success. Harvest is unchanged.
-        """
-        from types import SimpleNamespace
-
-        from astrid.core.execution import phase_timing
-        from astrid.core.execution.machine_run import (
-            WORKFLOW_FILE_ENTRY,
-            MachineJob,
-            resolve_machine,
-            run_on_machine,
-        )
-
-        if record.id != "vibecomfy.run":
-            raise HostError("only generation runs on a rented machine")
-        metadata = (_task_generation_intent(task_data) or {}).get("metadata") or {}
-        entry = metadata.get("model") if isinstance(metadata.get("model"), str) and metadata.get("model") else None
-        if entry == WORKFLOW_FILE_ENTRY:
-            # A workflow-file job (describe_workflow's id): no named entry, its bundle ships in the job.
-            entry = None
-        # Timing, the local failure receipt and claimed-job attachment are RunPod's; other
-        # machine kinds behave as before.
-        is_runpod = policy.get("kind") == "runpod"
-        provider = target_context.get(kind=policy.get("kind"), engine=policy.get("engine"),
-                                      preferences=policy.get("preferences"), **(
-                                          {"job": True} if is_runpod else {}))
-        machine = resolve_machine(policy["kind"]).for_host(
-            provider, begin=lambda lease: target_context.begin(lease, cancel_signal),
-            done=target_context.done)
-        timing = phase_timing.PhaseTiming() if is_runpod else None
-        job = MachineJob(
-            entry=entry, mode=metadata.get("mode"), policy=policy,
-            inputs={name: value for name, value in inputs.items() if value is not None},
-            invocation_id=f"{task_id}:{attempt_id}:{fence}", task_id=str(task_id), attempt_id=str(attempt_id),
-            scratch=root, progress_path=root / ".astrid-progress.json",
-            align=_machine_align_mode(task_data), timing=timing, code_approvals=metadata.get("code_approvals", []),
-        )
-        def claimed(lease):
-            # Which machine runs this attempt, recorded as soon as it is claimed (failures keep it too).
-            terminal["machine"] = dict(machine.describe(lease))
-
-        # The registered machine owns its optional failure receipt.
-        recorder = getattr(machine, "failure_recorder", None)
-        failed = recorder(job, lambda: terminal.get("machine"), timing) if callable(recorder) else None
+        """Run the already selected driver inside the host's discovery scope."""
+        from .machine_host import run_machine_job_in_scope
+        from .machine_run import MachineRunCancelled
 
         try:
-            fetched = run_on_machine(machine, job, destination=output_root, cancelled=cancelled,
-                                     poll_seconds=float(filesystem.environ.get("ASTRID_MACHINE_POLL_SECONDS") or 5.0),
-                                     on_claim=claimed, on_failure=failed)
-        finally:
-            # Success and failure both carry the one timing block (release is done by now).
-            phase_timing.attach(terminal.get("machine"), timing)
-        terminal["machine"] = {**terminal.get("machine", {}), "manifest_sha256": fetched.get("manifest_sha256"),
-                               "files": sorted(fetched.get("files", {})), "process_id": fetched.get("process_id")}
-        if fetched.get("logs_unavailable"):
-            terminal["machine"]["logs_unavailable"] = fetched["logs_unavailable"]
-        return SimpleNamespace(payload={}, output_root=output_root, process_id=fetched.get("process_id"),
-                               returncode=fetched.get("returncode"))
+            return run_machine_job_in_scope(
+                self, record, task_data, policy, target_context, inputs, root=root, output_root=output_root,
+                cancelled=cancelled, cancel_signal=cancel_signal, task_id=task_id,
+                attempt_id=attempt_id, fence=fence, terminal=terminal)
+        except MachineRunCancelled as exc:
+            # The machine stopped its remote job on the host's cancellation
+            # callback. Settle as the host's cancellation, never as a failure;
+            # a stop the provider did not confirm remains a MachineRunError.
+            raise HostCancelled(str(exc)) from exc
 
     def _observe_machines(self, now: float) -> None:
-        """On host polls, ask the machine provider whether each live lease still runs (throttled)."""
+        """Throttle each retained owner independently, across all serving slots."""
         owner = self._handoff_accounting_owner
-        bindings = getattr(owner, "_target_bindings", None)
-        observe = getattr(bindings, "observe", None)
-        if not callable(observe):
-            return
+        if not hasattr(owner, "_target_owners"):  # single-owner poll callers
+            targets = ((owner, owner._target_bindings),)
+        else:
+            with owner._target_bindings_lock:
+                targets = tuple((target, target.bindings) for target in owner._target_owners.values()
+                                if target.selected.machine.lifecycle != "per_call")
         every = float(filesystem.environ.get("ASTRID_MACHINE_LIVENESS_SECONDS") or 60.0)
-        if now < getattr(owner, "_machines_observed_at", float("-inf")) + every:
-            return
-        owner._machines_observed_at = now
-        try:
-            observe()
-        except Exception as exc:  # observation never stops the claim loop; the next poll retries
-            _LOGGER.warning("machine liveness observation failed: %s", type(exc).__name__)
+        for target, bindings in targets:
+            with getattr(target, "lock", nullcontext()):
+                observe = getattr(bindings, "observe", None)
+                if (getattr(target, "closed", False) or not callable(observe)
+                        or now < getattr(target, "observed_at", float("-inf")) + every):
+                    continue
+                target.observed_at = now
+                try:
+                    observe()
+                except Exception as exc:
+                    _LOGGER.warning("machine liveness observation failed: %s", type(exc).__name__)
 
-    def _host_target_bindings(self, kind):
-        """Lazily share selected target custody across this host's claim slots."""
+    def _host_target_bindings(self, kind, *, policy=None, with_machine=False):
+        """Share only the same pinned contribution across the host's claim slots."""
+        from astrid.core.execution.target_provider import resolve_target_provider
+        from astrid.core.pack.discovery import pack_discovery_scope
+
         owner = self._handoff_accounting_owner
-        with owner._target_bindings_lock:
-            if owner._target_bindings is None:
-                from astrid.core.execution.target_provider import resolve_target_provider
-
-                module = resolve_target_provider(kind, owner.pack_roots)
-                factory = getattr(module, "TargetProviderBindings", None)
-                if not callable(factory):
-                    raise HostError("target provider has no retained host binding")
-                owner._target_bindings = factory(
-                    pack_roots=owner.pack_roots, holds=owner.warm_holds, environ=filesystem.environ,
+        with owner._target_bindings_lock, pack_discovery_scope():
+            if owner._shutdown.is_set() or self._shutdown.is_set():
+                raise HostError("host shutdown before target binding")
+            if not isinstance(kind, str):
+                raise HostError("target provider id is invalid")
+            retained = owner._target_owners.get(kind)
+            inventory = owner._registered_source_inventory or owner._discovered_source_inventory
+            selected = resolve_target_provider(
+                kind, tuple(r for r in owner.pack_roots if r not in owner._target_link_roots),
+                policy=policy, inventory=inventory if inventory or hasattr(owner, "_pack_source_roots") else None,
+                previous=retained.selected if retained else None,
+            )
+            if retained is None:
+                bindings = selected.TargetProviderBindings(
+                    holds=owner.warm_holds, environ=filesystem.environ,
                     credentials=lambda name: _resolve_credential_value(
                         owner.credential_source, name, explicit=owner._credential_source_is_explicit),
                 )
-                owner._target_bindings_kind = kind
-            elif owner._target_bindings_kind != kind:
-                raise HostError("host already retains a different target provider")
-            return owner._target_bindings
+                if any(value.bindings is bindings for value in owner._target_owners.values()):
+                    raise HostError("target provider returned another binding's owner")
+                retained = SimpleNamespace(selected=selected, bindings=bindings, closed=False,
+                                           lock=threading.RLock(), observed_at=float("-inf"))
+                owner._target_owners[kind] = retained
+                owner._target_bindings = bindings if len(owner._target_owners) == 1 else None
+            if owner._shutdown.is_set() or self._shutdown.is_set():
+                raise HostError("host shutdown during target binding")
+            return (retained.bindings, selected.machine) if with_machine else retained.bindings
 
     def boot_manifest_provenance(self) -> dict[str, str] | None:
         """Return completion provenance for the root-owned manifest stamp."""
@@ -11362,7 +11355,7 @@ class GenericPackHost:
             error = error.execution_error or error
         if error is not None:
             try:
-                normalized = coerce_astrid_error(error)
+                normalized = _settlement_error(error)
                 error = {"code": normalized.code or "executor_failed", "message": normalized.message,
                          "field": normalized.field, "fix": normalized.fix}
             except BaseException as exc:
@@ -11583,18 +11576,13 @@ class GenericPackHost:
             state = value("state", value("status"))
             if state is not None and type(state) is not str:
                 raise HostError("malformed task observation state")
-            for key, observed in (("attempt_id", value("attempt_id", exact_attempt)),
-                                  ("fence", value("fence", value("lease_fence", exact_fence))),
-                                  ("runtime_epoch", value("runtime_epoch", exact_epoch))):
-                expected_type = str if key == "attempt_id" else int
-                cleared_owner = key == "attempt_id" and observed is None and state not in {None, "running"}
-                if (type(observed) is not expected_type and not cleared_owner
-                        and not (key == "runtime_epoch" and exact_epoch is None)):
-                    raise HostError(f"malformed task observation {key}")
+            observed_attempt, observed_fence, observed_epoch, owner_changed = _machine_host_custody.observed_owner(
+                value, state, exact_attempt, exact_fence, exact_epoch, HostError)
             return {"resource": current, "status": state,
-                    "attempt_id": value("attempt_id", exact_attempt),
-                    "fence": value("fence", value("lease_fence", exact_fence)),
-                    "runtime_epoch": value("runtime_epoch", exact_epoch),
+                    "attempt_id": observed_attempt,
+                    "fence": observed_fence,
+                    "runtime_epoch": observed_epoch,
+                    "owner_changed": owner_changed,
                     "lease_deadline_present": lease_deadline_present,
                     "lease_expires_at": value("lease_expires_at")}
 
@@ -11706,7 +11694,7 @@ class GenericPackHost:
                     or self.client is None or not exact_attempt or exact_fence is None):
                 return
             try:
-                normalized = coerce_astrid_error(error)
+                normalized = _settlement_error(error)
                 message = normalized.message or type(error).__name__
                 structured_error = {"code": normalized.code or "executor_failed",
                                     "field": normalized.field, "fix": normalized.fix}
@@ -12242,7 +12230,8 @@ class GenericPackHost:
             local_engine_admitted = self._admit_local_engine(data)
             owns_attempt = self._handoff_begin_direct_attempt()
             if exact_attempt and exact_fence is not None:
-                terminal["root"] = self._allocate_attempt_root(str(data["id"]), str(exact_attempt))
+                terminal["root"] = _machine_host_custody.allocate_claimed_root(
+                    self._allocate_attempt_root, data["id"], exact_attempt, HostError)
                 if data.get("capability") == "rendering.render":
                     ack_path = terminal["root"] / NOTICE_ACK_NAME
                     try:
@@ -12725,8 +12714,8 @@ class GenericPackHost:
         model_id = "vibecomfy.run"
         template_id = "vibecomfy.run"
 
-        def current_task_state():
-            return _terminal["task_snapshot"]()["status"]
+        def current_task_state(*, owner=False):
+            return _machine_host_custody.current_task_state(_terminal, owner)
 
         def cancelled():
             nonlocal deadline_exceeded, evidence_cap_exceeded
@@ -12763,12 +12752,15 @@ class GenericPackHost:
                 finally:
                     self._publish_evidence_status()
             try:
-                state = current_task_state()
+                observed = current_task_state(owner=True)
             except Exception as exc:
                 if _terminal["lease_transport_fault"]("task_read_exception", exc):
                     return False
                 _terminal["force_abort"]("lease_lost")
                 return True
+            state = observed["status"]
+            if machine_policy is not None:
+                _machine_host_custody.refuse_changed_owner(observed, _terminal, HostLeaseLost)
             # A request contains this owned invocation; it is not a Runtime
             # terminal acknowledgement or proof of provider/session cleanup.
             if state in {"cancel_requested", "cancelled"}:
@@ -12827,7 +12819,7 @@ class GenericPackHost:
             """Harvest and upload verified partial outputs before terminal mutation."""
             upload_started = False
             try:
-                normalized = coerce_astrid_error(error)
+                normalized = _settlement_error(error)
                 error_value = {
                     "code": normalized.code or "executor_failed",
                     "message": normalized.message or type(error).__name__,
@@ -13124,10 +13116,8 @@ class GenericPackHost:
                     if "idle_timeout_s" in policy:
                         idle_seconds(DEFAULT_IDLE_SECONDS, requested=policy["idle_timeout_s"])
                     local_device = policy["device"]
-                    target_context = None
-                else:
+                elif target_operation:
                     target_context = self._host_target_bindings(policy.get("kind"))
-                if target_operation:
                     include_quote = inputs.get("include_quote", False)
                     if type(include_quote) is not bool:
                         raise HostError("target quote selection must be boolean")
@@ -13140,9 +13130,10 @@ class GenericPackHost:
                         {"cancelled": cancelled} if policy.get("kind") == "runpod" and target_operation == "claim" else {}))
                     claim_failure_recorder = None
                     inputs.pop("include_quote", None)
-                elif target_context is not None:
-                    # A rented placement is a generation.machine: the whole local
-                    # run happens there and only its outputs come back.
+                else:
+                    target_context = self._host_target_bindings(
+                        policy.get("kind"), policy=policy, with_machine=True)
+                    _machine_host_custody.validate_machine_lifecycle(target_context[1], policy, execution_contract, HostError)
                     machine_policy = policy
                     readiness_profile = None
                 inputs.pop("placement_policy", None)
@@ -13443,6 +13434,8 @@ class GenericPackHost:
                     if isinstance(effective_output_root, (str, Path)):
                         output_root = Path(effective_output_root).expanduser().resolve()
                 elif machine_policy is not None:
+                    from .machine_host import prepare_machine_inputs
+                    prepare_machine_inputs(_terminal, inputs, build_context, immutable_input_baseline)
                     result = self._run_machine_job(
                         record, task_data, machine_policy, target_context, inputs, root=root,
                         output_root=output_root, cancelled=cancelled, cancel_signal=cancel_signal,
@@ -13816,7 +13809,11 @@ class GenericPackHost:
             _terminal.update(settled=True, settlement=settlement, effect=effect)
             return settlement
         except HostCancelled:
-            handle_guard_abort()
+            try:
+                handle_guard_abort()
+            except _TerminalEvidenceNotRecorded:
+                if not _machine_host_custody.recover_recorded_cancellation(_terminal, machine_policy, attempt_id, _claim_field):
+                    raise
             if deadline_failed:
                 return {"task_id": task_id, "status": "failed", "deadline_exceeded": True}
             cancelled_attempt = True
@@ -13905,15 +13902,7 @@ class GenericPackHost:
                     _terminal["ensure_failure"](_terminal["error"])
                 except BaseException as reporting_error:
                     _terminal["reporting_error"] = reporting_error
-            # Publish terminal evidence before any release/cleanup can stall.
-            try:
-                self._write_task_result(_terminal)
-            except BaseException as receipt_error:
-                _terminal.update(minimal=True, write_attempted=False)
-                self._write_task_result(_terminal)
-            if _terminal.get("recorded"):
-                pump_stop.set()
-                pump_thread.join(timeout=2)
+            publish_before_cleanup(self._write_task_result, _terminal, pump_stop, pump_thread, cleanup_errors)
             if child_bridge is not None:
                 child_bridge.revoke()
                 with self._process_lock:

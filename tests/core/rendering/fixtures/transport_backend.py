@@ -79,7 +79,7 @@ def main() -> int:
         parent_pid_path = Path(request["parent_pid_path"])
         child_pid_path = Path(request["child_pid_path"])
         ignore_term = bool(request.get("ignore_term", False))
-        subprocess.Popen(
+        child = subprocess.Popen(
             [
                 sys.executable,
                 __file__,
@@ -89,6 +89,11 @@ def main() -> int:
             ]
         )
         parent_pid_path.write_text(str(os.getpid()), encoding="utf-8")
+        # This file is the tree's readiness signal: an observing caller may only
+        # interrupt once a census lists both pids. Publish it as soon as the child
+        # exists, so a loaded host's slow interpreter start cannot hold that signal
+        # back past the caller's deadline. The grandchild writes the same pid itself.
+        child_pid_path.write_text(str(child.pid), encoding="utf-8")
         deadline = time.monotonic() + 5
         while not child_pid_path.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
