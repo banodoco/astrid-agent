@@ -106,7 +106,7 @@
       "details": {},
       "id": "requirements-6",
       "instruction": {
-        "step": "Approval is required before installing or loading this code. Show the person https://github.com/ethanfel/ComfyUI-SAM-Audio.git@3cfbd03da3019c7252ba13efd5694b1b2ff487e5 and recipe 80091985392dba37d3d0cba262d4fbc5b5ec7f003fc51307d4fa7be569787616 on the local target. Review the declared dependencies. If installed or loaded, third-party code can access files, credentials and network available to the target process. Dependencies may be resolved at install time. Astrid will not run install.py, even with a matching code. Review any extra setup separately. Only after informed approval, recheck the preview with code=11d957e8c71d; matching the code is not proof of human approval, a saved approval or a Runtime grant. Otherwise stop. This preview is read-only. Grant-dependent apply is unavailable in Release 17.",
+        "step": "Approval is required before installing or loading this code. Show the person https://github.com/ethanfel/ComfyUI-SAM-Audio.git@3cfbd03da3019c7252ba13efd5694b1b2ff487e5 and recipe 80091985392dba37d3d0cba262d4fbc5b5ec7f003fc51307d4fa7be569787616 on the local target. Review the declared dependencies. If installed or loaded, third-party code can access files, credentials and network available to the target process. Dependencies may be resolved at install time. Astrid will not run install.py, even with a matching code. Review any extra setup separately. Only after informed approval, recheck the preview with code=11d957e8c71d; matching the code is not proof of human approval, a saved approval or a Runtime grant. Otherwise stop. This preview is read-only. Only --apply with the exact digest of an approved plan changes the target, and apply refuses while this issue remains.",
         "then_argv": [
           "astrid",
           "generate",
@@ -407,7 +407,7 @@
         "node:ComfyUI-SAM-Audio"
       ]
     },
-    "digest": "956a7bd910a4f3038b0f8a97cb59280e9c17982475bc176a258af2e528b1b402",
+    "digest": "65451cccf98a627d0758300d25e334c0a0f362a8bfd3da3391ec279ca747b875",
     "gaps": [
       {
         "code": "model_destination_unknown",
@@ -758,7 +758,8 @@
         "receipt_sha256": "987a88d930236823baf26909c127a7a0b1cd83b11f62eec68d5aa70d8549db91",
         "sha256": "92073b800247435e34c7261015dd8a4ab8f2a1f348ea27f486fd17573f657696"
       },
-      "root": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed"
+      "root": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed",
+      "required_disk_bytes": null
     },
     "target_observed": {
       "python": {
@@ -805,7 +806,7 @@
           }
         ],
         "schema": "vibecomfy.public-workflow-counts.v1",
-        "source_semantic_sha256": "4aa1187a14a78b2708a34288c9877de48e06e116c60a7a7907ea4b977c176667"
+        "source_semantic_sha256": "c4c755f2428719580192eec80d526c6a279e625a367cde2ea8af6c913f0bc8fe"
       }
     }
   },
@@ -826,7 +827,8 @@
       "receipt_sha256": "987a88d930236823baf26909c127a7a0b1cd83b11f62eec68d5aa70d8549db91",
       "sha256": "92073b800247435e34c7261015dd8a4ab8f2a1f348ea27f486fd17573f657696"
     },
-    "root": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed"
+    "root": "/home/runner/work/VibeComfy/VibeComfy/agent.env/basetemp/1796152030903746931/test_actual_sam_p56_initial_st0/managed",
+    "required_disk_bytes": null
   },
   "task_id": null
 }

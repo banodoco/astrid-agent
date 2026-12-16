@@ -858,7 +858,7 @@ actions:
     name: Timeline Export Plan
     version: "1.0.0"
     short_description: Build a read-only timeline export plan and staged artifact.
-    description: Read a saved timeline and its transcript/media closure from Runtime, then emit the complete plan as a task artifact.
+    description: Read a saved timeline and its transcript/media closure from Runtime, then emit the complete plan as a task artifact. An optional reviewed selection narrows the transcripts carried and binds the plan to the previewed snapshot.
     invocation:
       kind: command
       command:
@@ -872,6 +872,13 @@ actions:
           - "{timeline}"
           - --out
           - "{out}"
+        input_args:
+          - input: selection
+            flag: --selection
+            optional: true
+          - input: selection_file
+            flag: --selection-file
+            optional: true
     inputs:
       - name: project
         type: string
@@ -881,13 +888,21 @@ actions:
         type: string
         required: true
         description: Runtime timeline id or immutable slug.
+      - name: selection
+        type: json
+        required: false
+        description: Optional reviewed export selection JSON object. Use {"mode":"referenced","extra":[document ids]} to share referenced transcripts plus picks, {"mode":"backup"} for every matching transcript, or the previous plan's selection block (mode, referenced, extra, excluded, snapshot) to refuse a stale preview. When the saved head or a selected transcript changed since the preview the action fails without writing an export. Omit for the complete-backup default. Use selection_file when this exceeds 256 KiB encoded.
+      - name: selection_file
+        type: file
+        required: false
+        description: Runtime-managed JSON file containing the selection object; mutually exclusive with selection.
     outputs:
       - name: plan
         type: file
         mode: create_or_replace
         path_template: "{out}/plan.json"
         artifact_type: timeline/export-plan
-        description: Complete export plan JSON, including manifest, saved timeline, transcripts, and media metadata.
+        description: Complete export plan JSON, including manifest, saved timeline, transcripts, media metadata, and the effective selection block.
       - name: result
         type: file
         mode: create_or_replace

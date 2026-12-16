@@ -205,3 +205,20 @@ def test_explicit_add_reviews_exact_approved_companions(tmp_path, monkeypatch, c
         assert set(result.paths) == ({"ordinary_host", "toolkit"} if approval == "approved" else {"ordinary_host"})
         if approval == "approved":
             assert read_pin(result.paths["toolkit"] / "PIN")["digest"] == digest
+
+
+@pytest.mark.parametrize("with_pack", [True, False])
+def test_managed_release_snapshot_preserves_exact_companion_pins(tmp_path, monkeypatch, with_pack):
+    from astrid.core.pack import release_manifest
+
+    pin = {"repo": "https://example.invalid/repo.git", "commit": "a" * 40,
+           "digest_rule": "pack-tree-v1", "digest": "b" * 64}
+    expected = {"toolkit": pin} if with_pack else {}
+    monkeypatch.setattr(release_manifest, "installed_release_manifest",
+                        lambda: (tmp_path, {"packs": expected}))
+    # The selected release, even an empty one, takes precedence over local policy.
+    monkeypatch.setenv("ASTRID_RELEASE_PACK_PINS", str(tmp_path / "missing.json"))
+    _packages, pins = cli_manage._validation_snapshot()
+    assert dict(pins) == expected
+    if with_pack:
+        assert cli_manage._exact_pin(pins["toolkit"])

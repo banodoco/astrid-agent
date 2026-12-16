@@ -16,11 +16,11 @@ def test_character_swap_minimum_and_additional_references_are_admitted():
         {"role": "reference", "modality": "image"},
         {"role": "reference", "modality": "video"},
         {"role": "reference", "modality": "image"},
-    ], False)
+    ])
     with pytest.raises(H3RequestError, match="at least one video"):
         _validate_character_swap_media({"adapter": {"id": "character_swap_v1"}}, [
             {"role": "reference", "modality": "image"},
-        ], False)
+        ])
 
 
 def test_shared_limits_table_has_node_and_lowering_sources():
@@ -307,15 +307,54 @@ def test_conditioning_file_boundary(extra, accepted):
             prepare._admit_conditioning(_request(items), [])
 
 
-@pytest.mark.parametrize("modality, count, accepted", [("image", 2, True), ("image", 3, False), ("video", 0, True), ("video", 1, False), ("audio", 0, True), ("audio", 1, False)])
-def test_continuation_reference_boundaries(modality, count, accepted):
-    items = [{"occurrence_id": str(i), "asset": str(i), "role": "reference", "modality": modality} for i in range(count)]
-    req = H3Request({"version": 2, "media": items, "continuation": True}, "test")
-    if accepted:
-        assert len(prepare._admit_conditioning(req, [])) == count
-    else:
-        with pytest.raises(prepare.PreparationError, match="continuation references"):
-            prepare._admit_conditioning(req, [])
+@pytest.mark.parametrize("modality, limit", [("image", 9), ("video", 3), ("audio", 3)])
+def test_public_reference_only_slot_boundaries(tmp_path, modality, limit):
+    """Public reference-only requests: each modality is admitted to its builder limit and refused one past it."""
+    import wave
+
+    from PIL import Image
+
+    from astrid.packs.h3_av.shared.request import H3RequestError, normalize_request
+
+    assert LIMITS["reference"]["limits"]["builder_slots"]["value"][modality] == limit
+    files = {}
+    media = []
+    for index in range(limit + 1):
+        name = f"{modality}-{index}"
+        reference = {"id": name, "asset": name, "role": "reference", "modality": modality}
+        if modality == "image":
+            path = tmp_path / f"{name}.png"
+            Image.new("RGB", (64, 32), (32 + index * 20, 64, 128)).save(path)
+        elif modality == "video":
+            path = tmp_path / f"{name}.mkv"
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=64x32:r=24",
+                            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-frames:v", "48",
+                            "-t", "2", "-c:v", "ffv1", "-c:a", "pcm_s16le", str(path)], check=True, capture_output=True)
+            reference.update(range=[0, 2], audio=False)
+        else:
+            path = tmp_path / f"{name}.wav"
+            with wave.open(str(path), "wb") as audio:
+                audio.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+                audio.writeframes(b"\0\0" * 96000)
+            reference["range"] = [0, 2]
+        files[name] = str(path)
+        media.append(reference)
+
+    def request(items):
+        return {"version": 2, "prompt": "Use every declared reference.", "duration": 6, "media": items}
+
+    prepared = prepare.prepare_request(normalize_request(request(media[:limit])), asset_map=files)
+    plural = {"image": "images", "video": "videos", "audio": "audios"}[modality]
+    assert [row["slot"] for row in prepared["conditioning_measurements"]] == [
+        f"ref_{plural}.ref_{modality}_{index}" for index in range(limit)]
+    with pytest.raises(prepare.PreparationError,
+                       match=rf"builder slots .*{modality} has {limit + 1} references \(limit {limit}\)"):
+        prepare.prepare_request(normalize_request(request(media)), asset_map=files, out_dir=tmp_path / "refused")
+    assert not list((tmp_path / "refused").rglob("workflow.py"))
+    for flag in (True, False):
+        with pytest.raises(H3RequestError) as exc:
+            normalize_request({**request(media), "continuation": flag})
+        assert str(exc.value) == "request contains unsupported field(s): continuation"
 
 
 @pytest.mark.parametrize("frames, warned", [(123, True), (124, False), (362, False), (363, True)])
@@ -336,8 +375,8 @@ def test_character_swap_requires_each_minimum_reference():
     for missing in ("image", "video"):
         refs = [{"role": "reference", "modality": kind} for kind in ("image", "video") if kind != missing]
         with pytest.raises(H3RequestError, match="references"):
-            _validate_character_swap_media(settings, refs, False)
-    _validate_character_swap_media(settings, [{"role": "reference", "modality": kind} for kind in ("image", "video")], False)
+            _validate_character_swap_media(settings, refs)
+    _validate_character_swap_media(settings, [{"role": "reference", "modality": kind} for kind in ("image", "video")])
 
 
 @pytest.mark.parametrize("modality", ["video", "audio"])
@@ -523,7 +562,7 @@ def test_continuation_resource_estimate_uses_actual_raw_extension(monkeypatch):
     from fractions import Fraction
     from astrid.packs.h3_av.shared.timing import plan_continuation
     request = normalize_v2({
-        "version": 2, "prompt": "Continue the source clip.", "duration": 8, "continuation": True,
+        "version": 2, "prompt": "Continue the source clip.", "duration": 8,
         "media": [{"id": "source", "asset": "clip", "role": "timeline", "modality": "video",
                    "at": {"frame": 0}, "range": [0, 5]}],
     })
