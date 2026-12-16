@@ -901,6 +901,26 @@ def _resolve_execution(
     )
 
 
+CODEX_EXECUTION = "codex"
+
+
+def _codex_catalog_free_entry(mode: str) -> Any:
+    """The catalog-free entry for ``execution='codex'``.
+
+    Codex drives its own ``image_generation`` tool, so no catalog ``(model, mode)``
+    cell selects anything and a catalog model is not a Codex model. The entry
+    therefore carries no catalog id, and receipts built from it record no catalog
+    model. It exists only to declare the Codex backend for ``mode`` so execution
+    resolution and admission run without a model.
+    """
+    from astrid.core.model_catalog.schema import BackendSpec, ModelEntry, ModeSpec
+
+    mode_spec = ModeSpec(
+        backends={CODEX_EXECUTION: BackendSpec(endpoint="codex/gpt-image")},
+    )
+    return ModelEntry(id="", modality="image", modes={mode: mode_spec})
+
+
 def _resolve_invoke_destination(
     *,
     out: Path | str | None,
@@ -2729,10 +2749,20 @@ class GenerationFacade:
                 include_missing_roots=include_missing_roots, brief=brief, dry_run=dry_run,
                 check_binaries=check_binaries, python_exec=python_exec, verbose=verbose, argv=argv,
             )
-        if model is None:
+        # Codex needs no catalog model: a catalog model is not a Codex model, so
+        # the entry is synthesized and nothing catalog-bound is selected.
+        catalog_free_codex = modality == "image" and model is None and execution == CODEX_EXECUTION
+        if catalog_free_codex and inputs.get("shot_generation_recipe") is not None:
+            raise CapabilityValidationError(
+                "a shot_generation_recipe binds a catalog model; pass "
+                "model=<the recipe's generator.model> with execution='codex'"
+            )
+        if model is None and not catalog_free_codex:
             raise CapabilityValidationError("model is required when target is omitted")
         model_entry = declared_entry
-        if model_entry is None:
+        if catalog_free_codex:
+            model_entry = _codex_catalog_free_entry(resolved_mode)
+        elif model_entry is None:
             try:
                 model_entry = registry.get(model)
             except KeyError as exc:
@@ -2822,7 +2852,7 @@ class GenerationFacade:
             out=invoke_out,
             project=invoke_project,
             inputs={
-                "model": model,
+                **({"model": model} if model is not None else {}),
                 "mode": resolved_mode,
                 "execution": resolved_execution,
                 **inputs,
