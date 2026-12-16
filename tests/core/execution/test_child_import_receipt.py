@@ -342,3 +342,226 @@ def test_receipt_write_failure_preserves_actual_child_outcome(tmp_path, monkeypa
     assert reference["observation"] == "recorded"
     assert "child import receipt persistence failed" in caplog.text
     assert "EVIDENCE_SECRET" not in caplog.text + json.dumps(reference)
+
+
+def _install_module(monkeypatch, name, file_value, spec_name=None):
+    from types import ModuleType
+
+    module = ModuleType(name)
+    module.__file__ = file_value
+    module.__spec__ = SimpleNamespace(name=spec_name or name)
+    monkeypatch.setitem(sys.modules, name, module)
+    return module
+
+
+def test_host_launch_records_loaded_runtime_client_at_observation(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "astrid_runtime_client.py"
+    path.write_bytes(b"client-v1\n")
+    _install_module(monkeypatch, "astrid_runtime_client", str(path))
+    first = receipt._snapshot("host_launch", modules=receipt._HOST_MODULES)
+    row = first["modules"][-1]
+    assert row["module_name"] == "astrid_runtime_client"
+    assert row["status"] == "loaded"
+    assert row["spec_name"] == "astrid_runtime_client"
+    assert row["actual_file"] == str(path)
+    assert row["resolved_path"] == str(path.resolve())
+    assert row["sha256"] == hashlib.sha256(b"client-v1\n").hexdigest()
+    assert row["import_mode"] == "already_loaded"
+    path.write_bytes(b"client-v2\n")
+    host = _host(tmp_path)
+    writer = receipt.ChildImportReceipt(host, "vibecomfy.validate")
+    assert writer.host_observation["phase"] == "host_launch"
+    assert writer.host_observation["pid"] == os.getpid()
+    assert writer.host_observation["process_birth_id"] == receipt._birth(os.getpid())
+    assert [r["module_name"] for r in writer.host_observation["modules"]] == [
+        *receipt._MODULES, "astrid_runtime_client",
+    ]
+    assert "astrid_runtime_client" not in receipt._MODULES
+    host_row = writer.host_observation["modules"][-1]
+    assert host_row["spec_name"] == "astrid_runtime_client"
+    assert host_row["resolved_path"] == str(path.resolve())
+    assert host_row["sha256"] == hashlib.sha256(b"client-v2\n").hexdigest()
+    assert host_row["sha256"] != row["sha256"]
+    writer.launched(SimpleNamespace(pid=os.getpid()))
+    ref = _reference(writer.finish())
+    writer.close()
+    assert ref["persistence"] == "recorded"
+    receipt_path = host.evidence_status_path.parent / "child-import-receipts" / f"{ref['launch_id']}.json"
+    raw = receipt_path.read_bytes()
+    assert receipt_path.stat().st_mode & 0o777 == 0o600
+    assert receipt_path.parent.stat().st_mode & 0o777 == 0o700
+    assert hashlib.sha256(raw).hexdigest() == ref["sha256"]
+    stored = json.loads(raw)
+    parent_row = stored["host_observation"]["modules"][-1]
+    assert parent_row == host_row
+    assert parent_row["module_name"] == "astrid_runtime_client"
+    assert parent_row["status"] == "loaded"
+    assert parent_row["spec_name"] == "astrid_runtime_client"
+    assert parent_row["actual_file"] == str(path)
+    assert parent_row["resolved_path"] == str(path.resolve())
+    assert parent_row["sha256"] == hashlib.sha256(b"client-v2\n").hexdigest()
+    assert parent_row["import_mode"] == "already_loaded"
+    assert ref["sha256"] != parent_row["sha256"]
+    assert "astrid_runtime_client" not in json.dumps(ref)
+    assert str(path) not in json.dumps(ref)
+    assert parent_row["sha256"] not in json.dumps(ref)
+
+
+def test_host_launch_marks_unloaded_runtime_client_without_importing(monkeypatch) -> None:
+    monkeypatch.delitem(sys.modules, "astrid_runtime_client", raising=False)
+    observed = receipt._snapshot("host_launch", modules=receipt._HOST_MODULES)
+    expected = {
+        "module_name": "astrid_runtime_client", "status": "not_loaded",
+        "actual_file": "unavailable", "resolved_path": "unavailable",
+        "sha256": "unavailable", "spec_name": "unavailable", "import_mode": "not_loaded",
+    }
+    assert observed["modules"][-1] == expected
+    assert receipt._module("astrid_runtime_client", modules=receipt._HOST_MODULES) == expected
+    assert "astrid_runtime_client" not in sys.modules
+
+
+@pytest.mark.parametrize("kind", ["missing", "oversized", "permission"])
+def test_host_runtime_client_unavailable_when_unreadable_or_oversized(tmp_path, monkeypatch, kind) -> None:
+    if kind == "oversized":
+        file_path = tmp_path / "astrid_runtime_client.py"
+        with file_path.open("wb") as stream:
+            stream.seek(receipt._MAX_FILE)
+            stream.write(b"x")
+    elif kind == "permission":
+        file_path = tmp_path / "astrid_runtime_client.py"
+        file_path.write_bytes(b"client\n")
+    else:
+        file_path = tmp_path / "missing" / "astrid_runtime_client.py"
+    _install_module(monkeypatch, "astrid_runtime_client", str(file_path))
+    if kind == "permission":
+        target = file_path.resolve()
+        original_open = receipt.os.open
+
+        def guarded_open(path_arg, flags, *args, **kwargs):
+            try:
+                candidate = Path(path_arg)
+            except (TypeError, ValueError):
+                candidate = None
+            if candidate == target:
+                raise PermissionError("fixture file permission denied")
+            return original_open(path_arg, flags, *args, **kwargs)
+
+        monkeypatch.setattr(receipt.os, "open", guarded_open)
+    row = receipt._module("astrid_runtime_client", modules=receipt._HOST_MODULES)
+    assert row["status"] == "unavailable"
+    assert row["sha256"] == "unavailable"
+    assert row["spec_name"] == "astrid_runtime_client"
+    assert row["import_mode"] == "already_loaded"
+    assert receipt._snapshot("host_launch", modules=receipt._HOST_MODULES)["modules"][-1] == row
+
+
+_ORIGINAL_MODULE_NAMES = [
+    "__main__", "astrid.core.execution.generic_host",
+    "astrid.core.execution.generic_host_worker", "astrid.core.execution._child_bridge",
+    "astrid.sdk._child_bridge", "astrid.packs.vibecomfy.actions.validate.run",
+    "astrid.core.execution.orchestrator.runner",
+]
+
+
+def test_child_snapshot_keeps_original_schema_and_module_names() -> None:
+    assert list(receipt._MODULES) == _ORIGINAL_MODULE_NAMES
+    for phase in ("worker_entry", "action_entry"):
+        observed = receipt._snapshot(phase)
+        assert set(observed) == {"phase", "pid", "process_birth_id", "observed_at_utc", "modules"}
+        assert observed["phase"] == phase
+        assert [row["module_name"] for row in observed["modules"]] == _ORIGINAL_MODULE_NAMES
+        assert all(set(row) == {
+            "module_name", "status", "actual_file", "resolved_path", "sha256",
+            "spec_name", "import_mode",
+        } for row in observed["modules"])
+
+
+def test_child_packet_rejects_runtime_client_spec_and_row() -> None:
+    observed = receipt._snapshot("action_entry")
+    packet = receipt._encode(observed)
+    pid, birth = observed["pid"], observed["process_birth_id"]
+    assert receipt._validate(packet, pid, birth)["phase"] == "action_entry"
+    forged_spec = json.loads(packet)
+    forged_spec["modules"][0]["spec_name"] = "astrid_runtime_client"
+    with pytest.raises(ValueError):
+        receipt._validate(receipt._encode(forged_spec), pid, birth)
+    forged_row = json.loads(packet)
+    forged_row["modules"].append({
+        "module_name": "astrid_runtime_client", "status": "not_loaded",
+        "actual_file": "unavailable", "resolved_path": "unavailable",
+        "sha256": "unavailable", "spec_name": "astrid_runtime_client", "import_mode": "not_loaded",
+    })
+    with pytest.raises(ValueError):
+        receipt._validate(receipt._encode(forged_row), pid, birth)
+
+
+def test_child_packet_over_24kib_is_invalid(tmp_path: Path) -> None:
+    assert receipt._MAX_PACKET == 24 * 1024
+    observed = receipt._snapshot("worker_entry")
+    packet = receipt._encode(observed)
+    padded = packet + b" " * ((receipt._MAX_PACKET + 1) - len(packet))
+    assert len(padded) == receipt._MAX_PACKET + 1 == 24577
+    assert receipt._validate(padded, observed["pid"], observed["process_birth_id"])["phase"] == "worker_entry"
+    host = _host(tmp_path)
+    writer = receipt.ChildImportReceipt(host, capability_id="vibecomfy.validate")
+    try:
+        env: dict[str, str] = {}
+        (fd,) = writer.prepare(env)
+        child_socket = socket.socket(fileno=os.dup(fd))
+        _send(child_socket, padded)
+        child_socket.close()
+        writer.launched(SimpleNamespace(pid=observed["pid"]))
+        ref = _reference(writer.finish())
+    finally:
+        writer.close()
+    assert ref["observation"] == "invalid"
+    assert ref["persistence"] == "recorded"
+    path = host.evidence_status_path.parent / "child-import-receipts" / f"{ref['launch_id']}.json"
+    assert json.loads(path.read_bytes())["observations"] == []
+
+
+def test_receipt_over_64kib_is_not_persisted(tmp_path: Path, monkeypatch) -> None:
+    host = _host(tmp_path)
+    writer = receipt.ChildImportReceipt(host, capability_id="vibecomfy.validate")
+    try:
+        env: dict[str, str] = {}
+        writer.prepare(env)
+        writer.launched(SimpleNamespace(pid=os.getpid()))
+        monkeypatch.setattr(receipt, "_encode", lambda value: b"x" * (64 * 1024 + 1))
+        ref = _reference(writer.finish())
+    finally:
+        writer.close()
+    assert ref["persistence"] == "failed"
+    assert ref["sha256"] == "unavailable"
+    path = host.evidence_status_path.parent / "child-import-receipts" / f"{ref['launch_id']}.json"
+    assert not path.exists()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux SCM_CREDENTIALS sender check")
+def test_receipt_rejects_mismatched_linux_sender(tmp_path: Path) -> None:
+    host = _host(tmp_path)
+    writer = receipt.ChildImportReceipt(host, capability_id="vibecomfy.validate")
+    try:
+        env: dict[str, str] = {}
+        (fd,) = writer.prepare(env)
+        child_socket = socket.socket(fileno=os.dup(fd))
+        writer.launched(SimpleNamespace(pid=os.getpid()))
+        observed_birth = writer.birth
+        fake_pid = os.getpid() + 1000000
+        writer.pid = fake_pid
+        writer.birth = observed_birth
+        observed = receipt._snapshot("worker_entry")
+        observed["pid"] = fake_pid
+        observed["process_birth_id"] = observed_birth
+        packet = receipt._encode(observed)
+        # Only the SCM_CREDENTIALS sender pid mismatches; the packet validates.
+        assert receipt._validate(packet, fake_pid, observed_birth)["phase"] == "worker_entry"
+        _send(child_socket, packet)
+        child_socket.close()
+        ref = _reference(writer.finish())
+    finally:
+        writer.close()
+    assert ref["observation"] == "invalid"
+    assert ref["persistence"] == "recorded"
+    path = host.evidence_status_path.parent / "child-import-receipts" / f"{ref['launch_id']}.json"
+    assert json.loads(path.read_bytes())["observations"] == []

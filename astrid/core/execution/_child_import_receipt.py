@@ -33,6 +33,7 @@ _MODULES = (
     "astrid.packs.vibecomfy.actions.validate.run",
     "astrid.core.execution.orchestrator.runner",
 )
+_HOST_MODULES = _MODULES + ("astrid_runtime_client",)
 _ACTIONS = {
     "vibecomfy.validate": "astrid.packs.vibecomfy.actions.validate.run",
 }
@@ -71,7 +72,7 @@ def _encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
 
-def _module(name):
+def _module(name, *, modules=_MODULES):
     module = sys.modules.get(name)
     row = dict(module_name=name, status="not_loaded", actual_file=_UNAVAILABLE,
                resolved_path=_UNAVAILABLE, sha256=_UNAVAILABLE,
@@ -81,7 +82,7 @@ def _module(name):
     row.update(status="unavailable", import_mode="already_loaded")
     try:
         spec_name = getattr(getattr(module, "__spec__", None), "name", None)
-        row["spec_name"] = spec_name if spec_name in _MODULES else _UNAVAILABLE
+        row["spec_name"] = spec_name if spec_name in modules else _UNAVAILABLE
         row["actual_file"] = _bounded(getattr(module, "__file__", None))
         if row["actual_file"] == _UNAVAILABLE:
             return row
@@ -112,10 +113,10 @@ def _module(name):
     return row
 
 
-def _snapshot(phase):
+def _snapshot(phase, *, modules=_MODULES):
     return {"phase": phase, "pid": os.getpid(), "process_birth_id": _birth(os.getpid()),
             "observed_at_utc": datetime.now(timezone.utc).isoformat(),
-            "modules": [_module(name) for name in _MODULES]}
+            "modules": [_module(name, modules=modules) for name in modules]}
 
 
 def observe_action_entry(phase="action_entry"):
@@ -204,7 +205,7 @@ class ChildImportReceipt:
         self.pid = None
         self.birth = _UNAVAILABLE
         self.reference = None
-        self.host_observation = _snapshot("host_launch")
+        self.host_observation = _snapshot("host_launch", modules=_HOST_MODULES)
 
     def prepare(self, env):
         # Never consume an ambient fd/PYTHONPATH or caller-supplied receipt.
