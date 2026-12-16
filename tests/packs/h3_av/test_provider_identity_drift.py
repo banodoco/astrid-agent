@@ -13,7 +13,7 @@ from astrid.packs.h3_av.shared.prepare import prepare_request
 from astrid.packs.h3_av.shared.request import normalize_request
 
 
-def _prepared(tmp_path, case, *, silent=False):
+def _prepared(tmp_path, case):
     from tests.packs.h3_av.test_provider_snapshot_integration import _document, _image
     if case in ('source-free', 'adapter'):
         document = _document(tmp_path / 'request.json')
@@ -24,15 +24,11 @@ def _prepared(tmp_path, case, *, silent=False):
         document = _request(source=False, adapter=True, turbo=False)
         files = {key: str(path) for key, path in _files(tmp_path).items()}
     else:
-        from tests.packs.h3_av.test_remote_prepared_source_handoff import _ffmpeg, _source
+        from tests.packs.h3_av.test_remote_prepared_source_handoff import _source
         source = tmp_path / 'source.mp4'
-        if silent:
-            _ffmpeg('-f', 'lavfi', '-i', 'testsrc2=size=640x480:rate=24000/1001:duration=3',
-                    '-map', '0:v:0', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-an', str(source))
-        else:
-            _source(source)
+        _source(source)
         files = {'baseline.mp4': str(source)}
-        document = {'version': 2, 'prompt': 'Continue.', 'duration': 2, 'continuation': True,
+        document = {'version': 2, 'prompt': 'Continue.', 'duration': 2,
                     'media': [{'asset': 'baseline.mp4', 'role': 'timeline', 'modality': 'video',
                                'at': {'frame': 0}, 'range': [0, 1.75]}]}
     return prepare_request(normalize_request(document), asset_map=files, out_dir=tmp_path / 'prepare')
@@ -100,11 +96,12 @@ def test_adapter_asset_drift_refuses_before_graph(tmp_path, monkeypatch):
 @pytest.mark.parametrize('case', ['source-free', 'continuation'])
 @pytest.mark.parametrize('missing', [False, True])
 def test_workflow_source_bytes_drift_refuses_before_loading(tmp_path, monkeypatch, case, missing):
-    prepared = _prepared(tmp_path, case, silent=case == 'continuation')
+    prepared = _prepared(tmp_path, case)
     native = next(row['fields'] for row in prepared['job']['contribution_snapshot']['document']['providers']
                   if row['id'] == 'h3_av.settings')
     claimed = native['workflow_sources']
-    relative = ('workflows/native_h3_continuation/workflow.py' if case == 'continuation' else 'shared/generation.py')
+    relative = ('shared/compile.py' if case == 'continuation' else 'shared/generation.py')
+    assert claimed[relative] is not None
     target = Path(generation.__file__).resolve().parents[1] / relative
     read_bytes = Path.read_bytes
     def changed_bytes(path):
@@ -172,22 +169,29 @@ def test_emitted_graph_drift_cannot_republish_old_claim(tmp_path, monkeypatch, i
 
 
 @pytest.mark.parametrize('missing_base', [False, True])
-def test_continuation_host_lock_provenance_preserves_graph_and_absent_entry_admission(tmp_path, monkeypatch, missing_base):
+def test_continuation_host_lock_provenance_preserved_when_present_refused_when_absent(tmp_path, monkeypatch, missing_base):
     host = engine_facts.facts()
     locks = dict(host.locked_models())
     destination = next(name for name in locks if 'minimax_h3_ref2va_pruned' in name)
     if missing_base:
         del locks[destination]
         monkeypatch.setattr(engine_facts, '_FACTS', SimpleNamespace(**{**vars(host), 'locked_models': lambda: locks}))
-    prepared = _prepared(tmp_path, 'continuation', silent=True)
+        with pytest.raises(ValueError) as error:
+            _prepared(tmp_path, 'continuation')
+        assert str(error.value) == f'H3 model lock is missing destination: {destination}'
+        return
+    prepared = _prepared(tmp_path, 'continuation')
     document = prepared['job']['contribution_snapshot']['document']
     native = next(row['fields'] for row in document['providers'] if row['id'] == 'h3_av.settings')
     selected = {f"{row['subdir']}/{row['name']}" for row in document['model_requirements']}
     assert set(native['host_lock_identity']) == selected
     assert (native['host_lock_identity'][destination] is None) == missing_base
     base = next(row for row in document['model_requirements'] if row['name'] == Path(destination).name)
-    assert base['sha256'] is None
-    assert base['size_bytes'] is None
+    pin = locks[destination]
+    assert native['host_lock_identity'][destination] == {
+        key: getattr(pin, key) for key in ('repository', 'revision', 'path', 'sha256', 'bytes', 'url')}
+    assert base['sha256'] == pin.sha256.removeprefix('sha256:')
+    assert base['size_bytes'] == pin.bytes
     compiled = compile_preparation(prepared, out_dir=tmp_path / 'compiled')
     assert compiled['provider_requirements']['models'] == document['model_requirements']
 

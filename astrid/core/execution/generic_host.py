@@ -60,6 +60,7 @@ from runtime_protocol.errors import ConflictError
 from runtime_protocol.storage import free_disk_floor_bytes
 
 from astrid.core.execution import execution_contract_helpers as _contract_helpers
+from astrid.core.execution import machine_host_custody as _machine_host_custody
 from astrid.core.execution.execution_contract_helpers import (
     _admitted_spec_envelope,
     _assert_verified_placement_binding,
@@ -11542,23 +11543,8 @@ class GenericPackHost:
             state = value("state", value("status"))
             if state is not None and type(state) is not str:
                 raise HostError("malformed task observation state")
-            for key, observed in (("attempt_id", value("attempt_id", exact_attempt)),
-                                  ("fence", value("fence", value("lease_fence", exact_fence))),
-                                  ("runtime_epoch", value("runtime_epoch", exact_epoch))):
-                expected_type = str if key == "attempt_id" else int
-                cleared_owner = key == "attempt_id" and observed is None and state not in {None, "running"}
-                if (type(observed) is not expected_type and not cleared_owner
-                        and not (key == "runtime_epoch" and exact_epoch is None)):
-                    raise HostError(f"malformed task observation {key}")
-            observed_attempt = value("attempt_id", exact_attempt)
-            observed_fence = value("fence", value("lease_fence", exact_fence))
-            observed_epoch = value("runtime_epoch", exact_epoch)
-            # The first owner field this read shows replaced, as the lease
-            # pump classifies it; None while this host's owner still holds.
-            owner_changed = ("attempt_changed" if observed_attempt is not None and observed_attempt != exact_attempt
-                             else "fence_changed" if observed_fence != exact_fence
-                             else "runtime_epoch_changed"
-                             if type(observed_epoch) is int and observed_epoch != exact_epoch else None)
+            observed_attempt, observed_fence, observed_epoch, owner_changed = _machine_host_custody.observed_owner(
+                value, state, exact_attempt, exact_fence, exact_epoch, HostError)
             return {"resource": current, "status": state,
                     "attempt_id": observed_attempt,
                     "fence": observed_fence,
@@ -12211,14 +12197,8 @@ class GenericPackHost:
             local_engine_admitted = self._admit_local_engine(data)
             owns_attempt = self._handoff_begin_direct_attempt()
             if exact_attempt and exact_fence is not None:
-                try:
-                    terminal["root"] = self._allocate_attempt_root(str(data["id"]), str(exact_attempt))
-                except HostError as exc:
-                    # A fresh host re-running the same attempt asks for a sibling spool; only
-                    # that case passes retry, so the ordinary call keeps its two-argument shape.
-                    if not str(exc).startswith("attempt-base allocation already exists"):
-                        raise
-                    terminal["root"] = self._allocate_attempt_root(str(data["id"]), str(exact_attempt), retry=True)
+                terminal["root"] = _machine_host_custody.allocate_claimed_root(
+                    self._allocate_attempt_root, data["id"], exact_attempt, HostError)
                 if data.get("capability") == "rendering.render":
                     ack_path = terminal["root"] / NOTICE_ACK_NAME
                     try:
@@ -12702,8 +12682,7 @@ class GenericPackHost:
         template_id = "vibecomfy.run"
 
         def current_task_state(*, owner=False):
-            snapshot = _terminal["task_snapshot"]()
-            return snapshot if owner else snapshot["status"]
+            return _machine_host_custody.current_task_state(_terminal, owner)
 
         def cancelled():
             nonlocal deadline_exceeded, evidence_cap_exceeded
@@ -12747,18 +12726,8 @@ class GenericPackHost:
                 _terminal["force_abort"]("lease_lost")
                 return True
             state = observed["status"]
-            if machine_policy is not None and observed.get("owner_changed"):
-                # A replacement attempt, fence or epoch owns the task even
-                # while it still reads running. This stale attempt stops before
-                # submission or installation. It neither stops the remote job
-                # nor publishes, so nothing reaches Runtime for the new owner.
-                reason = f"Runtime task owner changed ({observed['owner_changed']}) under this machine attempt"
-                _terminal["record_lease_diagnostic"](observed["owner_changed"], current=observed,
-                                                     verdict="lease_lost")
-                with _terminal["completion_lock"]:
-                    _terminal.update(recorded=True, status="failed", settled=False, retain_spool=True,
-                                     error=HostLeaseLost(reason), disposition="authority_refused")
-                raise HostLeaseLost(reason)
+            if machine_policy is not None:
+                _machine_host_custody.refuse_changed_owner(observed, _terminal, HostLeaseLost)
             # A request contains this owned invocation; it is not a Runtime
             # terminal acknowledgement or proof of provider/session cleanup.
             if state in {"cancel_requested", "cancelled"}:
@@ -13131,18 +13100,7 @@ class GenericPackHost:
                 else:
                     target_context = self._host_target_bindings(
                         policy.get("kind"), policy=policy, with_machine=True)
-                    # The lifecycle idle timeout is read separately at task end.
-                    # A per-call machine has no lease to keep warm, so refuse the
-                    # request here, before any owner, claim or submission.
-                    lifecycle = (execution_contract or {}).get("lifecycle")
-                    machine = target_context[1]
-                    from astrid.core.execution.machine_run import MachineRunError
-                    from astrid.packs.generation.extensions.points.machine_protocol import lease_requested
-                    if machine.lifecycle is not None and lease_requested(lifecycle):
-                        try:
-                            machine.validate_policy(policy, lifecycle=lifecycle)
-                        except MachineRunError as exc:
-                            raise HostError(f"admitted machine refused the execution lifecycle: {exc}") from exc
+                    _machine_host_custody.validate_machine_lifecycle(target_context[1], policy, execution_contract, HostError)
                     machine_policy = policy
                     readiness_profile = None
                 inputs.pop("placement_policy", None)
@@ -13821,23 +13779,8 @@ class GenericPackHost:
             try:
                 handle_guard_abort()
             except _TerminalEvidenceNotRecorded:
-                # A retained machine lease is reset for reuse only once its
-                # attempt's terminal state is recorded. The owner's cancellation
-                # can settle the task before this host reports its confirmed
-                # stop; the fenced report then has no live attempt left to
-                # record. The cancellation the Runtime already holds for this
-                # exact attempt is that settlement; evidence gathered for the
-                # refused report stays local.
-                snapshot = _terminal["task_snapshot"]()
-                resource = snapshot["resource"]
-                held = _claim_field(resource, "result")
-                if (machine_policy is None or snapshot["status"] != "cancelled"
-                        or not isinstance(held, Mapping) or held.get("attempt_id") != attempt_id):
+                if not _machine_host_custody.recover_recorded_cancellation(_terminal, machine_policy, attempt_id, _claim_field):
                     raise
-                _terminal.pop("evidence_pending", None)
-                with _terminal["completion_lock"]:
-                    _terminal.update(recorded=True, completion={"task": resource}, settled=False,
-                                     settlement={"task": resource}, retain_spool=True)
             if deadline_failed:
                 return {"task_id": task_id, "status": "failed", "deadline_exceeded": True}
             cancelled_attempt = True

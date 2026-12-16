@@ -28,8 +28,20 @@ def test_saved_sam_audio_entry_replays_through_real_cli_on_cpu_target(
     root = tmp_path / "entries"
     monkeypatch.setenv("VIBECOMFY_ENTRIES_DIR", str(root))
     endpoint = client.target.url
-    assert cli.main(["workflow", str(sam_api_path), "--as-entry", "sam-separate",
-                     "--placement", endpoint, "--no-run", "--json"]) == 0
+    save = [str(sam_api_path), "--as-entry", "sam-separate",
+            "--placement", endpoint, "--no-run", "--json"]
+    # The pin makes SAM-Audio third-party node code, so the entry save needs
+    # that code's consent before anything is written.
+    assert cli.main(["workflow", *save]) == 2
+    blocked = json.loads(capsys.readouterr().out)
+    assert blocked["status"] == "blocked"
+    assert any(issue["code"] == "needs_consent" for issue in blocked["issues"])
+    fix, = [item for item in blocked["fixes"] if item["id"] == "approve-node-code"]
+    assert fix["who"] == "human" and fix["scope"] == "managed_write"
+    then = fix["instruction"]["then_argv"]
+    assert then[-2] == "--consent" and then[-1].startswith("code=")
+    assert then[-1].removeprefix("code=") in fix["instruction"]["step"]
+    assert cli.main(["workflow", *save, "--consent", then[-1]]) == 0
     saved = json.loads(capsys.readouterr().out)
     assert saved["saved"] and not saved["ran"]
     before = (root / "sam-separate" / "entry.json").read_bytes()
@@ -54,7 +66,7 @@ def test_saved_sam_audio_entry_replays_through_real_cli_on_cpu_target(
     assert result["status"] == "ready", result
     assert result["entry"]["kind"] == "audio"
     assert result["entry"]["mode"] == "workflow"
-    assert "audio" in result["entry"]["accepted_inputs"]
+    assert "audio_ref" in result["entry"]["accepted_inputs"]
     assert ("GET", "/object_info") in requests
     assert (root / "sam-separate" / "entry.json").read_bytes() == before
 

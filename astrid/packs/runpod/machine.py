@@ -37,11 +37,12 @@ import secrets
 import shlex
 import time
 import uuid
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping, NamedTuple
 
 from .failure_reason import Reason, installation_reason
 from .failure_receipt import checkpoint_refusal, failure_stage, verification_observation
@@ -317,20 +318,85 @@ _ACTIVE_WRITE = (
 )
 
 
+class SelectionPack(NamedTuple):
+    """One pack root the selection ships, with the identity its row records."""
+
+    pack_id: str
+    pack_root: Path
+    revision: str | None
+    repository: str
+    tree_sha256: str
+    manifest_sha256: str
+
+
+def group_admitted_packs(exclude: Iterable[str] = ()) -> tuple[SelectionPack, ...]:
+    """The user's collection packs that a committed group transaction admits.
+
+    ``~/Astrid/packs`` is a transaction collection: its ``.group.json`` is the
+    commit record, which is why a group install reaches the registry without
+    ever entering the managed source state. A pack ships only while a committed
+    transaction admits it, it is not removed, and its bytes are still the
+    admitted source. Listing a folder there, or a PIN alone, never selects it.
+    """
+    from astrid.core.pack.identity import pack_digest, read_pin
+    from astrid.core.pack.transaction import group_read_lock, read_group
+    from astrid.personal_packs_root import resolve_personal_packs_root
+
+    collection = resolve_personal_packs_root()
+    if collection is None or not collection.is_dir():
+        return ()
+    selected: list[SelectionPack] = []
+    try:
+        with group_read_lock(collection):
+            group = read_group(collection)
+            for pack_id, root in sorted(group.paths.items()):
+                admission = group.admissions.get(pack_id)
+                if (pack_id in exclude or pack_id in group.removals or not group.transaction_id
+                        or not isinstance(admission, Mapping) or admission.get("packId") != pack_id):
+                    continue
+                revision, transaction = admission.get("committedRevision"), admission.get("transactionId")
+                if (type(revision) is not int or not 1 <= revision <= group.revision
+                        or not isinstance(transaction, str) or not re.fullmatch(r"[0-9a-f]{32}", transaction)
+                        or (revision == group.revision and transaction != group.transaction_id)):
+                    continue
+                try:
+                    source_digest = pack_digest(root)
+                    pin = read_pin(root / "PIN")
+                    manifest_sha256 = sha256_file(root / "pack.yaml")
+                except (OSError, ValueError) as exc:
+                    _logger.warning("group pack %r is not shipped; its admitted bytes cannot be read: %s",
+                                    pack_id, exc)
+                    continue
+                if source_digest != admission.get("sourceDigest") or (
+                        pin["digest"] is not None and pin["digest"] != source_digest):
+                    _logger.warning("group pack %r is not shipped; its bytes differ from its admission %s",
+                                    pack_id, transaction)
+                    continue
+                selected.append(SelectionPack(pack_id, root, pin["commit"], pin["source"],
+                                             source_digest, manifest_sha256))
+    except (OSError, ValueError) as exc:
+        _logger.debug("Could not read the group collection; shipping no group-admitted packs: %s", exc)
+        return ()
+    return tuple(selected)
+
+
 def build_selection(entry: str | None, staging: Path, *, sources: Any = None,
                     entries_dir: Path | None = None) -> tuple[Path, dict[str, Any]]:
-    """The job's shipped selection: every active installed pack (Plan 06), plus the user entry folder.
+    """The job's shipped selection: every active installed pack, plus the user entry folder.
 
     Built-in packs are already on the pod (the pinned Agent source). Each installed
-    pack ships whole, pinned by its revision and tree digest; a ``--as-entry`` user
-    entry ships its own folder from ``VIBECOMFY_ENTRIES_DIR``. ``selection.json``
-    records both, with a sha256 per shipped file.
+    pack ships whole, pinned by its revision and tree digest: the active managed
+    sources (Plan 06) and the packs the user's collection admits (``group_admitted_packs``).
+    A ``--as-entry`` user entry ships its own folder from ``VIBECOMFY_ENTRIES_DIR``.
+    ``selection.json`` records both, with a sha256 per shipped file. Explicit
+    ``sources`` are the whole selection; the owner discovers both kinds itself.
     """
     import tarfile
 
     if sources is None:
         from astrid.core.pack.source_setup import active_sources
         sources = active_sources(verify=True)
+        sources = (*sources, *group_admitted_packs({source.pack_id for source in sources}))
     members: list[tuple[str, Path]] = []
     packs = []
     for source in sources:

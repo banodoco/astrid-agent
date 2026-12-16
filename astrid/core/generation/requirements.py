@@ -1,7 +1,11 @@
-"""Read-only public requirements preview for the RS1.4 JSON-FILE contract.
+"""Public requirements preview for the RS1.4 JSON-FILE contract.
 
 VibeComfy owns the public representation and digest. Agent chooses the target,
-checks P56 confirmation, and transports the exact plan; it never applies it.
+checks P56 confirmation, and transports the exact plan; the preview never
+applies it. ``--apply DIGEST`` is handed to ``requirements_apply_io``, which
+recomputes this same public plan through ``apply_snapshot`` before anything
+else and refuses unless the digest matches exactly, then binds RS1.5's
+``OperationRunner`` over the owner-enrolled custody home (WS-3d).
 """
 from __future__ import annotations
 
@@ -25,6 +29,8 @@ _PUBLIC_SCHEMA = "vibecomfy.public-workflow-counts.v1"
 _PLAN_SCHEMA = "vibecomfy.requirements-plan.v1"
 _SHA = re.compile(r"[0-9a-f]{64}")
 _CODE = re.compile(r"code=[0-9a-f]{12}")
+APPLY_BOUNDARY = ("This preview is read-only. Only --apply with the exact digest of an approved "
+                  "plan changes the target, and apply refuses while this issue remains.")
 _PUBLIC_REFUSALS = {
     "public_plan_unsupported_mode": "Requirements preview supports only a JSON workflow file; ENTRY and Python or in-memory workflows are not supported.",
     "public_plan_invalid_count": "Public count inputs must be nonnegative JSON-safe integers.",
@@ -64,7 +70,30 @@ def select_public_producer():
         raise _refuse("missing_dependency", "The public requirements producer is not installed.") from None
     if not callable(public_plan) or not callable(plan_digest):
         raise _refuse("missing_dependency", "The public requirements producer is not installed.")
-    return public_plan, plan_digest, PublicPlanRefused
+    return _with_disk_evidence(public_plan), plan_digest, PublicPlanRefused
+
+
+def _with_disk_evidence(public_plan):
+    """Bind the transfer owner's measured disk need into every producer read.
+
+    The producer takes ``required_disk_bytes`` on the selected target. The
+    Agent, not the producer, owns the fetch staging rule, so measure it from
+    the first public plan and let the same producer emit the final plan and
+    digest. Preview and apply reads therefore stay byte-identical. The raw
+    producer stays reachable as ``__wrapped__``: a resume rereads the plan for
+    the approved target, which already carries the measured need (WS-3d).
+    """
+    from functools import wraps
+
+    @wraps(public_plan)
+    def plan(source, **options):
+        target = options["target"]
+        value = public_plan(source, **options)
+        required = _required_disk_bytes(value)
+        if required == target.get("required_disk_bytes"):
+            return value
+        return public_plan(source, **{**options, "target": {**target, "required_disk_bytes": required}})
+    return plan
 
 
 def _placement(selector):
@@ -99,7 +128,8 @@ def _placement(selector):
 def _unknown_target(kind, *, owner, location="local", **extra):
     return {"placement_class": kind, "location": location, "owner": owner,
             "root": None, "python": None, "comfyui_root": None, "models_root": None,
-            "custom_nodes_root": None, "capacity_bytes": None, **extra}
+            "custom_nodes_root": None, "capacity_bytes": None,
+            "required_disk_bytes": None, **extra}
 
 
 def _capacity(*roots):
@@ -113,6 +143,36 @@ def _capacity(*roots):
         return min(shutil.disk_usage(path).free for path in paths)
     except (OSError, TypeError, ValueError):
         return None
+
+
+def _required_disk_bytes(plan):
+    """Measure the additional disk the transfer owner needs for pending actions.
+
+    Model downloads stage a copy beside the retained partial, so their peak is
+    the existing fetch rule plus its fixed free-space margin. A node restore
+    has no measured install size, and an unknown destination cannot be measured;
+    either keeps the requirement unknown rather than reporting zero.
+    """
+    from .asset_gaps import DOWNLOAD_MARGIN_BYTES, download_peak_bytes
+
+    target = plan["target"]
+    if not (target.get("placement_class") == "local" and target.get("location", "local") == "local"
+            and target.get("owner") == "astrid"):
+        return None
+    files = []
+    for item in plan["requirements"]:
+        if item["action"]["kind"] == "none":
+            continue
+        if item["kind"] != "model":
+            return None
+        size, destination = item.get("size_bytes"), item.get("destination")
+        if type(size) is not int or size < 0 or not isinstance(destination, str) or not destination:
+            return None
+        files.append({"folder": str(Path(destination).parent), "file": Path(destination).name,
+                      "bytes": size})
+    if not files:
+        return 0
+    return download_peak_bytes(files) + DOWNLOAD_MARGIN_BYTES
 
 
 def _attached_target(endpoint):
@@ -187,6 +247,7 @@ def selected_target(selector: str) -> dict[str, Any]:
         "placement_class": "local", "location": "local", "owner": "astrid",
         "endpoint": actual.url, "device": selected.device,
         "capacity_bytes": _capacity(actual.root, actual.models_root, actual.custom_nodes_root),
+        "required_disk_bytes": None,
         "recipe": {"sha256": recipe_digest(actual.recipe), "receipt_sha256": actual.receipt_sha256,
                    "models_lock_sha256": actual.models_lock_sha256},
     }
@@ -683,13 +744,53 @@ def _readiness(value, args, source, *, consent_valid=True, node_evidence=None, m
                              "model source and destination with --add-model DEST=URL#sha256.")
             step += " Preview again; do not reuse consent after changes."
         if code == "node_code_unapproved" or issue_code in ("pin_conflict", "protected_change"):
-            step += " This preview is read-only. Grant-dependent apply is unavailable in Release 17."
+            step += " " + APPLY_BOUNDARY
         issues.append({"code": issue_code, "severity": "error",
                        "message": message, "details": details,
                        "fix_ids": [fix_id]})
         fixes.append({"id": fix_id, "who": who, "scope": "read_only",
                       "instruction": {"step": step, "then_argv": retry}, "details": fix_details})
     return issues, fixes
+
+
+def _public_value(args, source, public_plan, digest):
+    """One public read, then the exact P56 consent retry; shared with apply."""
+    target = selected_target(args.placement)
+    options = {"target": target, "add": args.add, "add_models": args.add_model}
+    value = _public_plan(public_plan(source, approvals=[], **options), digest)
+    records, valid = _consent_records(value, args.consent)
+    if valid and records:
+        if selected_target(args.placement) != target:
+            raise _refuse("requirements_preview_changed", "Selected target changed during confirmation; recheck the plan.")
+        updated = _public_plan(public_plan(source, approvals=records, **options), digest)
+        if not _same_retry_evidence(value, updated, records):
+            raise _refuse("requirements_preview_changed", "Source, selected target or requirement evidence changed during confirmation; recheck the plan.")
+        value = updated
+    return value, valid
+
+
+def apply_snapshot(args):
+    """The fresh public plan an ``--apply DIGEST`` must match, read-only.
+
+    Same producer, options and consent retry as the preview. Returns the
+    resolved source, the exact public plan, whether supplied consent was
+    well formed and current, and the producer's digest function.
+    """
+    raw = [args.source, args.placement, *args.add, *args.add_model, *args.consent]
+    if redact_credential_data(raw) != raw:
+        raise _refuse("public_plan_credentials", _PUBLIC_REFUSALS["public_plan_credentials"])
+    source = resolve_source(args.source)
+    public_plan, digest, refused_type = select_public_producer()
+    try:
+        value, valid = _public_value(args, source, public_plan, digest)
+    except refused_type as exc:
+        code = exc.code if exc.code in _PUBLIC_REFUSALS else "public_plan_invalid_data"
+        raise _refuse(code, _PUBLIC_REFUSALS[code]) from None
+    except GenerationReadinessError:
+        raise
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError, ImportError):
+        raise _refuse("public_plan_invalid_data", _PUBLIC_REFUSALS["public_plan_invalid_data"]) from None
+    return source, value, valid, digest
 
 
 def build_preview(args) -> ReadinessEnvelope:
@@ -700,17 +801,7 @@ def build_preview(args) -> ReadinessEnvelope:
     source = resolve_source(args.source)
     public_plan, digest, refused_type = select_public_producer()
     try:
-        target = selected_target(args.placement)
-        options = {"target": target, "add": args.add, "add_models": args.add_model}
-        value = _public_plan(public_plan(source, approvals=[], **options), digest)
-        records, valid = _consent_records(value, args.consent)
-        if valid and records:
-            if selected_target(args.placement) != target:
-                raise _refuse("requirements_preview_changed", "Selected target changed during confirmation; recheck the plan.")
-            updated = _public_plan(public_plan(source, approvals=records, **options), digest)
-            if not _same_retry_evidence(value, updated, records):
-                raise _refuse("requirements_preview_changed", "Source, selected target or requirement evidence changed during confirmation; recheck the plan.")
-            value = updated
+        value, valid = _public_value(args, source, public_plan, digest)
         # Reconciliation is advisory envelope evidence, never part of the
         # producer plan/digest or the consent retry identity.
         node_evidence = _node_reconciliation(value, source)
@@ -730,6 +821,18 @@ def build_preview(args) -> ReadinessEnvelope:
 
 
 def main(args, *, output=None) -> int:
+    requested = getattr(args, "apply", None)
+    if requested is None and any(getattr(args, name, None) for name in ("entry", "resume", "inspect", "recover")):
+        # Apply-only options never turn a read-only preview into anything else.
+        raise _refuse("input_rejected", "--entry, --resume, --inspect and --recover need --apply DIGEST.")
+    if requested is not None:
+        # Never echo an unadmitted value: a malformed digest is a plain
+        # argument refusal, before any source, producer or target read.
+        if not isinstance(requested, str) or not _SHA.fullmatch(requested) or args.dry_run:
+            raise _refuse("input_rejected", "Use --apply with the exact 64-character plan digest "
+                                            "and without --dry-run.")
+        from .requirements_apply_io import apply_main
+        return apply_main(args, output=output)
     envelope = build_preview(args)
     print(json.dumps(envelope, indent=2, sort_keys=True), file=sys.stdout if output is None else output)
     return 0

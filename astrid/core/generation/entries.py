@@ -379,6 +379,47 @@ def _ready_ids() -> set[str]:
     return {item['id'] for item in resources.template_index()['templates']}
 
 
+def declared_source_member(workflow: Any) -> str | None:
+    """The bundle member the workflow metadata declares as its source, if any.
+
+    Mirrors the snapshot reader in ``astrid.sdk.generation``: a declared
+    member is required evidence, not an optional adjacent convenience file.
+    """
+    metadata = getattr(workflow, 'metadata', None)
+    if not isinstance(metadata, Mapping):
+        return None
+    declared = (metadata.get('source_workflow_path') or metadata.get('source_path')
+                or metadata.get('source_workflow'))
+    return str(declared) if declared else None
+
+
+def require_declared_source_member(workflow: Any, bundle_dir: Path) -> None:
+    """Refuse a staged bundle that lacks the source member it declares.
+
+    VibeComfy's entry writer emits only ``workflow.py``/``workflow.vibe.json``
+    for a Python source bundle, dropping a sibling ``source.json`` that the
+    emitted metadata still declares. Loading alone does not notice; the
+    generation snapshot reader requires the declared member and fails.
+    Publication must fail with that reason instead of installing a revision
+    no later read can use.
+    """
+    declared = declared_source_member(workflow)
+    if declared is None:
+        return
+    archive = Path(declared)
+    if not archive.is_absolute():
+        if archive.parts and archive.parts[0] == 'ready_templates':
+            from vibecomfy.registry.ready import repo_ready_template_root
+            archive = repo_ready_template_root().parent / archive
+        else:
+            archive = Path(bundle_dir) / archive
+    if not archive.is_file():
+        raise ValueError(
+            f"workflow bundle declares source member {declared!r} but it is "
+            f"missing from the staged bundle at {archive}; refusing to "
+            "publish an entry revision that cannot be read")
+
+
 def _load_entry_workflow(entry: dict[str, Any]) -> Any:
     from vibecomfy.schema import get_authoring_schema_provider
     from vibecomfy.security.provenance import Provenance
@@ -1610,6 +1651,13 @@ def attach_hooks(entry: Mapping[str, Any], inputs: Mapping[str, Any], job_dir: A
         return dict(entry)
     job = entry_job(entry, inputs, job_dir, hooks=hooks)
     return {**entry, 'hooks': hooks, 'files': job['files'], 'job_dir': job_dir, 'job_inputs': job['inputs']}
+
+
+def _current_build_registry() -> Any:
+    """The registry scoped to the current synchronous engine preparation call."""
+    from astrid.core.generation.engine_facts import _BUILD_REGISTRY
+
+    return _BUILD_REGISTRY.get()
 
 
 def build_entry(entry: Mapping[str, Any], inputs: Mapping[str, Any], job_dir: Any, *, registry: Any = None,
