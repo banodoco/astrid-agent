@@ -20,7 +20,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +31,7 @@ from astrid import pack_api, sdk
 from astrid.installer._pack_cleanup import remove_pack_tree
 from astrid.core.pack.canonical import validate_canonical_pack
 from astrid.core.pack.identity import _entry_path, pack_digest, read_pin, write_pin
+from astrid.core.pack.manifest import load_manifest_mapping
 from astrid.core.pack.personal import resolve_personal_packs_root
 from astrid.installer.git_lookup import _find_executable, _git_executable, _path_entries
 from astrid.pack_imports import ImportContract, check_pack_imports
@@ -41,6 +42,9 @@ _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 # Transport metadata and unchecked generated output never enter an install.
 _OMIT = {".git", ".build", ".generated", ".cache", ".pytest_cache", "__pycache__"}
+# One reviewed bundle keeps its immediate children in this source collection.
+# The directory is source layout only: it is never installed as host payload.
+_BUNDLE_DIRECTORY = "subpacks"
 _LOG = logging.getLogger(__name__)
 
 
@@ -199,9 +203,14 @@ def _omitted(relative: str) -> bool:
     return any(part in _OMIT for part in parts) or parts[-1].endswith((".pyc", ".pyo"))
 
 
-def _copy_folder(source: Path, stage: Path) -> None:
+def _source_omitted(relative: str, omit: Collection[str]) -> bool:
+    """Top-level source entries that are not this pack's payload."""
+    return bool(omit) and relative.split("/", 1)[0] in omit
+
+
+def _copy_folder(source: Path, stage: Path, *, omit: Collection[str] = ()) -> None:
     for relative, path in _tree(source):
-        if not _omitted(relative):
+        if not _omitted(relative) and not _source_omitted(relative, omit):
             target = stage / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target, follow_symlinks=False)
@@ -329,7 +338,7 @@ def _with_violations(reason: str, violations, *, limit: int = 10) -> str:
 
 
 def _fetch_tree(work: Path, source: str, revision: str, subpath: str, stage: Path,
-                provenance: dict[str, str] | None = None) -> str:
+                provenance: dict[str, str] | None = None, *, omit: Collection[str] = ()) -> str:
     if not revision or revision.startswith("-") or not re.fullmatch(r"[A-Za-z0-9_./-]+", revision):
         raise PackInstallError("invalid_revision", "Use a branch, tag, HEAD or full commit SHA.")
     _git(work, "init", "--bare", "--template=")
@@ -394,7 +403,7 @@ def _fetch_tree(work: Path, source: str, revision: str, subpath: str, stage: Pat
             raise PackInstallError("unsafe_path", "Git symlinks, submodules or colliding paths are forbidden.")
         entries.append((relative, mode.decode("ascii"), oid))
     for relative, mode, oid in entries:
-        if _omitted(relative):
+        if _omitted(relative) or _source_omitted(relative, omit):
             continue
         target = stage / relative
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -405,6 +414,188 @@ def _fetch_tree(work: Path, source: str, revision: str, subpath: str, stage: Pat
         provenance["tree"] = _git(work, "rev-parse", "--verify", "--end-of-options",
                                   commit + ("^{tree}" if subpath == "." else ":" + subpath)).decode("ascii").strip()
     return commit
+
+
+@dataclass(frozen=True)
+class BundleLayout:
+    """One reviewed bundle: a root pack plus its immediate ``subpacks/<id>`` children.
+
+    ``source``/``revision`` name the reviewed collection. ``children`` maps each
+    approved child ID to its source subpath, so an approved ID is never assumed
+    to be a path. ``digests`` are the pack-tree-v1 digests of the projected
+    trees: the host is projected without the source collection and every child
+    on its own, so one child's bytes never move another pack's digest.
+    """
+
+    source: str
+    revision: str | None
+    host: str
+    children: Mapping[str, str]
+    digests: Mapping[str, str]
+
+    def pack_ids(self) -> tuple[str, ...]:
+        return (self.host, *sorted(self.children))
+
+    def subpath(self, pack_id: str) -> str:
+        """The source subpath of one approved pack; the host is the bundle root."""
+        if pack_id == self.host:
+            return "."
+        if pack_id in self.children:
+            return self.children[pack_id]
+        raise PackInstallError("invalid_request", f"Bundle {self.source} has no approved pack {pack_id}.")
+
+    def omissions(self, pack_id: str) -> tuple[str, ...]:
+        """Top-level source entries that are not this pack's payload."""
+        return (_BUNDLE_DIRECTORY,) if pack_id == self.host else ()
+
+    def roots(self, pack_ids: Iterable[str] = ()) -> dict[str, str]:
+        """Install roots as approved ID -> subpath; the host always leads."""
+        chosen = set(pack_ids)
+        unknown = sorted(chosen - set(self.pack_ids()))
+        if unknown:
+            raise PackInstallError("invalid_request",
+                                   f"Bundle {self.source} has no approved packs: {', '.join(unknown)}.")
+        return {pack_id: self.subpath(pack_id) for pack_id in self.pack_ids()
+                if pack_id == self.host or pack_id in chosen}
+
+
+def _bundle_pack_id(root: Path, *, expected: str | None) -> str:
+    """Read one bundle entry's declared ID, refusing a mismatched source path."""
+    manifest = root / "pack.yaml"
+    if not manifest.is_file():
+        raise PackInstallError("invalid_bundle", f"Bundle entry {root.name} has no canonical pack.yaml.")
+    try:
+        declared = load_manifest_mapping(manifest).get("id")
+    except (OSError, ValueError) as exc:
+        raise PackInstallError("invalid_bundle", f"Bundle entry {root.name} has an unreadable pack.yaml.") from exc
+    if not isinstance(declared, str) or not _ID.fullmatch(declared):
+        raise PackInstallError("invalid_bundle", f"Bundle entry {root.name} must declare a canonical pack id.")
+    if expected is not None and declared != expected:
+        raise PackInstallError(
+            "path_mismatch",
+            f"Bundle child {expected} declares pack id {declared}; a child's source path must be its approved ID.")
+    try:
+        validate_canonical_pack(root, expected_pack_id=declared)
+    except (OSError, ValueError) as exc:
+        raise PackInstallError("invalid_bundle", f"Bundle entry {root.name} is not a canonical pack.") from exc
+    return declared
+
+
+def _bundle_children(root: Path, host: str) -> dict[str, str]:
+    """Resolve only immediate ``subpacks/<id>/pack.yaml`` children."""
+    collection = root / _BUNDLE_DIRECTORY
+    if not collection.exists():
+        return {}
+    if not collection.is_dir():
+        raise PackInstallError("invalid_bundle", f"A bundle's {_BUNDLE_DIRECTORY} source collection must be a directory.")
+    children: dict[str, str] = {}
+    seen = {host.casefold()}
+    for entry in sorted(collection.iterdir()):
+        if not entry.is_dir():
+            raise PackInstallError("invalid_bundle",
+                                   f"Bundle child {entry.name} must be a directory with its own pack.yaml.")
+        child = _bundle_pack_id(entry, expected=entry.name)
+        if (entry / _BUNDLE_DIRECTORY).exists():
+            raise PackInstallError(
+                "invalid_bundle",
+                f"Bundle child {child} nests another {_BUNDLE_DIRECTORY} collection; only one level is resolved.")
+        if child.casefold() in seen:
+            raise PackInstallError("duplicate_pack_id", f"Bundle declares pack id {child} more than once.")
+        seen.add(child.casefold())
+        children[child] = f"{_BUNDLE_DIRECTORY}/{entry.name}"
+    return children
+
+
+def _bundle_digests(root: Path, host: str, children: Mapping[str, str]) -> dict[str, str]:
+    """Project every pack on its own before digesting it."""
+    digests: dict[str, str] = {}
+    with tempfile.TemporaryDirectory(prefix=".astrid-bundle-") as temporary:
+        for pack_id, subpath in [(host, "."), *sorted(children.items())]:
+            stage = Path(temporary) / pack_id
+            stage.mkdir()
+            _copy_folder(root / subpath, stage, omit=(_BUNDLE_DIRECTORY,) if pack_id == host else ())
+            digests[pack_id] = pack_digest(stage)
+    return digests
+
+
+def _materialize_bundle(source: str, revision: str | None, work: Path) -> tuple[Path, str | None]:
+    """Read the reviewed collection once, from a local folder or a Git source."""
+    if revision is None:
+        root = _directory(Path(source))
+        _tree(root)
+        return root, None
+    root = work / "bundle"
+    root.mkdir()
+    objects = work / "git"
+    objects.mkdir()
+    commit = _fetch_tree(objects, _git_source(source), revision, ".", root)
+    return root, commit
+
+
+def resolve_bundle(source: str | Path, *, revision: str | None = None) -> BundleLayout:
+    """Resolve one reviewed bundle into its host pack and immediate children.
+
+    ``revision=None`` reads a local folder; otherwise ``source`` is a Git
+    repository and ``revision`` a ref or full commit SHA. Only immediate
+    ``subpacks/<id>/pack.yaml`` children are resolved, so ordinary repositories
+    are untouched and arbitrary nested manifests are never discovered. Links,
+    further nesting, repeated IDs and a child whose path is not its declared ID
+    are refused before anything is staged.
+    """
+    with tempfile.TemporaryDirectory(prefix=".astrid-bundle-") as temporary:
+        root, commit = _materialize_bundle(str(source), revision, Path(temporary))
+        host = _bundle_pack_id(root, expected=None)
+        children = _bundle_children(root, host)
+        return BundleLayout(source=str(source), revision=commit, host=host, children=children,
+                            digests=_bundle_digests(root, host, children))
+
+
+def projected_digest(source: Path, *, omit: Collection[str] = ()) -> str:
+    """The pack-tree-v1 digest of one projected source tree.
+
+    ``omit`` names top-level source entries that are not this pack's payload,
+    so a bundle host is digested without its source collection. A tree with
+    nothing to prune is digested in place.
+    """
+    if not omit:
+        return pack_digest(source)
+    with tempfile.TemporaryDirectory(prefix=".astrid-projection-") as temporary:
+        stage = Path(temporary) / "pack"
+        stage.mkdir()
+        _copy_folder(source, stage, omit=omit)
+        return pack_digest(stage)
+
+
+def write_flat_release_tree(layout: BundleLayout, destination: str | Path, *,
+                            pack_ids: Iterable[str] = ()) -> dict[str, str]:
+    """Write the equivalent flat release tree for one bundle.
+
+    Every approved pack is projected into ``destination/<id>``, so a release
+    repository carries one flat directory per pack and the release pin schema is
+    unchanged. Every approved pack is written unless ``pack_ids`` narrows it.
+    Returns the ID -> pack-tree-v1 digest map, refusing a tree whose bytes
+    disagree with the resolved bundle.
+    """
+    roots = layout.roots(tuple(pack_ids) or layout.pack_ids())
+    target = Path(destination)
+    if target.exists():
+        if not target.is_dir() or any(target.iterdir()):
+            raise PackInstallError("unsafe_path", "A flat release tree is written into a new or empty directory.")
+    else:
+        _directory(target, create=True)
+    digests: dict[str, str] = {}
+    with tempfile.TemporaryDirectory(prefix=".astrid-bundle-") as temporary:
+        root, _commit = _materialize_bundle(layout.source, layout.revision, Path(temporary))
+        for pack_id, subpath in sorted(roots.items()):
+            pack = target / pack_id
+            pack.mkdir()
+            _copy_folder(root / subpath, pack, omit=layout.omissions(pack_id))
+            digests[pack_id] = pack_digest(pack)
+    changed = sorted(pack_id for pack_id, digest in digests.items() if layout.digests.get(pack_id) != digest)
+    if changed:
+        raise PackInstallError("pin_mismatch",
+                               f"Flat release tree differs from the resolved bundle: {', '.join(changed)}.")
+    return digests
 
 
 @contextmanager
@@ -506,7 +697,7 @@ def _sync_tree(root: Path) -> None:
 
 
 def install_pack(*, source: str | Path, pack_id: str, revision: str | None = None,
-                 subpath: str = ".", expected_digest: str | None = None,
+                 subpath: str = ".", omit: Collection[str] = (), expected_digest: str | None = None,
                  origin: Literal["user", "default", "folder"] | None = None,
                  packs_root: str | Path | None = None,
                  selected: Mapping[str, PackFacts] | None = None,
@@ -519,9 +710,12 @@ def install_pack(*, source: str | Path, pack_id: str, revision: str | None = Non
 
     ``revision=None`` copies a local folder as UNPINNED; otherwise source is a
     Git URL/local repository and revision is a ref or full SHA. ``subpath``
-    selects a pack in a monorepo. Source PINs, expected digests and release pins
-    are verified, never silently replaced. Selected facts describe dependency
-    closure (and may include this pack at its destination for an update).
+    selects a pack in a monorepo. ``omit`` names top-level source entries that
+    are not this pack's payload, so a bundle host is staged without its
+    ``subpacks`` source collection. Source PINs, expected digests and release
+    pins are verified, never silently replaced. Selected facts describe
+    dependency closure (and may include this pack at its destination for an
+    update).
 
     ``before_swap`` is a trusted host hook for build/quiescence, never a pack
     entry point. Source/PIN are rechecked afterwards. It may raise to abort.
@@ -546,6 +740,9 @@ def install_pack(*, source: str | Path, pack_id: str, revision: str | None = Non
     if pack_id in {"personal", "core", "astrid"} or (bundled_root / pack_id).is_dir():
         raise PackInstallError("reserved_id", "The personal and core pack identities cannot be installed over.")
     _relative(subpath, root_ok=True)
+    if isinstance(omit, str) or any(not isinstance(name, str) or not name or "/" in name or name in {".", ".."}
+                                    for name in omit):
+        raise PackInstallError("unsafe_path", "Omitted source entries must be top-level names.")
     if expected_digest is not None and not _DIGEST.fullmatch(expected_digest):
         raise PackInstallError("invalid_digest", "Expected digest must be a full lowercase SHA256.")
     origin = origin or ("folder" if revision is None else "user")
@@ -604,11 +801,11 @@ def install_pack(*, source: str | Path, pack_id: str, revision: str | None = Non
                 stage.mkdir()
                 if revision is None:
                     phase = "copy_source"
-                    _copy_folder(folder, stage)
+                    _copy_folder(folder, stage, omit=omit)
                     commit = None
                 else:
                     phase = "fetch_source"
-                    commit = _fetch_tree(work, source_text.split("#", 1)[0], revision, subpath, stage)
+                    commit = _fetch_tree(work, source_text.split("#", 1)[0], revision, subpath, stage, omit=omit)
                 phase = "verify_source"
                 _tree(stage)
                 digest = pack_digest(stage)
@@ -691,4 +888,5 @@ def install_pack(*, source: str | Path, pack_id: str, revision: str | None = Non
         ) from None
 
 
-__all__ = ["install_pack", "InstallResult", "PackInstallError", "PublicationPolicy", "LockedPythonEnvironment"]
+__all__ = ["install_pack", "InstallResult", "PackInstallError", "PublicationPolicy", "LockedPythonEnvironment",
+           "BundleLayout", "resolve_bundle", "write_flat_release_tree"]
