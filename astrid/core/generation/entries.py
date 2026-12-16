@@ -43,7 +43,10 @@ def user_entries() -> list[dict[str, Any]]:
             if row.get("kind") == "audio" and not row.get("modes")
             and any(need.get("code") == "audio_mode_unknown" for need in row.get("needs", []))
             else row for row in rows]
-    return rows + contributed_entries(exclude={row.get("id") for row in rows})
+    # A saved entry colliding with a contributed id is kept beside it, not
+    # silently shadowed: selection then refuses the ambiguity instead of
+    # running an entry whose admitted owner was never matched.
+    return rows + contributed_entries()
 
 
 def _yaml(path: Path) -> Any:
@@ -55,7 +58,10 @@ def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
     """Thin entries of every ``vibecomfy.workflows`` contribution, from each pack's manifests.
 
     Reads YAML only (no registry, no import, no hook). The registry still
-    validates a contribution wherever it is run.
+    validates a contribution wherever it is run. Inactive manifests
+    (``status: experimental``, the state the registry listing excludes) and
+    disabled contributions are not projected, and duplicate entry ids are
+    kept visible so selection can refuse the ambiguity.
     """
     try:
         from astrid.core.extensions.scopes import contribution_roots
@@ -64,6 +70,12 @@ def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
         # Contributions are optional; preserve the prior empty projection if discovery fails.
         logger.debug('Could not discover workflow contribution roots', exc_info=True)
         return []
+    try:
+        from astrid.core.extensions.scopes import disabled_ids
+        disabled = disabled_ids()
+    except Exception:  # noqa: BLE001 - selection still re-admits through the registry
+        logger.debug('Could not read disabled workflow contributions', exc_info=True)
+        disabled = frozenset()
     rows, seen = [], set(exclude)
     for root in roots:
         path = Path(root.path)
@@ -88,6 +100,10 @@ def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
                     continue
                 if not ready.is_relative_to(pack.resolve()):
                     continue
+                if data.get("status") == "experimental":
+                    continue
+                if f"{pack.name}.{manifest.stem}" in disabled:
+                    continue
                 for raw in listed:
                     if not isinstance(raw, Mapping) or raw.get("id") in seen:
                         continue
@@ -102,7 +118,8 @@ def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
                                  "bundle": str(bundle if bundle.is_absolute() else (ready / bundle).resolve()),
                                  "contribution": f"{pack.name}.{manifest.stem}", "contribution_scope": root.scope,
                                  "pack_root": str(pack.resolve())})
-                    seen.add(raw.get("id"))
+                    # No per-id dedup: a second contribution declaring the same
+                    # entry id stays listed, and find_entry refuses it.
     return rows
 
 
@@ -1491,15 +1508,20 @@ def entry_hooks(entry: Mapping[str, Any], registry: Any = None) -> dict[str, Any
     """The ``build`` / ``after_outputs`` callables of a contributed entry, or ``{}``.
 
     Only entries whose YAML declares a hook (``hooks_declared``) touch the registry.
+    Resolution matches the exact admitted contribution (owner, point
+    contribution, entry, pack root and current bundle revision) and imports
+    that contribution's hooks only — an unrelated pack is never imported.
     """
     if not entry.get('hooks_declared'):
         return {}
     from astrid.core.extensions.registry import ExtensionRegistry
     from astrid.core.generation import workflows
-    for row in workflows.workflow_entries(registry or ExtensionRegistry().load()):
-        if row['id'] == entry['id'] and row.get('contribution') == entry.get('contribution'):
-            return dict(row.get('hooks') or {})
-    return {}
+    registry = registry or ExtensionRegistry().load()
+    contribution = _entry_contribution(entry, registry)
+    if contribution is None:
+        return {}
+    return {name: fn for name in workflows.HOOKS
+            if (fn := workflows.hook(registry, contribution, name)) is not None}
 
 
 def _entry_contribution(entry: Mapping[str, Any], registry: Any = None) -> Any:
@@ -1513,6 +1535,17 @@ def _entry_contribution(entry: Mapping[str, Any], registry: Any = None) -> Any:
         ):
             if entry.get('pack_root') and str(contribution.path.parents[2].resolve()) != entry['pack_root']:
                 return None
+            if entry.get('bundle'):
+                # The projected row must still be the admitted row: a manifest
+                # edited since projection (new ready root/bundle) is stale.
+                try:
+                    current = {row['id']: row for row in workflows.entries(contribution, with_inputs=True)}
+                except Exception:  # noqa: BLE001 - an unprojectable contribution admits nothing
+                    logger.debug('Could not project workflow contribution %s', contribution.id, exc_info=True)
+                    return None
+                row = current.get(entry['id'])
+                if row is None or Path(row['bundle']).resolve() != Path(entry['bundle']).resolve():
+                    return None
             return contribution
     return None
 
