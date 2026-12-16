@@ -202,11 +202,13 @@ def test_child_track_kind_wins_parent_collision_for_playback(project, case_id):
     source_clips = {clip["id"]: clip for clip in timeline["clips"]}
     audio_collision = case_id == "child-audio-parent-visual"
     expected_timing = {
-        "trim-inherited": (0.125, 2.125, None, None, 2),
-        "hold-inherited": (0.125, None, 2, None, 2),
-        "trim-child-speed": (0.125, 4.125, None, 2, 2),
-        "hold-child-speed": (0.125, None, 4, 2, 2),
-        "compatible-audio": (0.125, 2.125, None, None, 2),
+        # Linked audio takes the occurrence source offset (350 ms) on its
+        # source clock (Plan 136 SWN-5, audio.md rule 1); speed stays metadata.
+        "trim-inherited": (0.475, 2.475, None, None, 2),
+        "hold-inherited": (0.475, None, 2, None, 2),
+        "trim-child-speed": (0.475, 4.475, None, 2, 2),
+        "hold-child-speed": (0.475, None, 4, 2, 2),
+        "compatible-audio": (0.475, 2.475, None, None, 2),
     }
     if not audio_collision:
         expected_timing.update({
@@ -266,8 +268,8 @@ def test_track_resolution_is_independent_of_other_occurrences(project, reverse):
     assert visual["from"] == pytest.approx(0.475)
     assert visual["to"] == pytest.approx(3.475)
     assert "speed" not in audio
-    assert audio["from"] == 0.125
-    assert audio["to"] == 2.125
+    assert audio["from"] == pytest.approx(0.475)
+    assert audio["to"] == pytest.approx(2.475)
     assert all(clip_timeline_duration(clip) == pytest.approx(2) for clip in clips.values())
 
 
@@ -300,9 +302,9 @@ def test_grouping_preserves_media_specific_speed_and_source_offset(project, chil
     assert visual["speed"] == (child_speed or 1.5)
     assert audio.get("speed") == child_speed
     assert visual["from"] == pytest.approx(0.475)
-    assert audio["from"] == 0.125
+    assert audio["from"] == pytest.approx(0.475)
     assert visual["to"] == pytest.approx(0.475 + 2 * (child_speed or 1.5))
-    assert audio["to"] == pytest.approx(0.125 + 2 * (child_speed or 1))
+    assert audio["to"] == pytest.approx(0.475 + 2 * (child_speed or 1))
     for clip in (visual, audio):
         assert clip_timeline_duration(clip) == pytest.approx(2)
         provenance = clip["app"]["astrid_shot_composition"]
