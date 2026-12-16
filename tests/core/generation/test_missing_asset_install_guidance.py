@@ -13,9 +13,10 @@ import pytest
 from vibecomfy.node_packs import CustomNodePack
 from vibecomfy.workflow import VibeNode, VibeWorkflow, WorkflowSource
 
-from astrid.core.generation import entries, listing
+from astrid.core.generation import asset_gaps, entries, listing
 from astrid.core.generation.asset_gaps import AttachedDownloadRefused, plan_attached_model_download
 from astrid.core.generation.backends.comfy_target import ComfyTarget, ComfyTargetClient
+from astrid.core.generation.preflight import GenerationReadinessError
 from astrid.core.model_catalog.registry import ModelRegistry
 from tests.core.generation.backends.test_comfy_model_resolution import target_info
 
@@ -86,9 +87,21 @@ def test_download_plan_missing_nodes_names_pack_clone_and_core_update(monkeypatc
     assert "https://github.com/example/ComfyUI-Fake.git" in text
     assert "git clone https://github.com/example/ComfyUI-Fake.git" in text
     assert "custom_nodes" in text and "restart ComfyUI yourself" in text
-    # Core nodes: update ComfyUI itself, not a pack install.
-    assert "does not have UNETLoader, which is part of ComfyUI itself; update ComfyUI" in text
-    assert "does not have CLIPLoader, which is part of ComfyUI itself; update ComfyUI" in text
+    # The missing_node_pack code maps each node to its next install action:
+    # a core node (no pack) to updating ComfyUI, a packed node to cloning
+    # its pack. Assert the code-to-action mapping, not the exact sentence.
+    readiness = asset_gaps.attached_asset_readiness(
+        "z-image", nodes=["CLIPLoader", "UNETLoader", "VAELoader"])
+    by_node = {issue["details"]["node"]: issue for issue in readiness["issues"]}
+    assert set(by_node) == {"CLIPLoader", "UNETLoader", "VAELoader"}
+    assert all(issue["code"] == "missing_node_pack" for issue in readiness["issues"])
+    for node in ("CLIPLoader", "UNETLoader"):
+        assert by_node[node]["details"]["pack"] is None
+        assert "update ComfyUI" in by_node[node]["message"]
+        assert node in text  # the refusal names the node whose update is needed
+    assert by_node["VAELoader"]["details"]["pack"] == "ComfyUI-Fake"
+    clone = by_node["VAELoader"]["details"]["commands"][0]
+    assert clone[:3] == ["git", "clone", FAKE_PACK.repo]
     assert text.endswith("Nothing was downloaded.")
     assert "align" not in text
 
@@ -152,7 +165,19 @@ def test_user_entry_fix_names_every_missing_node_and_model(monkeypatch, tmp_path
     assert not result["ready"]
     assert "AstridDefinitelyMissingNode" in result["reason"]
     fix = result["fix"]
-    assert "AstridDefinitelyMissingNode" in fix
-    assert "install it on the requested ComfyUI target" in fix
-    assert "chosen.safetensors" in fix and "UNETLoader.unet_name" in fix
-    assert fix != "Provide the workflow's required nodes and models on the attached ComfyUI."
+    # Each error code maps to its next install action, and the fix names the
+    # target of every coded action: install the missing node on the target,
+    # or supply the missing model file for its loader field. Assert the
+    # code-to-action mapping, not the exact sentence.
+    with pytest.raises(GenerationReadinessError) as caught:
+        entries.target_schema(entry, workflow, listing._InventoryClient(target, schema))
+    coded = {
+        (issue["code"],
+         issue["details"]["node"] if issue["code"] == "missing_node_pack" else issue["details"]["model"])
+        for issue in caught.value.readiness["issues"]
+    }
+    assert ("missing_node_pack", "AstridDefinitelyMissingNode") in coded
+    assert ("missing_model", "chosen.safetensors") in coded
+    for code, action_target in coded:
+        assert action_target in fix, code
+    assert "UNETLoader.unet_name" in fix
