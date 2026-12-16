@@ -166,7 +166,7 @@ def test_empty_result_for_listed_file_still_fails(tmp_path, monkeypatch, capfd):
     assert commands == [override_argv(relative, reports / "proof-1.xml")]
 
 
-def test_node_selector_keeps_original_argv(tmp_path, monkeypatch, capfd):
+def test_node_selector_overrides_default_marker(tmp_path, monkeypatch):
     commands = []
     run = load_run(tmp_path, monkeypatch, commands)
     write_project(tmp_path)
@@ -176,14 +176,13 @@ def test_node_selector_keeps_original_argv(tmp_path, monkeypatch, capfd):
     reports = tmp_path / "reports"
     monkeypatch.setenv("REPORT_DIR", str(reports))
     monkeypatch.setenv("PROOF_SELECTORS", selector)
-    # Unchanged behavior: the default filter deselects it, so the empty check fails.
-    assert run() == 1
-    assert names(reports / "proof-1.xml") == []
-    assert f"{selector}: no test ran" in capfd.readouterr().err
-    assert commands == [original_argv(selector, reports / "proof-1.xml")]
+    assert run() == 0
+    assert names(reports / "proof-1.xml") == ["test_integration"]
+    assert commands == [[sys.executable, "-m", "pytest", "-q", "-rA", "-m", "",
+                         selector, f"--junitxml={reports / 'proof-1.xml'}"]]
 
 
-def test_pytest_command_node_selector_has_no_marker_override(tmp_path, monkeypatch):
+def test_pytest_command_exact_node_overrides_default_marker(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     pytest_command = load_wrapper()["pytest_command"]
     for selector in (
@@ -193,7 +192,10 @@ def test_pytest_command_node_selector_has_no_marker_override(tmp_path, monkeypat
         LISTED[0][:-3] + "_extra.py",
         "tests/test_example.py",
     ):
-        assert pytest_command(selector, "r.xml") == original_argv(selector, "r.xml")
+        expected = original_argv(selector, "r.xml")
+        if "::" in selector:
+            expected[5:5] = ["-m", ""]
+        assert pytest_command(selector, "r.xml") == expected
 
 
 def test_marker_override_derives_from_default_filter(tmp_path, monkeypatch):
