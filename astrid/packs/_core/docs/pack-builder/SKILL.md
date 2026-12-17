@@ -27,6 +27,23 @@ database or invoke `run.py` directly. See [creating tools](../../../../../docs/g
 for contribution choices and [pack data storage](../../../../../docs/packs/data-storage.md)
 for mutable project settings.
 
+## Contribute to an extension point
+
+A host publishes each extension point's author contract as data. Read it, then
+scaffold and validate against it:
+
+```bash
+python3 -m astrid.core.pack.cli inspect <owner_pack> --point <owner_pack>.<point>
+python3 -m astrid.core.pack.cli new <pack_id> --point <owner_pack>.<point>
+python3 -m astrid.core.pack.cli validate . --point <owner_pack>.<point>
+```
+
+The contract names the API compatibility range, the allowed effects, the
+contribution fields and, when the owner ships one, a ready starter template.
+Reading it imports no contribution code. Start with the [workflow authoring
+guide](../../../../../docs/packs/workflow-authoring.md#start-here): it shows
+when a template alone suffices and when a build hook is needed.
+
 ## Give the pack useful skills
 
 Give the pack one main skill for its common workflow. Add an extra when a

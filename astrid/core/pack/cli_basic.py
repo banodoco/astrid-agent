@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -34,6 +35,12 @@ from astrid.core.pack.validate import (
 )
 
 from ._cli_shared import _TAXONOMY_FIELDS, _pack_payload
+from .point_help import (
+    extension_problem_lines,
+    resolve_point,
+    scaffold_contribution,
+    validate_root_extensions,
+)
 
 # Must match the pack_id pattern in _defs.json: lowercase, digits, underscore
 _PACK_ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -224,6 +231,16 @@ def _starter_skill(pack_id: str, pack_name: str) -> str:
     return _SKILL_MD_STUB.format(pack_id=pack_id, pack_name=pack_name)
 
 
+def _guide_link_for(target: Path) -> str:
+    """The repo-relative link to the installed workflow guide, from one pack root."""
+    from astrid.core.foundation.paths import REPO_ROOT
+
+    from .point_help import GUIDE_ANCHOR, GUIDE_PATH
+
+    guide = REPO_ROOT / GUIDE_PATH
+    return f"{Path(os.path.relpath(guide, target)).as_posix()}#{GUIDE_ANCHOR}"
+
+
 def _starter_readme(
     pack_id: str,
     pack_name: str,
@@ -231,6 +248,7 @@ def _starter_readme(
     starter: str,
     roles: tuple[str, ...],
     nested_subpath: str,
+    guide_link: str,
 ) -> str:
     role_text = ", ".join(roles)
     if starter == "wrapper":
@@ -255,6 +273,10 @@ def _starter_readme(
 This starter uses the `{starter}` authoring route and declares the `{role_text}` role(s).
 
 {route}
+
+Start with the [workflow authoring guide]({guide_link}); it shows when a ready
+template alone is enough and when a build hook is needed. Inspect an extension
+point's contract with `python3 -m astrid.core.pack.cli inspect <pack> --point <point>`.
 
 Run the static author check from this directory:
 
@@ -296,6 +318,7 @@ def _starter_files(
     roles: tuple[str, ...],
     external_module: str,
     nested_subpath: str,
+    guide_link: str,
 ) -> dict[str, str]:
     files: dict[str, str] = {
         "README.md": _starter_readme(
@@ -304,6 +327,7 @@ def _starter_files(
             starter=starter,
             roles=roles,
             nested_subpath=nested_subpath,
+            guide_link=guide_link,
         ),
         "docs/SKILL.md": _starter_skill(pack_id, pack_name),
         "docs/references/guide.md": _starter_reference(starter=starter),
@@ -437,17 +461,24 @@ def cmd_validate(argv: list[str]) -> int:
         action="store_true",
         help="Emit machine-readable validation diagnostics.",
     )
+    parser.add_argument(
+        "--point",
+        dest="point",
+        help="Validate only the contributions to one extension point.",
+    )
     args = parser.parse_args(argv)
 
     pack_root = _validate_pack_path(Path(args.path))
 
     report = _validation_report(pack_root)
-    errors, warnings = _validation_errors(pack_root, report.errors), report.warnings
+    extensions = validate_root_extensions(pack_root, point=getattr(args, "point", None))
+    errors = [*_validation_errors(pack_root, report.errors), *extension_problem_lines(extensions)]
+    warnings = report.warnings
 
     if args.json:
         payload = report.to_dict()
-        if errors != report.errors:
-            payload["errors"] = errors
+        payload["extensions"] = extensions
+        payload["errors"] = errors
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 0 if not errors else 1
 
@@ -577,6 +608,8 @@ def _create_pack_skeleton(
     destination: str | Path | None = None,
     dependency: str = "external-package",
     external_module: str = "external_package",
+    point: str | None = None,
+    key: str | None = None,
 ) -> int:
     """Create and validate a v3 role-based pack starter.
 
@@ -642,7 +675,36 @@ def _create_pack_skeleton(
         nested_subpath=target.relative_to(Path.cwd().resolve()).as_posix()
         if target.is_relative_to(Path.cwd().resolve())
         else target.name,
+        guide_link=_guide_link_for(target),
     )
+    if point is not None:
+        resolved = resolve_point(point, Path.cwd())
+        if resolved is None:
+            raise AstridError(
+                f"packs new: unknown extension point {point!r}",
+                recovery_command=(
+                    "Run packs new from a checkout that declares the point, or pass a point "
+                    "such as generation.engine"
+                ),
+            )
+        contribution_key = (key or resolved.name).strip()
+        if not _PACK_ID_RE.fullmatch(contribution_key):
+            raise AstridError(
+                f"packs new: invalid contribution key {contribution_key!r}",
+                recovery_command="Use lowercase letters, digits and underscores, starting with a letter",
+            )
+        files.update(scaffold_contribution(
+            resolved, pack_id=pack_id, key=contribution_key,
+        ))
+        if resolved.owner != pack_id:
+            dependencies = manifest.setdefault("dependencies", {})
+            packs = list(dependencies.get("packs", ()) or ())
+            if resolved.owner not in packs:
+                packs.append(resolved.owner)
+            dependencies["packs"] = packs
+        (target / "pack.yaml").write_text(
+            yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8",
+        )
     for relative, content in files.items():
         path = target / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -653,6 +715,8 @@ def _create_pack_skeleton(
         print(f"created {target.name}/{rel}")
 
     errors, warnings = validate_pack(target)
+    extensions = validate_root_extensions(target)
+    errors = [*errors, *extension_problem_lines(extensions)]
     if errors:
         error_details = "\n".join(f"  {err}" for err in errors)
         raise AstridError(
@@ -712,6 +776,16 @@ def cmd_new(argv: list[str]) -> int:
         dest="external_module",
         help="Importable module used by the wrapper action.",
     )
+    parser.add_argument(
+        "--point",
+        dest="point",
+        help="Scaffold a starter contribution to this extension point.",
+    )
+    parser.add_argument(
+        "--key",
+        dest="key",
+        help="Contribution key for --point (default: the point name).",
+    )
     args = parser.parse_args(argv)
     return _create_pack_skeleton(
         args.pack_id,
@@ -720,6 +794,8 @@ def cmd_new(argv: list[str]) -> int:
         destination=args.destination,
         dependency=args.dependency,
         external_module=args.external_module,
+        point=args.point,
+        key=args.key,
     )
 
 
@@ -821,12 +897,14 @@ def _handle_validate(args: argparse.Namespace) -> int:
     """Handler for ``packs validate``."""
     pack_root = _validate_pack_path(Path(args.path))
     report = _validation_report(pack_root)
-    errors, warnings = _validation_errors(pack_root, report.errors), report.warnings
+    extensions = validate_root_extensions(pack_root, point=getattr(args, "point", None))
+    errors = [*_validation_errors(pack_root, report.errors), *extension_problem_lines(extensions)]
+    warnings = report.warnings
 
     if getattr(args, "json", False):
         payload = report.to_dict()
-        if errors != report.errors:
-            payload["errors"] = errors
+        payload["extensions"] = extensions
+        payload["errors"] = errors
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 0 if not errors else 1
 
@@ -859,6 +937,8 @@ def _handle_new(args: argparse.Namespace) -> int:
         destination=getattr(args, "destination", None),
         dependency=getattr(args, "dependency", "external-package"),
         external_module=getattr(args, "external_module", "external_package"),
+        point=getattr(args, "point", None),
+        key=getattr(args, "key", None),
     )
 
 

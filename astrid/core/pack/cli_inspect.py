@@ -28,6 +28,10 @@ def cmd_inspect(argv: list[str]) -> int:
     parser.add_argument("--agent", action="store_true", help="Emit the agent-facing pack view.")
     parser.add_argument("--json", action="store_true", dest="json", help="Output as JSON.")
     parser.add_argument(
+        "--point", dest="point",
+        help="Read one extension point's author contract instead of the pack view.",
+    )
+    parser.add_argument(
         "--pack-root", action="append", dest="pack_roots",
         help="Additional pack collection root (also honors ASTRID_PACKS_PATH).",
     )
@@ -37,11 +41,13 @@ def cmd_inspect(argv: list[str]) -> int:
         agent=bool(args.agent),
         json_output=bool(args.json),
         pack_roots=tuple(args.pack_roots or ()),
+        point=args.point,
     )
 
 
 def _inspect_discovered_pack(
-    *, pack_id: str, agent: bool, json_output: bool, pack_roots: tuple[str, ...] = ()
+    *, pack_id: str, agent: bool, json_output: bool, pack_roots: tuple[str, ...] = (),
+    point: str | None = None,
 ) -> int:
     roots = [packs_root(), *[Path(item).expanduser() for item in pack_roots]]
     roots.extend(
@@ -59,6 +65,9 @@ def _inspect_discovered_pack(
             f"packs inspect: unknown pack {pack_id!r}",
             recovery_command="List available packs: python3 -m astrid packs list",
         )
+
+    if point is not None:
+        return _inspect_point(pack, point, json_output=json_output)
 
     payload = pack.agent if agent else _pack_payload(pack)
     if json_output:
@@ -104,13 +113,54 @@ def _handle_inspect(args: argparse.Namespace) -> int:
         agent=bool(args.agent),
         json_output=bool(args.json),
         pack_roots=tuple(args.pack_roots or ()),
+        point=getattr(args, "point", None),
     )
+
+
+def _inspect_point(pack: PackDefinition, point_id: str, *, json_output: bool) -> int:
+    """Read one point's author contract; imports no contribution code."""
+    from astrid.core.extensions.model import Contribution, ManifestError, parse_contribution, parse_point
+    from astrid.core.pack.point_help import describe_point, render_point_help
+
+    owner, _, name = point_id.partition(".")
+    manifest = pack.root / "extensions" / "points" / f"{name}.yaml"
+    if owner != pack.id or not name or not manifest.is_file():
+        raise AstridError(
+            f"packs inspect: {pack.id!r} declares no point {point_id!r}",
+            recovery_command=f"List this pack's points under {pack.root / 'extensions' / 'points'}",
+        )
+    try:
+        point = parse_point(manifest, owner=pack.id)
+    except ManifestError as exc:
+        raise AstridError(
+            f"packs inspect: {point_id} is not a valid point manifest: {exc}",
+            recovery_command="Fix the point manifest, then re-run inspect",
+        ) from None
+
+    admitted: list[Contribution] = []
+    folder = pack.root / "extensions" / point.id
+    if folder.is_dir():
+        for path in sorted(folder.glob("*.yaml")) + sorted(folder.glob("*.yml")):
+            try:
+                admitted.append(parse_contribution(
+                    path, pack=pack.id, pack_root=pack.root, scope="installed", point=point,
+                ))
+            except ManifestError:
+                continue
+
+    contract = describe_point(point, pack_root=pack.root, contributions=admitted)
+    if json_output:
+        print(json.dumps(contract, indent=2, sort_keys=True))
+    else:
+        print(render_point_help(contract))
+    return 0
 
 
 __all__ = [
     "cmd_inspect",
     "_handle_inspect",
     "_inspect_discovered_pack",
+    "_inspect_point",
     "_INSPECT_COMPONENT_MANIFEST_NAMES",
     "_find_component_manifest",
 ]
