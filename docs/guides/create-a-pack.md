@@ -35,6 +35,18 @@ python3 -m astrid.core.pack.cli new my_pack
 cd my_pack
 ```
 
+Contributing to an extension point another pack publishes? Read its contract
+first, then scaffold and validate against it:
+
+```bash
+python3 -m astrid.core.pack.cli inspect <owner_pack> --point <owner_pack>.<point>
+python3 -m astrid.core.pack.cli new my_pack --point <owner_pack>.<point>
+python3 -m astrid.core.pack.cli validate . --point <owner_pack>.<point>
+```
+
+The [workflow authoring guide](../packs/workflow-authoring.md#start-here)
+explains the contract, and when a point's ready template is all you need.
+
 Describe the pack in `pack.yaml`. Add the declared implementation and explain
 when and how to use it in the pack's ordinary `docs/SKILL.md`, referenced by
 `documentation: {kind: skill, path: docs/SKILL.md}`.
@@ -50,7 +62,7 @@ python3 -m astrid.core.pack.cli validate .
 
 Validation checks the pack’s structure; it does not install dependencies or prove its runtime behavior. Follow the authoring guide to register, discover, and try the capability in the intended environment.
 
-[Choosing what to build](creating-tools.md) · [Pack contract](../packs/contract.md)
+[Choosing what to build](creating-tools.md) · [Pack contract](../packs/contract.md) · [Extension point authoring](../packs/workflow-authoring.md)
 
 Have a useful finding rather than a reusable tool? [Contribute knowledge](contributing-knowledge.md).
 
