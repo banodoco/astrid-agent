@@ -90,10 +90,7 @@ def test_standin_follows_the_candidate_release_not_a_fixed_one(tmp_path):
             update.standin(bad, {"vibecomfy": {"sha": "v"}}, tmp_path)
 
 
-@pytest.mark.parametrize("baseline", [1, 7])
-def test_execute_posts_the_hosted_update_and_checks_post_update(monkeypatch, tmp_path, baseline):
-    from types import SimpleNamespace
-
+def setup_fresh_update(monkeypatch, tmp_path, baseline, hosted_record):
     root, old_path, new_path, versions, service, _, names, _, boundary, _ = transition(tmp_path)
     data = tmp_path / "data"
     evidence = tmp_path / "evidence"
@@ -113,7 +110,7 @@ def test_execute_posts_the_hosted_update_and_checks_post_update(monkeypatch, tmp
         new_path.parent.mkdir()
         new_path.write_text("{}")
         (new_path.parent / "manifest.json").write_bytes(kwargs["manifest"])
-        return {"route": "hosted-button"}
+        return hosted_record
     monkeypatch.setattr(update.hosted, "run_hosted_update", hosted_update)
     monkeypatch.setattr(update.journey, "bootstrap", lambda *a: pytest.fail("the journey must not run the bootstrap itself"))
     monkeypatch.setattr(update.journey, "verify", lambda mode, *a, **kw: calls.append(("verify", mode)) or evidence / "observe.json")
@@ -129,9 +126,17 @@ def test_execute_posts_the_hosted_update_and_checks_post_update(monkeypatch, tmp
     monkeypatch.setattr(update, "active_service", lambda *a: service)
     monkeypatch.setattr(update, "service_names", lambda *a: names)
     monkeypatch.setattr(update, "boundary_state", lambda *a: boundary)
-    result = {}
-    update.execute(SimpleNamespace(shell="sh", job_id="direct-macos-fresh"), root, data, evidence, tmp_path, installed,
-                   old_path, old, "project", tmp_path / "marker", "digest", object(), "birth", result)
+    return calls, (root, data, evidence, tmp_path, installed, old_path, old, "project",
+                   tmp_path / "marker", "digest", object(), "birth", {})
+
+
+@pytest.mark.parametrize("baseline", [1, 7])
+def test_execute_posts_the_hosted_update_and_checks_post_update(monkeypatch, tmp_path, baseline):
+    from types import SimpleNamespace
+
+    calls, args = setup_fresh_update(monkeypatch, tmp_path, baseline, {"route": "hosted-button"})
+    root, data, evidence, *_, result = args
+    update.execute(SimpleNamespace(shell="sh", job_id="direct-macos-fresh"), *args)
     assert result["update"]["status"] == "pass"
     assert (result["update"]["release_from"], result["update"]["release_to"]) == (baseline, baseline + 1)
     assert result["update"]["hosted"] == {"route": "hosted-button"}
@@ -253,3 +258,140 @@ def test_execute_hands_the_linux_row_the_hosted_build_before_anything_runs(monke
         update.execute(SimpleNamespace(shell="sh", job_id="direct-linux-fresh"), tmp_path, tmp_path, tmp_path, tmp_path,
                        {"release": 1}, tmp_path / "v.json", {"root": str(tmp_path)}, "p", tmp_path, "d", object(), "b", result)
     assert result["update"]["status"] == "fail"
+
+
+def updater_fixture(tmp_path, monkeypatch):
+    import subprocess
+    from tests.test_journey_update_receipts import updater_cleanup
+    root, data, groups = tmp_path / "program", tmp_path / "data", tmp_path / "cgroup"
+    root.mkdir(exist_ok=True)
+    uid = "1001"
+    monkeypatch.setattr(update.os, "getuid", lambda: int(uid), raising=False)
+    proof = updater_cleanup(root=str(root), data=str(data), uid=uid)
+    manager = proof["manager"]
+    scope = groups / proof["process_scope"]["manager"].lstrip("/")
+    scope.mkdir(parents=True)
+    (scope / "cgroup.controllers").touch()
+    proof["job"]["platform"]["command"] = ["private-worker-args"]
+    (root / "install.json").write_text(json.dumps({"update_job": proof["job"]}))
+    record = {"request": {"operation_id": "e" * 32, "status": 202},
+              "final": {"operation_id": "e" * 32, "state": "terminal", "outcome": "updated",
+                        "cleanup_status": "pending"},
+              "terminal_observed_ns": 101_000_000_000}
+    calls = []
+
+    def show(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, manager["returncode"], manager["stdout"], manager["stderr"])
+
+    monkeypatch.setattr(update.subprocess, "run", show)
+    return record, root, data, groups, scope, manager, calls
+
+
+def test_observe_final_updater_cleanup(tmp_path, monkeypatch):
+    record, root, data, groups, scope, manager, calls = updater_fixture(tmp_path, monkeypatch)
+    update.observe_final_updater_cleanup(record, root, data, first_operation="a" * 32, cgroups=groups)
+    unit = "astrid-update-" + "e" * 32 + ".service"
+    assert len(calls) == 1 and calls[0][:4] == ["systemctl", "--user", "show", unit]
+    proof = json.loads(json.dumps(record))["updater_cleanup"]
+    assert proof["manager"]["read_ns"] > record["terminal_observed_ns"]
+    assert proof["manager"]["stdout"] == manager["stdout"]
+    assert proof["manager"]["returncode"] == 1 and proof["manager"]["stderr"] == ""
+    assert proof["job"]["cleanup_status"] == "deferred"
+    assert proof["job"]["platform"]["unit"] == unit and "private-worker-args" not in json.dumps(record)
+    assert proof["process_scope"]["groups"] == []
+
+
+def test_final_updater_checks_descendants_even_without_main_pid(tmp_path, monkeypatch):
+    record, root, data, groups, scope, manager, calls = updater_fixture(tmp_path, monkeypatch)
+    group = scope / "app.slice" / manager["unit"]
+    group.mkdir(parents=True)
+    events = group / "cgroup.events"
+    events.write_text("populated 1\nfrozen 0\n")
+    with pytest.raises(ValueError, match="still populated"):
+        update.observe_final_updater_cleanup(record, root, data, cgroups=groups)
+    assert record["updater_cleanup"]["process_scope"]["groups"][0]["events"] == events.read_text()
+    events.write_text("populated 0\nfrozen 0\n")
+    manager["returncode"] = 0
+    manager["stdout"] = manager["stdout"].replace("not-found", "loaded").replace(
+        "ControlGroup=", "ControlGroup=/" + str(group.relative_to(groups)))
+    with pytest.raises(ValueError, match="ambiguous"):
+        update.observe_final_updater_cleanup(record, root, data, cgroups=groups)
+    manager["stdout"] = manager["stdout"].replace("Transient=no", "Transient=yes")
+    update.observe_final_updater_cleanup(record, root, data, cgroups=groups)
+    other = scope / "other.slice" / manager["unit"]
+    other.mkdir(parents=True)
+    (other / "cgroup.events").write_text("populated 0\n")
+    with pytest.raises(ValueError, match="ambiguous"):
+        update.observe_final_updater_cleanup(record, root, data, cgroups=groups)
+
+
+@pytest.mark.parametrize("field", ["first", "terminal", "job", "unit", "owner", "root", "log", "not-terminal"])
+def test_final_updater_does_not_query_unowned_unit(tmp_path, monkeypatch, field):
+    record, root, data, groups, scope, manager, calls = updater_fixture(tmp_path, monkeypatch)
+    marker = root / "install.json"
+    job = json.loads(marker.read_text())["update_job"]
+    first = "a" * 32
+    if field == "first":
+        first = record["request"]["operation_id"]
+    elif field == "terminal":
+        record["final"]["operation_id"] = first
+    elif field == "not-terminal":
+        record["final"]["state"] = "active"
+    elif field == "job":
+        job["operation_id"] = first
+    elif field == "unit":
+        job["platform"]["unit"] = "astrid-update-" + first + ".service"
+    elif field == "owner":
+        job["platform"]["user"] = "1234"
+    elif field == "root":
+        job["program_root"] = "/foreign/program"
+    elif field == "log":
+        job["platform"]["log_path"] = "/foreign/log"
+    marker.write_text(json.dumps({"update_job": job}))
+    with pytest.raises(ValueError):
+        update.observe_final_updater_cleanup(record, root, data, first_operation=first, cgroups=groups)
+    assert not calls
+
+
+def test_final_updater_refuses_unavailable_reads(tmp_path, monkeypatch):
+    record, root, data, groups, scope, manager, calls = updater_fixture(tmp_path, monkeypatch)
+    with pytest.raises(OSError):
+        update.observe_final_updater_cleanup(record, root, data, cgroups=tmp_path / "missing")
+    monkeypatch.setattr(update.subprocess, "run", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("bus unavailable")))
+    with pytest.raises(OSError, match="bus unavailable"):
+        update.observe_final_updater_cleanup(record, root, data, cgroups=groups)
+    assert update.receipts.updater_cleanup_errors(record)
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_linux_fresh_requires_retained_updater_observation(tmp_path, monkeypatch, lost):
+    from types import SimpleNamespace
+
+    record, root, data, groups, scope, manager, reads = updater_fixture(tmp_path, monkeypatch)
+    del record["terminal_observed_ns"]
+    calls, args = setup_fresh_update(monkeypatch, tmp_path, 7, record)
+    (tmp_path / "index.html").touch()
+    monkeypatch.setenv(update.DIST_ENV, str(tmp_path))
+    observer = update.observe_final_updater_cleanup
+
+    def observe(hosted_record, installed_root, installed_data):
+        assert calls[-1] == ("task", False)
+        observer(hosted_record, installed_root, installed_data, cgroups=groups)
+
+    monkeypatch.setattr(update, "observe_final_updater_cleanup", observe)
+    options = SimpleNamespace(shell="sh", job_id="direct-linux-fresh")
+    result = args[-1]
+    if lost:
+        monkeypatch.setattr(update.journey, "write_json", lambda path, value: path.write_text("{}"))
+        with pytest.raises(ValueError, match="lost or replaced"):
+            update.execute(options, *args)
+        assert result["update"]["status"] == "fail"
+        return
+    update.execute(options, *args)
+    assert result["update"]["status"] == "pass" and len(reads) == 1
+    saved = json.loads((args[2] / "update-job-record.json").read_text())
+    assert saved["operation_id"] == record["request"]["operation_id"]
+    assert saved["manager"]["read_ns"] > saved["terminal_observed_ns"]
+    assert saved["process_scope"] == record["updater_cleanup"]["process_scope"]
+    assert not update.receipts.updater_cleanup_errors(result["update"]["hosted"])

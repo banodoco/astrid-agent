@@ -52,6 +52,21 @@ def test_rejects_non_object_inputs():
     assert rollback_errors(**data)
 
 
+def updater_cleanup(operation='e' * 32, root='/run/program', data='/run/data', uid='1001'):
+    unit = f'astrid-update-{operation}.service'
+    log = f'{root}/logs/astrid-update-{operation}.log'
+    descriptor = {'log_path': log, 'format': 'astrid-update-platform/v1', 'system': 'linux', 'kind': 'systemd-user-transient',
+                  'name': unit, 'unit': unit, 'operation_id': operation, 'program_root': root, 'user': uid}
+    job = {'format': 'astrid-update-job/v1', 'operation_id': operation, 'state': 'updated',
+           'job_name': f'astrid-update-{operation}', 'program_root': root, 'data_root': data,
+           'log_path': log, 'finished_at': 100, 'cleanup_status': 'deferred', 'platform': descriptor}
+    stdout = (f'Id={unit}\nLoadState=not-found\nActiveState=inactive\nTransient=no\n'
+              'MainPID=0\nControlPID=0\nControlGroup=\n')
+    return {'uid': uid, 'program_root': root, 'job': job,
+            'manager': {'unit': unit, 'read_ns': 102_000_000_000, 'stdout': stdout, 'stderr': '', 'returncode': 1},
+            'process_scope': {'manager': f'/user.slice/user-{uid}.slice/user@{uid}.service', 'unit': unit, 'groups': []}}
+
+
 def reupdate_evidence():
     import hashlib
     import json
@@ -62,6 +77,7 @@ def reupdate_evidence():
     candidate = {'served_release': 21, 'release': 22, 'agent': 'f' * 40, 'runtime': '9' * 40,
                  'manifest': raw, 'manifest_sha256': hashlib.sha256(raw.encode()).hexdigest()}
     record = {'request': request, 'final': {'state': 'terminal', 'operation_id': 'e' * 32, 'outcome': 'updated'},
+              'terminal_observed_ns': 101_000_000_000, 'updater_cleanup': updater_cleanup(),
               'served': {'/install': 1, '/install-manifest.json': 1}, 'intercept_reverted': True}
     final = {'tuple': {'release': 22, 'agent': 'f' * 40, 'runtime': '9' * 40}, 'manifest_sha256': hashlib.sha256(installed_manifest_bytes(raw.encode())).hexdigest(),
              'health': {'status': 'ok', 'identity': {'release': 22}}}
@@ -141,6 +157,7 @@ def test_projection_chain_rejects_unexplained_changes(field):
 def failed_attempt_evidence():
     data = reupdate_evidence()
     record = copy.deepcopy(data['record'])
+    del record['updater_cleanup'], record['terminal_observed_ns']
     record['request']['operation_id'] = 'a' * 32
     record['final'].update(operation_id='a' * 32, outcome='rolled_back')
     candidate = {**data['candidate'], 'app': '7' * 40}
@@ -191,3 +208,48 @@ def test_failed_attempt_rejects_non_object_evidence():
     data = failed_attempt_evidence()
     data['staged'] = None
     assert failed_hosted_attempt_errors(**data)
+
+
+@pytest.mark.parametrize('missing', [
+    'terminal_observed_ns', 'updater_cleanup', 'updater_cleanup.job', 'updater_cleanup.job.finished_at',
+    'updater_cleanup.job.platform', 'updater_cleanup.manager', 'updater_cleanup.manager.read_ns',
+    'updater_cleanup.manager.stdout', 'updater_cleanup.manager.stderr', 'updater_cleanup.manager.returncode',
+    'updater_cleanup.process_scope', 'updater_cleanup.process_scope.groups',
+])
+def test_receipt_refuses_lost_final_updater_evidence(missing):
+    from scripts.journey_update_receipts import receipt_errors, STAGES
+    from tests.test_journey_update_complete_receipt import complete_receipt
+    receipt = complete_receipt()
+    record = receipt['stages'][STAGES.index('reupdate')]['record']
+    record.update(cleanup='pass', final_cleanup='pass')
+    target = record
+    *path, key = missing.split('.')
+    for name in path:
+        target = target[name]
+    del target[key]
+    assert any('final updater cleanup' in error for error in receipt_errors(receipt))
+
+
+@pytest.mark.parametrize('field,value', [
+    ('read_ns', 101_000_000_000), ('read_ns', 100_000_000_000), ('read_ns', True),
+    ('returncode', 2), ('returncode', False), ('stderr', 'Failed to connect to bus'),
+    ('unit', 'astrid-update-' + 'a' * 32 + '.service'),
+])
+def test_reupdate_requires_later_successful_manager_read(field, value):
+    from scripts.journey_update_receipts import hosted_reupdate_errors
+    data = reupdate_evidence()
+    data['record']['updater_cleanup']['manager'][field] = value
+    assert hosted_reupdate_errors(**data)
+
+
+@pytest.mark.parametrize('original,changed', [
+    ('e' * 32, 'a' * 32), ('inactive', 'failed'), ('inactive', 'active'), ('not-found', 'unknown'),
+    ('MainPID=0', 'MainPID=123'), ('ControlPID=0', 'ControlPID=123'), ('MainPID=0', ''),
+    ('Transient=no', 'Transient=yes'), ('ControlGroup=', 'ControlGroup=/other'), ('inactive', 'active\nActiveState=inactive'),
+])
+def test_reupdate_refuses_wrong_or_inconclusive_manager_output(original, changed):
+    from scripts.journey_update_receipts import hosted_reupdate_errors
+    data = reupdate_evidence()
+    manager = data['record']['updater_cleanup']['manager']
+    manager['stdout'] = manager['stdout'].replace(original, changed)
+    assert hosted_reupdate_errors(**data)

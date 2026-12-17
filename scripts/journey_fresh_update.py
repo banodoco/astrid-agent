@@ -8,14 +8,17 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 if __package__:
     from . import ci_journey as journey
     from . import journey_hosted_update as hosted
+    from . import journey_update_receipts as receipts
     from .journey_matrix import HOSTED_BUTTON_JOB_IDS
 else:
     import ci_journey as journey
     import journey_hosted_update as hosted
+    import journey_update_receipts as receipts
     from journey_matrix import HOSTED_BUTTON_JOB_IDS
 
 
@@ -144,6 +147,55 @@ def assert_transition(root: Path, old_path: Path, new_path: Path, versions_befor
             "service": new_service, "service_names": names_after}
 
 
+def _updater_process_scope(uid: str, unit: str, cgroups: Path) -> dict:
+    """A collected unit loses ControlGroup. Check its exact name across the user manager's slices."""
+    manager = receipts.manager_scope(uid)
+    parent = cgroups / manager.lstrip("/")
+    if parent.resolve(strict=True) != parent or not (parent / "cgroup.controllers").is_file():
+        raise ValueError("Cannot inspect the systemd user manager's cgroup v2 tree")
+    groups = []
+
+    def fail(error):
+        raise error
+
+    for directory, children, _ in os.walk(parent, onerror=fail):
+        if unit in children:
+            path = Path(directory) / unit
+            if path.is_symlink():
+                raise ValueError("Ambiguous updater cgroup")
+            # cgroup.events populated includes descendants, even after the main PID has exited.
+            groups.append({"path": "/" + str(path.relative_to(cgroups)),
+                           "events": (path / "cgroup.events").read_text(encoding="ascii")})
+    return {"manager": manager, "unit": unit, "groups": groups}
+
+
+def observe_final_updater_cleanup(record: dict, root: Path, data: Path, *, first_operation=None,
+                                  cgroups=Path("/sys/fs/cgroup")) -> None:
+    """Read the installed job and native unit without invoking product recovery or cleanup."""
+    unit = receipts.final_update_unit(record, first_operation)
+    marker = root / "install.json"
+    if marker.resolve(strict=True) != marker or data != root.parent / "data":
+        raise ValueError("Unknown updater installation")
+    job = journey.read_json(marker)["update_job"]
+    # Do not copy worker arguments, private inputs, or the rest of the installation marker.
+    observed = {key: job[key] for key in ("format", "state", "operation_id", "job_name", "program_root",
+                                          "data_root", "log_path", "finished_at", "cleanup_status")}
+    observed["platform"] = {key: job["platform"][key] for key in (
+        "format", "system", "kind", "operation_id", "user", "program_root", "log_path", "name", "unit")}
+    uid = str(os.getuid())
+    proof = record["updater_cleanup"] = {"uid": uid, "program_root": str(root), "job": observed}
+    receipts.check_updater_owner(record, unit)
+    manager = proof["manager"] = {"unit": unit, "read_ns": time.time_ns()}
+    result = subprocess.run(["systemctl", "--user", "show", unit, "--all",
+                             "--property=Id,LoadState,ActiveState,Transient,MainPID,ControlPID,ControlGroup"],
+                            capture_output=True, text=True, timeout=30, check=False)
+    manager.update(stdout=result.stdout, stderr=result.stderr, returncode=result.returncode)
+    proof["process_scope"] = _updater_process_scope(uid, unit, cgroups)
+    errors = receipts.updater_cleanup_errors(record, first_operation)
+    if errors:
+        raise ValueError("; ".join(errors))
+
+
 def execute(args, root: Path, data: Path, evidence: Path, app: Path, manifest: dict,
             version_path: Path, version: dict, project: str, marker: Path, digest: str,
             sentinel, birth: str, result: dict, *, expected_boundary: dict = NO_BOUNDARY) -> None:
@@ -176,6 +228,9 @@ def execute(args, root: Path, data: Path, evidence: Path, app: Path, manifest: d
         update["hosted"] = hosted.run_hosted_update(
             python=version["python"], app=app, manifest=path.read_bytes(),
             door_base=journey.HEALTH_URL, root=root, evidence=evidence, dist=dist)
+        linux_fresh = getattr(args, "job_id", None) == "direct-linux-fresh"
+        if linux_fresh:
+            update["hosted"]["terminal_observed_ns"] = time.time_ns()
         journey.wait_ready(data, timeout=int(os.environ.get("ASTRID_CI_WAIT_READY_TIMEOUT", "900")))
         new_path, new_data, new_version = journey.installation(root, data)
         if new_data != data or new_version.get("identity") != {"release": baseline + 1, "managed_by": None}:
@@ -209,6 +264,17 @@ def execute(args, root: Path, data: Path, evidence: Path, app: Path, manifest: d
         if not journey.sentinel_alive(sentinel, birth):
             raise RuntimeError("Unrelated sentinel did not survive the post-update task")
         update["checks"]["task_settled"] = "pass"
+        if linux_fresh:
+            record = update["hosted"]
+            observe_final_updater_cleanup(record, root, data)
+            # Retain a bounded job record alongside journey-result.json using the existing upload allowlist.
+            proof = record["updater_cleanup"]
+            retained = {**proof["job"], "terminal_observed_ns": record["terminal_observed_ns"],
+                        "manager": proof["manager"], "process_scope": proof["process_scope"]}
+            job_path = evidence / "update-job-record.json"
+            journey.write_json(job_path, retained)
+            if journey.read_json(job_path) != retained:
+                raise ValueError("Final updater observation lost or replaced")
         update.update(status="pass", release_from=baseline, release_to=baseline + 1,
                       manifest_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
     except Exception as exc:

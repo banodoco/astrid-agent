@@ -6,6 +6,7 @@ must be independent observations produced by the installed journey.
 from __future__ import annotations
 
 import re
+from pathlib import PurePosixPath
 
 if __package__:
     from .journey_ur_evidence import compare_stamps
@@ -140,11 +141,93 @@ def rollback_errors(*, request: dict, job: dict, journal: dict, before: dict, af
     return errors
 
 
+def final_update_unit(record: dict, first_operation: str | None = None) -> str:
+    """Only an accepted, successfully completed hosted operation owns a final unit."""
+    request, terminal = record.get('request'), record.get('final')
+    operation = request.get('operation_id') if isinstance(request, dict) else None
+    if (not isinstance(operation, str) or not OPERATION.fullmatch(operation)
+            or request.get('status') != 202 or operation == first_operation
+            or not isinstance(terminal, dict) or terminal.get('operation_id') != operation
+            or terminal.get('state') != 'terminal' or terminal.get('outcome') != 'updated'
+            or terminal.get('job_name', f'astrid-update-{operation}') != f'astrid-update-{operation}'):
+        raise ValueError('missing or mismatched final hosted operation')
+    return f'astrid-update-{operation}.service'
+
+
+def manager_scope(uid: str) -> str:
+    return f'/user.slice/user-{uid}.slice/user@{uid}.service'
+
+
+def check_updater_owner(record: dict, unit: str) -> None:
+    proof = record['updater_cleanup']
+    job = proof['job']
+    operation = record['request']['operation_id']
+    uid, root = proof['uid'], PurePosixPath(proof['program_root'])
+    log = PurePosixPath(job['log_path'])
+    if (not isinstance(uid, str) or not re.fullmatch(r'[0-9]+', uid)
+            or not root.is_absolute() or root.name != 'program' or '..' in root.parts
+            or not log.is_relative_to(root) or '..' in log.parts or log == root
+            or job['format'] != 'astrid-update-job/v1' or job['state'] != 'updated'
+            or job['cleanup_status'] not in ('pending', 'attempting', 'deferred', 'clean')
+            or job['operation_id'] != operation or job['job_name'] != unit.removesuffix('.service')
+            or job['program_root'] != str(root) or job['data_root'] != str(root.parent / 'data')
+            or job['platform'] != {'format': 'astrid-update-platform/v1', 'system': 'linux',
+                                   'kind': 'systemd-user-transient', 'operation_id': operation,
+                                   'user': uid, 'program_root': str(root), 'log_path': str(log),
+                                   'name': unit, 'unit': unit}):
+        raise ValueError('installed final updater ownership mismatch')
+
+
+def updater_cleanup_errors(record: dict, first_operation: str | None = None) -> list[str]:
+    """Recheck the retained read, independently of worker cleanup status and teardown."""
+    try:
+        unit = final_update_unit(record, first_operation)
+        check_updater_owner(record, unit)
+        proof = record['updater_cleanup']
+        manager = proof['manager']
+        terminal, read = record['terminal_observed_ns'], manager['read_ns']
+        finished = proof['job']['finished_at']
+        if (any(type(value) is not int or value <= 0 for value in (terminal, read, finished))
+                or read <= terminal or read <= finished * 1_000_000_000):
+            raise ValueError('manager read must follow terminal update')
+        fields = {}
+        for line in manager['stdout'].splitlines():
+            key, value = line.split('=', 1)
+            if key in fields:
+                raise ValueError('ambiguous systemd output')
+            fields[key] = value
+        collected = fields['LoadState'] == 'not-found'
+        # systemctl show can exit 1 for a collected transient even with a complete response.
+        code = manager['returncode']
+        if (manager['unit'] != unit or fields['Id'] != unit or manager['stderr'] != ''
+                or type(code) is not int or not (code == 0 or (collected and code == 1))
+                or fields['ActiveState'] != 'inactive' or fields['MainPID'] != '0' or fields['ControlPID'] != '0'
+                or fields['Transient'] != ('no' if collected else 'yes')
+                or fields['LoadState'] not in ('loaded', 'not-found')):
+            raise ValueError('final updater manager read failed, ambiguous or still active')
+        scope = proof['process_scope']
+        parent = manager_scope(proof['uid'])
+        groups = scope['groups']
+        if (scope['manager'] != parent or scope['unit'] != unit or not isinstance(groups, list)
+                or len(groups) > 1 or (not groups and fields['ControlGroup'])):
+            raise ValueError('missing or ambiguous updater process scope')
+        for group in groups:
+            path = PurePosixPath(group['path'])
+            if (not path.is_relative_to(parent) or path.name != unit
+                    or any(not part.endswith('.slice') for part in path.relative_to(parent).parts[:-1])
+                    or fields['ControlGroup'] not in ('', str(path))
+                    or [line for line in group['events'].splitlines() if line.startswith('populated ')] != ['populated 0']):
+                raise ValueError('updater cgroup is unverified or still populated')
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        return [f'final updater cleanup: {exc}']
+    return []
+
+
 def hosted_reupdate_errors(record: dict, candidate: dict, final: dict, first_operation: str) -> list[str]:
     """Require a distinct accepted hosted re-update ending on the exact candidate."""
     if not all(isinstance(value, dict) for value in (record, candidate, final)):
         return ['re-update record, candidate and final observation are required']
-    errors = []
+    errors = updater_cleanup_errors(record, first_operation)
     request = record.get('request')
     terminal = record.get('final')
     served = record.get('served')

@@ -135,6 +135,7 @@ def test_normal_reupdate_runs_after_forced_cycle_and_remains_fail_closed_without
         order.append('normal-reupdate')
         return {'request': {'operation_id': 'second'}}
     monkeypatch.setattr(attempt, 'forced_cycle', forced_cycle)
+    monkeypatch.setattr(attempt, 'observe_final_updater_cleanup', lambda *args, **kwargs: None)
     monkeypatch.setattr(attempt, 'assemble_receipt', lambda **kwargs: [])
     monkeypatch.setattr(attempt, 'lifecycle_observation', lambda **kwargs: (_ for _ in ()).throw(ValueError('missing lifecycle provenance')))
     monkeypatch.setattr(attempt.hosted, 'run_hosted_update', update)
@@ -147,11 +148,16 @@ def test_normal_reupdate_runs_after_forced_cycle_and_remains_fail_closed_without
     assert report['receipt_validation'] == 'pass'
 
 
-def test_complete_receipt_and_lifecycle_boundary_are_required_for_pass(tmp_path, monkeypatch):
+@pytest.mark.parametrize('lost', [False, True])
+def test_complete_receipt_and_lifecycle_boundary_are_required_for_pass(tmp_path, monkeypatch, lost):
     from scripts import journey_update_receipts
     from tests.test_journey_update_complete_receipt import complete_receipt
     args = setup_attempt(tmp_path, monkeypatch)
     receipt = complete_receipt()
+    record = receipt['stages'][STAGES.index('reupdate')]['record']
+    monkeypatch.setattr(attempt.hosted, 'run_hosted_update', lambda **kwargs: dict(record))
+    monkeypatch.setattr(attempt.time, 'time_ns', lambda: record['terminal_observed_ns'])
+    monkeypatch.setattr(attempt, 'observe_final_updater_cleanup', lambda *args, **kwargs: None)
     candidate = {**receipt['candidate'], 'pinokio': '8' * 40}
     args['candidate'] = candidate
     (args['app'] / 'public/install-manifest.json').write_text(candidate['manifest'])
@@ -164,6 +170,8 @@ def test_complete_receipt_and_lifecycle_boundary_are_required_for_pass(tmp_path,
         (folder / 'snapshot.json').write_text(json.dumps({'projection': {'state': 2}}))
         return {'record': {'request': {'operation_id': 'first'}}, 'old_fixture': {'revision': 'r3'}}
     def assemble_receipt(**kwargs):
+        if lost:
+            del record['updater_cleanup']
         (kwargs['evidence'] / 'complete-receipt.json').write_text(json.dumps(receipt))
         return []
     def boundary(**kwargs):
@@ -182,8 +190,12 @@ def test_complete_receipt_and_lifecycle_boundary_are_required_for_pass(tmp_path,
     monkeypatch.setattr(journey_update_receipts, 'hosted_reupdate_errors', lambda *args: [])
     monkeypatch.setattr(attempt, 'expected_move', lambda *args, **kwargs: {'state': 3})
     report = attempt.collect(**args)
-    assert report['status'] == 'pass' and report['cleanup'] == 'pass'
     saved = json.loads((args['run_root'] / 'evidence-upload/after-cleanup/journey-result.json').read_text())
+    if lost:
+        assert report['status'] == 'failed' and report['cleanup'] == 'pass'
+        assert saved['status'] == 'fail' and 'lost or replaced' in saved['error']
+        return
+    assert report['status'] == 'pass' and report['cleanup'] == 'pass'
     assert saved['status'] == 'pass' and saved['update_receipt'] == receipt
 
 
@@ -409,3 +421,33 @@ def test_preinstall_failure_prevents_install_and_fixture_uses_prepared_media(tmp
     monkeypatch.setattr(attempt.live, 'fixture_served', fixture)
     attempt.collect(**args)
     assert order[-3:] == [('check', args['media']), ('install', None), ('fixture', args['media'])]
+
+
+def test_reupdate_observes_exact_final_unit_before_teardown(tmp_path, monkeypatch):
+    from tests.test_journey_update_receipts import reupdate_evidence
+    args = setup_attempt(tmp_path, monkeypatch)
+    data = reupdate_evidence()
+    record = data['record']
+    del record['terminal_observed_ns'], record['updater_cleanup']
+    order = []
+    monkeypatch.setattr(attempt, 'forced_cycle', lambda **kw: {
+        'record': {'request': {'operation_id': data['first_operation']}}})
+    monkeypatch.setattr(attempt.hosted, 'run_hosted_update', lambda **kw: order.append('terminal') or record)
+
+    def observe(hosted_record, root, data_root, *, first_operation):
+        order.append('observe')
+        assert hosted_record is record and hosted_record['terminal_observed_ns'] > 0
+        assert root == args['run_root'] / 'program' and data_root == args['run_root'] / 'data'
+        assert first_operation == 'a' * 32 and hosted_record['request']['operation_id'] == 'e' * 32
+        hosted_record['updater_cleanup'] = {'manager': {'stdout': 'ActiveState=active'}}
+        raise ValueError('active worker')
+
+    monkeypatch.setattr(attempt, 'observe_final_updater_cleanup', observe)
+    monkeypatch.setattr(attempt.journey, 'runtime_processes', lambda *args: order.append('teardown') or [])
+    report = attempt.collect(**args)
+    assert order == ['terminal', 'observe', 'teardown']
+    assert report['cleanup'] == 'pass' and report['status'] == 'failed'
+    assert report['stages']['reupdate'] == 'failed' and 'active worker' in report['failure']
+    saved = json.loads((args['run_root'] / 'evidence-upload/after-cleanup/journey-result.json').read_text())
+    assert saved['status'] == 'fail'
+    assert saved['update_partial_report']['reupdate'] == record

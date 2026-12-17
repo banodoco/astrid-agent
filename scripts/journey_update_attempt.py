@@ -14,6 +14,7 @@ from pathlib import Path
 
 from . import ci_journey as journey
 from . import journey_hosted_update as hosted
+from .journey_fresh_update import observe_final_updater_cleanup
 from . import journey_update_gates as gates
 from . import journey_update_live as live
 from .journey_update_receipts import STAGES
@@ -439,10 +440,15 @@ def collect(*, candidate, app, served_app, agent, run_root, evidence, media, ser
                 reupdate = hosted.run_hosted_update(python=version['python'], app=app, manifest=raw,
                                                     door_base=journey.HEALTH_URL, root=root,
                                                     evidence=evidence / stage, dist=app / 'dist')
+                reupdate['terminal_observed_ns'] = time.time_ns()
+                report['reupdate'] = reupdate
                 _write(evidence / 'reupdate.json', reupdate)
                 from .journey_update_receipts import hosted_reupdate_errors
                 journey.wait_ready(data)
                 final = observe(root, data)
+                observe_final_updater_cleanup(reupdate, root, data,
+                                              first_operation=state['record']['request']['operation_id'])
+                _write(evidence / 'reupdate.json', reupdate)
                 candidate_identity = {**candidate, 'served_release': admission['installed']['release'], 'release': manifest['release'], 'manifest': raw.decode('utf-8')}
                 errors = hosted_reupdate_errors(reupdate, candidate_identity, final,
                                                 state['record']['request']['operation_id'])
@@ -518,6 +524,9 @@ def collect(*, candidate, app, served_app, agent, run_root, evidence, media, ser
                                  update_receipt=json.loads((evidence / 'complete-receipt.json').read_text()))
                 contract = {'job_id': 'direct-linux-update-rollback', 'mode': 'direct',
                             'runner': 'ubuntu-24.04', 'shell': 'sh', 'leg': 'served-then-update-rollback'}
+                retained = next(row for row in lifecycle['update_receipt']['stages'] if row['stage'] == 'reupdate')
+                if retained['record'] != reupdate:
+                    raise ValueError('final updater observation lost or replaced')
                 errors = _release1_row_errors(candidate, contract, lifecycle)
             except Exception as exc:
                 errors = [f'{type(exc).__name__}: {exc}']
