@@ -264,7 +264,7 @@ def astrid_commands() -> list[str]:
         f"git clone https://github.com/banodoco/astrid-runtime {RUNTIME_ROOT} && git -C {RUNTIME_ROOT} checkout {runtime}"
         f" && pip install --no-deps {RUNTIME_ROOT} {RUNTIME_ROOT}/packages/python",
         f"git clone https://github.com/banodoco/VibeComfy {VIBECOMFY_ROOT}"
-        f" && git -C {VIBECOMFY_ROOT} checkout 65069b9b49bb990e1802187edfca1ba8c837ed6b",
+        f" && git -C {VIBECOMFY_ROOT} checkout fcbeb676e239e0c6fcc9baee27537b514a24729c",
     ]
 
 
