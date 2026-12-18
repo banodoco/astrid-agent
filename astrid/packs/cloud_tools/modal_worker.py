@@ -628,13 +628,29 @@ def graph_nodes(graph: Any) -> list[dict[str, Any]]:
     return []
 
 
-def _is_model_input(options: Any) -> bool:
+_UPLOAD_META_KEYS = ("image_upload", "audio_upload", "video_upload")
+_USER_MEDIA_NODES = frozenset({
+    "LoadImage", "LoadImageMask", "LoadAudio", "LoadVideo",
+    "VHS_LoadVideo", "VHS_LoadVideoPath", "VHS_LoadAudio", "VHS_LoadAudioUpload",
+})
+
+
+def _is_model_input(kind: str, spec: Any) -> bool:
+    if kind in _USER_MEDIA_NODES:
+        return False
+    if not (isinstance(spec, list) and spec):
+        return False
+    meta = spec[1] if len(spec) > 1 and isinstance(spec[1], Mapping) else None
+    if meta and any(meta.get(key) for key in _UPLOAD_META_KEYS):
+        return False
+    options = spec[0]
     return isinstance(options, list) and bool(options) and any("." in str(option) for option in options)
 
 
 def graph_problems(graph: Any, object_info: Mapping[str, Any], files: set[str]) -> list[str]:
     """Refuse a graph whose nodes or model files the deployment does not have."""
     problems = []
+    basenames = {PurePosixPath(path).name for path in files}
     for index, node in enumerate(graph_nodes(graph)):
         kind = node.get("class_type")
         if kind not in object_info:
@@ -643,9 +659,9 @@ def graph_problems(graph: Any, object_info: Mapping[str, Any], files: set[str]) 
         required = (object_info[kind].get("input") or {}).get("required") or {}
         inputs = node.get("inputs") or {}
         for name, spec in required.items():
-            if _is_model_input(spec[0] if isinstance(spec, list) and spec else None):
+            if _is_model_input(kind, spec):
                 value = inputs.get(name)
-                if isinstance(value, str) and value not in spec[0] and value not in files:
+                if isinstance(value, str) and value not in spec[0] and value not in files and value not in basenames:
                     problems.append(f"node {index} ({kind}) names missing {name} {value!r}")
     return problems
 
