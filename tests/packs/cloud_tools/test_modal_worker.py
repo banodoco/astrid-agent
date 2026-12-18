@@ -364,6 +364,7 @@ def test_the_build_seals_the_baked_engine_the_run_reads_back():
     recipe = modal_worker.image_recipe()
     command = modal_worker.baked_manifest_command(recipe)
     assert command.startswith("mkdir -p /models /astrid-baked && python -c ")
+    assert "\n" not in command
     assert modal_worker.BAKED_MANIFEST_PATH == "/astrid-baked/baked-engine.json"
     script = shlex.split(command)[shlex.split(command).index("-c") + 1]
     assert "write_baked_manifest" in script and modal_worker.BAKED_MANIFEST_PATH in script

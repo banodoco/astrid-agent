@@ -235,12 +235,11 @@ def baked_manifest_command(recipe: Mapping[str, Any]) -> str:
     and the mount its models come from. A run reads that seal back and never re-derives it.
     """
     script = (
-        "import sys\n"
-        "from pathlib import Path\n"
-        "from astrid.core.generation.baked_preparation import write_baked_manifest\n"
-        f"write_baked_manifest(Path({BAKED_MANIFEST_PATH!r}), comfy_root=Path({COMFY_ROOT!r}),\n"
-        f"                     models_root=Path({MODELS_MOUNT!r}), platform={PLATFORM!r}, port={ENGINE_PORT},\n"
-        f"                     argv=[sys.executable, 'main.py', *{list(recipe['start_flags'])!r}])\n"
+        "import sys; from pathlib import Path; "
+        "from astrid.core.generation.baked_preparation import write_baked_manifest; "
+        f"write_baked_manifest(Path({BAKED_MANIFEST_PATH!r}), comfy_root=Path({COMFY_ROOT!r}), "
+        f"models_root=Path({MODELS_MOUNT!r}), platform={PLATFORM!r}, port={ENGINE_PORT}, "
+        f"argv=[sys.executable, 'main.py', *{list(recipe['start_flags'])!r}])"
     )
     return (f"mkdir -p {MODELS_MOUNT} {PurePosixPath(BAKED_MANIFEST_PATH).parent} && "
             f"python -c {shlex.quote(script)}")
