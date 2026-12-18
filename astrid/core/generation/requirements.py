@@ -120,9 +120,13 @@ def _placement(selector):
         selected = placement.resolve_placement(placement.request_from_selector(selector))
     if selected.kind == "runpod":
         from dataclasses import replace
-        placement.validate_placement(replace(selected, machine=None), machine_kinds=("runpod",))
+        # A preview never consults the host's RunPod lease journal; drop any saved
+        # machine selector before the read-only admission check.
+        placement.validate_placement(replace(selected, machine=None))
         return selected
-    return placement.validate_placement(selected, machine_kinds=("runpod",))
+    # Admit every registered ``generation.machine`` kind (RunPod, Modal, ...) through
+    # the one SDK admission; an unknown kind is still refused cleanly.
+    return placement.validate_placement(selected)
 
 
 def _unknown_target(kind, *, owner, location="local", **extra):
