@@ -152,7 +152,9 @@ class _PendingMachineInputs:
     def __init__(self, job_dirs):
         from tempfile import mkdtemp
 
-        self.root = Path(mkdtemp(prefix="astrid-machine-approval-"))
+        from astrid.core.generation.job_inputs import trusted_temp_path
+
+        self.root = trusted_temp_path(Path(mkdtemp(prefix="astrid-machine-approval-")))
         self._paths = {}
         job_dirs.append(self.root)
 
@@ -161,8 +163,9 @@ class _PendingMachineInputs:
         from tempfile import mkdtemp
 
         from astrid.core.foundation.hash import sha256_file
+        from astrid.core.generation.job_inputs import trusted_temp_path
 
-        snapshot = Path(mkdtemp(dir=self.root)) / source.name
+        snapshot = trusted_temp_path(Path(mkdtemp(dir=self.root)) / source.name)
         copyfile(source, snapshot)
         digest = sha256_file(snapshot)
         self._paths[digest, source.name] = snapshot
@@ -424,6 +427,7 @@ def _admit_workflow_inputs(
         inspect_entry_inputs,
         read_file_map_document,
     )
+    from astrid.core.generation.job_inputs import trusted_temp_path
     from astrid.sdk.media_handles import resolve_media_handle
 
     if isinstance(entry, str):
@@ -444,7 +448,7 @@ def _admit_workflow_inputs(
                 # format and inspect the same copy that the build will open.
                 if key not in state.documents:
                     original = Path(values[name]).expanduser().resolve(strict=True)
-                    directory = Path(mkdtemp(prefix="astrid-generation-request-"))
+                    directory = trusted_temp_path(Path(mkdtemp(prefix="astrid-generation-request-")))
                     job_dirs.append(directory)
                     state.documents[key] = str(copyfile(original, directory / original.name))
                 values[name] = state.documents[key]
@@ -478,8 +482,7 @@ def _admit_workflow_inputs(
     context = dict(controls.get("idempotency_context") or {})
     if "media_handles" in context:
         raise CapabilityValidationError("media_handles is reserved for resolved media lineage")
-    port = requirements.file_map_port
-    root = Path(mkdtemp(prefix="astrid-media-handles-"))
+    root = trusted_temp_path(Path(mkdtemp(prefix="astrid-media-handles-")))
     job_dirs.append(root)
     mapping = dict(values.get(port) or {})
     lineage = []
@@ -561,6 +564,11 @@ def _admit_generation_placement(selector, *, dry_run, client=None, project_root=
 
 
 def _machine_policy(admitted, *, engine, consent, preview=False):
+    from astrid.packs.generation.extensions.points.machine_protocol import (
+        DEFAULT_MAX_LIFETIME_S,
+        MAX_LIFETIME_S,
+    )
+
     placement = admitted.placement
     user_consent = [scope for scope in consent if scope == "user_env"]
     idle = placement.policy.requested_idle_timeout_s
@@ -578,6 +586,12 @@ def _machine_policy(admitted, *, engine, consent, preview=False):
         policy["gpu_types"] = list(placement.policy.gpu_types)
     if idle is not None:
         policy["idle_timeout_s"] = idle
+    if admitted.identity.get("lifecycle") == "per_call":
+        # One authoritative bound on the call, inside the policy: the worker
+        # digest and the request the host approves both cover it.
+        policy[MAX_LIFETIME_S] = (placement.policy.requested_max_lifetime_s
+                                 if placement.policy.requested_max_lifetime_s is not None
+                                 else DEFAULT_MAX_LIFETIME_S)
     # A preview (dry-run readiness or a paid quote) runs the same admitted
     # local policy check as submission: check_policy only invokes the
     # machine's validate_policy on a copy, with no binding or transport, so
@@ -1972,6 +1986,7 @@ class GenerationFacade:
         from astrid.core.contracts.errors import AstridError
         from astrid.core.generation import placement as placements
         from astrid.core.generation.backends.vibecomfy import VibeComfyBackend
+        from astrid.core.generation.job_inputs import trusted_temp_path
         from astrid.core.generation.preflight import (
             GenerationReadinessError,
             compare_versions,
@@ -2215,7 +2230,8 @@ class GenerationFacade:
                         template = (None if source == "workflow" else _local_template(candidate, mode))
                         if source == "workflow" and candidate.get('hooks_declared'):
                             import tempfile
-                            _job_dirs.append(Path(tempfile.mkdtemp(prefix='astrid-job-')))
+
+                            _job_dirs.append(trusted_temp_path(Path(tempfile.mkdtemp(prefix='astrid-job-'))))
                             candidate = workflow_entries.attach_hooks(candidate, candidate_inputs, _job_dirs[-1])
                         if _preview is not None:
                             remote_engine = _preview["target"]["engine"]
@@ -2271,8 +2287,10 @@ class GenerationFacade:
                                     f"entry {identifier!r} runs a post-generation step on this machine; "
                                     "it cannot run with --no-wait (the build state lives only for this call)")
                             import tempfile
-                            job_dir = candidate.get('job_dir') or Path(tempfile.mkdtemp(prefix='astrid-job-'))
-                            if not candidate.get('job_dir'):
+
+                            job_dir = candidate.get('job_dir')
+                            if not job_dir:
+                                job_dir = trusted_temp_path(Path(tempfile.mkdtemp(prefix='astrid-job-')))
                                 _job_dirs.append(Path(job_dir))
                             # Discovery checks only required ports. The selected hook must
                             # honor the same declared-controls contract as an explicit entry.

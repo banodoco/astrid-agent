@@ -405,7 +405,7 @@ class Provider:
         policy['kind'] = 'runpod'
     def binding(self, *, pack_roots, holds, credentials, environ): raise AssertionError
     def for_host(self, adapter): raise AssertionError
-    def submit(self, job, *, cancelled): raise AssertionError
+    def submit(self, job, *, cancelled, before_paid_call=None): raise AssertionError
     def recover(self, attempt): raise AssertionError
     def describe(self, call_id): raise AssertionError
     def poll(self, call_id): raise AssertionError

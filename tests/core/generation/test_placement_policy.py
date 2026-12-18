@@ -1,0 +1,132 @@
+"""Plan 32/133 · Bug #3: one authoritative ``max_lifetime_s``, from the CLI request to the policy.
+
+``astrid generate --approval-ref/--max-lifetime`` builds exactly the mapping ``_machine_policy``
+turns into the job policy, so the bound the host approves is the bound the worker digest covers.
+An omitted bound stays omitted through resolution; a malformed one is refused before Runtime.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from astrid.core.contracts.errors import AstridError
+from astrid.core.execution.machine_run import MachineRunError
+from astrid.core.generation import cli_shared, placement as placements
+from astrid.core.generation.placement import Placement, PlacementPolicy
+from astrid.packs.generation.extensions.points.machine_protocol import (
+    DEFAULT_MAX_LIFETIME_S,
+    MAX_LIFETIME_S,
+    declared_lifetime,
+)
+from astrid.sdk.generation import GenerationInputError, _admit_generation_placement, _machine_policy
+from tests.core.generation.test_runpod_engine_selection import burst_pack  # noqa: F401
+
+REFERENCE = "a" * 64
+MACHINE_REF = "cloud_tools.burst@1.0.0#d95b465c899c"
+
+
+def _config(tmp_path, text=""):
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    return path
+
+
+def _admitted(*, lifecycle="per_call", paid=True, policy=None, approval_ref=None):
+    """The one admitted placement and identity ``_machine_policy`` reads."""
+    return SimpleNamespace(
+        placement=Placement(kind="burst", policy=policy or PlacementPolicy()),
+        identity={"machine_ref": MACHINE_REF, "pack_digest": "b" * 64,
+                  "lifecycle": lifecycle, "paid": paid},
+        approval_ref=approval_ref, runpod=False, check_policy=lambda policy: None,
+    )
+
+
+def test_an_omitted_bound_stays_omitted(tmp_path):
+    assert PlacementPolicy().as_mapping() == {"gpu_types": []}
+    assert PlacementPolicy.from_mapping({}).requested_max_lifetime_s is None
+    declared = PlacementPolicy.from_mapping({"max_lifetime_s": 30})
+    assert (declared.max_lifetime_s, declared.requested_max_lifetime_s) == (30.0, 30.0)
+    assert declared.as_mapping() == {"gpu_types": [], "max_lifetime_s": 30.0}
+    # Resolution never invents one: only a request or setting that supplied a bound keeps it.
+    path = _config(tmp_path)
+    assert placements.resolve_placement({"kind": "burst"}, path=path).as_mapping()["policy"] == {
+        "gpu_types": []}
+    bounded = placements.resolve_placement(
+        {"kind": "burst", "policy": {"max_lifetime_s": 45}}, path=path)
+    assert bounded.as_mapping()["policy"] == {"gpu_types": [], "max_lifetime_s": 45.0}
+    assert bounded.policy.requested_max_lifetime_s == 45.0
+
+
+@pytest.mark.parametrize("unusable", [True, False, 0, -1, float("nan"), float("inf"), "600", [], {}])
+def test_an_unusable_declared_bound_is_refused(unusable):
+    with pytest.raises(AstridError, match=MAX_LIFETIME_S):
+        PlacementPolicy.from_mapping({MAX_LIFETIME_S: unusable})
+
+
+def test_the_declared_bound_defaults_and_refuses_a_malformed_declaration():
+    assert declared_lifetime({}) == DEFAULT_MAX_LIFETIME_S
+    assert declared_lifetime({MAX_LIFETIME_S: None}) == DEFAULT_MAX_LIFETIME_S
+    assert declared_lifetime({MAX_LIFETIME_S: 30}) == 30.0
+    assert declared_lifetime({MAX_LIFETIME_S: 30.5}) == 30.5
+    for unusable in (True, 0, -1, float("nan"), float("inf"), "600"):
+        with pytest.raises(MachineRunError, match=MAX_LIFETIME_S):
+            declared_lifetime({MAX_LIFETIME_S: unusable})
+
+
+def test_a_per_call_policy_always_carries_exactly_one_bound():
+    assert _machine_policy(_admitted(), engine="comfyui", consent=())[MAX_LIFETIME_S] == DEFAULT_MAX_LIFETIME_S
+    requested = _admitted(policy=PlacementPolicy.from_mapping({MAX_LIFETIME_S: 45}))
+    assert _machine_policy(requested, engine="comfyui", consent=())[MAX_LIFETIME_S] == 45.0
+    # A retained machine's lease has no call to bound.
+    retained = _machine_policy(_admitted(lifecycle="retained"), engine="comfyui", consent=())
+    assert MAX_LIFETIME_S not in retained
+
+
+def test_the_bound_is_inside_the_approved_request():
+    policy = {"kind": "burst", "engine": "comfyui", "lifecycle": "per_call", "paid": True,
+              "machine_ref": MACHINE_REF, "pack_digest": "b" * 64}
+    files = {"python": "a" * 64, "companion": "b" * 64, "source": "c" * 64}
+    digests = {placements.paid_request_sha256(policy={**policy, MAX_LIFETIME_S: bound}, metadata={},
+                                              files=files, execution={}, build_commitment=None)
+               for bound in (30, 60, DEFAULT_MAX_LIFETIME_S)}
+    assert len(digests) == 3
+
+
+@pytest.mark.parametrize("selector", [None, "auto", "managed", "local", "http://127.0.0.1:8188", "burst"])
+def test_a_bare_request_is_the_selector_alone(selector):
+    assert cli_shared.placement_request(selector) == placements.request_from_selector(selector)
+
+
+def test_an_approval_rides_beside_an_explicit_machine_kind():
+    assert cli_shared.placement_request("burst", REFERENCE) == {"kind": "burst", "approval_ref": REFERENCE}
+    for automatic in (None, "auto"):
+        with pytest.raises(ValueError, match="explicit --placement machine kind"):
+            cli_shared.placement_request(automatic, REFERENCE)
+
+
+@pytest.mark.parametrize("reference", ["", "a" * 63, "A" * 64, "sha256:" + "a" * 64, 7])
+def test_an_unusable_approval_reference_is_a_usage_error(reference):
+    with pytest.raises((TypeError, ValueError)):
+        cli_shared.placement_request("burst", approval_ref=reference)
+
+
+@pytest.mark.parametrize("unusable", [True, False, 0, -1, float("nan"), float("inf"), "600"])
+def test_an_unusable_bound_is_a_usage_error(unusable):
+    with pytest.raises(ValueError, match="--max-lifetime"):
+        cli_shared.placement_request("burst", max_lifetime_s=unusable)
+
+def test_the_request_carries_the_bound_into_the_placement_policy(tmp_path):
+    request = cli_shared.placement_request("burst", REFERENCE, 45)
+    assert request == {"kind": "burst", "approval_ref": REFERENCE, "policy": {"max_lifetime_s": 45.0}}
+    # The approval rides beside the placement, which resolution never sees; the bound is in the policy.
+    resolved = placements.resolve_placement(
+        {key: value for key, value in request.items() if key != "approval_ref"}, path=_config(tmp_path))
+    assert resolved.policy.requested_max_lifetime_s == 45.0
+    assert resolved.as_mapping()["policy"][MAX_LIFETIME_S] == 45.0
+
+
+def test_an_unpaid_machine_refuses_a_paid_approval(burst_pack):  # noqa: F811
+    with pytest.raises(GenerationInputError, match="does not accept a paid call approval"):
+        _admit_generation_placement({"kind": "burst", "approval_ref": REFERENCE}, dry_run=True)
