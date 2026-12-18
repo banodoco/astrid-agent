@@ -305,6 +305,11 @@ def _parser(
             "--placement", action=_Once, default='auto', metavar="PLACEMENT",
             help="auto (default), managed, a loopback ComfyUI URL, or runpod.",
         )
+        command.add_argument("--approval-ref", action=_Once, metavar="DIGEST",
+                             help="Host-issued approval digest for one paid per-call machine call; "
+                                  "requires an explicit --placement machine kind.")
+        command.add_argument("--max-lifetime", action=_Once, type=float, metavar="SECONDS",
+                             help="Bound one paid call's lifetime in seconds. Default: the machine's own bound.")
         command.add_argument("--project", help="Project ID or slug; otherwise use the selected project.")
         command.add_argument("--out", help="Caller-local output file or directory (default: ./outputs/<task-id>/).")
         command.add_argument("--dry-run", action="store_true", help="Show the generation plan without running it.")
@@ -1076,8 +1081,15 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
     values.update(codex_inputs)
     from astrid.sdk.exceptions import AstridSDKError
 
+    from . import cli_shared
+    try:
+        # The approved call and its bound are decided here, before any Runtime
+        # connection: an unusable approval must not reach a paid transport.
+        placement = cli_shared.placement_request(parsed.placement, parsed.approval_ref, parsed.max_lifetime)
+    except (TypeError, ValueError) as exc:
+        parser.error(str(exc))
     kwargs: dict[str, Any] = {
-        "placement": parsed.placement,
+        "placement": placement,
         "dry_run": parsed.dry_run,
         **values,
         **_controls(parsed),
