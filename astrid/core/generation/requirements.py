@@ -233,8 +233,11 @@ def selected_target(selector: str) -> dict[str, Any]:
     from .engine_recipe import recipe_digest
 
     selected = _placement(selector)
-    if selected.kind == "runpod":
-        return _unknown_target("runpod", owner=None, location="remote", machine=selected.machine)
+    if selected.kind not in ("local", "attached"):
+        # Every registered ``generation.machine`` kind is remote: the preview
+        # names the selected kind and machine without claiming, launching or
+        # consulting any host lease journal.
+        return _unknown_target(selected.kind, owner=None, location="remote", machine=selected.machine)
     if selected.kind == "attached":
         return _attached_target(selected.endpoint)
     try:
@@ -394,10 +397,14 @@ def _retry_argv(args, source, value, *, consent_valid):
             additions.append(node["repo"] + "@" + node["commit"])
         else:
             additions.append(raw)
-    # This is only a recheck, never an apply or installation instruction.
+    # This is only a recheck, never an apply or installation instruction. The
+    # retry must select the same place the plan was read for: an attached
+    # endpoint as-is, a local placement as the managed engine, and every
+    # registered machine kind (RunPod, Modal, ...) by its own selector.
     target = value["target"]
-    placement = target.get("endpoint") if target["placement_class"] == "attached" else (
-        "managed" if target["placement_class"] == "local" else "runpod")
+    placement_class = target["placement_class"]
+    placement = target.get("endpoint") if placement_class == "attached" else (
+        "managed" if placement_class == "local" else placement_class)
     retry = ["astrid", "generate", "requirements", str(source), "--placement", placement,
              *[part for raw in additions for part in ("--add", raw)],
              *[part for raw in args.add_model for part in ("--add-model", raw)], "--json"]
@@ -634,6 +641,37 @@ def _model_reconciliation(value):
     return report
 
 
+def _gap_subject(gap, rows):
+    """Name the non-secret thing a person must act on for this gap, or None.
+
+    The producer admits the whole plan as public before the preview reads it,
+    so a node class name or a model filename is safe to name here. A
+    ``requirement`` that is not a plan id (a node class or a source slug) names
+    itself; a plan id is resolved back to its row so a reviewer reads a repo
+    pin or a filename instead of an opaque ``model=<hash>`` id. A value that
+    redaction would change is never surfaced.
+    """
+    requirement = gap.get("requirement")
+    if not isinstance(requirement, str) or not requirement:
+        return None
+    item = rows.get(requirement)
+    if item is None:
+        subject = requirement
+    elif item["kind"] == "node":
+        node = item.get("node") or {}
+        repo, commit = node.get("repo"), node.get("commit")
+        subject = f"{repo}@{commit}" if repo and commit else requirement
+    else:
+        name = (item.get("model") or {}).get("name")
+        if not isinstance(name, str) or not name:
+            subject = requirement
+        else:
+            destination = item.get("destination")
+            subject = (f"{name} -> {destination}" if isinstance(destination, str) and destination
+                       else name)
+    return subject if redact_credential_data(subject) == subject else None
+
+
 def _readiness(value, args, source, *, consent_valid=True, node_evidence=None, model_evidence=None):
     issues, fixes = [], []
     rows = {item["id"]: item for item in value["requirements"]}
@@ -647,7 +685,10 @@ def _readiness(value, args, source, *, consent_valid=True, node_evidence=None, m
     evidence_fixes = {}
     for index, gap in enumerate(gaps):
         code, state, who = gap["code"], gap["state"], gap["who"]
-        message = f"{code}: {state}"
+        # Name the unresolved node class or model file, never a bare code and
+        # state: a person cannot act on "node_class_unresolved: unknown".
+        subject = _gap_subject(gap, rows)
+        message = f"{code}: {state}" + (f" ({subject})" if subject is not None else "")
         fix_id = f"requirements-{index + 1}"
         retry = _retry_argv(args, source, value, consent_valid=consent_valid)
         item = rows.get(gap["requirement"])
