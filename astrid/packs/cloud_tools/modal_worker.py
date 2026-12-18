@@ -205,7 +205,11 @@ def engine_commands(recipe: Mapping[str, Any]) -> list[str]:
     for node in recipe["custom_nodes"]:
         target = f"{COMFY_ROOT}/custom_nodes/{node['name']}"
         commands.append(f"git clone {node['repository']} {target} && git -C {target} checkout {node['revision']}")
-        commands.append(f"if [ -f {target}/requirements.txt ]; then pip install -r {target}/requirements.txt; fi")
+        commands.append(
+            f"if [ -f {target}/requirements.txt ]; then "
+            f"grep -viE '^[[:space:]]*uuid([[:space:]]|$|[=<>!~])' {target}/requirements.txt > /tmp/node-reqs.txt || true; "
+            f"if [ -s /tmp/node-reqs.txt ]; then pip install -r /tmp/node-reqs.txt; fi; fi"
+        )
     return commands
 
 
