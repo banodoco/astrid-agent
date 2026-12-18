@@ -91,3 +91,12 @@ uncertain and is never submitted a second time.
 The worker returns `astrid.cloud_tools.result/v1`: a `vibecomfy.run` manifest,
 base64 outputs, the worker `process_id` and `returncode`. The pack writes the
 manifest and each hash-verified output into the attempt's output directory.
+
+## Refusals
+
+A worker that cannot run the job returns `astrid.cloud_tools.refusal/v1` instead
+of a result: `{"schema", "code", "message"}` with `code` either `worker_refusal`
+(the payload, graph or overlay is not what the deployment admits) or
+`worker_error` (anything else). The host reads that envelope and fails the
+attempt with the worker's own `message`, so a refusal never arrives as Modal's
+deserialization failure.

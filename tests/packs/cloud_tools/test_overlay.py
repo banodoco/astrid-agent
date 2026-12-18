@@ -17,14 +17,17 @@ import pytest
 from astrid.packs.cloud_tools import modal_worker
 from astrid.packs.cloud_tools.overlay import (
     BAKED_OVERLAY_SCHEMA,
+    HF_HOST,
     MODEL_ROOTS,
     OVERLAY_SCHEMA,
     PROTECTED_PACKAGES,
+    REQUIREMENTS_PLAN_SCHEMA,
     SYNC_SCHEMA,
     OverlayRefusal,
     load_overlay,
     overlay_code_digest,
     overlay_commands,
+    overlay_from_requirements_plan,
     overlay_full_digest,
     overlay_marker,
     profile_path,
@@ -483,18 +486,152 @@ def test_the_engine_checks_a_graph_naming_an_overlay_checkpoint_against_the_volu
     assert "missing patch" in modal_worker.graph_problems(missing, info, files)[0]
 
 
-# -- a refusal crosses the Modal boundary as a built-in error ---------------------------------------
+# -- compiling a resolved requirements plan into an overlay ----------------------------------------
 
 
-def test_a_refusal_leaves_the_container_as_a_builtin_error_naming_itself():
+PLAN_COMMIT = "3cfbd03da3019c7252ba13efd5694b1b2ff487e5"
+SAM_REPOSITORY = "https://github.com/ethanfel/ComfyUI-SAM-Audio.git"
+CONTROLNET_FILE = "model_patches/minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors"
+
+
+def plan_node(**changes):
+    entry = {"kind": "node", "node": {"repo": SAM_REPOSITORY, "commit": PLAN_COMMIT},
+             "packages": [{"origin": "requirements", "requirement": "einops"},
+                          {"origin": "requirements", "requirement": "transformers>=4.54.0"}]}
+    entry.update(changes)
+    return entry
+
+
+def plan_model(**changes):
+    entry = {"kind": "model", "model": {"name": "Comfy-Org/MiniMax-H3"},
+             "source": {"url": f"https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/{REVISION}/"
+                               f"{CONTROLNET_FILE}", "sha256": DIGEST}}
+    entry.update(changes)
+    return entry
+
+
+def requirements_plan(*, nodes=None, models=None, gaps=()):
+    """A resolved plan: one node and one checkpoint, unless the caller replaces them."""
+    return {"schema": REQUIREMENTS_PLAN_SCHEMA, "gaps": list(gaps),
+            "requirements": ([plan_node()] if nodes is None else list(nodes))
+                            + ([plan_model()] if models is None else list(models))}
+
+
+def test_a_resolved_plan_compiles_to_the_overlay_the_profiles_declare():
+    overlay = overlay_from_requirements_plan(requirements_plan(), name="sam-exp1")
+    assert overlay == validate_overlay(overlay)  # the compiler returns the canonical form
+    node, = overlay["custom_nodes"]
+    assert (node["name"], node["repository"], node["revision"]) == (
+        "ComfyUI-SAM-Audio", SAM_REPOSITORY, PLAN_COMMIT)
+    assert node["pip_packages"] == ["einops", "transformers"]  # the pin, never the version specifier
+    assert overlay["models"] == [{"dest": CONTROLNET_FILE, "repo_id": "Comfy-Org/MiniMax-H3",
+                                  "filename": CONTROLNET_FILE, "sha256": DIGEST}]
+    assert overlay_code_digest(overlay) == overlay_code_digest(validate_overlay(overlay))
+    assert overlay_full_digest(overlay) == overlay_full_digest(validate_overlay(overlay))
+
+
+def test_a_model_without_a_resolve_url_takes_its_repository_and_subdir_from_the_plan():
+    overlay = overlay_from_requirements_plan(requirements_plan(nodes=[], models=[plan_model(
+        source={"sha256": DIGEST},
+        model={"reference": {"value": "facebook/sapiens2-pose-1b"}, "subdir": "sapiens2",
+               "filename": "sapiens2_1b_pose.safetensors"})]), name="sapiens-exp1")
+    assert overlay["models"] == [{"dest": "sapiens2/sapiens2_1b_pose.safetensors",
+                                  "repo_id": "facebook/sapiens2-pose-1b",
+                                  "filename": "sapiens2_1b_pose.safetensors", "sha256": DIGEST}]
+
+
+def test_the_same_plan_in_another_row_order_compiles_to_the_same_overlay():
+    plan = requirements_plan()
+    plan["requirements"].reverse()
+    assert overlay_from_requirements_plan(plan, name="sam-exp1") == overlay_from_requirements_plan(
+        requirements_plan(), name="sam-exp1")
+
+
+def test_a_bare_plan_without_a_schema_is_still_compiled():
+    plan = requirements_plan()
+    plan.pop("schema")
+    assert overlay_from_requirements_plan(plan, name="sam-exp1")["name"] == "sam-exp1"
+
+
+def test_a_plan_that_still_has_a_gap_is_refused_by_name():
+    gap = {"code": "model_hash_unknown", "state": "unknown", "who": "agent",
+           "requirement": "model:6a91e7b8f88cd1f67a97"}
+    with pytest.raises(OverlayRefusal, match=r"not resolved; its gaps remain: model_hash_unknown"):
+        overlay_from_requirements_plan(requirements_plan(gaps=[gap]), name="sam-exp1")
+
+
+@pytest.mark.parametrize("commit", ["3cfbd03d", "3CFBD03DA3019C7252BA13EFD5694B1B2FF487E5", None])
+def test_a_commit_that_is_not_a_full_revision_is_refused(commit):
+    node = plan_node(node={"repo": SAM_REPOSITORY, "commit": commit})
+    with pytest.raises(OverlayRefusal, match="40-character lowercase commit"):
+        overlay_from_requirements_plan(requirements_plan(nodes=[node], models=[]), name="sam-exp1")
+
+
+@pytest.mark.parametrize("sha256", [None, "", "9c645c0a", "9C645C0A" + "0" * 56])
+def test_a_model_without_its_sha256_is_refused(sha256):
+    model = plan_model()
+    model["source"]["sha256"] = sha256
+    with pytest.raises(OverlayRefusal, match="not pinned to a SHA-256"):
+        overlay_from_requirements_plan(requirements_plan(nodes=[], models=[model]), name="sam-exp1")
+
+
+def test_a_model_from_anywhere_but_hugging_face_is_refused():
+    model = plan_model(source={"url": "https://civitai.com/api/download/models/12345", "sha256": DIGEST})
+    with pytest.raises(OverlayRefusal, match=r"not a pinned https://huggingface\.co/ file"):
+        overlay_from_requirements_plan(requirements_plan(nodes=[], models=[model]), name="sam-exp1")
+    assert HF_HOST == "huggingface.co"
+
+
+def test_a_model_without_a_hugging_face_repository_id_is_refused():
+    model = plan_model(source={"sha256": DIGEST}, model={"name": "sam-audio-large"})
+    with pytest.raises(OverlayRefusal, match="no Hugging Face repository id"):
+        overlay_from_requirements_plan(requirements_plan(nodes=[], models=[model]), name="sam-exp1")
+
+
+def test_a_model_outside_the_approved_roots_is_refused():
+    model = plan_model(source={"sha256": DIGEST},
+                       model={"name": "Comfy-Org/MiniMax-H3", "filename": "weights/controlnet.safetensors"})
+    with pytest.raises(OverlayRefusal, match="is not under one of"):
+        overlay_from_requirements_plan(requirements_plan(nodes=[], models=[model]), name="sam-exp1")
+
+
+def test_a_plan_row_that_is_not_a_node_or_a_model_is_refused():
+    with pytest.raises(OverlayRefusal, match="kind must be 'node' or 'model'"):
+        overlay_from_requirements_plan(requirements_plan(nodes=[{"kind": "package"}], models=[]),
+                                       name="sam-exp1")
+
+
+def test_a_name_that_is_not_a_profile_name_is_refused():
+    with pytest.raises(OverlayRefusal, match="overlay name must be a lowercase name"):
+        overlay_from_requirements_plan(requirements_plan(), name="Sam Exp1")
+
+
+def test_another_plans_schema_is_refused():
+    plan = requirements_plan()
+    plan["schema"] = "vibecomfy.requirements-plan.v2"
+    with pytest.raises(OverlayRefusal, match="requirements plan schema must be"):
+        overlay_from_requirements_plan(plan, name="sam-exp1")
+
+
+def test_a_package_the_engine_image_owns_is_refused_like_any_overlay():
+    node = plan_node(packages=[{"origin": "requirements", "requirement": "torch==2.9.0"}])
+    with pytest.raises(OverlayRefusal, match="may not pin the engine image's own 'torch'"):
+        overlay_from_requirements_plan(requirements_plan(nodes=[node], models=[]), name="sam-exp1")
+
+
+# -- a refusal crosses the Modal boundary as the versioned JSON envelope ----------------------------
+
+
+def test_a_refusal_leaves_the_container_as_the_versioned_envelope_the_host_reads():
     """A class only the deployed module could rebuild would become Modal's deserialization failure."""
 
     def entrypoint():
         raise modal_worker.GraphRefusal("the job's graph names NopeLoader")
 
-    assert modal_worker.REFUSAL_PREFIX == "astrid.cloud_tools.refusal:"
-    with pytest.raises(RuntimeError, match=r"astrid\.cloud_tools\.refusal: .*NopeLoader") as caught:
-        modal_worker._refusals(entrypoint)()
-    assert caught.type is RuntimeError
-    with pytest.raises(RuntimeError, match=r"astrid\.cloud_tools\.refusal: overlay schema must be"):
-        modal_worker.sync_models_entrypoint('{"schema": "not-an-overlay"}')
+    assert modal_worker.REFUSAL_SCHEMA == "astrid.cloud_tools.refusal/v1"
+    assert json.loads(modal_worker._refusals(entrypoint)()) == {
+        "schema": modal_worker.REFUSAL_SCHEMA, "code": "worker_refusal",
+        "message": "the job's graph names NopeLoader"}
+    envelope = json.loads(modal_worker.sync_models_entrypoint('{"schema": "not-an-overlay"}'))
+    assert envelope["schema"] == modal_worker.REFUSAL_SCHEMA and envelope["code"] == "worker_refusal"
+    assert "overlay schema must be" in envelope["message"]

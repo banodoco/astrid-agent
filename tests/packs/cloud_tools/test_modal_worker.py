@@ -377,6 +377,14 @@ def test_the_image_is_the_recipe_the_pods_build():
     assert sum("requirements.txt" in command for command in commands) == 1 + len(recipe["custom_nodes"])
 
 
+def test_the_vibecomfy_checkout_is_the_pr_240_head_the_plan_names():
+    """The image's VibeComfy source is the revision that carries the multi-output node attribution."""
+    commands = modal_worker.astrid_commands()
+    assert [command for command in commands if "VibeComfy" in command] == [
+        "git clone https://github.com/banodoco/VibeComfy /vibecomfy"
+        " && git -C /vibecomfy checkout 861ce4f2593d3cfc086a72e4922dfdf99815a34c"]
+
+
 def test_the_build_seals_the_baked_engine_the_run_reads_back():
     """The image's last build step records the engine facts every attempt reads back."""
     recipe = modal_worker.image_recipe()
@@ -405,6 +413,61 @@ def test_the_worker_bundle_is_staged_from_the_admitted_files_only(tmp_path):
         entry.path for entry in manifest.files.entries)
     assert bundle.destination == tmp_path / "bundle" and bundle.manifest == manifest
     verify_worker_bundle(bundle.destination, manifest)  # the admitted digests, reproduced
+
+
+# -- a refusal crosses the deployed boundary as the versioned JSON envelope -------------------------
+
+
+def test_a_refusal_crosses_the_boundary_as_the_versioned_json_envelope():
+    """A class only the deployed module could rebuild would become Modal's deserialization failure."""
+
+    def entrypoint():
+        raise modal_worker.WorkerRefusal("the payload is not what the host admitted")
+
+    wrapped = modal_worker._refusals(entrypoint)
+    assert wrapped is not entrypoint and wrapped.__name__ == "entrypoint"
+    assert modal_worker.REFUSAL_SCHEMA == "astrid.cloud_tools.refusal/v1"
+    assert json.loads(wrapped()) == {"schema": modal_worker.REFUSAL_SCHEMA, "code": "worker_refusal",
+                                     "message": "the payload is not what the host admitted"}
+
+
+def test_an_unexpected_worker_failure_crosses_as_the_same_envelope():
+    def entrypoint():
+        raise KeyError("a worker bug, not a refusal")
+
+    assert json.loads(modal_worker._refusals(entrypoint)()) == {
+        "schema": modal_worker.REFUSAL_SCHEMA, "code": "worker_error",
+        "message": "'a worker bug, not a refusal'"}
+
+
+def test_only_a_versioned_envelope_is_read_as_a_refusal():
+    assert modal_worker.refusal_message({"schema": modal_worker.RESULT_SCHEMA}) is None
+    assert modal_worker.refusal_message(b"not json") is None
+    assert modal_worker.refusal_message({"schema": modal_worker.REFUSAL_SCHEMA}) == "the worker refused the job"
+    assert modal_worker.refusal_message(
+        {"schema": modal_worker.REFUSAL_SCHEMA, "code": "worker_error", "message": "boom"}) == "boom"
+
+
+def test_a_refused_call_is_published_as_the_workers_own_message_with_no_pickle_noise(setup, stub):  # noqa: F811
+    s = setup
+    stub.state = "succeeded"
+    stub.result = json.dumps({"schema": modal_worker.REFUSAL_SCHEMA, "code": "worker_refusal",
+                              "message": "generation outlived its 570s"}).encode("utf-8")
+    with pytest.raises(MachineRunError, match="generation outlived its 570s") as caught:
+        run(s)
+    assert "deserializ" not in str(caught.value) and "pickle" not in str(caught.value)
+    assert stub.maps == ["fu-job"]
+
+
+def test_a_refused_cpu_check_is_a_machine_error_before_any_gpu_call(setup, stub):  # noqa: F811
+    s = setup
+    s.job = graph_job(s.job, s.job.scratch / "graph.json", {"1": {"class_type": "NopeLoader"}})
+    stub.state = "succeeded"
+    stub.result = json.dumps({"schema": modal_worker.REFUSAL_SCHEMA, "code": "worker_error",
+                              "message": "the check cannot start ComfyUI"}).encode("utf-8")
+    with pytest.raises(MachineRunError, match="the check cannot start ComfyUI"):
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
+    assert "fu-check" in stub.maps and "fu-job" not in stub.maps
 
 
 # -- the host approval issuer ----------------------------------------------------------------------------

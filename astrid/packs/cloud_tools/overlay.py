@@ -58,6 +58,8 @@ OVERLAY_SCHEMA = "astrid.cloud_tools.overlay/v1"
 BAKED_OVERLAY_SCHEMA = "astrid.cloud_tools.overlay.baked/v1"
 #: The report ``sync_models`` returns: one entry per declared model.
 SYNC_SCHEMA = "astrid.cloud_tools.sync/v1"
+#: The resolved Plan 90 producer document :func:`overlay_from_requirements_plan` admits.
+REQUIREMENTS_PLAN_SCHEMA = "vibecomfy.requirements-plan.v1"
 #: Named profiles live beside this module, one JSON document per name.
 PROFILES_DIRNAME = "profiles"
 DEFAULT_COMFY_ROOT = "/comfy"
@@ -235,6 +237,162 @@ def load_overlay(source: str | Path) -> dict[str, Any]:
     except FileNotFoundError as exc:
         raise OverlayRefusal(f"no overlay profile at {str(path)!r}") from exc
     return validate_overlay(_decode(body, f"overlay {str(path)!r}"))
+
+
+# -- compiling a resolved requirements plan --------------------------------------------------------
+
+
+#: The one host a resolved plan's model source may name: the sync fetches with ``hf_hub_download``.
+HF_HOST = "huggingface.co"
+#: One Hugging Face file source: ``/<owner>/<name>/resolve/<revision>/<path>``.
+_HF_RESOLVE = re.compile(
+    r"^https://huggingface\.co/"
+    r"(?P<repo_id>[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*)"
+    r"/resolve/(?P<revision>[^/]+)/(?P<filename>.+)$")
+#: Anything a plan's version pin may carry besides the bare distribution name.
+_REQUIREMENT_PIN = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def _plan_object(value: Any, what: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise OverlayRefusal(f"{what} must be an object: {value!r}")
+    return value
+
+
+def _plan_gap_names(gaps: Any) -> list[str]:
+    """One readable name per remaining gap: its code, and the requirement it belongs to."""
+    if gaps is None:
+        return []
+    if not isinstance(gaps, list):
+        raise OverlayRefusal(f"requirements plan gaps must be a list: {gaps!r}")
+    names = []
+    for gap in gaps:
+        if not isinstance(gap, Mapping):
+            raise OverlayRefusal(f"a requirements gap must be an object: {gap!r}")
+        subject = gap.get("requirement")
+        names.append(f"{gap.get('code') or 'gap'}"
+                     f"{' (' + subject + ')' if isinstance(subject, str) and subject else ''}")
+    return names
+
+
+def _plan_package(requirement: Any) -> str:
+    """One declared requirement as the bare distribution name an overlay may pin."""
+    text = requirement.strip() if isinstance(requirement, str) else ""
+    name = _REQUIREMENT_PIN.split(text, 1)[0].strip().lower()
+    if not name:
+        raise OverlayRefusal(f"a custom node requirement is not a package name: {requirement!r}")
+    return name
+
+
+def _plan_node(item: Mapping[str, Any], index: int) -> dict[str, Any]:
+    node = _plan_object(item.get("node"), f"requirements[{index}].node")
+    repository = node.get("repo") or node.get("repository")
+    if not isinstance(repository, str) or not _REPOSITORY.fullmatch(repository.rstrip("/")):
+        raise OverlayRefusal(
+            f"requirements[{index}] node repository must be an https repository URL: {repository!r}")
+    directory = PurePosixPath(repository.rstrip("/")).name
+    directory = directory[:-len(".git")] if directory.endswith(".git") else directory
+    declared = item.get("packages")
+    if declared is not None and not isinstance(declared, list):
+        raise OverlayRefusal(f"requirements[{index}].packages must be a list: {declared!r}")
+    packages = [_plan_package(entry.get("requirement")) for entry in declared or ()
+                if isinstance(entry, Mapping) and entry.get("origin") == "requirements"]
+    commit = node.get("commit") or node.get("revision")
+    return {"name": directory, "repository": repository,
+            "revision": _require_text(commit, f"{directory}.commit", _REVISION,
+                                      "a full 40-character lowercase commit"),
+            "pip_packages": packages}
+
+
+def _plan_repo_id(model: Mapping[str, Any], index: int) -> str:
+    """The Hugging Face repository id a plan names: an explicit one, else the loader's value."""
+    reference = model.get("reference")
+    for candidate in (model.get("repo_id"),
+                      reference.get("value") if isinstance(reference, Mapping) else None,
+                      model.get("name")):
+        if isinstance(candidate, str) and _REPO_ID.fullmatch(candidate):
+            return candidate
+    raise OverlayRefusal(
+        f"requirements[{index}] model names no Hugging Face repository id (owner/name)")
+
+
+def _plan_dest(filename: str, model: Mapping[str, Any], index: int) -> str:
+    """The models-mount destination: the file's own root when it names one, else the declared subdir."""
+    path = PurePosixPath(filename)
+    if path.parts[0] in MODEL_ROOTS:
+        return _model_dest(filename)
+    subdir = model.get("subdir")
+    if not isinstance(subdir, str) or subdir not in MODEL_ROOTS:
+        raise OverlayRefusal(f"requirements[{index}] model {filename!r} is not under one of "
+                             f"{', '.join(MODEL_ROOTS)}")
+    return _model_dest((PurePosixPath(subdir) / path.name).as_posix())
+
+
+def _plan_model(item: Mapping[str, Any], index: int) -> dict[str, Any]:
+    model = item.get("model") if isinstance(item.get("model"), Mapping) else {}
+    source = item.get("source") if isinstance(item.get("source"), Mapping) else {}
+    sha256 = source.get("sha256") or model.get("sha256")
+    if not isinstance(sha256, str) or not _SHA256.fullmatch(sha256):
+        raise OverlayRefusal(f"requirements[{index}] model is not pinned to a SHA-256: {sha256!r}")
+    url = source.get("url") or model.get("url")
+    if isinstance(url, str) and url:
+        resolved = _HF_RESOLVE.match(url)
+        if resolved is None:
+            raise OverlayRefusal(f"requirements[{index}] model source is not a pinned "
+                                 f"https://{HF_HOST}/ file: {url!r}")
+        repo_id, filename = resolved.group("repo_id"), resolved.group("filename")
+    else:
+        repo_id = _plan_repo_id(model, index)
+        declared = model.get("filename")
+        if not isinstance(declared, str) or not declared:
+            raise OverlayRefusal(f"requirements[{index}] model names no file inside its repository")
+        filename = _relative_path(declared, f"requirements[{index}] model filename").as_posix()
+    return {"dest": _plan_dest(filename, model, index), "repo_id": repo_id,
+            "filename": filename, "sha256": sha256}
+
+
+def overlay_from_requirements_plan(plan: Mapping[str, Any], *, name: str) -> dict[str, Any]:
+    """Compile a resolved Plan 90 requirements plan into a validated overlay document.
+
+    A *resolved* plan is one whose ``gaps`` list is empty and whose every row names an immutable,
+    hash-pinned source:
+
+    * a node row (``kind == "node"``) names ``node.repo`` and ``node.commit``; its
+      ``packages`` entries declared with ``origin == "requirements"`` become the node's pip
+      packages, as bare names;
+    * a model row (``kind == "model"``) names either an ``https://huggingface.co/...``
+      ``source.url`` (or ``model.url``) of the form ``/<owner>/<name>/resolve/<revision>/<path>``
+      together with its ``source.sha256`` (or ``model.sha256``), or an ``owner/name``
+      ``model.repo_id``/``reference.value``/``name`` with a ``model.filename``.
+
+    The compiled document is returned in :func:`validate_overlay`'s canonical form: nodes sorted
+    by name, models by destination, packages sorted and case-folded. The compiler refuses any
+    remaining gap, any commit that is not a full 40-character lowercase revision, any model
+    without a SHA-256, and any model whose source is not one Hugging Face file.
+    """
+    plan = _plan_object(plan, "a requirements plan")
+    schema = plan.get("schema")
+    if schema is not None and schema != REQUIREMENTS_PLAN_SCHEMA:
+        raise OverlayRefusal(f"requirements plan schema must be {REQUIREMENTS_PLAN_SCHEMA}: {schema!r}")
+    gaps = _plan_gap_names(plan.get("gaps"))
+    if gaps:
+        raise OverlayRefusal("the requirements plan is not resolved; its gaps remain: " + ", ".join(gaps))
+    rows = plan.get("requirements")
+    if not isinstance(rows, list):
+        raise OverlayRefusal(f"requirements plan requirements must be a list: {rows!r}")
+    nodes: list[dict[str, Any]] = []
+    models: list[dict[str, Any]] = []
+    for index, item in enumerate(rows):
+        entry = _plan_object(item, f"requirements[{index}]")
+        kind = entry.get("kind")
+        if kind == "node":
+            nodes.append(_plan_node(entry, index))
+        elif kind == "model":
+            models.append(_plan_model(entry, index))
+        else:
+            raise OverlayRefusal(f"requirements[{index}] kind must be 'node' or 'model': {kind!r}")
+    return validate_overlay({"schema": OVERLAY_SCHEMA, "name": name,
+                             "custom_nodes": nodes, "models": models})
 
 
 # -- the two identities ---------------------------------------------------------------------------

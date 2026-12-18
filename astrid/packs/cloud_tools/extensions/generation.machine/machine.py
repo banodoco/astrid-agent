@@ -292,12 +292,26 @@ class _Owner:
         self.closed = True
 
 
+def _refusal_message(document: Any) -> str | None:
+    """The message of a versioned worker refusal, or ``None`` when this is an ordinary result.
+
+    ``modal_worker`` imports the Modal SDK, which the host may not install, so it is imported
+    where a worker payload is read rather than when this pack is loaded.
+    """
+    from astrid.packs.cloud_tools import modal_worker
+
+    return modal_worker.refusal_message(document)
+
+
 def _publish(result: CallResult, destination: Path) -> dict[str, Any]:
     """Write the worker's result document into the host's staging directory."""
     try:
         document = json.loads(result.payload)
     except ValueError as exc:
         raise MachineRunError("worker result is not JSON") from exc
+    refusal = _refusal_message(document)
+    if refusal is not None:
+        raise MachineRunError(refusal)
     if (not isinstance(document, dict) or document.get("schema") != RESULT_SCHEMA
             or not isinstance(document.get("manifest"), dict) or not isinstance(document.get("outputs"), list)):
         raise MachineRunError("worker result differs from the agreed result document")
@@ -381,6 +395,9 @@ def check_graph(transport: ModalTransport, deployment: Any, payload: bytes) -> N
         with suppress(Exception):
             call.cancel(terminate_containers=True)
         raise MachineRunError(f"the CPU check of the job's graph failed: {exc}") from exc
+    refusal = _refusal_message(report)
+    if refusal is not None:
+        raise MachineRunError(refusal)
     problems = report.get("problems") if isinstance(report, dict) and report.get("checked") is True else None
     if not isinstance(problems, list):
         raise MachineRunError("the CPU check returned no graph report")

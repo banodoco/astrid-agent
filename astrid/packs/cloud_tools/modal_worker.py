@@ -108,9 +108,10 @@ BAKED_MANIFEST_PATH = "/astrid-baked/baked-engine.json"
 BAKED_OVERLAY_PATH = "/astrid-baked/overlay.json"
 #: The variable an operator names an overlay by, at ``modal deploy`` time.
 OVERLAY_ENV = "ASTRID_MODAL_OVERLAY"
-#: A refusal this module raises cannot be rebuilt by callers that have no ``modal_worker`` module,
-#: so it crosses the boundary as a built-in error naming itself.
-REFUSAL_PREFIX = "astrid.cloud_tools.refusal:"
+#: The versioned refusal envelope a deployed entrypoint returns instead of a pickled exception. A
+#: class only the deployed module could rebuild would surface as Modal's own deserialization
+#: failure, so a refusal crosses the boundary as JSON both sides can parse.
+REFUSAL_SCHEMA = "astrid.cloud_tools.refusal/v1"
 #: The engine's loopback port, as the recipe starts it and the seal records it.
 ENGINE_PORT = 8188
 #: The attempt's progress document, inside its own job directory.
@@ -141,14 +142,28 @@ class GraphRefusal(WorkerRefusal):
     """The shipped graph names a node or a model file the deployment does not have."""
 
 
+def refusal_document(message: str, *, code: str) -> bytes:
+    """The one versioned refusal envelope: the worker's own words, readable by both sides."""
+    return json.dumps({"schema": REFUSAL_SCHEMA, "code": code, "message": message}).encode("utf-8")
+
+
+def refusal_message(document: Any) -> str | None:
+    """The message of a versioned refusal envelope, or ``None`` when this is not one."""
+    if not isinstance(document, Mapping) or document.get("schema") != REFUSAL_SCHEMA:
+        return None
+    message = document.get("message")
+    return message if isinstance(message, str) and message else "the worker refused the job"
+
+
 def _refusals(function: Callable[..., Any]) -> Callable[..., Any]:
-    """Wrap one entrypoint so a refusal crosses the boundary as a built-in error naming it.
+    """Wrap one entrypoint so a refusal crosses the boundary as the versioned JSON envelope.
 
     ``WorkerRefusal`` and ``OverlayRefusal`` are classes of this pack. A deployment reached as
     ``modal deploy .../modal_worker.py`` publishes them under a module name the caller does not
     have, so a refusal raised inside the container cannot be rebuilt locally: Modal reports its own
-    deserialization failure instead of the refusal. Crossing as ``RuntimeError`` — whose text the
-    host surfaces verbatim — is what makes the refusal the thing a reader sees.
+    deserialization failure and the refusal is lost. Returning ``REFUSAL_SCHEMA`` bytes instead
+    carries the worker's own text across unaltered, and any other failure returns the same envelope
+    as a ``worker_error`` rather than a pickled traceback.
     """
     from astrid.packs.cloud_tools.overlay import OverlayRefusal
 
@@ -157,7 +172,9 @@ def _refusals(function: Callable[..., Any]) -> Callable[..., Any]:
         try:
             return function(*args, **kwargs)
         except (WorkerRefusal, OverlayRefusal) as exc:
-            raise RuntimeError(f"{REFUSAL_PREFIX} {exc}") from None
+            return refusal_document(str(exc), code="worker_refusal")
+        except Exception as exc:  # noqa: BLE001 - every other failure still crosses as this envelope
+            return refusal_document(str(exc) or type(exc).__name__, code="worker_error")
 
     return entrypoint
 
@@ -264,7 +281,7 @@ def astrid_commands() -> list[str]:
         f"git clone https://github.com/banodoco/astrid-runtime {RUNTIME_ROOT} && git -C {RUNTIME_ROOT} checkout {runtime}"
         f" && pip install --no-deps {RUNTIME_ROOT} {RUNTIME_ROOT}/packages/python",
         f"git clone https://github.com/banodoco/VibeComfy {VIBECOMFY_ROOT}"
-        f" && git -C {VIBECOMFY_ROOT} checkout fcbeb676e239e0c6fcc9baee27537b514a24729c",
+        f" && git -C {VIBECOMFY_ROOT} checkout 861ce4f2593d3cfc086a72e4922dfdf99815a34c",
     ]
 
 
@@ -739,8 +756,8 @@ def sync_models(overlay_json: str) -> bytes:
     return json.dumps(report, sort_keys=True).encode("utf-8")
 
 
-#: The deployed entrypoints. See ``_refusals``: a refusal leaves the container as a ``RuntimeError``
-#: naming itself, never as a class only this module could rebuild.
+#: The deployed entrypoints. See ``_refusals``: a refusal leaves the container as the versioned
+#: ``REFUSAL_SCHEMA`` JSON envelope, never as a class only this module could rebuild.
 run_job_entrypoint = _refusals(run_job)
 check_job_entrypoint = _refusals(check_job)
 sync_models_entrypoint = _refusals(sync_models)
