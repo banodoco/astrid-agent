@@ -9661,6 +9661,23 @@ class GenericPackHost:
         }
         storage_estimate = _task_storage_limits(task_data)
         thumbnail_index = 0
+        # Runtime identifies every managed output association by
+        # (output_port, group_key, variant_key, ordinal).  A thumbnail has no
+        # generation selector, so its association identity is its ordinal and
+        # Runtime defaults variant_key to that ordinal.  When a workflow emits
+        # several visual results, every thumbnail must therefore carry its own
+        # ordinal or they collapse onto the single "thumbnail"/default/0/0
+        # association and Runtime rejects the settlement.  Continue the
+        # manifest's ordinal sequence so thumbnails never reuse one.
+        next_ordinal = max(
+            (
+                output["ordinal"]
+                for output in outputs
+                if isinstance(output.get("ordinal"), int)
+                and not isinstance(output.get("ordinal"), bool)
+            ),
+            default=-1,
+        ) + 1
         for output in outputs:
             if output.get("role", "result") != "result":
                 continue
@@ -9732,9 +9749,12 @@ class GenericPackHost:
                     destination.unlink(missing_ok=True)
                     continue
 
+            ordinal = next_ordinal
+            next_ordinal += 1
             descriptor = {
                 "name": "thumbnail",
                 "output_port": "thumbnail",
+                "ordinal": ordinal,
                 "path": str(result.path),
                 "filename": result.path.name,
                 "artifact_type": "image/jpeg",
