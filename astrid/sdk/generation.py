@@ -605,6 +605,20 @@ def _machine_policy(admitted, *, engine, consent, preview=False):
     return policy
 
 
+def _seed_pin_fix(seed: int, command: list[str] | tuple[str, ...]) -> dict[str, Any]:
+    """The read-only replay of a quote whose seed was rolled rather than supplied.
+
+    The quote already bound every caller-supplied input, so one more ``--input``
+    pin is all a replay needs to reach the same ``request_sha256``.
+    """
+    return {"scope": "read_only",
+            "details": {"action": (f"The quote resolved seed {seed} because none was supplied; "
+                                   f"replay with --input seed={seed} to reproduce this exact "
+                                   "request_sha256."),
+                        "who": "agent", "seed": seed,
+                        "then_argv": [*command, "--dry-run", "--input", f"seed={seed}"]}}
+
+
 def _require_claimed_machine(kind, machine=None):
     """Read local custody only; the owning host rechecks it before running."""
     import time
@@ -2614,11 +2628,17 @@ class GenerationFacade:
                 from .invocation import _paid_machine_key, _paid_machine_request
 
                 if quote:
+                    # The quote is the one dry run that ends in a real request
+                    # digest: expose the exact inputs it covered, and when the
+                    # request rolled a default, the pin that reproduces them.
                     readiness["target"].update(
                         provider_binding=admitted.provider_binding,
                         request_sha256=_paid_machine_request(
                             placement_policy, {**files, "workflow_inputs": bindings}, metadata,
-                            controls.get("idempotency_context")))
+                            controls.get("idempotency_context")),
+                        bound_inputs=dict(sent_inputs))
+                    if type(sent_seed) is int and 'seed' not in inputs:
+                        readiness["fixes"] = [_seed_pin_fix(sent_seed, retry), *readiness["fixes"]]
                     return readiness
 
                 controls["idempotency_key"] = _paid_machine_key(
