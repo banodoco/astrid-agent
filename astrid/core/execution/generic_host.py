@@ -60,6 +60,7 @@ from runtime_protocol.errors import ConflictError
 from runtime_protocol.storage import free_disk_floor_bytes
 
 from astrid.core.execution import execution_contract_helpers as _contract_helpers
+from astrid.core.execution import machine_host_custody as _machine_host_custody
 from astrid.core.execution.execution_contract_helpers import (
     _admitted_spec_envelope,
     _assert_verified_placement_binding,
@@ -6703,8 +6704,14 @@ class GenericPackHost:
             self._private_attempt_base_identity = (base, identity)
         return base
 
-    def _allocate_attempt_root(self, task_id: str, attempt_id: str) -> Path:
-        """Allocate the filesystem namespace for one claimed attempt."""
+    def _allocate_attempt_root(self, task_id: str, attempt_id: str, *, retry: bool = False) -> Path:
+        """Allocate the filesystem namespace for one claimed attempt.
+
+        ``retry`` is the host's own claimed-attempt path. A fresh host that
+        reruns the same Runtime attempt gets a new sibling spool and leaves
+        the original, private spool in place: the machine journal recovers
+        a reserved publication from it under the admitted owner and fence.
+        """
         from astrid.sdk.storage_ownership import ATTEMPT_ROOT_PREFIX
         if self.attempt_base is not None:
             self.attempt_base.mkdir(parents=True, exist_ok=True)
@@ -6712,7 +6719,13 @@ class GenericPackHost:
                 raise HostError("attempt_base must be an absolute non-symlink directory")
             root = self.attempt_base / f"{task_id}-{attempt_id}"
             if root.exists() or root.is_symlink():
-                raise HostError(f"attempt-base allocation already exists: {root.name}")
+                if not retry:
+                    raise HostError(f"attempt-base allocation already exists: {root.name}")
+                metadata = root.lstat()
+                if not stat.S_ISDIR(metadata.st_mode) or not platform.is_owner_only(root, directory=True):
+                    raise HostError(f"attempt-base spool custody uncertain: {root.name} is not a private "
+                                    "directory; inspect it before retrying this attempt")
+                root = self.attempt_base / f"{task_id}-{attempt_id}.retry-{secrets_module.token_hex(8)}"
             if sys.platform == "win32":
                 platform.private_directory(root)
             else:
@@ -7297,11 +7310,18 @@ class GenericPackHost:
                                   cancelled, cancel_signal, task_id, attempt_id, fence, terminal):
         """Run the already selected driver inside the host's discovery scope."""
         from .machine_host import run_machine_job_in_scope
+        from .machine_run import MachineRunCancelled
 
-        return run_machine_job_in_scope(
-            self, record, task_data, policy, target_context, inputs, root=root, output_root=output_root,
-            cancelled=cancelled, cancel_signal=cancel_signal, task_id=task_id,
-            attempt_id=attempt_id, fence=fence, terminal=terminal)
+        try:
+            return run_machine_job_in_scope(
+                self, record, task_data, policy, target_context, inputs, root=root, output_root=output_root,
+                cancelled=cancelled, cancel_signal=cancel_signal, task_id=task_id,
+                attempt_id=attempt_id, fence=fence, terminal=terminal)
+        except MachineRunCancelled as exc:
+            # The machine stopped its remote job on the host's cancellation
+            # callback. Settle as the host's cancellation, never as a failure;
+            # a stop the provider did not confirm remains a MachineRunError.
+            raise HostCancelled(str(exc)) from exc
 
     def _observe_machines(self, now: float) -> None:
         """Throttle each retained owner independently, across all serving slots."""
@@ -11523,18 +11543,13 @@ class GenericPackHost:
             state = value("state", value("status"))
             if state is not None and type(state) is not str:
                 raise HostError("malformed task observation state")
-            for key, observed in (("attempt_id", value("attempt_id", exact_attempt)),
-                                  ("fence", value("fence", value("lease_fence", exact_fence))),
-                                  ("runtime_epoch", value("runtime_epoch", exact_epoch))):
-                expected_type = str if key == "attempt_id" else int
-                cleared_owner = key == "attempt_id" and observed is None and state not in {None, "running"}
-                if (type(observed) is not expected_type and not cleared_owner
-                        and not (key == "runtime_epoch" and exact_epoch is None)):
-                    raise HostError(f"malformed task observation {key}")
+            observed_attempt, observed_fence, observed_epoch, owner_changed = _machine_host_custody.observed_owner(
+                value, state, exact_attempt, exact_fence, exact_epoch, HostError)
             return {"resource": current, "status": state,
-                    "attempt_id": value("attempt_id", exact_attempt),
-                    "fence": value("fence", value("lease_fence", exact_fence)),
-                    "runtime_epoch": value("runtime_epoch", exact_epoch),
+                    "attempt_id": observed_attempt,
+                    "fence": observed_fence,
+                    "runtime_epoch": observed_epoch,
+                    "owner_changed": owner_changed,
                     "lease_deadline_present": lease_deadline_present,
                     "lease_expires_at": value("lease_expires_at")}
 
@@ -12182,7 +12197,8 @@ class GenericPackHost:
             local_engine_admitted = self._admit_local_engine(data)
             owns_attempt = self._handoff_begin_direct_attempt()
             if exact_attempt and exact_fence is not None:
-                terminal["root"] = self._allocate_attempt_root(str(data["id"]), str(exact_attempt))
+                terminal["root"] = _machine_host_custody.allocate_claimed_root(
+                    self._allocate_attempt_root, data["id"], exact_attempt, HostError)
                 if data.get("capability") == "rendering.render":
                     ack_path = terminal["root"] / NOTICE_ACK_NAME
                     try:
@@ -12665,8 +12681,8 @@ class GenericPackHost:
         model_id = "vibecomfy.run"
         template_id = "vibecomfy.run"
 
-        def current_task_state():
-            return _terminal["task_snapshot"]()["status"]
+        def current_task_state(*, owner=False):
+            return _machine_host_custody.current_task_state(_terminal, owner)
 
         def cancelled():
             nonlocal deadline_exceeded, evidence_cap_exceeded
@@ -12703,12 +12719,15 @@ class GenericPackHost:
                 finally:
                     self._publish_evidence_status()
             try:
-                state = current_task_state()
+                observed = current_task_state(owner=True)
             except Exception as exc:
                 if _terminal["lease_transport_fault"]("task_read_exception", exc):
                     return False
                 _terminal["force_abort"]("lease_lost")
                 return True
+            state = observed["status"]
+            if machine_policy is not None:
+                _machine_host_custody.refuse_changed_owner(observed, _terminal, HostLeaseLost)
             # A request contains this owned invocation; it is not a Runtime
             # terminal acknowledgement or proof of provider/session cleanup.
             if state in {"cancel_requested", "cancelled"}:
@@ -13081,18 +13100,7 @@ class GenericPackHost:
                 else:
                     target_context = self._host_target_bindings(
                         policy.get("kind"), policy=policy, with_machine=True)
-                    # The lifecycle idle timeout is read separately at task end.
-                    # A per-call machine has no lease to keep warm, so refuse the
-                    # request here, before any owner, claim or submission.
-                    lifecycle = (execution_contract or {}).get("lifecycle")
-                    machine = target_context[1]
-                    from astrid.core.execution.machine_run import MachineRunError
-                    from astrid.packs.generation.extensions.points.machine_protocol import lease_requested
-                    if machine.lifecycle is not None and lease_requested(lifecycle):
-                        try:
-                            machine.validate_policy(policy, lifecycle=lifecycle)
-                        except MachineRunError as exc:
-                            raise HostError(f"admitted machine refused the execution lifecycle: {exc}") from exc
+                    _machine_host_custody.validate_machine_lifecycle(target_context[1], policy, execution_contract, HostError)
                     machine_policy = policy
                     readiness_profile = None
                 inputs.pop("placement_policy", None)
@@ -13768,7 +13776,11 @@ class GenericPackHost:
             _terminal.update(settled=True, settlement=settlement, effect=effect)
             return settlement
         except HostCancelled:
-            handle_guard_abort()
+            try:
+                handle_guard_abort()
+            except _TerminalEvidenceNotRecorded:
+                if not _machine_host_custody.recover_recorded_cancellation(_terminal, machine_policy, attempt_id, _claim_field):
+                    raise
             if deadline_failed:
                 return {"task_id": task_id, "status": "failed", "deadline_exceeded": True}
             cancelled_attempt = True

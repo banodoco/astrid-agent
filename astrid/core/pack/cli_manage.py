@@ -508,10 +508,11 @@ def _validation_snapshot() -> tuple[Mapping[str, str], Mapping[str, Mapping[str,
     }
     # The installed version owns its release policy. Explicit source-checkout
     # policy remains available, but cannot override a selected managed release.
-    from .release_manifest import installed_release_pins
-    installed_pins = installed_release_pins()
-    if installed_pins is not None:
-        return MappingProxyType(packages), _freeze(installed_pins)
+    from .release_manifest import installed_release_manifest
+    installed = installed_release_manifest()
+    if installed is not None and "packs" in installed[1]:
+        # Keep the complete validated pin for exact same-source companion selection.
+        return MappingProxyType(packages), _freeze(installed[1]["packs"])
     # Release policy is an independently supplied, verified snapshot. Source
     # declarations describe acquisition and may intentionally be unpinned.
     pins: dict[str, Mapping[str, str]] = {}
