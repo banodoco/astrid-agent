@@ -3,7 +3,10 @@
 The pack contributes this entry to ``generation.machine`` with
 ``lifecycle: per_call`` and ``paid: true``. The host owns the attempt journal
 and the paid call approval (Plan 32 F3): it reserves submission intent in
-SQLite before calling ``submit`` and records the returned call ID afterwards.
+SQLite before calling ``submit``, hands the driver its ``before_paid_call``
+boundary for the one call this pack places, and records the returned call ID
+afterwards. Every refusal up to that boundary is offline; only what follows it
+can be an uncertain paid call.
 This driver refuses, before any upload or spawn, whenever the job is not
 covered by a current approval, the pinned price card is incomplete, the
 resulting ceiling exceeds the approval, or the pinned worker deployment,
@@ -142,35 +145,28 @@ class ProviderLimits(NamedTuple):
 
 
 def provider_limits(transport: ModalTransport, deployment: Any) -> ProviderLimits:
-    """The deployed function's own limits as Modal holds them.
+    """The deployed function's own limits, read through Modal's public API only.
 
-    The pinned SDK's public ``FunctionInfo`` carries neither the container
-    counts nor the scaledown window, so this reads the same ``FunctionGet``
-    its lookup makes. Modal stores each container setting twice, in deprecated
-    flat fields and in ``autoscaler_settings``; the larger of the two is read.
+    ``Function.info(refresh=True)`` carries the call deadline, its retries and
+    the GPU request; ``Function.autoscaler.settings()`` carries the container
+    counts and the scaledown window. Modal leaves a container setting unset
+    until an operator sets it and reports that as ``None``, read as 0.
     """
-    from modal._utils.async_utils import (
-        run_coro_blocking,  # ``resolve`` proved the pinned SDK importable
-    )
-    from modal_proto import api_pb2
-
-    request = api_pb2.FunctionGetRequest(
-        app_name=deployment.app, object_tag=DEPLOYMENT["function"], environment_name=deployment.environment)
-    data = run_coro_blocking(transport._connect()._stub.FunctionGet(request)).function
-    scaler = data.autoscaler_settings
-    function = data.ranked_functions[0].function
-    retries = function.retry_policy.retries if function.HasField("retry_policy") else 0
+    info = deployment.function.info(refresh=True)
+    settings = deployment.function.autoscaler.settings()
     return ProviderLimits(
-        data.timeout_secs, max(data.warm_pool_size, scaler.min_containers),
-        max(data.concurrency_limit, scaler.max_containers), retries,
-        max(data.task_idle_timeout_secs, scaler.scaledown_window),
-        deployed_gpus(function))
+        int(info.timeout), _containers(settings.min_containers), _containers(settings.max_containers),
+        int(info.max_retries or 0), _containers(settings.scaledown_window), deployed_gpus(info))
 
 
-def deployed_gpus(function: Any) -> tuple[tuple[str, int], ...]:
-    """The function's GPU request as ``Function.info()`` reports it: ``(type, count)``, or none."""
-    config = function.resources.gpu_config
-    return () if config.count == 0 else ((config.gpu_type, config.count),)
+def _containers(value: Any) -> int:
+    """One autoscaler setting as an integer: Modal's ``None`` means the operator set nothing."""
+    return 0 if value is None else int(value)
+
+
+def deployed_gpus(info: Any) -> tuple[tuple[str, int], ...]:
+    """The function's GPU request as ``Function.info()`` reports it: ``(type, count)`` per request."""
+    return tuple((str(kind), int(count)) for kind, count in info.gpus)
 
 
 def gpu_refusal(gpus: Any, pinned: str) -> str | None:
@@ -357,8 +353,14 @@ def ship_job(job: Any) -> bytes:
 
 
 def check_graph(transport: ModalTransport, deployment: Any, payload: bytes) -> None:
-    """Run the CPU-only preflight on a job that ships a ComfyUI graph, before any GPU call."""
-    import json
+    """Run the CPU-only preflight on a job that ships a ComfyUI graph, before any GPU call.
+
+    The check is a ``modal_worker.check_job`` call on the worker's own image,
+    bounded by its own decoration: it cannot outlive ``CHECK_DEADLINE_SECONDS``,
+    and at that deadline the host stops the call and its container rather than
+    leave a check running unwatched.
+    """
+    from contextlib import suppress
 
     from astrid.packs.cloud_tools import modal_worker
     from astrid.packs.cloud_tools.transport import _sdk
@@ -372,9 +374,12 @@ def check_graph(transport: ModalTransport, deployment: Any, payload: bytes) -> N
     if shown != DEPLOYMENT["image_id"]:
         raise MachineRunError(f"the CPU check {deployment.app}/{modal_worker.CHECK_FUNCTION} runs image "
                               f"{shown}, not the pinned {DEPLOYMENT['image_id']}")
+    call = check.spawn(payload)
     try:
-        report = json.loads(check.remote(payload))
-    except Exception as exc:  # noqa: BLE001 - a failed or unreachable check never reaches the GPU
+        report = json.loads(call.get(timeout=modal_worker.CHECK_DEADLINE_SECONDS))
+    except Exception as exc:  # noqa: BLE001 - a failed, timed-out or unreachable check never reaches the GPU
+        with suppress(Exception):
+            call.cancel(terminate_containers=True)
         raise MachineRunError(f"the CPU check of the job's graph failed: {exc}") from exc
     problems = report.get("problems") if isinstance(report, dict) and report.get("checked") is True else None
     if not isinstance(problems, list):
@@ -404,7 +409,7 @@ class _Driver:
     def describe(self, call_id):
         return {"id": call_id, "placement": "modal", "machine": "cloud_tools.modal"}
 
-    def submit(self, job, *, cancelled):
+    def submit(self, job, *, cancelled, before_paid_call=None):
         policy = job.policy
         job.require_attempt()
         # Before any approval read or provider call: no machine starts without its lifetime.
@@ -441,10 +446,18 @@ class _Driver:
         # Every input ships by its admitted digest; a graph then gets the CPU check before any GPU call.
         payload = ship_job(job)
         check_graph(transport, deployment, payload)
-        request = CallRequest(job_id=f"{job.task_id}:{job.attempt_id}",
-                              target=f"{deployment.app}/{DEPLOYMENT['function']}@{deployment.environment}",
-                              payload=payload, timeout_seconds=float(DEPLOYMENT["max_run_seconds"]))
-        return transport.submit(request, deployment=deployment).call_id
+        # Everything above this line refused offline. The host's boundary is the one
+        # point where the call becomes paid, so it is crossed once, immediately before
+        # the provider is entered.
+        before_paid_call()
+        try:
+            request = CallRequest(job_id=f"{job.task_id}:{job.attempt_id}",
+                                  target=f"{deployment.app}/{DEPLOYMENT['function']}@{deployment.environment}",
+                                  payload=payload, timeout_seconds=float(DEPLOYMENT["max_run_seconds"]))
+            return transport.submit(request, deployment=deployment).call_id
+        except BaseException:
+            self._release()
+            raise
 
     def recover(self, attempt):
         # Modal addresses calls by call ID only; the pinned SDK has no lookup
@@ -508,15 +521,13 @@ class ModalReaper:
                 if not self._transport.status(machine.id).is_terminal]
 
     def stop(self, machine):
-        from modal._utils.async_utils import (
-            run_coro_blocking,  # the pinned SDK, as ``resolve`` proved
-        )
-        from modal_proto import api_pb2
+        """Cancel the call, terminating its containers, and confirm the provider reported it.
 
-        # A cancel alone leaves the container running until its own timeout.
-        request = api_pb2.FunctionCallCancelRequest(function_call_id=machine.id, terminate_containers=True)
-        run_coro_blocking(self._transport._connect()._stub.FunctionCallCancel(request))
-        return self._transport.status(machine.id).is_terminal
+        A cancel alone leaves the container running until its own timeout, so the
+        stop is only done once the call is terminal; a call that already ended is
+        reported untouched, without a second stop.
+        """
+        return self._transport.cancel(machine.id).is_terminal
 
 
 class _Modal:
@@ -539,8 +550,8 @@ class _Modal:
     def describe(self, call_id):
         return self._driver().describe(call_id)
 
-    def submit(self, job, *, cancelled):
-        return self._driver().submit(job, cancelled=cancelled)
+    def submit(self, job, *, cancelled, before_paid_call=None):
+        return self._driver().submit(job, cancelled=cancelled, before_paid_call=before_paid_call)
 
     def recover(self, attempt):
         return self._driver().recover(attempt)

@@ -1,15 +1,16 @@
 """The deployable Modal worker app of the ``modal`` generation machine.
 
 ``modal deploy astrid/packs/cloud_tools/modal_worker.py`` deploys two functions of the app
-``astrid-cloud-tools``, tagged ``astrid``, from the image recipe pinned in ``worker-manifest.json``:
+``astrid-cloud-tools``, tagged ``astrid``, from the engine image ``recipe.linux-cu130.json`` owns:
 
 * ``run_job``: one L40S call per approved generation job. It takes an ``astrid.cloud_tools.job/v1``
   payload, verifies every shipped file against the admitted digests, rebuilds the approved worker
-  bundle and runs the job the way the pod does. It returns the ``astrid.cloud_tools.result/v1``
-  document the host imports. Nothing here places a paid call.
+  bundle and runs the job on the engine the image sealed at build time. It returns the
+  ``astrid.cloud_tools.result/v1`` document the host imports. Nothing here places a paid call.
 * ``check_job``: the CPU-only preflight the host runs before any GPU call. It starts ComfyUI without
   a GPU, reads its ``/object_info`` and the models Volume listing, and reports a graph that names a
-  node or a model file the deployment does not have.
+  node or a model file the deployment does not have. Its own decoration bounds it: the container is
+  given ``CHECK_DEADLINE_SECONDS`` to answer, and the host stops the call and its container then.
 
 The host side of the pack (``extensions/generation.machine/machine.py``) builds the payload with
 ``ship_job`` and imports the result document. ``PaidCallIssuer`` is host-side too: it writes the
@@ -21,14 +22,15 @@ from __future__ import annotations
 import base64
 import dataclasses
 import hashlib
-import shutil
 import json
 import os
+import re
+import shlex
+import shutil
 import stat
 import subprocess
 import sys
 import tarfile
-import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -39,12 +41,12 @@ import modal
 
 from astrid.core.execution.machine_run import WORKFLOW_FILE_ENTRY, MachineJob
 from astrid.core.foundation.hash import canonical_json_digest, validate_digest
+from astrid.core.foundation.paths import PACKAGE_ROOT
+from astrid.core.generation.engine_preparation import BAKED, BAKED_MANIFEST_ENV, PREPARATION_ENV
+from astrid.core.generation.engine_recipe import load_recipe
+from astrid.core.generation.progress import PROGRESS_PATH_ENV
 from astrid.packs.cloud_tools.transfer import DEFAULT_LIMITS, LimitError, safe_join
-from astrid.packs.cloud_tools.worker import (
-    WorkerManifestError,
-    build_worker_bundle,
-    load_worker_manifest,
-)
+from astrid.packs.cloud_tools.worker import build_worker_bundle, load_worker_manifest
 from astrid.packs.runpod.machine import SELECTION_NAME, build_selection, selection_env
 
 APP_NAME = "astrid-cloud-tools"
@@ -80,6 +82,35 @@ COMFY_ROOT = "/comfy"
 VIBECOMFY_ROOT = "/vibecomfy"
 RUNTIME_ROOT = "/astrid-runtime"
 
+#: The one platform this pack builds and runs: ``recipe.linux-cu130.json`` owns the engine image.
+PLATFORM = "linux-x86_64-cu130"
+#: The engine that recipe selects.
+ENGINE = "comfyui"
+#: The pack directory the admitted worker files are read from.
+PACK_ROOT = Path(build_worker_bundle.__code__.co_filename).resolve().parent
+#: Where the image seals the engine facts every later attempt reads back.
+BAKED_MANIFEST_PATH = "/astrid-baked/baked-engine.json"
+#: The engine's loopback port, as the recipe starts it and the seal records it.
+ENGINE_PORT = 8188
+#: The attempt's progress document, inside its own job directory.
+PROGRESS_NAME = "progress.json"
+#: The staged worker bundle: its admitted source copy, then the bundle the job runs.
+BUNDLE_SRC_NAME = "bundle-src"
+BUNDLE_NAME = "bundle"
+#: The image's own mount of the Agent: its build-time Python steps import it from here.
+AGENT_MOUNT = "/root"
+#: The host tools the engine build needs and Debian slim does not carry.
+APT_PACKAGES = ("git", "ffmpeg")
+#: The ComfyUI packages the engine's nodes import, pinned by the recipe's own packaged lock.
+COMFY_PACKAGES = ("comfy-kitchen", "comfy-aimdo")
+#: The recipe's loopback and model flags: the sealed command records the engine's own flags only.
+START_TRANSPORT_FLAGS = ("--listen", "--host", "--port", "--models-directory")
+#: The CPU check's own budget: its startup plus its call, then the host's stop deadline.
+CHECK_STARTUP_TIMEOUT_S = STARTUP_TIMEOUT_S
+CHECK_BOUND_SECONDS = CHECK_STARTUP_TIMEOUT_S + CHECK_TIMEOUT_S
+CHECK_DEADLINE_SECONDS = CHECK_BOUND_SECONDS + 60
+_PIN = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s\\]+)", re.MULTILINE)
+
 
 class WorkerRefusal(ValueError):
     """The payload, the image or the job's result is not what the host admitted."""
@@ -92,34 +123,75 @@ class GraphRefusal(WorkerRefusal):
 # -- image and app -----------------------------------------------------------------------------
 
 
-def image_recipe(manifest=None) -> dict[str, Any]:
-    """Return the pinned image recipe, refusing one that cannot build."""
+def _torch_recipe(environment: Any) -> dict[str, Any]:
+    """The engine environment's torch pins, exactly as the recipe's own final wheels name them."""
+    wheels = {wheel.name: wheel for wheel in environment.final_wheels}
+    missing = [name for name in ("torch", "torchvision", "torchaudio") if name not in wheels]
+    if missing:
+        raise WorkerRefusal(f"the {PLATFORM} recipe does not pin " + ", ".join(missing))
+    cuda = PLATFORM.rsplit("-", 1)[-1]
+    index_url = wheels["torch"].url.rpartition("/")[0]
+    if not index_url.endswith(f"/{cuda}"):
+        raise WorkerRefusal(f"the {PLATFORM} recipe's torch wheel is not served from its own {cuda} index")
+    return {"version": wheels["torch"].version, "index_url": index_url,
+            "packages": [f"{name}=={wheels[name].version}" for name in ("torchvision", "torchaudio")]}
 
-    def required(mapping: Mapping[str, Any], key: str, kind: type) -> Any:
-        value = mapping.get(key)
-        if isinstance(value, bool) or not isinstance(value, kind) or not value:
-            raise WorkerManifestError(f"worker manifest image.{key} must be a non-empty {kind.__name__}")
-        return value
 
-    def strings(items: Any) -> list[str]:
-        if not isinstance(items, list):
-            raise WorkerManifestError("worker manifest image lists must be arrays")
-        return [required({"item": item}, "item", str) for item in items]
+def _comfy_packages(lock: str) -> list[str]:
+    """The ComfyUI packages the engine's nodes import, at the versions its packaged lock pins."""
+    pins = dict(_PIN.findall(lock))
+    missing = [name for name in COMFY_PACKAGES if name not in pins]
+    if missing:
+        raise WorkerRefusal("the recipe's packaged lock does not pin " + ", ".join(missing))
+    return [f"{name}=={pins[name]}" for name in COMFY_PACKAGES]
 
-    recipe = getattr(manifest or load_worker_manifest(), "image", None)
-    if not isinstance(recipe, Mapping):
-        raise WorkerManifestError("worker manifest image recipe is missing")
-    torch = required(recipe, "torch", dict)
-    comfy = required(recipe, "comfyui", dict)
+
+def _start_flags(start: Any) -> list[str]:
+    """The engine's own flags, without the loopback transport and model mount the seal records."""
+    argv, kept, index = list(start.argv), [], 0
+    if argv and argv[0].startswith("{"):
+        argv = argv[1:]
+    while index < len(argv):
+        if argv[index] in START_TRANSPORT_FLAGS:
+            index += 2
+            continue
+        kept.append(argv[index])
+        index += 1
+    if not kept or kept[0] != "main.py":
+        raise WorkerRefusal(f"the {PLATFORM} recipe does not start ComfyUI's main.py")
+    return kept[1:]
+
+
+def image_recipe() -> dict[str, Any]:
+    """The pinned engine recipe, projected to what the deployable image installs.
+
+    ``recipe.linux-cu130.json`` owns the engine image: the same ComfyUI commit, custom
+    nodes, wheels and start command the pods build. Everything the run path needs beyond
+    the recipe's own projection — the ``comfy-kitchen`` and ``comfy-aimdo`` pins the
+    engine's nodes import — is read from the recipe's packaged lock, so the image cannot
+    drift from the engine the recipe names.
+    """
+    recipe = load_recipe(ENGINE, PLATFORM)
+    environment = next((item for item in recipe.environments
+                        if item.name == recipe.primary_environment), None)
+    if environment is None or environment.requirements.packaged_lock is None:
+        raise WorkerRefusal(f"the {PLATFORM} recipe declares no packaged engine environment")
+    engine = next((source for source in recipe.sources if source.name == ENGINE), None)
+    if engine is None:
+        raise WorkerRefusal(f"the {PLATFORM} recipe pins no {ENGINE} source")
+    nodes = [source for source in recipe.sources
+             if PurePosixPath(source.relative_path).parent.name == "custom_nodes"]
+    lock = (PACKAGE_ROOT / environment.requirements.packaged_lock.path).read_text(encoding="utf-8")
     return {
-        "base_python": required(recipe, "base_python", str),
-        "apt": strings(recipe.get("apt", [])),
-        "torch": {"version": required(torch, "version", str), "index_url": required(torch, "index_url", str),
-                  "packages": strings(torch.get("packages", []))},
-        "comfyui": {"repository": required(comfy, "repository", str), "revision": required(comfy, "revision", str)},
-        "custom_nodes": [{"name": required(node, "name", str), "repository": required(node, "repository", str),
-                          "revision": required(node, "revision", str)}
-                         for node in [required({"node": node}, "node", dict) for node in required(recipe, "custom_nodes", list)]],
+        "base_python": ".".join(environment.python_version.split(".")[:2]),
+        "apt": list(APT_PACKAGES),
+        "torch": _torch_recipe(environment),
+        "comfy_packages": _comfy_packages(lock),
+        "comfyui": {"repository": engine.pin.repository, "revision": engine.pin.revision},
+        "custom_nodes": [{"name": PurePosixPath(source.relative_path).name,
+                          "repository": source.pin.repository, "revision": source.pin.revision}
+                         for source in nodes],
+        "start_flags": _start_flags(recipe.start),
     }
 
 
@@ -151,26 +223,61 @@ def astrid_commands() -> list[str]:
     ]
 
 
-def worker_image(manifest=None) -> "modal.Image":
-    """The image both functions run from: the pinned engine, plus the Agent that runs the job."""
+def baked_manifest_command(recipe: Mapping[str, Any]) -> str:
+    """The one build step that seals the image's engine facts for every later attempt.
+
+    It runs after the engine, its packages and the Agent are installed, so the seal records
+    what the image really holds: the interpreter that starts ComfyUI, the engine's own flags
+    and the mount its models come from. A run reads that seal back and never re-derives it.
+    """
+    script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from astrid.core.generation.baked_preparation import write_baked_manifest\n"
+        f"write_baked_manifest(Path({BAKED_MANIFEST_PATH!r}), comfy_root=Path({COMFY_ROOT!r}),\n"
+        f"                     models_root=Path({MODELS_MOUNT!r}), platform={PLATFORM!r}, port={ENGINE_PORT},\n"
+        f"                     argv=[sys.executable, 'main.py', *{list(recipe['start_flags'])!r}])\n"
+    )
+    return (f"mkdir -p {MODELS_MOUNT} {PurePosixPath(BAKED_MANIFEST_PATH).parent} && "
+            f"python -c {shlex.quote(script)}")
+
+
+def worker_image(recipe: Mapping[str, Any] | None = None) -> "modal.Image":
+    """The image both functions run from: the pinned engine, plus the Agent that runs the job.
+
+    The Agent's sources, its ``pyproject.toml`` and its ``runtime.lock.json`` are added with
+    ``copy=True`` so the build can keep going after them: the engine is sealed last, once the
+    image holds everything a run imports.
+    """
     from importlib.metadata import requires
 
-    recipe = image_recipe(manifest)
+    from astrid.core.foundation.paths import REPO_ROOT
+
+    recipe = image_recipe() if recipe is None else recipe
     torch = recipe["torch"]
+    checkout = Path(REPO_ROOT)
+    dependencies = [requirement for requirement in requires("astrid") or [] if "extra ==" not in requirement]
     image = (
         modal.Image.debian_slim(python_version=recipe["base_python"])
-        .env({"VIBECOMFY_HEADLESS": "1", "PYTHONPATH": VIBECOMFY_ROOT,
+        .env({"VIBECOMFY_HEADLESS": "1", "PYTHONPATH": f"{AGENT_MOUNT}:{VIBECOMFY_ROOT}",
               "ASTRID_VIBECOMFY_CHECKOUT": VIBECOMFY_ROOT})
         .apt_install(*recipe["apt"])
         .pip_install(f"torch=={torch['version']}", *torch["packages"], index_url=torch["index_url"])
+        .pip_install(*recipe["comfy_packages"])
         .run_commands(*engine_commands(recipe), *astrid_commands())
+        .pip_install(*dependencies)
     )
-    dependencies = [requirement for requirement in requires("astrid") or [] if "extra ==" not in requirement]
-    return image.pip_install(*dependencies).add_local_python_source("astrid")
+    return (
+        image.add_local_python_source("astrid", ignore=[], copy=True)
+        .add_local_file(str(checkout / "pyproject.toml"), f"{AGENT_MOUNT}/pyproject.toml", copy=True)
+        .add_local_file(str(checkout / "runtime.lock.json"), f"{AGENT_MOUNT}/runtime.lock.json", copy=True)
+        .run_commands(baked_manifest_command(recipe))
+    )
 
 
 app = modal.App(APP_NAME, tags=APP_TAG)
-image = worker_image()
+#: One shared image: both functions run the same sealed engine, and ``modal deploy`` builds it once.
+image = worker_image() if modal.is_local() else None
 weights = modal.Volume.from_name(VOLUME)
 
 
@@ -300,19 +407,41 @@ def stage_job(payload: bytes, root: Path | None = None) -> dict[str, Any]:
     return {"job": job, "worker_sha256": digest, "job_file": job_file, "out": home / "out"}
 
 
+def stage_worker_bundle(source: Path, destination: Path, manifest: Any = None) -> Any:
+    """Copy the admitted worker files into ``source`` and rebuild the bundle at ``destination``.
+
+    The image ships the pack directory, not a bundle: the worker stages exactly the files
+    ``worker-manifest.json`` declares and re-admits them by digest, so a run never executes
+    a file the manifest does not cover.
+    """
+    manifest = manifest if manifest is not None else load_worker_manifest()
+    source = Path(source)
+    for entry in manifest.files.entries:
+        target = safe_join(source, entry.path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(PACK_ROOT / entry.path, target)
+    return build_worker_bundle(source, destination, manifest)
+
+
 def unpack_selection(staged: Mapping[str, Any], root: Path) -> dict[str, str]:
-    """Unpack the shipped pack selection and return the environment that points the run at it."""
+    """Unpack the shipped pack selection and return the environment that points the run at it.
+
+    The run resolves its entry from the selection alone: the mount it unpacks into carries the
+    empty ``packs``, ``entries`` and ``no-user-packs`` roots the pod-side layout describes, so
+    nothing installed in this image or in a user's home is ever reached.
+    """
     archive = root / SELECTION_NAME
     if not archive.is_file():
         return {}
     selection = root / "selection"
-    selection.mkdir(parents=True, exist_ok=True)
+    for name in ("packs", "entries", "no-user-packs"):
+        (selection / name).mkdir(parents=True, exist_ok=True)
     with tarfile.open(archive) as handle:
         handle.extractall(selection, filter="data")
     environment = {}
-    for item in selection_env(str(root)).split(" "):
+    for item in shlex.split(selection_env(str(root))):
         name, _, value = item.partition("=")
-        environment[name] = value[1:-1] if value.startswith("'") and value.endswith("'") else value
+        environment[name] = value
     return environment
 
 
@@ -343,21 +472,27 @@ def result_document(out: Path, *, process_id: int, returncode: int) -> dict[str,
 
 def run_job(payload: bytes) -> bytes:
     """One approved generation job as a single call."""
-    home = Path(tempfile.mkdtemp(prefix="astrid-job-"))
+    home = Path(JOB_ROOT)
+    shutil.rmtree(home, ignore_errors=True)
+    home.mkdir(parents=True)
     staged = stage_job(payload, home)
-    build_worker_bundle(Path(__file__).resolve().parent, home / "bundle")
+    stage_worker_bundle(home / BUNDLE_SRC_NAME, home / BUNDLE_NAME)
     process = subprocess.Popen(
         generation_argv(staged["job"], root=home), cwd=home, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True,
-        env={**os.environ, **unpack_selection(home), MachineJob.WORKER_DIGEST_ENV: staged["worker_sha256"]},
+        env={**os.environ, **unpack_selection(staged, home),
+             PREPARATION_ENV: BAKED, BAKED_MANIFEST_ENV: BAKED_MANIFEST_PATH,
+             PROGRESS_PATH_ENV: str(home / PROGRESS_NAME),
+             MachineJob.WORKER_DIGEST_ENV: staged["worker_sha256"]},
     )
     try:
-        _, stderr = process.communicate(timeout=TIMEOUT_S - JOB_GRACE_S)
+        stdout, stderr = process.communicate(timeout=TIMEOUT_S - JOB_GRACE_S)
     except subprocess.TimeoutExpired:
         process.kill()
         raise WorkerRefusal(f"generation outlived its {TIMEOUT_S - JOB_GRACE_S}s") from None
     if process.returncode != 0:
-        raise WorkerRefusal(f"generation exited {process.returncode}: {stderr[-2000:]}")
+        raise WorkerRefusal(f"generation exited {process.returncode}:\n"
+                            f"stdout: {stdout[-2000:]}\nstderr: {stderr[-2000:]}")
     document = result_document(staged["out"], process_id=process.pid, returncode=0)
     return json.dumps(document).encode("utf-8")
 
@@ -481,9 +616,10 @@ def check_job(payload: bytes) -> bytes:
     return json.dumps(check_report(payload)).encode("utf-8")
 
 
+#: The check carries its own startup budget, so its whole call is bounded by ``CHECK_BOUND_SECONDS``.
 app.function(image=image, volumes={MODELS_MOUNT: weights}, cpu=2.0, memory=8192, timeout=CHECK_TIMEOUT_S,
-             retries=RETRIES, min_containers=MIN_CONTAINERS, max_containers=MAX_CONTAINERS,
-             scaledown_window=SCALEDOWN_WINDOW_S)(check_job)
+             startup_timeout=CHECK_STARTUP_TIMEOUT_S, retries=RETRIES, min_containers=MIN_CONTAINERS,
+             max_containers=MAX_CONTAINERS, scaledown_window=SCALEDOWN_WINDOW_S)(check_job)
 
 app.function(image=image, volumes={MODELS_MOUNT: weights}, gpu=GPU, cpu=CPU, memory=MEMORY_MIB,
              timeout=TIMEOUT_S, startup_timeout=STARTUP_TIMEOUT_S, retries=RETRIES,
