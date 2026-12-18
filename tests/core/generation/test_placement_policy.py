@@ -7,6 +7,7 @@ An omitted bound stays omitted through resolution; a malformed one is refused be
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -130,3 +131,77 @@ def test_the_request_carries_the_bound_into_the_placement_policy(tmp_path):
 def test_an_unpaid_machine_refuses_a_paid_approval(burst_pack):  # noqa: F811
     with pytest.raises(GenerationInputError, match="does not accept a paid call approval"):
         _admit_generation_placement({"kind": "burst", "approval_ref": REFERENCE}, dry_run=True)
+
+
+def test_requirements_preview_admits_every_registered_machine_kind(burst_pack):  # noqa: F811
+    """A read-only preview admits RunPod, Modal and any other registered machine kind.
+
+    The preview is not a RunPod-only reader: ``_placement`` resolves the selected
+    kind through the one SDK admission, so a registered ``generation.machine``
+    contribution (here ``burst``) is admitted, while an unknown kind is refused.
+    """
+    from astrid.core.generation import requirements
+
+    assert requirements._placement("burst").kind == "burst"
+    assert requirements.selected_target("burst")["placement_class"] in ("burst", "local")
+    with pytest.raises(AstridError, match="unknown placement kind"):
+        requirements._placement("bogus")
+
+
+def _workflow_cli(monkeypatch, calls):
+    """Capture every placement the workflow command hands to the facade."""
+    from astrid.core.generation import cli
+
+    monkeypatch.setattr(cli, "_generate_facade", lambda: SimpleNamespace(
+        workflow=lambda **kwargs: calls.append(kwargs) or {"ok": True}))
+
+
+def test_workflow_threads_the_approval_and_bound_into_the_placement(monkeypatch):
+    from astrid.core.generation import cli
+
+    calls = []
+    _workflow_cli(monkeypatch, calls)
+    monkeypatch.setattr(cli, "_open_client", lambda: nullcontext("runtime-client"))
+    argv = ["workflow", "workflow.json", "--placement", "burst",
+            "--approval-ref", REFERENCE, "--max-lifetime", "45", "--no-wait"]
+    assert cli.main(argv) == 0
+    assert calls[0]["placement"] == {
+        "kind": "burst", "approval_ref": REFERENCE, "policy": {"max_lifetime_s": 45.0}}
+
+
+def test_workflow_without_an_approval_runs_the_plain_placement(monkeypatch):
+    from astrid.core.generation import cli, placement
+
+    monkeypatch.setattr(placement, "_runpod_leases", lambda kind: [
+        {"machine": "machine-1", "id": "machine-1", "state": "idle", "live": True,
+         "release_at": 4102444800.0}])
+    calls = []
+    _workflow_cli(monkeypatch, calls)
+    monkeypatch.setattr(cli, "_open_client", lambda: nullcontext("runtime-client"))
+    assert cli.main(["workflow", "workflow.json", "--placement", "runpod", "--no-wait"]) == 0
+    # The runpod preflight dry run and the run both carry the same request mapping.
+    assert calls[0]["placement"] == {"kind": "runpod"}
+    assert calls[-1]["placement"] == {"kind": "runpod"}
+
+
+def test_workflow_auto_keeps_the_target_route(monkeypatch):
+    from astrid.core.generation import cli
+
+    calls = []
+    _workflow_cli(monkeypatch, calls)
+    monkeypatch.setattr(cli, "_open_client", lambda: nullcontext("runtime-client"))
+    assert cli.main(["workflow", "workflow.json", "--no-wait"]) == 0
+    # ``auto`` is never collapsed to ``None``: the facade still resolves the saved default.
+    assert calls[0]["placement"] == "auto"
+
+
+@pytest.mark.parametrize("flag,value", [("--approval-ref", "short"), ("--max-lifetime", "-1")])
+def test_workflow_unusable_paid_options_are_usage_errors(monkeypatch, flag, value):
+    from astrid.core.generation import cli
+
+    monkeypatch.setattr(cli, "_generate_facade",
+                        lambda: pytest.fail("an unusable paid option reached the facade"))
+    monkeypatch.setattr(cli, "_open_client", lambda: pytest.fail("an unusable paid option opened Runtime"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["workflow", "workflow.json", "--placement", "burst", flag, value])
+    assert exc.value.code == 2

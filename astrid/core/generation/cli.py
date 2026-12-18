@@ -361,6 +361,11 @@ def _parser(
                          help='With --as-entry: save the entry and queue nothing on any target.')
     command.add_argument('--inputs-json', action=_Once, metavar='FILE')
     command.add_argument("--placement", action=_Once, default="auto")
+    command.add_argument("--approval-ref", action=_Once, metavar="DIGEST",
+                         help="Host-issued approval digest for one paid per-call machine call; "
+                              "requires an explicit --placement machine kind.")
+    command.add_argument("--max-lifetime", action=_Once, type=float, metavar="SECONDS",
+                         help="Bound one paid call's lifetime in seconds. Default: the machine's own bound.")
     command.add_argument("--mode", action=_Once, help="Workflow mode, when it cannot be inferred.")
     command.add_argument("--project")
     command.add_argument("--out")
@@ -656,9 +661,22 @@ def _workflow_comfy_url(parsed: argparse.Namespace) -> dict[str, str]:
     return {'comfy_url': url} if url else {}
 
 
-def _workflow_command(parsed: argparse.Namespace, *, output=None) -> int:
+def _workflow_command(parsed: argparse.Namespace, *, output=None, parser=None) -> int:
     """Route authored workflows through the same target admission as entries."""
     output = sys.stdout if output is None else output
+    try:
+        # The paid approval and its bound are settled here, before any Runtime
+        # connection or source retention, so a mistyped approval or bound is a
+        # usage error instead of a refused paid call.
+        placement = cli_shared.placement_request(parsed.placement, parsed.approval_ref, parsed.max_lifetime)
+    except (TypeError, ValueError) as exc:
+        if parser is None:
+            raise
+        parser.error(str(exc))
+    if placement is None:
+        # ``auto`` keeps the target route; the facade resolves the saved default.
+        placement = "auto"
+    placement_kind = placement.get("kind") if isinstance(placement, dict) else placement
     from astrid.core.generation import entries
 
     try:
@@ -718,14 +736,14 @@ def _workflow_command(parsed: argparse.Namespace, *, output=None) -> int:
         saved_code_approvals = authorize_nodes(source_nodes, placement_class=resolved.kind,
             consent=parsed.consent, entry=previous, retry_argv=retry)
     from astrid.core.generation.placement import is_runpod_placement
-    if is_runpod_placement(parsed.placement) and not parsed.dry_run and not parsed.no_run:
+    if is_runpod_placement(placement_kind) and not parsed.dry_run and not parsed.no_run:
         # Same order as entries: the local dry run (with its preflight) before a claimed machine
         # is required, and before --as-entry writes anything.
-        _generate_facade().workflow(workflow=path, placement=parsed.placement, mode=parsed.mode,
+        _generate_facade().workflow(workflow=path, placement=placement, mode=parsed.mode,
             inputs=values, dry_run=True, client=None, project=parsed.project, out=parsed.out,
             **_controls(parsed))
         from astrid.sdk.generation import _require_claimed_machine
-        _require_claimed_machine(parsed.placement)
+        _require_claimed_machine(placement_kind)
     if parsed.as_entry:
         entries.resolve_workflow_inputs(path, values, mode=parsed.mode,
                                         required=not parsed.no_run, **_workflow_comfy_url(parsed))
@@ -757,7 +775,7 @@ def _workflow_command(parsed: argparse.Namespace, *, output=None) -> int:
     def generate(client=None):
         facade = _generate_facade()
         if not parsed.as_entry:
-            return facade.workflow(workflow=path, placement=parsed.placement, mode=parsed.mode,
+            return facade.workflow(workflow=path, placement=placement, mode=parsed.mode,
                 inputs=values, dry_run=parsed.dry_run, client=client,
                 project=parsed.project, out=parsed.out, **_controls(parsed))
         from astrid.sdk.generation import _explicit_workflow_needs, _load_model_registry
@@ -766,7 +784,7 @@ def _workflow_command(parsed: argparse.Namespace, *, output=None) -> int:
         if mode not in entry['modes']:
             selected = dict(entry, modes=[mode], needs=_explicit_workflow_needs(entry['needs']))
         return facade._generate_on_target(registry=_load_model_registry(), model=None,
-            mode=mode, modality=selected['kind'], placement=parsed.placement, execution=None,
+            mode=mode, modality=selected['kind'], placement=placement, execution=None,
             inputs=values, dry_run=False, workflow_entry=selected,
             client=client, project=parsed.project, out=parsed.out, **_controls(parsed))
     if parsed.dry_run:
@@ -969,9 +987,7 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
               else _intent_groups(description) if parsed.intent else _entry_help(description))
         return 0
     if parsed.modality == "workflow":
-        if output is sys.stdout:
-            return _workflow_command(parsed)
-        return _workflow_command(parsed, output=output)
+        return _workflow_command(parsed, output=output, parser=parser)
     if parsed.model and parsed.entry and parsed.model != parsed.entry:
         parser.error("--model and --entry select different generation entries")
     if parsed.modality == 'audio' and parsed.mode == 'workflow' and not parsed.entry:
