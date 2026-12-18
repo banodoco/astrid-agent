@@ -21,8 +21,14 @@ from astrid.packs.generation.extensions.points.machine_protocol import (
     MAX_LIFETIME_S,
     declared_lifetime,
 )
-from astrid.sdk.generation import GenerationInputError, _admit_generation_placement, _machine_policy
-from tests.core.generation.test_runpod_engine_selection import burst_pack  # noqa: F401
+from astrid.sdk.generation import (
+    GenerationFacade,
+    GenerationInputError,
+    _admit_generation_placement,
+    _machine_policy,
+)
+from tests.core.generation.test_placement_refused import OfflineApprover
+from tests.core.generation.test_runpod_engine_selection import NoPodClient, burst_pack  # noqa: F401
 
 REFERENCE = "a" * 64
 MACHINE_REF = "cloud_tools.burst@1.0.0#d95b465c899c"
@@ -295,3 +301,131 @@ def test_an_unresolved_gap_names_its_node_class_and_model_file():
             "(h3_vae.safetensors -> /models/vae/h3_vae.safetensors)") in messages
     for issue, gap in zip(issues, value["gaps"]):
         assert issue["details"] == {"gap": gap, "state": gap["state"]}
+
+
+def _paid_quote(burst_pack, **options):  # noqa: F811
+    """The one standalone paid quote: a dry run with no approval and a real request digest."""
+    manifest = burst_pack / "extensions/generation.machine/burst.yaml"
+    manifest.write_text(manifest.read_text().replace("paid: false", "paid: true"))
+    client = NoPodClient()
+    readiness = GenerationFacade().image(placement="burst", entry="z-image", prompt="a boat",
+                                         project="project", client=client, wait=False,
+                                         dry_run=True, **options)
+    assert not client.calls
+    return readiness
+
+
+def test_a_paid_quote_exposes_the_inputs_its_digest_covers(burst_pack):  # noqa: F811
+    """The quote and the submission must agree on every input, not just the caller's own."""
+    target = _paid_quote(burst_pack)["target"]
+    bound = target["bound_inputs"]
+    assert bound["prompt"] == "a boat"
+    assert type(bound["seed"]) is int
+    assert target["request_sha256"] and target["provider_binding"]
+
+
+def test_a_rolled_seed_quote_hands_back_the_pin_that_reproduces_it(burst_pack):  # noqa: F811
+    """A fresh seed is rolled per quote, so the quote itself must name the pin."""
+    readiness = _paid_quote(burst_pack)
+    seed = readiness["target"]["bound_inputs"]["seed"]
+    fix = readiness["fixes"][0]
+    assert fix["scope"] == "read_only"
+    assert fix["details"]["seed"] == seed
+    assert fix["details"]["then_argv"][-3:] == ["--dry-run", "--input", f"seed={seed}"]
+    assert f"--input seed={seed}" in fix["details"]["action"]
+
+
+def test_a_supplied_seed_needs_no_replay_pin(burst_pack):  # noqa: F811
+    """An explicit seed is already reproducible; the quote adds no next step."""
+    readiness = _paid_quote(burst_pack, seed=41)
+    assert readiness["target"]["bound_inputs"]["seed"] == 41
+    assert readiness["fixes"] == []
+
+
+def test_a_host_paid_refusal_names_the_dimension_that_disagreed(tmp_path, monkeypatch):
+    """The host says which approved field differs; 'account, project, provider' is not actionable."""
+    from astrid.core.execution import generic_host, machine_host
+    from astrid.core.execution.host_errors import HostError
+    from astrid.core.execution.machine_run import MachineAttempt
+
+    reference = OfflineApprover(tmp_path, monkeypatch).issue()
+    monkeypatch.setattr(placements, "paid_request_sha256", lambda **kwargs: "f" * 64)
+    monkeypatch.setattr(generic_host, "_admitted_task_spec", lambda task_data: {})
+
+    def refusal(**changes):
+        identity = {"account_id": "account", "project_id": "project", "provider_binding": "a" * 64}
+        identity.update(changes)
+        attempt = MachineAttempt(task_id="task", attempt_id="attempt", approval_sha256="c" * 64,
+                                 fence=1, **identity)
+        job = SimpleNamespace(policy={"approval_ref": reference},
+                              inputs={"python": "sha256:" + "d" * 64}, files=("python",),
+                              input_identity={"python": "sha256:" + "d" * 64},
+                              require_attempt=lambda: attempt)
+        with pytest.raises(HostError) as excinfo:
+            machine_host._check_paid_job(job, {}, {"model": "z-image", "mode": "t2i"})
+        return str(excinfo.value)
+
+    assert refusal(account_id="other") == "paid execution differs from the approved provider account"
+    assert refusal(project_id="other") == "paid execution differs from the approved project"
+    assert refusal(provider_binding="e" * 64) == (
+        "paid execution differs from the approved machine/pack binding")
+    assert refusal() == (
+        "paid execution differs from the approved build or inputs "
+        "(hint: ensure all inputs including --input seed=<N> and input file contents "
+        "match the quoted dry-run)")
+
+
+def test_a_paid_key_refusal_names_the_project_or_the_inputs(tmp_path, monkeypatch):
+    """The SDK splits the same refusal before the private approval is ever read for submission."""
+    from astrid.sdk import invocation
+    from astrid.sdk.exceptions import CapabilityValidationError
+
+    reference = OfflineApprover(tmp_path, monkeypatch).issue()
+    monkeypatch.setattr(invocation, "_paid_machine_request", lambda *args, **kwargs: "f" * 64)
+    policy = {"approval_ref": reference}
+    with pytest.raises(CapabilityValidationError, match="differs from the approved project"):
+        invocation._paid_machine_key(policy, project="other", inputs={}, metadata={},
+                                     authority=None, idempotency_key=None)
+    with pytest.raises(CapabilityValidationError, match="differs from the approved build or inputs"):
+        invocation._paid_machine_key(policy, project="project", inputs={}, metadata={},
+                                     authority=None, idempotency_key=None)
+
+
+def _deferred_target(tmp_path, monkeypatch, entry, placement):
+    from astrid.core.generation import entries
+    from astrid.core.generation.preflight import GenerationReadinessError
+
+    workflow = SimpleNamespace(inputs={}, nodes={}, edges=(), metadata={}, outputs=())
+    monkeypatch.setattr(entries, "_deferred_missing_node_classes",
+                        lambda workflow, **kwargs: ["AriaSampler"])
+    with pytest.raises(GenerationReadinessError) as excinfo:
+        entries.target_schema(entry, workflow, None, engine="comfyui",
+                              pending_target={"engine": "comfyui", "placement": placement,
+                                              "state": "pending_host_readiness"})
+    return excinfo.value.readiness["fixes"]
+
+
+def test_a_deferred_machine_failure_prepends_a_read_only_preview(tmp_path, monkeypatch):
+    """The requirements preview names the whole set; the shipped lookup only names one class."""
+    source = tmp_path / "workflow.json"
+    source.write_text("{}")
+    entry = {"id": "workflow", "engine": "comfyui", "kind": "video", "modes": ["workflow"],
+             "bundle": str(source), "consent_source_path": str(source),
+             "binds": {}, "defaults": {}, "needs": [], "inputs": []}
+    fixes = _deferred_target(tmp_path, monkeypatch, entry, "modal")
+    assert fixes[0]["argv"] == ["astrid", "generate", "requirements", str(source),
+                                "--placement", "modal", "--json"]
+    assert fixes[0]["scope"] == "read_only"
+    assert fixes[1]["argv"] == ["vibecomfy", "nodes", "lookup", "--", "AriaSampler"]
+
+
+def test_a_local_or_source_less_target_keeps_only_the_shipped_lookup(tmp_path, monkeypatch):
+    """No machine kind, or no JSON source to recheck, means no extra command."""
+    entry = {"id": "workflow", "engine": "comfyui", "kind": "video", "modes": ["workflow"],
+             "bundle": str(tmp_path / "bundle"), "binds": {}, "defaults": {}, "needs": [], "inputs": []}
+    assert [fix["argv"][:3] for fix in _deferred_target(tmp_path, monkeypatch, entry, "local")] == [
+        ["vibecomfy", "nodes", "lookup"]]
+    entry["consent_source_path"] = str(tmp_path / "workflow.json")
+    (tmp_path / "workflow.json").write_text("{}")
+    assert [fix["argv"][:3] for fix in _deferred_target(tmp_path, monkeypatch, entry, "local")] == [
+        ["vibecomfy", "nodes", "lookup"]]

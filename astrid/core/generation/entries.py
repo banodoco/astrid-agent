@@ -1304,6 +1304,25 @@ def _shipped_node_provider_available(*, pending_target: Mapping[str, Any] | None
                             comfy / 'custom_nodes' / 'vibecomfy'))
 
 
+def _json_workflow_source(entry: Mapping[str, Any]) -> str | None:
+    """The entry's own ``.json`` workflow source, when it declares one.
+
+    Only a person's source file is useful here: the recheck command has to name
+    a path they can run it against.
+    """
+    for key in ('consent_source_path', 'bundle'):
+        value = entry.get(key)
+        if isinstance(value, str) and value.lower().endswith('.json'):
+            return value
+    return None
+
+
+def _deferred_machine_kind(target: Mapping[str, Any] | None) -> str | None:
+    """The machine kind a deferred target names; None for a local or attached target."""
+    placement = (target or {}).get('placement')
+    return placement if placement not in (None, 'local', 'attached') else None
+
+
 def _deferred_missing_node_classes(workflow: Any, *, pending_target: Mapping[str, Any] | None = None,
                                    align: str = 'check', engine_missing: bool = False) -> list[str]:
     """Active classes that lack an installable provider on a deferred target.
@@ -1433,9 +1452,20 @@ def target_schema(entry: dict[str, Any], workflow: Any, client: Any, *, engine: 
         if client is None:
             target = pending_target or {'engine': engine or 'comfyui', 'placement': 'local',
                                         'state': 'pending_host_readiness'}
-            fixes = [{'argv': ['vibecomfy', 'nodes', 'lookup', '--', name], 'scope': 'read_only',
-                      'details': {'action': 'Identify the providing pack before declaring its pinned source.'}}
-                     for name in missing_classes]
+            fixes = []
+            source = _json_workflow_source(entry)
+            machine = _deferred_machine_kind(target)
+            if missing_classes and source is not None and machine is not None:
+                # Read-only, and the only place that names this placement's whole
+                # requirement set; it installs nothing and approves nothing.
+                fixes.append({'argv': ['astrid', 'generate', 'requirements', source,
+                                       '--placement', machine, '--json'],
+                              'scope': 'read_only',
+                              'details': {'action': ('Preview this workflow\'s requirements for the '
+                                                     'selected machine before declaring a pinned source.')}})
+            fixes += [{'argv': ['vibecomfy', 'nodes', 'lookup', '--', name], 'scope': 'read_only',
+                       'details': {'action': 'Identify the providing pack before declaring its pinned source.'}}
+                      for name in missing_classes]
         else:
             from .asset_gaps import align_argv
             target = getattr(client, 'generation_target', None)
