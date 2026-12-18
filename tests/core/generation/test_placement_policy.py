@@ -205,3 +205,93 @@ def test_workflow_unusable_paid_options_are_usage_errors(monkeypatch, flag, valu
     with pytest.raises(SystemExit) as exc:
         cli.main(["workflow", "workflow.json", "--placement", "burst", flag, value])
     assert exc.value.code == 2
+
+
+@pytest.fixture
+def modal_pack(tmp_path, monkeypatch):
+    """A registered non-RunPod ``generation.machine`` kind named ``modal``.
+
+    Modal is an installed pack, not a built-in, so the preview can only admit
+    it through the one SDK admission path -- exactly like RunPod.
+    """
+    root = tmp_path / "modal_tools"
+    folder = root / "extensions/generation.machine"
+    folder.mkdir(parents=True)
+    (root / "pack.yaml").write_text(
+        "schema_version: 3\nid: modal_tools\nname: Modal tools\nversion: 1.0.0\n"
+        "pack_api: '2.0'\ndocumentation: {kind: none, reason: Test fixture.}\n"
+        "resources:\n  - {kind: extension, path: extensions/generation.machine/modal.yaml}\n"
+        "  - {kind: implementation, path: extensions/generation.machine/machine.py}\n")
+    (folder / "modal.yaml").write_text(
+        "api: 2\nsummary: Run one Modal call\nexample: test\neffects: edit\n"
+        "entry: machine.py:MACHINE\nlifecycle: per_call\npaid: false\n")
+    (folder / "machine.py").write_text("""
+class Provider:
+    def validate_policy(self, policy):
+        assert policy['kind'] == 'modal'
+    def binding(self, *, pack_roots, holds, credentials, environ): raise AssertionError
+    def for_host(self, adapter): raise AssertionError
+    def submit(self, job, *, cancelled, before_paid_call=None): raise AssertionError
+    def recover(self, attempt): raise AssertionError
+    def describe(self, call_id): raise AssertionError
+    def poll(self, call_id): raise AssertionError
+    def cancel(self, call_id): raise AssertionError
+    def fetch(self, call_id, destination): raise AssertionError
+MACHINE = Provider()
+""")
+    monkeypatch.setenv("ASTRID_PACKS_PATH", str(tmp_path))
+    return root
+
+
+def test_the_preview_names_a_registered_remote_machine_kind(modal_pack):
+    """A Modal placement is remote, never the local managed engine."""
+    from astrid.core.generation import requirements
+
+    target = requirements.selected_target("modal")
+    assert target["placement_class"] == "modal"
+    assert target["location"] == "remote"
+    assert target["owner"] is None and target["machine"] is None
+    assert target["root"] is None and target["models_root"] is None
+
+
+def test_then_argv_preserves_the_selected_machine_kind(modal_pack):
+    """The recheck keeps ``--placement modal``; it never rewrites it to managed."""
+    from astrid.core.generation import requirements
+
+    args = SimpleNamespace(add=[], add_model=[], consent=[], placement="modal")
+    value = {"target": requirements.selected_target("modal"), "requirements": [],
+             "gaps": [{"code": "model_source_unknown", "state": "unknown",
+                       "who": "human", "requirement": None}]}
+    issues, fixes = requirements._readiness(value, args, "workflow.json")
+    assert issues[0]["code"] == "unknown_input"
+    assert fixes[0]["who"] == "human"
+    assert fixes[0]["instruction"]["then_argv"][:6] == [
+        "astrid", "generate", "requirements", "workflow.json", "--placement", "modal"]
+
+
+def test_an_unresolved_gap_names_its_node_class_and_model_file():
+    """A person reads the node class or model file, not just a code and state.
+
+    ``details`` stays the exact ``{"gap", "state"}`` pair the WS-9 transport
+    contract tests, so the readable name rides on ``message`` alone.
+    """
+    from astrid.core.generation import requirements
+
+    args = SimpleNamespace(add=[], add_model=[], consent=[], placement="managed")
+    value = {"target": {"placement_class": "local", "location": "local", "owner": "astrid"},
+             "requirements": [
+                 {"id": "model:0123456789abcdef0123", "kind": "model",
+                  "model": {"name": "h3_vae.safetensors"},
+                  "destination": "/models/vae/h3_vae.safetensors"}],
+             "gaps": [
+                 {"code": "node_class_unresolved", "state": "unknown", "who": "agent",
+                  "requirement": "ModelPatchLoader"},
+                 {"code": "model_source_unknown", "state": "unknown", "who": "human",
+                  "requirement": "model:0123456789abcdef0123"}]}
+    issues, _fixes = requirements._readiness(value, args, "workflow.json")
+    messages = [issue["message"] for issue in issues]
+    assert "node_class_unresolved: unknown (ModelPatchLoader)" in messages
+    assert ("model_source_unknown: unknown "
+            "(h3_vae.safetensors -> /models/vae/h3_vae.safetensors)") in messages
+    for issue, gap in zip(issues, value["gaps"]):
+        assert issue["details"] == {"gap": gap, "state": gap["state"]}
