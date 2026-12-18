@@ -332,6 +332,24 @@ def test_both_functions_carry_the_pinned_decoration(monkeypatch):
     assert check["volumes"] == job["volumes"]
 
 
+def test_the_model_sync_is_cpu_only_and_shares_the_pinned_image_and_volume(monkeypatch):
+    module, recorded = load_deployable(monkeypatch)
+    assert sorted(recorded) == ["check_job", "run_job", "sync_models"]
+    sync = recorded["sync_models"][0]
+    assert "gpu" not in sync  # a checkpoint download never holds a GPU
+    assert sync["cpu"] == modal_worker.SYNC_CPU == 2.0
+    assert sync["memory"] == modal_worker.SYNC_MEMORY_MIB == 4096
+    assert sync["timeout"] == modal_worker.SYNC_TIMEOUT_S == 1800
+    assert sync["retries"] == 0 and sync["min_containers"] == 0 and sync["max_containers"] == 1
+    assert sync["scaledown_window"] == modal_worker.SCALEDOWN_WINDOW_S == 2
+    assert sync["image"] is recorded["run_job"][0]["image"]
+    assert sync["volumes"] == {"/models": module.weights}
+    assert modal_worker.SYNC_FUNCTION == "sync_models"
+    # Modal addresses a function by its name, so the deployed entrypoint keeps the module's own.
+    assert recorded["run_job"][1] is module.run_job_entrypoint is not module.run_job
+    assert recorded["run_job"][1].__name__ == modal_worker.JOB_FUNCTION == "run_job"
+
+
 def test_the_image_is_the_recipe_the_pods_build():
     """One engine, one image: the ``linux-x86_64-cu130`` recipe is what the app installs."""
     assert modal_worker.PLATFORM == "linux-x86_64-cu130"

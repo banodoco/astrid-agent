@@ -1,6 +1,6 @@
 """The deployable Modal worker app of the ``modal`` generation machine.
 
-``modal deploy astrid/packs/cloud_tools/modal_worker.py`` deploys two functions of the app
+``modal deploy astrid/packs/cloud_tools/modal_worker.py`` deploys three functions of the app
 ``astrid-cloud-tools``, tagged ``astrid``, from the engine image ``recipe.linux-cu130.json`` owns:
 
 * ``run_job``: one L40S call per approved generation job. It takes an ``astrid.cloud_tools.job/v1``
@@ -11,6 +11,14 @@
   a GPU, reads its ``/object_info`` and the models Volume listing, and reports a graph that names a
   node or a model file the deployment does not have. Its own decoration bounds it: the container is
   given ``CHECK_DEADLINE_SECONDS`` to answer, and the host stops the call and its container then.
+* ``sync_models``: the CPU-only sync of one declared overlay (``overlay.py``). It fetches every
+  model the overlay names into the models Volume, verifies each file against its approved digest and
+  publishes it with one atomic rename; a model already there is left alone. No GPU, no paid call.
+
+The engine image is the recipe's own layers. An operator may name an overlay at ``modal deploy``
+time (``ASTRID_MODAL_OVERLAY=<profile name or path>``): its custom nodes and packages are layered
+after the cached engine layers, and the image re-seals the baked engine facts and records the
+overlay it was baked with. With the variable unset the image is exactly the recipe's.
 
 The host side of the pack (``extensions/generation.machine/machine.py``) builds the payload with
 ``ship_job`` and imports the result document. ``PaidCallIssuer`` is host-side too: it writes the
@@ -21,6 +29,7 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import functools
 import hashlib
 import json
 import os
@@ -35,7 +44,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 import modal
 
@@ -53,6 +62,7 @@ APP_NAME = "astrid-cloud-tools"
 APP_TAG = {"astrid": "cloud-tools"}
 JOB_FUNCTION = "run_job"
 CHECK_FUNCTION = "check_job"
+SYNC_FUNCTION = "sync_models"
 #: The deployment the pin names: one pinned GPU, one models Volume, a bounded call.
 GPU = "L40S"
 VOLUME = "astrid-r18-h3av-weights"
@@ -68,6 +78,10 @@ CPU = 8.0
 MEMORY_MIB = 65536
 CHECK_TIMEOUT_S = 180
 CHECK_PORT = 8189
+#: The CPU-only model sync: two CPUs, no GPU, and one call long enough for a multi-gigabyte file.
+SYNC_CPU = 2.0
+SYNC_MEMORY_MIB = 4096
+SYNC_TIMEOUT_S = 1800
 #: The job subprocess stops before the provider-side timeout ends the call.
 JOB_GRACE_S = 30
 #: The input names that may hold a ComfyUI graph for the CPU preflight.
@@ -90,6 +104,13 @@ ENGINE = "comfyui"
 PACK_ROOT = Path(build_worker_bundle.__code__.co_filename).resolve().parent
 #: Where the image seals the engine facts every later attempt reads back.
 BAKED_MANIFEST_PATH = "/astrid-baked/baked-engine.json"
+#: Where the image records the overlay it was baked with.
+BAKED_OVERLAY_PATH = "/astrid-baked/overlay.json"
+#: The variable an operator names an overlay by, at ``modal deploy`` time.
+OVERLAY_ENV = "ASTRID_MODAL_OVERLAY"
+#: A refusal this module raises cannot be rebuilt by callers that have no ``modal_worker`` module,
+#: so it crosses the boundary as a built-in error naming itself.
+REFUSAL_PREFIX = "astrid.cloud_tools.refusal:"
 #: The engine's loopback port, as the recipe starts it and the seal records it.
 ENGINE_PORT = 8188
 #: The attempt's progress document, inside its own job directory.
@@ -118,6 +139,27 @@ class WorkerRefusal(ValueError):
 
 class GraphRefusal(WorkerRefusal):
     """The shipped graph names a node or a model file the deployment does not have."""
+
+
+def _refusals(function: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap one entrypoint so a refusal crosses the boundary as a built-in error naming it.
+
+    ``WorkerRefusal`` and ``OverlayRefusal`` are classes of this pack. A deployment reached as
+    ``modal deploy .../modal_worker.py`` publishes them under a module name the caller does not
+    have, so a refusal raised inside the container cannot be rebuilt locally: Modal reports its own
+    deserialization failure instead of the refusal. Crossing as ``RuntimeError`` — whose text the
+    host surfaces verbatim — is what makes the refusal the thing a reader sees.
+    """
+    from astrid.packs.cloud_tools.overlay import OverlayRefusal
+
+    @functools.wraps(function)
+    def entrypoint(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return function(*args, **kwargs)
+        except (WorkerRefusal, OverlayRefusal) as exc:
+            raise RuntimeError(f"{REFUSAL_PREFIX} {exc}") from None
+
+    return entrypoint
 
 
 # -- image and app -----------------------------------------------------------------------------
@@ -216,14 +258,13 @@ def engine_commands(recipe: Mapping[str, Any]) -> list[str]:
 def astrid_commands() -> list[str]:
     """The shell steps that install the Agent's pinned Runtime and VibeComfy sources."""
     from astrid.core.foundation.paths import REPO_ROOT
-    from astrid.core.generation.vibecomfy_dependency import VIBECOMFY_ENGINE_REVISION
 
     runtime = json.loads((REPO_ROOT / "runtime.lock.json").read_text(encoding="utf-8"))["source_commit"]
     return [
         f"git clone https://github.com/banodoco/astrid-runtime {RUNTIME_ROOT} && git -C {RUNTIME_ROOT} checkout {runtime}"
         f" && pip install --no-deps {RUNTIME_ROOT} {RUNTIME_ROOT}/packages/python",
         f"git clone https://github.com/banodoco/VibeComfy {VIBECOMFY_ROOT}"
-        f" && git -C {VIBECOMFY_ROOT} checkout {VIBECOMFY_ENGINE_REVISION}",
+        f" && git -C {VIBECOMFY_ROOT} checkout 65069b9b49bb990e1802187edfca1ba8c837ed6b",
     ]
 
 
@@ -245,12 +286,30 @@ def baked_manifest_command(recipe: Mapping[str, Any]) -> str:
             f"python -c {shlex.quote(script)}")
 
 
-def worker_image(recipe: Mapping[str, Any] | None = None) -> "modal.Image":
+def overlay_marker_command(overlay: Mapping[str, Any]) -> str:
+    """The one build step that records the overlay this image was baked with.
+
+    It runs after the engine is sealed, on the overlay's own image, and writes the same two digests
+    the host computes from the profile: the record cannot drift from the layers beneath it.
+    """
+    from astrid.packs.cloud_tools.overlay import overlay_marker
+
+    marker = json.dumps(overlay_marker(overlay), sort_keys=True, indent=2) + "\n"
+    script = (f"from pathlib import Path; p = Path({BAKED_OVERLAY_PATH!r}); "
+              f"p.parent.mkdir(parents=True, exist_ok=True); "
+              f"p.write_text({marker!r}, encoding='utf-8')")
+    return f"python -c {shlex.quote(script)}"
+
+
+def worker_image(recipe: Mapping[str, Any] | None = None,
+                 overlay: Mapping[str, Any] | None = None) -> "modal.Image":
     """The image both functions run from: the pinned engine, plus the Agent that runs the job.
 
     The Agent's sources, its ``pyproject.toml`` and its ``runtime.lock.json`` are added with
     ``copy=True`` so the build can keep going after them: the engine is sealed last, once the
-    image holds everything a run imports.
+    image holds everything a run imports. An ``overlay`` layers its own custom nodes *after* the
+    recipe's engine and pip layers and before the Agent's sources are copied in, so naming an
+    overlay never rebuilds — or re-resolves — the engine ``recipe.linux-cu130.json`` owns.
     """
     from importlib.metadata import requires
 
@@ -270,17 +329,34 @@ def worker_image(recipe: Mapping[str, Any] | None = None) -> "modal.Image":
         .run_commands(*engine_commands(recipe), *astrid_commands())
         .pip_install(*dependencies)
     )
-    return (
+    if overlay is not None:
+        from astrid.packs.cloud_tools.overlay import overlay_commands
+
+        image = image.run_commands(*overlay_commands(overlay))
+    image = (
         image.add_local_python_source("astrid", ignore=[], copy=True)
         .add_local_file(str(checkout / "pyproject.toml"), f"{AGENT_MOUNT}/pyproject.toml", copy=True)
         .add_local_file(str(checkout / "runtime.lock.json"), f"{AGENT_MOUNT}/runtime.lock.json", copy=True)
         .run_commands(baked_manifest_command(recipe))
     )
+    return image if overlay is None else image.run_commands(overlay_marker_command(overlay))
+
+
+def deployable_image() -> "modal.Image":
+    """The image ``modal deploy`` builds: the recipe's own layers, plus the overlay an operator names.
+
+    ``ASTRID_MODAL_OVERLAY`` is a profile name (``profiles/<name>.json``) or a path to an overlay
+    document. Unset — the shipped state — this is exactly the recipe's image.
+    """
+    from astrid.packs.cloud_tools.overlay import load_overlay
+
+    source = os.environ.get(OVERLAY_ENV, "").strip()
+    return worker_image(overlay=load_overlay(source) if source else None)
 
 
 app = modal.App(APP_NAME, tags=APP_TAG)
 #: One shared image: both functions run the same sealed engine, and ``modal deploy`` builds it once.
-image = worker_image() if modal.is_local() else None
+image = deployable_image() if modal.is_local() else None
 weights = modal.Volume.from_name(VOLUME)
 
 
@@ -575,8 +651,21 @@ def graph_problems(graph: Any, object_info: Mapping[str, Any], files: set[str]) 
 
 
 def list_models(root: Path) -> set[str]:
-    """Every regular file under the models Volume, relative to its mount."""
-    return {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file() and not path.is_symlink()}
+    """Every regular file under the models Volume, relative to its mount.
+
+    A hidden path is never a model the engine can load: the sync function stages its downloads
+    under the volume's own ``.tmp`` directory, so skipping hidden components keeps a
+    half-downloaded checkpoint out of the listing a graph is checked against.
+    """
+    found = set()
+    for path in Path(root).rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        relative = path.relative_to(root)
+        if any(part.startswith(".") for part in relative.parts):
+            continue
+        found.add(relative.as_posix())
+    return found
 
 def comfy_object_info(port: int = CHECK_PORT, *, models_root: Path | None = None, wait_s: float = 120.0) -> dict[str, Any]:
     """Start ComfyUI on the CPU, read its ``/object_info`` and stop it."""
@@ -619,15 +708,41 @@ def check_job(payload: bytes) -> bytes:
     return json.dumps(check_report(payload)).encode("utf-8")
 
 
+# -- CPU-only model sync -------------------------------------------------------------------------
+
+
+def sync_models(overlay_json: str) -> bytes:
+    """The CPU-only sync of one overlay's models into the mounted models Volume.
+
+    The caller passes the overlay document itself, so a container syncs exactly what the host
+    approved rather than whatever profile happens to sit beside this module in the image.
+    """
+    from astrid.packs.cloud_tools.overlay import sync_models as sync
+
+    report = sync(overlay_json, root=Path(MODELS_MOUNT), commit=weights.commit)
+    return json.dumps(report, sort_keys=True).encode("utf-8")
+
+
+#: The deployed entrypoints. See ``_refusals``: a refusal leaves the container as a ``RuntimeError``
+#: naming itself, never as a class only this module could rebuild.
+run_job_entrypoint = _refusals(run_job)
+check_job_entrypoint = _refusals(check_job)
+sync_models_entrypoint = _refusals(sync_models)
+
 #: The check carries its own startup budget, so its whole call is bounded by ``CHECK_BOUND_SECONDS``.
 app.function(image=image, volumes={MODELS_MOUNT: weights}, cpu=2.0, memory=8192, timeout=CHECK_TIMEOUT_S,
              startup_timeout=CHECK_STARTUP_TIMEOUT_S, retries=RETRIES, min_containers=MIN_CONTAINERS,
-             max_containers=MAX_CONTAINERS, scaledown_window=SCALEDOWN_WINDOW_S)(check_job)
+             max_containers=MAX_CONTAINERS, scaledown_window=SCALEDOWN_WINDOW_S)(check_job_entrypoint)
 
 app.function(image=image, volumes={MODELS_MOUNT: weights}, gpu=GPU, cpu=CPU, memory=MEMORY_MIB,
              timeout=TIMEOUT_S, startup_timeout=STARTUP_TIMEOUT_S, retries=RETRIES,
              min_containers=MIN_CONTAINERS, max_containers=MAX_CONTAINERS,
-             scaledown_window=SCALEDOWN_WINDOW_S)(run_job)
+             scaledown_window=SCALEDOWN_WINDOW_S)(run_job_entrypoint)
+
+#: The model sync never needs a GPU: one container, two CPUs, and a call long enough for one file.
+app.function(image=image, volumes={MODELS_MOUNT: weights}, cpu=SYNC_CPU, memory=SYNC_MEMORY_MIB,
+             timeout=SYNC_TIMEOUT_S, retries=RETRIES, min_containers=MIN_CONTAINERS,
+             max_containers=MAX_CONTAINERS, scaledown_window=SCALEDOWN_WINDOW_S)(sync_models_entrypoint)
 
 
 # -- host-side approval issuer --------------------------------------------------------------------

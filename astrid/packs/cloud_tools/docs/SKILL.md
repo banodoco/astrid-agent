@@ -35,6 +35,35 @@ to the pinned worker.
    and `transfer_usd_micros`. The record ships with the image and prices
    unset, so every submission is refused until a release owner records them.
 
+## Layered overlays
+
+An experiment that needs more of the engine than the recipe installs — one more
+custom node, one more checkpoint — names an *overlay* when it deploys:
+
+    ASTRID_MODAL_OVERLAY=mozart-exp1 modal deploy astrid/packs/cloud_tools/modal_worker.py
+
+A profile is one document under `astrid/packs/cloud_tools/profiles/<name>.json`:
+the custom nodes it adds (`name`, `repository`, `revision`, `pip_packages`) and
+the checkpoints they load (`dest`, `repo_id`, `filename`, `sha256`). `overlay.py`
+owns the schema and validates every field; neither a node's filtered
+`requirements.txt` nor its `pip_packages` may replace the engine image's own
+`torch`, `numpy` or ComfyUI packages.
+
+The nodes layer *after* the recipe's cached layers, so the base engine and Agent
+pip layers are never rebuilt, and the image records what it was baked with at
+`/astrid-baked/overlay.json` (`name`, `code_digest`, `full_digest`). With
+`ASTRID_MODAL_OVERLAY` unset the image is exactly the recipe's.
+
+Checkpoints are not part of the image, and a generation never fetches one:
+
+    modal run astrid/packs/cloud_tools/modal_worker.py::sync_models \
+        --overlay-json "$(cat astrid/packs/cloud_tools/profiles/mozart-exp1.json)"
+
+`sync_models` holds no GPU. It downloads each file into the models Volume's own
+staging directory, verifies it against the digest the profile pins, publishes it
+with one atomic rename and commits the Volume. A file already there is left
+alone, so it is safe to re-run.
+
 ## What a submission checks
 
 In this order, before anything is uploaded or spawned:
