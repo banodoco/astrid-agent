@@ -101,3 +101,9 @@ resolved assets, boundaries and warnings. `--write FILE` saves a filled request;
 reopen it through normal request admission with the same asset map before
 submitting through the same entry without `--dry-run` when ready. A dry run proves admission, not visual or voice quality. H3 inference
 requires a qualified RunPod worker; see [compute profiles](../../../../docs/reference/compute-profiles.md).
+
+Submitting a generation is not finishing the shot. After submitting with
+`--no-wait`, follow each admitted task to completion before judging or fetching
+its media: `astrid tasks follow <task> --project P`. With several jobs, run one
+`tasks follow` per task (in the background for agents), so a failure is seen at
+once rather than at the next `tasks list` poll.

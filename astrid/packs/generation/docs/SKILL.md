@@ -115,6 +115,14 @@ To cancel a stuck or unwanted generation, run
 over MCP, use the `tasks_cancel` tool. It removes only Astrid's own job from the user's ComfyUI queue;
 other jobs there are untouched.
 
+`generate` waits for its result by default. With `--no-wait` it returns as soon
+as the task is admitted, so the task must be followed to completion before its
+media is judged or fetched:
+`"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" tasks follow TASK_ID --project PROJECT`.
+Follow one task per admitted job; an agent that submits several follows each in
+the background. A task that fails is then seen at once, not at the next
+`tasks list` poll. Over MCP, use the `tasks_follow` tool.
+
 ## Placement
 
 A placement is where a generation runs. Three kinds:
