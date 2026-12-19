@@ -701,15 +701,24 @@ def list_models(root: Path) -> set[str]:
     return found
 
 def comfy_object_info(port: int = CHECK_PORT, *, models_root: Path | None = None, wait_s: float = 120.0) -> dict[str, Any]:
-    """Start ComfyUI on the CPU, read its ``/object_info`` and stop it."""
+    """Start ComfyUI on the CPU, read its ``/object_info`` and stop it.
+
+    The read uses the Agent's audited ComfyUI HTTP opener rather than a raw ``urlopen``: it refuses
+    redirects and bypasses environment proxies on this literal loopback leg, so the walk of a
+    starting engine keeps the same transport policy the host uses for every other ComfyUI request.
+    """
+    from astrid.core.generation.backends.comfy_target import open_comfy_http
+
     command = [sys.executable, "main.py", "--cpu", "--listen", "127.0.0.1", "--port", str(port),
                "--disable-comfy-compiler", "--models-directory", str(models_root or MODELS_MOUNT)]
     with subprocess.Popen(command, cwd=COMFY_ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server:
         try:
             deadline = time.monotonic() + wait_s
+            request = urllib.request.Request(f"http://127.0.0.1:{port}/object_info",
+                                             headers={"Accept": "application/json"}, method="GET")
             while True:
                 try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/object_info", timeout=5) as response:
+                    with open_comfy_http(request, timeout=5) as response:
                         return json.load(response)
                 except (urllib.error.URLError, OSError, ValueError):
                     if time.monotonic() > deadline:

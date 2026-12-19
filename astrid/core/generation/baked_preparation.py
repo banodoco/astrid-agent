@@ -301,6 +301,10 @@ class BakedEnginePreparation:
         self.root = self.manifest["comfy_root"]
         self.process: subprocess.Popen | None = None
         self.report: dict[str, Any] | None = None
+        # The attempt's evidence callbacks.  A sealed image installs nothing, so its installer never
+        # calls them and the attempt's own execution timing remains the only evidence it reports.
+        self.evidence_start: Any = None
+        self.evidence_waiting: Any = None
         self.checked_classes: list[str] = []
         self.engine_start_seconds: float | None = None
         self.engine_start_attempted = False

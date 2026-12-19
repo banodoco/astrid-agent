@@ -27,6 +27,15 @@ class EnginePreparation(Protocol):
     """
 
     report: dict[str, Any] | None
+    # The owned engine root and its recipe.  The run path resolves both — the engine log path and
+    # the evidence reader — so both kinds must expose them.
+    root: Any
+    recipe: Any
+    # The attempt's evidence callbacks, registered before ``prepare``.  A managed install calls them
+    # while it waits for capacity and starts installing; a sealed image installs nothing and never
+    # does.
+    evidence_start: Any
+    evidence_waiting: Any
 
     def prepare(self, workflow: Path, *, execution_identity: str, inputs: Any,
                 canonical_workflow: Any, input_digests: Any) -> dict[str, Any]:

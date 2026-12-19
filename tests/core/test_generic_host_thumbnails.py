@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from PIL import Image, PngImagePlugin
 
-from astrid.core.execution import generic_host
+from astrid.core.execution import thumbnail_settlement
 from astrid.core.execution.generic_host import GenericPackHost
 from astrid.core.execution.thumbnails import ThumbnailError
 
@@ -121,7 +121,7 @@ def test_generation_thumbnail_failure_keeps_original_output(
     def fail(*_args: object, **_kwargs: object) -> object:
         raise ThumbnailError("decoder failed")
 
-    monkeypatch.setattr(generic_host, "extract_thumbnail", fail)
+    monkeypatch.setattr(thumbnail_settlement, "extract_thumbnail", fail)
     host = object.__new__(GenericPackHost)
 
     thumbnails, diagnostics = host._generation_thumbnail_outputs(
@@ -207,7 +207,7 @@ def test_generation_thumbnail_omits_digest_already_used_by_creative_output(
         destination.write_bytes(source.read_bytes())
         return (1, 1)
 
-    monkeypatch.setattr(generic_host, "extract_thumbnail", reuse_creative)
+    monkeypatch.setattr(thumbnail_settlement, "extract_thumbnail", reuse_creative)
     host = object.__new__(GenericPackHost)
 
     thumbnails, diagnostics = host._generation_thumbnail_outputs(
