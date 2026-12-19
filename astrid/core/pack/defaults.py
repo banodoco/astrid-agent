@@ -79,6 +79,7 @@ def select_default_addons(
     installed_origins: Mapping[str, str],
     removed: frozenset[str] = frozenset(),
     disabled: frozenset[str] = frozenset(),
+    confirmed: frozenset[str] | None = None,
 ) -> DefaultAddonSelection:
     """Select soft companions from admitted metadata and exact staged candidates.
 
@@ -89,6 +90,10 @@ def select_default_addons(
     Both identities must be exact and match the caller's approved pin and group.
     Existing user/folder/core origins are never implicitly replaced. No IO,
     discovery, hard-dependency resolution, consent, or publication occurs here.
+    ``confirmed`` is the caller's explicit subset of reachable companion IDs to
+    admit, bound to the same staged identities and revision; ``None`` keeps the
+    legacy all-reachable behaviour. A reachable companion outside a supplied
+    subset is reported as ``declined`` rather than silently joining.
     """
     chosen = set(requested)
     effective = dict(hosts)
@@ -109,6 +114,8 @@ def select_default_addons(
         elif child in installed_origins and not (
                 origin == "default" and installed_origins[child] == "default"):
             reason = "retained_origin"
+        elif confirmed is not None and child not in confirmed:
+            reason = "declined"
         else:
             pin = approved_pins.get(child)
             if not _exact_pin(pin):
