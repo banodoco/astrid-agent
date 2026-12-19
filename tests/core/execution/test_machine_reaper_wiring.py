@@ -32,16 +32,34 @@ from tests.packs.cloud_tools.test_submit import (  # noqa: E402,F401 - fixtures 
 )
 
 GENERATION = Path(__file__).resolve().parents[3] / "astrid/packs/generation"
+#: The shipped ``modal`` machine module. Its extension directory is named
+#: ``generation.machine``, which no import statement can name, so the fixture
+#: provider loads it by file path instead.
+MODAL_MACHINE = (Path(__file__).resolve().parents[3]
+                 / "astrid/packs/cloud_tools/extensions/generation.machine/machine.py")
 LIFETIME = 100.0
 T0 = 1_700_000_000.0
 
 _DRIVER = '''
 """A ``generation.machine`` provider whose reaper is the real ``ModalReaper`` over a doubled account."""
+import importlib.util
 import json
 import os
+import sys
 from pathlib import Path
 
-from astrid.packs.cloud_tools.extensions.generation.machine import ModalReaper
+MACHINE_PY = {machine_py!r}
+
+
+def _real_modal_machine():
+    spec = importlib.util.spec_from_file_location("fixture_modal_machine", MACHINE_PY)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+ModalReaper = _real_modal_machine().ModalReaper
 
 KIND = {kind!r}
 TOKEN = KIND.upper() + "_TOKEN"
@@ -158,7 +176,8 @@ def providers(tmp_path, monkeypatch):
         root = generation / pack
         folder = root / "extensions/generation.machine"
         folder.mkdir(parents=True)
-        (folder / "driver.py").write_text(_DRIVER.format(kind=kind, state=str(state)), encoding="utf-8")
+        (folder / "driver.py").write_text(
+            _DRIVER.format(kind=kind, state=str(state), machine_py=str(MODAL_MACHINE)), encoding="utf-8")
         (folder / f"{kind}.yaml").write_text(
             "api: 2\nsummary: Run offline\nexample: test\neffects: edit\nentry: driver.py:MACHINE\n"
             "lifecycle: per_call\npaid: false\n", encoding="utf-8")
