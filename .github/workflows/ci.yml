@@ -77,6 +77,7 @@ jobs:
       ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/astrid-runtime
       ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
       ASTRID_TEST_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
+      ASTRID_RUNPOD_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
 
     steps:
       - name: Check out repository
@@ -244,6 +245,7 @@ jobs:
       ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/astrid-runtime
       ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
       ASTRID_TEST_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
+      ASTRID_RUNPOD_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
     strategy:
       fail-fast: false
       matrix:
