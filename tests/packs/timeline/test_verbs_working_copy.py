@@ -105,9 +105,11 @@ def local(tmp_path):
     (["duplicate", "tl1", "--project", "P", "--slug", "dup", "--name", "Dup"], "_cmd_duplicate"),
 ])
 def test_each_verb_parses_to_its_handler(argv, name):
+    from astrid.core.cli import domain_timelines
     from astrid.packs.timeline import cli_working
 
-    assert _parse(*argv).handler is getattr(cli_working, name)
+    # The parser binds a lazy `_provided()` wrapper; identity is asserted through it.
+    assert domain_timelines._lookup(_parse(*argv).handler.__name__) is getattr(cli_working, name)
 
 
 def test_the_freeze_command_list_is_all_registered():
