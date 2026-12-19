@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+from astrid.core.cli import domain_timelines
 from astrid.packs.timeline import cli as timeline_cli
 from astrid.packs.timeline import cli_log
 from astrid.packs.timeline import cli_sweep
@@ -36,7 +37,7 @@ def test_timeline_cli_binds_check_log_and_sweep_to_the_shared_client() -> None:
     assert log.client is client
     assert log.verify is True
     assert log.json is True
-    assert log.handler is cli_log.run_log
+    assert domain_timelines._lookup(log.handler.__name__) is cli_log.run_log
 
 
 def test_log_verify_broken_hash_chain_json_is_failure(tmp_path, monkeypatch, capsys) -> None:

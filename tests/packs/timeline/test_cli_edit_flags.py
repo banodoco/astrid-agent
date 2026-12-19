@@ -98,7 +98,10 @@ def local(tmp_path):
     ["edit", "--file", "x.json", "--cut", "3", "--nudge-frames", "-2", "--set", "x=5", "--set", 'y="a"'],
 ])
 def test_edit_parses_to_its_handler(argv):
-    assert _parse(*argv).handler.__wrapped__ is cli._cmd_edit
+    from astrid.core.cli import domain_timelines
+
+    # `edit` is composed through `_as_timeline_verb`/`_guarded`, which present the wrapped name.
+    assert domain_timelines._lookup(_parse(*argv).handler.__name__) is cli._cmd_edit
 
 
 def test_edit_parses_operations_and_values():
