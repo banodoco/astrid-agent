@@ -4,11 +4,12 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "pod_bootstrap.sh"
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_syntax_ok():
@@ -404,11 +405,15 @@ def _pack_bootstrap_script() -> str:
     # Read the actual shipped shell payload, not the retired checkout shell script.
     import runpy
 
-    path = SCRIPT.parents[1] / "astrid" / "packs" / "runpod" / "pod_bootstrap.py"
+    path = _REPO_ROOT / "astrid" / "packs" / "runpod" / "pod_bootstrap.py"
     namespace = runpy.run_path(str(path))
     assert Path(namespace["__file__"]).resolve() == path
     print(f"pack bootstrap source={namespace['__file__']}")
     return namespace["SCRIPT"]
+
+
+SCRIPT = Path(tempfile.mkdtemp(prefix="pod-bootstrap-")) / "pod_bootstrap.sh"
+SCRIPT.write_text(_pack_bootstrap_script())
 
 
 def _gpu_sanity_function() -> str:
