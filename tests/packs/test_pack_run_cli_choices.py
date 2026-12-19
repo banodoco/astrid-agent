@@ -35,6 +35,12 @@ class PackRunCliChoicesTests(unittest.TestCase):
         # under astrid/packs, so importlib.import_module fails. Each pack is
         # recorded as "Moved to poms_packs" in config/astrid-beta-capabilities.json
         # (lines 1105, 83, 323 and 122) and is tested in its own repository.
+        # D5: the sprite_sheet FAL AI-upscale path (`--ai-upscale-provider`,
+        # `--ai-upscale-model`, `--ai-upscale-creativity` and
+        # `ai_upscale_frames_with_fal`) was removed from the shipped pack by
+        # d4665c5c3 ("Port retained core-pack consumers without moving-pack
+        # overlap"), which narrowed the module to local image-edit and resize
+        # helpers; its parser-choice row is retired rather than fixed.
         cases = [
             ("astrid.packs.generation.actions.generate_image.run", (), "mode"),
             ("astrid.packs.generation.actions.generate_video.run", (), "enable_safety_checker"),
@@ -44,7 +50,6 @@ class PackRunCliChoicesTests(unittest.TestCase):
             ("astrid.packs.generation.actions.generate_image_openai.run", (), "background"),
             ("astrid.packs.generation.actions.generate_image_openai.run", (), "moderation"),
             ("astrid.packs.rendering.actions.sprite_sheet.run", (), "upscale_filter"),
-            ("astrid.packs.rendering.actions.sprite_sheet.run", (), "ai_upscale_provider"),
             ("astrid.packs.training.actions.search_loras.run", (), "mode"),
             ("astrid.packs.training.actions.search_loras.run", (), "match_mode"),
             ("astrid.packs.training.actions.search_loras.run", (), "direction"),
