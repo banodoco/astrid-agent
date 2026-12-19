@@ -2726,6 +2726,14 @@ class GenerationFacade:
             elif placement is None:
                 # Omitted placement and ``auto`` enter the same resolver below.
                 placement = "auto"
+        # A catalog-free Codex image request names no catalog entry, so nothing
+        # above resolves its execution from a placement. Codex drives its own
+        # image tool and never selects a local ComfyUI workflow, so a placement
+        # selector is not meaningful: clear it before the placement branch, as a
+        # non-local catalog entry does above.
+        catalog_free_codex = modality == "image" and model is None and execution == CODEX_EXECUTION
+        if catalog_free_codex:
+            placement = None
         if placement is not None:
             kind.check_target_mode(mode=resolved_mode)
             return self._generate_on_target(
@@ -2751,7 +2759,6 @@ class GenerationFacade:
             )
         # Codex needs no catalog model: a catalog model is not a Codex model, so
         # the entry is synthesized and nothing catalog-bound is selected.
-        catalog_free_codex = modality == "image" and model is None and execution == CODEX_EXECUTION
         if catalog_free_codex and inputs.get("shot_generation_recipe") is not None:
             raise CapabilityValidationError(
                 "a shot_generation_recipe binds a catalog model; pass "

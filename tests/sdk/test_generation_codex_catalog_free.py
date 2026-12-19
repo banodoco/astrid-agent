@@ -8,6 +8,8 @@ reach the executor, which warns and keeps it out of every receipt.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from astrid.sdk.generation import CapabilityValidationError, GenerationFacade
@@ -105,3 +107,32 @@ def test_codex_image_entry_refuses_a_recipe_without_a_catalog_model():
                 "inputs": [],
             },
         )
+
+def test_codex_image_entry_admits_with_the_cli_default_placement(monkeypatch):
+    """The CLI always sends ``--placement auto``; a catalog-free Codex request must still admit."""
+    seen = _capture_invocations(monkeypatch)
+
+    GenerationFacade().image(
+        execution="codex", placement="auto", mode="t2i", prompt="a boat",
+        project="demo", wait=False,
+    )
+
+    assert len(seen) == 1
+    assert seen[0]["capability"] == "generation.generate_image"
+    assert "model" not in seen[0]["inputs"]
+    assert seen[0]["inputs"]["execution"] == "codex"
+
+
+def test_cli_generate_image_codex_admits_with_the_default_placement(capsys):
+    """``astrid generate image --execution codex`` (default ``--placement auto``) is not refused."""
+    from astrid.core.generation import cli
+
+    code = cli.main([
+        "image", "a boat", "--execution", "codex", "--mode", "t2i",
+        "--project", "demo", "--dry-run", "--json",
+    ])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert code == 0
+    assert payload["ok"] is True
+    assert "input_rejected" not in json.dumps(payload)
