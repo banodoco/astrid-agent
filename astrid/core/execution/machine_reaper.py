@@ -21,7 +21,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from astrid.core.execution.machine_attempts import journal_directory
 
@@ -294,3 +294,42 @@ class MachineReapScheduler:
                         "machine reap: %s %s (%s)%s", receipt.reason, receipt.machine.id,
                         receipt.machine.job_id, "" if receipt.stopped else " not confirmed stopped")
         return receipts
+
+
+class MachineReapMixin:
+    """A serving host reaps machines without anyone asking (Plan 133 M8).
+
+    The host's serve loop is the only thing that runs while the Runtime serves,
+    so the reaper is started here and stopped when that loop ends: a host that
+    never served has none. ``GenericPackHost`` mixes this in before its own
+    ``_run_claim_loop``, which this wrapper calls.
+    """
+
+    #: The host's machine reaper thread while this host serves.
+    _machine_reaper = None
+
+    def run(self, *, once: bool = False, poll_seconds: float = 1.0,
+            max_tasks: int | None = None) -> list[Mapping[str, Any]]:
+        """Run the bounded worker claim loop; ``once`` is the test-friendly form.
+
+        A serving host also reaps machines, from before its first claim until the loop ends.
+        """
+        if once:
+            return self._run_claim_loop(once=once, poll_seconds=poll_seconds, max_tasks=max_tasks)
+        self._start_machine_reaper()
+        try:
+            return self._run_claim_loop(once=once, poll_seconds=poll_seconds, max_tasks=max_tasks)
+        finally:
+            self._stop_machine_reaper()
+
+    def _start_machine_reaper(self) -> None:
+        """Start the reaper thread: every registered provider's reaper now and every ten minutes."""
+        if self._machine_reaper is None:
+            self._machine_reaper = MachineReapScheduler(self)
+        self._machine_reaper.start()
+
+    def _stop_machine_reaper(self) -> None:
+        """Stop the reaper thread this host started; a host that never served has none."""
+        reaper, self._machine_reaper = self._machine_reaper, None
+        if reaper is not None:
+            reaper.stop()
