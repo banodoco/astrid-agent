@@ -341,7 +341,15 @@ class ComfyUIEngine:
 
         A thin delegation to vibecomfy's run action (_run_and_settle), which is also what the
         comfyui-workflow backend reaches. Returns its manifest: {"outputs": [...], ...}.
+        A machine job the common runner dispatched here (Plan 12 E1) takes ComfyUI's own
+        prepared, workflow-file or named-entry path on this machine.
         """
+        from astrid.core.generation.local_job import MACHINE_JOB
+        if job.get("kind") == MACHINE_JOB:
+            if job.get("engine") != self.name:
+                raise ValueError(f"comfyui cannot execute a job selected for engine {job.get('engine')!r}")
+            from astrid.packs.vibecomfy.local_job import run_dispatched_job
+            return run_dispatched_job(job)
         from astrid.packs.vibecomfy.actions.run import run as run_action
         keys = ("execution_identity", "attempt_identity", "readiness_profile_path", "readiness_profile_hash",
                 "comfy_url", "comfy_output_dir", "placement", "execution_request")
