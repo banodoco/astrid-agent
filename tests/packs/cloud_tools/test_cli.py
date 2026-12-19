@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import modal.client
 import modal.exception
@@ -160,6 +161,8 @@ def test_status_reports_the_deployed_worker_and_never_a_credential(stub, capsys)
         "provider_account_ref": transport.provider_account_ref(TOKEN_ID)}
     assert payload["notes"] == ["sync_models is not deployed in astrid-cloud-tools/main"]
     assert TOKEN_ID not in out and TOKEN_SECRET not in out
+    assert payload["pricing"] == {"priced": False, "conservative_ceiling_usd_micros": None,
+                                  "conservative_ceiling_usd": None, "max_run_seconds": 600}
     assert "FunctionGet" in stub.calls and "VolumeGetOrCreate" in stub.calls
 
 
@@ -215,6 +218,26 @@ def test_status_human_prints_the_limits_and_names_no_secret(stub, capsys):
     assert "scaledown 2s" in out
     assert "token id present, token secret present" in out
     assert TOKEN_ID not in out and TOKEN_SECRET not in out
+
+
+def test_status_surfaces_a_priced_ceiling_from_the_shipped_pin(stub, monkeypatch, capsys):
+    """A priced pin reports its own ceiling, in the envelope and in the human block."""
+    pinned = {"priced": True, "conservative_ceiling_usd_micros": 660000,
+              "conservative_ceiling_usd": 0.66, "max_run_seconds": 600}
+    monkeypatch.setattr(cli, "_machine", lambda: SimpleNamespace(deployment_pricing=lambda: pinned))
+
+    status, payload, _, _ = run(capsys, ["status", "--json"])
+    assert status == 0 and payload["pricing"] == pinned
+
+    status, _, out, _ = run(capsys, ["status"])
+    assert status == 0 and "conservative ceiling $0.660000 for <=600s" in out
+
+
+def test_status_human_names_the_unpriced_pin_until_an_operator_records_it(stub, capsys):
+    status, _, out, _ = run(capsys, ["status"])
+
+    assert status == 0
+    assert "pricing: unpriced (operator pin required)" in out
 
 
 # -- emit-overlay ------------------------------------------------------------------------------------

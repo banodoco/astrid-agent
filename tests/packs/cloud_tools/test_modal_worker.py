@@ -277,6 +277,26 @@ def test_the_pin_names_the_l40s_the_h3_weights_volume_and_a_600_second_call():
     assert "2xL40S" in module.gpu_refusal([("L40S", 2)], "L40S")
 
 
+def test_deployment_pricing_stays_unpriced_while_no_price_card_is_pinned():
+    """The shipped unpinned state: an unknown price stays unknown (``None``), never zero."""
+    module = sys.modules[type(load_machine()._entry).__module__]
+    assert all(module.DEPLOYMENT[key] is None for key in PRICE_KEYS)
+    assert module.deployment_pricing() == {
+        "priced": False, "conservative_ceiling_usd_micros": None,
+        "conservative_ceiling_usd": None, "max_run_seconds": 600}
+
+
+def test_deployment_pricing_exposes_the_one_authoritative_ceiling_when_priced():
+    """A complete price card yields the conservative ceiling exactly as ``conservative_ceiling`` does."""
+    module = sys.modules[type(load_machine()._entry).__module__]
+    deployment = {**module.DEPLOYMENT, "usd_micros_per_second": 1000, "setup_usd_micros": 20000,
+                  "storage_usd_micros": 30000, "transfer_usd_micros": 10000}
+
+    assert module.deployment_pricing(deployment) == {
+        "priced": True, "conservative_ceiling_usd_micros": 600 * 1000 + 60000,
+        "conservative_ceiling_usd": 0.66, "max_run_seconds": 600}
+
+
 def test_a_deployment_without_the_pinned_gpu_is_refused_before_any_spawn(setup, stub):  # noqa: F811 - fixture imported above
     s = setup
     stub.gpu = "H100"

@@ -17,11 +17,13 @@ subcommand issues, reads or widens a paid call approval — approving a paid cal
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import shlex
 import subprocess
 import sys
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -46,6 +48,10 @@ CACHE_VOLUME = modal_worker.VOLUME
 OVERLAY_ENV = modal_worker.OVERLAY_ENV
 #: The one file ``modal deploy`` is pointed at.
 WORKER = Path(modal_worker.__file__).resolve()
+
+#: The pack's own ``generation.machine`` entry, loaded by path exactly as the registry loads it,
+#: so ``status`` reports the pricing of the same shipped pin every submission is validated against.
+MACHINE = Path(__file__).resolve().parent / "extensions" / "generation.machine" / "machine.py"
 #: The deployed functions ``status`` reports, in the order a reader checks them.
 FUNCTIONS = (JOB_FUNCTION, CHECK_FUNCTION, SYNC_FUNCTION)
 #: A volume listing is a diagnostic, not an inventory: it is capped and never fails the command.
@@ -153,6 +159,22 @@ def _provider_binding() -> dict[str, Any]:
     }
 
 
+@lru_cache(maxsize=1)
+def _machine() -> Any:
+    """The pack's ``generation.machine`` module, imported once, read-only, from its own file."""
+    spec = importlib.util.spec_from_file_location("_astrid_cloud_tools_machine", MACHINE)
+    if spec is None or spec.loader is None:  # pragma: no cover - the file ships with the pack
+        raise CliRefusal(f"the machine entry {MACHINE} is not importable", code="machine_unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def deployment_pricing() -> dict[str, Any]:
+    """The shipped pin's authoritative price summary: unpriced stays ``None``, never zero."""
+    return _machine().deployment_pricing()
+
+
 # -- status ----------------------------------------------------------------------------------------
 
 
@@ -229,7 +251,7 @@ def _status(args: argparse.Namespace) -> int:
                "timeout": run_job["timeout"],
                "autoscaler": _autoscaler_report(modal, client, app, environment, JOB_FUNCTION),
                "functions": functions, "volume": _volume_report(modal, client, environment),
-               "credentials": _provider_binding(), "notes": notes}
+               "credentials": _provider_binding(), "pricing": deployment_pricing(), "notes": notes}
     return _succeed(payload, as_json=args.json, human=_status_human(payload))
 
 
@@ -245,10 +267,19 @@ def _status_human(payload: Mapping[str, Any]) -> str:
         f"  autoscaler min {autoscaler.get('min_containers')} max {autoscaler.get('max_containers')}"
         f" scaledown {autoscaler.get('scaledown_window')}s",
         f"  volume {volume['name']}: {listing}",
+        f"  {_pricing_human(payload['pricing'])}",
         f"  token id {payload['credentials']['token_id']},"
         f" token secret {payload['credentials']['token_secret']}",
     ]
     return "\n".join(lines + [f"  note: {note}" for note in payload["notes"]])
+
+
+def _pricing_human(pricing: Mapping[str, Any]) -> str:
+    """One line: the pin's price, or the honest statement that no price is pinned yet."""
+    if not pricing["priced"]:
+        return "pricing: unpriced (operator pin required)"
+    return (f"conservative ceiling ${pricing['conservative_ceiling_usd']:.6f}"
+            f" for <={pricing['max_run_seconds']}s")
 
 
 # -- emit-overlay ----------------------------------------------------------------------------------

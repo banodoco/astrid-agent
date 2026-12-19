@@ -226,6 +226,26 @@ def conservative_ceiling(deployment: Mapping[str, Any]) -> int:
     return seconds + sum(prices[1:])
 
 
+def deployment_pricing(deployment: Mapping[str, Any] = DEPLOYMENT) -> dict[str, Any]:
+    """The pin's authoritative price summary, read-only, for operators and agents alike.
+
+    ``conservative_ceiling_usd_micros`` is exposed only from the one authoritative
+    calculation (:func:`conservative_ceiling`) and never synthesized: an unpriced
+    pin stays explicitly unknown (``None``), not zero. The ceiling is what one
+    call can cost for the full ``max_run_seconds``, including setup, storage and
+    transfer.
+    """
+    max_run_seconds = deployment["max_run_seconds"]
+    try:
+        ceiling = conservative_ceiling(deployment)
+    except UnknownPriceError:
+        return {"priced": False, "conservative_ceiling_usd_micros": None,
+                "conservative_ceiling_usd": None, "max_run_seconds": max_run_seconds}
+    return {"priced": True, "conservative_ceiling_usd_micros": ceiling,
+            "conservative_ceiling_usd": round(ceiling / 1_000_000, 6),
+            "max_run_seconds": max_run_seconds}
+
+
 def validate_policy(policy: Mapping[str, Any]) -> None:
     """Check the policy shape and the price card offline: no binding, approval read or transport."""
     if not isinstance(policy, Mapping) or policy.get("kind") != "modal":

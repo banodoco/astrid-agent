@@ -10,24 +10,61 @@ description: >
 
 ## Situation → command
 
+The canonical CLI is **`astrid generate ...`**: every generation step is spelled `astrid generate
+<verb>`, never `astrid generation`. Operator and deployment steps are spelled `astrid cloud_tools
+<verb>`. `astrid generate <command> --help` and `astrid cloud_tools <command> --help` list each
+command's flags; every command here takes `--json`.
+
+### The golden path, in order
+
+| # | Situation | Command |
+| --- | --- | --- |
+| 1 | What is deployed in `astrid-cloud-tools/main`, and is it priced? | `astrid cloud_tools status --json` — image, GPUs, autoscaler, cache volume and the pin's `pricing` |
+| 2 | Import a raw ComfyUI API workflow, declaring its custom nodes | `astrid generate import <wf.api.json> --out <dir> --add <repo_url>@<40-hex>:<ClassA,ClassB> --json` |
+| 3 | Preview what that workflow needs (models, digests, nodes) | `astrid generate requirements <wf.api.json> --placement modal --dry-run --json` |
+| 4 | Compile the resolved plan into an overlay, offline | `astrid cloud_tools emit-overlay <plan.json> --name <name> --out <overlay.json>` |
+| 5 | Deploy the layered Modal image (operator) | `astrid cloud_tools deploy --overlay <name_or_path> --dry-run --json`, then re-run without `--dry-run` |
+| 6 | Fetch and verify the overlay's SHA-256 checkpoints on CPU (operator) | `astrid cloud_tools sync-models --overlay <name_or_path> --dry-run --json`, then re-run without `--dry-run` |
+| 7 | Quote one paid call, read-only | `astrid generate workflow <dir>/workflow.py --placement modal --max-lifetime 600 --input seed=1234 --input image=<path> --dry-run --json` |
+| 8 | Approve the spend (human operator only — see the boundary below) | the agent stops at the ready quote and hands the operator its `provider_binding`, `request_sha256` and `project_id`; the operator returns `--approval-ref <64-hex>` |
+| 9 | Inspect any run, succeeded or failed | `astrid generate inspect [task_id] --json` (`--nodes <name>` narrows to one node, `--trace` adds the event trail) |
+
+### More situations
+
 | Situation | Command |
 | --- | --- |
-| What is deployed in `astrid-cloud-tools/main` — image, GPUs, autoscaler, cache? | `astrid cloud_tools status` |
 | Is the pinned worker deployed at all? | `astrid cloud_tools status` — exits `2`, `not deployed`, when it is not |
-| What exactly will a workflow need (models, digests, custom nodes)? | `astrid generate requirements <workflow.json> --json` |
-| Turn that resolved plan into an overlay, offline and deterministically | `astrid cloud_tools emit-overlay PLAN.json --name NAME [--out FILE]` |
-| What would `modal deploy` run, and with which overlay digests? | `astrid cloud_tools deploy --overlay NAME_OR_PATH --dry-run` |
-| Deploy the pinned worker | `astrid cloud_tools deploy --overlay NAME_OR_PATH` |
-| Bring a raw ComfyUI API workflow into a bundle | `astrid generate import FILE --id ID` |
 | Run an unregistered bundle or UI workflow | `astrid generate workflow <bundle>` |
-| What did one attempt actually queue, and did it deliver? | `astrid generate inspect [TARGET] [--json]` |
 | Which checkpoints is this deployment missing? | `astrid cloud_tools sync-models --overlay NAME_OR_PATH --dry-run` |
-| Fetch and verify those checkpoints on the worker's CPU | `astrid cloud_tools sync-models --overlay NAME_OR_PATH` |
+| What did one attempt actually queue, and did it deliver? | `astrid generate inspect [TARGET] --json` |
 
-Everything is offline, read-only or `--dry-run` until an operator invokes it for real: nothing in
-this pack deploys, syncs or spends on its own, and no command here approves, widens or reads a paid
-call approval — consent stays the host's job (Plan 133 custody). `astrid cloud_tools <command>
---help` lists each command's flags; every command takes `--json`.
+## The spend-approval boundary
+
+Every step above is read-only, offline or `--dry-run` until an operator runs step 5 or 6 for real.
+No command here deploys, syncs or spends on its own, and no command here approves, widens or reads a
+paid call approval — consent stays the host's job (Plan 133 custody).
+
+An autonomous agent MUST STOP at step 7. A ready quote is not a licence to spend: the agent cannot
+mint `--approval-ref`, and fabricating, guessing or reusing one is refused. Instead it hands the
+human operator exactly three things — the quote's `provider_binding`, its `request_sha256` and the
+`project_id` — and waits. The operator approves the spend out of band and returns the 64-hex
+`--approval-ref`; only then does the agent re-run step 7 without `--dry-run`.
+
+## Pricing is authoritative, or explicitly unknown
+
+`astrid cloud_tools status --json` carries a `pricing` object computed only from the pin's recorded
+price card (`DEPLOYMENT` in `machine.py`), never synthesized:
+
+```json
+{"priced": false, "conservative_ceiling_usd_micros": null,
+ "conservative_ceiling_usd": null, "max_run_seconds": 600}
+```
+
+While no price card is recorded the ceiling stays `null` — never `0` — and the human block reads
+`pricing: unpriced (operator pin required)`. Once an operator records all four prices
+(`usd_micros_per_second`, `setup_usd_micros`, `storage_usd_micros` and `transfer_usd_micros`) the
+same command reports `priced: true` with the conservative ceiling, e.g. `conservative ceiling
+$0.660000 for <=600s`. Never invent a price, and never read an unpriced job as free.
 
 `cloud_tools` contributes the `modal` generation machine. Each approved
 generation job becomes one call of the pinned Modal worker
@@ -55,6 +92,9 @@ to the pinned worker.
    prices `usd_micros_per_second`, `setup_usd_micros`, `storage_usd_micros`
    and `transfer_usd_micros`. The record ships with the image and prices
    unset, so every submission is refused until a release owner records them.
+   Confirm the pin took effect with `astrid cloud_tools status --json`: `pricing.priced` turns
+   `true` only once all four prices are recorded, and stays `false` (never a `0` ceiling) until
+   then.
 
 ## Layered overlays
 
