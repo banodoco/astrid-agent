@@ -189,9 +189,19 @@ def _dispatch(raw: list[str]) -> int:
 
 
 def _configure_process_control() -> None:
-    from astrid.core.execution.platform_helpers import configure_process_control_from_install
+    try:
+        from astrid.core.execution.platform_helpers import configure_process_control_from_install
 
-    configure_process_control_from_install()
+        configure_process_control_from_install()
+    except ModuleNotFoundError as exc:
+        # Runtime absent (e.g. `python -S`): process-control configuration is
+        # best-effort for a missing Runtime, and command dispatch reports the
+        # missing dependency in its structured diagnostic instead.
+        name = exc.name or ""
+        if name == "runtime_protocol" or name.startswith("runtime_protocol."):
+            return
+        raise
+
 
 
 if __name__ == "__main__":
