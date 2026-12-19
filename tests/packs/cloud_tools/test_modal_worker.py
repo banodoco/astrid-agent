@@ -6,8 +6,10 @@ import base64
 import hashlib
 import importlib.util
 import json
+import shutil
+import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
 import modal
@@ -31,6 +33,7 @@ from tests.packs.cloud_tools.test_submit import (  # noqa: E402
 )
 
 PACK = Path(modal_worker.__file__).parent
+REPO_ROOT = PACK.resolve().parents[2]
 CLIP = b"clip-bytes"
 
 
@@ -342,6 +345,125 @@ def test_the_image_recipe_is_pinned_in_the_worker_manifest():
     assert sum("requirements.txt" in command for command in commands) == 3
     with pytest.raises(Exception, match="image recipe"):
         modal_worker.image_recipe(SimpleNamespace(image=None))
+
+
+# -- the image ships the package the container imports -----------------------------------------------
+
+
+def record_image_mounts(monkeypatch):
+    """Record the local sources ``worker_image`` mounts, without deploying or building anything."""
+    mounts = {"sources": [], "files": []}
+
+    def python_source(self, *modules, copy=False, ignore=None):
+        mounts["sources"].append((modules, ignore))
+        return self
+
+    def local_file(self, local_path, remote_path, copy=False):
+        mounts["files"].append((Path(local_path), remote_path))
+        return self
+
+    monkeypatch.setattr(modal.Image, "add_local_python_source", python_source)
+    monkeypatch.setattr(modal.Image, "add_local_file", local_file)
+    return mounts
+
+
+def staged_container_root(tmp_path, mounts):
+    """Materialise exactly the files the mounts put in the container, outside any checkout.
+
+    An empty ``ignore`` keeps every file of the package; modal's default matcher keeps only ``.py``.
+    """
+    root = tmp_path / "container-root"
+    for modules, ignore in mounts["sources"]:
+        keeps_everything = isinstance(ignore, (list, tuple)) and not ignore
+        for module in modules:
+            for path in (REPO_ROOT / module).rglob("*"):
+                relative = path.relative_to(REPO_ROOT / module)
+                if not path.is_file() or (not keeps_everything and relative.suffix != ".py"):
+                    continue
+                target = root / module / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, target)
+    for local, remote in mounts["files"]:
+        target = root / PurePosixPath(remote).relative_to("/root")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(local, target)
+    return root
+
+
+def test_the_worker_image_ships_the_project_metadata_and_every_pack_resource(monkeypatch, tmp_path):
+    mounts = record_image_mounts(monkeypatch)
+    modal_worker.worker_image()
+    assert mounts["files"] == [(REPO_ROOT / name, f"/root/{name}") for name in modal_worker.REPO_INPUTS]
+    assert len(mounts["sources"]) == 1
+    modules, ignore = mounts["sources"][0]
+    assert modules == ("astrid",) and list(ignore) == []
+    root = staged_container_root(tmp_path, mounts)
+    for name in modal_worker.REPO_INPUTS:
+        assert (root / name).read_bytes() == (REPO_ROOT / name).read_bytes()
+    pack = root / "astrid" / "packs" / "cloud_tools"
+    assert sorted(path.name for path in pack.iterdir() if path.suffix != ".py") == [
+        "docs", "extensions", "pack.yaml", "worker-manifest.json"]
+
+
+# The container has no installed ``astrid`` distribution: only the mounted sources. ``version.py``
+# falls back to the project metadata, which is why the image mounts ``pyproject.toml``.
+STAGED_IMPORT = """
+import importlib.metadata as metadata
+import pathlib
+import sys
+
+stage = pathlib.Path(sys.argv[1]).resolve()
+metadata.version = lambda name: (_ for _ in ()).throw(metadata.PackageNotFoundError(name))
+sys.meta_path[:] = [finder for finder in sys.meta_path if "__editable__" not in type(finder).__module__]
+sys.path.insert(0, str(stage))
+import astrid
+import astrid.version
+from astrid.packs.cloud_tools import modal_worker
+
+print(pathlib.Path(astrid.__file__).resolve())
+print(astrid.version.ASTRID_VERSION)
+print(modal_worker.image_recipe()["base_python"])
+print(",".join(modal_worker.REPO_INPUTS), modal_worker.CHECK_DEADLINE_S)
+"""
+
+
+def test_a_staged_worker_imports_and_reads_its_pack_data_without_the_checkout(monkeypatch, tmp_path):
+    mounts = record_image_mounts(monkeypatch)
+    modal_worker.worker_image()
+    root = staged_container_root(tmp_path, mounts)
+    done = subprocess.run([sys.executable, "-c", STAGED_IMPORT, str(root)],
+                          capture_output=True, text=True, cwd=tmp_path, timeout=300)
+    assert done.returncode == 0, done.stderr
+    shown = done.stdout.split()
+    assert shown[0] == str(root / "astrid" / "__init__.py")
+    assert shown[1] == (REPO_ROOT / "pyproject.toml").read_text().split('version = "')[1].split('"')[0]
+    assert shown[2] == "3.12"  # the pack's worker-manifest.json was read from the staged tree
+    assert shown[3] == "pyproject.toml,runtime.lock.json" and int(shown[4]) > 0
+
+
+# -- the CPU preflight has a finite client deadline ------------------------------------------------
+
+
+class WedgedCheck:
+    """A stalled CPU-check double: the call is spawned but never reports."""
+
+    def __init__(self, error):
+        self.seen = []
+        self._error = error
+
+    def get(self, timeout=None):
+        self.seen.append(timeout)
+        raise self._error
+
+
+def test_a_stalled_cpu_check_times_out_with_a_clear_error_and_no_gpu_call():
+    """The host's own deadline ends the wait, so a wedged check never reaches a paid call."""
+    module = sys.modules[type(load_machine()._entry).__module__]
+    assert 0 < modal_worker.CHECK_DEADLINE_S < float("inf")
+    call = WedgedCheck(TimeoutError("the call did not report"))
+    with pytest.raises(MachineRunError, match="did not report within 600s"):
+        module.wait_for_check(call)
+    assert call.seen == [modal_worker.CHECK_DEADLINE_S]
 
 
 # -- the host approval issuer ----------------------------------------------------------------------------
