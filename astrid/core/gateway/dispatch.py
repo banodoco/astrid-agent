@@ -140,7 +140,11 @@ def _dispatch_status(args: list[str]) -> int:
             mode="shared" if parsed.shared else "local",
             command="status",
         )
-    except (RuntimeCLIError, ValueError) as exc:
+    except (RuntimeCLIError, ModuleNotFoundError, ValueError) as exc:
+        if isinstance(exc, ModuleNotFoundError):
+            missing = exc.name or ""
+            if missing != "runtime_protocol" and not missing.startswith("runtime_protocol."):
+                raise
         payload = {
             "ok": False,
             "problem_code": getattr(exc, "code", "runtime_unavailable"),
@@ -333,7 +337,11 @@ def _dispatch_doctor(args: list[str]) -> int:
         from astrid.core.gateway.diagnostics import redact_for_shared
         report = dict(redact_for_shared(dict(observed.data))) if parsed.shared and observed else (dict(observed.data) if observed else {"ok": False})
         result_code = observed.returncode if observed else 1
-    except (RuntimeCLIError, ValueError) as exc:
+    except (RuntimeCLIError, ModuleNotFoundError, ValueError) as exc:
+        if isinstance(exc, ModuleNotFoundError):
+            missing = exc.name or ""
+            if missing != "runtime_protocol" and not missing.startswith("runtime_protocol."):
+                raise
         payload = {
             "ok": False,
             "problem_code": getattr(exc, "code", "runtime_unavailable"),
