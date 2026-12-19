@@ -38,7 +38,8 @@ _EXTENT_KEY = "astrid_composition_duration_frames"
 _ROOT = Path(__file__).resolve().parents[3]
 _REMOTION_ROOT = _ROOT / "remotion"
 _ROOT_TSX = _REMOTION_ROOT / "src" / "Root.tsx"
-_DURATION_CHUNK = "chunk-A6LVBEHN.js"
+_DURATION_SYMBOL = "getTimelineDurationInFrames"
+_DURATION_CHUNK_NAME = "duration-chunk.js"
 _COMPOSITION_PACKAGE = "@banodoco/timeline-composition"
 
 _ROOT_PROBE = r"""
@@ -188,15 +189,35 @@ def _composition_archive() -> Path:
     return archive
 
 
+
+def _duration_chunk(archive: Path) -> bytes:
+    """The pinned build's duration module, located by the symbol Root.tsx imports from it.
+
+    The composition build renames its ``chunk-*.js`` hashes between releases, so the probe
+    cannot name one; it reads the dist chunk that exports ``_DURATION_SYMBOL`` instead.
+    """
+
+    members = subprocess.run(
+        ["tar", "-tf", str(archive)], check=True, capture_output=True, text=True,
+    ).stdout.split()
+    found: bytes | None = None
+    for member in members:
+        name = member.rsplit("/", 1)[-1]
+        if not (member.startswith("package/dist/") and name.startswith("chunk-") and name.endswith(".js")):
+            continue
+        body = subprocess.run(
+            ["tar", "-xOf", str(archive), member], check=True, capture_output=True,
+        ).stdout
+        if _DURATION_SYMBOL.encode() in body:
+            assert found is None, f"more than one dist chunk exports {_DURATION_SYMBOL}"
+            found = body
+    assert found is not None, f"no dist chunk exports {_DURATION_SYMBOL} in {archive.name}"
+    return found
+
 def _root_probe(tmp_path: Path, props: dict[str, object]) -> dict[str, object]:
     archive = _composition_archive()
-    duration_path = tmp_path / _DURATION_CHUNK
-    extract = subprocess.run(
-        ["tar", "-xOf", str(archive), f"package/dist/{_DURATION_CHUNK}"],
-        check=True,
-        capture_output=True,
-    )
-    duration_path.write_bytes(extract.stdout)
+    duration_path = tmp_path / _DURATION_CHUNK_NAME
+    duration_path.write_bytes(_duration_chunk(archive))
     node = shutil.which("node")
     assert node is not None, "Root callback probe requires Node"
     typescript = (
