@@ -6,6 +6,9 @@ import base64
 import hashlib
 import importlib.util
 import json
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -342,6 +345,65 @@ def test_the_image_recipe_is_pinned_in_the_worker_manifest():
     assert sum("requirements.txt" in command for command in commands) == 3
     with pytest.raises(Exception, match="image recipe"):
         modal_worker.image_recipe(SimpleNamespace(image=None))
+
+
+# -- the shipped worker imports and loads its pack data without the checkout (M7a) ----------------------
+
+
+def stage_recipe(tmp_path: Path, *, omit: tuple[str, ...] = ()) -> Path:
+    """Stage exactly what ``worker_image`` ships: the ``astrid`` sources with every non-Python
+    resource (``add_local_python_source(..., ignore=[])``) and the checkout-root files the recipe
+    names, minus ``omit``. The container has no checkout, so nothing else is reachable."""
+    checkout = Path(modal_worker.__file__).parents[3]
+    stage = tmp_path / "root"
+    shutil.copytree(checkout / "astrid", stage / "astrid",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    for name in modal_worker.ROOT_METADATA_FILES:
+        if name not in omit:
+            shutil.copy(checkout / name, stage / name)
+    return stage
+
+
+def run_in_stage(stage: Path, program: str) -> subprocess.CompletedProcess:
+    """Run ``program`` the way the container does: only what the recipe shipped, no checkout."""
+    runner = "import sys; sys.path.insert(0, sys.argv[1]); " + program
+    return subprocess.run([sys.executable, "-c", runner, str(stage)], cwd=stage, capture_output=True,
+                          text=True, env={**os.environ, "PYTHONPATH": str(stage)})
+
+
+WORKER_IMPORT = ("from astrid.packs.cloud_tools import modal_worker as worker; "
+                 "print(worker.load_worker_manifest().image['base_python'])")
+VERSION_READ = "import astrid.version as version; print(version._source_version())"
+
+
+def test_the_shipped_worker_imports_and_loads_its_pack_data_without_the_checkout(tmp_path):
+    loaded = run_in_stage(stage_recipe(tmp_path), WORKER_IMPORT)
+    assert loaded.returncode == 0, loaded.stderr
+    assert loaded.stdout.strip() == "3.12"
+
+
+@pytest.mark.parametrize("program, missing", [
+    (WORKER_IMPORT, "runtime.lock.json"),
+    (VERSION_READ, "pyproject.toml"),
+])
+def test_a_stage_missing_a_shipped_root_file_reproduces_the_m7_import_failure(tmp_path, program, missing):
+    # M7's recorded failure: the sources alone ship neither root file, so the worker raises
+    # FileNotFoundError on import and the container crash-loops. Both are required.
+    loaded = run_in_stage(stage_recipe(tmp_path, omit=(missing,)), program)
+    assert loaded.returncode != 0 and missing in loaded.stderr
+
+
+# -- the CPU preflight is bounded client side (M7a) -----------------------------------------------------
+
+
+def test_a_stalled_cpu_check_times_out_with_a_clear_refusal_and_no_gpu_call(setup, stub, monkeypatch):  # noqa: F811 - fixture imported above
+    s = setup
+    s.job = graph_job(s.job, s.job.scratch / "graph.json", {"1": {"class_type": "KSampler"}})
+    monkeypatch.setattr(s.pin, "CHECK_DEADLINE_S", 0.05)
+    stub.state = "running"  # a hung or crash-looping check: the call never returns
+    with pytest.raises(MachineRunError, match="did not finish within"):
+        s.host.submit(s.job, cancelled=lambda: False)
+    assert stub.maps == ["fu-check"]  # the bounded refusal happened before any GPU call
 
 
 # -- the host approval issuer ----------------------------------------------------------------------------

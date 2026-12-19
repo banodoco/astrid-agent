@@ -79,6 +79,11 @@ MANIFEST_NAME = "manifest.json"
 #: How long past the pinned run limit the host keeps polling a call the provider
 #: still reports as running. The provider's own deadline ends the call first.
 POLL_GRACE_SECONDS = 60
+#: The host's own deadline for the CPU preflight call. A crash-looping or
+#: stalled check must refuse the job, never hang the run: the host gives the
+#: call this long, then cancels it. Generously above the deployed function's own
+#: 180s timeout so a slow cold start still finishes.
+CHECK_DEADLINE_S = 300.0
 POLICY_KEYS = frozenset({
     "kind", "engine", "machine_ref", "pack_digest", "lifecycle", "paid",
     "approval_ref", "consent", "gpu_types", MAX_LIFETIME_S,
@@ -360,6 +365,8 @@ def check_graph(transport: ModalTransport, deployment: Any, payload: bytes) -> N
     """Run the CPU-only preflight on a job that ships a ComfyUI graph, before any GPU call."""
     import json
 
+    from modal.exception import TimeoutError as ModalTimeoutError
+
     from astrid.packs.cloud_tools import modal_worker
     from astrid.packs.cloud_tools.transport import _sdk
 
@@ -372,8 +379,14 @@ def check_graph(transport: ModalTransport, deployment: Any, payload: bytes) -> N
     if shown != DEPLOYMENT["image_id"]:
         raise MachineRunError(f"the CPU check {deployment.app}/{modal_worker.CHECK_FUNCTION} runs image "
                               f"{shown}, not the pinned {DEPLOYMENT['image_id']}")
+    # Bounded client side (M7a): a crashed or stalled check must refuse the job, never hang the run.
+    call = check.spawn(payload)
     try:
-        report = json.loads(check.remote(payload))
+        report = json.loads(call.get(timeout=CHECK_DEADLINE_S))
+    except (TimeoutError, ModalTimeoutError) as exc:
+        call.cancel()
+        raise MachineRunError(
+            f"the CPU check of the job's graph did not finish within {CHECK_DEADLINE_S:g}s") from exc
     except Exception as exc:  # noqa: BLE001 - a failed or unreachable check never reaches the GPU
         raise MachineRunError(f"the CPU check of the job's graph failed: {exc}") from exc
     problems = report.get("problems") if isinstance(report, dict) and report.get("checked") is True else None

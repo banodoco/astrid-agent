@@ -76,6 +76,10 @@ RESULT_SCHEMA = "astrid.cloud_tools.result/v1"
 CHECK_SCHEMA = "astrid.cloud_tools.check/v1"
 MANIFEST_NAME = "manifest.json"
 JOB_NAME = "job.json"
+#: The checkout-root files the worker reads at import from its mount root. ``astrid.version`` reads
+#: the project metadata and ``astrid_commands`` reads the runtime lock, so both must be shipped
+#: beside the ``astrid`` package: the container has no checkout.
+ROOT_METADATA_FILES = ("pyproject.toml", "runtime.lock.json")
 COMFY_ROOT = "/comfy"
 VIBECOMFY_ROOT = "/vibecomfy"
 RUNTIME_ROOT = "/astrid-runtime"
@@ -166,7 +170,13 @@ def worker_image(manifest=None) -> "modal.Image":
         .run_commands(*engine_commands(recipe), *astrid_commands())
     )
     dependencies = [requirement for requirement in requires("astrid") or [] if "extra ==" not in requirement]
-    return image.pip_install(*dependencies).add_local_python_source("astrid")
+    # The container has no checkout. Ship the checkout-root files the worker reads, and keep every
+    # non-Python pack resource (pack.yaml, docs, extension manifests) beside the sources: the SDK
+    # default ships only ``*.py``, which crash-loops the container on import.
+    shipped = image.pip_install(*dependencies)
+    for name in ROOT_METADATA_FILES:
+        shipped = shipped.add_local_file(name, f"/root/{name}")
+    return shipped.add_local_python_source("astrid", ignore=[])
 
 
 app = modal.App(APP_NAME, tags=APP_TAG)
