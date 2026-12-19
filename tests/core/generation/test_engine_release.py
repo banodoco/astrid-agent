@@ -191,16 +191,43 @@ print(json.dumps({s.name:{'repository':s.pin.repository,'revision':s.pin.revisio
     }
 
 
-def test_plain_comfyui_release_handoff_requires_the_same_cli_engine():
-    kwargs = dict(archive='/release.zip', sha256='a' * 64, retain='/retained', root='/engine', engine='comfyui')
-    args = ('engines', 'status', 'comfyui', '--root', '/engine')
-    argv = release.release_cli_argv(**kwargs, cli_args=args)
-    assert argv[argv.index('--engine') + 1] == 'comfyui'
-    assert argv[-len(args):] == args
+def test_release_handoff_selects_the_declared_engine_not_a_fixed_name(tmp_path):
+    inp = dict(archive='/release.zip', sha256='a' * 64, retain='/retained', root='/engine')
+    for engine in ('comfyui', 'wan2gp'):
+        args = ('engines', 'status', engine, '--root', '/engine')
+        argv = release.release_cli_argv(**inp, engine=engine, cli_args=args)
+        assert argv[argv.index('--engine') + 1] == engine
+        assert argv[-len(args):] == args
+    # The CLI engine must match the requested ``--engine``; an unknown token is refused.
     with pytest.raises(release.ReleaseError, match='handoff engine'):
-        release.release_cli_argv(**kwargs, cli_args=('engines', 'status', 'unknown', '--root', '/engine'))
+        release.release_cli_argv(**inp, engine='comfyui',
+                                 cli_args=('engines', 'status', 'wan2gp', '--root', '/engine'))
     with pytest.raises(release.ReleaseError, match='unsupported handoff engine'):
-        release._handoff_recipe('/unread', engine='unknown')
+        release._handoff_recipe('/unread', engine='Not An Engine')
+    # Two engines on one platform each resolve by identity, never by recipe order.
+    for engine, pack in (('comfyui', 'vibecomfy'), ('wan2gp', 'wan2gp')):
+        recipe = {'schema': 'astrid.engine-recipe.v1', 'engine': engine,
+                  'platform': 'linux-x86_64-cu130', 'primary_environment': 'env',
+                  'environments': [{'name': 'env', 'relative_path': f'runtime/{engine}',
+                                    'python_version': '3.12.10', 'uv_version': '0.11.32'}]}
+        raw = json.dumps(recipe).encode()
+        rel = f'packs/{pack}/recipe.linux-cu130.json'
+        ref = tmp_path / 'site/astrid' / rel
+        ref.parent.mkdir(parents=True, exist_ok=True)
+        ref.write_bytes(raw)
+        manifest = tmp_path / 'site/astrid/packs' / pack / 'extensions/generation.engine'
+        manifest.mkdir(parents=True, exist_ok=True)
+        (manifest / f'{engine}.yaml').write_text(
+            'api: 1\nrecipes:\n  - platform: linux-x86_64-cu130\n'
+            f'    path: {rel}\n    sha256: "{hashlib.sha256(raw).hexdigest()}"\n')
+    assert release._handoff_recipe(str(tmp_path), engine='comfyui')['relative_path'] == 'runtime/comfyui'
+    assert release._handoff_recipe(str(tmp_path), engine='wan2gp')['relative_path'] == 'runtime/wan2gp'
+    # An engine whose tree admits no linux recipe is refused, not resolved by order.
+    (tmp_path / 'site/astrid/packs/wan2gp/extensions/generation.engine/wan2gp.yaml').write_text(
+        'api: 1\nrecipes:\n  - platform: windows-x86_64-cu128\n    path: packs/wan2gp/w.json\n'
+        f'    sha256: "{"c" * 64}"\n')
+    with pytest.raises(release.ReleaseError, match='unique handoff recipe'):
+        release._handoff_recipe(str(tmp_path), engine='wan2gp')
 
 
 def test_fixture_cannot_launch_install_or_startup(archive_fixture):

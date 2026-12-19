@@ -43,11 +43,14 @@ REQUIRED = (
 )
 
 
-# The default handoff stays with the audiovisual entry. Explicit plain-ComfyUI selection uses its own
-# hash-indexed recipe; expected identity always comes from the verified tree.
+# Any declared engine selects its own hash-indexed recipe; expected identity
+# always comes from the verified tree, never from a fixed engine name.
+
 HANDOFF_ENGINE = 'comfyui'
 HANDOFF_PLATFORM = 'linux-x86_64-cu130'
 HANDOFF_SCHEMA = 'astrid.release-python.v1'
+_ENGINE = re.compile(r'^[a-z][a-z0-9-]*$')
+
 # Bootstrap children get ONLY these inherited public variables plus the
 # recipe overlay: no agent/owner/bridge tokens, provider keys, SSH material,
 # or inherited UV_*/PYTHON* configuration.
@@ -444,7 +447,7 @@ def _recipe_rows(text):
 
 def _handoff_recipe(release, *, engine=HANDOFF_ENGINE):
     """Primary environment of the hash-indexed recipe inside a VERIFIED tree."""
-    if engine != HANDOFF_ENGINE:
+    if not isinstance(engine, str) or not _ENGINE.fullmatch(engine):
         raise ReleaseError('unsupported handoff engine')
     site = Path(release) / 'site/astrid'
     try:
@@ -607,8 +610,14 @@ def release_cli_argv(*, archive, sha256, retain, root, cli_args, seconds=1800,
             '--engine', engine, '--', *cli_args)
 
 
+def _engine_token(value):
+    if not isinstance(value, str) or not _ENGINE.fullmatch(value):
+        raise argparse.ArgumentTypeError('engine must be a lowercase token')
+    return value
+
+
 def _cli_engine(cli_args, engine):
-    if (engine not in {HANDOFF_ENGINE, 'comfyui'} or len(cli_args) < 3
+    if (not isinstance(engine, str) or not _ENGINE.fullmatch(engine) or len(cli_args) < 3
             or cli_args[0] != 'engines' or cli_args[1] not in {'install', 'status'}
             or cli_args[2] != engine):
         raise ReleaseError('canonical CLI arguments must select the handoff engine')
@@ -667,7 +676,7 @@ def main(argv=None):
             extract.add_argument('--root', required=True)
         if name in ('prepare-python', 'cli'):
             extract.add_argument('--seconds', type=float, default=1800)
-            extract.add_argument('--engine', choices=(HANDOFF_ENGINE, 'comfyui'), default=HANDOFF_ENGINE)
+            extract.add_argument('--engine', type=_engine_token, default=HANDOFF_ENGINE)
         if name == 'cli':
             extract.add_argument('cli_args', nargs='+')
     args = parser.parse_args(argv)
