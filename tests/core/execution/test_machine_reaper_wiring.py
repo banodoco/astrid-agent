@@ -22,7 +22,7 @@ from astrid.core.execution.machine_attempts import _ProcessEvidence, SQLiteMachi
 from astrid.core.execution.machine_reaper import REAP_INTERVAL_S, MachineReapScheduler, read_call_records
 from astrid.core.execution.machine_run import MachineAttempt, MachineJob, MachineRunError
 from astrid.core.pack.identity import pack_digest
-from astrid.sdk import storage_root
+from astrid.sdk.storage_root import DATA_ROOT_ENV
 from tests.packs.cloud_tools.test_submit import (  # noqa: E402,F401 - fixtures imported
     PRICED,
     pin,
@@ -132,9 +132,15 @@ def _until(predicate, timeout=15.0):
 
 @pytest.fixture
 def journal_root(tmp_path, monkeypatch):
-    """The host journal lives under this test's data root."""
-    root = tmp_path / "data"
-    monkeypatch.setattr(storage_root, "resolve_runtime_data_root", lambda **_: root)
+    """The host journal lives under this test's data root.
+
+    Point the shared resolver -- the one the journal, the reaper and
+    ``PaidCallApproval`` all read -- at this test's root. Replacing the resolver
+    itself would move only the journal and leave the approval where
+    ``OfflineApprover`` wrote it, which is how a host refuses a paid call.
+    """
+    root = tmp_path / "host-state"
+    monkeypatch.setenv(DATA_ROOT_ENV, str(root))
     return root
 
 
