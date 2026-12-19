@@ -21,6 +21,7 @@ from typing import Any
 from .contributions import ContributionSnapshot
 
 PIN_FILE = Path(__file__).parents[1] / 'testkit/engine.json'
+_MISSING = object()
 _FORWARD_HOOK_FIELDS = ('_forward_hooks', '_forward_pre_hooks', '_forward_hooks_with_kwargs',
                         '_forward_pre_hooks_with_kwargs', '_forward_hooks_always_called')
 
@@ -438,7 +439,7 @@ class _Observer:
             for owner in set(current) | set(self.globals):
                 old, new = self.globals.get(owner, {}), current.get(owner, {})
                 for key in set(old) | set(new):
-                    if old.get(key) != new.get(key):
+                    if old.get(key, _MISSING) != new.get(key, _MISSING):
                         self.findings.add(f'global patch: {owner}.{key}')
             instances = self._instances()
             changed_modules = set()
@@ -462,7 +463,7 @@ class _Observer:
                 for key in set(old) | set(attrs):
                     if not name and key in lifecycle and self.phase == 'step':
                         continue
-                    if old.get(key) != attrs.get(key):
+                    if old.get(key, _MISSING) != attrs.get(key, _MISSING):
                         path = f'{name}.{key}' if name else key
                         self.surfaces.add(f'object_patch:{path}')
             from aiohttp.web_routedef import RouteDef, StaticDef
@@ -682,20 +683,30 @@ class _Observer:
         original_builtin_open = builtins.open
         original_wrappers = extension.get_all_wrappers
         original_getitem = os_module._Environ.__getitem__
+        original_env_iter = os_module._Environ.__iter__
         observer = self
         self._custom_open = local()
 
+        def reads_provider_environment(frame):
+            # Torch can read its own tuning variables during the engine step.
+            while observer.active and frame:
+                filename = frame.f_code.co_filename
+                if any(filename == root or filename.startswith(str(Path(root).parent) + os.sep)
+                       for root in observer.roots):
+                    return True
+                frame = frame.f_back
+            return False
+
         def getenv(env, key):
-            if observer.active:
-                # Restrict this finding to a provider's execution stack; torch
-                # internals can read their own process-level tuning variables.
-                frame = sys._getframe(1)
-                while frame:
-                    if any(frame.f_code.co_filename == root or frame.f_code.co_filename.startswith(str(Path(root).parent) + os.sep) for root in observer.roots):
-                        observer.findings.add(f'environment read: {os.fsdecode(key)}')
-                        break
-                    frame = frame.f_back
+            if reads_provider_environment(sys._getframe(1)):
+                observer.findings.add(f'environment read: {os.fsdecode(key)}')
             return original_getitem(env, key)
+
+        def iter_environment(env):
+            for key in original_env_iter(env):
+                if reads_provider_environment(sys._getframe(1)):
+                    observer.findings.add(f'environment read: {os.fsdecode(key)}')
+                yield key
 
         def wrappers(kind, options, is_model_options=False):
             if options is not None and all(options is not old for old in observer.options):
@@ -913,6 +924,7 @@ class _Observer:
         __import__(os.name).utime = utime
         extension.get_all_wrappers = wrappers
         os_module._Environ.__getitem__ = getenv
+        os_module._Environ.__iter__ = iter_environment
         def observe_global_registration(original):
             def register(*args, **kwargs):
                 if observer.active:

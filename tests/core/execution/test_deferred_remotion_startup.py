@@ -16,6 +16,7 @@ from tests.test_generic_host import _IdleReadinessRuntime, _write_manifest
 
 
 @pytest.mark.parametrize("outcome", ["success", "optional_failure", "custody_failure"])
+@pytest.mark.usefixtures("restore_generic_host_stop_handlers")
 def test_cli_ready_does_not_wait_for_validation_but_render_does(
     installed_runtime, tmp_path, monkeypatch, outcome,
 ):
@@ -115,7 +116,8 @@ def test_cli_ready_does_not_wait_for_validation_but_render_does(
                 assert not host._preflight("test.render", full_remotion=False)[0].ready
             else:
                 message = ("partial npm installation" if outcome == "custody_failure" else
-                           "missing or invalid launch validation; explicit owned validation required")
+                           "missing or invalid launch validation; explicit owned validation required: "
+                           "restart the Astrid Runtime after installing or changing the Remotion packages, then retry")
                 with pytest.raises(generic_host.HostError, match=message):
                     rendering.result(timeout=10)
                 assert not dispatched.is_set()

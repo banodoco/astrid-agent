@@ -445,14 +445,20 @@ def test_renewal_reports_only_semantic_progress_and_never_begins_after_deadline(
         time.sleep(0.13)
         assert [progress for _, progress in pulses if progress is not None] == [
             {"phase": "work", "percent": 10}, {"phase": "work", "percent": 20}]
-        time.sleep(0.2)
+        # The first-seen phase slid the deadline once (astrid-dev#3270); a percent
+        # change alone does not, so the attempt still times out well before here.
+        time.sleep(0.3)
         assert kwargs["cancelled"]()
         raise HostCancelled("deadline interrupted invocation")
 
     monkeypatch.setattr(case.host, "_run_command_definition", execute)
     case.host.run_task(case.task, lease_token="lease-result")
     assert_failed(case, launched, code="timeout")
-    assert pulses and all(at - launched < 0.5 for at, _ in pulses)
+    # A new phase moves the deadline to its observation + deadline_seconds; that
+    # observation precedes the pulse that reports it, so this bounds the slid
+    # deadline from above. No renewal may begin after it.
+    slid_deadline = next(at for at, progress in pulses if progress is not None) + 0.5
+    assert pulses and all(at < slid_deadline for at, _ in pulses)
     assert len([p for _, p in pulses if p == {"phase": "work", "percent": 10}]) == 1
     assert len([p for _, p in pulses if p == {"phase": "work", "percent": 20}]) == 1
 

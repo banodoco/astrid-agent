@@ -1,10 +1,12 @@
 # Render, inspect, transfer and worlds
 
+> Not the default route: detached JSON checkout and bundle publishing are held. Author timelines with `Timeline` (see the [timeline skill](../../../timeline/docs/SKILL.md)).
+
 Timeline writes belong to the [timeline skill](../../../timeline/docs/SKILL.md).
 This page covers reading
 frames, rendering, timeline transfer, worlds and shot narration. Make every
 timeline edit with `tl.commit` or the direct CLI as the timeline skill teaches;
-`TimelineSession` is a legacy low-level layer, not an edit path to use here.
+`TimelineSession` is the low-level layer that `Timeline` wraps, not an edit path to use here.
 
 ## Timeline transfer
 
@@ -62,62 +64,49 @@ python3 -m astrid timelines --help
 
 ## Visualize
 
-Visualize does not start a video render. The structural view and `--mode inputs`
-show declared placement; composed frames show appearance:
+Use `timelines visualize` to capture composed frames without rendering a video.
+No window gives the whole film as one tile per cut. `--range` makes a scan,
+`--at` or `--frame` shows one large frame, and `--cut` makes that cut's motion
+sheet. Add time-aligned strips below a scan or frame with `--show`; remove them
+with `--hide`:
 
 ```bash
 python3 -m astrid timelines show <timeline> --project <project> --json
+python3 -m astrid timelines visualize <timeline> --project <project>
 python3 -m astrid timelines visualize <timeline> --project <project> \
-  --mode inputs --format md --format png --json
+  --range 5..10 --show audio,words,tracks --columns 6
+python3 -m astrid timelines visualize <timeline> --project <project> --at 7.2 --size 1920x1080
+python3 -m astrid timelines visualize <timeline> --project <project> --cut 17
+python3 -m astrid timelines visualize <timeline> --project <project> --plan
 ```
 
-Look at the film the way the question needs, one page each (pass a window and the view follows it; [timeline-visualize](../../../timeline/docs/visualize/SKILL.md) says which):
-
-```bash
-python3 -m astrid timelines visualize <timeline> --project <project>                          # overview: a tile per cut
-python3 -m astrid timelines visualize <timeline> --project <project> --range 5..10            # scan: 2 fps, 8 per row
-python3 -m astrid timelines visualize <timeline> --project <project> --preset motion --at 5.3  # big frames, 1 s, every 2nd frame
-python3 -m astrid timelines visualize <timeline> --project <project> --preset beat --range 5..10  # a frame per word/hit/sfx
-python3 -m astrid timelines visualize <timeline> --project <project> --at 7.2                 # one frame, 1280x720
-python3 -m astrid timelines visualize <timeline> --project <project> --cut 17                 # one cut's motion sheet
-python3 -m astrid timelines visualize <timeline> --project <project> --highlight c41.tool-16  # outline one layer
-python3 -m astrid timelines visualize <timeline> --project <project> --plan                   # what it would show, no capture
-```
-
-`--at`, `--range`, `--cut` and `--highlight` take addresses (`c30`, `c41.mink`, a spoken word),
-read from the working copy unless `--published`. With a working copy and no window, the default
-is the cuts you changed (`--every-cut` for all of them, `--compare published` for before/after).
-`--view diff --before-revision-id A --after-revision-id B` (or `--from A --to B`, `--edited 17`)
-compares two saved revisions. `--list-layers` lists the layers you can add with `--layer`; to
-write one, read [visualize-extend.md](visualize-extend.md). A contact view of a render
-(`--render-run RUN --render-every 5`) also prints its loudness and silences.
-
-`--mode inputs` is render-free and answers where admitted media and authored
-placements are declared. For composed pixels, use the same pinned timeline
-with `timelines visualize` in its default/composed mode. The V3 render-prep
-contract is the public `timelines.visualize`/`open_composition` SDK surface
-plus `rendering.render` with `timeline_ref`; there is intentionally no
+Use `--layer NAME` for another registered layer. `--preset motion`, `beat`,
+`cut`, `compare`, `overview`, `scan`, or `frame` requests a specialist sheet.
+`--columns` and `--size WIDTHxHEIGHT` adjust the grid. Read the
+[timeline-visualize skill](../../../timeline/docs/visualize/SKILL.md) for the
+review workflow and [visualize-extend.md](visualize-extend.md) to add a layer.
+The V3 render-prep contract is the public
+`timelines.visualize`/`open_composition` SDK surface plus `rendering.render`
+with `timeline_ref`; there is intentionally no
 `astrid/sdk/timeline_rendering.py` facade to restore.
 
 ### Save and inspect one clean composed frame
 
 Use `--at` to capture one timeline moment. With `--out`, Astrid saves the
 decorated review page at the export root and the raw frame image under
-`frames/`. The summary names the clean composed frame when the request uses
-`--mode composed` without visualization overlays; copy that exact path into
-an image viewer to inspect the pixels without page or card decoration:
+`frames/`. Copy the exact frame path from the summary into an image viewer to
+inspect the pixels without page decoration:
 
 ```bash
 python3 -m astrid timelines show <timeline> --project <project> --json
 python3 -m astrid timelines visualize <timeline> --project <project> \
-  --mode composed --at 6.5 --format png --out /tmp/timeline-at-6-5
+  --at 6.5 --size 1920x1080 --out /tmp/timeline-at-6-5
 python3 -c 'from PIL import Image; Image.open("/tmp/timeline-at-6-5/frames/frame-000000156.png").show()'
 ```
 
 The example frame number assumes 24 fps at 6.5 seconds. Use the path printed
-as `clean composed frame` for the selected timeline and moment. If `--labels`,
-`--overlay`, `--layers` or `--highlight` is requested, the summary calls the
-export a raw frame image instead of claiming it has no visualization overlays.
+as the selected frame for that timeline and moment. Requested strips or layers
+are part of the decorated review page.
 
 ## Render and validate output
 
@@ -271,26 +260,26 @@ Keep the returned `head`, parent/revision identity, candidate digest, and
 render identity together. A cursor is valid only for that complete scope;
 reopen the composition after a head change instead of continuing an old page.
 
-When the user asks for visual continuity review, use the filmstrip. It composes the requested
-frames from the exact saved canonical revision, including when a matching
-successful MP4 exists. `--render-run` can select the revision to inspect, but
-the MP4 never supplies frame pixels. The result is a PNG contact sheet,
-Markdown, and machine-readable frame index. Omit `--out`; Astrid owns the run
-and returns local delivery paths for verified copies of the published evidence
-objects. The durable authority is the managed run's digest-verified
-bundle/manifest, not those disposable local paths.
+When the user asks for visual continuity review, use `timelines visualize` to
+capture composed frames without rendering a video. No window shows one tile per
+cut; `--range` makes a scan, `--at`/`--frame` shows one large frame, and
+`--cut` makes a cut's motion sheet. Add aligned strips with `--show audio,words,tracks`
+and remove them with `--hide`. `--columns` and `--size WIDTHxHEIGHT` adjust the
+grid. Astrid owns the run and returns paths to its evidence files.
 
-Input placement inspection is also available without a render. Run
-`timelines visualize --mode inputs --format md --format png` to
-project the current canonical input snapshot into declared visual lanes; the
-Runtime publishes the Markdown/PNG view as derived project objects. This
-reads no rendered pixels, decodes no audio, and makes no provider call.
-Placement metadata establishes
-which sources and intervals are declared, not what those sources look like in
-the rendered composition. The native input PNG is a metadata diagram, not a
-thumbnail sheet: it shows separate numbered clip spans, boundaries, a time
-ruler, and an occurrence/track/clip legend. It displays at most 40 clips;
-narrow the selectors or inspect the paired Markdown/JSON for the rest.
+```bash
+python3 -m astrid timelines show <timeline> --project <project> --json
+python3 -m astrid timelines visualize <timeline> --project <project>
+python3 -m astrid timelines visualize <timeline> --project <project> \
+  --range 10..20 --show audio,words,tracks --columns 6
+python3 -m astrid timelines visualize <timeline> --project <project> --at 12 --size 1920x1080
+```
+
+Use `--layer NAME` for another registered layer and `--plan` to see the
+requested evidence without capture. The `--revision-id` selector pins a saved
+revision when needed. The scan page keeps its frame grid and optional strips on
+the same time window. Use `timelines show` for declared clip and track
+structure.
 
 To inspect an image source itself, take `source_object_id` from the exact
 selected clip in the returned inspection and retrieve it through the SDK:
@@ -305,132 +294,26 @@ crop, effects, or appearance in the composition. Use the installed Astrid
 Python environment for these commands (`python3 -m astrid`) so declared
 dependencies are available.
 
-To compare composed pixels, use `--render-run <exact-run-id>` to select the
-saved revision pinned by that successful run, or `--revision-id <revision-id>`
-to select a saved revision directly. Frames are composed from that exact
-revision either way; the run's MP4 is never their source. If both selectors
-are supplied, they must identify the same revision. Retain the selected
-revision with any conclusion.
+To compare composed pixels, use `--revision-id <revision-id>` to select a
+saved revision directly. Retain the selected revision with any conclusion.
 
-When `output` and `inputs` are both shown, the primary page uses a paired-row
-layout: five (or the requested `--columns`) output samples per row with the
-input lanes relevant to that row immediately underneath. The row's linear
-half-open time axis is shared by cards, placements, audio rails, and the PNG
-and `static_surface.rows` JSON contract.
-Paired pages show one row by default (five columns unless changed with
-`--columns`; `--columns 6` gives six across), while standalone output/input
-pages keep their normal page sizing. `--page-size` changes the paired layout
-only and does not make
-standalone pages use the same card count. Pass `--page-size N` explicitly to
-opt into a denser paired page, capped at two rows / 10 cards. Multi-page paired
-results are intentional: open the numbered pages in order, then rerun with
-`--range START..END --every 0.25` or `--shot first` / `--shot N` to drill down.
-The frame index records the effective page size, page count, row ranges, and
-copyable navigation guidance.
-
-When the user asks for a complete review pass, use `--show output,inputs,text,audio --every 5`.
-The command reports the primary PNG, all numbered pages, and a bounded inspect
-command. Open the pages in order; then use `--range 0..25 --every 0.25 --detail`
-to zoom into one window, `--shot first` (or `--shot N`) to focus an authored
-shot, and `--track vo` to isolate the voice lane. Use `--every` for seconds,
-`--every-frames` for exact frame steps, `--columns`/`--page-size` for layout,
-and `--resolution` for thumbnail size. The generated navigation metadata
-contains copyable versions of these commands, so the full-timeline result is
-the starting point rather than a dead-end overview.
-
-```bash
-python3 -m astrid timelines visualize <slug-or-id> --project <project> \
-  --view filmstrip --render-run <exact-render-run-id> --every 0.5 --columns 5 --page-size 10 --include-media --json
-python3 -m astrid timelines visualize <slug-or-id> --project <project> \
-  --view filmstrip --render-run <exact-render-run-id> --at 12 --context 3 --every-frames 6
-```
-
-Use `--sample interval` (default) for regular time samples, `--sample clips`
-for picture clips, `--sample cuts` for cut boundaries, and `--sample shots`
-for authored story beat midpoints. Shots require authored shot metadata.
-An explicit `--every` or `--every-frames` interval is a strict periodic grid;
-pass `--include-cuts` when cut-neighbor frames should be added explicitly.
-Shot-script context is retained in JSON/details and is shown once per shot
-occurrence on review cards when no word/phrase timing exists; later samples
-stay visually quiet while their machine-readable status is “same shot; no new
-timed text.” Frozen timed speech captions
-still take precedence, and “No timed text available” is used only when there
-is no applicable timed phrase or shot script.
-Use `--range 10..20`, `--shot`, `--clip`, or `--asset` to restrict the view.
-The unified inspector can search dialogue, filter shots and time ranges, reduce
-density, expand declared visual/audio tracks on one shared absolute-time ruler,
-and enlarge a frame or copy its time, revision-scoped target, and pinned focus
-command. When the admitted render has audio, the disclosure adds bounded
-multi-resolution waveform bins, measured “Quiet gap” intervals, and only
-explicitly admitted immutable speech annotations. Audio rows are frozen to the
-render; they never turn missing script into silence or present the rendered mix
-as an isolated stem. Selecting an audio interval seeks the optional bundled
-media and keeps the same frame/clip/track target model. If a clip has no
-captured frame in its interval, the inspector says so and exposes the exact
-focus command.
-Density controls only select already captured frames; rerun with a finer
-interval for additional detail. Extraction is bounded at 2,000 frames, so use
-a coarser interval or a narrower range for long renders.
-
-The PNG waveform uses a bounded display-only gain/contrast curve so quiet voice
-remains visible; the JSON retains the measured amplitudes. Source audio-track
-rails are timing signifiers (not per-source loudness measurements), and use the
-same absolute time axis as the cards and input placements. In input lanes, each
-rail is centered vertically inside its source clip and its label gets a dark
-backing chip for legibility.
-
-`auto` and `composed` capture the bounded requested frames through the
-canonical Remotion compositor against the exact saved revision, even when a
-matching successful MP4 exists. The explicit render-free `--mode inputs` route
-does not produce composed pixels. `--render-run` selects the saved revision for
-capture; it never selects video frames. Filmstrips do not substitute source
-asset thumbnails. PNG cards show spoken text in quotes. Script captions
-remain authored segment text, not word-aligned transcription. Missing or
-uncertain speech timing is reported as unavailable/partial, while waveform
-inspection remains usable; opening the inspector never starts a provider call.
-`--include-media` separately adds a relative, hash-verified MP4 for offline
-playback; the attachment does not supply frame pixels. Analysis sidecars are
-bounded, keyed by immutable render and settings identity, and verified in the
-bundle manifest. A selected saved revision keeps old visual evidence associated
-with its own timeline state even after later edits.
-
-For composed-output inspection, the paired filmstrip/storyboard is the
-canonical visual surface. It is not the only way to inspect a timeline: the
-render-free `--mode inputs` route above exposes declared placements and source
-media without presenting them as rendered pixels. There is no separate
-structural diagram or frozen-object navigation route. Use `--render-run` to
-select the saved revision for capture; `--include-media` can attach its admitted
-MP4 separately. Never supply a caller-owned `--rendered-video` path. The frame
-index's revision-scoped range/shot/clip/track targets are the canonical
-navigation surface.
-
-Use a coarse `--every 5` pass to locate a transition, then rerun the exact
-time window with a finer `--every 0.25` (or `--every-frames 1` for frame-level
-inspection) and add `--detail`. `--range START..END` is half-open, so the end
-sample is excluded. `--shot first` and numeric `--shot N` use authored shot
-order; use the exact shot name or a time range when chronological order is
-what matters.
+The frame grid samples its selected window; rerun a denser scan when you need
+more frames. Add `--show audio,words,tracks` to place aligned detail below the
+grid. Audio levels, word timing, and track placements remain distinct layers;
+`--hide` removes any selected layer. `sync` remains available in the specialist
+motion preset.
 
 ### Structural-to-visual navigation recipe
 
-For an agent-facing investigation, keep the structural and visual calls next
-to one another and reuse the returned target:
+Keep the structural and visual calls together and reuse the returned timeline
+identity:
 
 ```bash
-# 1. structural overview/current head
 python3 -m astrid timelines show --project <project> <timeline> --json
-
-# 2. visual overview from the revision pinned by the exact successful run
 python3 -m astrid timelines visualize <timeline> --project <project> \
-  --view filmstrip --render-run <exact-render-run-id> \
-  --show output,inputs,text,audio --every 5 --json
-
-# 3. narrow both views to the same shot/time/clip/asset/track
+  --range <start>..<end> --show audio,words,tracks --json
 python3 -m astrid timelines visualize <timeline> --project <project> \
-  --render-run <exact-render-run-id> --shot <shot-id> \
-  --range <start>..<end> --clip <clip-id> --detail --json
-python3 -m astrid timelines inspect --manifest <manifest-path> \
-  --section cards --limit 20 --json
+  --at <seconds> --size 1920x1080 --json
 ```
 
 The exact structural expansion is supplied by the authoring-bundle SDK when

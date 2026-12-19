@@ -4,7 +4,7 @@
   "platform": "linux-x86_64-cu130",
   "pins": {
     "path": "packs/runpod/pins.json",
-    "sha256": "9b90e0d6fe20204292cdbc64b75291de326c03d9ed36673fbdb69dacd454c772"
+    "sha256": "f14cda84dd6746d266556db2c088f66d67c5ca265fa5628213336288acfb80f1"
   },
   "source_bindings": [
     {
@@ -82,7 +82,7 @@
       "node_lock": {
         "source": "vibecomfy",
         "path": "custom_nodes.lock",
-        "sha256": "625096e57845631add3a8a4a6ff1b8b6ac5d6ac262f3e6b5042df6505f22801d"
+        "sha256": "dd399bb8c0953afd19cfe998e2b67c94cfbffb758dee70717509d25fa1ae2bd9"
       },
       "source_installs": [
         {

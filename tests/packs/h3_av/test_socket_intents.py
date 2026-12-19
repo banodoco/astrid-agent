@@ -1,7 +1,6 @@
 """The intent view is an index into authored sections, not another admission table."""
 from dataclasses import replace
 import json
-from types import SimpleNamespace
 
 import pytest
 
@@ -42,15 +41,15 @@ def test_describe_intent_cli_groups_native_and_fixture_without_changing_normal_d
         monkeypatch, capsys, selector):
     from astrid.core.generation import cli, engine_facts, entries
     from astrid.packs.h3_av.shared.contributions import ProviderInputs
+    from tests.packs.h3_av.test_provider_snapshot_integration import _engine
 
     provider = fixture()
     fields = thaw(provider.fields)
     fields['intent']['line'] = 'Steer appearance, motion or sound'
     provider = replace(provider, fields=fields)
     injected = ProviderInputs(contributions=(provider,), admitted_actions=('fixture.palette',))
-    native = engine_facts.comfyui_facts()
-    engine = SimpleNamespace(**vars(native), extension_facts={'h3_av.provider': injected})
-    monkeypatch.setattr(engine_facts, 'comfyui_facts', lambda: engine)
+    engine = _engine(monkeypatch, injected)
+    monkeypatch.setattr(engine_facts, 'comfyui_facts', lambda *a, **k: engine)
     monkeypatch.setattr(cli, '_open_client', lambda: pytest.fail('intent discovery opened a Runtime client'))
     normal = entries.describe_entry('h3')
     normal_bytes = json.dumps(normal, sort_keys=True)
@@ -85,7 +84,7 @@ def test_generic_capability_hook_without_intent_keeps_its_mapping(monkeypatch):
     def provider(*, engine):
         calls.append(engine)
         return {'example': {'status': 'compiles'}}
-    monkeypatch.setattr(entries, '_entry_contribution', lambda entry: object())
+    monkeypatch.setattr(entries, '_entry_contribution', lambda entry, registry=None: object())
     monkeypatch.setattr(workflows, 'hook', lambda *args: provider)
     assert entries._entry_capabilities({'id': 'example'}, intent=True) == {
         'capabilities': {'example': {'status': 'compiles'}}, 'intent_index': []}

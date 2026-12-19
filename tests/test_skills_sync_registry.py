@@ -176,6 +176,21 @@ class RegistryBlockTest(unittest.TestCase):
 
 
 class SyncGatewayTest(unittest.TestCase):
+    def test_installed_skill_view_uses_launcher_sdk_runner(self) -> None:
+        from astrid.skills.view import _ViewLinks, _materialise
+        fx = _Tmp()
+        try:
+            source = fx.tmp / "sdk-source" / "SKILL.md"
+            target = fx.tmp / "sdk-view" / "SKILL.md"
+            source.parent.mkdir(parents=True)
+            source.write_text("# SDK\n", encoding="utf-8")
+            links = _ViewLinks(fx.tmp / "sdk-view", source.parent, {}, frozenset())
+            with mock.patch.dict("os.environ", {"ASTRID_INSTALL_PROGRAM_ROOT": "/tmp/astrid-program"}):
+                _materialise(source, target, links)
+            self.assertIn("Run SDK scripts with `run-astrid python`.", target.read_text())
+        finally:
+            fx.close()
+
     def test_astrid_gateway_routes_skills_to_skills_cli(self) -> None:
         from astrid.core.gateway import dispatch
 
@@ -289,6 +304,16 @@ class SyncGatewayTest(unittest.TestCase):
             self.assertFalse((fx.home / ".hermes/skills/astrid").exists())
         finally:
             fx.close()
+
+    def test_sync_cli_reports_broken_links_without_failing_written_sync(self) -> None:
+        args = skills_cli.build_parser().parse_args(["sync", "--json"])
+        report = {"broken_links": [{"file": "SKILL.md", "target": "missing.md"}],
+                  "written": 1}
+        with mock.patch.object(skills_cli, "_skill_policy", return_value=(True, "copy")), \
+             mock.patch.object(skills_cli, "sync_fn", return_value=report), \
+             mock.patch.object(skills_cli, "_emit_report", return_value=0), \
+             mock.patch.object(skills_cli, "_save_explicit_skill_policy"):
+            self.assertEqual(skills_cli._cmd_sync(args), 0)
 
     def test_sync_is_idempotent(self) -> None:
         fx = _Tmp()

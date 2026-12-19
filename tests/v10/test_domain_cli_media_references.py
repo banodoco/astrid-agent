@@ -640,6 +640,57 @@ def test_media_list_forwards_all_exact_filters(capsys) -> None:
     ]
 
 
+class _PagedMedia:
+    """Runtime-shaped media pages: ``(items, next_cursor)``."""
+
+    def __init__(self, pages: dict[str | None, tuple[list[dict[str, Any]], str | None]]) -> None:
+        self.pages = pages
+        self.calls: list[dict[str, Any]] = []
+
+    def list(self, project, **kwargs):
+        self.calls.append({"project": project, **kwargs})
+        page = self.pages.get(kwargs.get("cursor"))
+        if page is None:
+            return DomainResult.failure(ErrorObject("not_found", "unknown cursor", {}))
+        return DomainResult.success(list(page))
+
+
+def _paged_client(pages) -> types.SimpleNamespace:
+    return types.SimpleNamespace(media=_PagedMedia(pages))
+
+
+_TWO_PAGES = {
+    None: ([{"object_id": "M-1"}, {"object_id": "M-2"}], "C1"),
+    "C1": ([{"object_id": "M-3"}], None),
+}
+
+
+def test_media_list_cursor_reads_the_next_page(capsys) -> None:
+    client = _paged_client(_TWO_PAGES)
+    rc = run_product_family("media", ["list", "--project", "demo", "--cursor", "C1", "--json"], client=client)
+    assert rc == 0
+    assert client.media.calls == [{"project": "demo", "cursor": "C1"}]
+    assert json.loads(capsys.readouterr().out)["data"] == [[{"object_id": "M-3"}], None]
+
+
+def test_media_list_all_follows_every_cursor(capsys) -> None:
+    client = _paged_client(_TWO_PAGES)
+    rc = run_product_family("media", ["list", "--project", "demo", "--kind", "video", "--all", "--json"], client=client)
+    assert rc == 0
+    assert [call["cursor"] for call in client.media.calls] == [None, "C1"]
+    assert all(call["kind"] == "video" for call in client.media.calls)
+    assert json.loads(capsys.readouterr().out)["data"] == [
+        [{"object_id": "M-1"}, {"object_id": "M-2"}, {"object_id": "M-3"}], None,
+    ]
+
+
+def test_media_list_all_fails_closed_on_a_broken_page(capsys) -> None:
+    client = _paged_client({None: ([{"object_id": "M-1"}], "C-missing")})
+    rc = run_product_family("media", ["list", "--project", "demo", "--all", "--json"], client=client)
+    assert rc == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
 def test_media_list_rejects_target() -> None:
     client = _FakeClient()
     with pytest.raises(SystemExit) as excinfo:

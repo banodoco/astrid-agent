@@ -4,6 +4,8 @@ from __future__ import annotations
 import copy
 import io
 import json
+import os
+import re
 import subprocess
 import time
 import wave
@@ -11,12 +13,16 @@ from pathlib import Path
 
 import pytest
 
-from tests.helpers.runtime import runtime_checkout, vendored_runtime_commit
+from tests.helpers.runtime import assert_runtime_origin, runtime_checkout, vendored_runtime_commit
 
 RUNTIME_CHECKOUT = str(runtime_checkout())
-# Use the Runtime revision shipped by this Agent's authenticated lock.
-# Keep the independent checkout-HEAD assertion in editing_case below.
-RUNTIME_COMMIT = vendored_runtime_commit()
+# Stock proof uses the authenticated lock. The hosted source-binding workflow
+# may name an explicit expected peer; never derive it from the actual checkout.
+# Keep both independent HEAD and import-origin assertions in editing_case.
+STOCK_RUNTIME_COMMIT = vendored_runtime_commit()
+RUNTIME_COMMIT = os.environ.get("ASTRID_TEST_RUNTIME_COMMIT", STOCK_RUNTIME_COMMIT)
+if not re.fullmatch(r"[0-9a-f]{40}", RUNTIME_COMMIT):
+    raise ValueError("ASTRID_TEST_RUNTIME_COMMIT must be an exact Runtime commit")
 
 
 @pytest.fixture
@@ -30,7 +36,7 @@ def editing_case(tmp_path, monkeypatch, real_runtime):
     assert actual == RUNTIME_COMMIT
     from runtime_protocol import timeline_commit_store
 
-    assert Path(timeline_commit_store.__file__).resolve() == runtime / "runtime_protocol/timeline_commit_store.py"
+    assert_runtime_origin(timeline_commit_store.__file__, runtime, RUNTIME_COMMIT)
 
     daemon = real_runtime(authoring_profile="astrid")
     project = daemon.service.create_project({"slug": "e14-acceptance", "name": "E14 acceptance"})["id"]
@@ -233,9 +239,8 @@ def test_e14_picture_and_voice_on_new_tracks_one_receipt_exact_undo(editing_case
     assert len(_history(client, project)) == len(history_before) + 2
 
 
-def test_e14_twenty_ordered_media_one_receipt_exact_undo_and_timings(editing_case, tmp_path):
+def test_e14_twenty_ordered_media_one_receipt_exact_undo(editing_case, tmp_path):
     _daemon, client, project, timeline = editing_case
-    timeline_type = type(timeline)
     source = _media_file(tmp_path / "frame.png")
     before = _snapshot(timeline)
     history_before = _history(client, project)
@@ -259,6 +264,14 @@ def test_e14_twenty_ordered_media_one_receipt_exact_undo_and_timings(editing_cas
     undo = timeline.undo(publications=[result["receipt"]["receipt_id"]])
     assert undo["data"]["canonical_document"] == before
     assert len(_history(client, project)) == len(history_before) + 2
+
+
+# Slow on purpose: seeds a real 200-item timeline (10 bounded commits); measured about 100 s locally and 217 s on the Lead's machine; the suite default is 120 s.
+@pytest.mark.timeout(600)
+def test_e14_commit_timings_twenty_batch_and_two_hundred_item_edit(editing_case, tmp_path):
+    _daemon, client, project, timeline = editing_case
+    timeline_type = type(timeline)
+    source = _media_file(tmp_path / "frame.png")
 
     # Timing is observational evidence only; it is deliberately not a performance gate.
     timings = {}
@@ -321,10 +334,7 @@ def test_e14_twenty_ordered_media_one_receipt_exact_undo_and_timings(editing_cas
     assert undone["data"]["canonical_document"] == prior
     assert len(_history(client, project)) == len(timing_history) + 2
 
-    evidence = Path(
-        "/tmp/claude-0/-home-user-repo/7dc61be1-7066-52e0-a5d0-94f90e61430a"
-        "/scratchpad/orch/workers/D-E14-qualification-r6/evidence"
-    )
+    evidence = Path(os.environ.get("ASTRID_E14_EVIDENCE_DIR") or tmp_path)
     evidence.mkdir(parents=True, exist_ok=True)
     (evidence / "e14-timings.json").write_text(
         json.dumps({"runtime": RUNTIME_COMMIT,
@@ -512,7 +522,7 @@ def test_e14_mixed_recut_previews_then_applies_exact_literal_list_once(editing_c
     def recut(t):
         footage = t.clip("footage").trim(1, 4).on(1)
         t.clip("cutaway").split(8, id="cutaway-right")
-        t.clip("title").set(text="Chapter one").hold_for(3).on(footage.end + 0.25)
+        t.clip("title").set(content="Chapter one").hold_for(3).on(footage.end + 0.25)
         t.track("Titles").rename("Opening")
         t.arrange(["recut-occ-1", "recut-occ-0"], at=12, gap=0.5)
         t.clip("old-intro").remove()
@@ -531,6 +541,7 @@ def test_e14_mixed_recut_previews_then_applies_exact_literal_list_once(editing_c
     assert {row["id"] for row in rows} >= {
         "footage", "cutaway", "cutaway-right", "title", "chapter-one",
     }
+    assert {row["id"]: row for row in rows}["title"]["params"]["content"] == "Chapter one"
     undone = timeline.undo(publications=[applied["receipt"]["receipt_id"]])
     assert undone["data"]["canonical_document"] == before
     assert len(_history(client, project)) == len(history_before) + 2

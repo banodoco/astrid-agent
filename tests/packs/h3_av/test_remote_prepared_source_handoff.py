@@ -243,9 +243,9 @@ def test_remote_provider_snapshot_roundtrip_never_reassembles_or_imports_provide
     from astrid.core.generation import engine_facts as host_facts
     from tests.packs.h3_av.test_provider_snapshot_integration import _engine
 
-    engine = _engine()
+    engine = _engine(monkeypatch)
     original_factory = host_facts.comfyui_facts
-    monkeypatch.setattr(host_facts, 'comfyui_facts', lambda: engine)
+    monkeypatch.setattr(host_facts, 'comfyui_facts', lambda *a, **k: engine)
     plan, _, _, _, _ = _controller_plan(tmp_path, monkeypatch)
     transport = tmp_path / 'provider-transport'
     transport.mkdir()
@@ -313,8 +313,8 @@ def test_restored_controller_snapshot_refuses_different_worker_node_identity(tmp
     from astrid.core.generation import engine_facts as host_facts
     from tests.packs.h3_av.test_provider_snapshot_integration import _engine
 
-    controller = _engine()
-    monkeypatch.setattr(host_facts, 'comfyui_facts', lambda: controller)
+    controller = _engine(monkeypatch)
+    monkeypatch.setattr(host_facts, 'comfyui_facts', lambda *a, **k: controller)
     plan, _, _, _, _ = _controller_plan(tmp_path, monkeypatch)
     transport = tmp_path / 'identity-transport'
     transport.mkdir()
@@ -330,7 +330,7 @@ def test_restored_controller_snapshot_refuses_different_worker_node_identity(tmp
     claimed = sources[key]
     sources[key] = replace(claimed, **{field: '1' * 40 if field == 'revision' else 'https://example.org/worker.git'})
     worker = SimpleNamespace(**{**vars(controller), 'custom_node_sources': lambda: sources, 'extension_facts': {}})
-    monkeypatch.setattr(host_facts, 'comfyui_facts', lambda: worker)
+    monkeypatch.setattr(host_facts, 'comfyui_facts', lambda registry=None: worker)
     hook = entries.entry_hooks(entries.find_entry('h3'))['build']
     contributions = hook.__globals__['_shared']('contributions')
     monkeypatch.setattr(contributions, 'assemble_snapshot', lambda *a, **k: pytest.fail('worker re-admitted providers'))

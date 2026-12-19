@@ -1,0 +1,27 @@
+{
+  "repository": "banodoco/poms_packs",
+  "commit": "3737bdd5eb493c07e41964cfbaa57b41fe613826",
+  "loader_source_commit": "02b4e01a49f265da765d62a9c9d5459f64387893",
+  "blobs": {
+    "loader/__init__.py": "c156d06cc53c0df3d3cc93c1483dc21baa007eab",
+    "rack.yaml": "646a05c1c8ac00ce9e8ac6a773c8b5442bbcb6be",
+    "../test_dial_loader.py": "d6c47b59d655e68fea63d794d04200a288f46a8c"
+  },
+  "loader_source": {
+    "repository": "https://github.com/banodoco/poms_packs.git",
+    "commit": "02b4e01a49f265da765d62a9c9d5459f64387893",
+    "subpath": "dials/comfy_nodes",
+    "entry": "__init__.py",
+    "git_blob": "c156d06cc53c0df3d3cc93c1483dc21baa007eab",
+    "class": "AstridDialsLoadAdmittedDial",
+    "input": {
+      "name": "file",
+      "type": "STRING"
+    },
+    "output": {
+      "name": "dial",
+      "type": "DIAL"
+    },
+    "status": "source_only_unprovisioned"
+  }
+}

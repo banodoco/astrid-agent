@@ -176,11 +176,15 @@ def hook(registry: Any, contribution: Any, name: str) -> Callable[..., Any] | No
     """Import the named hook lazily, or None when the contribution declares none."""
     if name not in HOOKS + CONTROLLER_HOOKS:
         raise ValueError(f"unknown workflow hook {name!r}; expected one of {HOOKS + CONTROLLER_HOOKS}")
+    from astrid.core.extensions.registry import ExtensionRegistry, _import_ref
+
+    if registry is None:
+        registry = ExtensionRegistry().load()
+    contribution = registry._require_current(contribution)
     text = contribution.fields.get(name)
     if text is None:
         return None
     from astrid.core.extensions.refs import parse_ref
-    from astrid.core.extensions.registry import _import_ref
     ref = parse_ref(text, base_dir=contribution.path.parent, pack_root=_pack_root(contribution),
                     allow_module=False)
     return _import_ref(ref)

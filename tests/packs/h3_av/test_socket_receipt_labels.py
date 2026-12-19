@@ -119,8 +119,7 @@ def fixture_receipt_for_native_snapshot(snapshot):
     if len(owners) > 1:
         receipt['individual_measurements'] = [probe([owner]) for owner in owners]
         _seal(receipt)
-    # This fixture stands in for the independent expected record at the
-    # existing label producer's test boundary; no production caller gets it.
+    # This fixture stands in for the host's independent expected record.
     expected = {'receipt_digest': receipt['receipt_digest'], 'kit_sha256': 'a' * 64,
                 'engine': deepcopy(engine), 'adapters': deepcopy(adapters)}
     return receipt, expected

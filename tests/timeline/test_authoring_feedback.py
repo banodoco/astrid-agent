@@ -549,7 +549,8 @@ def test_next_actions_quote_authoritative_scope_and_parse_supported_options():
         assert action["scope"] == "current_head"
     assert "Use timelines show to view the timeline" in result["update"]
     assert "Use timelines visualize to visualize" in result["update"]
-    assert "--mode inputs" in result["update"]
+    # the render-free --mode inputs route was retired with the one-sheet visualize page
+    assert "--mode" not in result["update"]
 
 
 def test_document_publish_stdout_and_durable_receipt_contain_shared_feedback(tmp_path, monkeypatch, capsys):

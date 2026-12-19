@@ -264,7 +264,7 @@ def validate_pack(*, mode: Literal["install", "inventory", "execute"],
             fail("reserved_id")
             if pack_id == "personal":
                 detail = f"Personal pack root {candidate.get('canonical_root')!r} is not the configured canonical personal identity {canonical_personal_root!r}."
-        elif candidate.get("canonical_root") and str(candidate["canonical_root"]).rstrip("/\\").split("/")[-1].split("\\")[-1] != pack_id:
+        elif candidate.get("canonical_root") and not candidate.get("named_by_manifest") and str(candidate["canonical_root"]).rstrip("/\\").split("/")[-1].split("\\")[-1] != pack_id:
             fail("basename_mismatch")
     if code == "compatible":
         api_raw = manifest.get("pack_api")

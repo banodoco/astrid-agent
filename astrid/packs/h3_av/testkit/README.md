@@ -16,8 +16,12 @@ model-import kernel dependencies. ComfyUI matches `runpod/pins.json`; torch
 2.10.0 matches the worker's release, with CPU wheels replacing CUDA wheels.
 Missing or changed engine dependencies fail the lane; they never skip. Setup
 uses public source and package downloads, no model weights, GPUs or credentials.
-The existing lane registry already declares `engine_deps` and excludes it from
-the ordinary suite. No new CI dispatch or CI job is installed by this kit.
+The lane registry excludes `engine_deps` from the ordinary suite. The `engine
+deps` job in `.github/workflows/ci.yml` runs the lane on every push and pull
+request with the same setup and run commands, and a hosted
+`Proof: tests/packs/h3_av/test_pack_testkit.py` trailer invokes them through
+Focused proof. The full suite includes real Linux bind
+mounts, which use `sudo -n` for mount and cleanup when pytest runs as a regular user.
 
 ## Pack adapter
 

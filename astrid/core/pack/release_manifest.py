@@ -77,7 +77,11 @@ def installed_release_manifest(*, selected: bool = True) -> tuple[Path, dict[str
         if manifest.get("release", 0) != version.release:
             raise ValueError("Installed version and release manifest disagree.")
         # This also checks the canonical same-source/same-commit group shape.
-        _default_pins(manifest)
+        _source, _revision, packs, _digests = _default_pins(manifest)
+        # Every approved PIN is validated above regardless of the requested
+        # roots. A selection may name any subset, including none; the group
+        # transaction and receipt checks enforce the selected closure.
+        _requested_pack_ids(manifest, packs)
         if selected and current(root) != version:
             raise ValueError("The selected install changed while reading its manifest.")
         return folder, manifest

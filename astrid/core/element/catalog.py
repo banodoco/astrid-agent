@@ -277,6 +277,12 @@ def _element_revision(definition: Any, *, files=None) -> str:
 
 def _renderability(definition: Any, *, files=None) -> dict[str, str]:
     adapter = definition.runtime.get("adapter") if isinstance(definition.runtime, dict) else None
+    if adapter == "python":
+        # Final renders run the pack's Python entry through the FFmpeg element
+        # pass.  The browser has no Python runtime, so there is no live editor
+        # preview or in-browser export yet (a rendered proxy is the later
+        # stage; the descriptor vocabulary has no value for it today).
+        return {"preview": "blocked", "browserExport": "blocked", "workerExport": "supported"}
     supported = adapter == "remotion" and (definition.component.is_file() if files is None
                                            else definition.component.as_posix() in files)
     if adapter == "remotion" and not supported:

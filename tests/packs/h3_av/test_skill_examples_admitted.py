@@ -411,7 +411,8 @@ def test_blocked_joint_plan_retains_inspection_pass_count(conflict, assets, tmp_
                for index, item in enumerate(plan["passes"]))
 
 
-@pytest.mark.parametrize('name', ['source-free', 'references', 'character-swap', 'continuation', 'fixed-audio-redub'])
+@pytest.mark.parametrize('name', ['source-free', 'references', 'character-swap', 'continuation', 'fixed-audio-redub',
+                                 'bridge', 'insert', 'continuation-guide'])
 def test_installed_base_recipes_compile(name, tmp_path, monkeypatch):
     from astrid.core.generation.templates import fill, find
 
@@ -435,8 +436,29 @@ def test_installed_base_recipes_compile(name, tmp_path, monkeypatch):
     # A continuation has a shorter retained prefix than its output.
     if name == 'continuation':
         values['source_range'] = [0, 2]
+    if name == 'continuation-guide':
+        values.update(duration=2.625, source_range=[0, 1.625], guide='image', guide_frame=62)
+    asset_map = {'video': str(video), 'image': str(image), 'voice': str(voice)}
+    if name in ('bridge', 'insert'):
+        from tests.packs.h3_av.test_handle_build_compose import _bridge_media_fixture
+
+        left = tmp_path / 'left.mkv'
+        _bridge_media_fixture(left, 72, 7)
+        asset_map['left'] = str(left)
+        values.update(duration='141/24', size=[64, 32])
+        if name == 'bridge':
+            right = tmp_path / 'right.mkv'
+            _bridge_media_fixture(right, 72, 23)
+            asset_map['right'] = str(right)
+            values.update(left='left', right='right', right_frame=102,
+                          left_range=[{'frame': 0}, {'frame': 39}],
+                          right_range=[{'frame': 0}, {'frame': 39}])
+        else:
+            values.update(source='left', insert_frame=51,
+                          source_range=[{'frame': 7}, {'frame': 46}])
     assignments = [hole['name'] + '=' + json.dumps(values[hole['name']]) for hole in document['template']['holes']]
     request = fill(document, assignments)
+    assert "continuation" not in request
     path = tmp_path / 'request.json'
     path.write_text(json.dumps(request))
     observed = {}
@@ -449,9 +471,29 @@ def test_installed_base_recipes_compile(name, tmp_path, monkeypatch):
 
     monkeypatch.setattr(entries, 'build_entry', capture)
     result = generate.video(entry='h3', placement='runpod', dry_run=True, request=str(path),
-                            asset_map={'video': str(video), 'image': str(image), 'voice': str(voice)})
+                            asset_map=asset_map)
     assert result['status'] == 'ready', result
     assert observed['graph']
+    if name == 'continuation-guide':
+        graph = observed['graph']
+        assert graph['prefix_context']['class_type'] == 'MiniMaxH3ExistingVideoMaskedContext'
+        assert graph['prefix_assemble']['class_type'] == 'MiniMaxH3AssembleExtension'
+        assert graph['timed_guide_0']['class_type'] == 'MiniMaxH3AddGuide'
+        assert graph['timed_guide_0']['inputs']['frame_idx'] == 62
+
+
+def test_typed_extension_emits_flag_free_document():
+    from fractions import Fraction
+    from astrid.packs.h3_av.shared.spec import H3Spec, Operation, Source, _normalize_spec
+
+    operation = Operation("extend", (Fraction(2), Fraction(3)), stream="av")
+    spec = H3Spec("Continue the action.", Fraction(3),
+                  Source("source", (Fraction(0), Fraction(2))), ops=(operation,))
+    document = {}
+    normalized = _normalize_spec(spec, None, request_document=document)
+    assert "continuation" not in document
+    assert normalized.ops == (operation,)
+    assert normalize_request(document).canonical.ops == (operation,)
 
 
 def test_installed_template_occurrence_dry_run_and_replay(tmp_path, monkeypatch, capsys):
@@ -568,7 +610,9 @@ def _guard_skill_prose_fields(text, schema):
     # explicitly documented non-fields. Unknown identifiers cannot silently
     # become invented request fields.
     nonfields = {'describe', 'end', 'template', 'request'}
-    for token in re.findall(r'`([^`]+)`', text):
+    # Match complete backtick delimiters so a fenced command cannot consume
+    # one delimiter of a later inline field and hide that field from the guard.
+    for _, token in re.findall(r'(?<!`)(`+)(?!`)(.*?)\1(?!`)', text, re.S):
         if re.fullmatch(r'[a-z_][a-z_0-9]*', token):
             assert token in fields or token in nonfields, token
         match = re.fullmatch(r'role:\s*([a-z_]+)', token)
@@ -590,23 +634,69 @@ def test_skill_recipe_links_resolve_to_installed_templates():
         assert find(f'h3:{name}')['template']['name'] == name
 
 
-def test_skill_guards_reject_bad_prose():
-    """Negative controls exercise forms outside the kind table and links."""
-    text = SKILL.read_text()
+@pytest.mark.parametrize(('guard', 'bad', 'reason'), [
+    pytest.param(_guard_skill_recipes_and_requests,
+                 ' Inline request: `{"version": 2, "prompt": "x"}`.',
+                 'inline request text', id='inline-json-request'),
+    pytest.param(_guard_skill_recipes_and_requests,
+                 ' Inline version: 2 and prompt: x.',
+                 'request text', id='inline-request-fields'),
+    pytest.param(_guard_skill_recipes_and_requests,
+                 '\nversion: 2\nprompt: x\n',
+                 'request text', id='multiline-request-fields'),
+    pytest.param(_guard_skill_recipes_and_requests,
+                 ' Try h3:imaginary-recipe for this shot.',
+                 'imaginary-recipe', id='unknown-recipe'),
+    pytest.param(_guard_skill_prose_fields, ' Set settings.imaginary to 1.',
+                 'settings.imaginary', id='unknown-setting'),
+    pytest.param(_guard_skill_prose_fields, ' Set settings.turbo.imaginary to 1.',
+                 'settings.turbo.imaginary', id='unknown-nested-setting'),
+    pytest.param(_guard_skill_prose_fields, ' Set `imaginary_field` to 1.',
+                 'imaginary_field', id='unknown-bare-field'),
+    pytest.param(_guard_skill_prose_fields, ' Use `role: imaginary`.',
+                 'role: imaginary', id='invalid-role-value'),
+])
+@pytest.mark.parametrize('context', [
+    pytest.param('', id='plain'),
+    pytest.param('\n```sh\nastrid generate templates show h3:NAME\n```\n',
+                 id='after-shell-fence'),
+])
+def test_skill_guards_reject_bad_prose(guard, bad, reason, context):
+    """Each control is invalid and rejected for its own reason, even after a fence."""
+    import re
     from astrid.core.generation.templates import installed
+
+    text = SKILL.read_text() + context
     names = {name.removeprefix('h3:') for name, _, _ in installed() if name.startswith('h3:')}
     schema = json.loads((SKILL.parent.parent / 'schemas/request.v2.json').read_text())
-    _guard_skill_prose_fields(text, schema)
-    for bad in (' Inline request: `{"version": 2, "prompt": "x"}`.',
-                ' Inline version: 2 and prompt: x.',
-                '\nversion: 2\nprompt: x\n',
-                ' Try h3:imaginary-recipe for this shot.'):
-        with pytest.raises(AssertionError):
-            _guard_skill_recipes_and_requests(text + bad, names)
-    for bad in (' Set settings.imaginary to 1.', ' Set settings.turbo.imaginary to 1.', ' Set `imaginary_field` to 1.',
-                ' Use `role: imaginary`.'):
-        with pytest.raises(AssertionError):
-            _guard_skill_prose_fields(text + bad, schema)
+    if guard is _guard_skill_prose_fields:
+        allowed = schema
+        # Check the live schema before expecting rejection: a newly admitted
+        # field or value must not silently turn a control into valid prose.
+        if reason == 'settings.imaginary':
+            assert 'imaginary' not in schema['$defs']['settings']['properties']
+        elif reason == 'settings.turbo.imaginary':
+            assert 'imaginary' not in schema['$defs']['settings']['properties']['turbo']['properties']
+        elif reason == 'role: imaginary':
+            # role is real; this control rejects its value, not its field name.
+            assert 'imaginary' not in schema['$defs']['media']['properties']['role']['enum']
+        else:
+            fields, nodes = set(), [schema]
+            while nodes:
+                node = nodes.pop()
+                if isinstance(node, dict):
+                    fields.update(node.get('properties', {}))
+                    nodes.extend(node.values())
+                elif isinstance(node, list):
+                    nodes.extend(node)
+            assert reason not in fields, reason
+    else:
+        allowed = names
+        if reason == 'imaginary-recipe':
+            assert reason not in names
+    guard(text, allowed)
+    with pytest.raises(AssertionError, match=rf'^{re.escape(reason)}(?:\n|$)'):
+        guard(text + bad, allowed)
 
 
 def test_skill_kind_table_matches_describe_and_schema():
@@ -649,3 +739,97 @@ def test_skill_length_leaves_room_for_later_sections():
     actual = len(SKILL.read_text().splitlines())
     allowed = 120
     assert actual <= allowed, f'H3 skill has {actual} lines; allowed {allowed}'
+
+
+@pytest.mark.parametrize(("name", "frames", "holds"), [
+    ("exact-first-last", [0, 71], [[0, 1], [69, 72]]),
+    ("exact-mid-shot-still", [37], [[35, 39]]),
+])
+def test_exact_chunk_still_recipes_compile(name, frames, holds, tmp_path, monkeypatch):
+    from astrid.core.generation.templates import fill, find
+    from astrid.packs.h3_av.shared.generation import describe_capabilities
+
+    template = find(f"h3:{name}")
+    assets = {}
+    values = {"prompt": "The scene changes gradually, with quiet room tone."}
+    for index, hole in enumerate(template["template"]["holes"]):
+        key = hole["name"]
+        if key == "prompt":
+            continue
+        image = tmp_path / f"{key}.png"
+        Image.new("RGB", (1024, 576), (30 + index * 50, 90, 180)).save(image)
+        assets[key] = str(image)
+        values[key] = key
+    document = fill(template, [key + "=" + json.dumps(value) for key, value in values.items()])
+    observed = {}
+    real_build = entries.build_entry
+
+    def capture(*args, **kwargs):
+        built = real_build(*args, **kwargs)
+        observed["graph"] = built["workflow"].compile("api", run_inputs=built["bindings"])
+        observed["view"] = built["plan"]["resolved_job_view"]
+        return built
+
+    monkeypatch.setattr(entries, "build_entry", capture)
+    result = generate.video(entry="h3", placement="runpod", dry_run=True,
+                            request=_request_file(tmp_path, document), asset_map=assets)
+    assert result["status"] == "ready" and result["issues"] == [] and result["fixes"] == [], result
+    view = observed["view"]
+    assert view["delivered_frame_count"] == 72
+    assert not view.get("guides")
+    assert [row["requested_frame"] for row in view["stills"]] == frames
+    assert [row["delivered_hold"] for row in view["stills"]] == holds
+    assert all(row["hold"] == "chunk" for row in view["stills"])
+    assert view["delivered_ownership"]["audio_samples"] == {"protected": [], "generated": [[0, 144000]]}
+    graph = observed["graph"]
+    assert not any(node["class_type"] == "MiniMaxH3AddGuide" for node in graph.values())
+    assert any(node["class_type"] == "SamplerCustomAdvanced" for node in graph.values())
+    assert describe_capabilities()["place"]["limits"]["timeline_image_frame"]["status"] == "compiles"
+
+
+@pytest.mark.parametrize(("name", "frames"), [
+    ("guided-end", [23]),
+    ("soft-keyframe", [5, 17]),
+])
+def test_timed_guide_recipes_fill_dry_run_and_compile(name, frames, tmp_path, monkeypatch):
+    from astrid.core.generation.templates import fill, find
+
+    first, second = tmp_path / "first.png", tmp_path / "second.png"
+    Image.new("RGB", (64, 64), "red").save(first)
+    Image.new("RGB", (64, 64), "blue").save(second)
+    assets = {"first": str(first), "second": str(second)}
+    values = {"duration": 1, "prompt": "A bicycle rolls along a wall.",
+              "end_image": "second", "first_image": "first", "first_frame": 5,
+              "second_image": "second", "second_frame": 17}
+    template = find(f"h3:{name}")
+    request = fill(template, [hole["name"] + "=" + json.dumps(values[hole["name"]])
+                              for hole in template["template"]["holes"]])
+    assert len(request["media"]) == len(frames)
+    assert all(row["role"] == "guide" for row in request["media"])
+    if name == "guided-end":
+        assert request["media"][0]["at"] == -1
+    path = tmp_path / "request.json"
+    path.write_text(json.dumps(request))
+    observed = {}
+    real_build = entries.build_entry
+
+    def capture(*args, **kwargs):
+        built = real_build(*args, **kwargs)
+        observed["graph"] = built["workflow"].compile("api", run_inputs=built["bindings"])
+        return built
+
+    monkeypatch.setattr(entries, "build_entry", capture)
+    result = generate.video(entry="h3", placement="runpod", dry_run=True,
+                            request=str(path), asset_map=assets)
+    assert result["status"] == "ready" and result["issues"] == [] and result["fixes"] == [], result
+    graph = observed["graph"]
+    guides = [(node_id, node["inputs"]) for node_id, node in graph.items()
+              if node["class_type"] == "MiniMaxH3AddGuide"]
+    assert [inputs["frame_idx"] for _, inputs in guides] == frames
+    assert all(graph[inputs["image"][0]]["class_type"] == "LoadImage"
+               for _, inputs in guides)
+    if name == "soft-keyframe":
+        assert guides[0][1]["image"] != guides[1][1]["image"]
+        assert guides[1][1]["positive"][0] == guides[0][0]
+        assert guides[1][1]["latent"] == guides[0][1]["latent"]
+    assert entries.describe_entry("h3")["capabilities"]["guide"]["params"]["role"]["status"] == "compiles"

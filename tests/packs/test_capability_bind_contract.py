@@ -80,6 +80,24 @@ def test_json_input_args_are_encoded_as_json() -> None:
     _assert_flag_value(result.argv, "--objects", '{"sha256:abc":"/tmp/managed-object"}')
 
 
+@pytest.mark.parametrize("count", [1, 2])
+def test_json_list_input_arg_stays_one_json_list(count: int) -> None:
+    """A list-valued json port (Codex extra_refs) must reach the child as one JSON list."""
+    command = CommandSpec(
+        argv=("python", "-c", "pass"),
+        input_args=({"input": "extra_refs", "flag": "--extra-refs", "optional": True},),
+    )
+    ports = (Port("extra_refs", type="json", required=False),)
+    refs = [
+        {"digest": f"{index:064x}", "materialized_path": f"/tmp/ref-{index}.png"}
+        for index in range(count)
+    ]
+    result = expand_command(command, ports, {"extra_refs": refs}, {})
+    assert result.argv.count("--extra-refs") == 1
+    raw = result.argv[result.argv.index("--extra-refs") + 1]
+    assert json.loads(raw) == refs
+
+
 def test_wan_compiler_preserves_generation_controls() -> None:
     settings = compile_from_inputs(
         {

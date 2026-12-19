@@ -161,6 +161,23 @@ def test_opted_in_workflow_evidence_is_read_only_from_authenticated_settled_mani
         _reconstruct_generation_result(result)
     result.raw_result["managed_outputs"][1]["sha256"] = "a" * 64
 
+    # A coordinated replacement of the evidence envelope and its inline CAS
+    # pointer is not authority to replace the retained Runtime association.
+    from copy import deepcopy
+    altered = deepcopy(managed)
+    altered["evidence"]["producer"]["workflow_hook_evidence"] = seal_hook_evidence(
+        {"view": {"request_digest": "c" * 64}}, capability=contract["capability"],
+        max_bytes=contract["max_bytes"], authority=authority)
+    altered_digest = hashlib.sha256(json.dumps(altered, sort_keys=True, separators=(",", ":"),
+                                               ensure_ascii=False).encode()).hexdigest()
+    settled = result.raw_result["task"]["result"]
+    settled["payload"]["manifest"]["managed_generation_result"] = altered
+    settled["result_manifest"] = {**association, "object_id": "sha256:" + altered_digest}
+    with pytest.raises(Exception, match="manifest associations disagree"):
+        _reconstruct_generation_result(result)
+    settled["result_manifest"] = association
+    settled["payload"]["manifest"]["managed_generation_result"] = managed
+
     managed["evidence"]["producer"]["workflow_hook_evidence"]["value"]["view"]["request_digest"] = "c" * 64
     result.raw_result["task"]["result"]["payload"]["manifest"]["managed_generation_result"] = managed
     with pytest.raises(Exception, match="integrity|authenticated"):
@@ -190,3 +207,12 @@ def test_nested_task_manifest_with_missing_opted_in_evidence_fails_closed():
                                                   "producer_hook_evidence_required": contract}}}}})
     with pytest.raises(Exception, match="evidence is unavailable"):
         _reconstruct_generation_result(result)
+
+
+def test_unassociated_private_workflow_evidence_cannot_enter_generation_projection():
+    fixture = terminal()
+    fixture.result.raw_result["task"]["result"]["payload"] = {
+        "manifest": {"_producer_hook_evidence": {"value": {"view": {"untrusted": True}}}}
+    }
+    with pytest.raises(Exception, match="not authenticated by the settled result"):
+        _reconstruct_generation_result(fixture.result)

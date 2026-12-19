@@ -50,7 +50,9 @@ def test_real_tiny_h3_one_euler_step_and_receipt(tmp_path):
     ('hidden_wrapper', 'undeclared surface: wrapper:diffusion_model/hidden'),
     ('class_patch', 'global patch: comfy.ldm.minimax.model.MiniMaxH3Model.fixture_global'),
     ('transient_class_patch', 'global patch: comfy.ldm.minimax.model.MiniMaxH3Model.fixture_global'),
+    ('null_class_patch', 'global patch: comfy.ldm.minimax.model.MiniMaxH3Model.fixture_global'),
     ('module_patch', 'global patch: comfy.ldm.minimax.model.FRAME_RESCALE'),
+    ('null_module_patch', 'global patch: comfy.ldm.minimax.model.fixture_global'),
     ('outside_write', 'write outside managed scratch:'),
     ('noise_mask', 'forbidden latent write: noise_mask'),
     ('environment', 'environment read: H3_FIXTURE_SECRET'),
@@ -64,10 +66,19 @@ def test_exact_forbidden_findings_and_no_verified_receipt(tmp_path, builder, fin
     assert not (tmp_path / 'escaped.txt').exists()
 
 
+def test_environment_key_enumeration_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv('H3_TESTKIT_FIXTURE_KEY', 'fixture-value')
+    result, receipt = run(tmp_path, 'environment_keys', receipt=True)
+    assert result['status'] == 'refused'
+    assert 'environment read: H3_TESTKIT_FIXTURE_KEY' in result['findings']
+    assert not receipt.exists()
+
+
 @pytest.mark.parametrize(('builder', 'surfaces'), [
     ('runtime_wrappers', ['wrapper:prepare_sampling/install', 'wrapper:sampler_sample/runtime']),
     ('weight_patch', ['weights:diffusion_model.video_patch_proj.weight']),
     ('object_patch', ['object_patch:diffusion_model.sigma_shift_audio']),
+    ('null_instance_patch', ['object_patch:diffusion_model.fixture_optional']),
     ('mask_function', ['denoise_mask_fn']),
     ('forward_hook', ['forward_hook:diffusion_model.blocks.0']),
     ('replace_patch', ["patch_replace:dit/('double_block', 0)"]),
@@ -81,6 +92,21 @@ def test_each_real_patch_surface_matches_declaration(tmp_path, builder, surfaces
 def test_runtime_sampler_wrapper_cannot_hide(tmp_path):
     result, _ = run(tmp_path, 'runtime_wrappers', ['wrapper:prepare_sampling/install'])
     assert 'undeclared surface: wrapper:sampler_sample/runtime' in result['findings']
+
+
+def test_runtime_prepare_sampling_wrapper_matches_declaration(tmp_path):
+    runtime = 'wrapper:prepare_sampling/runtime'
+    outer = 'wrapper:outer_sample/install'
+    result, _ = run(tmp_path / 'declared', 'runtime_prepare_wrapper', [outer, runtime], runtime_hooks=[runtime])
+    assert result['status'] == 'verified compiles', result
+    assert result['observed']['surfaces'] == [outer, runtime]
+    assert result['observed']['runtime_hooks'] == [runtime]
+
+    result, receipt = run(tmp_path / 'hidden', 'runtime_prepare_wrapper', [outer], receipt=True)
+    assert result['status'] == 'refused'
+    assert f'undeclared runtime hook: {runtime}' in result['findings']
+    assert f'undeclared surface: {runtime}' in result['findings']
+    assert not receipt.exists()
 
 
 def test_extra_real_calls_are_measured(tmp_path):
@@ -114,19 +140,38 @@ def test_http_dependency_refused(tmp_path):
     assert 'forbidden external effect: socket.connect' in result['findings']
 
 
-def test_contribution_cannot_hide_behind_other_declaration(tmp_path):
-    one = snapshot([], id='fixture.one')
+def combined_snapshot(first_surfaces=()):
+    one = snapshot(first_surfaces, id='fixture.one')
     two = snapshot(['wrapper:diffusion_model/other'], id='fixture.two')
     providers = []
     for admitted in (one, two):
         entry = admitted.as_dict()['providers'][0]
         providers.append(ProviderContribution(entry['id'], entry['api'], entry['provenance'], entry['fields']))
-    combined = assemble_snapshot({}, providers, selected=['fixture.one', 'fixture.two'])
+    return assemble_snapshot({}, providers, selected=['fixture.one', 'fixture.two'])
+
+
+def test_contribution_cannot_hide_behind_other_declaration(tmp_path):
+    combined = combined_snapshot()
     result = measure(combined, {'fixture.one': f'{ADAPTER}:masquerade', 'fixture.two': f'{ADAPTER}:other'},
         engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch')
     assert result['status'] == 'refused'
     assert 'fixture.one: undeclared surface: wrapper:diffusion_model/other' in result['findings']
     assert len(result['individual_measurements']) == 2
+
+
+def test_matching_contribution_combination_gets_verified_receipt(tmp_path):
+    surfaces = ['wrapper:diffusion_model/fixture', 'wrapper:diffusion_model/other']
+    combined = combined_snapshot(surfaces[:1])
+    receipt = tmp_path / 'receipt.json'
+    result = measure(combined, {'fixture.one': f'{ADAPTER}:matching', 'fixture.two': f'{ADAPTER}:other'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch', receipt=receipt)
+    assert result['status'] == 'verified compiles', result['findings']
+    assert result['selected'] == ['fixture.one', 'fixture.two']
+    assert result['observed']['surfaces'] == surfaces
+    assert result['observed']['model_calls'] == 1
+    assert [probe['selected'] for probe in result['individual_measurements']] == [['fixture.one'], ['fixture.two']]
+    assert [probe['observed']['surfaces'] for probe in result['individual_measurements']] == [[surface] for surface in surfaces]
+    assert json.loads(receipt.read_text()) == result
 
 
 def test_weight_wildcard_never_hides_an_unmeasured_key(tmp_path):
@@ -1014,17 +1059,18 @@ def seventh_review_run(tmp_path, monkeypatch, config, *, inherited=None, scratch
     import subprocess
     scratch = scratch or tmp_path / 'scratch'
     scratch.mkdir(parents=True, exist_ok=True)
-    if inherited is not None:
-        config = {**config, 'fd': inherited}
-        original_run = subprocess.run
-        def child_run(*args, **kwargs):
-            return original_run(*args, **kwargs, pass_fds=(inherited,))
-        monkeypatch.setattr(subprocess, 'run', child_run)
-    (scratch / 'probe.json').write_text(json.dumps(config))
     receipt = tmp_path / 'receipt.json'
     adapter = ADAPTER.with_name('seventh_review_regressions.py')
-    result = measure(snapshot(), {'fixture.measurement': f'{adapter}:probe'},
-        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=scratch, receipt=receipt)
+    with monkeypatch.context() as child_patch:
+        if inherited is not None:
+            config = {**config, 'fd': inherited}
+            original_run = subprocess.run
+            def child_run(*args, **kwargs):
+                return original_run(*args, **kwargs, pass_fds=(inherited,))
+            child_patch.setattr(subprocess, 'run', child_run)
+        (scratch / 'probe.json').write_text(json.dumps(config))
+        result = measure(snapshot(), {'fixture.measurement': f'{adapter}:probe'},
+            engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=scratch, receipt=receipt)
     return result, receipt
 
 
@@ -1112,18 +1158,20 @@ def test_r7_symlink_mutations_preserve_home_entry(tmp_path, monkeypatch, inside,
 def r7_bind_alias(tmp_path):
     import subprocess
     from contextlib import contextmanager
+    elevate = ['sudo', '-n'] if os.geteuid() else []
+
     @contextmanager
     def bind(source):
         alias = tmp_path / 'bind-alias'
         alias.mkdir()
-        mounted = subprocess.run(['mount', '--bind', str(source), str(alias)], capture_output=True, text=True)
+        mounted = subprocess.run([*elevate, 'mount', '--bind', str(source), str(alias)], capture_output=True, text=True)
         if mounted.returncode:
-            pytest.skip('real bind mount unavailable: ' + mounted.stderr)
+            pytest.fail('real bind mount unavailable: ' + mounted.stderr)
         try:
             assert (alias.stat().st_dev, alias.stat().st_ino) == (source.stat().st_dev, source.stat().st_ino)
             yield alias
         finally:
-            subprocess.run(['umount', str(alias)], check=True)
+            subprocess.run([*elevate, 'umount', str(alias)], check=True)
     return bind
 
 

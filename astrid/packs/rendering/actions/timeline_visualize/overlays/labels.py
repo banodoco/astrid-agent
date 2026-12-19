@@ -66,9 +66,37 @@ def addresses_at(config: Mapping[str, Any], frame: int, fps: float,
     return [item.address for item in labels_for(config, frame, fps, canvas) if item.opacity >= MIN_OPACITY]
 
 
+def declared_by_address(config: Mapping[str, Any]) -> dict[str, frozenset[str]]:
+    """What each clip declares about its box and alpha ("bounds", "opacity"), by address.
+
+    A plain clip declares neither: its legend line names it without "unknown" notes (an
+    undeclared alpha is also what leaves its visibility unknown). Animations and modifiers
+    change both, so they count as declaring both."""
+    from astrid.core.timeline import clip_fields
+    from astrid.core.timeline.onscreen import CROP_FIELDS, LAYOUT_KEYS, _address
+
+    declared: dict[str, frozenset[str]] = {}
+    for clip in config.get("clips") or ():
+        if not isinstance(clip, Mapping):
+            continue
+        params = clip.get("params") if isinstance(clip.get("params"), Mapping) else {}
+        moving = any(clip_fields.read(clip, name) is not None for name in ("entrance", "exit")) or bool(clip.get("modifiers"))
+        bounds = (moving or any(key in clip or key in params for key in LAYOUT_KEYS)
+                  or any(clip_fields.read(clip, name) not in (None, 0) for name in CROP_FIELDS))
+        opacity = moving or clip_fields.read(clip, "opacity") is not None
+        kinds = frozenset(name for name, on in (("bounds", bounds), ("opacity", opacity)) if on)
+        for address in (_address(clip), str(clip.get("id", ""))):
+            declared[address] = kinds
+    return declared
+
+
 def draw_labels(image, layers: Sequence[Any], *, canvas: Mapping[str, int],
-                tile_size: Sequence[int], max_labels: int = 12):
-    """Outline declared boxes and list full-frame/unknown-bound layers in a tile legend."""
+                tile_size: Sequence[int], max_labels: int = 12,
+                declared: Mapping[str, frozenset[str]] | None = None):
+    """Outline declared boxes and list full-frame/unknown-bound layers in a tile legend.
+
+    ``declared`` (from ``declared_by_address``) quiets the "unknown" notes for clips that
+    declare no box or opacity; layers it does not name keep them."""
     from PIL import ImageDraw
 
     from ..layers.base import draw_text, text_width
@@ -92,9 +120,14 @@ def draw_labels(image, layers: Sequence[Any], *, canvas: Mapping[str, int],
         tx = max(0, min(rect[0], float(tile_size[0]) - 4))
         ty = rect[1] - size - 6 if rect[1] - size - 6 >= 0 else rect[1] + 2
         _backed_text(draw, (tx, ty), item.address, size, colour, text_width, draw_text)
-    lines = [(item.address + f" ({item.role})" + ("" if item.bounds is not None else " bounds unknown")
-              + (" opacity unknown" if item.opacity is None else "")
-              + (" visibility unknown" if getattr(item, "visible", True) == "unknown" else ""),
+    def declares(item, kind: str) -> bool:
+        return declared is None or item.address not in declared or kind in declared[item.address]
+
+    lines = [(item.address + f" ({item.role})"
+              + (" bounds unknown" if item.bounds is None and declares(item, "bounds") else "")
+              + (" opacity unknown" if item.opacity is None and declares(item, "opacity") else "")
+              + (" visibility unknown" if getattr(item, "visible", True) == "unknown" and declares(item, "opacity")
+                 else ""),
               ROLE_COLOURS.get(item.role, DEFAULT_COLOUR)) for item in legend]
     hidden = len(boxed_all) - len(boxed)
     if hidden > 0:
@@ -109,9 +142,10 @@ def overlay_labels_frame(image, config: Mapping[str, Any], frame: int, fps: floa
     """Draw the visible addresses for one exact decoded frame on a display copy."""
     if capture is not None:
         layers, canvas = capture.labels(frame, source_identity=source_identity)
-        return draw_labels(image, layers, canvas=canvas, tile_size=image.size)
+        return draw_labels(image, layers, canvas=canvas, tile_size=image.size, declared=declared_by_address(config))
     canvas = canvas_of(config)
-    return draw_labels(image, labels_for(config, frame, fps, canvas), canvas=canvas, tile_size=image.size)
+    return draw_labels(image, labels_for(config, frame, fps, canvas), canvas=canvas, tile_size=image.size,
+                       declared=declared_by_address(config))
 
 
 def overlay_labels_at(image, config: Mapping[str, Any], seconds: float, fps: float):

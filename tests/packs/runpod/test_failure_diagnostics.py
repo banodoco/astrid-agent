@@ -182,6 +182,60 @@ def test_failure_observer_uses_one_scoped_transport_deadline(monkeypatch):
     assert seen == [("pod-1", 10**12)] and original.deadline is None
 
 
+def _immediate_pending_observer(*, exc, ops, transport_deadline, observed_at,
+                                envelope_end, children_before, active_children):
+    """Plan 40 T9 ownership distinction for the retained composite.
+
+    _bounded_call retains one composite for process OR reader OR watchdog, so
+    custody is the full pending handle, not the process alone. Eligible iff
+    the retained pid is real and fresh (absent before the call) and either it
+    is the sole extra active child with object identity (live retained), or
+    the snapshot has zero extras on an exact baseline and process.is_alive()
+    confirms the exact retained process is already dead without waiting
+    (active_children() reaped a just-exited process). Anything else refuses.
+    """
+    from astrid.packs.runpod.remote_placement import BoundedObserverUnreaped
+
+    by_pid = {child.pid: child for child in active_children}
+    immediate = set(by_pid)
+    assert children_before <= immediate, 'a pre-existing child vanished before immediate observation'
+    assert observed_at < envelope_end, 'immediate observation is outside the total envelope'
+    if not isinstance(exc, BoundedObserverUnreaped):
+        assert immediate == children_before, 'ordinary outcome left an unexpected child'
+        assert getattr(ops, 'unreaped_child', None) is None, 'ordinary outcome retained observer custody'
+        return None
+    assert observed_at >= transport_deadline, 'unreaped custody before the transport deadline'
+    pending = getattr(ops, 'unreaped_child', None)
+    assert pending is not None, 'unreaped outcome without retained observer custody'
+    process = getattr(pending, 'process', None)
+    assert process is not None, 'retained observer custody has no process'
+    retained_pid = getattr(process, 'pid', None)
+    assert retained_pid is not None, 'retained observer process has no pid'
+    assert isinstance(retained_pid, int) and not isinstance(retained_pid, bool), \
+        'retained observer process pid is not a real pid'
+    assert retained_pid not in children_before, \
+        'retained observer pid was already present before the call'
+    extra = immediate - children_before
+    if extra == {retained_pid}:
+        assert by_pid[retained_pid] is process, 'retained observer does not match the active child'
+        return pending
+    if not extra and immediate == children_before:
+        assert not process.is_alive(), \
+            'retained observer was omitted from the immediate snapshot but is still alive'
+        return pending
+    assert extra == {retained_pid}, \
+        'immediate children are not exactly the retained observer'
+
+
+def _close_retained_observer(pending, *, envelope_end, now):
+    """Join only the retained handle inside the envelope; close only once dead."""
+    timeout = envelope_end - now()
+    assert timeout > 0, 'no envelope time remains to reap the retained observer'
+    pending.join(timeout=timeout)
+    assert not pending.is_alive(), 'retained observer is still alive after bounded reap'
+    pending.close()
+
+
 @pytest.mark.parametrize('mode', ['slow_drip', 'route_retry'])
 def test_real_https_slow_drip_is_killed_at_outer_deadline(mode):
     import multiprocessing
@@ -223,12 +277,110 @@ def test_real_https_slow_drip_is_killed_at_outer_deadline(mode):
                         base_url=f'http://127.0.0.1:{server.server_port}').bounded(start + 0.35)
         with pytest.raises(RemotePlacementError) as caught:
             ops.job_poll('a' * 32)
-        assert time.monotonic() - start < 0.85
-        assert {child.pid for child in multiprocessing.active_children()} == children_before
+        # Snapshot before any join: ordinary exits must already match exactly.
+        observed_at = time.monotonic()
+        immediate_children = multiprocessing.active_children()
+        pending = _immediate_pending_observer(
+            exc=caught.value, ops=ops, transport_deadline=start + 0.35,
+            observed_at=observed_at, envelope_end=start + 0.85,
+            children_before=children_before, active_children=immediate_children)
+        assert observed_at - start < 0.85
         assert token not in str(caught.value)
+        if pending is None:
+            assert {child.pid for child in immediate_children} == children_before
+        else:
+            _close_retained_observer(pending, envelope_end=start + 0.85, now=time.monotonic)
+            assert {child.pid for child in multiprocessing.active_children()} == children_before
+            assert time.monotonic() - start < 0.85
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_unreaped_fixture_correction_rejects_ineligible_immediate_children():
+    from astrid.packs.runpod.remote_placement import BoundedObserverUnreaped, RemotePlacementError
+
+    class FakeProcess:
+        def __init__(self, pid, *, alive=True):
+            self.pid = pid
+            self._alive = alive
+            self.is_alive_calls = 0
+
+        def is_alive(self):
+            self.is_alive_calls += 1
+            return self._alive
+
+    class FakePending:
+        def __init__(self, process, *, dies_on_join=False):
+            self.process = process
+            self._alive = True
+            self._dies_on_join = dies_on_join
+            self.join_timeouts = []
+            self.close_calls = 0
+
+        def is_alive(self):
+            return self._alive
+
+        def join(self, timeout=0):
+            self.join_timeouts.append(timeout)
+            if self._dies_on_join:
+                self._alive = False
+
+        def close(self):
+            self.close_calls += 1
+
+    p10, p20, p30 = FakeProcess(10), FakeProcess(20), FakeProcess(30)
+    unreaped = BoundedObserverUnreaped('bounded pod observer could not be reaped')
+    ordinary = RemotePlacementError('bounded pod operation deadline expired')
+
+    def classify(exc, ops, active, before, observed_at=100.5):
+        return _immediate_pending_observer(
+            exc=exc, ops=ops, transport_deadline=100.35, observed_at=observed_at,
+            envelope_end=100.85, children_before=before, active_children=active)
+
+    retained = FakePending(p20)
+    ops = SimpleNamespace(unreaped_child=retained)
+    assert classify(unreaped, ops, [p10, p20], {10}) is retained
+    assert classify(ordinary, SimpleNamespace(), [p10], {10}) is None
+
+    with pytest.raises(AssertionError, match='not exactly the retained observer'):
+        classify(unreaped, ops, [p10, p20, p30], {10})
+    with pytest.raises(AssertionError, match='without retained observer custody'):
+        classify(unreaped, SimpleNamespace(), [p10, p20], {10})
+    alien = FakePending(FakeProcess(20))
+    with pytest.raises(AssertionError, match='does not match the active child'):
+        classify(unreaped, SimpleNamespace(unreaped_child=alien), [p10, p20], {10})
+    with pytest.raises(AssertionError, match='before the transport deadline'):
+        classify(unreaped, ops, [p10, p20], {10}, observed_at=100.1)
+    with pytest.raises(AssertionError, match='outside the total envelope'):
+        classify(unreaped, ops, [p10, p20], {10}, observed_at=100.9)
+    with pytest.raises(AssertionError, match='pre-existing child vanished'):
+        classify(unreaped, ops, [p10, p20], {10, 11})
+    with pytest.raises(AssertionError, match='ordinary outcome left an unexpected child'):
+        classify(ordinary, SimpleNamespace(), [p10, p20], {10})
+
+    # Plan 40 T9 just-exited: active_children() reaped it, so zero extras on
+    # an exact baseline; eligibility needs process.is_alive() == False.
+    just_exited = FakeProcess(20, alive=False)
+    exited_retained = FakePending(just_exited)
+    assert classify(unreaped, SimpleNamespace(unreaped_child=exited_retained),
+                    [p10], {10}) is exited_retained
+    assert just_exited.is_alive_calls == 1 and exited_retained.join_timeouts == []
+
+    live_omitted = FakeProcess(20, alive=True)
+    with pytest.raises(AssertionError, match='omitted from the immediate snapshot but is still alive'):
+        classify(unreaped, SimpleNamespace(unreaped_child=FakePending(live_omitted)), [p10], {10})
+
+    with pytest.raises(AssertionError, match='already present before the call'):
+        classify(unreaped, SimpleNamespace(unreaped_child=FakePending(p20)), [p10, p20], {10, 20})
+
+    dies = FakePending(p20, dies_on_join=True)
+    _close_retained_observer(dies, envelope_end=101.0, now=lambda: 100.5)
+    assert dies.join_timeouts == [0.5] and dies.close_calls == 1
+    stuck = FakePending(p20)
+    with pytest.raises(AssertionError, match='still alive after bounded reap'):
+        _close_retained_observer(stuck, envelope_end=101.0, now=lambda: 100.5)
+    assert stuck.join_timeouts == [0.5] and stuck.close_calls == 0
 
 
 @pytest.mark.parametrize('mode', ['slow_drip', 'route_retry'])

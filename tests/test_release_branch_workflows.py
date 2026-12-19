@@ -25,6 +25,9 @@ def test_pull_requests_into_release_mains_run_only_the_cheap_ci_subset():
             assert job["if"] == "github.event_name != 'pull_request'", name
         elif name == "unit":
             assert job["if"] == "always()", name
+        elif name == "unit-durations":
+            # Merges the shard timings on release/<N>/main pushes only; it never runs for a pull request.
+            assert "github.event_name == 'push'" in job["if"], name
         else:
             assert "if" not in job, name
     group = wf["jobs"]["unit-shard"]["strategy"]["matrix"]["group"]

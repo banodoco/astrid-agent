@@ -16,6 +16,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import shutil
@@ -54,7 +55,10 @@ from astrid.core.rendering.remotion_runtime import (
     RemotionRuntimeTools,
 )
 from astrid.core.rendering.storage import h264_encoder_bitrates, remotion_frame_format
-from astrid.packs.rendering.rendering.renderers.remotion.root_preparation import _prepared_remotion_root
+from astrid.packs.rendering.rendering.renderers.remotion.root_preparation import (
+    _accounted_attempt_root,
+    _prepared_remotion_root,
+)
 from astrid.packs.rendering.rendering.renderers.remotion.normal_audio import (
     prepare_normal_audio_sources as prepare_normal_audio_sources,
 )
@@ -789,6 +793,87 @@ def _resolve_end_spanning_card_assets(
     return resolved
 
 
+_MEDIA_BINDING_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _resolve_clip_media_bindings(
+    clip: Mapping[str, Any],
+    asset_registry: Mapping[str, Any] | None,
+) -> dict[str, dict[str, Any]]:
+    """Resolve an element clip's ``params.mediaBindings`` to ``__astridMedia``.
+
+    ``mediaBindings`` maps a slot name the element reads to an opaque key of the
+    timeline asset registry.  The host, not the element, owns media authority:
+    each key must name a runtime-managed entry (object id and digest) of the
+    invocation's materialized registry, and its served locator, kind and, for
+    video, verified duration become ``{src, kind, duration}`` -- the shape
+    ``mediaFor`` reads.  Arbitrary paths and URLs are never accepted.
+    """
+    params = clip.get("params")
+    bindings = params.get("mediaBindings") if isinstance(params, Mapping) else None
+    if bindings is None:
+        return {}
+    where = f"clip {clip.get('id')!r}"
+    if not isinstance(bindings, Mapping):
+        raise ValueError(f"{where} mediaBindings must be an object of slot name to asset registry key")
+    from astrid.core.rendering.assets import managed_asset_digest
+
+    assets = (asset_registry or {}).get("assets", {})
+    resolved: dict[str, dict[str, Any]] = {}
+    for name, key in bindings.items():
+        label = f"{where} media binding {name!r}"
+        if not isinstance(name, str) or not _MEDIA_BINDING_NAME.fullmatch(name):
+            raise ValueError(f"{label} has an invalid slot name")
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"{label} must name an asset registry key")
+        entry = assets.get(key) if isinstance(assets, Mapping) else None
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"{label} references missing asset {key!r}")
+        object_id = entry.get("object_id") or entry.get("media_id")
+        try:
+            digest = managed_asset_digest(entry)
+        except ValueError:
+            digest = None
+        if not (isinstance(object_id, str) and object_id.strip() and isinstance(digest, str) and digest.strip()):
+            raise ValueError(f"{label} references unmanaged asset {key!r} (no managed object id and digest)")
+        src = entry.get("file")
+        if not isinstance(src, str) or not src.strip():
+            raise ValueError(f"{label} references asset {key!r} that was not materialized for this render")
+        declared = next(
+            (entry[field] for field in ("mime_type", "media_type", "content_type", "type")
+             if isinstance(entry.get(field), str)),
+            "",
+        )
+        kind = declared.split(";", 1)[0].strip().lower().split("/", 1)[0]
+        if kind not in {"image", "video"}:
+            raise ValueError(
+                f"{label} references asset {key!r} of type {declared or 'unknown'!r}; "
+                "only image or video media can be bound"
+            )
+        media: dict[str, Any] = {"src": src, "kind": kind}
+        if kind == "video":
+            duration = entry.get("duration")
+            if (isinstance(duration, bool) or not isinstance(duration, (int, float))
+                    or not math.isfinite(duration) or duration <= 0):
+                raise ValueError(f"{label} references video asset {key!r} without a verified duration")
+            media["duration"] = float(duration)
+        resolved[name] = media
+    return resolved
+
+
+def _media_binding_records(clip: Mapping[str, Any], asset_registry: Mapping[str, Any] | None) -> list[dict[str, str]]:
+    """Provenance rows (slot, asset key, digest) for a clip's resolved bindings."""
+    from astrid.core.rendering.assets import managed_asset_digest
+
+    bindings = clip["params"]["mediaBindings"]
+    assets = (asset_registry or {})["assets"]
+    return [
+        {"clip_id": str(clip.get("id")), "binding": name, "asset": key,
+         "digest": str(managed_asset_digest(assets[key]))}
+        for name, key in sorted(bindings.items())
+    ]
+
+
 def _timeline_element_selection(
     timeline_data: Mapping[str, Any], *, theme_path: Path | None = None,
     composition_clip_types: frozenset[str] = frozenset(), registry: Any | None = None,
@@ -883,6 +968,7 @@ def _stage_effect_assets_for_timeline(
         return {"root": None, "effects": [], **resolved_elements}
 
     public_root = project_dir / "public" / "astrid-effects" / render_hash
+    media_binding_records: list[dict[str, str]] = []
     staged_by_effect: dict[tuple[str, str, str], dict[str, str]] = {}
     for key, element in sorted(used_effects.items()):
         staged_assets: dict[str, str] = {}
@@ -907,6 +993,16 @@ def _stage_effect_assets_for_timeline(
             if staged_assets:
                 _inject_clip_asset_params(clip, staged_assets)
             element = used_effects[key]
+            if element.kind == "effects" and isinstance(clip.get("params"), dict):
+                if "__astridMedia" in clip["params"]:
+                    raise ValueError(
+                        f"clip {clip.get('id')!r} sets __astridMedia; it is host-owned, "
+                        "bind media through mediaBindings"
+                    )
+                media = _resolve_clip_media_bindings(clip, asset_registry)
+                if media:
+                    clip["params"] = {**clip["params"], "__astridMedia": media}
+                    media_binding_records.extend(_media_binding_records(clip, asset_registry))
             if element.kind != "effects":
                 _bind_pinned_element_slots(clip, element, staged_assets)
     for kind, items in resolved_elements.items():
@@ -916,6 +1012,7 @@ def _stage_effect_assets_for_timeline(
                 item["staged_assets"] = staged_by_effect[key]
     return {
         "root": str(public_root),
+        **({"media_bindings": media_binding_records} if media_binding_records else {}),
         "effects": [
             {
                 "effect_id": key[1],
@@ -1258,7 +1355,7 @@ def _execute_remotion_locked(
         registry_state, stage_summary, remotion_temp_root, remotion_port,
         render_hash, staged_public_root, window_argument, alpha,
         frame_output_dir, pcm_aac_mp4, cli_video,
-    ):
+    ), ExitStack() as child_lifecycle:
         stage_summary["pack_revisions"] = resolved_pack_revisions(stage_summary, editor_pack_revisions)
         stage_summary["editor_revision_status"] = (
             "supplied" if editor_pack_revisions is not None else "editor revision not supplied"
@@ -1414,11 +1511,35 @@ def _execute_remotion_locked(
             )
             frame_session.retain_staged_public_root(staged_public_root)
         else:
+            # Linux AF_UNIX paths have 107 usable bytes. Reserve room for
+            # the full Chromium singleton directory and socket suffix (up
+            # to 46 bytes for common Chrome/Chromium channel names). Give
+            # only the synchronous CLI a short name for the *same* owned
+            # directory; the persistent frame owner keeps its own custody.
+            if sys.platform == "linux" and len(os.fsencode(remotion_temp_root)) > 61:
+                attempt_root = _accounted_attempt_root(
+                    staging_parent or provenance_out_path.parent, provenance_out_path,
+                )
+                if attempt_root is not None and remotion_temp_root.parent == attempt_root:
+                    descriptor = os.open(
+                        remotion_temp_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    )
+                    child_lifecycle.callback(os.close, descriptor)
+                    # Unlike /proc/self/fd, this name is valid in the Node
+                    # and browser children without inheriting the descriptor.
+                    # No scratch or alias directory is allocated outside the
+                    # attempt; the kernel also releases the name on exit.
+                    alias = Path(f"/proc/{os.getpid()}/fd/{descriptor}")
+                    if not alias.samefile(remotion_temp_root):
+                        raise RuntimeError("Remotion temporary directory identity changed")
+                    remotion_env_additions.update(TMPDIR=str(alias), TMP=str(alias), TEMP=str(alias))
             progress_path = os.environ.get("ASTRID_PROGRESS_PATH") if os.environ.get("ASTRID_INTERNAL_INVOCATION") == "1" else None
-            if progress_path:
+            liveness_path = os.environ.get("ASTRID_RENDER_LIVENESS_PATH")
+            if progress_path or liveness_path:
                 log_path = remotion_temp_root / "frame-progress.log"
                 with log_path.open("w") as stdout_log, RemotionProgressRelay(
-                    log_path, progress_path=progress_path, notices=revision_notices
+                    log_path, progress_path=progress_path, notices=revision_notices,
+                    liveness_path=liveness_path,
                 ):
                     completed = subprocess.run(
                         remotion_args, cwd=str(project_dir),
@@ -1431,7 +1552,7 @@ def _execute_remotion_locked(
                     capture_output=True, check=False, text=True)
             if diagnostic_trace:
                 diagnostic_stdout = completed.stdout
-                if diagnostic_stdout is None and progress_path:
+                if diagnostic_stdout is None and (progress_path or liveness_path):
                     with log_path.open("rb") as log:
                         log.seek(max(0, log_path.stat().st_size - 65536))
                         diagnostic_stdout = log.read().decode("utf-8", "replace")

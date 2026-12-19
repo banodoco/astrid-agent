@@ -187,8 +187,8 @@ def publication_feedback(summary: Mapping[str, Any], publication: Mapping[str, A
     actions = [
         {"command": shlex.join(prefix + ["show", timeline_id, "--project", project_id, "--json"]),
          "scope": "current_head", "description": "Use timelines show to view the timeline (current head)."},
-        {"command": shlex.join(prefix + ["visualize", timeline_id, "--project", project_id, "--mode", "inputs"]),
-         "scope": "current_head", "description": "Use timelines visualize to visualize its declared layout (current head; input diagram)."},
+        {"command": shlex.join(prefix + ["visualize", timeline_id, "--project", project_id]),
+         "scope": "current_head", "description": "Use timelines visualize to visualize the saved timeline (current head; one page of frames)."},
     ]
     if summary["old_head"] and summary["new_head"]:
         saved_actions = [{

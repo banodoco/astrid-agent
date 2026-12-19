@@ -1069,6 +1069,7 @@ class RemotionFrameProvider:
         )
         from astrid.packs.rendering.rendering.renderers.remotion.run import (
             _bind_pinned_element_slots,
+            _resolve_clip_media_bindings,
         )
 
         element_registry = scene_element_registry()
@@ -1083,6 +1084,9 @@ class RemotionFrameProvider:
             element = self._validate_staged_assets(clip, props["assets"], element_registry=element_registry)
             if "__astridAssets" in params:
                 expected_clip.setdefault("params", {})["__astridAssets"] = params["__astridAssets"]
+            if "mediaBindings" in params and element is not None and element.kind == "effects":
+                # Host-injected, re-derived from the frozen materialized registry.
+                expected_clip["params"]["__astridMedia"] = _resolve_clip_media_bindings(clip, props["assets"])
             if element is not None and element.kind != "effects" and element.metadata.get("render_revision"):
                 _bind_pinned_element_slots(expected_clip, element, params.get("__astridAssets", {}))
         if actual != expected_timeline:

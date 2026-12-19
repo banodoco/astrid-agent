@@ -110,6 +110,15 @@ class _Once(argparse.Action):
         setattr(namespace, self.dest, value)
 
 
+class _NonEmptyRef(_Once):
+    """Reject an empty reference before it reaches the SDK's resolvers."""
+
+    def __call__(self, parser, namespace, value, option_string=None):
+        if not str(value).strip():
+            parser.error(f"{option_string} needs a non-empty file path or media id")
+        super().__call__(parser, namespace, value, option_string)
+
+
 class _GenerationParser(argparse.ArgumentParser):
     json_errors = False
     requirements_errors = False
@@ -134,7 +143,8 @@ class _GenerationParser(argparse.ArgumentParser):
 
 def _common_options(command):
     from .consent import consent_scope
-    command.add_argument('--input', action='append', default=[], metavar='NAME=VALUE')
+    command.add_argument('--input', action='append', default=[], metavar='NAME=VALUE',
+                         help='Set a declared input; Codex image supports prompt_mode=agent|verbatim.')
     command.add_argument('--engine', action=_Once)
     command.add_argument('--no-wait', action='store_true', help='Return the admitted task; follow it separately.')
     command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[],
@@ -187,6 +197,8 @@ def _intent_groups(description: dict[str, Any]) -> str:
             lines.append(f"  {contribution['id']}: {contribution['skill_section']}")
             lines.append(f"    Choose when: {contribution['choose_when']}")
             lines.append(f"    Gives up: {contribution['gives_up']}")
+            if 'library' in contribution:
+                lines.append(f"    Library: {json.dumps(contribution['library'], sort_keys=True, ensure_ascii=False)}")
         lines.append('')
     return '\n'.join(lines).rstrip() or 'No intent sections declared.'
 
@@ -296,7 +308,10 @@ def _parser(
         command.add_argument("--project", help="Project ID or slug; otherwise use the selected project.")
         command.add_argument("--out", help="Caller-local output file or directory (default: ./outputs/<task-id>/).")
         command.add_argument("--dry-run", action="store_true", help="Show the generation plan without running it.")
-        command.add_argument("--edit", "--image-ref", dest="image_ref", action=_Once, help="Reference image for an edit or image-to-video request.")
+        command.add_argument("--edit", "--image-ref", dest="image_ref", action=_NonEmptyRef, help="Reference image for an edit or image-to-video request.")
+        if modality == "image":
+            command.add_argument("--ref", action="append", default=[], metavar="DIGEST_OR_PATH",
+                                 help='Additional ordered Codex reference; optionally quote as "PATH role=TEXT".')
         if modality in {'video', 'audio'}:
             command.add_argument('--video-ref', action=_Once, metavar='FILE', help='Reference video for video generation or Foley sound effects.')
         if modality == 'audio':
@@ -346,7 +361,7 @@ def _parser(
     command.add_argument("--out")
     command.add_argument("--prompt", action=_Once)
     command.add_argument("--negative-prompt", action=_Once)
-    command.add_argument("--edit", "--image-ref", dest="image_ref", action=_Once)
+    command.add_argument("--edit", "--image-ref", dest="image_ref", action=_NonEmptyRef)
     command.add_argument("--width", action=_Once, type=int)
     command.add_argument("--height", action=_Once, type=int)
     command.add_argument("--seed", action=_Once, type=int)
@@ -367,14 +382,56 @@ def _parser(
     command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[])
     command.add_argument('--json', action='store_true')
     if include_requirements:
-        command = sub.add_parser('requirements', help='Preview the exact requirements of a JSON workflow file; never install or run it.')
+        # The one boundary B label's report link (RS1.5 boundary_status).
+        from .requirements_admission import BETA_ISSUE_URL as BETA_REPORT_URL
+        # Raw epilog: the report link must reach the reader unbroken.
+        command = sub.add_parser('requirements', help='Preview the exact requirements of a JSON workflow file '
+                                 '(read-only), or apply an approved plan with --apply DIGEST.',
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog='Apply imports FILE into the saved entry named by --entry NAME and\n'
+                                        'records its action record and lock there (an ENTRY-only form is not\n'
+                                        'supported). It needs a one-time custody enrollment first:\n'
+                                        '  astrid generate requirements-enroll\n'
+                                        'A failed, restarted or interrupted apply continues with --resume;\n'
+                                        'a retry is never a new start.\n'
+                                        'On macOS and Windows apply is a beta: the approval protection is not '
+                                        'yet proven there.\nReport problems at ' + BETA_REPORT_URL)
         command.add_argument('source', metavar='FILE', help='JSON workflow file (ENTRY and Python are not supported).')
         command.add_argument('--placement', action=_Once, default='auto')
         command.add_argument('--add', action='append', default=[], metavar='URL[@REF]')
         command.add_argument('--add-model', action='append', default=[], metavar='DEST=URL#sha256')
-        command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[])
+        command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[],
+                             help='user_env, or --consent code=CODE from the plan to approve node code outside '
+                                  'the catalog or baked pins.')
+        command.add_argument('--apply', action=_Once, metavar='DIGEST',
+                             help='Install exactly the approved plan with this digest. Code outside the catalog '
+                                  'or baked pins also needs --consent code=CODE. Needs --entry NAME. Beta on '
+                                  'macOS and Windows (see below).')
+        command.add_argument('--entry', action=_Once, metavar='NAME',
+                             help='With --apply: the saved entry that receives FILE, the action record and '
+                                  'the lock.')
+        intent = command.add_mutually_exclusive_group()
+        intent.add_argument('--resume', action='store_true',
+                            help='With --apply: continue the recorded operation for DIGEST after a failure, '
+                                 'restart or interruption; only remaining actions run.')
+        intent.add_argument('--inspect', action='store_true',
+                            help='With --apply: show the recorded operation for DIGEST (read-only).')
+        command.add_argument('--recover', action='store_true',
+                             help='With --apply --resume: recover an interrupted download or acknowledge a '
+                                  'publication only from independently verified evidence.')
         command.add_argument('--dry-run', action='store_true', help='Preview only (also the default).')
         command.add_argument('--json', action='store_true', help='Print the exact plan as JSON (also the default).')
+        command = sub.add_parser('requirements-enroll',
+                                 help='Enroll the one-time custody home that requirements --apply needs.',
+                                 description='Create the owner-only custody home and witness that '
+                                             '`generate requirements --apply` records its operations in, for the '
+                                             'Runtime realm and actor of this verified session. Apply never '
+                                             'enrolls on its own. These files keep other users out; they do not '
+                                             'protect against other programs running as you.')
+        command.add_argument('--reenroll', action='store_true',
+                             help='After an Astrid or VibeComfy upgrade: enroll a new custody home. Operations '
+                                  'in the old home are not carried forward.')
+        command.add_argument('--json', action='store_true', help='Print the result as JSON (also the default).')
     command = sub.add_parser('fetch-models', help='Show, then download on confirmation, the models an entry lacks on your own ComfyUI.')
     command.add_argument('entry')
     command.add_argument('mode')
@@ -388,7 +445,10 @@ def _parser(
                              description='Set up a separate ComfyUI Portable install on this computer at no cost.')
     command.add_argument('--destination', type=Path,
                          default=comfy_portable.default_destination(environ, sys.platform))
-    command.add_argument('--apply', metavar='OFFER_SHA256', help='Install exactly the offer with this digest.')
+    action = command.add_mutually_exclusive_group()
+    action.add_argument('--apply', metavar='OFFER_SHA256', help='Install exactly the offer with this digest.')
+    action.add_argument('--restore', metavar='ATTACHMENT_SHA256',
+                        help='Restore the previous target and placement from the saved attachment.')
     command.add_argument('--json', action='store_true')
     command = sub.add_parser('targets', help='Inspect or explicitly save the selected Comfy target.')
     command.add_argument('--placement', action=_Once, default='auto')
@@ -454,6 +514,11 @@ def _values(parsed):
         'prompt', 'negative_prompt', 'image_ref', 'video_ref', 'audio_ref', 'width', 'height', 'seed',
         'frames', 'fps', 'steps', 'guidance_scale')}
     common = {name: value for name, value in common.items() if value is not None}
+    refs = getattr(parsed, "ref", None) or []
+    if refs:
+        if len(refs) > 4:
+            raise ValueError("at most four total image references are supported")
+        common["extra_refs"] = [_parse_codex_ref(value) for value in refs]
     named = getattr(parsed, 'named_prompt', None)
     if named is not None:
         if not named.strip():
@@ -463,6 +528,28 @@ def _values(parsed):
         common['prompt'] = named
     structured = _json_inputs(parsed.inputs_json) if getattr(parsed, 'inputs_json', None) else {}
     return merge_input_values(common, structured, assignments=parsed.input)
+
+
+def _parse_codex_ref(value):
+    """Parse --ref as PATH [role=TEXT], preserving the caller's ordering."""
+    from pathlib import Path
+    import shlex
+
+    parts = shlex.split(value)
+    if not parts:
+        raise ValueError("--ref requires a digest or path")
+    source, *annotations = parts
+    role = ""
+    if annotations:
+        if not annotations[0].startswith("role="):
+            raise ValueError("--ref optional annotation must use role=TEXT")
+        role = " ".join((annotations[0][5:], *annotations[1:])).strip()
+        if not role:
+            raise ValueError("--ref role must be non-empty text")
+    descriptor = {"digest": source, "role": role or "additional reference"}
+    if not source.startswith("sha256:") and not (len(source) == 64 and all(c in "0123456789abcdef" for c in source)):
+        descriptor = {"path": str(Path(source).expanduser()), "role": role or "additional reference"}
+    return descriptor
 
 
 def _controls(parsed):
@@ -646,8 +733,13 @@ def _workflow_command(parsed: argparse.Namespace, *, output=None) -> int:
             # Retained additions and the canonical import can change the actual
             # node set. Validate that exact bundle, then attach its records to
             # the same unpublished revision before VibeComfy commits it.
+            staged_workflow = entries._load_entry_workflow(staged)
+            # A bundle that builds here can still be unreadable later when
+            # its declared source member was not carried into the staged
+            # revision; refuse publication instead of reporting a save.
+            entries.require_declared_source_member(staged_workflow, Path(staged['bundle']))
             actual_nodes = entries.engine_table()['comfyui'].workflow_requirements(
-                [entries._load_entry_workflow(staged)])['extra']['nodes']
+                [staged_workflow])['extra']['nodes']
             approved = require_approved_nodes(actual_nodes, saved_code_approvals, placement_class=resolved.kind)
             write_entry_approvals(revision, approved)
 
@@ -790,6 +882,9 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
     if parsed.modality == 'requirements':
         from astrid.core.generation.requirements import main as requirements_main
         return requirements_main(parsed, output=output)
+    if parsed.modality == 'requirements-enroll':
+        from astrid.core.generation.requirements_enrollment import main as enroll_main
+        return enroll_main(parsed, output=output)
     if parsed.modality == 'fetch-models':
         from astrid.core.generation.asset_gaps import main as fetch_models_main
         return fetch_models_main(parsed)
@@ -887,6 +982,11 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         values = timed_call("input reads", _values, parsed)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
+    codex_inputs = {}
+    if parsed.modality == "image" and parsed.execution == "codex":
+        for source, destination in (("model", "codex_model"), ("reasoning", "reasoning")):
+            if source in values:
+                codex_inputs[destination] = values.pop(source)
     template_source = None
     if parsed.modality == 'video':
         if not parsed.template and (parsed.set or parsed.from_shot or parsed.timeline or parsed.write):
@@ -973,6 +1073,7 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
             parser.error(str(exc))
     elif 'prompt' not in values and not ('audio_modes' in _KIND_SPEC[parsed.modality] and values):
         parser.error("prompt is required unless declared entry inputs are supplied")
+    values.update(codex_inputs)
     from astrid.sdk.exceptions import AstridSDKError
 
     kwargs: dict[str, Any] = {

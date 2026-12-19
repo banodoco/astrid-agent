@@ -39,7 +39,7 @@ def test_generic_sync_name_preserves_existing_targets(tmp_path):
     units = [d for d in [*mains, *list_extras(mains)] if d.pack_id != "setup"]
     # Plan 59 declared the six added skills (01ced7b73, b2fe72bbe, 22b75ed34).
     expected_ids = {"_core", "developer", "developer-fast-iteration",
-                    "developer-releasing", "generation", "h3_av", "h3_av-recast-scene", "local", "rendering",
+                    "developer-releasing", "generation", "h3_av", "h3_av-retake", "h3_av-retake-setup", "h3_av-retake-story", "h3_av-retake-previs", "h3_av-retake-shots", "h3_av-retake-materials", "h3_av-retake-voice", "h3_av-retake-takes", "h3_av-retake-finish", "local", "rendering",
                     "runpod", "timeline", "timeline-editing", "timeline-narrated", "timeline-review",
                     "timeline-series", "timeline-shots", "timeline-show", "timeline-transcripts",
                     "timeline-visualize", "timeline-visualize-advanced", "training", "vibecomfy", "wan2gp"}
@@ -296,3 +296,25 @@ def test_install_and_uninstall_reject_collisions_before_mutation(tmp_path, monke
             operation(['setup'], ['claude'], state_path=state_path)
         assert gateway.resolve() == original
         assert state_path.read_bytes() == state_before
+
+
+def test_nested_extra_skills_are_discovered_and_reject_symlink_ancestors(tmp_path):
+    pack = tmp_path / 'demo'
+    docs = pack / 'docs'
+    (docs / 'retake' / 'story').mkdir(parents=True)
+    skill = '---\nname: example\ndescription: Example.\n---\n\nExample.\n'
+    (docs / 'SKILL.md').write_text(skill)
+    (docs / 'retake' / 'SKILL.md').write_text(skill)
+    (docs / 'retake' / 'story' / 'SKILL.md').write_text(skill)
+    (pack / 'pack.yaml').write_text(
+        'schema_version: 3\nid: demo\nname: Demo\nversion: 1.0.0\n'
+        'documentation:\n  kind: skill\n  path: docs/SKILL.md\n'
+        'resources:\n  - kind: skill\n    path: docs/retake/SKILL.md\n'
+        '  - kind: skill\n    path: docs/retake/story/SKILL.md\n'
+    )
+    assert {d.skill_id for d in list_extras(list_skills(tmp_path))} == {
+        'demo-retake', 'demo-retake-story'
+    }
+    (docs / 'retake').rename(docs / 'real')
+    (docs / 'retake').symlink_to(docs / 'real', target_is_directory=True)
+    assert list_extras(list_skills(tmp_path)) == []
