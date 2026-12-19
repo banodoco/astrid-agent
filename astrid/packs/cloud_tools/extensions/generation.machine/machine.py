@@ -358,8 +358,6 @@ def ship_job(job: Any) -> bytes:
 
 def check_graph(transport: ModalTransport, deployment: Any, payload: bytes) -> None:
     """Run the CPU-only preflight on a job that ships a ComfyUI graph, before any GPU call."""
-    import json
-
     from astrid.packs.cloud_tools import modal_worker
     from astrid.packs.cloud_tools.transport import _sdk
 
@@ -373,14 +371,31 @@ def check_graph(transport: ModalTransport, deployment: Any, payload: bytes) -> N
         raise MachineRunError(f"the CPU check {deployment.app}/{modal_worker.CHECK_FUNCTION} runs image "
                               f"{shown}, not the pinned {DEPLOYMENT['image_id']}")
     try:
-        report = json.loads(check.remote(payload))
-    except Exception as exc:  # noqa: BLE001 - a failed or unreachable check never reaches the GPU
-        raise MachineRunError(f"the CPU check of the job's graph failed: {exc}") from exc
+        call = check.spawn(payload)
+    except Exception as exc:  # noqa: BLE001 - an unreachable check never reaches the GPU
+        raise MachineRunError(f"the CPU check of the job's graph could not start: {exc}") from exc
+    report = wait_for_check(call)
     problems = report.get("problems") if isinstance(report, dict) and report.get("checked") is True else None
     if not isinstance(problems, list):
         raise MachineRunError("the CPU check returned no graph report")
     if problems:
         raise GraphRefused("the job's graph names what the deployment does not have: " + "; ".join(map(str, problems)))
+
+
+def wait_for_check(call: Any) -> Any:
+    """Read a spawned CPU preflight within a finite client deadline.
+
+    A crash-looping function never answers ``remote()``, so the host would wait on it forever and
+    never reach its own refusal (MS3, 13 Dec 2026). The deadline is the host's, not the provider's.
+    """
+    from astrid.packs.cloud_tools import modal_worker
+
+    try:
+        return json.loads(call.get(timeout=modal_worker.CHECK_DEADLINE_S))
+    except Exception as exc:  # noqa: BLE001 - a failed, unreachable or stalled check never reaches the GPU
+        raise MachineRunError(
+            f"the CPU check of the job's graph did not report within "
+            f"{modal_worker.CHECK_DEADLINE_S}s: {exc}") from exc
 
 
 class _Driver:

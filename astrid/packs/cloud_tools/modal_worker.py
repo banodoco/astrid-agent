@@ -21,9 +21,9 @@ from __future__ import annotations
 import base64
 import dataclasses
 import hashlib
-import shutil
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -65,6 +65,9 @@ SCALEDOWN_WINDOW_S = 2
 CPU = 8.0
 MEMORY_MIB = 65536
 CHECK_TIMEOUT_S = 180
+#: The host's own deadline for the CPU preflight. The deployed function stops at ``CHECK_TIMEOUT_S``,
+#: but a crash-looping function never answers, so the client must not wait forever (MS3, 13 Dec 2026).
+CHECK_DEADLINE_S = 600
 CHECK_PORT = 8189
 #: The job subprocess stops before the provider-side timeout ends the call.
 JOB_GRACE_S = 30
@@ -79,6 +82,13 @@ JOB_NAME = "job.json"
 COMFY_ROOT = "/comfy"
 VIBECOMFY_ROOT = "/vibecomfy"
 RUNTIME_ROOT = "/astrid-runtime"
+#: Where the image puts the mounted package and the checkout-root files the container imports with it.
+SITE_ROOT = "/root"
+PROJECT_METADATA = "pyproject.toml"
+#: Checkout-root files the deployed module reads while it is imported: ``astrid/version.py`` reads
+#: the project metadata from ``parents[1]`` when the container has no installed ``astrid``
+#: distribution, and ``astrid_commands`` reads the Runtime pin.
+REPO_INPUTS = (PROJECT_METADATA, "runtime.lock.json")
 
 
 class WorkerRefusal(ValueError):
@@ -152,8 +162,17 @@ def astrid_commands() -> list[str]:
 
 
 def worker_image(manifest=None) -> "modal.Image":
-    """The image both functions run from: the pinned engine, plus the Agent that runs the job."""
+    """The image both functions run from: the pinned engine, plus the Agent that runs the job.
+
+    The Agent ships as local source, so the image carries the whole package, not just its ``.py``
+    files: ``pyproject.toml`` (``astrid/version.py`` reads the checkout's metadata when the
+    container has no installed ``astrid`` distribution) and the pack's declared resources
+    (``pack.yaml``, ``worker-manifest.json``, ``docs/SKILL.md``). ``add_local_python_source``'s
+    default ``ignore`` drops every file that is not ``.py``.
+    """
     from importlib.metadata import requires
+
+    from astrid.core.foundation.paths import REPO_ROOT
 
     recipe = image_recipe(manifest)
     torch = recipe["torch"]
@@ -166,7 +185,10 @@ def worker_image(manifest=None) -> "modal.Image":
         .run_commands(*engine_commands(recipe), *astrid_commands())
     )
     dependencies = [requirement for requirement in requires("astrid") or [] if "extra ==" not in requirement]
-    return image.pip_install(*dependencies).add_local_python_source("astrid")
+    mounted = image.pip_install(*dependencies)
+    for name in REPO_INPUTS:
+        mounted = mounted.add_local_file(REPO_ROOT / name, f"{SITE_ROOT}/{name}")
+    return mounted.add_local_python_source("astrid", ignore=[])
 
 
 app = modal.App(APP_NAME, tags=APP_TAG)
