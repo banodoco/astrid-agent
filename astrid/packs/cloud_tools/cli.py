@@ -340,7 +340,7 @@ def run_deploy(command: Sequence[str], environment: Mapping[str, str]) -> int:
     The overlay travels as ``ASTRID_MODAL_OVERLAY``, which the worker's image reads at build time;
     nothing else about the environment is changed.
     """
-    return subprocess.run(list(command), env=dict(environment), check=False).returncode
+    return subprocess.run(list(command), env=dict(environment), stdout=sys.stderr, check=False).returncode
 
 
 def _deploy(args: argparse.Namespace) -> int:
