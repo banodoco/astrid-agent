@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 from contextlib import closing
@@ -301,8 +302,8 @@ class MachineReapMixin:
 
     The host's serve loop is the only thing that runs while the Runtime serves,
     so the reaper is started here and stopped when that loop ends: a host that
-    never served has none. ``GenericPackHost`` mixes this in before its own
-    ``_run_claim_loop``, which this wrapper calls.
+    never served has none. The loop itself lives here too, beside the reaper it
+    brackets, so ``GenericPackHost`` declares neither as its own method.
     """
 
     #: The host's machine reaper thread while this host serves.
@@ -333,3 +334,64 @@ class MachineReapMixin:
         reaper, self._machine_reaper = self._machine_reaper, None
         if reaper is not None:
             reaper.stop()
+
+    def _run_claim_loop(self, *, once: bool, poll_seconds: float, max_tasks: int | None) -> list[Mapping[str, Any]]:
+        self._recover_terminal_requests()
+        if not once and self.max_concurrency > 1:
+            return self._run_claim_slots(poll_seconds=poll_seconds, max_tasks=max_tasks)
+        results: list[Mapping[str, Any]] = []
+        consecutive_claim_failures = 0
+        pack_ack_at = 0.0
+        while not self._shutdown.is_set() and (max_tasks is None or len(results) < max_tasks):
+            # Idle point: no claim is in flight. Attempt the pack-refresh ack here, before
+            # the claim, so a claim that keeps failing (blocked or fenced registration)
+            # cannot skip the deliberate re-registration that clears the fence. `once`
+            # leaves the outbox untouched.
+            now = time.monotonic()
+            if not once and now >= pack_ack_at:
+                try:
+                    self.acknowledge_pack_refresh()
+                except Exception as exc:  # noqa: BLE001 - the outbox stays pending and is retried
+                    self._record_pack_refresh_failure(f"{type(exc).__name__}: {exc}")
+                pack_ack_at = time.monotonic() + self._pack_refresh_delay()
+            try:
+                if time.monotonic() >= self._registration_refresh_deadline:
+                    self._renew_executor_registration()
+                result = self.claim_once()
+            except Exception as exc:
+                # ``--once`` is a diagnostic/test surface and must preserve the
+                # exact claim failure for its caller.  The registered daemon,
+                # however, is a durable worker: a transient coordinator fault
+                # must not tear down readiness and force every launcher-backed
+                # read to restart the host.  Back off exponentially, cap the
+                # delay, and log only the first and power-of-two failures so a
+                # sustained outage cannot fill the disk with traceback spam.
+                if once:
+                    raise
+                consecutive_claim_failures += 1
+                if consecutive_claim_failures == 1 or not (
+                    consecutive_claim_failures & (consecutive_claim_failures - 1)
+                ):
+                    print(
+                        "generic host claim failed "
+                        f"({consecutive_claim_failures} consecutive): "
+                        f"{type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                base_delay = max(0.05, float(poll_seconds))
+                delay = min(30.0, base_delay * (2 ** min(consecutive_claim_failures - 1, 10)))
+                self._shutdown.wait(delay)
+                continue
+            consecutive_claim_failures = 0
+            if result is not None:
+                results.append(result)
+                if once:
+                    break
+                continue
+            if once:
+                break
+            if self._shutdown.is_set():
+                break
+            self._shutdown.wait(max(0.0, float(poll_seconds)))
+        return results
