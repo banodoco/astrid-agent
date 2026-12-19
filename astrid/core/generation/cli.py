@@ -515,6 +515,26 @@ def _parser(
     command.add_argument('--json', action='store_true')
     command.add_argument('--logs', action='store_true', help='Print the collected failure logs.')
     command.add_argument('--name', help='Print only the named failure log (requires --logs).')
+    command = sub.add_parser('inspect', help='Inspect one generation attempt\'s on-disk evidence (read-only).')
+    command.add_argument('target', nargs='?',
+                         help='A result file or attempt directory, or a task/attempt id; omit for the newest.')
+    command.add_argument('--compiled-prompt', action='store_true',
+                         help='Include the whole compiled API prompt (large).')
+    command.add_argument('--nodes', metavar='FILTER',
+                         help='Comma-separated class substrings or exact node ids; returns only those nodes.')
+    command.add_argument('--trace', action='store_true', help='Include the terminal and history trace.')
+    command.add_argument('--outputs', action='store_true',
+                         help='Verify each delivered artifact exists on disk.')
+    command.add_argument('--json', action='store_true')
+    command = sub.add_parser('import', help='Import a raw ComfyUI API JSON workflow into a canonical bundle.')
+    command.add_argument('file', help='Raw ComfyUI API JSON workflow file.')
+    command.add_argument('--out', help='Bundle directory (default: workflows/<id>).')
+    command.add_argument('--id', dest='workflow_id', metavar='WORKFLOW_ID',
+                         help='Workflow id (default: a slug derived from FILE).')
+    command.add_argument('--add', action='append', default=[], metavar='URL@COMMIT[:ClassA,ClassB]',
+                         help='Pin one custom-node repository at an exact 40-char commit.')
+    command.add_argument('--replace', action='store_true', help='Overwrite an existing workflow.py.')
+    command.add_argument('--json', action='store_true')
     return parser
 
 
@@ -542,8 +562,8 @@ def _values(parsed):
 
 def _parse_codex_ref(value):
     """Parse --ref as PATH [role=TEXT], preserving the caller's ordering."""
-    from pathlib import Path
     import shlex
+    from pathlib import Path
 
     parts = shlex.split(value)
     if not parts:
@@ -930,6 +950,10 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         return 2 if payload['status'] == 'blocked' else 0
     if parsed.modality == 'failure':
         return _failure_command(parsed)
+    if parsed.modality == 'inspect':
+        return _inspect_command(parsed, output=output)
+    if parsed.modality == 'import':
+        return _import_command(parsed, output=output)
     if parsed.modality == 'release':
         with _open_client() as client:
             result = _generate_facade().release(engine=parsed.engine, placement=parsed.placement,
@@ -1097,7 +1121,6 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
     values.update(codex_inputs)
     from astrid.sdk.exceptions import AstridSDKError
 
-    from . import cli_shared
     try:
         # The approved call and its bound are decided here, before any Runtime
         # connection: an unusable approval must not reach a paid transport.
@@ -1292,6 +1315,53 @@ def _kept_failure(before: set[tuple[str | None, int | None]], *, kind: str = 'ru
                   + ("; " + "; ".join(details) if details else ""), file=sys.stderr)
     except Exception:  # noqa: BLE001 - best-effort fallback; diagnostic at debug, never a user-facing traceback
         _logger.debug("Could not read the retained failure context", exc_info=True)
+
+
+def _inspect_command(parsed, *, output) -> int:
+    """Read one attempt's on-disk evidence; never touches a machine."""
+    from astrid.core._shared.log_redaction import redact_log
+    from astrid.core.contracts.errors import redact_credential_data
+    from astrid.core.generation import inspect_run
+
+    try:
+        payload = inspect_run.inspect_attempt(
+            parsed.target, compiled_prompt=parsed.compiled_prompt, nodes=parsed.nodes,
+            trace=parsed.trace, outputs=parsed.outputs,
+        )
+    except inspect_run.InspectError as exc:
+        if parsed.json:
+            print(json.dumps({'ok': False, 'error': str(exc)}, indent=2, sort_keys=True), file=output)
+        print(redact_log(str(exc)), file=sys.stderr)
+        return 1
+    if parsed.json:
+        # Order is the contract: ``warnings`` is always the first key, so do not sort.
+        print(json.dumps(redact_credential_data(payload), indent=2), file=output)
+    else:
+        print(redact_log(inspect_run.render_summary(payload)), file=output)
+    return 0
+
+
+def _import_command(parsed, *, output) -> int:
+    """Write a canonical VibeComfy bundle from a raw ComfyUI API JSON file."""
+    from astrid.core._shared.log_redaction import redact_log
+    from astrid.core.generation import inspect_run
+
+    try:
+        payload = inspect_run.import_workflow_file(
+            parsed.file, out=parsed.out, workflow_id=parsed.workflow_id,
+            add=parsed.add, replace=parsed.replace,
+        )
+    except (inspect_run.InspectError, ValueError, OSError) as exc:
+        message = str(exc) or type(exc).__name__
+        if parsed.json:
+            print(json.dumps({'ok': False, 'error': message}, indent=2, sort_keys=True), file=output)
+        print(redact_log(message), file=sys.stderr)
+        return 1
+    if parsed.json:
+        print(json.dumps(payload, indent=2, sort_keys=True), file=output)
+    else:
+        print(redact_log(inspect_run.render_import_summary(payload)), file=output)
+    return 0
 
 
 def subcommand_names() -> tuple[str, ...]:
