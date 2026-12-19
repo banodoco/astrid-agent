@@ -8,6 +8,27 @@ description: >
 
 # Cloud Tools (Modal)
 
+## Situation → command
+
+| Situation | Command |
+| --- | --- |
+| What is deployed in `astrid-cloud-tools/main` — image, GPUs, autoscaler, cache? | `astrid cloud_tools status` |
+| Is the pinned worker deployed at all? | `astrid cloud_tools status` — exits `2`, `not deployed`, when it is not |
+| What exactly will a workflow need (models, digests, custom nodes)? | `astrid generate requirements <workflow.json> --json` |
+| Turn that resolved plan into an overlay, offline and deterministically | `astrid cloud_tools emit-overlay PLAN.json --name NAME [--out FILE]` |
+| What would `modal deploy` run, and with which overlay digests? | `astrid cloud_tools deploy --overlay NAME_OR_PATH --dry-run` |
+| Deploy the pinned worker | `astrid cloud_tools deploy --overlay NAME_OR_PATH` |
+| Bring a raw ComfyUI API workflow into a bundle | `astrid generate import FILE --id ID` |
+| Run an unregistered bundle or UI workflow | `astrid generate workflow <bundle>` |
+| What did one attempt actually queue, and did it deliver? | `astrid generate inspect [TARGET] [--json]` |
+| Which checkpoints is this deployment missing? | `astrid cloud_tools sync-models --overlay NAME_OR_PATH --dry-run` |
+| Fetch and verify those checkpoints on the worker's CPU | `astrid cloud_tools sync-models --overlay NAME_OR_PATH` |
+
+Everything is offline, read-only or `--dry-run` until an operator invokes it for real: nothing in
+this pack deploys, syncs or spends on its own, and no command here approves, widens or reads a paid
+call approval — consent stays the host's job (Plan 133 custody). `astrid cloud_tools <command>
+--help` lists each command's flags; every command takes `--json`.
+
 `cloud_tools` contributes the `modal` generation machine. Each approved
 generation job becomes one call of the pinned Modal worker
 (`run_job` in app `astrid-cloud-tools`, environment `main`), mounted on the

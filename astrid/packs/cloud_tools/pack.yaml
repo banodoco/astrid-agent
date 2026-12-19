@@ -22,6 +22,14 @@ keywords:
 - gpu
 - per_call
 - generation
+agent:
+  purpose: Inspect, emit, deploy and sync the pinned Modal worker from the operator's own machine.
+  do_not_use_for: Do not approve, read or widen a paid call approval — that stays the host's job.
+  normal_entrypoints:
+  - cloud_tools status
+  - cloud_tools emit-overlay
+  - cloud_tools deploy
+  - cloud_tools sync-models
 dependencies:
   packs:
   - generation
@@ -43,3 +51,5 @@ resources:
   path: extensions/generation.machine/modal.yaml
 - kind: implementation
   path: extensions/generation.machine/machine.py
+- kind: implementation
+  path: cli.py

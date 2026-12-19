@@ -53,6 +53,7 @@ from astrid.packs.cloud_tools.transport import (
     CallResult,
     CallState,
     ModalTransport,
+    provider_account_ref,
 )
 from astrid.packs.generation.extensions.points.machine_protocol import (
     MAX_LIFETIME_S,
@@ -255,9 +256,8 @@ class _Owner:
 
     def __init__(self, credentials):
         self._credentials = credentials
-        # Paid call approvals name the provider binding by a 64-hex digest.
-        self.provider_account_ref = hashlib.sha256(
-            b"modal\x00" + self._token("MODAL_TOKEN_ID").encode("utf-8")).hexdigest()
+        # Paid call approvals name the provider binding by the one digest `transport` owns.
+        self.provider_account_ref = provider_account_ref(self._token("MODAL_TOKEN_ID"))
         self.closed = False
         self._transport = None  # the one client of the attempt using this binding
 
