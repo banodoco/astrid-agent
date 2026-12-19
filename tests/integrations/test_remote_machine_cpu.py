@@ -1071,8 +1071,10 @@ def test_a_bad_mount_mapping_fails_before_install_and_releases(journey):
     _released(provider, j.record())
 
 
-# Slow on purpose: measured about 102 s on hosted Lanes; the suite default is 120 s.
-@pytest.mark.timeout(300)
+# Slow on purpose: two offline journeys plus the kill/replace and the deferred-reset
+# settles. Measured 288-293 s local (19 Dec 2026); the local HTTP double's ~392 MiB
+# pod transfer dominates, versus about 102 s hosted. 600 keeps ~2x local headroom.
+@pytest.mark.timeout(600)
 def test_a_killed_pod_ends_its_lease_and_the_next_default_job_claims_fresh(journey, capsys):
     """T5d: liveness before reuse; provider_terminated; a pinned job is refused; astrid machines lists both."""
     j = journey
