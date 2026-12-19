@@ -1080,6 +1080,9 @@ class _DurableCall(_Call):
 @pytest.fixture
 def durable_call(machines, tmp_path, monkeypatch):
     from astrid.core.execution.machine_attempts import SQLiteMachineAttemptJournal
+    from astrid.packs.generation.extensions.points.machine_protocol import (
+        DEFAULT_MAX_LIFETIME_S, MAX_LIFETIME_S,
+    )
 
     state = tmp_path / "host-state"
     monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(state))
@@ -1092,7 +1095,8 @@ def durable_call(machines, tmp_path, monkeypatch):
     output = scratch / "outputs"
     output.mkdir()
     job = replace(_job(scratch), policy={"kind": "burst", "engine": "comfyui",
-                  "lifecycle": "per_call", "paid": False, "machine_ref": entry.contribution.ref,
+                  "lifecycle": "per_call", "paid": False, MAX_LIFETIME_S: DEFAULT_MAX_LIFETIME_S,
+                  "machine_ref": entry.contribution.ref,
                   "pack_digest": "1" * 64}, attempt=_attempt(), input_identity={}, requirements={})
 
     def journal(attempt=job.attempt):

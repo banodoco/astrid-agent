@@ -295,7 +295,7 @@ def machine_pack(tmp_path, monkeypatch):
     monkeypatch.delenv("ASTRID_PACKS_PATH", raising=False)
     collection = tmp_path / "selected"
 
-    def create(pack="cloud_tools", kind="alpha", *, entry="driver.py:MACHINE", lifecycle="retained"):
+    def create(pack="fixture_machine", kind="alpha", *, entry="driver.py:MACHINE", lifecycle="retained"):
         root = collection / pack
         folder = root / "extensions/generation.machine"
         folder.mkdir(parents=True)
@@ -412,7 +412,7 @@ def test_machine_admission_is_rechecked_before_import_and_owner_reuse(machine_pa
         assert fixture.marker.exists()
         with pytest.raises(ValueError, match="unsupported fixture engine"):
             host._host_target_bindings("alpha", policy={**fixture.policy, "engine": "wrong"})
-        monkeypatch.setattr(registry, "disabled_ids", lambda: frozenset({"cloud_tools.alpha"}))
+        monkeypatch.setattr(registry, "disabled_ids", lambda: frozenset({"fixture_machine.alpha"}))
         with pytest.raises(ValueError, match="disabled"):
             host._host_target_bindings("alpha", policy=fixture.policy)
         assert binding.observed == binding.closed == 0
@@ -532,7 +532,7 @@ def test_machine_rejects_untrusted_source_before_import(machine_pack, monkeypatc
     if reason == "ambiguous":
         other = machine_pack("neighbor")
     elif reason == "disabled":
-        monkeypatch.setattr(registry, "disabled_ids", lambda: frozenset({"cloud_tools.alpha"}))
+        monkeypatch.setattr(registry, "disabled_ids", lambda: frozenset({"fixture_machine.alpha"}))
     elif reason == "outside":
         monkeypatch.setenv("ASTRID_PACKS_PATH", str(fixture.root.parent))
         roots = (tmp_path / "not-selected",)
@@ -561,8 +561,8 @@ def test_machine_package_must_resolve_to_admitted_root_before_initializer(machin
     import astrid.packs
     from astrid.core.execution.target_provider import resolve_target_provider
 
-    fixture = machine_pack(entry="astrid.packs.cloud_tools.driver:MACHINE")
-    package = tmp_path / "shadow/cloud_tools"
+    fixture = machine_pack(entry="astrid.packs.fixture_machine.driver:MACHINE")
+    package = tmp_path / "shadow/fixture_machine"
     package.mkdir(parents=True)
     (package / "__init__.py").write_text(f"from pathlib import Path\nPath({str(fixture.marker)!r}).touch()\n")
     (package / "driver.py").write_bytes(fixture.driver.read_bytes())

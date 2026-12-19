@@ -1128,6 +1128,9 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         placement = cli_shared.placement_request(parsed.placement, parsed.approval_ref, parsed.max_lifetime)
     except (TypeError, ValueError) as exc:
         parser.error(str(exc))
+    if placement is None:
+        # ``auto`` keeps the target route; the facade resolves the saved default.
+        placement = "auto"
     kwargs: dict[str, Any] = {
         "placement": placement,
         "dry_run": parsed.dry_run,

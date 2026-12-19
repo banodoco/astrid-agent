@@ -115,10 +115,10 @@ def test_bare_prompt_uses_auto_target_and_sdk_default_model(monkeypatch, capsys)
 
     assert cli.main(["image", "a dog eating an ice cream", "--project", "demo"]) == 0
 
-    # auto travels as no request at all: the facade resolves the saved default
-    # instead of the CLI inventing a concrete placement.
+    # ``--placement`` defaults to ``auto``: the command forwards it so the facade
+    # resolves the saved default target instead of the CLI inventing a placement.
     assert calls == [{
-        "model": None, "placement": None, "dry_run": False,
+        "model": None, "placement": "auto", "dry_run": False,
         "prompt": "a dog eating an ice cream", "project": "demo",
         "client": "runtime-client",
     }]
@@ -599,9 +599,9 @@ def test_audio_cli_omitted_target_uses_auto(monkeypatch, capsys, mode):
         audio=lambda **kwargs: calls.append(kwargs) or {'status': 'preview'}))
     monkeypatch.setattr(cli, '_open_client', lambda: pytest.fail('preview connected to Runtime'))
     assert cli.main(['audio', 'hello', '--mode', mode, '--dry-run', '--json']) == 0
-    # No --placement: the command forwards no request and the facade resolves
-    # the saved default.
-    assert calls == [{'model': None, 'mode': mode, 'placement': None,
+    # No --placement: the command forwards the ``auto`` default, so the facade
+    # resolves the saved default instead of the CLI inventing a placement.
+    assert calls == [{'model': None, 'mode': mode, 'placement': 'auto',
                       'prompt': 'hello', 'dry_run': True}]
     assert json.loads(capsys.readouterr().out) == {'status': 'preview'}
 
