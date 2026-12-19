@@ -161,6 +161,21 @@ def _duration(clip: Mapping[str, Any], *, path: str) -> float:
         raise ShotCompositionProjectionError(f"{path} has invalid timing: {exc}") from exc
 
 
+def _kind_definitions(
+    timeline: Mapping[str, Any],
+    parent_tracks: Sequence[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    """Lay child and parent lane definitions out the way the Runtime merges them.
+
+    ``runtime_protocol.visual_seam`` flattens the child's tracks over the
+    parent's (``{**child, **parent}``), so a parent definition wins a lane-id
+    collision and its declared kind classifies the colliding clip; otherwise
+    the child's declaration is carried (audio compile contract, media-specific
+    occurrence timing). The Runtime is authoritative for this collision.
+    """
+    return [*parent_tracks, *timeline.get("tracks", [])]
+
+
 def _audio_clip(
     clip: Mapping[str, Any],
     *,
@@ -653,7 +668,7 @@ def project_shot_composition(
                 occurrence_start=start,
                 occurrence_end=end,
                 occurrence_speed=speed,
-                track_definitions=[*timeline.get("tracks", []), *parent_tracks],
+                track_definitions=_kind_definitions(timeline, parent_tracks),
                 path=f"shot_revisions[{index}].timeline.clips[{clip_index}]",
             )
             if projected is not None:
@@ -921,7 +936,7 @@ def project_runtime_parent_composition(
                 occurrence_start=start,
                 occurrence_end=end,
                 occurrence_speed=speed,
-                track_definitions=[*timeline.get("tracks", []), *parent_tracks],
+                track_definitions=_kind_definitions(timeline, parent_tracks),
                 path=f"internal_timeline_revisions[{internal_revision_id!r}].payload.clips[{clip_index}]",
             )
             if projected is None:
