@@ -91,7 +91,7 @@ def read_call_records() -> list[CallRecord]:
                 rows = db.execute("""
                     SELECT c.kind, c.identity, c.call_id, c.max_lifetime_s, c.reserved_at,
                            a.manifest IS NULL AND a.receipt IS NULL AND a.cancellation IS NULL
-                    FROM machine_calls c JOIN attempts USING (identity)
+                    FROM machine_calls c JOIN attempts a USING (identity)
                     WHERE c.call_id IS NOT NULL
                 """).fetchall()
             except sqlite3.OperationalError as exc:
