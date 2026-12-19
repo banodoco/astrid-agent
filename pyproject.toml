@@ -75,7 +75,7 @@ dev = [
     "mutagen>=1.47",
     # The RunPod claim script is exercised by unit and Darwin CI tests. Pin
     # the lifecycle implementation because it is not published on PyPI.
-    "runpod-lifecycle @ git+https://github.com/banodoco/runpod-lifecycle.git@9f88ef7640bc664f697112d966ecefa123d44340",
+    "runpod-lifecycle @ git+https://github.com/banodoco/runpod-lifecycle.git@f96b87bf6f685acba8b2874c79c24f6f80afb066",
     # The Modal SDK stays outside the hashed runtime lock until the release
     # pin ruling. The cloud_tools `modal` machine imports it inside its
     # admitted entry, refuses with setup instructions when it is absent, and
