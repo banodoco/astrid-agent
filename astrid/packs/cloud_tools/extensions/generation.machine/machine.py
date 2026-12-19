@@ -65,8 +65,9 @@ DEPLOYMENT = MappingProxyType({
     "environment": "main",
     "function": "run_job",
     "image_id": None,
-    "cache_volume": "astrid-model-cache",
-    "max_run_seconds": 900,
+    "cache_volume": "astrid-r18-h3av-weights",
+    "gpu": "L40S",
+    "max_run_seconds": 600,
     "usd_micros_per_second": None,
     "setup_usd_micros": None,
     "storage_usd_micros": None,
@@ -113,6 +114,14 @@ class ResidentDeploymentError(ModalRefusal):
     """The deployed function would keep or repeat a machine: warm, unbounded, retried or slow to scale down."""
 
 
+class GpuMismatchError(ModalRefusal):
+    """The deployed function does not run on the one GPU the pin prices."""
+
+
+class GraphRefused(ModalRefusal):
+    """The job's ComfyUI graph names a node or model file the deployment does not have."""
+
+
 #: The most containers the pinned worker may run at once. The pin states no
 #: other bound, so one: a second container is a second machine to account for.
 MAX_CONTAINERS_BOUND = 1
@@ -129,6 +138,7 @@ class ProviderLimits(NamedTuple):
     max_containers: int  # 0 when unset
     retries: int
     scaledown_window_s: int  # 0 when unset: Modal's own default then applies, unverified
+    gpus: tuple[tuple[str, int], ...] = ()  # (type, count) per GPU request, as ``Function.info`` reports them
 
 
 def provider_limits(transport: ModalTransport, deployment: Any) -> ProviderLimits:
@@ -153,7 +163,28 @@ def provider_limits(transport: ModalTransport, deployment: Any) -> ProviderLimit
     return ProviderLimits(
         data.timeout_secs, max(data.warm_pool_size, scaler.min_containers),
         max(data.concurrency_limit, scaler.max_containers), retries,
-        max(data.task_idle_timeout_secs, scaler.scaledown_window))
+        max(data.task_idle_timeout_secs, scaler.scaledown_window),
+        deployed_gpus(function))
+
+
+def deployed_gpus(function: Any) -> tuple[tuple[str, int], ...]:
+    """The function's GPU request as ``Function.info()`` reports it: ``(type, count)``, or none."""
+    config = function.resources.gpu_config
+    return () if config.count == 0 else ((config.gpu_type, config.count),)
+
+
+def gpu_refusal(gpus: Any, pinned: str) -> str | None:
+    """Why the deployed function's GPUs are not the pinned one, else None.
+
+    A call on any other GPU is priced by a card the pin does not carry, and a
+    function without the pinned GPU cannot run the job.
+    """
+    shown = [(kind, count) for kind, count in gpus]
+    if shown != [(pinned, 1)]:
+        found = ", ".join(f"{count}x{kind}" for kind, count in shown) or "no GPU"
+        return (f"the deployed worker runs on {found}, not the pinned {pinned}; redeploy it with "
+                f"gpu='{pinned}', see {SKILL}")
+    return None
 
 
 def limits_refusal(limits: ProviderLimits, lifetime: float) -> str | None:
@@ -318,6 +349,40 @@ def _publish(result: CallResult, destination: Path) -> dict[str, Any]:
             "process_id": document.get("process_id"), "returncode": document.get("returncode")}
 
 
+def ship_job(job: Any) -> bytes:
+    """The payload of one admitted job: its worker document with every input shipped by digest."""
+    from astrid.packs.cloud_tools.modal_worker import ship_job as ship
+
+    return ship(job)
+
+
+def check_graph(transport: ModalTransport, deployment: Any, payload: bytes) -> None:
+    """Run the CPU-only preflight on a job that ships a ComfyUI graph, before any GPU call."""
+    import json
+
+    from astrid.packs.cloud_tools import modal_worker
+    from astrid.packs.cloud_tools.transport import _sdk
+
+    if not modal_worker.envelope_graphs(payload):
+        return
+    sdk = _sdk()
+    check = sdk.Function.from_name(deployment.app, modal_worker.CHECK_FUNCTION,
+                                   environment_name=deployment.environment, client=transport._connect())
+    shown = check.info(refresh=False).image_info.image_id
+    if shown != DEPLOYMENT["image_id"]:
+        raise MachineRunError(f"the CPU check {deployment.app}/{modal_worker.CHECK_FUNCTION} runs image "
+                              f"{shown}, not the pinned {DEPLOYMENT['image_id']}")
+    try:
+        report = json.loads(check.remote(payload))
+    except Exception as exc:  # noqa: BLE001 - a failed or unreachable check never reaches the GPU
+        raise MachineRunError(f"the CPU check of the job's graph failed: {exc}") from exc
+    problems = report.get("problems") if isinstance(report, dict) and report.get("checked") is True else None
+    if not isinstance(problems, list):
+        raise MachineRunError("the CPU check returned no graph report")
+    if problems:
+        raise GraphRefused("the job's graph names what the deployment does not have: " + "; ".join(map(str, problems)))
+
+
 class _Driver:
     """One admitted per-call attempt over the pinned Modal deployment.
 
@@ -368,12 +433,17 @@ class _Driver:
         refusal = limits_refusal(limits, lifetime)
         if refusal is not None:
             raise (LifetimeTooShortError if limits.timeout_s > lifetime else ResidentDeploymentError)(refusal)
+        refusal = gpu_refusal(limits.gpus, DEPLOYMENT["gpu"])
+        if refusal is not None:
+            raise GpuMismatchError(refusal)
         if cancelled():
             raise MachineRunCancelled("generation cancelled before submission")
-        document = json.dumps(job.worker_document(), sort_keys=True).encode("utf-8")
+        # Every input ships by its admitted digest; a graph then gets the CPU check before any GPU call.
+        payload = ship_job(job)
+        check_graph(transport, deployment, payload)
         request = CallRequest(job_id=f"{job.task_id}:{job.attempt_id}",
                               target=f"{deployment.app}/{DEPLOYMENT['function']}@{deployment.environment}",
-                              payload=document, timeout_seconds=float(DEPLOYMENT["max_run_seconds"]))
+                              payload=payload, timeout_seconds=float(DEPLOYMENT["max_run_seconds"]))
         return transport.submit(request, deployment=deployment).call_id
 
     def recover(self, attempt):

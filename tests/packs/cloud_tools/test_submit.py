@@ -59,6 +59,7 @@ class Stub:
     def __init__(self):
         self.calls = []
         self.image_id = "im-approved"
+        self.gpu = "L40S"  # the pinned GPU; a test sets another value or None to refuse the deployment
         # The deployed function's own limits (M6), as a compliant deployment states them.
         self.timeout_secs = 100  # timeout: the provider-side deadline of a call
         self.min_containers = 0
@@ -93,7 +94,7 @@ class Stub:
     def _FunctionGet(self, _request):
         if not self.deployment:
             raise modal.exception.NotFoundError("Lookup failed for Function")
-        function = pb.Function(image_id=self.image_id)
+        function = self._function()
         if self.retries:
             function.retry_policy.retries = self.retries
         scaler = pb.AutoscalerSettings(min_containers=self.min_containers, max_containers=self.max_containers,
@@ -103,9 +104,16 @@ class Stub:
             function=pb.FunctionData(ranked_functions=[pb.FunctionData.RankedFunction(function=function)],
                                      timeout_secs=self.timeout_secs, autoscaler_settings=scaler))
 
+    def _function(self):
+        function = pb.Function(image_id=self.image_id)
+        if self.gpu:
+            function.resources.gpu_config.gpu_type = self.gpu
+            function.resources.gpu_config.count = 1
+        return function
+
     def _FunctionGetById(self, _request):
         return pb.FunctionGetByIdResponse(function=pb.FunctionData(ranked_functions=[
-            pb.FunctionData.RankedFunction(function=pb.Function(image_id=self.image_id))],
+            pb.FunctionData.RankedFunction(function=self._function())],
             timeout_secs=self.timeout_secs))
 
     def _VolumeGetOrCreate(self, _request):
