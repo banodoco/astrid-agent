@@ -410,8 +410,8 @@ def _index_rows() -> list[dict[str, Any]]:
         engine, platform = _string(item["engine"], "index.engine"), _string(item["platform"], "index.platform")
         if not _ENGINE.fullmatch(engine) or platform not in _PLATFORMS:
             raise RecipeValidationError("invalid index engine/platform")
-        if platform in {p for _, p in seen}:
-            raise RecipeValidationError("more than one engine row for a platform")
+        if (engine, platform) in seen:
+            raise RecipeValidationError("more than one row for an engine and platform")
         seen.add((engine, platform))
         rows.append(item)
     return rows

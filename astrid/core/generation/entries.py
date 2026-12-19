@@ -1259,15 +1259,23 @@ def requirements(entry: Mapping[str, Any], inputs: Any = None) -> dict[str, Any]
 
 
 def runpod_engine(entry: Mapping[str, Any] | None) -> str:
-    """Choose the preferred RunPod recipe; the machine aligns the job manifest."""
+    """Resolve one admitted RunPod recipe for the entry's declared engine.
+
+    The entry's declared identity wins; a single admitted recipe is
+    unambiguous without one. Never fall back to recipe order, so two
+    engines on one platform resolve by identity and an undecidable
+    request is refused instead of silently picking the first row.
+    """
     from astrid.core.contracts.errors import AstridError
     engines = runpod_engines()
-    if entry is not None and engines:
-        return engines[0]
+    declared = (entry or {}).get("engine")
+    chosen = declared if declared in engines else (engines[0] if declared is None and len(engines) == 1 else None)
+    if entry is not None and chosen is not None:
+        return chosen
     identifier = (entry or {}).get("id")
     raise AstridError(f"No RunPod engine is available for {identifier!r}; nothing was created.",
                       code="runpod_engine_unavailable", field="target",
-                      state_snapshot={"entry": identifier, "engines": list(engines)})
+                      state_snapshot={"entry": identifier, "engine": declared, "engines": list(engines)})
 
 
 def _workflow_description(entry: Mapping[str, Any]) -> dict[str, Any]:

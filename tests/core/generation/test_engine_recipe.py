@@ -64,6 +64,23 @@ def test_unknown_fields_are_rejected_in_a_declared_recipe_row(monkeypatch, tmp_p
         recipes.load_recipe_index()
 
 
+def test_a_platform_may_hold_two_engines_but_a_duplicate_row_is_rejected(monkeypatch, tmp_path):
+    folder = tmp_path / "packs/multi/extensions/generation.engine"
+    folder.mkdir(parents=True)
+    (folder / "comfyui.yaml").write_text(
+        "recipes:\n  - platform: linux-x86_64-cu130\n    path: packs/runpod/r.json\n    sha256: " + "a" * 64 + "\n")
+    (folder / "wan2gp.yaml").write_text(
+        "recipes:\n  - platform: linux-x86_64-cu130\n    path: packs/wan2gp/r.json\n    sha256: " + "b" * 64 + "\n")
+    monkeypatch.setattr(recipes, "_ROOT", tmp_path)
+    rows = [(row.engine, row.platform) for row in recipes.load_recipe_index().entries]
+    assert set(rows) == {("comfyui", "linux-x86_64-cu130"), ("wan2gp", "linux-x86_64-cu130")}
+    (folder / "comfyui.yaml").write_text(
+        "recipes:\n  - platform: linux-x86_64-cu130\n    path: packs/runpod/a.json\n    sha256: " + "a" * 64 +
+        "\n  - platform: linux-x86_64-cu130\n    path: packs/runpod/b.json\n    sha256: " + "b" * 64 + "\n")
+    with pytest.raises(RecipeValidationError, match="engine and platform"):
+        recipes.load_recipe_index()
+
+
 def test_windows_comfy_resolve_once_pins_whisper_as_a_constraint():
     recipe = recipes.load_recipe("comfyui", "windows-x86_64-cu130")
     requirements = recipe.environments[0].requirements

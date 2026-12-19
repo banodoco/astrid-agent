@@ -340,13 +340,19 @@ def test_uncovered_entry_selects_recipe():
     assert entries.runpod_engine(entry) == 'comfyui'
 
 
-def test_engine_choice_uses_recipe_order_and_requires_a_recipe(monkeypatch):
-    entry = {'id': 'uncovered'}
-    monkeypatch.setattr(entries, 'runpod_engines', lambda: ('comfyui', 'other'))
-    assert entries.runpod_engine(entry) == 'comfyui'
+def test_engine_choice_is_by_declared_identity_not_recipe_order(monkeypatch):
+    monkeypatch.setattr(entries, 'runpod_engines', lambda: ('comfyui', 'wan2gp'))
+    assert entries.runpod_engine({'id': 'x', 'engine': 'wan2gp'}) == 'wan2gp'
+    assert entries.runpod_engine({'id': 'x', 'engine': 'comfyui'}) == 'comfyui'
+    for refused in ({'id': 'x'}, {'id': 'x', 'engine': 'other'}):
+        with pytest.raises(AstridError) as raised:
+            entries.runpod_engine(refused)
+        assert raised.value.code == 'runpod_engine_unavailable'
+    monkeypatch.setattr(entries, 'runpod_engines', lambda: ('comfyui',))
+    assert entries.runpod_engine({'id': 'x'}) == 'comfyui'
     monkeypatch.setattr(entries, 'runpod_engines', lambda: ())
     with pytest.raises(AstridError) as raised:
-        entries.runpod_engine(entry)
+        entries.runpod_engine({'id': 'x'})
     assert raised.value.code == 'runpod_engine_unavailable'
 
 
