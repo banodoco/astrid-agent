@@ -9,6 +9,7 @@ import logging
 import sys
 import tempfile
 import time
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from contextvars import ContextVar
 from pathlib import Path
@@ -1317,8 +1318,24 @@ def _kept_failure(before: set[tuple[str | None, int | None]], *, kind: str = 'ru
         _logger.debug("Could not read the retained failure context", exc_info=True)
 
 
+def _redacted_paths(payload: Mapping[str, Any], keys: Sequence[str]) -> dict[str, Any]:
+    """One path spelling for both streams, so stderr and stdout never disagree."""
+    from astrid.core._shared.log_redaction import redact_log
+
+    def redact(value: Any) -> Any:
+        if isinstance(value, str):
+            return redact_log(value)
+        if isinstance(value, list):
+            return [redact(item) for item in value]
+        if isinstance(value, Mapping):
+            return {name: redact(item) for name, item in value.items()}
+        return value
+
+    return {**payload, **{key: redact(payload[key]) for key in keys if key in payload}}
+
+
 def _inspect_command(parsed, *, output) -> int:
-    """Read one attempt's on-disk evidence; never touches a machine."""
+    """Read one attempt's evidence; a settled run is read back through Runtime."""
     from astrid.core._shared.log_redaction import redact_log
     from astrid.core.contracts.errors import redact_credential_data
     from astrid.core.generation import inspect_run
@@ -1329,15 +1346,17 @@ def _inspect_command(parsed, *, output) -> int:
             trace=parsed.trace, outputs=parsed.outputs,
         )
     except inspect_run.InspectError as exc:
+        message = redact_log(str(exc))
         if parsed.json:
-            print(json.dumps({'ok': False, 'error': str(exc)}, indent=2, sort_keys=True), file=output)
-        print(redact_log(str(exc)), file=sys.stderr)
+            print(json.dumps({'ok': False, 'error': message}, indent=2, sort_keys=True), file=output)
+        print(message, file=sys.stderr)
         return 1
+    payload = _redacted_paths(payload, ("source", "compiled_prompt_source"))
     if parsed.json:
         # Order is the contract: ``warnings`` is always the first key, so do not sort.
         print(json.dumps(redact_credential_data(payload), indent=2), file=output)
     else:
-        print(redact_log(inspect_run.render_summary(payload)), file=output)
+        print(inspect_run.render_summary(payload), file=output)
     return 0
 
 
@@ -1352,15 +1371,17 @@ def _import_command(parsed, *, output) -> int:
             add=parsed.add, replace=parsed.replace,
         )
     except (inspect_run.InspectError, ValueError, OSError) as exc:
-        message = str(exc) or type(exc).__name__
+        message = redact_log(str(exc) or type(exc).__name__)
         if parsed.json:
             print(json.dumps({'ok': False, 'error': message}, indent=2, sort_keys=True), file=output)
-        print(redact_log(message), file=sys.stderr)
+        print(message, file=sys.stderr)
         return 1
+    payload = _redacted_paths(payload, ("bundle_dir", "workflow_path", "then_argv",
+                                        "template_argv", "next_step"))
     if parsed.json:
         print(json.dumps(payload, indent=2, sort_keys=True), file=output)
     else:
-        print(redact_log(inspect_run.render_import_summary(payload)), file=output)
+        print(inspect_run.render_import_summary(payload), file=output)
     return 0
 
 

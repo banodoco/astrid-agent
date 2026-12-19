@@ -49,18 +49,67 @@ class WorkflowInvocationClient(Protocol):
     def invoke_result(self, capability_id: str, *, kind: str, **kwargs: Any) -> InvocationResult: ...
 
 
+_MISSING_INPUTS_PREFIX = 'missing required entry inputs: '
+_PAID_EXECUTION_MARKER = 'requires approved paid execution'
+#: The operator's own approval procedure; Astrid never approves a paid call for them.
+_PAID_APPROVAL_DOC = 'astrid/packs/cloud_tools/docs/SKILL.md'
+
+
+def _invocation_command(*extra: str) -> list[str] | None:
+    """The caller's own command line, when this process ran one; never invented."""
+    from astrid.core.generation.consent import current_consent_command
+
+    command = current_consent_command()
+    return ['astrid', 'generate', *command, *extra] if command else None
+
+
+def _missing_input_remediation(message: str) -> list[dict[str, Any]]:
+    """A bare ``missing required entry inputs`` names the flag that fills each gap."""
+    if not message.startswith(_MISSING_INPUTS_PREFIX):
+        return []
+    names = [name.strip() for name in message[len(_MISSING_INPUTS_PREFIX):].split(',') if name.strip()]
+    if not names:
+        return []
+    flags = [item for name in names for item in ('--input', f'{name}=<{name}>')]
+    command = _invocation_command(*flags)
+    return [{'scope': 'read_only',
+             'details': {'who': 'agent',
+                         'action': ('Name every required input on the invocation, for example: '
+                                    + ' '.join(f'--input {name}=<{name}>' for name in names)),
+                         'inputs': names,
+                         **({'then_argv': command} if command else {})}}]
+
+
+def _paid_execution_remediation(message: str) -> list[dict[str, Any]]:
+    """A paid run without an approval obtains a quote, then the operator approves it."""
+    if _PAID_EXECUTION_MARKER not in message:
+        return []
+    quote = _invocation_command('--dry-run', '--json')
+    return [{'scope': 'read_only',
+             'details': {'who': 'human',
+                         'action': ('Quote this exact call with --dry-run --json, then have the operator '
+                                    f'approve it as {_PAID_APPROVAL_DOC} describes; Astrid never '
+                                    'auto-approves a paid call.'),
+                         'next_step': ' '.join(quote) if quote else 'astrid generate <same invocation> --dry-run --json',
+                         'operator_doc': _PAID_APPROVAL_DOC,
+                         **({'then_argv': quote} if quote else {})}}]
+
+
 class GenerationInputError(CapabilityValidationError):
     """Keep the SDK validation taxonomy while carrying the shared envelope."""
 
-    def __init__(self, message: str, *, entry=None):
+    def __init__(self, message: str, *, entry=None, fixes=()):
         from astrid.core.generation.entries import public_description
         from astrid.core.generation.preflight import generation_error
         if entry is not None and 'inputs' in entry:
             entry = public_description(entry)
+        remediations = [*fixes, *_missing_input_remediation(message),
+                        *_paid_execution_remediation(message)]
         error = generation_error(ValueError(message), entry=entry, code='input_rejected',
-                                 details={'constraint': message})
+                                 details={'constraint': message}, fixes=remediations)
         self.readiness = error.readiness
         self.code = 'input_rejected'
+        self.fix = remediations[0]['details']['action'] if remediations else None
         super().__init__(message, details={'readiness': self.readiness})
 
     def to_envelope(self):
@@ -2449,6 +2498,10 @@ class GenerationFacade:
                       else placement.endpoint if placement.kind == 'attached' else placement.kind]
             for name, value in inputs.items():
                 retry.extend(['--input', name + '=' + (value if isinstance(value, str) else json.dumps(value))])
+        if dry_run and '--dry-run' not in retry:
+            # The caller asked for a preview: the replayed invocation must stay
+            # one, so following this retry can never submit a live paid call.
+            retry.append('--dry-run')
         if is_remote_target and node_manifest['extra']['nodes']:
             from vibecomfy.node_approvals import PLACEMENT_CLASSES
             if placement.kind not in PLACEMENT_CLASSES:

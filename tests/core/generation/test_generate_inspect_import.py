@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -222,9 +223,16 @@ def test_inspect_discovers_latest_and_by_task_id(tmp_path):
     assert by_task["resolved_from"] == "task" and Path(by_task["source"]) == newer
 
 
-def test_inspect_unknown_target_is_an_error(tmp_path):
-    with pytest.raises(InspectError, match="no generation result"):
-        inspect_run.inspect_attempt("nonesuch", root=tmp_path)
+def _unavailable_runtime(**_kwargs):
+    """A launcher that is not running: the readback must become guidance, not a traceback."""
+    raise RuntimeError("runtime is down")
+
+
+def test_inspect_unknown_target_is_an_error(tmp_path, monkeypatch):
+    """An id nothing holds is refused after Runtime, not Runtime's storage, was asked."""
+    monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(tmp_path / "empty"))
+    with pytest.raises(InspectError, match="Runtime must be reachable to inspect a settled run"):
+        inspect_run.inspect_attempt("nonesuch", client_factory=_unavailable_runtime)
 
 
 def test_inspect_cli_reports_errors_and_json(tmp_path, monkeypatch, capsys):
@@ -232,7 +240,7 @@ def test_inspect_cli_reports_errors_and_json(tmp_path, monkeypatch, capsys):
     assert cli.main(["inspect", "nonesuch", "--json"]) == 1
     captured = capsys.readouterr()
     assert json.loads(captured.out)["ok"] is False
-    assert "no generation result" in captured.err
+    assert "must be reachable" in captured.err
 
 
 def test_inspect_refuses_an_unusable_data_root(monkeypatch, capsys):
@@ -253,6 +261,139 @@ def test_inspect_cli_prints_json_envelope(tmp_path, monkeypatch, capsys):
 
 
 # ---------------------------------------------------------------------------
+# inspect of a settled run — through the Runtime client, never its storage
+# ---------------------------------------------------------------------------
+
+MANIFEST_OBJECT = "sha256:" + "c" * 64
+
+
+class _FakeTasks:
+    def __init__(self, task, listed):
+        self._task, self._listed = task, listed
+        self.calls = []
+
+    def show(self, task_id):
+        self.calls.append(("get_task", task_id))
+        return self._task
+
+    def list_managed_outputs(self, task_id):
+        self.calls.append(("list_managed_outputs", task_id))
+        return self._listed
+
+
+class _FakeRuntimeClient:
+    """The public client surface the readback uses, and nothing else."""
+
+    def __init__(self, *, task=None, listed=None, objects=None, error=None):
+        self.tasks = _FakeTasks(task, listed)
+        self._objects = objects or {}
+        self.error = error
+        self._remote = SimpleNamespace(_transport=SimpleNamespace(get_object=self._get_object))
+
+    def _get_object(self, object_id):
+        return self._objects[object_id]
+
+    def __enter__(self):
+        if self.error is not None:
+            raise self.error
+        return self
+
+    def __exit__(self, *exc_info):
+        return None
+
+
+def _runtime_factory(client):
+    def factory(**_kwargs):
+        return client
+    return factory
+
+
+def _success(data):
+    from astrid.sdk.contracts import DomainResult
+
+    return DomainResult.success(data)
+
+
+def _settled_task(outputs):
+    return _success({"task": {"id": "task-abc", "status": "succeeded",
+                              "result": {"outputs": list(outputs)}}})
+
+
+def test_inspect_reads_a_settled_run_through_the_runtime_client(tmp_path, monkeypatch):
+    """A settled run's attempt directory is gone, so its durable manifest is read back."""
+    monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(tmp_path / "empty"))
+    reference = inspect_run.inspect_attempt(str(_write_result(tmp_path / "local")))
+    client = _FakeRuntimeClient(
+        task=_settled_task([{"output_port": "result_manifest", "object_id": MANIFEST_OBJECT}]),
+        objects={MANIFEST_OBJECT: json.dumps(_result_payload()).encode("utf-8")},
+    )
+
+    payload = inspect_run.inspect_attempt("task-abc", outputs=True,
+                                          client_factory=_runtime_factory(client))
+
+    assert payload["resolved_from"] == "runtime"
+    assert payload["source"] == "runtime://task-abc/result_manifest"
+    # The durable envelope is analysed exactly as the local one is.
+    for key in ("warnings", "guides", "samplers", "models", "status", "prompt_id",
+                "comfy_commit", "task_id", "attempt_id"):
+        assert payload[key] == reference[key]
+    # No local custody root exists, so presence is unknown rather than absent.
+    assert payload["outputs"][0]["present"] is None
+    assert client.tasks.calls == [("get_task", "task-abc")]
+
+
+def test_inspect_finds_the_manifest_through_runtime_associations(tmp_path, monkeypatch):
+    """A task readback that omits the manifest is completed by the Runtime association list."""
+    monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(tmp_path / "empty"))
+    client = _FakeRuntimeClient(
+        task=_settled_task([]),
+        listed=_success([{"output_port": "result_manifest", "object_id": MANIFEST_OBJECT}]),
+        objects={MANIFEST_OBJECT: json.dumps(_result_payload()).encode("utf-8")},
+    )
+    payload = inspect_run.inspect_attempt("task-abc", client_factory=_runtime_factory(client))
+    assert payload["resolved_from"] == "runtime" and payload["task_id"] == "task-abc"
+    assert [call[0] for call in client.tasks.calls] == ["get_task", "list_managed_outputs"]
+
+
+def test_inspect_explains_that_runtime_must_be_reachable(tmp_path, monkeypatch):
+    """An unreachable Runtime is guidance about settlement, never a bare traceback."""
+    monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(tmp_path / "empty"))
+    with pytest.raises(InspectError, match="attempt directory is removed") as caught:
+        inspect_run.inspect_attempt("task-abc", client_factory=_unavailable_runtime)
+    assert "Runtime must be reachable to inspect a settled run" in str(caught.value)
+
+
+def test_inspect_does_not_consult_runtime_for_a_local_directory(tmp_path, monkeypatch):
+    """A local path with no evidence keeps its own refusal; Runtime is not a fallback for paths."""
+    monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(tmp_path / "empty"))
+    empty = tmp_path / "attempt-dir"
+    empty.mkdir()
+    with pytest.raises(InspectError, match="no result, attempt.json or failure receipt"):
+        inspect_run.inspect_attempt(str(empty))
+
+
+def test_inspect_cli_uses_one_path_spelling_in_both_streams(tmp_path, monkeypatch, capsys):
+    path = _write_result(tmp_path / "data" / "attempts" / "task-abc")
+    monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(tmp_path / "data"))
+    assert cli.main(["inspect", str(path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert cli.main(["inspect", str(path)]) == 0
+    assert payload["source"] in capsys.readouterr().out
+
+
+def test_the_cli_redacts_a_home_path_for_both_streams():
+    """Neither stream discloses this machine's own paths, and both print the same string."""
+    from astrid.core.generation import cli as generation_cli
+
+    evidence = str(Path.home() / "data" / "attempts" / "task-abc" / "result-abc.json")
+    payload = generation_cli._redacted_paths({"source": evidence}, ("source",))
+    assert payload["source"].endswith("/data/attempts/task-abc/result-abc.json")
+    assert str(Path.home()) not in payload["source"]
+    assert Path.home().name.lower() not in payload["source"].lower()
+    assert evidence not in payload["source"]
+
+
+# ---------------------------------------------------------------------------
 # import
 # ---------------------------------------------------------------------------
 
@@ -270,7 +411,10 @@ def test_import_writes_bundle_and_recheck_argv(tmp_path, monkeypatch, capsys):
     assert {path.name for path in out.iterdir()} == {"workflow.py", "workflow.vibe.json", "source.json"}
     assert payload["workflow_path"] == str(out / "workflow.py")
     assert "prompt" in payload["inputs"] and "steps" in payload["inputs"]
-    assert payload["missing_classes"] == [UNKNOWN_CLASS]
+    # The --add pin declares the class the offline schema could not resolve.
+    assert payload["missing_classes"] == []
+    assert payload["pins_recorded"] == [{"repo": "https://github.com/example/ComfyUI-H3-Motion-MultiRef",
+                                         "commit": COMMIT, "classes": [UNKNOWN_CLASS]}]
     assert payload["then_argv"] == ["astrid", "generate", "workflow", str(out / "workflow.py"),
                                     "--placement", "modal", "--dry-run", "--json"]
 
@@ -297,6 +441,59 @@ def test_import_defaults_out_and_refuses_overwrite_without_replace(tmp_path, mon
 
     replaced = inspect_run.import_workflow_file(source, replace=True)
     assert replaced["ok"] is True and replaced["workflow_id"] == "my-workflow-1"
+
+
+def test_import_reports_the_pin_it_recorded_and_calls_nothing_installed(tmp_path, monkeypatch, capsys):
+    """A shown pin is visibly recorded, and a pin is provenance rather than installation."""
+    source = _write_api(tmp_path)
+    url = f"https://github.com/example/ComfyUI-H3-Motion-MultiRef@{COMMIT}"
+    assert cli.main(["import", str(source), "--out", str(tmp_path / "bundle"),
+                     "--json", "--add", url]) == 0
+    payload = json.loads(capsys.readouterr().out)
+
+    assert payload["pins_recorded"] == [{"repo": url.rsplit("@", 1)[0], "commit": COMMIT,
+                                         "classes": [UNKNOWN_CLASS]}]
+    assert payload["required_inputs"] == []
+    assert payload["readiness"]["run_readiness"] == "not_assessed"
+
+
+def test_import_without_a_pin_still_reports_the_class_it_cannot_resolve(tmp_path, monkeypatch, capsys):
+    source = _write_api(tmp_path)
+    assert cli.main(["import", str(source), "--out", str(tmp_path / "bundle"),
+                     "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["pins_recorded"] == []
+    assert payload["missing_classes"] == [UNKNOWN_CLASS]
+
+
+def test_import_offers_the_shape_of_a_recheck_that_cannot_run_yet(tmp_path, monkeypatch, capsys):
+    """A required input makes the recheck uncallable, so it is offered as a template."""
+    source = tmp_path / "needs-input.json"
+    source.write_text(json.dumps({
+        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "m.safetensors"}},
+        "2": {"class_type": "LoadImage", "inputs": {"image": "in.png"}},
+        "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0], "filename_prefix": "out"}},
+    }), encoding="utf-8")
+    out = tmp_path / "bundle"
+    assert cli.main(["import", str(source), "--out", str(out), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+
+    assert payload["required_inputs"] == ["image"]
+    assert "then_argv" not in payload
+    assert payload["template_argv"] == ["astrid", "generate", "workflow", str(out / "workflow.py"),
+                                        "--placement", "modal", "--dry-run", "--json"]
+    assert "--input image=<path>" in payload["next_step"]
+    assert payload["next_step"].endswith("--dry-run --json")
+
+
+def test_import_summary_names_the_pins_and_the_required_inputs(tmp_path, monkeypatch, capsys):
+    source = _write_api(tmp_path)
+    url = f"https://github.com/example/ComfyUI-H3-Motion-MultiRef@{COMMIT}"
+    assert cli.main(["import", str(source), "--out", str(tmp_path / "bundle"),
+                     "--add", url]) == 0
+    summary = capsys.readouterr().out
+    assert f"Pinned: {url.rsplit('@', 1)[0]}@{COMMIT} ({UNKNOWN_CLASS})" in summary
+    assert "Missing classes: none" in summary
 
 
 @pytest.mark.parametrize("bad", [

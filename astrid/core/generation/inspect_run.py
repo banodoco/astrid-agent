@@ -70,11 +70,13 @@ class InspectError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class Located:
-    """One evidence file and how its path was chosen."""
+    """One evidence document and how its location was chosen."""
 
-    path: Path
+    path: Path | None
     resolved_from: str
     payload: dict[str, Any]
+    #: Set when the evidence has no local file (a Runtime readback); ``path`` is then None.
+    source: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -221,6 +223,122 @@ def locate(target: str | None = None, *, root: Path | str | None = None) -> Loca
 
 
 # ---------------------------------------------------------------------------
+# Settled-run readback — through the Runtime client, never its storage files
+# ---------------------------------------------------------------------------
+
+
+def _task_resource(value: Any) -> Mapping[str, Any]:
+    """The task resource, whether Runtime nested it under ``task`` or not."""
+    mapping = _as_mapping(value)
+    nested = mapping.get("task")
+    return nested if isinstance(nested, Mapping) else mapping
+
+
+def _manifest_object_id(task: Mapping[str, Any]) -> str | None:
+    """The settled ``result_manifest`` object a task readback names, if any."""
+    settled = _as_mapping(task.get("result"))
+    candidates: list[Mapping[str, Any]] = []
+    for container in (settled, task):
+        for key in ("result_manifest", "manifest_ref"):
+            candidate = container.get(key)
+            if isinstance(candidate, Mapping):
+                candidates.append(candidate)
+    rows = settled.get("outputs")
+    if not isinstance(rows, list):
+        rows = task.get("outputs")
+    for row in rows if isinstance(rows, list) else ():
+        if isinstance(row, Mapping) and _str_or_none(row.get("output_port") or row.get("name")) == "result_manifest":
+            candidates.append(row)
+    for candidate in candidates:
+        object_id = candidate.get("object_id") or candidate.get("digest")
+        if isinstance(object_id, str) and object_id:
+            return object_id
+    return None
+
+
+def _object_reader(client: Any):
+    """The Runtime-owned object reader, behind the SDK's two composition layers."""
+    remote = getattr(client, "_remote", client)
+    transport = getattr(remote, "_transport", remote)
+    reader = getattr(transport, "get_object", None)
+    if not callable(reader):
+        raise InspectError("the Runtime client exposes no managed-object reader")
+    return reader
+
+
+def _read_object(client: Any, object_id: str) -> dict[str, Any]:
+    """Read one managed object's bytes through Runtime and parse its JSON object."""
+    response = _object_reader(client)(object_id)
+    if isinstance(response, (bytes, bytearray)):
+        raw = bytes(response)
+    else:
+        raw = response.get("data") if isinstance(response, Mapping) else getattr(response, "data", None)
+    if not isinstance(raw, (bytes, bytearray)):
+        raise InspectError(f"Runtime returned no bytes for managed object {object_id!r}")
+    try:
+        payload = json.loads(bytes(raw).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise InspectError(f"managed object {object_id!r} is not readable JSON ({type(exc).__name__})") from exc
+    if not isinstance(payload, dict):
+        raise InspectError(f"managed object {object_id!r} is not a JSON object")
+    return payload
+
+
+def _runtime_object_id(client: Any, task_id: str, task: Mapping[str, Any]) -> str | None:
+    """The result manifest the task readback names, falling back to Runtime's own associations."""
+    object_id = _manifest_object_id(task)
+    if object_id is not None:
+        return object_id
+    listed = client.tasks.list_managed_outputs(task_id)
+    if not getattr(listed, "ok", False):
+        return None
+    return _manifest_object_id({"result": {"outputs": listed.data}})
+
+
+def runtime_located(task_id: str, *, client_factory: Any = None) -> Located:
+    """The durable settled-result envelope of one task, read through the Runtime client.
+
+    A settled run's attempt directory is removed, so the evidence that outlives
+    it is the ``result_manifest`` object Runtime holds. It is read through the
+    public client: never by opening ``realm.sqlite3`` or walking the CAS.
+    """
+    from astrid.sdk import AstridClient
+
+    open_client = client_factory or (lambda **kwargs: AstridClient.open_from_launcher(**kwargs))
+    with open_client(start_pack_host=False) as client:
+        shown = client.tasks.show(task_id)
+        if not getattr(shown, "ok", False):
+            failure = getattr(shown, "error", None)
+            raise InspectError(
+                f"Runtime has no task {task_id!r}: {getattr(failure, 'message', None) or failure}"
+            )
+        object_id = _runtime_object_id(client, task_id, _task_resource(shown.data))
+        if object_id is None:
+            raise InspectError(f"task {task_id!r} settled without a result manifest to inspect")
+        payload = _read_object(client, object_id)
+    return Located(path=None, resolved_from="runtime", payload=payload,
+                   source=f"runtime://{task_id}/result_manifest")
+
+
+def runtime_fallback(target: str, *, client_factory: Any = None) -> Located:
+    """Read one settled run through Runtime, or explain why neither source can answer."""
+    try:
+        return runtime_located(target, client_factory=client_factory)
+    except InspectError as exc:
+        raise InspectError(
+            f"no local evidence for {target!r}: a settled run's attempt directory is removed, "
+            f"and the Runtime readback also failed ({exc}). Runtime must be reachable to inspect "
+            "a settled run."
+        ) from exc
+    except Exception as exc:  # noqa: BLE001 - an unreachable Runtime is guidance, not a traceback
+        raise InspectError(
+            f"no local evidence for {target!r}: a settled run's attempt directory is removed, "
+            f"and the Runtime is unavailable ({type(exc).__name__}: {exc}). Runtime must be "
+            "reachable to inspect a settled run."
+        ) from exc
+
+
+# ---------------------------------------------------------------------------
 # Evidence extraction
 # ---------------------------------------------------------------------------
 
@@ -244,7 +362,9 @@ def _looks_like_api_prompt(value: Any) -> bool:
     )
 
 
-def _sibling_directories(path: Path) -> list[Path]:
+def _sibling_directories(path: Path | None) -> list[Path]:
+    if path is None:  # a Runtime readback has no local custody root to scan
+        return []
     directories = [path.parent]
     for extra in (path.parent / "outputs", path.parent / "logs"):
         if extra.is_dir():
@@ -252,7 +372,7 @@ def _sibling_directories(path: Path) -> list[Path]:
     return directories
 
 
-def _compiled_prompt(payload: Mapping[str, Any], path: Path) -> tuple[dict[str, Any] | None, str | None]:
+def _compiled_prompt(payload: Mapping[str, Any], path: Path | None) -> tuple[dict[str, Any] | None, str | None]:
     """The compiled API prompt and where it was found."""
     result = _unwrap(payload)
     for container in (result, payload):
@@ -319,7 +439,7 @@ def _comfy_commit(result: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _output_rows(result: Mapping[str, Any], *, verify: bool, evidence_path: Path) -> list[dict[str, Any]]:
+def _output_rows(result: Mapping[str, Any], *, verify: bool, evidence_path: Path | None) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for row in result.get("outputs") or []:
         if not isinstance(row, Mapping):
@@ -331,8 +451,12 @@ def _output_rows(result: Mapping[str, Any], *, verify: bool, evidence_path: Path
     return rows
 
 
-def _verify_artifact(raw_path: Any, evidence_path: Path) -> dict[str, Any]:
+def _verify_artifact(raw_path: Any, evidence_path: Path | None) -> dict[str, Any]:
     """Stat one delivered artifact relative to the result's custody root."""
+    if evidence_path is None:
+        # A Runtime readback has no local custody root, so presence is unknown
+        # rather than absent: the durable manifest is the evidence.
+        return {"present": None, "current_bytes": None, "resolved_path": None}
     bases = [evidence_path.parent.parent, evidence_path.parent, Path.cwd()]
     if isinstance(raw_path, str) and raw_path:
         for base in bases:
@@ -591,6 +715,25 @@ def filter_nodes(graph: Mapping[str, Any], spec: str) -> list[dict[str, Any]]:
     return rows
 
 
+def _is_task_id(target: str) -> bool:
+    """A task/attempt id, as opposed to a path that simply has no evidence yet."""
+    try:
+        return not Path(target).expanduser().exists()
+    except OSError:
+        return True
+
+
+def _locate_or_runtime(target: str | None, *, root: Path | str | None = None,
+                       client_factory: Any = None) -> Located:
+    """Local evidence first; a settled run the local attempt directory no longer holds falls back to Runtime."""
+    try:
+        return locate(target, root=root)
+    except InspectError:
+        if not target or not _is_task_id(target):
+            raise
+        return runtime_fallback(target, client_factory=client_factory)
+
+
 # ---------------------------------------------------------------------------
 # Public inspection entry point
 # ---------------------------------------------------------------------------
@@ -599,14 +742,16 @@ def filter_nodes(graph: Mapping[str, Any], spec: str) -> list[dict[str, Any]]:
 def inspect_attempt(
     target: str | None = None, *, compiled_prompt: bool = False, nodes: str | None = None,
     trace: bool = False, outputs: bool = False, root: Path | str | None = None,
+    client_factory: Any = None,
 ) -> dict[str, Any]:
     """Inspect one attempt's evidence, defaulting to a compact summary.
 
     ``warnings`` is always the first key so a reader sees the judgement before
     the detail. ``--nodes`` implies compiled-prompt mode but returns only the
-    matching nodes instead of the whole (often 165 KB) graph.
+    matching nodes instead of the whole (often 165 KB) graph. A settled run
+    whose attempt directory is gone is read back through the Runtime client.
     """
-    located = locate(target, root=root)
+    located = _locate_or_runtime(target, root=root, client_factory=client_factory)
     payload = located.payload
     result = _unwrap(payload)
     graph, graph_source = _compiled_prompt(payload, located.path)
@@ -620,7 +765,7 @@ def inspect_attempt(
         "ok": True,
         "schema": SCHEMA,
         "resolved_from": located.resolved_from,
-        "source": str(located.path),
+        "source": located.source or str(located.path),
         "task_id": task_id,
         "attempt_id": attempt_id,
         "status": _status(result),
@@ -732,16 +877,22 @@ def _missing_classes(report: Mapping[str, Any]) -> list[str]:
     return sorted(found)
 
 
-def _public_inputs(workflow_path: Path) -> dict[str, Any]:
-    """The declared public inputs of the emitted canonical bundle."""
+def _load_bundle(workflow_path: Path) -> Any:
+    """Re-open the emitted canonical bundle, or ``None`` when it cannot be read."""
     try:
         from vibecomfy.security.provenance import Provenance
         from vibecomfy.workflow_bundle import load_bundle
 
-        bundle = load_bundle(workflow_path, trust=Provenance.USER_CONFIRMED)
-    except Exception:  # noqa: BLE001 - a bundle that cannot re-open is reported by missing classes
-        return {}
+        return load_bundle(workflow_path, trust=Provenance.USER_CONFIRMED)
+    except Exception:  # noqa: BLE001 - an unreadable bundle is reported by the offline missing classes
+        return None
+
+
+def _public_inputs(bundle: Any) -> dict[str, Any]:
+    """The declared public inputs of the emitted canonical bundle."""
     rows: dict[str, Any] = {}
+    if bundle is None:
+        return rows
     for name, item in bundle.workflow.inputs.items():
         rows[str(name)] = {
             "node_id": _str_or_none(getattr(item, "node_id", None)),
@@ -751,6 +902,41 @@ def _public_inputs(workflow_path: Path) -> dict[str, Any]:
             "required": bool(getattr(item, "required", False)),
         }
     return rows
+
+
+def _recorded_pins(bundle: Any, refs: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The node repositories the emitted bundle actually records, as ``--add`` pinned them."""
+    recorded: Iterable[Any] = ()
+    if bundle is not None:
+        requirements = getattr(bundle.workflow, "requirements", None)
+        recorded = getattr(requirements, "custom_node_refs", ()) or ()
+    rows: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for row in [*recorded, *refs]:
+        data = row if isinstance(row, Mapping) else getattr(row, "__dict__", {})
+        repo = _str_or_none(data.get("url") or data.get("repo"))
+        commit = _str_or_none(data.get("commit"))
+        if not repo or not commit:
+            continue
+        classes = [name for name in data.get("classes") or () if isinstance(name, str) and name]
+        if (repo, commit) in seen:
+            continue
+        seen.add((repo, commit))
+        rows.append({"repo": repo, "commit": commit, "classes": classes})
+    return rows
+
+
+def _recheck_argv(workflow_path: Path) -> list[str]:
+    """The one read-only recheck of the emitted bundle: a dry run, never a submission."""
+    return ["astrid", "generate", "workflow", str(workflow_path),
+            "--placement", "modal", "--dry-run", "--json"]
+
+
+def _next_step(workflow_path: Path, required: Sequence[str]) -> str:
+    """The one sentence that turns a required-input refusal into a runnable command."""
+    return ("Add each required input, then recheck: astrid generate workflow "
+            + str(workflow_path) + " --placement modal "
+            + " ".join(f"--input {name}=<path>" for name in required) + " --dry-run --json")
 
 
 def import_workflow_file(
@@ -793,28 +979,63 @@ def import_workflow_file(
     workflow_path.write_bytes(artifacts.python_bytes)
     (bundle_dir / "workflow.vibe.json").write_bytes(artifacts.companion_bytes)
 
-    return {
+    bundle = _load_bundle(workflow_path)
+    inputs = _public_inputs(bundle)
+    required = sorted(name for name, row in inputs.items() if row.get("required"))
+    payload: dict[str, Any] = {
         "ok": True,
         "workflow_id": resolved_id,
         "bundle_dir": str(bundle_dir),
         "workflow_path": str(workflow_path),
-        "inputs": _public_inputs(workflow_path),
-        "missing_classes": missing,
+        "inputs": inputs,
+        "required_inputs": required,
+        "pins_recorded": _recorded_pins(bundle, refs),
+        # Re-read from the emitted bundle: a class the pinned --add now provides
+        # is no longer missing, while run_readiness stays "not_assessed" because
+        # a pinned source is a declaration, not an installation.
+        "missing_classes": _emitted_missing_classes(bundle, artifacts.report),
         "readiness": artifacts.report.get("readiness"),
-        "then_argv": ["astrid", "generate", "workflow", str(workflow_path),
-                      "--placement", "modal", "--dry-run", "--json"],
     }
+    argv = _recheck_argv(workflow_path)
+    if required:
+        # The recheck cannot run without its inputs; offer the shape, never a
+        # command that fails on arrival.
+        payload["template_argv"] = argv
+        payload["next_step"] = _next_step(workflow_path, required)
+    else:
+        payload["then_argv"] = argv
+    return payload
+
+
+def _emitted_missing_classes(bundle: Any, report: Mapping[str, Any]) -> list[str]:
+    """The classes still lacking a pin after ``--add`` declared what it provides."""
+    if bundle is None:
+        return _missing_classes(report)
+    from astrid.core.generation.entries import _deferred_missing_node_classes
+
+    return _deferred_missing_node_classes(bundle.workflow)
 
 
 def render_import_summary(payload: Mapping[str, Any]) -> str:
+    pins = payload.get("pins_recorded") or []
     lines = [
         f"Imported {payload.get('workflow_id')} -> {payload.get('bundle_dir')}",
         f"Workflow: {payload.get('workflow_path')}",
         f"Inputs: {', '.join((payload.get('inputs') or {}).keys()) or 'none'}",
+        "Pinned: " + ("; ".join(_pin_line(pin) for pin in pins) or "none"),
         f"Missing classes: {', '.join(payload.get('missing_classes') or []) or 'none'}",
-        "Recheck: " + " ".join(payload.get("then_argv") or []),
     ]
-    return "\n".join(lines)
+    if payload.get("template_argv"):
+        lines.append("Required inputs: " + ", ".join(payload.get("required_inputs") or []))
+        lines.append(payload.get("next_step") or "")
+    else:
+        lines.append("Recheck: " + " ".join(payload.get("then_argv") or []))
+    return "\n".join(line for line in lines if line)
+
+
+def _pin_line(pin: Mapping[str, Any]) -> str:
+    classes = ", ".join(pin.get("classes") or []) or "declared classes"
+    return f"{pin.get('repo')}@{pin.get('commit')} ({classes})"
 
 
 __all__ = [
@@ -832,5 +1053,7 @@ __all__ = [
     "parse_add_specs",
     "render_import_summary",
     "render_summary",
+    "runtime_fallback",
+    "runtime_located",
     "slug_for",
 ]
