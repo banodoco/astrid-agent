@@ -580,6 +580,7 @@ def _admit_workflow_inputs(
     context = dict(controls.get("idempotency_context") or {})
     if "media_handles" in context:
         raise CapabilityValidationError("media_handles is reserved for resolved media lineage")
+    port = requirements.file_map_port
     root = trusted_temp_path(Path(mkdtemp(prefix="astrid-media-handles-")))
     job_dirs.append(root)
     mapping = dict(values.get(port) or {})

@@ -493,7 +493,8 @@ class RemotePlacement:
                         installation: RunPodInstallation | None = None,
                         checkpoint: Callable[[Mapping[str, Any]], None] | None = None,
                         reuse_snapshot: Mapping[str, Any] | None = None,
-                        volume: Mapping[str, Any] | None = None) -> RemoteRun:
+                        volume: Mapping[str, Any] | None = None,
+                        now: float | None = None) -> RemoteRun:
         """Bootstrap/install an exact existing claim for ordinary prepared work.
 
         Claim/admission/release stay with their existing journal and Runtime
@@ -515,14 +516,14 @@ class RemotePlacement:
         try:
             from .pod_watchdog import IDENTITY_LOG_PATH, IDENTITY_MARK, write_deadline
             saved = (claim.handle or {}).get("self_stop")
-            write_deadline(claim.ops, saved["deadline"] if saved else time.time() + deadline_seconds,
-                           saved["generation"] if saved else 1)
+            current_time = time.time() if now is None else now
+            deadline = saved["deadline"] if saved else current_time + deadline_seconds
+            write_deadline(claim.ops, deadline, saved["generation"] if saved else 1)
             # The pod also stops itself (Plan 133 M6), at the same deadline as
             # its watchdog. This timer needs no host and no API key, so it holds
             # when the client is gone; a pod that cannot arm it is refused here
             # and released by the caller.
-            deadline = saved["deadline"] if saved else time.time() + deadline_seconds
-            self._exec_ok(state, self_termination_command(deadline - time.time()), "pod self-termination arming",
+            self._exec_ok(state, self_termination_command(deadline - current_time), "pod self-termination arming",
                          timeout=10)
             # Keep the first-start report before bootstrap/install can fail or
             # later engine-log slices exclude the watchdog's earlier line.
