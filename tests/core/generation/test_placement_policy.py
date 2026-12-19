@@ -417,6 +417,14 @@ def test_a_deferred_machine_failure_prepends_a_read_only_preview(tmp_path, monke
                                 "--placement", "modal", "--json"]
     assert fixes[0]["scope"] == "read_only"
     assert fixes[1]["argv"] == ["vibecomfy", "nodes", "lookup", "--", "AriaSampler"]
+    # A class no index resolves is declared by pinning its repository at a
+    # commit; the shipped lookup alone leaves an agent with no way forward.
+    guidance = fixes[2]["details"]
+    assert fixes[2]["scope"] == "read_only" and "argv" not in fixes[2]
+    assert guidance["classes"] == ["AriaSampler"]
+    assert guidance["then_argv"][:4] == ["astrid", "generate", "import", str(source)]
+    assert "--add" in guidance["then_argv"] and "<40-hex-commit>:AriaSampler" in guidance["then_argv"][-1]
+    assert "astrid generate requirements" in guidance["action"]
 
 
 def test_a_local_or_source_less_target_keeps_only_the_shipped_lookup(tmp_path, monkeypatch):
@@ -429,3 +437,97 @@ def test_a_local_or_source_less_target_keeps_only_the_shipped_lookup(tmp_path, m
     (tmp_path / "workflow.json").write_text("{}")
     assert [fix["argv"][:3] for fix in _deferred_target(tmp_path, monkeypatch, entry, "local")] == [
         ["vibecomfy", "nodes", "lookup"]]
+
+
+# ---------------------------------------------------------------------------
+# Bug #1: a preview stays a preview through the node-code consent gate
+# ---------------------------------------------------------------------------
+
+CONSENT_NODE = {"repo": "https://example.test/aria-pack.git", "commit": "a" * 40,
+                "requirements_txt": "deps/requirements.txt", "pip_no_deps": ["first==1"]}
+
+
+def _needs_consent_then_argv(argv):
+    """The consent retry emitted for exactly the invocation the CLI replays."""
+    from astrid.core.generation import node_approvals
+    from astrid.core.generation.consent import consent_command
+    from astrid.core.generation.preflight import GenerationReadinessError
+
+    with consent_command(argv):
+        with pytest.raises(GenerationReadinessError) as caught:
+            node_approvals.authorize_nodes([CONSENT_NODE], placement_class="modal",
+                                           retry_argv=["astrid", "generate", *argv], persist=False)
+    fix, = caught.value.readiness["fixes"]
+    assert fix["who"] == "human" and fix["scope"] == "managed_write"
+    return fix["instruction"]["then_argv"]
+
+
+@pytest.mark.parametrize("placement", ["modal", "runpod", "local"])
+def test_a_dry_run_stays_a_dry_run_through_node_consent(placement):
+    """Following the consent retry replays the caller's preview, never a live paid call."""
+    from astrid.core.generation import cli as generation_cli
+
+    argv = ["workflow", "bundle/workflow.py", "--placement", placement, "--dry-run", "--json"]
+    then = _needs_consent_then_argv(argv)
+
+    assert then.count("--dry-run") == 1
+    # The retry is the caller's own invocation plus the exact token it displayed.
+    assert then[:4] == ["astrid", "generate", *argv[:2]]
+    parsed = generation_cli._parser(include_requirements=True).parse_args(then[2:])
+    assert parsed.dry_run is True
+    assert parsed.placement == placement and parsed.workflow == "bundle/workflow.py"
+    assert parsed.consent == [then[-1]] and then[-1].startswith("code=")
+
+
+def test_a_live_run_still_hands_back_a_runnable_consent_retry():
+    """Without --dry-run the retry is the real run: consent is the only thing added."""
+    argv = ["workflow", "bundle/workflow.py", "--placement", "modal", "--json"]
+    then = _needs_consent_then_argv(argv)
+    assert then[:3] == ["astrid", "generate", "workflow"]
+    assert "--dry-run" not in then
+    assert then[-2] == "--consent" and then[-1].startswith("code=")
+
+
+def test_a_repeated_dry_run_is_emitted_once():
+    """A caller who repeated the flag still gets one, so the retry is unambiguous."""
+    argv = ["workflow", "bundle/workflow.py", "--placement", "modal", "--dry-run", "--dry-run", "--json"]
+    assert _needs_consent_then_argv(argv).count("--dry-run") == 1
+
+
+# ---------------------------------------------------------------------------
+# Bug #5: a bare refusal names the flag that clears it
+# ---------------------------------------------------------------------------
+
+
+def test_a_bare_missing_input_error_names_the_flag_that_fills_it():
+    """Every media/workflow command raises this one error; it must not dead-end."""
+    from astrid.core.generation.consent import consent_command
+
+    argv = ("video", "a cat", "--entry", "h3-multiref", "--json")
+    with consent_command(argv):
+        error = GenerationInputError("missing required entry inputs: image_ref, prompt")
+    fix, = error.readiness["fixes"]
+    assert fix["scope"] == "read_only" and fix["details"]["who"] == "agent"
+    assert fix["details"]["inputs"] == ["image_ref", "prompt"]
+    assert fix["details"]["then_argv"] == [
+        "astrid", "generate", "video", "a cat", "--entry", "h3-multiref", "--json",
+        "--input", "image_ref=<image_ref>", "--input", "prompt=<prompt>"]
+    assert "--input image_ref=<image_ref>" in fix["details"]["action"]
+
+
+def test_a_paid_call_without_an_approval_points_at_the_quote_and_the_operator_doc(burst_pack):  # noqa: F811
+    """A paid machine refuses the call with the operator's own next step, never an auto-approval."""
+    from astrid.core.generation.consent import consent_command
+
+    manifest = burst_pack / "extensions/generation.machine/burst.yaml"
+    manifest.write_text(manifest.read_text().replace("paid: false", "paid: true"))
+    argv = ("video", "a boat", "--placement", "burst", "--json")
+    with consent_command(argv):
+        with pytest.raises(GenerationInputError, match="approved paid execution") as caught:
+            _admit_generation_placement({"kind": "burst"}, dry_run=False)
+    fix, = caught.value.readiness["fixes"]
+    assert fix["scope"] == "read_only" and fix["details"]["who"] == "human"
+    assert fix["details"]["then_argv"] == ["astrid", "generate", *argv, "--dry-run", "--json"]
+    assert fix["details"]["next_step"].startswith("astrid generate video a boat")
+    assert fix["details"]["operator_doc"] == "astrid/packs/cloud_tools/docs/SKILL.md"
+    assert "never auto-approves a paid call" in fix["details"]["action"]
