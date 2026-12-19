@@ -283,7 +283,11 @@ class _Call(_Provider):
         self.events.append(("describe", call_id))
         return {"id": call_id}
 
-    def submit(self, job, *, cancelled):
+    def submit(self, job, *, cancelled, before_paid_call=None):
+        # The host's paid boundary is the last thing before transport, exactly
+        # as a real driver crosses it, so a refusal records no submit at all.
+        if callable(before_paid_call):
+            before_paid_call()
         self.events.append(("submit", job.attempt.key, cancelled))
         self.calls[job.attempt.key] = "call-1"
         return "call-1"
@@ -835,7 +839,7 @@ def test_per_call_checks_host_identity_before_transport(machines, tmp_path, chan
 
 def test_missing_durable_call_id_is_uncertain(machines, tmp_path):
     provider = _Call()
-    provider.submit = lambda job, *, cancelled: " "
+    provider.submit = lambda job, *, cancelled, before_paid_call=None: " "
     registry = machines(burst=(2, provider, PER_CALL))
     entry = machine_run.resolve_machine("burst", registry)
     machine = entry.for_host(_owner(entry), attempt=_attempt())
@@ -1051,9 +1055,9 @@ def test_valid_one_lease_callbacks_are_preserved(machines):
 class _DurableCall(_Call):
     process_id = 7913
 
-    def submit(self, job, *, cancelled):
+    def submit(self, job, *, cancelled, before_paid_call=None):
         self.job = job
-        return super().submit(job, cancelled=cancelled)
+        return super().submit(job, cancelled=cancelled, before_paid_call=before_paid_call)
 
     def fetch(self, call_id, destination):
         import json
@@ -1733,9 +1737,12 @@ def paid_job(durable_call, machines, tmp_path, monkeypatch):
     transfers = []
     submit = c.provider.submit
 
-    def transport(job, *, cancelled):
+    def transport(job, *, cancelled, before_paid_call=None):
+        # The host's paid boundary is crossed inside the provider, before the request moves.
+        if callable(before_paid_call):
+            before_paid_call()
         transfers.append(job.worker_document())
-        return submit(job, cancelled=cancelled)
+        return submit(job, cancelled=cancelled, before_paid_call=before_paid_call)
 
     monkeypatch.setattr(c.provider, "submit", transport)
 
@@ -1813,8 +1820,8 @@ def test_paid_call_recovers_when_host_loses_the_acknowledgement(paid_job, monkey
 def _lose_submit_response(provider, monkeypatch, error):
     submit = provider.submit
 
-    def lose_response(job, *, cancelled):
-        submit(job, cancelled=cancelled)
+    def lose_response(job, *, cancelled, before_paid_call=None):
+        submit(job, cancelled=cancelled, before_paid_call=before_paid_call)
         raise error
 
     monkeypatch.setattr(provider, "submit", lose_response)
@@ -2038,10 +2045,10 @@ def test_unique_intent_precedes_transport_and_blocks_competing_submission(durabl
     started, finish = threading.Event(), threading.Event()
     submit = c.provider.submit
 
-    def transport(job, *, cancelled):
+    def transport(job, *, cancelled, before_paid_call=None):
         started.set()
         assert finish.wait(10)
-        return submit(job, cancelled=cancelled)
+        return submit(job, cancelled=cancelled, before_paid_call=before_paid_call)
 
     monkeypatch.setattr(c.provider, "submit", transport)
     with ThreadPoolExecutor(max_workers=1) as pool:
