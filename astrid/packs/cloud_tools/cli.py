@@ -80,11 +80,19 @@ class CliRefusal(ValueError):
 # -- the shared envelope ---------------------------------------------------------------------------
 
 
-def _fail(command: str, code: str, message: str, *, as_json: bool, exit_code: int) -> int:
-    """Report one refusal: the envelope on stdout under ``--json``, one line on stderr otherwise."""
+def _fail(command: str, code: str, message: str, *, as_json: bool, exit_code: int,
+          pricing: Mapping[str, Any] | None = None) -> int:
+    """Report one refusal: the envelope on stdout under ``--json``, one line on stderr otherwise.
+
+    ``pricing`` rides beside the error so a read-only ``status`` still answers
+    "is this pin priced?" before any credential is configured.
+    """
     if as_json:
-        print(json.dumps({"ok": False, "command": command,
-                          "error": {"code": code, "message": message}}, sort_keys=True))
+        payload: dict[str, Any] = {"ok": False, "command": command,
+                                   "error": {"code": code, "message": message}}
+        if pricing is not None:
+            payload["pricing"] = pricing
+        print(json.dumps(payload, sort_keys=True))
     else:
         print(f"error {code}: {message}", file=sys.stderr)
     return exit_code
@@ -520,4 +528,9 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(args.command, "invalid_overlay", str(exc), as_json=as_json,
                      exit_code=EXIT_FAILED)
     except CliRefusal as exc:
-        return _fail(args.command, exc.code, str(exc), as_json=as_json, exit_code=EXIT_FAILED)
+        # A missing credential must not hide the pin's price: step 1 of the
+        # cold-start path is "is it priced?", answered with no Modal call.
+        pricing = (deployment_pricing() if args.command == "status"
+                   and exc.code == "credentials_missing" else None)
+        return _fail(args.command, exc.code, str(exc), as_json=as_json,
+                     exit_code=EXIT_FAILED, pricing=pricing)

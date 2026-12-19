@@ -53,14 +53,50 @@ _MISSING_INPUTS_PREFIX = 'missing required entry inputs: '
 _PAID_EXECUTION_MARKER = 'requires approved paid execution'
 #: The operator's own approval procedure; Astrid never approves a paid call for them.
 _PAID_APPROVAL_DOC = 'astrid/packs/cloud_tools/docs/SKILL.md'
+#: The modal machine's refusal name and message for a pin with no complete price card.
+_PRICE_CARD_EXCEPTION = 'UnknownPriceError'
+_PRICE_CARD_MESSAGE = 'no complete price card'
+#: Boolean invocation flags whose repetition never changes meaning: a replayed
+#: invocation keeps the caller's own occurrence and appends no second one.
+_IDEMPOTENT_INVOCATION_FLAGS = ('--dry-run', '--json')
+
+
+def _normalize_replay_paths(command: list[str]) -> list[str]:
+    """Resolve an authored workflow path so a replay names one canonical file."""
+    normalized = list(command)
+    if normalized[:1] == ['workflow'] and len(normalized) > 1 and not normalized[1].startswith('-'):
+        normalized[1] = str(Path(normalized[1]).resolve())
+    return normalized
+
+
+def _dedupe_replay_flags(argv: list[str]) -> list[str]:
+    """Keep the first occurrence of each idempotent boolean flag the caller already wrote."""
+    kept: list[str] = []
+    for token in argv:
+        if token in _IDEMPOTENT_INVOCATION_FLAGS and token in kept:
+            continue
+        kept.append(token)
+    return kept
 
 
 def _invocation_command(*extra: str) -> list[str] | None:
-    """The caller's own command line, when this process ran one; never invented."""
+    """The caller's own command line, when this process ran one; never invented.
+
+    The workflow path is resolved and each idempotent boolean flag is kept once,
+    so a replayed invocation names one canonical file and carries
+    ``--dry-run``/``--json`` exactly as often as the caller meant it to.
+    """
     from astrid.core.generation.consent import current_consent_command
 
     command = current_consent_command()
-    return ['astrid', 'generate', *command, *extra] if command else None
+    if not command:
+        return None
+    argv = _dedupe_replay_flags(_normalize_replay_paths(list(command)))
+    for flag in extra:
+        if flag in _IDEMPOTENT_INVOCATION_FLAGS and flag in argv:
+            continue
+        argv.append(flag)
+    return ['astrid', 'generate', *argv]
 
 
 def _missing_input_remediation(message: str) -> list[dict[str, Any]]:
@@ -93,6 +129,19 @@ def _paid_execution_remediation(message: str) -> list[dict[str, Any]]:
                          'next_step': ' '.join(quote) if quote else 'astrid generate <same invocation> --dry-run --json',
                          'operator_doc': _PAID_APPROVAL_DOC,
                          **({'then_argv': quote} if quote else {})}}]
+
+
+def _price_card_remediation(exc: BaseException) -> list[dict[str, Any]]:
+    """An unpriced deployment pin is the operator's to record, never the agent's to guess."""
+    if type(exc).__name__ != _PRICE_CARD_EXCEPTION and _PRICE_CARD_MESSAGE not in str(exc):
+        return []
+    return [{'scope': 'read_only',
+             'details': {'who': 'human',
+                         'action': ('Operator must pin the approved deployment image_id and price card in '
+                                    'astrid/packs/cloud_tools/extensions/generation.machine/machine.py '
+                                    f'(see {_PAID_APPROVAL_DOC}) before quoting or running paid Modal calls.'),
+                         'operator_doc': _PAID_APPROVAL_DOC,
+                         'then_argv': ['astrid', 'cloud_tools', 'status', '--json']}}]
 
 
 class GenerationInputError(CapabilityValidationError):
@@ -650,7 +699,8 @@ def _machine_policy(admitted, *, engine, consent, preview=False):
     try:
         admitted.check_policy(policy)
     except Exception as exc:  # noqa: BLE001 - a provider refusal must stop before invocation
-        raise GenerationInputError(f"{placement.kind} refused the generation policy: {exc}") from exc
+        message = f"{placement.kind} refused the generation policy: {exc}"
+        raise GenerationInputError(message, fixes=_price_card_remediation(exc)) from exc
     return policy
 
 

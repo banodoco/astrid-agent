@@ -368,8 +368,23 @@ def test_inspect_does_not_consult_runtime_for_a_local_directory(tmp_path, monkey
     monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(tmp_path / "empty"))
     empty = tmp_path / "attempt-dir"
     empty.mkdir()
-    with pytest.raises(InspectError, match="no result, attempt.json or failure receipt"):
+    with pytest.raises(InspectError, match="no result, attempt.json or failure receipt") as caught:
         inspect_run.inspect_attempt(str(empty))
+    assert "settled runs remove local attempt directories" in str(caught.value)
+    assert "pass a task ID against a reachable Runtime to inspect a settled run" in str(caught.value)
+
+
+def test_inspect_cli_names_the_settled_run_hint_for_an_empty_path(tmp_path, monkeypatch, capsys):
+    """A cold-start agent reading the CLI error learns the directory is gone, not that the path is wrong."""
+    monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(tmp_path / "empty"))
+    empty = tmp_path / "attempt-dir"
+    empty.mkdir()
+
+    assert cli.main(["inspect", str(empty)]) == 1
+
+    err = capsys.readouterr().err
+    assert "no result, attempt.json or failure receipt" in err
+    assert "pass a task ID against a reachable Runtime to inspect a settled run" in err
 
 
 def test_inspect_cli_uses_one_path_spelling_in_both_streams(tmp_path, monkeypatch, capsys):

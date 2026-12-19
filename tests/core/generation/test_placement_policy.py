@@ -8,6 +8,7 @@ An omitted bound stays omitted through resolution; a malformed one is refused be
 from __future__ import annotations
 
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -72,9 +73,10 @@ def test_an_unusable_declared_bound_is_refused(unusable):
         PlacementPolicy.from_mapping({MAX_LIFETIME_S: unusable})
 
 
-def test_the_declared_bound_defaults_and_refuses_a_malformed_declaration():
-    assert declared_lifetime({}) == DEFAULT_MAX_LIFETIME_S
-    assert declared_lifetime({MAX_LIFETIME_S: None}) == DEFAULT_MAX_LIFETIME_S
+def test_the_declared_bound_refuses_an_omitted_or_malformed_declaration():
+    for missing in ({}, {MAX_LIFETIME_S: None}):
+        with pytest.raises(MachineRunError, match=MAX_LIFETIME_S):
+            declared_lifetime(missing)
     assert declared_lifetime({MAX_LIFETIME_S: 30}) == 30.0
     assert declared_lifetime({MAX_LIFETIME_S: 30.5}) == 30.5
     for unusable in (True, 0, -1, float("nan"), float("inf"), "600"):
@@ -249,7 +251,7 @@ MACHINE = Provider()
     return root
 
 
-def test_the_preview_names_a_registered_remote_machine_kind(modal_pack):
+def test_the_preview_names_a_registered_remote_machine_kind():
     """A Modal placement is remote, never the local managed engine."""
     from astrid.core.generation import requirements
 
@@ -260,7 +262,7 @@ def test_the_preview_names_a_registered_remote_machine_kind(modal_pack):
     assert target["root"] is None and target["models_root"] is None
 
 
-def test_then_argv_preserves_the_selected_machine_kind(modal_pack):
+def test_then_argv_preserves_the_selected_machine_kind():
     """The recheck keeps ``--placement modal``; it never rewrites it to managed."""
     from astrid.core.generation import requirements
 
@@ -527,7 +529,91 @@ def test_a_paid_call_without_an_approval_points_at_the_quote_and_the_operator_do
             _admit_generation_placement({"kind": "burst"}, dry_run=False)
     fix, = caught.value.readiness["fixes"]
     assert fix["scope"] == "read_only" and fix["details"]["who"] == "human"
-    assert fix["details"]["then_argv"] == ["astrid", "generate", *argv, "--dry-run", "--json"]
+    assert fix["details"]["then_argv"] == ["astrid", "generate", "video", "a boat", "--placement",
+                                           "burst", "--json", "--dry-run"]
     assert fix["details"]["next_step"].startswith("astrid generate video a boat")
     assert fix["details"]["operator_doc"] == "astrid/packs/cloud_tools/docs/SKILL.md"
     assert "never auto-approves a paid call" in fix["details"]["action"]
+
+
+# ---------------------------------------------------------------------------
+# Item A: an unpriced deployment pin names the operator's own fix
+# ---------------------------------------------------------------------------
+
+
+class UnknownPriceError(ValueError):
+    """The shipped modal machine's refusal name: the fix is proven by name, not only by message."""
+
+
+def _refusing_admitted(exc):
+    """The admitted placement ``_machine_policy`` reads, with a provider that refuses."""
+    def refuse(policy):
+        raise exc
+
+    admitted = _admitted()
+    admitted.check_policy = refuse
+    return admitted
+
+
+def test_an_unpriced_pin_names_the_operator_pin_and_the_status_recheck():
+    """A missing price card blocks the quote with the operator's own file and a read-only check."""
+    exc = UnknownPriceError("the modal deployment pin cannot produce a conservative ceiling")
+    with pytest.raises(GenerationInputError, match="refused the generation policy") as caught:
+        _machine_policy(_refusing_admitted(exc), engine="comfyui", consent=())
+    fix, = caught.value.readiness["fixes"]
+    assert fix["scope"] == "read_only" and fix["details"]["who"] == "human"
+    assert fix["details"]["then_argv"] == ["astrid", "cloud_tools", "status", "--json"]
+    assert fix["details"]["operator_doc"] == "astrid/packs/cloud_tools/docs/SKILL.md"
+    assert fix["details"]["action"].startswith("Operator must pin the approved deployment image_id")
+    assert "extensions/generation.machine/machine.py" in fix["details"]["action"]
+
+
+def test_a_price_card_message_without_the_refusal_name_is_still_actionable():
+    """A provider that spells only the message still gets the operator fix."""
+    exc = ValueError("the modal deployment pin has no complete price card (per-second, setup, "
+                     "storage and transfer)")
+    with pytest.raises(GenerationInputError) as caught:
+        _machine_policy(_refusing_admitted(exc), engine="comfyui", consent=())
+    fix, = caught.value.readiness["fixes"]
+    assert fix["details"]["who"] == "human"
+
+
+def test_another_policy_refusal_borrows_no_price_card_fix():
+    """Only the price-card refusal names the pin; every other refusal keeps its own message."""
+    exc = ValueError("the modal machine is a paid per-call machine")
+    with pytest.raises(GenerationInputError) as caught:
+        _machine_policy(_refusing_admitted(exc), engine="comfyui", consent=())
+    assert caught.value.readiness["fixes"] == []
+
+
+# ---------------------------------------------------------------------------
+# Item E: a replayed paid invocation dedupes --json and resolves its path
+# ---------------------------------------------------------------------------
+
+
+def test_a_replayed_paid_invocation_keeps_one_json_and_a_resolved_path():
+    """The quote replay carries ``--json``/``--dry-run`` once and names the one workflow file."""
+    from astrid.core.generation.consent import consent_command
+
+    argv = ("workflow", "bundle/../bundle/workflow.py", "--placement", "modal", "--json", "--json")
+    with consent_command(argv):
+        error = GenerationInputError("modal requires approved paid execution before submission")
+    fix, = error.readiness["fixes"]
+    then = fix["details"]["then_argv"]
+    assert fix["scope"] == "read_only" and fix["details"]["who"] == "human"
+    assert fix["details"]["operator_doc"] == "astrid/packs/cloud_tools/docs/SKILL.md"
+    assert then.count("--json") == 1 and then.count("--dry-run") == 1
+    assert then[3] == str(Path("bundle/../bundle/workflow.py").resolve())
+    assert then[3].endswith("bundle/workflow.py")
+
+
+def test_a_preexisting_input_is_not_deduped_by_the_replay():
+    """Only boolean idempotent flags dedupe; ``--input`` still names its own value."""
+    from astrid.core.generation.consent import consent_command
+
+    argv = ("image", "a cat", "--input", "prompt=<prompt>", "--json")
+    with consent_command(argv):
+        error = GenerationInputError("missing required entry inputs: image_ref")
+    then = error.readiness["fixes"][0]["details"]["then_argv"]
+    assert then == ["astrid", "generate", "image", "a cat", "--input", "prompt=<prompt>", "--json",
+                    "--input", "image_ref=<image_ref>"]

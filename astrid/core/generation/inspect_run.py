@@ -172,11 +172,17 @@ def _pick_within(directory: Path) -> Path | None:
     return None
 
 
+#: A settled run's local attempt directory is removed, so only a task ID read
+#: back through a reachable Runtime can still inspect it.
+_SETTLED_RUN_HINT = ("; settled runs remove local attempt directories \u2014 pass a task ID "
+                     "against a reachable Runtime to inspect a settled run")
+
+
 def _located_from_path(path: Path, resolved_from: str) -> Located:
     path = Path(path)
     file = _pick_within(path) if path.is_dir() else path
     if file is None:
-        raise InspectError(f"no result, attempt.json or failure receipt under {path}")
+        raise InspectError(f"no result, attempt.json or failure receipt under {path}{_SETTLED_RUN_HINT}")
     return Located(path=file, resolved_from=resolved_from, payload=_read_json(file))
 
 

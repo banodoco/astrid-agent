@@ -210,6 +210,21 @@ def test_status_missing_credentials_refuses_before_any_call(stub, capsys, monkey
     assert stub.calls == []
 
 
+def test_status_missing_credentials_still_names_the_pin_price(stub, capsys, monkeypatch):
+    """Step 1 of the cold-start path is 'is it priced?'; no credential may hide the static pin."""
+    monkeypatch.delenv("MODAL_TOKEN_ID")
+    monkeypatch.delenv("MODAL_TOKEN_SECRET")
+
+    status, payload, _, _ = run(capsys, ["status", "--json"])
+
+    assert status == cli.EXIT_FAILED == 1
+    assert payload["error"]["code"] == "credentials_missing"
+    assert payload["pricing"] == cli.deployment_pricing()
+    assert payload["pricing"] == {"priced": False, "conservative_ceiling_usd_micros": None,
+                                  "conservative_ceiling_usd": None, "max_run_seconds": 600}
+    assert stub.calls == []
+
+
 def test_status_human_prints_the_limits_and_names_no_secret(stub, capsys):
     status, _, out, _ = run(capsys, ["status"])
 
