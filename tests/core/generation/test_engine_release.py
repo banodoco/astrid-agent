@@ -37,7 +37,7 @@ def test_checkout_resolvers_name_required_overrides_when_packages_are_unavailabl
     cases = (
         (checkouts.agent_checkout, 'ASTRID_AGENT_CHECKOUT'),
         (lambda: checkouts.runtime_checkout(require_git=True), 'ASTRID_RUNTIME_CHECKOUT'),
-        (checkouts.runpod_lifecycle_checkout, 'ASTRID_RUNPOD_LIFECYCLE_CHECKOUT'),
+        (checkouts.runpod_lifecycle_checkout, 'ASTRID_TEST_LIFECYCLE_CHECKOUT'),
         (checkouts.runpod_checkout, 'ASTRID_RUNPOD_CHECKOUT'),
     )
     monkeypatch.setattr(checkouts.importlib.util, 'find_spec', lambda _name: None)
@@ -59,7 +59,7 @@ def wheel_inputs(tmp_path_factory):
     required_env = {
         'astrid': 'ASTRID_AGENT_CHECKOUT',
         'astrid-runtime': 'ASTRID_RUNTIME_CHECKOUT',
-        'runpod-lifecycle': 'ASTRID_RUNPOD_LIFECYCLE_CHECKOUT',
+        'runpod-lifecycle': 'ASTRID_TEST_LIFECYCLE_CHECKOUT',
         'runpod': 'ASTRID_RUNPOD_CHECKOUT',
     }
     for name, checkout in local.items():
