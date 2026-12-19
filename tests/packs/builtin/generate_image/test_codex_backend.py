@@ -615,3 +615,101 @@ def test_codex_banner_on_stderr_only_is_parsed(tmp_path):
     session_id, _stdout, stderr = CodexBackend(runner=runner)._run_codex_once({"prompt": "test"})
     assert session_id == SESSION_ID
     assert "model: gpt-test" in stderr
+
+
+def _codex_stub_registry(seen):
+    class FakeAdapter:
+        def generate(self, *, entry, mode, params, out_dir):
+            image_path = out_dir / "result.png"
+            image_path.write_bytes(PNG_BYTES)
+            seen.append({"entry_id": entry.id, "mode": mode, "params": dict(params)})
+            return GenerationResult(
+                image_paths=[image_path],
+                seed_used=int(params["seed"]),
+                model_actual="reported-codex-model",
+                applied_features=["prompt"],
+                request_id="stub-req",
+            )
+
+    class FakeRegistry:
+        def create(self, execution, *, env_file=None):
+            assert execution == "codex"
+            return FakeAdapter()
+
+    return FakeRegistry
+
+
+def test_codex_without_catalog_model_runs_and_receipts_have_no_fake_model(tmp_path, monkeypatch):
+    from astrid.packs.generation.actions.generate_image import run as run_mod
+
+    seen = []
+    embedded = []
+    monkeypatch.setattr(run_mod, "load_default_generation_backend_registry", _codex_stub_registry(seen))
+    monkeypatch.setattr(run_mod, "codex_unavailable_reason", lambda: None)
+    monkeypatch.setattr(run_mod, "embed_png_text", lambda path, fields: embedded.append(dict(fields)))
+
+    result = run_mod.generate_core([
+        "--mode", "t2i", "--execution", "codex", "--prompt", "a boat",
+        "--out", str(tmp_path / "out"),
+    ])
+
+    assert seen[0]["entry_id"] == ""
+    assert "model" not in seen[0]["params"]
+    manifest_text = (tmp_path / "out" / "manifest.json").read_text(encoding="utf-8")
+    manifest = json.loads(manifest_text)
+    assert "model" not in manifest
+    assert "model" not in manifest["inputs"]
+    assert manifest["model_actual"] == "reported-codex-model"
+    assert result.model_actual == "reported-codex-model"
+    assert manifest["warnings"] == []
+    assert embedded[0]["model_actual"] == "reported-codex-model"
+    assert "model" not in embedded[0]
+
+
+def test_codex_ignored_catalog_model_warns_and_stays_out_of_receipts(tmp_path, monkeypatch, caplog):
+    from astrid.packs.generation.actions.generate_image import run as run_mod
+
+    seen = []
+    embedded = []
+    monkeypatch.setattr(run_mod, "load_default_generation_backend_registry", _codex_stub_registry(seen))
+    monkeypatch.setattr(run_mod, "codex_unavailable_reason", lambda: None)
+    monkeypatch.setattr(run_mod, "embed_png_text", lambda path, fields: embedded.append(dict(fields)))
+
+    with caplog.at_level("WARNING"):
+        run_mod.generate_core([
+            "--model", "flux-dev", "--mode", "t2i", "--execution", "codex",
+            "--prompt", "a boat", "--codex-model", "selected",
+            "--out", str(tmp_path / "out"),
+        ])
+
+    assert "ignoring catalog model 'flux-dev' for Codex execution" in caplog.text
+    assert seen[0]["entry_id"] == ""
+    assert seen[0]["params"]["model"] == "selected"
+    manifest_text = (tmp_path / "out" / "manifest.json").read_text(encoding="utf-8")
+    manifest = json.loads(manifest_text)
+    assert "flux-dev" not in manifest_text
+    assert "model" not in manifest
+    assert "model" not in manifest["inputs"]
+    assert manifest["inputs"]["codex_model"] == "selected"
+    assert manifest["request"]["codex_model"] == "selected"
+    assert manifest["model_actual"] == "reported-codex-model"
+    assert manifest["warnings"] == [{
+        "feature": "model",
+        "reason": (
+            "ignored for Codex execution: a catalog model is not a "
+            "Codex model; use codex_model instead"
+        ),
+    }]
+    assert "model" not in embedded[0]
+
+
+def test_non_codex_without_model_still_requires_model(tmp_path, monkeypatch):
+    from astrid.core.contracts.errors import AstridError
+    from astrid.packs.generation.actions.generate_image import run as run_mod
+
+    monkeypatch.setattr(run_mod, "load_default_generation_backend_registry", lambda: object())
+    with pytest.raises(AstridError, match="--model is required"):
+        run_mod.generate_core([
+            "--mode", "t2i", "--execution", "cloud", "--prompt", "a boat",
+            "--out", str(tmp_path / "out"),
+        ])
