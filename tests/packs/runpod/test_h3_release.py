@@ -81,15 +81,17 @@ class Provider:
         self.gets = []
         self.created = 0
         self.capacity_failures = 0
+        self.tags = {}
 
     def volume(self, volume_id):
         return {"id": volume_id, "name": "astrid-h3", "size": 150, "dataCenterId": "TEST-1"}
 
-    def create(self, volume, image, pod_type, name):
+    def create(self, volume, image, pod_type, name, *, max_lifetime_s):
         if self.capacity_failures:
             self.capacity_failures -= 1
             raise build.CapacityUnavailable()
         self.created += 1
+        self.tags[name] = max_lifetime_s
         pod_id = f"pod-{self.created}"
         self.pods[pod_id] = {"id": pod_id, "name": name, "networkVolumeId": volume["id"],
                              "dataCenterId": volume["datacenter"], "volumeMountPath": "/workspace",
@@ -173,7 +175,7 @@ def test_hard_crash_resume_cleans_old_id_before_claim(tmp_path):
     provider = Provider()
     inputs = build.release_inputs()
     volume = build.normalize_volume(provider.volume("volume-1"), "volume-1")
-    old = provider.create(volume, inputs["recipe"]["image"], "cpu", "previous-request")
+    old = provider.create(volume, inputs["recipe"]["image"], "cpu", "previous-request", max_lifetime_s=600)
     remote.atomic_json(tmp_path / "handle.json", {"volume_id": "volume-1", "pod_id": old["id"],
                                                 "state": "building"})
     result = invoke(tmp_path, provider)
@@ -186,8 +188,8 @@ def test_lost_create_response_is_reconciled_and_released(tmp_path):
     provider = Provider()
     create = provider.create
 
-    def lost(*args):
-        create(*args)
+    def lost(*args, **kwargs):
+        create(*args, **kwargs)
         raise OSError("lost response")
 
     provider.create = lost
@@ -195,6 +197,8 @@ def test_lost_create_response_is_reconciled_and_released(tmp_path):
         invoke(tmp_path, provider)
     assert provider.created == 1
     assert provider.deleted == ["pod-1"]
+    # The build's pod is tagged as its machine, bounded to the maximum billed time.
+    assert [(name.split("astrid-h3-build-")[0], seconds) for name, seconds in provider.tags.items()] == [("", 10800)]
     assert json.loads((tmp_path / "handle.json").read_text())["cleanup"]["status"] == "verified_absent"
 
 
@@ -286,18 +290,19 @@ def test_lifecycle_payload_cpu_gpu_and_strict_get(monkeypatch):
     provider.http = httpx.Client(base_url="https://test/v2/", transport=httpx.MockTransport(response))
     try:
         volume = build.normalize_volume(Provider().volume("vol"), "vol")
-        provider.create(volume, "image", "cpu", "name")
+        provider.create(volume, "image", "cpu", "name", max_lifetime_s=600.5)
         cpu = calls[-1][1]
+        assert cpu["machine_tag"] == {"job_id": "name", "max_lifetime_s": 601}
         assert cpu["compute_type"] == "CPU"
         assert cpu["cpu_flavor_priority"] == "custom"
         assert cpu["cpu_flavor_ids"] == ("cpu3c", "cpu5c")
         assert cpu["network_volume_id"] == "vol"
         assert cpu["data_center_id"] == "TEST-1"
         assert cpu["public_key_string"] == "ssh-ed25519 PUBLIC-TEST"
-        provider.create(volume, "image", "NVIDIA GeForce RTX 5090", "name")
+        provider.create(volume, "image", "NVIDIA GeForce RTX 5090", "name", max_lifetime_s=600)
         assert calls[-1][1]["allowed_cuda_versions"] == ("13.0", "13.1", "13.2", "13.3")
         provider.cpu_only_gpu_build = True
-        provider.create(volume, "image", "NVIDIA GeForce RTX 4090", "name")
+        provider.create(volume, "image", "NVIDIA GeForce RTX 4090", "name", max_lifetime_s=600)
         assert calls[-1][1]["allowed_cuda_versions"] is None
         assert calls[-1][1]["min_cuda_version"] is None
         assert provider.get("missing") is None
