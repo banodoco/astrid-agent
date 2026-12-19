@@ -21,7 +21,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from astrid.core.execution.machine_attempts import journal_directory
 
@@ -114,9 +114,7 @@ def _registered_reapers(host, records: list[CallRecord]) -> list[tuple[str, Any,
     """
     from astrid.core.execution.generic_host import _resolve_credential_value
     from astrid.core.execution.machine_run import POINT
-    from astrid.core.extensions.registry import (
-        ExtensionRegistry, ExtensionUnavailable, Shadowed, _import_ref, _LoadFailure)
-    from astrid.core.pack.imports import _require_digest_covered_path
+    from astrid.core.extensions.registry import ExtensionRegistry, ExtensionUnavailable, Shadowed
     from astrid.core.extensions.scopes import contribution_roots
     from astrid.core.pack.discovery import pack_discovery_scope
     from astrid.core.pack.identity import pack_digest
@@ -161,14 +159,8 @@ def _registered_reapers(host, records: list[CallRecord]) -> list[tuple[str, Any,
                     facts = current_extension_facts(registry).get(contribution.id)
                     if not facts or facts["group_identity"]["sourceDigest"] != digest:
                         raise ValueError("the provider differs from its committed group admission")
-                # The reaper factory belongs to the provider entry, not the point-local
-                # adapter that ``registry.entry`` returns: the adapter exposes only the
-                # bound driver operations and hides everything else. Load the admitted
-                # driver file under its verified digest so the factory binds those bytes.
-                _require_digest_covered_path(Path(contribution.entry.target), root)
-                machine = _import_ref(
-                    contribution.entry, machine_source=(digest, Path(contribution.entry.target).read_bytes()))
-            except (ExtensionUnavailable, _LoadFailure, OSError, ValueError) as exc:
+                machine = registry.entry(contribution, source_digest=digest)
+            except (ExtensionUnavailable, OSError, ValueError) as exc:
                 _LOGGER.warning("machine reaper not bound for %s (%s)", kind, type(exc).__name__)
                 continue
             reaper = getattr(machine, "reaper", None)
@@ -294,3 +286,42 @@ class MachineReapScheduler:
                         "machine reap: %s %s (%s)%s", receipt.reason, receipt.machine.id,
                         receipt.machine.job_id, "" if receipt.stopped else " not confirmed stopped")
         return receipts
+
+
+class MachineReapMixin:
+    """A serving host reaps machines without anyone asking (Plan 133 M8).
+
+    The host's serve loop is the only thing that runs while the Runtime serves,
+    so the reaper is started here and stopped when that loop ends: a host that
+    never served has none. ``GenericPackHost`` mixes this in before its own
+    ``_run_claim_loop``, which this wrapper calls.
+    """
+
+    #: The host's machine reaper thread while this host serves.
+    _machine_reaper = None
+
+    def run(self, *, once: bool = False, poll_seconds: float = 1.0,
+            max_tasks: int | None = None) -> list[Mapping[str, Any]]:
+        """Run the bounded worker claim loop; ``once`` is the test-friendly form.
+
+        A serving host also reaps machines, from before its first claim until the loop ends.
+        """
+        if once:
+            return self._run_claim_loop(once=once, poll_seconds=poll_seconds, max_tasks=max_tasks)
+        self._start_machine_reaper()
+        try:
+            return self._run_claim_loop(once=once, poll_seconds=poll_seconds, max_tasks=max_tasks)
+        finally:
+            self._stop_machine_reaper()
+
+    def _start_machine_reaper(self) -> None:
+        """Start the reaper thread: every registered provider's reaper now and every ten minutes."""
+        if self._machine_reaper is None:
+            self._machine_reaper = MachineReapScheduler(self)
+        self._machine_reaper.start()
+
+    def _stop_machine_reaper(self) -> None:
+        """Stop the reaper thread this host started; a host that never served has none."""
+        reaper, self._machine_reaper = self._machine_reaper, None
+        if reaper is not None:
+            reaper.stop()
