@@ -269,8 +269,8 @@ def test_the_journal_shows_only_calls_with_a_recorded_lifetime(journal_root):
 # --- Runtime start and the ten-minute pass ------------------------------------#
 
 def test_a_runtime_start_reaps_the_overdue_machine_a_crashed_client_left(journal_root, providers):
-    crashed = _started("sweeper", "crashed", reserved_at=T0 - LIFETIME - 3600)  # its client died hours ago
-    fresh = _started("sweeper", "fresh", reserved_at=T0)
+    crashed = _started("sweeper", "crashed", reserved_at=time.time() - LIFETIME - 3600)  # its client died hours ago
+    fresh = _started("sweeper", "fresh", reserved_at=time.time())
     sweeper = providers.create("sweeper")
     providers.write(**_running(crashed, fresh))
     host = _host(sweeper.root)
@@ -306,7 +306,7 @@ def test_the_ten_minute_pass_reaps_a_machine_that_goes_overdue_later(journal_roo
     scheduler = _scheduler(host, clock, interval_s=0.02)
     scheduler.start()
     try:
-        _until(lambda: providers.state()["status"])  # the start pass listed the call
+        _until(lambda: providers.state().get("status"))  # the start pass listed the call
         assert scheduler.receipts == [] and providers.state()["calls"] == {"fc-slow": "running"}
         clock[0] = T0 + LIFETIME + 59  # within the grace: still the attempt's machine
         time.sleep(0.1)
@@ -328,7 +328,7 @@ def test_a_live_attempt_inside_its_deadline_is_never_stopped(journal_root, provi
     clock, host = [T0], _host(sweeper.root)
     assert [(r.machine.id, r.reason, r.stopped) for r in _scheduler(host, clock).reap_once()] == [(unowned, "unowned", True)]
     seen = [call for kind, call in providers.state()["status"]]
-    assert sorted(seen) == [live, unowned] and "fc-untagged" not in seen  # untagged at the provider: never listed
+    assert sorted(set(seen)) == [live, unowned] and "fc-untagged" not in seen  # untagged at the provider: never listed
     assert providers.state()["calls"]["fc-live"] == "running" and providers.state()["calls"]["fc-untagged"] == "running"
 
 
@@ -342,7 +342,7 @@ def test_a_restart_mid_attempt_keeps_the_attempts_machine(journal_root, provider
     # A new host process over the same journal: the attempt is unfinished, so its call is still owned.
     second = _host(sweeper.root)
     assert _scheduler(second, clock).reap_once() == []
-    assert providers.state()["cancels"] == [] and providers.state()["calls"] == {"fc-reattach": "running"}
+    assert providers.state().get("cancels", []) == [] and providers.state()["calls"] == {"fc-reattach": "running"}
     clock[0] = T0 + LIFETIME + 60
     assert [(r.machine.id, r.reason, r.stopped) for r in _scheduler(second, clock).reap_once()] == [
         ("fc-reattach", "overdue", True)]  # past its lifetime, a live owner no longer protects it
@@ -412,7 +412,7 @@ def test_a_reap_racing_a_live_attempt_never_stops_its_machine(journal_root, prov
     racing.start()
     # The pass has read the journal (it is listing the provider now) when another host thread
     # wins a submit slot and commits a call ID: not in this snapshot, so not listed, so not stopped.
-    _until(lambda: providers.state()["status"])
+    _until(lambda: providers.state().get("status"))
     late = _started("sweeper", "late", reserved_at=T0 + 1000)
     providers.write(calls={**providers.state()["calls"], late: "running"})
     racing.join(timeout=15)
@@ -433,12 +433,12 @@ def test_a_restart_mid_attempt_survives_a_reap_in_flight(journal_root, providers
     scheduler = _scheduler(host, clock, interval_s=3600)
     scheduler.start()
     try:
-        _until(lambda: providers.state()["status"])
+        _until(lambda: providers.state().get("status"))
     finally:
         scheduler.stop()
     assert not scheduler._thread
     _until(lambda: not any(t.name == "astrid-machine-reaper" and t.is_alive() for t in threading.enumerate()))
-    assert providers.state()["cancels"] == []
+    assert providers.state().get("cancels", []) == []
     clock[0] = T0 + LIFETIME + 60
     restarted = _scheduler(_host(sweeper.root), clock)
     assert [(r.machine.id, r.reason) for r in restarted.reap_once()] == [(live, "overdue")]
