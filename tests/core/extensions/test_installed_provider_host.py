@@ -271,7 +271,7 @@ class Machine:
 
 class PerCall(Machine):
     def for_host(self, adapter): return self
-    def submit(self, job, *, cancelled): pass
+    def submit(self, job, *, cancelled, before_paid_call=None): pass
     def recover(self, attempt): pass
     def poll(self, call_id): pass
     def describe(self, call_id): pass
