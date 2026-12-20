@@ -604,6 +604,80 @@ def _timing_parent_view(bundle: Mapping[str, Any]) -> Mapping[str, Any]:
             "config": {**timing_config, "clips": clips}}}
 
 
+def _is_shipped_stock_definition(item: Any) -> bool:
+    """Return whether *item* ships with Astrid under ``loader.packs_root()``.
+
+    The default registry also covers machine-local roots (the personal
+    collection, ``astrid/packs/local``, managed sources and
+    ``ASTRID_PACKS_PATH``).  A definition found only through one of those
+    roots proves nothing about a shipped pack, so the stock fallback must
+    ignore it and leave the reference to its retained project-pack pin.
+    """
+    from pathlib import Path
+
+    from astrid.core.pack.loader import packs_root
+
+    root_value = getattr(item, "root", None)
+    if root_value is None:
+        return False
+    try:
+        stock_root = packs_root().resolve()
+        local_root = (stock_root / "local").resolve()
+        root = Path(root_value).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if root == local_root or local_root in root.parents:
+        return False
+    return root == stock_root or stock_root in root.parents
+
+
+def _stock_schema_for_selected(reference: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Resolve a stock (shipped-pack) element from the normal registry.
+
+    Stock elements are never retained as project-pack pins, so no retained
+    input can carry them.  A reference minted from the registry catalog
+    still identifies exactly one shipped definition by pack, kind, id and
+    revision; anything else (unknown revision, unreadable registry, a
+    definition supplied only by a machine-local pack root, or several
+    definitions with different schemas) resolves to no schema here and the
+    caller refuses with its retained-schema message.
+    """
+    from astrid.core.element.registry import lookup_default_registry
+    from astrid.core.pack import ELEMENT_KIND_REGISTRY
+
+    try:
+        plural = ELEMENT_KIND_REGISTRY.normalize(str(reference.get("kind", "")))
+    except ValueError:
+        return None
+
+    def find(registry):
+        return [item for item in registry.list(kind=plural, include_shadowed=True)
+                if item.id == reference.get("id")
+                and (item.metadata.get("pack_id") or item.source.removeprefix("pack:"))
+                == reference.get("packId")]
+
+    try:
+        candidates, _registry = lookup_default_registry(find)
+    except Exception:  # noqa: BLE001 - an unreadable registry cannot prove a stock schema
+        return None
+    candidates = [item for item in candidates if _is_shipped_stock_definition(item)]
+    if not candidates:
+        return None
+    from astrid.core.element.catalog import _element_revision
+
+    revision = reference.get("revision")
+    matched = [item for item in candidates
+               if revision in (_element_revision(item), item.metadata.get("render_revision"))]
+    if not matched:
+        return None
+    schemas = [item.schema for item in matched]
+    if any(not isinstance(schema, Mapping) for schema in schemas):
+        return None
+    if any(schema != schemas[0] for schema in schemas[1:]):
+        _fail("elementRef", "selected project element has ambiguous retained declarations")
+    return schemas[0]
+
+
 def _schema_for_selected(
     clip: Mapping[str, Any], *, schema_inputs: Sequence[Any], realm_id: str | None, project: str,
     required: bool = True, identity_only: bool = False,
@@ -638,6 +712,9 @@ def _schema_for_selected(
     if not matches:
         if not required:
             return None
+        stock_schema = _stock_schema_for_selected(reference)
+        if stock_schema is not None:
+            return stock_schema
         _fail("elementRef", "selected project element has no unique retained schema")
     from astrid.core.element.project_packs import admitted_element_snapshot_descriptor
 

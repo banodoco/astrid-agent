@@ -278,7 +278,16 @@ def _nothing(tl: Any, raw: str) -> str:
 
 _SCHEMA_LOCK = Lock()
 _SCHEMAS: dict[str, Any] = {}
-_SCHEMA_BINDINGS: dict[str, tuple[str, Path, Path, tuple[int, int, int, int], tuple[int, int, int, int]]] = {}
+_SCHEMA_BINDINGS: dict[str, tuple[str, Path, Path, tuple[int, int, int, int], tuple[int, int, int, int], Path, tuple[int, int, int, int] | None, tuple[tuple[Path, tuple[int, int, int, int] | None], ...]]] = {}
+# Installed-packs stamp for entries resolved through a clip-type alias, keyed by the alias name.
+# An exact element installed later must shadow the cached alias, so these entries are only
+# current while the stamp is unchanged; exact entries need no stamp and keep the fast path.
+_SCHEMA_ALIAS_FINGERPRINTS: dict[str, Any] = {}
+# Collection-roots stamp for exact entries, keyed by the element name. Bound-file
+# identities cannot see a pack leaving the collection roots (deregistration
+# keeps its files), so an exact entry stays current only while the root list
+# is unchanged; comparing the list needs no tree walk (#1542).
+_SCHEMA_COLLECTION_STAMPS: dict[str, Any] = {}
 # Preserve just the last selected pack id so repeated writes can still classify a now
 # malformed provider after the schema and registry corpus have both been invalidated.
 _SCHEMA_PROVIDER_HINTS: dict[str, str] = {}
@@ -289,6 +298,8 @@ def clear_schema_cache() -> None:
     with _SCHEMA_LOCK:
         _SCHEMAS.clear()
         _SCHEMA_BINDINGS.clear()
+        _SCHEMA_ALIAS_FINGERPRINTS.clear()
+        _SCHEMA_COLLECTION_STAMPS.clear()
 
 
 def _file_identity(path: Path) -> tuple[int, int, int, int] | None:
@@ -301,9 +312,15 @@ def _file_identity(path: Path) -> tuple[int, int, int, int] | None:
 
 
 def _schema_binding(definition: Any, manifest: Path) -> tuple[
-    str, Path, Path, tuple[int, int, int, int], tuple[int, int, int, int]
+    str, Path, Path, tuple[int, int, int, int], tuple[int, int, int, int], Path, tuple[int, int, int, int] | None, tuple[tuple[Path, tuple[int, int, int, int] | None], ...]
 ] | None:
-    """Pack id, element root and pack/element manifest identities for a resolved schema."""
+    """Pack id, element root and pack/element manifest identities for a resolved schema.
+
+    The executable file identity (component, or the Python entry for a
+    ``python`` adapter) and every declared asset file's identity join the
+    binding so removing a nested file in an installed pack invalidates the
+    cached schema instead of validating against a stale definition (#1497).
+    """
     element_root = Path(definition.root).resolve()
     pack_root = next((parent for parent in element_root.parents if (parent / "pack.yaml").is_file()), None)
     if pack_root is None:
@@ -313,17 +330,68 @@ def _schema_binding(definition: Any, manifest: Path) -> tuple[
     if pack_identity is None or element_identity is None:
         return None
     pack_id = str((definition.metadata or {}).get("pack_id") or definition.source.removeprefix("pack:"))
-    return pack_id, element_root, pack_manifest, pack_identity, element_identity
+    runtime = definition.runtime if isinstance(definition.runtime, dict) else {}
+    entry = runtime.get("entry")
+    if runtime.get("adapter") == "python" and isinstance(entry, str) and entry:
+        executable = (pack_root / entry).resolve()
+    else:
+        executable = element_root / "component.tsx"
+    asset_identities: list[tuple[Path, tuple[int, int, int, int] | None]] = []
+    for asset in getattr(definition, "assets", ()) or ():
+        raw_path = asset.get("path") if isinstance(asset, dict) else getattr(asset, "path", None)
+        if raw_path is None:
+            continue
+        asset_path = Path(raw_path)
+        resolved_asset = asset_path if asset_path.is_absolute() else element_root / asset_path
+        asset_identities.append((resolved_asset, _file_identity(resolved_asset)))
+    asset_identities.sort(key=lambda item: str(item[0]))
+    return (pack_id, element_root, pack_manifest, pack_identity, element_identity,
+            executable, _file_identity(executable), tuple(asset_identities))
 
 
 def _cached_schema_is_current(binding: tuple) -> bool:
-    _, element_root, pack_manifest, pack_identity, element_identity = binding
+    if len(binding) != 8:
+        return False
+    (_, element_root, pack_manifest, pack_identity, element_identity, executable,
+     executable_identity, asset_identities) = binding
     from astrid.core.element.schema import ELEMENT_MANIFEST_NAMES
 
     manifest = next((element_root / name for name in ELEMENT_MANIFEST_NAMES
                      if (element_root / name).is_file()), element_root / "element.yaml")
     return (_file_identity(pack_manifest) == pack_identity
-            and _file_identity(manifest) == element_identity)
+            and _file_identity(manifest) == element_identity
+            and _file_identity(executable) == executable_identity
+            and all(_file_identity(path) == identity for path, identity in asset_identities))
+
+
+def _installed_packs_fingerprint() -> Any:
+    """The registry's own cheap stamp of the installed packs: its roots and their mtimes.
+
+    No discovery runs; a changed stamp (a pack installed or removed) is what invalidates a
+    warm alias-resolved schema so alias resolution runs again and an exact element can win.
+    """
+    try:
+        from astrid.core.element import registry as registry_module
+
+        roots = registry_module._pack_roots(registry_module.REPO_ROOT, ())
+        return roots, registry_module._root_state(roots)
+    except Exception:  # noqa: BLE001 - an unreadable stamp never matches; re-resolution reports why
+        return None
+
+
+def _collection_roots_stamp() -> Any:
+    """The registry's pack-root list (no tree walk) for exact-entry validation.
+
+    A changed list (a root installed or removed) invalidates a cached exact
+    schema whose provider files still match, so a deregistered pack stops
+    validating without scanning collection roots on every lookup (#1542).
+    """
+    try:
+        from astrid.core.element import registry as registry_module
+
+        return registry_module._pack_roots(registry_module.REPO_ROOT, ())
+    except Exception:  # noqa: BLE001 - an unreadable stamp never matches; re-resolution reports why
+        return None
 
 # A media clip (footage or audio file) is not an element: it has no element manifest, and the only
 # params it carries are its audio fades (``MEDIA_PARAMS``).
@@ -482,17 +550,30 @@ def _element_schema_once(element: str) -> dict[str, Any] | None:
     with _SCHEMA_LOCK:
         cached = _SCHEMAS.get(element)
         binding = _SCHEMA_BINDINGS.get(element)
+        alias_fingerprint = _SCHEMA_ALIAS_FINGERPRINTS.get(element)
+        collection_stamp = _SCHEMA_COLLECTION_STAMPS.get(element)
         provider_hint = (binding or (None,))[0] or _SCHEMA_PROVIDER_HINTS.get(element)
     if cached is not None:
         # Private callers may seed a core-only schema without a binding.
         if binding is None or _cached_schema_is_current(binding):
-            return cached
-        # The selected provider changed on disk. Rediscover its replacement.
+            # An alias-resolved entry stays current only while the installed packs do:
+            # a newly installed exact element must shadow the cached alias.
+            # An exact entry stays current only while its collection roots do:
+            # a deregistered pack keeps its files, so bound identities still
+            # match while the element is gone (#1542).
+            if alias_fingerprint is not None:
+                if _installed_packs_fingerprint() == alias_fingerprint:
+                    return cached
+            elif (binding is None or collection_stamp is None
+                    or _collection_roots_stamp() == collection_stamp):
+                return cached
+        # The selected provider or the installed packs changed on disk. Rediscover.
         from astrid.core.element.registry import clear_default_registry_cache
 
         clear_default_registry_cache()
     if element == MEDIA_CLIP_TYPE:
         return {}
+    fingerprint = _installed_packs_fingerprint()
     from astrid.core.element.registry import lookup_default_registry
     from astrid.core.element.schema import ELEMENT_MANIFEST_NAMES
 
@@ -536,6 +617,16 @@ def _element_schema_once(element: str) -> dict[str, Any] | None:
         if binding is not None:
             _SCHEMAS[element] = found
             _SCHEMA_BINDINGS[element] = binding
+            if definition.id != element and fingerprint is not None:
+                _SCHEMA_ALIAS_FINGERPRINTS[element] = fingerprint
+                _SCHEMA_COLLECTION_STAMPS.pop(element, None)
+            else:
+                _SCHEMA_ALIAS_FINGERPRINTS.pop(element, None)
+                stamp = fingerprint[0] if fingerprint is not None else _collection_roots_stamp()
+                if stamp is not None:
+                    _SCHEMA_COLLECTION_STAMPS[element] = stamp
+                else:
+                    _SCHEMA_COLLECTION_STAMPS.pop(element, None)
     return found
 
 

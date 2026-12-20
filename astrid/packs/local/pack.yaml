@@ -18,17 +18,15 @@ keywords:
 - effect
 - remotion
 - overlay
-- text-card
 - chart
 - canvas
 capabilities:
-- render_text_card
 - render_neon_orbit_card
 - render_model_trends_chart
 agent:
   purpose: Use when a Remotion timeline needs one of this pack's visual overlay elements
-    — an anchored/faded text card, a DOM-to-canvas post-processed 'neon orbit' card,
-    or an animated model-trends stacked-area chart.
+    — a DOM-to-canvas post-processed 'neon orbit' card or an animated model-trends
+    stacked-area chart.
   do_not_use_for: This is a rendering-elements pack, not an executor; use generation
     or rendering capabilities for generation, editing, and final video rendering.
   normal_entrypoints: []
@@ -198,12 +196,6 @@ rendering:
     resources:
     - kind: implementation
       path: rendering/elements/effects/sliding-media/component.tsx
-  effects/text-card:
-    type: element
-    path: rendering/elements/effects/text-card/element.yaml
-    resources:
-    - kind: implementation
-      path: rendering/elements/effects/text-card/component.tsx
   effects/vibe-comfy-asset-overlay:
     type: element
     path: rendering/elements/effects/vibe-comfy-asset-overlay/element.yaml
@@ -229,8 +221,6 @@ rendering:
 resources:
 - kind: documentation
   path: docs/SKILL.md
-- kind: support
-  path: shared/clip-effects.ts
 - kind: support
   path: rendering/elements/boundary.ts
 - kind: asset

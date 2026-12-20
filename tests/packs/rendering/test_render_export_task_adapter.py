@@ -1227,7 +1227,7 @@ def _registry_settling_fixture(tmp_path, monkeypatch):
     state = {'version': 1, 'hash': 'a' * 64,
              'content_hashes': {kind: hashlib.sha256(raw.encode()).hexdigest() for kind, raw in content.items()}}
     observation = {'state': state, 'module_files': [], 'package_roots': [], 'search_paths': [],
-                   'roots': [str(corpus)], 'optional_files': [str(state_file)],
+                   'roots': [str(corpus)], 'optional_files': [str(state_file)], 'read_digests': {},
                    'lock_path': str(lock._resolved_lock_path())}
     calls = []
     def probe(environment, python, **_kwargs):
@@ -1273,6 +1273,73 @@ def test_registry_settling_owned_generator_four_file_readback_and_unchanged_skip
         assert [(Path(p['path']).stat().st_mtime_ns, p) for p in contract['outputs']] == stat_before
     assert not any('ASTRID_TASK_RUN_ID' in env or 'ASTRID_RUNTIME_CREDENTIAL' in env for env in (*calls, *generation))
     assert generation[0]['ASTRID_PACKS_PATH'] == environment['ASTRID_PACKS_PATH']
+
+
+def _coarse_clock(monkeypatch):
+    # Coarse filesystem timestamps: no corpus mtime/ctime is after the probe start.
+    real_time = remotion_runtime.time
+    far_future_ns = real_time.time_ns() + 100 * 365 * 24 * 3600 * 1_000_000_000
+    monkeypatch.setattr(remotion_runtime, 'time', SimpleNamespace(
+        monotonic=real_time.monotonic, perf_counter=real_time.perf_counter,
+        time=real_time.time, time_ns=lambda: far_future_ns))
+
+
+@pytest.mark.parametrize('changed', [True, False])
+def test_registry_discovery_fences_component_digests_the_probe_read(tmp_path, monkeypatch, changed):
+    from astrid.packs.rendering.rendering.renderers.remotion import lock
+    project, environment, observation, _, calls, generation, _ = _registry_settling_fixture(tmp_path, monkeypatch)
+    component = Path(observation['roots'][0]) / 'effect' / 'component.tsx'
+    component.parent.mkdir()
+    component.write_text('export const A = 1;')
+    before = component.stat()
+
+    def probe(env, python, **_kwargs):
+        calls.append(dict(env))
+        read = {str(component.resolve()): hashlib.sha256(component.read_bytes()).hexdigest()}
+        if changed:  # Same size, same mtime: invisible to any timestamp fence.
+            component.write_text('export const B = 2;')
+            os.utime(component, ns=(before.st_atime_ns, before.st_mtime_ns))
+        return {**json.loads(json.dumps(observation)), 'read_digests': read}, {'original_wait_exit_code': 0,
+            'retained_set_final_census_complete': True, 'custody_admitted': True}
+
+    monkeypatch.setattr(remotion_runtime, '_registry_probe', probe)
+    _coarse_clock(monkeypatch)
+    with lock.remotion_render_lock():
+        if changed:
+            with pytest.raises(remotion_runtime.RemotionValidationError, match='corpus changed'):
+                remotion_runtime._settle_registries(project, {'host': environment}, sys.executable)
+            assert generation == []
+        else:
+            result = remotion_runtime._settle_registries(project, {'host': environment}, sys.executable)
+            assert len(calls) == 1 and len(generation) == 1
+            assert next(iter(result.values()))['expected_state'] == observation['state']
+
+
+def test_registry_discovery_refuses_observation_without_read_digests(tmp_path, monkeypatch):
+    # An older carrier that omits read digests must not fall back to the timestamp-only fence.
+    from astrid.packs.rendering.rendering.renderers.remotion import lock
+    project, environment, observation, _, calls, generation, _ = _registry_settling_fixture(tmp_path, monkeypatch)
+    del observation['read_digests']
+    with lock.remotion_render_lock(), pytest.raises(remotion_runtime.RemotionValidationError,
+                                                    match='no read digests'):
+        remotion_runtime._settle_registries(project, {'host': environment}, sys.executable)
+    assert len(calls) == 1 and generation == []
+
+
+def test_element_fingerprint_records_digests_of_the_bytes_it_read(tmp_path):
+    from astrid.core.rendering import _effect_registry
+    root = tmp_path / 'effect'
+    root.mkdir()
+    component = root / 'component.tsx'
+    component.write_text('export const A = 1;')
+    (root / 'style.css').write_text('a {}')
+    element = SimpleNamespace(root=root, component=Path('component.tsx'), support_files=(), assets=(),
+                              kind='effects', id='a')
+    assert _effect_registry._fingerprint_element(element)  # Recording is off outside a probe.
+    with _effect_registry.recording_read_digests() as read:
+        _effect_registry._fingerprint_element(element)
+    assert read == {str(path.resolve()): hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in (component, root / 'style.css')}
 
 
 @pytest.mark.parametrize('change', ['new_manifest', 'state_appears', 'component_changed'])

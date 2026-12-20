@@ -1230,3 +1230,427 @@ def test_native_first_placement_refuses_unreadable_builtin_registry(monkeypatch,
 
     assert bundle == before
     owner.commit.assert_not_called()
+
+
+# --- direct insertion of a newly admitted element on a new clip -----------------------------
+
+def _compile_placeholder(monkeypatch):
+    def compile_placeholder(staging, components):
+        for component in set(components):
+            target = staging / packs._compiled_path(component)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text('// direct-insert fixture')
+    monkeypatch.setattr(packs, '_compile_components', compile_placeholder)
+
+
+def _open_timeline(monkeypatch, tmp_path, configured):
+    from astrid.sdk.timeline import commit_session, store
+    from astrid.sdk.timeline.commit import document_from_bundle
+
+    _compile_placeholder(monkeypatch)
+    owner, ref, pin, bundle = _setup(monkeypatch, tmp_path, configured)
+    client = SimpleNamespace(
+        _remote=SimpleNamespace(_transport=owner._client),
+        timelines=owner,
+    )
+    client.documents = configured
+    client.media = configured.media
+    monkeypatch.setattr(store, 'fetch_bundle', lambda *a, **kw: copy.deepcopy(bundle))
+    history_state = {'head': {'revision_id': 'head', 'publication_id': 'publication'},
+                     'items': [], 'next_cursor': None}
+    owner.history.side_effect = lambda *a, **kw: DomainResult.success(copy.deepcopy(history_state))
+    accepted_requests = {}
+
+    def commit(project, timeline_id, body, **kwargs):
+        key = kwargs['idempotency_key']
+        if key in accepted_requests:
+            saved_body, saved_result = accepted_requests[key]
+            assert body == saved_body
+            return saved_result
+        plan = execute(bundle, body['commands'], schema_inputs=owner.schema_inputs,
+                       realm_id='realm')
+        owner.last_plan = plan
+        data = {'status': 'accepted', 'base_revision_id': 'head',
+                'base_publication_id': 'publication',
+                'accepted_revision_id': 'committed', 'commands': copy.deepcopy(body['commands']),
+                'canonical_document': document_from_bundle(plan.bundle)}
+        result_receipt = CommandReceipt('accepted-receipt', 'timeline.commit', kwargs['idempotency_key'],
+                                        'hash', 'project', (1, 1), (), data,
+                                        '2026-10-26T00:00:00Z')
+        history_state['items'].append({'revision_id': 'committed',
+                                       'publication_id': 'accepted-receipt',
+                                       'publisher': 'author',
+                                       'receipt': result_receipt.as_dict()})
+        history_state['head'] = {'revision_id': 'committed',
+                                 'publication_id': 'accepted-receipt'}
+        result = DomainResult.success(data, receipt=result_receipt, idempotency_key=key)
+        accepted_requests[key] = (copy.deepcopy(body), result)
+        return result
+
+    owner.commit.side_effect = commit
+
+    def commit_timeline(project, timeline_id, body, *, idempotency_key):
+        result = owner.commit(project, timeline_id, body, idempotency_key=idempotency_key)
+        assert result.ok, result.as_dict()
+        return {'data': result.data, 'receipt': result.receipt.as_dict()}
+
+    owner._client.commit_timeline = commit_timeline
+    timeline = commit_session.open('project', 'film', client=client,
+                                   outbox_path=tmp_path / 'direct-outbox.json')
+    return owner, ref, pin, bundle, timeline, history_state
+
+
+def test_new_clip_naming_admitted_element_binds_directly(monkeypatch, tmp_path, configured):
+    """A new clip whose clipType already names the admitted element binds its exact ref.
+
+    No dummy built-in effect clip and no retarget: clip.add births the row at the
+    intended track/time/hold with its initial params, then clip.set-element binds
+    the admitted ref under the exact pin and validates those params.
+    """
+    from astrid.sdk.timeline._clip_commands import capture_clip_add
+    from tests.editing_conformance.test_recipe_m1_commands import inverse
+
+    _compile_placeholder(monkeypatch)
+    owner, ref, pin, bundle = _setup(monkeypatch, tmp_path, configured)
+    baseline = copy.deepcopy(bundle)
+    row = {'id': 'direct-effect', 'clipType': ref['id'], 'track': 'picture',
+           'at': 0.5, 'hold': 1.5, 'params': {'seed': 3}}
+    add = capture_clip_add(bundle, 'parent', row)
+    bind = {'schema_version': 1, 'op': 'clip.set-element', 'version': '1',
+            'select': 'parent/clip:direct-effect',
+            'args': {'elementRef': ref, 'placement': 'place', 'schema_source': pin}}
+    plan = execute(bundle, [add, bind], schema_inputs=owner.schema_inputs, realm_id='realm')
+    inserted = State(plan.bundle).entity('parent/clip:direct-effect')
+    assert inserted == {**row, 'elementRef': ref}
+    assert [command['op'] for command in plan.commands] == ['clip.add', 'clip.set-element']
+    restored = inverse(plan.bundle, plan.records)
+    assert State(restored.bundle).entity('parent/clip:direct-effect', optional=True) is None
+    assert [c['id'] for c in restored.bundle['parent']['clips']] == [
+        c['id'] for c in baseline['parent']['clips']]
+    assert (document_from_bundle(restored.bundle)['parent_revision']['payload']
+            == document_from_bundle(baseline)['parent_revision']['payload'])
+    redone = inverse(restored.bundle, restored.records)
+    assert State(redone.bundle).entity('parent/clip:direct-effect') == inserted
+    assert (document_from_bundle(redone.bundle)['parent_revision']['payload']
+            == document_from_bundle(plan.bundle)['parent_revision']['payload'])
+
+
+def test_public_add_element_inserts_new_parent_clip_in_one_commit(
+        monkeypatch, tmp_path, configured):
+    from astrid.sdk.timeline.validation import validate_final_candidate
+    from tests.editing_conformance.test_recipe_m1_commands import inverse
+
+    owner, ref, pin, bundle, timeline, history_state = _open_timeline(
+        monkeypatch, tmp_path, configured)
+    baseline = copy.deepcopy(bundle)
+
+    def edit(working):
+        clip = working.add_element(ref, track='picture', at=0.25, hold=1.25,
+                                   params={'seed': 3}, id='direct-parent')
+        assert clip.id == 'direct-parent'
+
+    receipt = timeline.commit(edit, key='direct-parent-key')
+    assert receipt['receipt']['receipt_id'] == 'accepted-receipt'
+    assert owner.commit.call_count == 1
+    body = owner.commit.call_args.args[2]
+    assert [command['op'] for command in body['commands']] == ['clip.add', 'clip.set-element']
+    bind = body['commands'][1]
+    assert bind['args']['elementRef'] == ref
+    assert bind['args']['schema_source'] == pin
+    assert bind['args']['placement'] == 'place'
+    accepted = bundle_from_document(receipt['data']['canonical_document'])
+    inserted = State(accepted).entity('parent/clip:direct-parent')
+    assert inserted['elementRef'] == ref
+    assert inserted['clipType'] == ref['id']
+    assert (inserted['track'], inserted['at'], inserted['hold']) == ('picture', 0.25, 1.25)
+    assert inserted['params'] == {'seed': 3}
+    # Unrelated clips keep their exact rows, and the landed candidate validates.
+    assert State(accepted).entity('parent/clip:clip-a') == State(baseline).entity('parent/clip:clip-a')
+    assert State(accepted).entity(TARGET) == State(baseline).entity(TARGET)
+    validate_final_candidate(accepted, baseline=baseline,
+                             schema_inputs=owner.schema_inputs, realm_id='realm')
+    # Reload retains the exact identity; the guarded inverse removes only the insert.
+    assert State(bundle_from_document(document_from_bundle(accepted))).entity(
+        'parent/clip:direct-parent') == inserted
+    restored = inverse(owner.last_plan.bundle, owner.last_plan.records).bundle
+    assert State(restored).entity('parent/clip:direct-parent', optional=True) is None
+    assert [c['id'] for c in restored['parent']['clips']] == [
+        c['id'] for c in baseline['parent']['clips']]
+    assert State(restored).entity(TARGET) == State(baseline).entity(TARGET)
+
+
+def test_public_add_element_inserts_new_shot_owned_clip_in_one_commit(
+        monkeypatch, tmp_path, configured):
+    owner, ref, pin, bundle, timeline, history_state = _open_timeline(
+        monkeypatch, tmp_path, configured)
+    baseline = copy.deepcopy(bundle)
+
+    def edit(working):
+        clip = working.add_element(ref, shot='chapter-shot', track='picture',
+                                   at=0.5, hold=2.0, params={'seed': 5}, id='direct-shot')
+        assert clip.id == 'direct-shot'
+
+    receipt = timeline.commit(edit, key='direct-shot-key')
+    assert receipt['receipt']['receipt_id'] == 'accepted-receipt'
+    assert owner.commit.call_count == 1
+    body = owner.commit.call_args.args[2]
+    operations = [command['op'] for command in body['commands']]
+    assert operations.count('clip.set-element') == 1
+    assert 'doc.patch' in operations
+    bind = next(command for command in body['commands'] if command['op'] == 'clip.set-element')
+    assert bind['select'] == 'occurrence:occ-a/clip:direct-shot'
+    assert bind['args']['elementRef'] == ref
+    assert bind['args']['schema_source'] == pin
+    accepted = bundle_from_document(receipt['data']['canonical_document'])
+    inserted = State(accepted).entity('occurrence:occ-a/clip:direct-shot')
+    assert inserted['elementRef'] == ref
+    assert inserted['clipType'] == ref['id']
+    assert (inserted['track'], inserted['at'], inserted['hold']) == ('picture', 0.5, 2.0)
+    assert inserted['params'] == {'seed': 5}
+    assert State(accepted).entity('parent/clip:clip-a') == State(baseline).entity('parent/clip:clip-a')
+    assert State(accepted).entity(TARGET) == State(baseline).entity(TARGET)
+
+
+def test_public_add_element_refuses_wrong_revision_before_commit(
+        monkeypatch, tmp_path, configured):
+    owner, ref, pin, bundle, timeline, history_state = _open_timeline(
+        monkeypatch, tmp_path, configured)
+    baseline = copy.deepcopy(bundle)
+
+    def edit(working):
+        working.add_element({**ref, 'revision': 'sha256:' + '0' * 64},
+                            track='picture', at=0, hold=1, id='bad-revision')
+
+    with pytest.raises(ValueError, match='re-admit pack'):
+        timeline.commit(edit, key='bad-revision-key')
+    assert owner.commit.call_count == 0
+    assert history_state['items'] == []
+    assert history_state['head'] == {'revision_id': 'head', 'publication_id': 'publication'}
+    assert bundle == baseline
+
+
+def test_public_add_element_refuses_invalid_initial_params_atomically(
+        monkeypatch, tmp_path, configured):
+    owner, ref, pin, bundle, timeline, history_state = _open_timeline(
+        monkeypatch, tmp_path, configured)
+    baseline = copy.deepcopy(bundle)
+
+    def edit(working):
+        working.add_element(ref, track='picture', at=0, hold=1,
+                            params={'seed': 'not-a-number'}, id='bad-params')
+
+    with pytest.raises((CommandError, ValueError)):
+        timeline.commit(edit, key='bad-params-key')
+    assert owner.commit.call_count == 0
+    assert history_state['items'] == []
+    assert history_state['head'] == {'revision_id': 'head', 'publication_id': 'publication'}
+    assert bundle == baseline
+
+
+# --- add_element: shot-path refusals, undo/redo/reload, render selection -----------------------
+
+def _assert_nothing_committed(owner, history_state, bundle, baseline):
+    assert owner.commit.call_count == 0
+    assert history_state['items'] == []
+    assert history_state['head'] == {'revision_id': 'head', 'publication_id': 'publication'}
+    assert bundle == baseline
+
+
+def _shot_add(working, ref, **overrides):
+    kwargs = dict(shot='chapter-shot', track='picture', at=0.5, hold=2.0,
+                  params={'seed': 5}, id='direct-shot')
+    kwargs.update(overrides)
+    return working.add_element(ref, **kwargs)
+
+
+@pytest.mark.parametrize('case', ['unadmitted', 'wrong-revision', 'foreign'])
+def test_shot_add_element_refuses_bad_element_before_commit(
+        monkeypatch, tmp_path, configured, case):
+    owner, ref, pin, bundle, timeline, history_state = _open_timeline(
+        monkeypatch, tmp_path, configured)
+    baseline = copy.deepcopy(bundle)
+    bad = {'unadmitted': {**ref, 'id': 'not-admitted'},
+           'wrong-revision': {**ref, 'revision': 'sha256:' + '0' * 64},
+           'foreign': {**ref, 'packId': 'someone-elses-pack'}}[case]
+
+    with pytest.raises((ValueError, CommandError, WorkspaceClientError)) as raised:
+        timeline.commit(lambda working: _shot_add(working, bad), key=f'shot-{case}-key')
+    assert not isinstance(raised.value, AssertionError)
+    _assert_nothing_committed(owner, history_state, bundle, baseline)
+
+
+def test_shot_add_element_refuses_duplicate_clip_id_before_commit(
+        monkeypatch, tmp_path, configured):
+
+    owner, ref, pin, bundle, timeline, history_state = _open_timeline(
+        monkeypatch, tmp_path, configured)
+    baseline = copy.deepcopy(bundle)
+    existing = next(c['id'] for c in bundle['shots']['chapter-shot']['internal_timeline']['clips'])
+
+    with pytest.raises(Exception, match='already exists'):
+        timeline.commit(lambda working: _shot_add(working, ref, id=existing), key='shot-dup-key')
+    _assert_nothing_committed(owner, history_state, bundle, baseline)
+
+    def twice(working):
+        _shot_add(working, ref, id='twin')
+        _shot_add(working, ref, id='twin')
+
+    with pytest.raises(Exception, match='already exists'):
+        timeline.commit(twice, key='shot-twin-key')
+    _assert_nothing_committed(owner, history_state, bundle, baseline)
+
+
+def test_parent_add_element_refuses_duplicate_clip_id_before_commit(
+        monkeypatch, tmp_path, configured):
+    owner, ref, pin, bundle, timeline, history_state = _open_timeline(
+        monkeypatch, tmp_path, configured)
+    baseline = copy.deepcopy(bundle)
+    with pytest.raises(Exception):
+        timeline.commit(lambda working: working.add_element(
+            ref, track='picture', at=0, hold=1, id='clip-a'), key='parent-dup-key')
+    _assert_nothing_committed(owner, history_state, bundle, baseline)
+
+
+def test_add_element_undo_redo_and_reload_on_parent_path(monkeypatch, tmp_path, configured):
+    from tests.editing_conformance.test_recipe_m1_commands import inverse
+
+    owner, ref, pin, bundle, timeline, history_state = _open_timeline(
+        monkeypatch, tmp_path, configured)
+    baseline = copy.deepcopy(bundle)
+    receipt = timeline.commit(lambda working: working.add_element(
+        ref, track='picture', at=0.25, hold=1.25, params={'seed': 3}, id='direct-parent'),
+        key='undo-parent-key')
+    accepted = bundle_from_document(receipt['data']['canonical_document'])
+    inserted = State(accepted).entity('parent/clip:direct-parent')
+    undone = inverse(owner.last_plan.bundle, owner.last_plan.records)
+    assert State(undone.bundle).entity('parent/clip:direct-parent', optional=True) is None
+    assert (document_from_bundle(undone.bundle)['parent_revision']['payload']
+            == document_from_bundle(baseline)['parent_revision']['payload'])
+    redone = inverse(undone.bundle, undone.records)
+    assert State(redone.bundle).entity('parent/clip:direct-parent') == inserted
+    for candidate in (accepted, redone.bundle):
+        reloaded = bundle_from_document(document_from_bundle(candidate))
+        assert State(reloaded).entity('parent/clip:direct-parent') == inserted
+        assert inserted['elementRef'] == ref
+
+
+def test_add_element_reload_on_shot_path(monkeypatch, tmp_path, configured):
+    """Reload keeps the shot clip exactly.
+
+    Undo/redo of the shot path needs the authenticated physical-binding history
+    of the real Runtime (the shot edit carries a doc.patch); the local inverse
+    helper refuses it, so only the committed document round-trip is asserted here.
+    """
+    owner, ref, pin, bundle, timeline, history_state = _open_timeline(
+        monkeypatch, tmp_path, configured)
+    path = 'occurrence:occ-a/clip:direct-shot'
+    receipt = timeline.commit(lambda working: _shot_add(working, ref), key='reload-shot-key')
+    accepted = bundle_from_document(receipt['data']['canonical_document'])
+    inserted = State(accepted).entity(path)
+    assert inserted['elementRef'] == ref
+    reloaded = bundle_from_document(document_from_bundle(accepted))
+    assert State(reloaded).entity(path) == inserted
+    assert (document_from_bundle(reloaded) == document_from_bundle(accepted))
+
+
+def test_unrelated_clip_type_is_still_refused_by_initial_set_element(
+        monkeypatch, tmp_path, configured):
+    """The clip.set-element widening binds only clipType == the admitted element id."""
+    from astrid.sdk.timeline._clip_commands import capture_clip_add
+
+    _compile_placeholder(monkeypatch)
+    owner, ref, pin, bundle = _setup(monkeypatch, tmp_path, configured)
+    before = copy.deepcopy(bundle)
+    for clip_type in ('some-other-id', 'unknown-effect'):
+        row = {'id': 'sneaky', 'clipType': clip_type, 'track': 'picture',
+               'at': 0, 'hold': 1, 'params': {}}
+        add = capture_clip_add(bundle, 'parent', row)
+        bind = {'schema_version': 1, 'op': 'clip.set-element', 'version': '1',
+                'select': 'parent/clip:sneaky',
+                'args': {'elementRef': ref, 'placement': 'place', 'schema_source': pin}}
+        with pytest.raises(CommandError):
+            execute(bundle, [add, bind], schema_inputs=owner.schema_inputs, realm_id='realm')
+        assert bundle == before
+
+
+def test_added_element_clip_is_selected_for_managed_render(monkeypatch, tmp_path, configured):
+    """The committed clip carries what the managed render path selects and stages.
+
+    Exercised: add_element commit -> canonical document -> managed snapshot
+    resolution (exact-pin document/object reads) -> stage_project_elements into a
+    registry that resolves the element. Not exercised: Remotion/Node frame rendering.
+    """
+    from astrid.core.rendering.project_elements import selections, stage_project_elements
+    from astrid.core.element.registry import ElementRegistry
+    from astrid.packs.rendering.actions.render import managed_timeline as managed
+    from tests.packs.rendering.test_managed_timeline_render import _Runtime
+
+    owner, ref, pin, bundle, timeline, history_state = _open_timeline(
+        monkeypatch, tmp_path, configured)
+    receipt = timeline.commit(lambda working: working.add_element(
+        ref, track='picture', at=0.25, hold=1.25, params={'seed': 3}, id='direct-parent'),
+        key='render-parent-key')
+    accepted = bundle_from_document(receipt['data']['canonical_document'])
+    clip = State(accepted).entity('parent/clip:direct-parent')
+
+    runtime = _Runtime()
+    runtime.documents = configured
+    runtime.documents._client = runtime
+
+    def verified_document(project, doc_pin):
+        row = copy.deepcopy(configured.rows[project, doc_pin['document_id']])
+        return {'pin': doc_pin, 'document': {**row, 'project_id': project}}
+
+    def verified_object(project, doc_pin, object_id):
+        row = configured.rows[project, doc_pin['document_id']]
+        descriptor = next(a['snapshot_object'] for a in row['content']['admissions']
+                          if a['snapshot_object']['object_id'] == object_id)
+        return {**descriptor, 'bytes_base64': base64.b64encode(
+            configured.media.read_bytes(object_id)).decode('ascii')}
+
+    runtime.get_project_verified_document = verified_document
+    runtime.get_project_verified_document_object = verified_object
+    runtime.project = {'id': 'project', 'project_id': 'project', 'slug': 'demo'}
+    runtime.timeline['project_id'] = 'project'
+    runtime.timeline['config'] = {'tracks': [{'id': 'picture', 'kind': 'visual', 'label': 'Picture'}],
+                                  'clips': [copy.deepcopy(clip)]}
+    snapshot = managed.resolve_managed_render_snapshot(
+        project_ref='demo', timeline_ref='main', client=runtime)
+    assert [row['reference'] for row in selections(snapshot.config)] == [ref]
+    registry, _ = stage_project_elements(
+        json.loads(json.dumps(snapshot.config)), tmp_path / 'selected', registry=ElementRegistry())
+    element = registry.get('effects', ref['id'], pack_id=ref['packId'], revision=ref['revision'])
+    assert element.component.read_text()
+
+
+@pytest.mark.parametrize('case', ['bad-params', 'ambiguous-occurrence'])
+def test_failed_shot_add_element_on_staged_session_leaves_nothing_behind(
+        monkeypatch, tmp_path, configured, case):
+    owner, ref, pin, bundle, timeline, history_state = _open_timeline(
+        monkeypatch, tmp_path, configured)
+
+    def shot_ids():
+        return [c['id'] for c in timeline.bundle['shots']['chapter-shot']['internal_timeline']['clips']]
+
+    before = shot_ids()
+    if case == 'bad-params':
+        kwargs = {'params': {'seed': 'nope'}}
+    else:
+        kwargs = {}
+        real = timeline._set_clip_element
+
+        def boom(*a, **kw):
+            raise CommandError('ambiguous occurrence')
+        monkeypatch.setattr(timeline, '_set_clip_element', boom)
+    with pytest.raises(CommandError):
+        _shot_add(timeline, ref, id='bad', **kwargs)
+    assert shot_ids() == before
+    if case != 'bad-params':
+        monkeypatch.setattr(timeline, '_set_clip_element', real)
+    _shot_add(timeline, ref, id='good')
+    # The staged working bundle and the staged command list carry only the good clip, so a
+    # later commit cannot land the failed one. (The mock owner here cannot execute a staged
+    # shot commit, so the assertion is on what would be sent.)
+    assert shot_ids() == [*before, 'good']
+    assert 'bad' not in str(timeline._commands)
+    assert 'good' in str(timeline._commands)

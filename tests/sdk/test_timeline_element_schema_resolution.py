@@ -435,6 +435,54 @@ def test_default_add_text_uses_bundled_content_without_motion(monkeypatch):
     assert tl.clip("Edited").id == clip.id
 
 
+def test_text_card_takes_the_params_its_component_reads_without_allow_new(monkeypatch):
+    from tests.packs.timeline.test_parent_clips import media_only
+
+    _uses(monkeypatch, None)
+    tl = Checkout(media_only())
+    clip = tl.add_text("Caption", at=4, hold=2, id="caption")
+    clip.set(anchor="bottom-left", offsetX=20, offsetY=30, background="#000000", padding=12, subtitle="Kicker")
+    assert clip.params["anchor"] == "bottom-left"
+    assert clip.params["offsetX"] == 20
+    assert clip.params["subtitle"] == "Kicker"
+
+
+def test_add_text_with_subtitle_then_anchor_offset_and_background_need_no_allow_new(monkeypatch):
+    from tests.packs.timeline.test_parent_clips import media_only
+
+    _uses(monkeypatch, None)
+    tl = Checkout(media_only())
+    clip = tl.add_text("Caption", at=4, hold=2, id="kicker-caption", subtitle="Kicker")
+    clip.set(anchor="top-left", offsetX=40, background="rgba(0,0,0,0.5)")
+    assert clip.params == {"content": "Caption", "subtitle": "Kicker", "anchor": "top-left",
+                           "offsetX": 40, "background": "rgba(0,0,0,0.5)"}
+
+
+def test_exactly_one_text_card_element_resolves():
+    from astrid.core.element.registry import load_default_registry
+
+    registry = load_default_registry(project_root=Path(__file__).resolve().parents[2])
+    text_cards = [element for element in registry.list(kind="effects", include_shadowed=True)
+                  if element.id == "text-card"]
+    assert [(element.source, element.metadata["pack_id"]) for element in text_cards] == [
+        ("pack:rendering", "rendering")]
+    (text_card,) = text_cards
+    assert text_card.component.is_file()
+    assert {"anchor", "offsetX", "offsetY", "background", "padding", "subtitle"} <= set(
+        text_card.schema["properties"])
+
+
+def test_add_text_subtitle_is_stored_only_when_given(monkeypatch):
+    from tests.packs.timeline.test_parent_clips import media_only
+
+    _uses(monkeypatch, None)
+    tl = Checkout(media_only())
+    clip = tl.add_text("A", at=4, hold=2, subtitle="B")
+    assert clip.params == {"content": "A", "subtitle": "B"}
+    plain = tl.add_text("C", at=6, hold=2)
+    assert plain.params == {"content": "C"}
+
+
 def test_moved_element_recovery_command_forwards_git_install_arguments(monkeypatch, tmp_path):
     import shlex
     from types import SimpleNamespace

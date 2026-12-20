@@ -1168,6 +1168,56 @@ def _prepare_timeline_revision_diff(*, project: str, timeline_ref: str,
             "project_id": scope[0], "timeline_id": scope[1], **sides}
 
 
+def _render_streaming_memory_budget_bytes() -> int:
+    """Return the owner streaming allocation render admission grants.
+
+    Admission is the only reader: the admitted value travels to the Remotion
+    renderer in its backend namespace (see ``_with_admitted_streaming_budget``)
+    and the renderer streams with nothing else, so the charge and the render
+    always agree.
+    """
+
+    raw = os.environ.get("ASTRID_REMOTION_STREAM_MEMORY_BUDGET_BYTES", "0")
+    try:
+        return int(raw)
+    except (TypeError, ValueError) as exc:
+        raise CapabilityValidationError(
+            "invalid owner streaming memory allocation"
+        ) from exc
+
+
+def _with_admitted_streaming_budget(
+    inputs: Mapping[str, Any], budget: int
+) -> dict[str, Any]:
+    """Return render inputs whose Remotion namespace carries only ``budget``."""
+
+    updated = dict(inputs)
+    backend_config = updated.get("backend_config")
+    if isinstance(backend_config, str):
+        try:
+            backend_config = json.loads(backend_config)
+        except ValueError:
+            pass
+    if backend_config is not None and not isinstance(backend_config, Mapping):
+        # An opaque value could smuggle an unadmitted budget past admission.
+        raise CapabilityValidationError("rendering.render backend_config must be a JSON object")
+    config = {str(key): value for key, value in (backend_config or {}).items()}
+    raw_namespace = config.get("rendering.remotion")
+    if raw_namespace is not None and not isinstance(raw_namespace, Mapping):
+        raise CapabilityValidationError(
+            "rendering.render backend_config['rendering.remotion'] must be an object"
+        )
+    namespace = dict(raw_namespace or {})
+    namespace.pop("streaming_memory_budget_bytes", None)
+    if budget > 0:
+        namespace["streaming_memory_budget_bytes"] = int(budget)
+    if namespace or raw_namespace is not None:
+        config["rendering.remotion"] = namespace
+    if config or backend_config is not None:
+        updated["backend_config"] = config
+    return updated
+
+
 def _assert_render_disk_preflight(
     storage_estimate: Mapping[str, Any],
     *,
@@ -1200,11 +1250,67 @@ def _assert_render_disk_preflight(
         options = "this is already a review render; render a shorter timeline or free disk space"
     else:
         options = "for a preview, render a review (640x360); or render a shorter timeline"
+    breakdown: dict[str, int] = {}
+    for key in (
+        "estimated_scratch_bytes",
+        "estimated_output_bytes",
+        "estimated_total_bytes",
+        "managed_input_bytes",
+        "managed_entry_bytes",
+        "effect_asset_bytes",
+        "snapshot_bytes",
+        "audio_pcm_working_bytes",
+        "inline_audio_mix_working_bytes",
+        "frame_sequence_bytes",
+        "alpha_frame_working_bytes",
+        "encoded_working_copy_bytes",
+        "staged_output_bytes",
+        "phase_working_bytes",
+        "base_bytes",
+        "peak_before_guard_bytes",
+        "operational_guard_bytes",
+        "remotion_runtime_workspace_bytes",
+        "streaming_memory_budget_bytes",
+        "streaming_memory_required_bytes",
+    ):
+        if key not in storage_estimate:
+            continue
+        value = storage_estimate[key]
+        if isinstance(value, bool):
+            continue
+        if not isinstance(value, int):
+            try:
+                value = int(value)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                continue
+        breakdown[key] = int(value)
+    breakdown.setdefault("estimated_scratch_bytes", scratch_bytes)
+    breakdown.setdefault("estimated_output_bytes", output_bytes)
+    breakdown.setdefault("estimated_total_bytes", required)
+    breakdown_text = ", ".join(
+        f"{key}={value}" for key, value in breakdown.items()
+    )
+    mode_suffix = ""
+    if "frame_scratch_mode" in storage_estimate:
+        mode_suffix = f" frame_scratch_mode={storage_estimate['frame_scratch_mode']}."
+    details: dict[str, Any] = {
+        "breakdown": dict(breakdown),
+        "required_bytes": required,
+        "free_bytes": free,
+        "scratch_bytes": scratch_bytes,
+        "output_bytes": output_bytes,
+    }
+    if "streams_frames" in storage_estimate:
+        details["streams_frames"] = bool(storage_estimate["streams_frames"])
+    if "frame_scratch_mode" in storage_estimate:
+        details["frame_scratch_mode"] = str(storage_estimate["frame_scratch_mode"])
     raise CapabilityPreconditionError(
         f"rendering.render needs about {required / _GIB:.2f} GiB of scratch and output for "
         f"{frames} frames at {width}x{height}, but only {free / _GIB:.2f} GiB is free on "
-        f"{target}. Options: {options}; or free disk space, or point TMPDIR at a larger "
-        "volume before the pack host starts."
+        f"{target}.{mode_suffix} Breakdown (bytes): {breakdown_text}. "
+        f"Options: {options}; or free disk space, or point TMPDIR at a larger "
+        "volume before the pack host starts.",
+        details=details,
     )
 
 
@@ -5050,6 +5156,10 @@ def invoke(
             # sync so the Runtime host can materialize the attempt-local
             # timeline before expanding the renderer command.
             request_inputs = dict(inputs)
+            # No render may carry a streaming budget it was not charged for.
+            # File-mode renders have no storage admission, so they never
+            # stream; the managed path below re-applies its admitted budget.
+            request_inputs = _with_admitted_streaming_budget(request_inputs, 0)
             if invocation_authority_context is not None:
                 snapshot = (inputs or {}).get("timeline_snapshot")
                 snapshot_config = snapshot.get("config") if isinstance(snapshot, Mapping) else None
@@ -5058,6 +5168,7 @@ def invoke(
                     raise CapabilityInvocationError(
                         "managed render storage estimation requires the expanded canonical snapshot"
                     )
+                from astrid.core.rendering.routing import choose_renderer
                 from astrid.core.rendering.storage import (
                     StorageEstimateError,
                     estimate_managed_render_storage,
@@ -5071,6 +5182,31 @@ def invoke(
                     raise CapabilityInvocationError(
                         "runtime media listing is unavailable for exact render storage estimation"
                     )
+                # Only a whole-timeline Remotion render streams frames. The
+                # FFmpeg route renders element clips as alpha windows, which
+                # never stream, so it keeps the full frame charge. Alpha
+                # timelines (metadata.astrid_layer.alpha, as the storage
+                # estimate reads them) never stream either. A routing
+                # failure falls back to the full charge, never an undercharge.
+                try:
+                    routed_to_remotion = (
+                        choose_renderer(snapshot_config, remotion_ok=True)[0]
+                        == "rendering.remotion"
+                    )
+                except (ImportError, TypeError, ValueError, KeyError, AttributeError):
+                    routed_to_remotion = False
+                layer_metadata = snapshot_config.get("metadata")
+                layer = (
+                    layer_metadata.get("astrid_layer")
+                    if isinstance(layer_metadata, Mapping)
+                    else None
+                )
+                is_alpha = isinstance(layer, Mapping) and layer.get("alpha") is True
+                streaming_budget = (
+                    _render_streaming_memory_budget_bytes()
+                    if routed_to_remotion and not is_alpha
+                    else 0
+                )
                 try:
                     exact_object_sizes = managed_object_sizes(snapshot_registry, media_rows)
                     effect_sizes = used_effect_asset_sizes(snapshot_config)
@@ -5082,10 +5218,17 @@ def invoke(
                         requested_profile=(inputs or {}).get("profile"),
                         review_render=bool((inputs or {}).get("review")),
                         window=(inputs or {}).get("render_window"),
+                        streaming_memory_budget_bytes=streaming_budget,
                     )
                 except StorageEstimateError as exc:
                     raise CapabilityValidationError(str(exc)) from exc
                 _assert_render_disk_preflight(storage_estimate)
+                # The renderer streams only with the budget admission charged
+                # for, carried in its own backend namespace. It never reads its
+                # host's environment, and a caller cannot supply a budget.
+                request_inputs = _with_admitted_streaming_budget(
+                    request_inputs, streaming_budget
+                )
                 invocation_admission_metadata = {
                     "storage_estimate": storage_estimate,
                     "runtime_enforced": True,

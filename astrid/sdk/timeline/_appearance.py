@@ -86,6 +86,39 @@ def in_memory_canvas_warnings(findings):
     return warnings
 
 
+def partial_authored_canvas_fact(config):
+    """Resolved canvas fact for a partial authored canvas, else None.
+
+    Root selects the whole ``theme_overrides.visual.canvas`` and fills any
+    missing field with the 1920x1080 at 30 fps defaults, so the existing
+    render-profile resolver (the fact ``normalize_for_read`` already uses)
+    is the exact resolution. Passing it into the one package normalizer lets
+    the normalizer validate the authored fields against it and materialize
+    ``output`` itself; a complete authored canvas needs no fact, and no
+    authored canvas supplies none, so a theme-default canvas is never
+    persisted as authored output. An invalid partial canvas also supplies
+    none, leaving the normalizer's canonical refusal in charge.
+    """
+    output = config.get('output')
+    if isinstance(output, dict) and output.get('resolution') is not None:
+        return None
+    overrides = config.get('theme_overrides')
+    visual = overrides.get('visual') if isinstance(overrides, dict) else None
+    authored = visual.get('canvas') if isinstance(visual, dict) else None
+    if not isinstance(authored, dict):
+        return None
+    if {'width', 'height', 'fps'} <= {key for key, value in authored.items() if value is not None}:
+        return None
+    from astrid.core.rendering.profile import resolve_render_profile
+    try:
+        profile = resolve_render_profile(config)
+    except (TypeError, ValueError):
+        return None
+    return {'width': profile.width, 'height': profile.height,
+            'fps': profile.fps_rational[0] / profile.fps_rational[1],
+            'source': 'legacy-render-resolved'}
+
+
 def normalize_for_read(config, *, parent_canvas=False):
     """Normalize a copy, supplying only the existing export resolver's legacy fact.
 
@@ -99,11 +132,15 @@ def normalize_for_read(config, *, parent_canvas=False):
         if not {'resolution', 'fps', 'file'} <= set(output):
             raise CommandError('timeline property output is incomplete; resolution, fps and file are required')
     request = {'operation': 'normalize', 'config': canonical}
-    if parent_canvas and 'output' not in canonical:
+    fact = partial_authored_canvas_fact(canonical)
+    if fact is None and parent_canvas and 'output' not in canonical:
         from astrid.core.rendering.profile import resolve_render_profile
         profile = resolve_render_profile(canonical)
-        request['options'] = {'legacyCanvas': {'width': profile.width, 'height': profile.height,
-            'fps': profile.fps_rational[0] / profile.fps_rational[1], 'source': 'legacy-render-resolved'}}
+        fact = {'width': profile.width, 'height': profile.height,
+                'fps': profile.fps_rational[0] / profile.fps_rational[1],
+                'source': 'legacy-render-resolved'}
+    if fact is not None:
+        request['options'] = {'legacyCanvas': fact}
     normalized = package_query(request)
     if parent_canvas and 'output' in normalized['config']:
         output = normalized['config']['output']
@@ -137,7 +174,11 @@ def _normalize_one(ctx, owner, ref):
         row = ctx.read(entity, [])
         (config['tracks'] if '/track:' in entity else config['clips']).append(row)
     canonical, alias_findings = canonicalize_rect_aliases(config)
-    result = package_query({'operation': 'normalize', 'config': canonical})
+    request = {'operation': 'normalize', 'config': canonical}
+    fact = partial_authored_canvas_fact(canonical)
+    if fact is not None:
+        request['options'] = {'legacyCanvas': fact}
+    result = package_query(request)
     normalized = result['config']
     if owner == 'parent' or not any(finding.get('kind') == 'canvas-not-required' for finding in result['findings']):
         canvas(normalized, ref)
@@ -238,7 +279,11 @@ def normalize_revision_closure(parent, internals, *, legacy_reader=False):
             continue
         try:
             canonical, alias_findings = canonicalize_rect_aliases(child)
-            normalized = package_query({'operation': 'normalize', 'config': canonical})
+            request = {'operation': 'normalize', 'config': canonical}
+            fact = partial_authored_canvas_fact(canonical)
+            if fact is not None:
+                request['options'] = {'legacyCanvas': fact}
+            normalized = package_query(request)
             if not any(finding.get('kind') == 'canvas-not-required' for finding in normalized['findings']):
                 canvas(normalized['config'], f"internal timeline {row.get('revision_id')}")
         except (ValueError, CommandError) as exc:

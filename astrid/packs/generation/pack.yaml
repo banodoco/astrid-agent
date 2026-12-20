@@ -708,7 +708,10 @@ actions:
     inputs:
     - name: model
       type: string
-      required: true
+      required: false
+      description: Ignored for Codex execution and retained only for caller compatibility;
+        it warns when given and never appears in receipts. Use codex_model to select
+        the Codex model.
     - name: codex_model
       type: string
       required: false
@@ -778,6 +781,7 @@ actions:
       env_passthrough:
       - ASTRID_CODEX_BIN
       - ASTRID_CODEX_DIAGNOSTICS_RETENTION_SECONDS
+      - CODEX_HOME
     metadata:
       output_result_manifest: true
       api_provider: codex
