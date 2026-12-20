@@ -33,10 +33,15 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from astrid.core.contracts.errors import AstridError
+from astrid.packs.generation.extensions.points.machine_protocol import (
+    TaggedMachine,
+    parse_machine_tag,
+)
 
 from .failure_reason import Reason, attach_reason, installation_reason
 from .failure_receipt import checkpoint_refusal
@@ -488,7 +493,8 @@ class RemotePlacement:
                         installation: RunPodInstallation | None = None,
                         checkpoint: Callable[[Mapping[str, Any]], None] | None = None,
                         reuse_snapshot: Mapping[str, Any] | None = None,
-                        volume: Mapping[str, Any] | None = None) -> RemoteRun:
+                        volume: Mapping[str, Any] | None = None,
+                        now: float | None = None) -> RemoteRun:
         """Bootstrap/install an exact existing claim for ordinary prepared work.
 
         Claim/admission/release stay with their existing journal and Runtime
@@ -510,8 +516,15 @@ class RemotePlacement:
         try:
             from .pod_watchdog import IDENTITY_LOG_PATH, IDENTITY_MARK, write_deadline
             saved = (claim.handle or {}).get("self_stop")
-            write_deadline(claim.ops, saved["deadline"] if saved else time.time() + deadline_seconds,
-                           saved["generation"] if saved else 1)
+            current_time = time.time() if now is None else now
+            deadline = saved["deadline"] if saved else current_time + deadline_seconds
+            write_deadline(claim.ops, deadline, saved["generation"] if saved else 1)
+            # The pod also stops itself (Plan 133 M6), at the same deadline as
+            # its watchdog. This timer needs no host and no API key, so it holds
+            # when the client is gone; a pod that cannot arm it is refused here
+            # and released by the caller.
+            self._exec_ok(state, self_termination_command(deadline - current_time), "pod self-termination arming",
+                         timeout=10)
             # Keep the first-start report before bootstrap/install can fail or
             # later engine-log slices exclude the watchdog's earlier line.
             code, report, _ = self._exec(
@@ -1315,6 +1328,90 @@ def _bounded_https_call_child(send: Any, pod_id: str, token: str, deadline: floa
             pass
     finally:
         send.close()
+
+
+# --- Machine lifetime (Plan 133 M6): the pod stops itself; a reaper sweeps --------#
+
+ACTIVE_POD_STATUSES = frozenset({"RUNNING", "PROVISIONING", "STARTING"})
+
+
+def self_termination_command(seconds: float) -> str:
+    """Arm, on the pod, its own removal once its declared lifetime has passed.
+
+    ``runpodctl remove pod`` needs only the pod's ``RUNPOD_POD_ID``, so the
+    timer holds when the host that claimed the pod is gone and when the pod's
+    API key cannot write. The command fails (exit 97) on a pod without
+    ``runpodctl``, so the caller never believes an unarmed pod is protected.
+    """
+    if isinstance(seconds, bool) or not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("self-termination needs a positive finite lifetime in seconds")
+    return (
+        "command -v runpodctl >/dev/null || exit 97; "
+        "setsid nohup sh -c 'sleep " + str(math.ceil(seconds))
+        + "; exec runpodctl remove pod \"$RUNPOD_POD_ID\"' </dev/null >/dev/null 2>&1 &")
+
+
+def _pod_tags(pod: Mapping[str, Any]) -> list[str]:
+    tags = pod.get("tags", ())
+    if isinstance(tags, Mapping):
+        tags = [*tags.keys(), *tags.values()]
+    elif not isinstance(tags, (list, tuple)):
+        tags = (tags,)
+    return [tag for tag in tags if isinstance(tag, str)]
+
+
+def _pod_started_at(pod: Mapping[str, Any], now: float) -> float:
+    """The pod's start as epoch seconds, from its uptime (SDK shape) or creation time (REST shape)."""
+    runtime = pod.get("runtime") if isinstance(pod.get("runtime"), Mapping) else {}
+    uptime = pod.get("uptimeSeconds", runtime.get("uptimeInSeconds"))
+    if type(uptime) is int and uptime >= 0:
+        return now - uptime
+    created = pod.get("createdAt")
+    if isinstance(created, str):
+        return datetime.fromisoformat(created).timestamp()
+    raise RemotePlacementError(f"RunPod pod {pod.get('id')!r} reports neither uptime nor creation time")
+
+
+class RunPodReaper:
+    """The ``MachineReaper`` over one RunPod account's pods.
+
+    ``list_pods(api_key)`` returns the account's pod records and
+    ``terminate_pod(api_key, pod_id)`` removes one, returning only after the
+    provider confirms it is gone: runpod-lifecycle's public ``api`` functions
+    by default. A pod is Astrid's only when one of its tags is an Astrid
+    machine tag; every other pod on the account is never listed, so never stopped.
+    """
+
+    def __init__(self, api_key: str, *, list_pods: Callable[[str], Sequence[Mapping]] | None = None,
+                 terminate_pod: Callable[[str, str], None] | None = None,
+                 clock: Callable[[], float] = time.time) -> None:
+        if list_pods is None or terminate_pod is None:
+            from runpod_lifecycle import api
+
+            list_pods = list_pods or api.list_pods
+            terminate_pod = terminate_pod or api.terminate_pod
+        self._api_key = api_key
+        self._list_pods = list_pods
+        self._terminate_pod = terminate_pod
+        self._clock = clock
+
+    def list_tagged(self) -> list[TaggedMachine]:
+        now = self._clock()
+        machines = []
+        for pod in self._list_pods(self._api_key):
+            if pod.get("desiredStatus") not in ACTIVE_POD_STATUSES:
+                continue
+            parsed = next((parsed for parsed in map(parse_machine_tag, _pod_tags(pod)) if parsed), None)
+            if parsed is None:
+                continue
+            job_id, max_lifetime_s = parsed
+            machines.append(TaggedMachine(str(pod.get("id") or ""), job_id, max_lifetime_s,
+                                          _pod_started_at(pod, now)))
+        return machines
+
+    def stop(self, machine: TaggedMachine) -> bool:
+        self._terminate_pod(self._api_key, machine.id)
+        return True
 
 
 def connect_claimed_for_preparation(record: Mapping[str, Any]) -> Claim:

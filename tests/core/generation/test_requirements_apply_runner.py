@@ -224,6 +224,18 @@ def test_there_is_one_apply_refusal_class():
     assert resume.ApplyRefused("x", {"status": "refused"}).outcome == {"status": "refused"}
 
 
+def test_plain_apply_refused_has_no_dynamically_attached_payloads():
+    # The payloads are declared on the class and initialised to ``None`` by
+    # ``__init__``; a plain refusal carries no payload values until one is attached.
+    refusal = resume.ApplyRefused("not_applicable")
+    assert refusal.blockers is None and refusal.plan is None and refusal.paths is None
+    refusal.blockers = ["gap:example"]
+    refusal.plan = {"digest": "0" * 64}
+    refusal.paths = {"home_root": "/home", "witness_root": "/witness"}
+    assert refusal.blockers == ["gap:example"] and refusal.plan == {"digest": "0" * 64}
+    assert refusal.paths == {"home_root": "/home", "witness_root": "/witness"}
+
+
 def test_there_is_one_platform_label():
     assert ws3.apply_platform is admission.boundary_status is apply_io.apply_platform
     assert ws3.BETA_REPORT_URL == admission.BETA_ISSUE_URL
