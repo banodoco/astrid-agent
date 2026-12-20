@@ -149,6 +149,8 @@ class MachineProviderHTTP:
     def _new_pod_state(self):
         self.pod_state, self.active_job, self.template = "absent", None, False
         self.watchdog_publications = []
+        # Plan 133 M6: each preparation arms the pod's own removal, at its watchdog's deadline.
+        self.self_termination = []  # the seconds each arming sleeps before runpodctl removes the pod
 
     def kinds(self, *names):
         return [c for c in self.commands if any(name in c for name in names)]
@@ -236,6 +238,23 @@ class MachineProviderHTTP:
                 assert (generation > previous_generation
                         or (generation == previous_generation and deadline == previous_deadline))
             self.watchdog_publications.append((deadline, generation))
+            return 0, ""
+        if command.startswith("command -v runpodctl "):
+            # Self-termination arming: the pod removes itself once its watchdog's deadline passes, without a host.
+            # This image has runpodctl, so the backgrounded timer is armed and the command exits 0 at once.
+            armed = re.fullmatch(
+                r"command -v runpodctl >/dev/null \|\| exit 97; setsid nohup sh -c "
+                r"'sleep (\d+); exec runpodctl remove pod \"\$RUNPOD_POD_ID\"' </dev/null >/dev/null 2>&1 &",
+                command)
+            assert armed, command
+            seconds = int(armed[1])
+            record = json.loads(self.claim_path.read_text())
+            # Armed for the deadline its watchdog was published with just before: the claim rounded up the
+            # lifetime left when it read its clock, which precedes this command by that publication (a spawned
+            # process: seconds at most, even on a loaded machine). The pod never outlives the deadline.
+            remaining = record["self_stop"]["deadline"] - time.time()
+            assert seconds - 6 < remaining <= seconds, (seconds, remaining)
+            self.self_termination.append(seconds)
             return 0, ""
         if command == "true":
             return 0, ""  # the claim's authenticated readiness probe
