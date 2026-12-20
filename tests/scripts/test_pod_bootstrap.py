@@ -134,7 +134,7 @@ def test_vibecomfy_is_in_noneditable_package_step_before_marker():
     assert all(not re.search(r"(?:^|\s)(?:-e|--editable)(?:[=\s]|$)", line) for line in install_lines)
 
 
-TOOLS = ["find", "sort", "xargs", "sha256sum", "cut", "date", "mkdir", "dirname", "grep", "id", "cat", "env", "bash", "chmod", "ln", "cp", "mktemp", "tar", "rm"]
+TOOLS = ["find", "sort", "xargs", "sha256sum", "cut", "date", "mkdir", "dirname", "grep", "id", "cat", "env", "bash", "chmod", "ln", "cp", "mktemp", "tar", "rm", "awk", "mv", "sed", "tr", "head", "tail", "wc", "tee", "touch", "readlink", "uname", "sleep", "true", "false"]
 PROBE_MODULES = ("engine_runner.py", "engine_runner_target.py")
 PROBE_TEXT = {name: f"# {name} from src/astrid-agent\n" for name in PROBE_MODULES}
 
