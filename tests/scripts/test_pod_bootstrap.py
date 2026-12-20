@@ -211,7 +211,7 @@ def _tool_bin(tmp_path: Path, with_uv: bool) -> Path:
             '  "pip install") site="$("$ASTRID_VENV/bin/python" -c \'import sysconfig; print(sysconfig.get_paths()["purelib"])\')"\n'
             '    mkdir -p "$site"; for a; do case "$a" in\n'
             '      */src/astrid-agent|*/src/astrid-runtime) printf \'%s\\n\' "$a" >> "$site/_astrid_src.pth";;\n'
-            '      */src/runpod-lifecycle) printf \'%s\\n\' "$a/src" >> "$site/_astrid_src.pth";;\n'
+            '      */src/runpod-lifecycle) cp -R "$a/src/runpod_lifecycle" "$site/";;\n'
             '    esac; done;;\n'
             "esac\nexit 0\n"
         )
