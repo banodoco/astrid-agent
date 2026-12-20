@@ -16,6 +16,7 @@ from tests.test_generic_host import _IdleReadinessRuntime, _write_manifest
 
 
 @pytest.mark.parametrize("outcome", ["success", "optional_failure", "custody_failure"])
+@pytest.mark.usefixtures("restore_generic_host_stop_handlers")
 def test_cli_ready_does_not_wait_for_validation_but_render_does(
     installed_runtime, tmp_path, monkeypatch, outcome,
 ):

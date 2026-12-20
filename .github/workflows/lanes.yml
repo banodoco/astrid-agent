@@ -42,6 +42,7 @@ jobs:
       ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/astrid-runtime
       ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
       ASTRID_TEST_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
+      ASTRID_RUNPOD_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
       ASTRID_TEST_COMFY_SOURCE: ${{ github.workspace }}/comfyui-checkout
       ASTRID_PINOKIO_CHECKOUT: ${{ github.workspace }}/astrid-pinokio
     strategy:
