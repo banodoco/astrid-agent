@@ -389,6 +389,38 @@ def test_window_cache_key_follows_the_profile_end_to_end(py_pack, workspace, tmp
 
 
 @needs_ffmpeg
+def test_window_cache_key_binds_the_referenced_asset_bytes_end_to_end(py_pack, workspace):
+    """A clip that names a registry asset keys on that asset's bytes: re-encoding
+    the media makes the old copy stale, not a hit."""
+    timeline = _timeline(_clip("a", size=20, backdrop="base"))
+    resolved, records = _resolve(workspace, timeline)
+    assert records[0]["cache_hit"] is False
+    first_file = _window_file(resolved)
+    assert first_file == _cached_mov(workspace, records[0]["cache_key"])
+    first_sha = _sha(first_file)
+
+    # The same identity is current: the copy is reused, not re-rendered.
+    _, again = _resolve(workspace, timeline)
+    assert again[0]["cache_hit"] is True and again[0]["cache_key"] == records[0]["cache_key"]
+
+    # Re-encode the referenced media in place; the pixels the element composes change.
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+         f"color=blue:s={W}x{H}:r={FPS}:d=6", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+         str(workspace / "base.mp4")],
+        check=True, capture_output=True,
+    )
+
+    rekeyed, changed = _resolve(workspace, timeline)
+    assert changed[0]["cache_key"] != records[0]["cache_key"]
+    assert changed[0]["cache_hit"] is False
+    new_file = _window_file(rekeyed)
+    assert new_file != first_file and new_file.is_file()
+    # The stale copy is left untouched beside the fresh one.
+    assert _sha(first_file) == first_sha
+
+
+@needs_ffmpeg
 def test_crashing_render_of_another_element_keeps_the_first_approved_copy(py_pack, workspace):
     """A crashing render of a different element (py-crash) caches nothing and leaves the copy."""
     _, approved = _resolve(workspace, _timeline(_clip("a", size=20)))
