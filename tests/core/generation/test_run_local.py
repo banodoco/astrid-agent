@@ -207,10 +207,52 @@ ALLOWED = {
 PATTERN = re.compile(r"download_model\b|_download_model\b|snapshot_download|hf_hub_download|download_models\b")
 
 
+def download_identifiers(source):
+    """(line, identifier) for each name, attribute, definition, argument or import matching PATTERN.
+
+    String constants never count, so the apply contract's ``"download_model"`` action kind is not a hit.
+    """
+    import ast
+
+    hits = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Name):
+            names = [node.id]
+        elif isinstance(node, ast.Attribute):
+            names = [node.attr]
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler)):
+            names = [node.name]
+        elif isinstance(node, (ast.arg, ast.keyword)):
+            names = [node.arg]
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            names = node.names
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [getattr(node, "module", None)] + [n for a in node.names for n in (a.name, a.asname)]
+        else:
+            continue
+        hits += [(node.lineno, name) for name in names if name and PATTERN.search(name)]
+    return sorted(set(hits))
+
+
+def test_download_guard_ast_scan_flags_real_calls_and_imports_but_not_kind_strings():
+    flagged = ("download_model(x)", "mod.snapshot_download(repo_id='a/b')",
+               "from huggingface_hub import hf_hub_download", "import snapshot_download as s",
+               "def _download_model(row):\n    pass", "from huggingface_hub import snapshot_download as fetch",
+               "import huggingface_hub.snapshot_download", "class download_models:\n    pass")
+    for source in flagged:
+        assert download_identifiers(source), source
+    clean = ('kind = "download_model"', '{"kind": "download_model"}', 'kind == "download_model"',
+             'def apply(kind):\n    """Run a download_model action."""\n    return kind',
+             'expected = "restore_node" if kind == "node" else "download_model"')
+    for source in clean:
+        assert download_identifiers(source) == [], source
+
+
 def test_no_code_path_outside_align_downloads_a_model():
-    hits = sorted(str(p.relative_to(ROOT)) for p in (ROOT / "astrid").rglob("*.py")
-                  if PATTERN.search(p.read_text(encoding="utf-8")) and str(p.relative_to(ROOT)) not in ALLOWED)
-    assert hits == []
+    hits = [f"{rel}:{line} {name}" for p in sorted((ROOT / "astrid").rglob("*.py"))
+            if (rel := str(p.relative_to(ROOT))) not in ALLOWED
+            for line, name in download_identifiers(p.read_text(encoding="utf-8"))]
+    assert hits == [], "model-download identifiers outside align's allowed files:\n" + "\n".join(hits)
 
 
 def test_build_and_after_outputs_run_once_at_the_run_site(tmp_path):

@@ -354,7 +354,10 @@ def _validate_clip_semantics(
             _source_bounds(clip)
         except ValueError as exc:
             reasons.append(str(exc))
-        if _is_static_hold_clip(clip) and track.get("kind") != "visual":
+        # A held clip on an audio track plays its source from 0 for ``hold``
+        # seconds, as Remotion plays it (Plan 136 SWN-10: V4's score and
+        # linked tones are written so).
+        if _is_static_hold_clip(clip) and track.get("kind") not in ("visual", "audio"):
             reasons.append(f"Clip {clip_id!r} uses static hold outside a visual track")
         try:
             effective_gain(track, clip)
@@ -542,7 +545,6 @@ def structural_reasons(
     visual_clips_by_track: dict[str, list[Mapping[str, Any]]] = {
         track_id: [] for track_id in visual_track_ids
     }
-    audio_ranges: list[_ClipRange] = []
     element_ranges: list[tuple[int, int, Mapping[str, Any]]] = []
     for clip in clips:
         track = tracks.get(str(clip.get("track")), {})
@@ -556,11 +558,6 @@ def structural_reasons(
             continue
         if track.get("kind") == "visual":
             visual_clips_by_track.setdefault(str(clip.get("track")), []).append(clip)
-        elif track.get("kind") == "audio":
-            try:
-                audio_ranges.append(_clip_range(clip, fps))
-            except ValueError:
-                continue
 
     base_ranges: list[_ClipRange] = []
     for track_id, track_clips in visual_clips_by_track.items():
@@ -620,19 +617,9 @@ def structural_reasons(
         # Element windows become media clips, so they extend the picture, and a
         # timeline made of elements alone gets its picture from them.
         cursor = max([bounds.end for bounds in base_ranges] + [end for _, end, _ in element_ranges])
-        audio_ranges.sort(key=lambda item: item.start)
-        audio_cursor = 0
-        for bounds in audio_ranges:
-            clip_id = bounds.clip.get("id")
-            if bounds.start < audio_cursor:
-                reasons.append(
-                    f"Overlapping audio at clip {clip_id!r}: starts at frame {bounds.start}, previous audio ends at frame {audio_cursor}"
-                )
-            if bounds.end > cursor:
-                reasons.append(
-                    f"Audio clip {clip_id!r} ends outside the visual frame bounds"
-                )
-            audio_cursor = max(audio_cursor, bounds.end)
+        # Audio clips may overlap and may end after the picture (Plan 136
+        # SWN-10): the command mixes them at their timeline positions and
+        # pads the picture with black to the end of the last clip.
         media_coverage_end = cursor
         for clip in clips:
             if clip.get("clipType") != "text":
@@ -1489,15 +1476,25 @@ def support(
         if fade_in > 0 or fade_out > 0:
             fade_envelope = True
             break
+    # A copied picture cannot be padded with black to the end of the sound.
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.command import picture_and_render_end_frames
+
+    try:
+        picture_end, render_end = picture_and_render_end_frames(timeline_data)
+        padded = render_end > picture_end
+    except (ValueError, TypeError, KeyError):
+        padded = True
     whole_media = (
         not reactive
         and not elements
         and not has_text_overlay
+        and not padded
         and _whole_media_optimization(timeline_data, assets, probes)
     )
     cut_list = (
         _whole_media_cut_list(timeline_data, assets, probes)
         if not reactive and not elements and not has_text_overlay and not static_overlay_clips
+        and not padded
         else None
     )
     concat_copy = cut_list is not None and len(cut_list) > 1

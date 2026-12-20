@@ -6,6 +6,9 @@
 # selectors and deselect; nonempty selectors override the selected commit's trailer.
 # Inputs reach the script only through env, never through a shell string.
 # runtime_ref accepts an exact official Runtime commit; empty retains the lock.
+# os picks the hosted runner (default ubuntu-latest; push runs have no inputs and use it).
+# Steps that only work on Linux carry `if: runner.os == 'Linux'`; macOS and Windows add
+# the setup the darwin-native and windows-native-and-installer jobs in ci.yml use.
 # Each selector runs separately; a missing match or zero executed cases fails.
 name: Focused proof
 on:
@@ -29,18 +32,36 @@ on:
         description: "Optional full lowercase 40-hex commit from banodoco/astrid-runtime; empty uses runtime.lock.json"
         required: false
         type: string
+      os:
+        description: "Hosted runner to run the selectors on"
+        required: false
+        type: choice
+        default: ubuntu-latest
+        options:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
 permissions:
   contents: read
 jobs:
   proof:
     if: github.repository == 'banodoco/astrid-agent'
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.os || 'ubuntu-latest' }}
     timeout-minutes: 180
+    # The run scripts are bash; on Windows the default would be PowerShell.
+    defaults:
+      run:
+        shell: bash
     env:
-      ASTRID_CI_JOB: unit-shard-ubuntu-latest
+      # unit-shard-ubuntu-latest on Linux; another OS provides no lane (tests/lanes.py), so its missing tools skip, declared.
+      ASTRID_CI_JOB: unit-shard-${{ inputs.os || 'ubuntu-latest' }}
       ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/astrid-runtime
       ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
       ASTRID_TEST_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
+      # The same checkout by the name tests/_checkouts.py resolves Git checkouts with;
+      # the dev extra's pip-installed runpod_lifecycle package is not a Git checkout.
+      ASTRID_RUNPOD_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
+      ASTRID_RUNPOD_CHECKOUT: ${{ github.workspace }}/runpod-checkout
       ASTRID_TEST_COMFY_SOURCE: ${{ github.workspace }}/comfyui-checkout
       PYTEST_ADDOPTS: -rA
       PYTHONUNBUFFERED: 1
@@ -77,6 +98,25 @@ jobs:
           git cat-file -e "${release0_agent}:astrid/installer/core.py"
           git archive --format=tar "$release0_agent" astrid >/dev/null
           echo "- Release-0 Agent archive: $release0_agent (tree and archive available)" >> "$GITHUB_STEP_SUMMARY"
+
+      # The steps below call python3, which Windows hosted Python does not provide; macOS has a system python3.
+      - name: Set up Python before the pin readers (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Provide python3 beside the hosted Python (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, shutil, sys
+          target = os.path.join(os.path.dirname(sys.executable), "python3.exe")
+          if not os.path.exists(target):
+              shutil.copy2(sys.executable, target)
+          PY
+          python3 -c "import sys; print(sys.executable, sys.version)"
 
       - name: Select the exact Runtime commit
         id: runtime-pin
@@ -207,6 +247,46 @@ jobs:
           test "$checked_out" = "$LIFECYCLE_REVISION"
           echo "- RunPod lifecycle: $checked_out" >> "$GITHUB_STEP_SUMMARY"
 
+      # tests/core/generation/test_engine_release.py builds its RunPod SDK wheel from this exact revision (its
+      # BASES['runpod']); the pip-installed runpod package is not a Git checkout, so the resolver needs this one.
+      - name: Check out the pinned RunPod SDK (test fixtures)
+        uses: actions/checkout@v4
+        with:
+          repository: runpod/runpod-python
+          ref: 0786b3d51855a66176fea1e7443b92e7ef2d01b5
+          path: runpod-checkout
+          persist-credentials: false
+
+      # tests/core/generation/test_engine_release.py records the patch each product wheel carries as `git diff --binary`
+      # from the commit its BASES names. The checkouts above are depth 1, and the Agent base is not an ancestor of the
+      # branch, so no checkout here can be relied on to hold its base; fetch each one alone rather than the whole history.
+      - name: Fetch the base commits the release tests diff against
+        shell: bash
+        run: |
+          set -euo pipefail
+          while read -r name sha; do
+            case "$name" in
+              astrid) checkout="$GITHUB_WORKSPACE" ;;
+              astrid-runtime) checkout="$ASTRID_RUNTIME_CHECKOUT" ;;
+              runpod-lifecycle) checkout="$ASTRID_RUNPOD_LIFECYCLE_CHECKOUT" ;;
+              runpod) checkout="$ASTRID_RUNPOD_CHECKOUT" ;;
+              *) echo "unknown release-test base: $name" >&2; exit 1 ;;
+            esac
+            git -C "$checkout" fetch --no-tags --depth=1 origin "$sha"
+            test "$(git -C "$checkout" rev-parse "${sha}^{commit}")" = "$sha"
+            echo "- Release-test base $name: $sha" >> "$GITHUB_STEP_SUMMARY"
+          done < <(python3 - <<'PY'
+          import ast
+          from pathlib import Path
+
+          module = ast.parse(Path("tests/core/generation/test_engine_release.py").read_text())
+          bases = next(node.value for node in module.body if isinstance(node, ast.Assign)
+                       and any(getattr(target, "id", None) == "BASES" for target in node.targets))
+          for name, sha in ast.literal_eval(bases).items():
+              print(name, sha)
+          PY
+          )
+
       # The pinned-source fixture (tests/integrations/_pinned_source.py) needs a real ComfyUI checkout at the engine pin,
       # because the integrity check verifies the genuine commit; it reads ASTRID_TEST_COMFY_SOURCE, so no test needs network.
       - name: Read the pinned ComfyUI revision
@@ -264,6 +344,10 @@ jobs:
           sudo apt-get install -y ffmpeg fonts-dejavu-core ripgrep
           rg --version
         shell: bash
+
+      - name: Install ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
 
       - name: Install package with dev extras
         run: python -m pip install -e '.[dev]'

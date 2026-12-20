@@ -39,6 +39,7 @@ from astrid.packs.vibecomfy.asset_manifest import (  # noqa: E402
     AssetManifestError,
     ResolvedAssetManifest,
     read_archive,
+    require_asset_placement,
     resolve_inputs,
 )
 from astrid.packs.vibecomfy.shared.bundle_inputs import (  # noqa: E402
@@ -165,24 +166,27 @@ def _stage_managed_asset_manifest(
     *,
     readiness_profile: dict[str, Any] | None,
     output_root: Path,
+    placement: str = "managed",
 ) -> ResolvedAssetManifest:
     """Verify and stage one canonical managed-asset/input manifest."""
 
-    input_directory = _source_video_input_directory(readiness_profile, output_root)
     try:
         resolved = read_archive(archive_path)
     except AssetManifestError as exc:
         raise AstridValueError(str(exc)) from exc
+    require_asset_placement(placement, resolved.manifest["assets"])
+    input_directory = _source_video_input_directory(readiness_profile, output_root)
     for record in resolved.manifest["assets"]:
         member = str(record["member"])
         data = resolved.members[member]
         destination = input_directory / Path(member).name
-        if destination.exists() and (
-            destination.is_symlink() or destination.read_bytes() != data
-        ):
+        try:
+            with destination.open("xb") as stream:
+                stream.write(data)
+        except FileExistsError:
+            pass
+        if destination.is_symlink() or not destination.is_file() or destination.read_bytes() != data:
             raise AstridValueError(f"managed asset destination collision: {destination.name}")
-        if not destination.exists():
-            destination.write_bytes(data)
     # Local placements upload from engine-input later; record the digests
     # verified above so video/audio uploads can be checked against them.
     ledger = input_directory / ".managed-asset-digests.json"
@@ -312,9 +316,11 @@ def _materialize_managed_generation_result(
 ) -> dict[str, Any]:
     """Rebase one producer envelope into the host-owned output spool.
 
-    ``after_outputs`` (a vibecomfy.workflows hook, see ``_after_outputs``) sees the copied output
+    ``after_outputs`` (a vibecomfy.workflows hook, see ``_after_outputs``) sees the staged output
     files before their digests are recorded here, and may replace them (h3's composed candidate).
     """
+    from contextlib import ExitStack
+
     output_root = output_root.expanduser().resolve()
     envelope_path = Path(production_result.managed_generation_result_path).expanduser()
     if not envelope_path.is_file():
@@ -354,27 +360,48 @@ def _materialize_managed_generation_result(
     rebased_outputs: list[dict[str, Any]] = []
     taken = {"managed-generation-result.json"}
 
+    def check_destination(destination: Path, source: Path) -> None:
+        if destination.is_symlink() or (
+            destination.exists() and destination.resolve() != source.resolve()
+        ):
+            raise AstridValueError(f"managed output destination collides: {destination.name}")
+
     def reserve_destination(name: str, fallback: str, source: Path) -> Path:
         destination = outputs_root / _friendly_output_name(name, fallback, taken)
-        if destination.exists() and destination.resolve() != source.resolve():
-            raise AstridValueError(f"managed output destination collides: {destination.name}")
+        check_destination(destination, source)
         return destination
 
+    # Plan the entire transfer while the producer envelope is still intact.
+    destinations: dict[Path, Path] = {}
     for output in result.outputs:
-        source = (producer_root / output.path).resolve(strict=True)
+        declared_source = producer_root / output.path
+        source = declared_source.resolve(strict=True)
         try:
             source.relative_to(producer_root)
         except ValueError as exc:
             raise AstridValueError(f"managed output escapes producer custody: {output.path}") from exc
-        if not source.is_file() or source.is_symlink():
+        if not source.is_file() or declared_source.is_symlink():
             raise AstridValueError(f"managed output is not a regular file: {output.path}")
+        if source in destinations:
+            raise AstridValueError(f"managed output source is repeated: {output.path}")
         destination = reserve_destination(source.name, output.output_port, source)
-        if destination.resolve() != source:
-            shutil.copy2(source, destination)
+        destinations[source] = destination
         rebased = output.to_dict()
         rebased["path"] = destination.relative_to(managed_root).as_posix()
         rebased["output_port"] = "vibecomfy_run"
         rebased_outputs.append(rebased)
+
+    # Move the verified files without copying bytes. Undo completed moves in
+    # reverse order if any later transfer fails, before hooks see the outputs.
+    with ExitStack() as rollback:
+        for source, destination in destinations.items():
+            # A prior move can expose a name alias on case-insensitive spools.
+            check_destination(destination, source)
+            if destination.resolve() != source:
+                source.replace(destination)
+                rollback.callback(destination.replace, source)
+        rollback.pop_all()
+
     output_commitments = {}
     workflow_hook_evidence = None
     evidence_contract = getattr(after_outputs, "producer_evidence", None) if after_outputs is not None else None
@@ -984,6 +1011,7 @@ def _run_and_settle(
             managed_assets,
             readiness_profile=readiness_profile,
             output_root=output_root,
+            placement="local_server" if comfy_url and prepared is None else "managed",
         )
         try:
             workflow_input_bindings = resolve_inputs(
