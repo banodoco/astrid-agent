@@ -16,6 +16,98 @@ class _RunState(TypedDict):
     failure: NotRequired[BaseException]
 
 
+#: The built-in H3 pack's root, resolved from this file's own pack. A pack that
+#: publishes a managed source owns generator-specific host steps; the built-in
+#: pack keeps its established ones.
+_H3_PACK_ROOT = Path(__file__).resolve().parents[1] / "h3_av"
+
+
+def _admitted_transport(described: Mapping[str, Any], registry: Any = None) -> Any:
+    """The host-side transport of the admitted contribution, or ``None``.
+
+    Resolution matches the admitted contribution (owner, point contribution,
+    entry, pack root and current bundle), never the entry name: masking an
+    unrelated pack or selecting a second generator never imports the built-in
+    H3 pack. An admitted pack that ships a ``transport`` factory beside its
+    hooks owns its host steps through that contract; the built-in H3 pack keeps
+    its established steps.
+    """
+    from astrid.core.generation import entries as entries_module
+
+    contribution = entries_module._entry_contribution(described, registry)
+    if contribution is None:
+        return None
+    factory = _hook_module_attribute(contribution, "transport", registry)
+    if factory is not None:
+        return factory()
+    if contribution.path.parents[2].resolve() == _H3_PACK_ROOT:
+        return _BuiltinH3Transport()
+    return None
+
+
+def _hook_module_attribute(contribution: Any, name: str, registry: Any = None) -> Any:
+    """An optional attribute of the contribution's hook module, or ``None``."""
+    import sys
+
+    from astrid.core.generation import workflows
+
+    for hook_name in workflows.HOOKS:
+        if not contribution.fields.get(hook_name):
+            continue
+        function = workflows.hook(registry, contribution, hook_name)
+        module = sys.modules.get(getattr(function, "__module__", ""))
+        if module is not None and hasattr(module, name):
+            return getattr(module, name)
+    return None
+
+
+class _BuiltinH3Transport:
+    """The built-in H3 pack's host steps; its modules load only when it is admitted."""
+
+    @staticmethod
+    def validate_prepared_source(inputs: dict[str, Any], files: dict[str, str]) -> None:
+        _validate_h3_prepared_handoff(inputs, files)
+
+
+def _normalized_build_workflow(built: Mapping[str, Any], job_dir: Path) -> Path:
+    """One workflow path for a minimal or supplied build result.
+
+    A minimal build returns only the graph; its bundle is emitted beside the
+    job. A supplied bundle is accepted only after it agrees with the returned
+    graph, so a changed or mismatched bundle is refused before execution reads
+    it. Called before any consumer reads the build's files.
+    """
+    from astrid.packs.vibecomfy.production_engine import (
+        _canonical_bundle_value,
+        load_workflow_path,
+    )
+
+    bundle = built.get("bundle")
+    if bundle is None:
+        graph = built.get("workflow")
+        if graph is None:
+            raise JobFileError("entry build returned neither a bundle nor a workflow")
+        emitted = job_dir / "emitted-bundle"
+        emitted.mkdir(parents=True, exist_ok=True)
+        from vibecomfy.workflow_bundle import emit_bundle
+
+        emit_bundle(graph, emitted / "workflow.py", {"operation": "authored"})
+        return emitted / "workflow.py"
+    path = Path(bundle)
+    workflow = path / "workflow.py" if path.is_dir() else path
+    if not workflow.is_file():
+        raise JobFileError("entry build returned an unreadable bundle")
+    graph = built.get("workflow")
+    if graph is not None:
+        try:
+            supplied = _canonical_bundle_value(load_workflow_path(workflow, job_dir / "bundle-load")).workflow
+        except Exception as exc:  # noqa: BLE001 - an unreadable bundle is a clean refusal
+            raise JobFileError(f"entry build returned an unreadable bundle: {exc}") from exc
+        if _canonical_bundle_value(graph).workflow != supplied:
+            raise JobInputError("entry build bundle differs from the returned graph")
+    return workflow
+
+
 def run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_identity: str,
                      align: str, expected_execution_identity: str | None = None,
                      **kwargs: Any) -> dict[str, Any]:
