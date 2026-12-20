@@ -49,18 +49,116 @@ class WorkflowInvocationClient(Protocol):
     def invoke_result(self, capability_id: str, *, kind: str, **kwargs: Any) -> InvocationResult: ...
 
 
+_MISSING_INPUTS_PREFIX = 'missing required entry inputs: '
+_PAID_EXECUTION_MARKER = 'requires approved paid execution'
+#: The operator's own approval procedure; Astrid never approves a paid call for them.
+_PAID_APPROVAL_DOC = 'astrid/packs/cloud_tools/docs/SKILL.md'
+#: The modal machine's refusal name and message for a pin with no complete price card.
+_PRICE_CARD_EXCEPTION = 'UnknownPriceError'
+_PRICE_CARD_MESSAGE = 'no complete price card'
+#: Boolean invocation flags whose repetition never changes meaning: a replayed
+#: invocation keeps the caller's own occurrence and appends no second one.
+_IDEMPOTENT_INVOCATION_FLAGS = ('--dry-run', '--json')
+
+
+def _normalize_replay_paths(command: list[str]) -> list[str]:
+    """Resolve an authored workflow path so a replay names one canonical file."""
+    normalized = list(command)
+    if normalized[:1] == ['workflow'] and len(normalized) > 1 and not normalized[1].startswith('-'):
+        normalized[1] = str(Path(normalized[1]).resolve())
+    return normalized
+
+
+def _dedupe_replay_flags(argv: list[str]) -> list[str]:
+    """Keep the first occurrence of each idempotent boolean flag the caller already wrote."""
+    kept: list[str] = []
+    for token in argv:
+        if token in _IDEMPOTENT_INVOCATION_FLAGS and token in kept:
+            continue
+        kept.append(token)
+    return kept
+
+
+def _invocation_command(*extra: str) -> list[str] | None:
+    """The caller's own command line, when this process ran one; never invented.
+
+    The workflow path is resolved and each idempotent boolean flag is kept once,
+    so a replayed invocation names one canonical file and carries
+    ``--dry-run``/``--json`` exactly as often as the caller meant it to.
+    """
+    from astrid.core.generation.consent import current_consent_command
+
+    command = current_consent_command()
+    if not command:
+        return None
+    argv = _dedupe_replay_flags(_normalize_replay_paths(list(command)))
+    for flag in extra:
+        if flag in _IDEMPOTENT_INVOCATION_FLAGS and flag in argv:
+            continue
+        argv.append(flag)
+    return ['astrid', 'generate', *argv]
+
+
+def _missing_input_remediation(message: str) -> list[dict[str, Any]]:
+    """A bare ``missing required entry inputs`` names the flag that fills each gap."""
+    if not message.startswith(_MISSING_INPUTS_PREFIX):
+        return []
+    names = [name.strip() for name in message[len(_MISSING_INPUTS_PREFIX):].split(',') if name.strip()]
+    if not names:
+        return []
+    flags = [item for name in names for item in ('--input', f'{name}=<{name}>')]
+    command = _invocation_command(*flags)
+    return [{'scope': 'read_only',
+             'details': {'who': 'agent',
+                         'action': ('Name every required input on the invocation, for example: '
+                                    + ' '.join(f'--input {name}=<{name}>' for name in names)),
+                         'inputs': names,
+                         **({'then_argv': command} if command else {})}}]
+
+
+def _paid_execution_remediation(message: str) -> list[dict[str, Any]]:
+    """A paid run without an approval obtains a quote, then the operator approves it."""
+    if _PAID_EXECUTION_MARKER not in message:
+        return []
+    quote = _invocation_command('--dry-run', '--json')
+    return [{'scope': 'read_only',
+             'details': {'who': 'human',
+                         'action': ('Quote this exact call with --dry-run --json, then have the operator '
+                                    f'approve it as {_PAID_APPROVAL_DOC} describes; Astrid never '
+                                    'auto-approves a paid call.'),
+                         'next_step': ' '.join(quote) if quote else 'astrid generate <same invocation> --dry-run --json',
+                         'operator_doc': _PAID_APPROVAL_DOC,
+                         **({'then_argv': quote} if quote else {})}}]
+
+
+def _price_card_remediation(exc: BaseException) -> list[dict[str, Any]]:
+    """An unpriced deployment pin is the operator's to record, never the agent's to guess."""
+    if type(exc).__name__ != _PRICE_CARD_EXCEPTION and _PRICE_CARD_MESSAGE not in str(exc):
+        return []
+    return [{'scope': 'read_only',
+             'details': {'who': 'human',
+                         'action': ('Operator must pin the approved deployment image_id and price card in '
+                                    'astrid/packs/cloud_tools/extensions/generation.machine/machine.py '
+                                    f'(see {_PAID_APPROVAL_DOC}) before quoting or running paid Modal calls.'),
+                         'operator_doc': _PAID_APPROVAL_DOC,
+                         'then_argv': ['astrid', 'cloud_tools', 'status', '--json']}}]
+
+
 class GenerationInputError(CapabilityValidationError):
     """Keep the SDK validation taxonomy while carrying the shared envelope."""
 
-    def __init__(self, message: str, *, entry=None):
+    def __init__(self, message: str, *, entry=None, fixes=()):
         from astrid.core.generation.entries import public_description
         from astrid.core.generation.preflight import generation_error
         if entry is not None and 'inputs' in entry:
             entry = public_description(entry)
+        remediations = [*fixes, *_missing_input_remediation(message),
+                        *_paid_execution_remediation(message)]
         error = generation_error(ValueError(message), entry=entry, code='input_rejected',
-                                 details={'constraint': message})
+                                 details={'constraint': message}, fixes=remediations)
         self.readiness = error.readiness
         self.code = 'input_rejected'
+        self.fix = remediations[0]['details']['action'] if remediations else None
         super().__init__(message, details={'readiness': self.readiness})
 
     def to_envelope(self):
@@ -152,7 +250,9 @@ class _PendingMachineInputs:
     def __init__(self, job_dirs):
         from tempfile import mkdtemp
 
-        self.root = Path(mkdtemp(prefix="astrid-machine-approval-"))
+        from astrid.core.generation.job_inputs import trusted_temp_path
+
+        self.root = trusted_temp_path(Path(mkdtemp(prefix="astrid-machine-approval-")))
         self._paths = {}
         job_dirs.append(self.root)
 
@@ -161,8 +261,9 @@ class _PendingMachineInputs:
         from tempfile import mkdtemp
 
         from astrid.core.foundation.hash import sha256_file
+        from astrid.core.generation.job_inputs import trusted_temp_path
 
-        snapshot = Path(mkdtemp(dir=self.root)) / source.name
+        snapshot = trusted_temp_path(Path(mkdtemp(dir=self.root)) / source.name)
         copyfile(source, snapshot)
         digest = sha256_file(snapshot)
         self._paths[digest, source.name] = snapshot
@@ -426,6 +527,7 @@ def _admit_workflow_inputs(
         inspect_entry_inputs,
         read_file_map_document,
     )
+    from astrid.core.generation.job_inputs import trusted_temp_path
     from astrid.sdk.media_handles import resolve_media_handle
 
     if isinstance(entry, str):
@@ -446,7 +548,7 @@ def _admit_workflow_inputs(
                 # format and inspect the same copy that the build will open.
                 if key not in state.documents:
                     original = Path(values[name]).expanduser().resolve(strict=True)
-                    directory = Path(mkdtemp(prefix="astrid-generation-request-"))
+                    directory = trusted_temp_path(Path(mkdtemp(prefix="astrid-generation-request-")))
                     job_dirs.append(directory)
                     state.documents[key] = str(copyfile(original, directory / original.name))
                 values[name] = state.documents[key]
@@ -481,7 +583,7 @@ def _admit_workflow_inputs(
     if "media_handles" in context:
         raise CapabilityValidationError("media_handles is reserved for resolved media lineage")
     port = requirements.file_map_port
-    root = Path(mkdtemp(prefix="astrid-media-handles-"))
+    root = trusted_temp_path(Path(mkdtemp(prefix="astrid-media-handles-")))
     job_dirs.append(root)
     mapping = dict(values.get(port) or {})
     lineage = []
@@ -563,6 +665,11 @@ def _admit_generation_placement(selector, *, dry_run, client=None, project_root=
 
 
 def _machine_policy(admitted, *, engine, consent, preview=False):
+    from astrid.packs.generation.extensions.points.machine_protocol import (
+        DEFAULT_MAX_LIFETIME_S,
+        MAX_LIFETIME_S,
+    )
+
     placement = admitted.placement
     user_consent = [scope for scope in consent if scope == "user_env"]
     idle = placement.policy.requested_idle_timeout_s
@@ -580,6 +687,12 @@ def _machine_policy(admitted, *, engine, consent, preview=False):
         policy["gpu_types"] = list(placement.policy.gpu_types)
     if idle is not None:
         policy["idle_timeout_s"] = idle
+    if admitted.identity.get("lifecycle") == "per_call":
+        # One authoritative bound on the call, inside the policy: the worker
+        # digest and the request the host approves both cover it.
+        policy[MAX_LIFETIME_S] = (placement.policy.requested_max_lifetime_s
+                                 if placement.policy.requested_max_lifetime_s is not None
+                                 else DEFAULT_MAX_LIFETIME_S)
     # A preview (dry-run readiness or a paid quote) runs the same admitted
     # local policy check as submission: check_policy only invokes the
     # machine's validate_policy on a copy, with no binding or transport, so
@@ -589,8 +702,23 @@ def _machine_policy(admitted, *, engine, consent, preview=False):
     try:
         admitted.check_policy(policy)
     except Exception as exc:  # noqa: BLE001 - a provider refusal must stop before invocation
-        raise GenerationInputError(f"{placement.kind} refused the generation policy: {exc}") from exc
+        message = f"{placement.kind} refused the generation policy: {exc}"
+        raise GenerationInputError(message, fixes=_price_card_remediation(exc)) from exc
     return policy
+
+
+def _seed_pin_fix(seed: int, command: list[str] | tuple[str, ...]) -> dict[str, Any]:
+    """The read-only replay of a quote whose seed was rolled rather than supplied.
+
+    The quote already bound every caller-supplied input, so one more ``--input``
+    pin is all a replay needs to reach the same ``request_sha256``.
+    """
+    return {"scope": "read_only",
+            "details": {"action": (f"The quote resolved seed {seed} because none was supplied; "
+                                   f"replay with --input seed={seed} to reproduce this exact "
+                                   "request_sha256."),
+                        "who": "agent", "seed": seed,
+                        "then_argv": [*command, "--dry-run", "--input", f"seed={seed}"]}}
 
 
 def _require_claimed_machine(kind, machine=None):
@@ -1974,6 +2102,7 @@ class GenerationFacade:
         from astrid.core.contracts.errors import AstridError
         from astrid.core.generation import placement as placements
         from astrid.core.generation.backends.vibecomfy import VibeComfyBackend
+        from astrid.core.generation.job_inputs import trusted_temp_path
         from astrid.core.generation.preflight import (
             GenerationReadinessError,
             compare_versions,
@@ -2233,7 +2362,8 @@ class GenerationFacade:
                         template = (None if source == "workflow" else _local_template(candidate, mode))
                         if source == "workflow" and candidate.get('hooks_declared'):
                             import tempfile
-                            _job_dirs.append(Path(tempfile.mkdtemp(prefix='astrid-job-')))
+
+                            _job_dirs.append(trusted_temp_path(Path(tempfile.mkdtemp(prefix='astrid-job-'))))
                             candidate = workflow_entries.attach_hooks(candidate, candidate_inputs, _job_dirs[-1])
                         if _preview is not None:
                             remote_engine = _preview["target"]["engine"]
@@ -2291,8 +2421,10 @@ class GenerationFacade:
                                     f"entry {identifier!r} runs a post-generation step on this machine; "
                                     "it cannot run with --no-wait (the build state lives only for this call)")
                             import tempfile
-                            job_dir = candidate.get('job_dir') or Path(tempfile.mkdtemp(prefix='astrid-job-'))
-                            if not candidate.get('job_dir'):
+
+                            job_dir = candidate.get('job_dir')
+                            if not job_dir:
+                                job_dir = trusted_temp_path(Path(tempfile.mkdtemp(prefix='astrid-job-')))
                                 _job_dirs.append(Path(job_dir))
                             # Discovery checks only required ports. The selected hook must
                             # honor the same declared-controls contract as an explicit entry.
@@ -2437,6 +2569,10 @@ class GenerationFacade:
                       else placement.endpoint if placement.kind == 'attached' else placement.kind]
             for name, value in inputs.items():
                 retry.extend(['--input', name + '=' + (value if isinstance(value, str) else json.dumps(value))])
+        if dry_run and '--dry-run' not in retry:
+            # The caller asked for a preview: the replayed invocation must stay
+            # one, so following this retry can never submit a live paid call.
+            retry.append('--dry-run')
         if is_remote_target and node_manifest['extra']['nodes']:
             from vibecomfy.node_approvals import PLACEMENT_CLASSES
             if placement.kind not in PLACEMENT_CLASSES:
@@ -2616,11 +2752,17 @@ class GenerationFacade:
                 from .invocation import _paid_machine_key, _paid_machine_request
 
                 if quote:
+                    # The quote is the one dry run that ends in a real request
+                    # digest: expose the exact inputs it covered, and when the
+                    # request rolled a default, the pin that reproduces them.
                     readiness["target"].update(
                         provider_binding=admitted.provider_binding,
                         request_sha256=_paid_machine_request(
                             placement_policy, {**files, "workflow_inputs": bindings}, metadata,
-                            controls.get("idempotency_context")))
+                            controls.get("idempotency_context")),
+                        bound_inputs=dict(sent_inputs))
+                    if type(sent_seed) is int and 'seed' not in inputs:
+                        readiness["fixes"] = [_seed_pin_fix(sent_seed, retry), *readiness["fixes"]]
                     return readiness
 
                 controls["idempotency_key"] = _paid_machine_key(

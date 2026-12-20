@@ -155,9 +155,12 @@ def _ready_entry_rows(entry_id: str | None = None, *, registry: Any = None,
         # Output declarations are stronger than a directory or broad capability.
         for out in item.get('public_outputs', []):
             value = str(out.get('output_type', '')).lower()
-            if 'video' in value or 'vhs_' in value: kinds.add('video')
-            elif 'audio' in value: kinds.add('audio')
-            elif 'image' in value: kinds.add('image')
+            if 'video' in value or 'vhs_' in value:
+                kinds.add('video')
+            elif 'audio' in value:
+                kinds.add('audio')
+            elif 'image' in value:
+                kinds.add('image')
         kind = next(iter(kinds)) if len(kinds) == 1 else None
         ambiguity = None if kind and modes else 'kind or mode requires review'
         registry_ids = {catalog_by_template[(item['id'], mode)] for mode in modes
@@ -1318,6 +1321,25 @@ def _shipped_node_provider_available(*, pending_target: Mapping[str, Any] | None
                             comfy / 'custom_nodes' / 'vibecomfy'))
 
 
+def _json_workflow_source(entry: Mapping[str, Any]) -> str | None:
+    """The entry's own ``.json`` workflow source, when it declares one.
+
+    Only a person's source file is useful here: the recheck command has to name
+    a path they can run it against.
+    """
+    for key in ('consent_source_path', 'bundle'):
+        value = entry.get(key)
+        if isinstance(value, str) and value.lower().endswith('.json'):
+            return value
+    return None
+
+
+def _deferred_machine_kind(target: Mapping[str, Any] | None) -> str | None:
+    """The machine kind a deferred target names; None for a local or attached target."""
+    placement = (target or {}).get('placement')
+    return placement if placement not in (None, 'local', 'attached') else None
+
+
 def _deferred_missing_node_classes(workflow: Any, *, pending_target: Mapping[str, Any] | None = None,
                                    align: str = 'check', engine_missing: bool = False) -> list[str]:
     """Active classes that lack an installable provider on a deferred target.
@@ -1447,9 +1469,35 @@ def target_schema(entry: dict[str, Any], workflow: Any, client: Any, *, engine: 
         if client is None:
             target = pending_target or {'engine': engine or 'comfyui', 'placement': 'local',
                                         'state': 'pending_host_readiness'}
-            fixes = [{'argv': ['vibecomfy', 'nodes', 'lookup', '--', name], 'scope': 'read_only',
-                      'details': {'action': 'Identify the providing pack before declaring its pinned source.'}}
-                     for name in missing_classes]
+            fixes = []
+            source = _json_workflow_source(entry)
+            machine = _deferred_machine_kind(target)
+            if missing_classes and source is not None and machine is not None:
+                # Read-only, and the only place that names this placement's whole
+                # requirement set; it installs nothing and approves nothing.
+                fixes.append({'argv': ['astrid', 'generate', 'requirements', source,
+                                       '--placement', machine, '--json'],
+                              'scope': 'read_only',
+                              'details': {'action': ('Preview this workflow\'s requirements for the '
+                                                     'selected machine before declaring a pinned source.')}})
+            fixes += [{'argv': ['vibecomfy', 'nodes', 'lookup', '--', name], 'scope': 'read_only',
+                       'details': {'action': 'Identify the providing pack before declaring its pinned source.'}}
+                      for name in missing_classes]
+            if missing_classes and source is not None and machine is not None:
+                # A class the offline index cannot resolve is declared by
+                # pinning its repository at an exact commit; `nodes lookup`
+                # names the pack, never the commit a target install pins.
+                declared = ','.join(missing_classes)
+                fixes.append({'scope': 'read_only',
+                              'details': {'who': 'agent',
+                                          'classes': missing_classes,
+                                          'action': (f'Declare the unregistered class(es) with a pinned import: '
+                                                     f'astrid generate import {source} --add '
+                                                     f'<repo>@<40-hex-commit>:{declared} — then recheck with '
+                                                     f'astrid generate requirements {source} '
+                                                     f'--placement {machine} --json.'),
+                                          'then_argv': ['astrid', 'generate', 'import', source, '--add',
+                                                        f'<repo>@<40-hex-commit>:{declared}']}})
         else:
             from .asset_gaps import align_argv
             target = getattr(client, 'generation_target', None)
