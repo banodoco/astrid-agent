@@ -315,8 +315,9 @@ class Machine:
                 # The host bounds every paid call by one declared lifetime, and
                 # that declaration is part of what it approved. Refuse a
                 # malformed one here rather than at the transport boundary. An
-                # omitted bound is the paid-call default, ``DEFAULT_MAX_LIFETIME_S``;
-                # a provider that implements the lifetime refuses a job that declares none.
+                # omitted bound is not filled in here: the SDK writes the
+                # default into every per-call policy, and a provider that
+                # implements the lifetime refuses at submit a job that declares none.
                 if policy.get(MAX_LIFETIME_S) is not None:
                     declared_lifetime(policy)
         # A validator can refuse, but cannot rewrite host approvals or select a fallback.
