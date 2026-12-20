@@ -262,6 +262,11 @@ def test_fixture_cannot_launch_install_or_startup(archive_fixture):
         assert result.stderr.strip() == 'retained release execution refused'
 
 
+def _refusal(stderr):
+    """The canonical refusal line, with the loader's optional ``': <reason>'`` detail."""
+    return stderr.strip().split(':', 1)[0] == 'release verification/build failed'
+
+
 def test_explicit_entrypoint_verifier_refuses_fixture_and_tamper(archive_fixture, tmp_path):
     archive, _, sha, _ = archive_fixture
     argv = release.startup_argv(archive=str(archive), sha256=sha,
@@ -271,13 +276,13 @@ def test_explicit_entrypoint_verifier_refuses_fixture_and_tamper(archive_fixture
     # Provider entrypoint/start-command arrays compose the exact same argv.
     entrypoint, start_command = argv[:4], argv[4:]
     result = subprocess.run([*entrypoint, *start_command], capture_output=True, text=True, timeout=30)
-    assert result.returncode == 1 and result.stderr.strip() == 'release verification/build failed'
+    assert result.returncode == 1 and _refusal(result.stderr)
     bad = tmp_path / 'bad.zip'
     bad.write_bytes(b'digest mismatch; never executed')
     args = list(argv)
     args[args.index('--archive') + 1] = str(bad)
     result = subprocess.run(args, capture_output=True, text=True, timeout=30)
-    assert result.returncode == 1 and result.stderr.strip() == 'release verification/build failed'
+    assert result.returncode == 1 and _refusal(result.stderr)
     assert not (tmp_path / 'engine').exists()
 
 

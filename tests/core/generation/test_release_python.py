@@ -199,6 +199,11 @@ REFUSED = 'release verification/build failed'
 CLI = ('engines', 'install', 'comfyui', '--placement', 'local', '--platform', KEY, '--dry-run')
 
 
+def _refusal(stderr):
+    """``REFUSED``, with the loader's optional ``': <reason>'`` detail after it."""
+    return stderr.strip().split(':', 1)[0] == REFUSED
+
+
 # ---- shared argv: one construction, byte-equivalent to the adapter -------------
 
 def test_shared_helper_is_adapter_argv_and_environment_for_real_recipe():
@@ -296,7 +301,7 @@ def test_mismatched_system_python_bootstraps_then_execs_same_release(tmp_path, t
     (root / 'runtime/venv/bin/python').symlink_to(OTHER)
     refused = _loader(OTHER, 'cli', archive, sha, tmp_path / 'keep', root, '--',
                       *CLI, '--root', str(root), env=env)
-    assert refused.returncode == 1 and refused.stderr.strip() == REFUSED
+    assert refused.returncode == 1 and _refusal(refused.stderr)
     assert imports() == [CURRENT_VERSION]
 
 
@@ -317,7 +322,7 @@ def test_release_cli_argv_is_the_single_job_seam(tmp_path, tools):
             release.release_cli_argv(archive=str(archive), sha256=sha, retain=str(tmp_path / 'keep'),
                                      root=root, cli_args=bad)
     refused = _loader(OTHER, 'cli', archive, sha, tmp_path / 'keep', root, '--', *CLI, env=env)
-    assert refused.returncode == 1 and refused.stderr.strip() == REFUSED
+    assert refused.returncode == 1 and _refusal(refused.stderr)
 
 
 @needs_other
@@ -397,7 +402,7 @@ def test_managed_interpreter_must_be_the_recipe_version(tmp_path, tools):
     root = tmp_path / 'engine'
     result = _loader(OTHER, 'cli', archive, sha, tmp_path / 'keep', root, '--',
                      *CLI, '--root', str(root), env=env)
-    assert result.returncode == 1 and result.stderr.strip() == REFUSED
+    assert result.returncode == 1 and _refusal(result.stderr)
     assert [e['argv'][-1] for e in entries()][-1] == str(root / 'runtime/venv')
     assert imports() == []
 
@@ -436,7 +441,7 @@ def test_refusal_before_bootstrap_or_product_import(tmp_path, tools, case):
     for operation in ('prepare-python', 'cli'):
         extra = ('--', *CLI, '--root', str(root)) if operation == 'cli' else ()
         result = _loader(python_bin, operation, archive, sha, tmp_path / 'keep', root, *extra, env=env)
-        assert result.returncode == 1 and result.stderr.strip() == REFUSED, case
+        assert result.returncode == 1 and _refusal(result.stderr), case
     assert entries() == [] and imports() == []
     assert not Path(str(root)).exists() and not (tmp_path / 'engine').exists()
 
