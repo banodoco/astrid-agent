@@ -44,7 +44,7 @@ from astrid.packs.rendering.rendering.renderers.ffmpeg.text import (
 )
 
 BACKEND_ID = "rendering.ffmpeg"
-BACKEND_VERSION = "1.1.0"
+BACKEND_VERSION = "1.2.0"
 ALTERNATIVE_BACKENDS = ("rendering.remotion",)
 
 _TRACK_KINDS = frozenset({"visual", "audio"})
@@ -1218,10 +1218,7 @@ def support(
         if not available:
             reasons.append(f"required binary is unavailable: {binary}")
 
-    if request.window is not None:
-        reasons.append(
-            "rendering.ffmpeg accepts complete timelines, not native frame windows"
-        )
+    reasons.extend(_window_reasons(request, timeline_data))
     config = request.backend_config.get(BACKEND_ID, {})
     if config:
         reasons.append(
@@ -1428,8 +1425,11 @@ def support(
         padded = render_end > picture_end
     except (ValueError, TypeError, KeyError):
         padded = True
+    # Stream copy describes the whole source and cannot cut on an arbitrary
+    # frame, so a windowed render is never reported as copyable.
     whole_media = (
-        not reactive
+        request.window is None
+        and not reactive
         and not elements
         and not has_text_overlay
         and not padded
@@ -1437,15 +1437,16 @@ def support(
     )
     cut_list = (
         _whole_media_cut_list(timeline_data, assets, probes)
-        if not reactive and not elements and not has_text_overlay and not static_overlay_clips
+        if request.window is None and not reactive and not elements and not has_text_overlay
+        and not static_overlay_clips
         and not padded
         else None
     )
     concat_copy = cut_list is not None and len(cut_list) > 1
     features: dict[str, bool | str] = {
         "media_only": not specialization and not has_text_overlay and not elements,
-        "full_timeline": True,
-        "windows": False,
+        "full_timeline": request.window is None,
+        "windows": request.window is not None,
         "sequential_audio": True,
         "audio_reactive_colour": specialization,
         "text_overlay": has_text_overlay,
@@ -1473,6 +1474,40 @@ def support(
         backend=BACKEND_ID,
         backend_version=BACKEND_VERSION,
     )
+
+
+def _window_reasons(request: RenderRequest, timeline_data: Mapping[str, Any]) -> list[str]:
+    """Refuse a frame window this renderer would not honour exactly.
+
+    A window is served by re-encoding the composed picture and the mixed audio
+    cut to ``[start_frame, end_frame)`` and restarting both clocks at zero (no
+    Chromium/Remotion pass is involved), so the window must name the canvas rate
+    the renderer draws at and must stay inside the timeline's own render clock.
+    """
+    window = request.window
+    if window is None:
+        return []
+    try:
+        fps = _canvas(timeline_data)[2]
+    except ValueError:
+        return []
+    if not _rational_equal(window.fps_rational, (fps, 1)):
+        return [
+            f"frame window runs at {window.fps_rational[0]}/{window.fps_rational[1]} fps "
+            f"but the timeline renders at {fps} fps"
+        ]
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.command import picture_and_render_end_frames
+
+    try:
+        _picture_end, render_end = picture_and_render_end_frames(timeline_data)
+    except (ValueError, TypeError, KeyError):
+        return []
+    if window.end_frame > render_end:
+        return [
+            f"frame window ends at frame {window.end_frame}, beyond the timeline's "
+            f"{render_end}-frame render clock"
+        ]
+    return []
 
 
 __all__ = [

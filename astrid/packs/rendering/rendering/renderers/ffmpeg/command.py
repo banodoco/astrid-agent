@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from astrid.pack_api import load_registry
-from astrid.core.rendering.contracts import RenderRequest
+from astrid.core.rendering.contracts import FrameWindow, RenderRequest
 from astrid.core.timeline.duration import (
     clip_end_frame,
     clip_source_duration,
@@ -56,6 +56,11 @@ class RenderCommandInputs:
     # registry metadata alone).
     stream_copy_allowed: bool = False
     text_overlays: tuple[TextOverlaySpec, ...] = ()
+    # The half-open frame window this render is restricted to. ``None`` renders
+    # the whole timeline; a window re-encodes the composed picture and audio cut
+    # to ``[start_frame, end_frame)`` and restarts both clocks at zero, so the
+    # renderer needs no Chromium/Remotion pass to preview a range.
+    window: FrameWindow | None = None
     # Set (by the caller, who owns the file) to stream-copy a conformant cut
     # list through this ffconcat list instead of running the filter graph.
     concat_list_path: Path | None = None
@@ -185,6 +190,7 @@ def resolve_render_command_inputs(
         output_path=(root / "outputs" / normalized.output_name).resolve(),
         timeline_data=timeline_data,
         registry=dict(registry),
+        window=normalized.window,
     )
 
 
@@ -305,6 +311,10 @@ def build_filter_graph(
         legacy = False
     if not legacy:
         copy_video_input = None
+    if inputs.window is not None:
+        # A window re-times the composed picture: stream copy cannot cut on an
+        # arbitrary frame, so the graph always re-encodes it.
+        copy_video_input = None
     # The render runs to the end of the last clip on any track, audio
     # included; the picture is padded with black after its own end.
     picture_end = max(clip_end_frame(c, fps) for c in all_visual)
@@ -412,7 +422,13 @@ def build_filter_graph(
                 raise ValueError("the picture graph does not end in [vout]")
             filters[-1] = filters[-1][: -len("[vout]")] + "[vpicture]"
             filters.append(f"[vpicture]tpad=stop_mode=add:stop={pad_frames}:color=black[vout]")
-
+    if inputs.window is not None:
+        _retag_graph_output(filters, "vout", "vfull")
+        window = inputs.window
+        filters.append(
+            f"[vfull]trim=start_frame={window.start_frame}:end_frame={window.end_frame},"
+            "setpts=PTS-STARTPTS[vout]"
+        )
     # Audio clips are mixed at their timeline positions, not joined end to
     # end (Plan 136 SWN-9): a silent bed as long as the render, then each
     # clip delayed to its start sample and summed with it (amix without
@@ -449,7 +465,24 @@ def build_filter_graph(
             "".join(audio_labels)
             + f"amix=inputs={len(audio_labels)}:duration=longest:normalize=0[aout]"
         )
+    if inputs.window is not None and audio_clips:
+        rate = inputs.audio_sample_rate
+        window = inputs.window
+        _retag_graph_output(filters, "aout", "afull")
+        filters.append(
+            f"[afull]atrim=start_sample={round(window.start_frame * rate / fps)}:"
+            f"end_sample={round(window.end_frame * rate / fps)},"
+            "asetpts=PTS-STARTPTS[aout]"
+        )
     return filters, copy_video_input
+
+
+def _retag_graph_output(filters: list[str], label: str, renamed: str) -> None:
+    """Rename the label the graph currently ends on so a window tail can consume it."""
+    suffix = f"[{label}]"
+    if not filters or not filters[-1].endswith(suffix):
+        raise ValueError(f"the filter graph does not end in {suffix}")
+    filters[-1] = filters[-1][: -len(suffix)] + f"[{renamed}]"
 
 
 def _has_audio_clips(timeline_data: Mapping[str, Any]) -> bool:
