@@ -9,13 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-
-from astrid.packs.rendering.actions.timeline_visualize.layers import (
-    base,
-    builtin,  # noqa: F401  (imported before the fixture snapshots: built-ins must survive restore)
-    builtin_checks,  # noqa: F401
-)
+from astrid.packs.rendering.actions.timeline_visualize.layers import base
 from astrid.packs.rendering.actions.timeline_visualize.layers.base import broken_line, checks, discover
 from astrid.packs.timeline.cli_lint_header import print_broken_header
 from astrid.sdk.timeline_checkout import Checkout
@@ -26,20 +20,6 @@ CLEAN_CHECK = (
     "from astrid.packs.rendering.actions.timeline_visualize.layers.base import Check\n"
     "CHECK = Check({name!r}, 'a probe', lambda ctx: [])\n"
 )
-
-
-@pytest.fixture(autouse=True)
-def restore_registry():
-    """Put the process-wide registry back exactly as it was, so no probe check leaks into other tests."""
-    saved = (dict(base._CHECKS), dict(base._REGISTRY), dict(base._BROKEN), base._DISCOVERED)
-    yield
-    base._CHECKS.clear()
-    base._CHECKS.update(saved[0])
-    base._REGISTRY.clear()
-    base._REGISTRY.update(saved[1])
-    base._BROKEN.clear()
-    base._BROKEN.update(saved[2])
-    base._DISCOVERED = saved[3]
 
 
 def _pack_module(root: Path, pack: str, stem: str, body: str) -> None:
