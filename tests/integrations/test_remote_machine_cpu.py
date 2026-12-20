@@ -812,6 +812,17 @@ def _released(provider, record):
     assert not provider.pods
 
 
+def _without_lease_job(record):
+    """The record with the lease's async ``job`` pointer removed.
+
+    The lease ``job`` pointer advances on its own when the pod's job ends (M5a
+    ``8f2a12303``), independently of anything a caller does, so a whole-record
+    compare races that advance. Drop only that pointer and keep every other field.
+    """
+    lease = {key: value for key, value in (record.get("lease") or {}).items() if key != "job"}
+    return {**record, "lease": lease}
+
+
 def _machines_json(capsys):
     from astrid.core.machines_cli import main as machines
 
@@ -1306,7 +1317,10 @@ def test_machine_cli_release_binds_requested_id_through_runtime_to_owner(journey
     monkeypatch.setattr(machines_cli, "_leases", lambda: [lease_row({**current, "pod_id": "prior-pod"})])
     assert machines_cli.main(["release", "prior-pod", "--json"]) == 1
     assert json.loads(capsys.readouterr().out.splitlines()[-1])["ok"] is False
-    assert j.record() == current
+    # A refused release must leave the retained owner untouched. Compare the record
+    # without the lease job pointer, which advances on its own as the pod's job ends
+    # (M5a 8f2a12303): whole-record equality races that advance on the same tree.
+    assert _without_lease_job(j.record()) == _without_lease_job(current)
     assert state["provider"].deploys == 1 and state["provider"].pods
 
     monkeypatch.setattr(machines_cli, "_leases", lambda: [lease_row(j.record())])
