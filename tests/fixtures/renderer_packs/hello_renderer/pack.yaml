@@ -1,0 +1,26 @@
+schema_version: 3
+pack_api: '2.0'
+id: hello_renderer
+name: Hello renderer
+version: 0.1.0
+description: A small source-pack example of the clip renderer contract.
+status: experimental
+domain: media
+stability: experimental
+support: project
+visibility: visible
+keywords: [renderer, example]
+documentation: {kind: agents, path: AGENTS.md}
+dependencies:
+  python_requirements: [Pillow]
+rendering:
+  square:
+    type: clip_renderer
+    path: rendering/square/renderer.yaml
+    resources:
+      - {kind: implementation, path: rendering/square/render.py}
+  effects/hello-square:
+    type: element
+    path: rendering/elements/effects/hello-square/element.yaml
+    resources:
+      - {kind: implementation, path: rendering/elements/effects/hello-square/element.yaml}

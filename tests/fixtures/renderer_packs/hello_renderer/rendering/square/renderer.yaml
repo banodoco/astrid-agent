@@ -1,0 +1,3 @@
+id: hello_renderer.square
+entry: rendering/square/render.py
+timeout_seconds: 30
