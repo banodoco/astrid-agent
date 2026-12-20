@@ -65,6 +65,7 @@ def _run_setup(tmp_path: Path, runtime_bin: Path, venv: Path) -> subprocess.Comp
         "set -euo pipefail\n"
         f'VENV="{venv}"\n'
         'DATA_ROOT="$ASTRID_RUNTIME_DATA_ROOT"\nREALM_ROOT="$ASTRID_REALM_ROOT"\n'
+        'SOURCE_MANIFEST="${ASTRID_RUNTIME_SOURCE_MANIFEST:-$(pwd)/source-manifest.json}"\n'
         + _setup_runtime_function()
         + "setup_runtime\n"
     )
