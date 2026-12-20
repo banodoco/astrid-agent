@@ -22,8 +22,11 @@ def test_strict_mode_and_marker():
     assert '${ASTRID_BOOTSTRAP_ROOT:-/root/astrid/bootstrap}' in text
     assert 'marker_dir="$BOOTSTRAP_ROOT/$digest"' in text
     assert 'marker="$marker_dir/ok"' in text
-    assert "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_RUNPOD" in text
-    assert "1.12.0+astrid.2" in text
+    # The retired checkout script carried a VCS version token and a literal runpod version; the
+    # shipped payload takes the pin from the Agent lock instead.
+    assert 'AGENT_LOCK="src/astrid-agent/requirements/runtime.lock"' in text
+    assert "install_runpod_from_lock" in text
+    assert "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_RUNPOD" not in text
     assert "3.12.10" in text
 
 
@@ -126,7 +129,7 @@ def test_setup_runtime_with_real_runtime_creates_workspace_once(tmp_path):
 
 def test_vibecomfy_is_in_noneditable_package_step_before_marker():
     text = SCRIPT.read_text()
-    assert "SRC_DIRS=(src/runpod-python src/astrid-runtime src/runpod-lifecycle src/astrid-agent src/VibeComfy)" in text
+    assert "SRC_DIRS=(src/astrid-runtime src/runpod-lifecycle src/astrid-agent src/VibeComfy)" in text
     package_step = 'staged_uv_install "$mode" "${SRC_DIRS[@]}"'
     assert text.count(package_step) == 1
     assert text.index('[ -f "$marker" ]') < text.index(package_step) < text.index('mkdir -p "$marker_dir"')
@@ -306,7 +309,9 @@ def test_unwritable_root_fails_clearly(tmp_path):
 
 def test_no_hardcoded_cache_paths_or_curl():
     text = SCRIPT.read_text()
-    assert "/root" not in text
+    # The pod data root is /root/astrid by design (the launcher falls back to /root/.astrid-data,
+    # which has no workspace); what must hold is that every cache path is override-driven.
+    assert 'DATA_ROOT="${ASTRID_RUNTIME_DATA_ROOT:-/root/astrid/runtime-data}"' in text
     assert '${UV_CACHE_DIR:-$DATA_ROOT/uv-cache}' in text
     assert '${UV_PYTHON_INSTALL_DIR:-$DATA_ROOT/uv-python}' in text
     assert "curl" not in text
@@ -340,7 +345,10 @@ def test_probe_check_runs_on_rerun_and_after_package_install_and_never_cleans_en
     # The bootstrap never deletes engine state; stale state is documented in SETUP.md instead.
     cleanup = 'trap \'rm -rf "$stage"\' EXIT'
     assert text.count(cleanup) == 1
-    assert "rm -" not in text.replace(cleanup, "") and ".astrid-engine" not in text
+    # The bootstrap deletes only its own staging dir, the temp lock slice and the template it
+    # deployed — never engine state; stale engine state is documented in SETUP.md instead.
+    assert ".astrid-engine" not in text
+    assert all("rm " not in line for line in text.splitlines() if "ENGINE_ROOT" in line or "engine_root" in line)
 
 
 def test_fresh_boot_orders_noneditable_package_pip_and_probe_check(tmp_path):
