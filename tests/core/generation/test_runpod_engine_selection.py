@@ -448,8 +448,10 @@ def test_per_call_preview_and_submit_use_one_pinned_placement(burst_pack, monkey
                              project='demo', client=client, consent=('user_env',))
     assert len(reads) == 1 and len(client.calls) == 1
     policy = json.loads(client.calls[0][1]['inputs']['placement_policy'])
+    # A per-call policy carries exactly one lifetime bound; the preview names the same one.
     assert policy == {'kind': 'burst', 'engine': target['engine'], 'consent': ['user_env'],
-                      **{key: target[key] for key in ('machine_ref', 'pack_digest', 'lifecycle', 'paid')}}
+                      **{key: target[key] for key in
+                         ('machine_ref', 'pack_digest', 'lifecycle', 'paid', 'max_lifetime_s')}}
 
 
 @pytest.mark.parametrize('options', [{'machine': 'pod-a'}, {'policy': {'idle_timeout_s': 0}}])
