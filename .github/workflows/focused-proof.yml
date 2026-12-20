@@ -44,6 +44,7 @@ jobs:
       # The same checkout by the name tests/_checkouts.py resolves Git checkouts with;
       # the dev extra's pip-installed runpod_lifecycle package is not a Git checkout.
       ASTRID_RUNPOD_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
+      ASTRID_RUNPOD_CHECKOUT: ${{ github.workspace }}/runpod-checkout
       ASTRID_TEST_COMFY_SOURCE: ${{ github.workspace }}/comfyui-checkout
       PYTEST_ADDOPTS: -rA
       PYTHONUNBUFFERED: 1
@@ -209,6 +210,16 @@ jobs:
           checked_out="$(git -C "$ASTRID_TEST_LIFECYCLE_CHECKOUT" rev-parse HEAD)"
           test "$checked_out" = "$LIFECYCLE_REVISION"
           echo "- RunPod lifecycle: $checked_out" >> "$GITHUB_STEP_SUMMARY"
+
+      # tests/core/generation/test_engine_release.py builds its RunPod SDK wheel from this exact revision (its
+      # BASES['runpod']); the pip-installed runpod package is not a Git checkout, so the resolver needs this one.
+      - name: Check out the pinned RunPod SDK (test fixtures)
+        uses: actions/checkout@v4
+        with:
+          repository: runpod/runpod-python
+          ref: 0786b3d51855a66176fea1e7443b92e7ef2d01b5
+          path: runpod-checkout
+          persist-credentials: false
 
       # The pinned-source fixture (tests/integrations/_pinned_source.py) needs a real ComfyUI checkout at the engine pin,
       # because the integrity check verifies the genuine commit; it reads ASTRID_TEST_COMFY_SOURCE, so no test needs network.
