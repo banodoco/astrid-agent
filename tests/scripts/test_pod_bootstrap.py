@@ -230,6 +230,9 @@ def _boot(tmp_path: Path, extra: dict, with_uv=True) -> subprocess.CompletedProc
     gen.mkdir(parents=True, exist_ok=True)
     for name in PROBE_MODULES:
         (gen / name).write_text(PROBE_TEXT[name])
+    lock_dir = src / "astrid-agent" / "requirements"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    (lock_dir / "runtime.lock").write_text((_REPO_ROOT / "requirements" / "runtime.lock").read_text())
     env = {
         "PATH": str(_tool_bin(tmp_path, with_uv)),
         "HOME": str(tmp_path / "home"),
