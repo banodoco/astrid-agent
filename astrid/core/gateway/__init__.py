@@ -69,6 +69,42 @@ SPRINT1_UNBOUND_ALLOWLIST_CONTRACT: tuple[tuple[str, ...], ...] = (
 )
 
 
+_DOCUMENTATION_FIRST_WORDS = frozenset({"-h", "--help", "--version", "help"})
+_HELP_FLAGS = frozenset({"-h", "--help"})
+
+
+def _documentation_only(raw: list[str]) -> bool:
+    """Whether this invocation only prints documentation.
+
+    Help is documentation and never requires a session, a family handler or a
+    discovered pack route, so its path must not pay for the pack stack
+    (Plan 54 ``SP-27``).
+    """
+    if not raw:
+        return True
+    if raw[0] in _DOCUMENTATION_FIRST_WORDS:
+        return True
+    return any(arg in _HELP_FLAGS for arg in raw[1:])
+
+
+def _pack_discovery_scope(raw: list[str]):
+    """Cache pack discovery for a dispatching call; skip it for documentation.
+
+    A documentation-only invocation renders from parsers and the static product
+    surface, so importing ``astrid.core.pack.discovery`` (about 0.25 s) would be
+    pure start-up cost.
+    """
+    from contextlib import nullcontext
+
+    if _documentation_only(raw):
+        return nullcontext()
+    try:
+        from astrid.core.pack.discovery import pack_discovery_scope
+    except ModuleNotFoundError:  # the stdlib-only installer bootstrap has no pack dependencies
+        return nullcontext()
+    return pack_discovery_scope()
+
+
 def main(argv: list[str] | None = None, *, started_at: float | None = None) -> int:
     global _MAIN_CALLS
     entry = time.monotonic()
@@ -85,12 +121,7 @@ def main(argv: list[str] | None = None, *, started_at: float | None = None) -> i
     marks = _STARTUP_MARKS.get()
     token = _STARTUP_MARKS.set(marks if marks is not None else (entry, "command entry", None, None))
     try:
-        try:
-            from astrid.core.pack.discovery import pack_discovery_scope
-        except ModuleNotFoundError:  # the stdlib-only installer bootstrap has no pack dependencies
-            from contextlib import nullcontext as pack_discovery_scope
-
-        with pack_discovery_scope():
+        with _pack_discovery_scope(raw):
             return _main_impl(raw)
     except SystemExit as exc:
         # Product-family argparse parsers use SystemExit for their normal

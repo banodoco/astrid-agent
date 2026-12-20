@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import json
 import logging
+import os
 import sys
 import tempfile
 import time
@@ -449,13 +450,13 @@ def _parser(
     command.add_argument('--comfy-url', required=True)
     command.add_argument('--apply', metavar='PLAN_SHA256', help='Download exactly the plan with this digest.')
     command.add_argument('--json', action='store_true')
-    from os import environ
-
-    from astrid.core.generation import comfy_portable
+    # The portable installer's package and its file-lock dependency are heavy
+    # and are only needed by the command itself, so its user-local default is
+    # resolved at dispatch, not while building the parser the help path renders
+    # (Plan 54 SP-27).
     command = sub.add_parser('install-comfyui', help='Show, then on confirmation set up, a separate ComfyUI Portable install on this computer.',
                              description='Set up a separate ComfyUI Portable install on this computer at no cost.')
-    command.add_argument('--destination', type=Path,
-                         default=comfy_portable.default_destination(environ, sys.platform))
+    command.add_argument('--destination', type=Path, default=None)
     action = command.add_mutually_exclusive_group()
     action.add_argument('--apply', metavar='OFFER_SHA256', help='Install exactly the offer with this digest.')
     action.add_argument('--restore', metavar='ATTACHMENT_SHA256',
@@ -934,6 +935,8 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         return fetch_models_main(parsed)
     if parsed.modality == 'install-comfyui':
         from astrid.core.generation import comfy_portable
+        if parsed.destination is None:
+            parsed.destination = comfy_portable.default_destination(os.environ, sys.platform)
         return comfy_portable.main(parsed, stderr=sys.stderr)
     if parsed.modality == 'targets':
         return _targets_command(parsed)
@@ -1439,14 +1442,17 @@ def _main_with_errors(argv: list[str] | None = None) -> int:
     output = _generation_output.get()
     if output is None:
         output = sys.stdout
-    from astrid.core.generation.preflight import generation_error
-    from astrid.sdk.generation import _NO_MACHINE
     before: set[tuple[str | None, int | None]] = set()
-    from astrid.core.generation.placement import is_runpod_placement
     selected = argv[argv.index('--placement') + 1:][:1] if '--placement' in argv else []
     kind = selected[0] if selected else ''
     preview = argv[:1] == ['requirements']
-    runpod = not preview and is_runpod_placement(kind)
+    # Only a named placement needs the placement model, and only a failure needs
+    # the error bridge. Keeping both off the parse/help path is Plan 54 SP-27.
+    runpod = False
+    if kind and not preview:
+        from astrid.core.generation.placement import is_runpod_placement
+
+        runpod = is_runpod_placement(kind)
     if runpod:
         try:
             from astrid.core.generation.placement import _runpod_leases
@@ -1469,6 +1475,9 @@ def _main_with_errors(argv: list[str] | None = None) -> int:
         finally:
             _generation_output.reset(token)
     except (RuntimeError, ValueError, OSError, ImportError) as exc:
+        from astrid.core.generation.preflight import generation_error
+        from astrid.sdk.generation import _NO_MACHINE
+
         if preview:
             from astrid.core.generation.preflight import GenerationReadinessError
             # Only the already-sanitized preview/producer refusal crosses this
