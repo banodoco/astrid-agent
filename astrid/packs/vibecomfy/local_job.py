@@ -47,10 +47,12 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
     import time
 
     from astrid.core.generation.engine_contracts import DeadlineExceeded
-    from astrid.core.generation.managed_preparation import (
-        ManagedEnginePreparation,
-        preparation_scope,
+    from astrid.core.generation.engine_preparation import (
+        BAKED_MANIFEST_ENV,
+        PREPARATION_ENV,
+        engine_preparation_for,
     )
+    from astrid.core.generation.managed_preparation import preparation_scope
     from astrid.core.generation.target_inventory import POD_STOP
     from astrid.packs.vibecomfy.actions.run import run as run_action
     from astrid.packs.vibecomfy.production_engine import (
@@ -191,9 +193,13 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
                 raise JobInputError(f"admitted execution inputs are invalid: {exc}") from exc
         # Plan 32 follow-up: byte-sized deadlines also need the claim's paid
         # expiry carried to this job before this one-hour bound can grow.
-        preparation = ManagedEnginePreparation(task=task_identity, attempt=attempt_identity, mode=align,
+        # The launch env is the only channel for the kind: a job cannot choose
+        # how its engine is prepared, and an unknown kind fails closed.
+        preparation = engine_preparation_for(os.environ.get(PREPARATION_ENV),
+            task=task_identity, attempt=attempt_identity, mode=align,
             deadline=time.monotonic() + 3600, cancelled=cancelled.is_set, scratch=scratch / "engine",
-            logs_root=out, on_phase=on_phase, code_approvals=code_approvals, placement_class=placement_class)
+            logs_root=out, on_phase=on_phase, code_approvals=code_approvals,
+            placement_class=placement_class, baked_manifest=os.environ.get(BAKED_MANIFEST_ENV))
         from contextlib import suppress
 
         from astrid.core.generation.engine_custody import declare_engine_log
@@ -372,6 +378,17 @@ def run_prepared_job(entry: str, inputs: dict[str, Any], execution: dict[str, An
             code_approvals=code_approvals, placement_class=placement_class, **files)
 
 
+def _require_baked_engine(manifest_path: str | None) -> None:
+    """Require a verified sealed image where a managed install would be required."""
+    from astrid.core.generation.baked_preparation import read_manifest
+    from astrid.core.generation.engine_preparation import BAKED_MANIFEST_ENV
+
+    if not manifest_path:
+        raise JobFileError(f"a baked engine preparation needs {BAKED_MANIFEST_ENV}")
+    read_manifest(Path(manifest_path))
+
+
+
 def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any], files: dict[str, str],
                      out: Path, *, task: str, attempt: str, mode: str | None, align: str,
                      bindings: dict[str, Any] | None = None, discovery: Any = None,
@@ -396,6 +413,7 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
 
     from astrid.core._shared import run_logs
     from astrid.core.generation import entries
+    from astrid.core.generation.engine_preparation import BAKED, BAKED_MANIFEST_ENV, PREPARATION_ENV
     from astrid.core.generation.preflight import require_generation_target_readiness
 
     if execution_context is not None:
@@ -424,7 +442,11 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
     # target client, which is the controller's managed-placement case (client None).
     prerequisite = SimpleNamespace(id=named, modes={mode: SimpleNamespace(
         backends={"local": SimpleNamespace(template=str(described["bundle"]))})})
-    require_generation_target_readiness(prerequisite, mode, None)
+    if os.environ.get(PREPARATION_ENV) == BAKED:
+        # The sealed image installs nothing, so its own manifest is the readiness fact.
+        _require_baked_engine(os.environ.get(BAKED_MANIFEST_ENV))
+    else:
+        require_generation_target_readiness(prerequisite, mode, None)
     # A contribution's build and after_outputs come from its vibecomfy.workflows entry.
     hooks = entries.entry_hooks(described)
     if (execution_context is not None or local_admission) and not {"build", "after_outputs"}.issubset(hooks):
