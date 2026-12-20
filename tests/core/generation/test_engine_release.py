@@ -367,3 +367,43 @@ def test_release_bootstrap_cli_requires_an_explicit_engine(capsys):
     # A conflicting selector is refused even though the canonical arguments name a real engine.
     assert release.main(['cli', *base, '--engine', 'wan2gp', '--', 'engines', 'install', 'comfyui', '--root', '/engine']) == 1
     assert 'must select the handoff engine' in capsys.readouterr().err
+
+@pytest.mark.parametrize('engine', ['comfyui', 'wan2gp'])
+def test_release_cli_argv_names_each_explicit_engine(engine):
+    """Positive both-engine proof on the pure public argv (R195 finding 3)."""
+    cli_args = ('engines', 'install', engine, '--root', '/engine')
+    argv = release.release_cli_argv(archive='/release.zip', sha256='a' * 64, retain='/retained',
+                                    root='/engine', cli_args=cli_args, engine=engine)
+    assert argv[argv.index('--engine') + 1] == engine
+    assert tuple(argv[-len(cli_args):]) == cli_args
+
+
+@pytest.mark.parametrize('engine', ['comfyui', 'wan2gp'])
+def test_release_bootstrap_cli_forwards_each_explicit_engine(engine, monkeypatch):
+    """Both engines reach the interpreter handoff with the selector intact (R195 finding 3).
+
+    The archive/interpreter work is stubbed so this proves engine identity on the
+    public CLI alone: the engine is accepted, forwarded to the handoff unchanged,
+    and the canonical CLI argv names the same engine.
+    """
+    cli_args = ('engines', 'install', engine, '--root', '/engine')
+    parsed = {}
+    monkeypatch.setattr(release, 'prepare_release_python',
+                        lambda **kw: parsed.update(kw) or {'python': '/py', 'run': '/run'})
+
+    def _record_exec(path, argv):
+        parsed['exec'] = (path, tuple(argv))
+        raise SystemExit(0)
+
+    monkeypatch.setattr(release.os, 'execv', _record_exec)
+    with pytest.raises(SystemExit):
+        release.main(['cli', '--archive', '/release.zip', '--sha256', 'a' * 64, '--retain', '/retained',
+                      '--root', '/engine', '--engine', engine, '--', *cli_args])
+    assert parsed['engine'] == engine
+    assert parsed['exec'][1][-len(cli_args):] == cli_args
+
+
+def test_release_cli_argv_refuses_a_conflicting_explicit_engine():
+    with pytest.raises(release.ReleaseError, match='must select the handoff engine'):
+        release.release_cli_argv(archive='/release.zip', sha256='a' * 64, retain='/retained', root='/engine',
+                                 cli_args=('engines', 'install', 'wan2gp', '--root', '/engine'), engine='comfyui')
