@@ -227,6 +227,38 @@ assert set(RuntimeCommitService('pure').capture_candidate_inputs(document, candi
     assert result.returncode == 0, result.stderr
 
 
+def test_capture_import_path_loads_without_renderer_or_runtime():
+    """R170(a) narrow import-contract proof: no fixture, import half only.
+
+    The behavioural test above also needs the shared document fixture (which is
+    gated on D8/AG-A9). This one isolates the import contract: it loads the
+    capture entry module and the placement-appearance module that the capture
+    path pulls in, and asserts the renderer/Runtime stack stays unloaded. It is
+    red on the base, where ``_appearance`` imports the renderer modules at module
+    top, and green once those imports are lazy.
+    """
+    import os
+    import sys
+
+    script = r'''
+import sys
+class Blocked:
+    def find_spec(self, fullname, *args):
+        if fullname.startswith(('runtime_protocol', 'astrid.packs.rendering',
+                                'astrid.core.rendering', 'astrid.sdk.authoring_render_preview',
+                                'astrid.core.timeline.compatibility', 'composition')) or 'scene' in fullname:
+            raise AssertionError('forbidden dependency: ' + fullname)
+sys.meta_path.insert(0, Blocked())
+import importlib
+importlib.import_module('astrid.sdk.timeline.commit')
+importlib.import_module('astrid.sdk.timeline._appearance')
+assert 'astrid.core.rendering' not in sys.modules
+'''
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.fixture
 def saved_runtime(tmp_path):
     from tests.sdk import test_capture_source_runtime as captures

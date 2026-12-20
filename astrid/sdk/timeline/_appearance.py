@@ -7,9 +7,6 @@ import os
 import re
 import subprocess
 
-from astrid.core.rendering._remotion_package import composition_package_problem
-from astrid.core.rendering.node_pin import resolve_pinned_node
-from astrid.core.rendering.remotion_runtime import resolve_remotion_project_dir
 from astrid.core.timeline.track_appearance import (
     CLIP_PLACEMENT_VERSION,
     is_legacy_clip_placement_version,
@@ -21,6 +18,9 @@ _FIELDS = ('x', 'y', 'width', 'height', 'cropTop', 'cropBottom', 'cropLeft', 'cr
 
 
 def package_query(request):
+    from astrid.core.rendering._remotion_package import composition_package_problem
+    from astrid.core.rendering.node_pin import resolve_pinned_node
+    from astrid.core.rendering.remotion_runtime import resolve_remotion_project_dir
     project = resolve_remotion_project_dir()
     problem = composition_package_problem(project)
     if problem:
