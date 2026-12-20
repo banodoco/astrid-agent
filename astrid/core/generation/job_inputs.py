@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import stat
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -11,6 +13,25 @@ from typing import Any, Callable, Mapping
 SCHEMA = 'astrid.entry-inputs.v1'
 MAX_BYTES = 16 * 1024**3
 _FIXED_DATE_TIME = (1980, 1, 1, 0, 0, 0)
+
+
+def trusted_temp_path(path: Path) -> Path:
+    """Canonicalize the trusted temp root of ``path``, leaving every child component as written.
+
+    ``tempfile.gettempdir()`` is not canonical on macOS, where ``/var`` is a
+    symlink to ``/private/var``: the strict "no component is a symlink" checks
+    below would refuse every staging path the host itself chose. Only the
+    trusted base is rewritten, so every component a caller could have smuggled
+    stays exactly as written for those checks. The base is read per call, so
+    the caller's own ``TMPDIR`` applies.
+    """
+    base = Path(os.path.abspath(tempfile.gettempdir()))
+    absolute = Path(os.path.abspath(path))
+    try:
+        relative = absolute.relative_to(base)
+    except ValueError:
+        return path
+    return base.resolve() / relative
 
 
 def write_archive(path: Path, values: Mapping[str, Any], ports: list[dict[str, Any]]) -> Path:
@@ -22,7 +43,7 @@ def write_archive(path: Path, values: Mapping[str, Any], ports: list[dict[str, A
     inputs = dict(values)
 
     def regular_file(value):
-        source = Path(str(value)).expanduser().absolute()
+        source = trusted_temp_path(Path(str(value)).expanduser().absolute())
         if any(parent.is_symlink() for parent in (source, *source.parents)) or not source.is_file():
             raise ValueError(f'entry input is not a regular file: {source}')
         return source
@@ -120,7 +141,7 @@ def read_archive(path: Path, destination: Path, *,
             raise ValueError('entry inputs archive contains undeclared members')
         if any(item.is_dir() or stat.S_IFMT(item.external_attr >> 16) not in (0, stat.S_IFREG) for item in infos):
             raise ValueError('entry inputs archive members must be regular files')
-        root = destination.absolute()
+        root = trusted_temp_path(destination.absolute())
         if any(parent.is_symlink() for parent in (root, *root.parents)):
             raise ValueError('entry inputs destination must not be a symlink')
         root.mkdir(parents=True, exist_ok=True)

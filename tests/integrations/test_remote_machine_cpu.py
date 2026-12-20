@@ -62,6 +62,22 @@ def tuple_pins(source_root):
         for directory in remote_placement.SOURCE_DIRS}
 
 
+#: The exact ``task`` field in generated job metadata. Its value is an opaque
+#: 32-character lowercase hex, so the forbidden port digits may occur inside
+#: it by chance; only that exact field value is excluded from the port check.
+_TASK_ID_FIELD_RE = re.compile(r'("task"\s*:\s*")[0-9a-f]{32}(")')
+
+
+def _assert_no_forbidden_port(detached):
+    """Refuse a ``--port`` flag or the pod door port in a generation command.
+
+    The digits inside a valid ``task`` field value above are the only
+    excluded occurrence; the same digits anywhere else still fail.
+    """
+    assert "--port" not in detached
+    assert "17340" not in _TASK_ID_FIELD_RE.sub(r"\1\2", detached)
+
+
 class MachineProviderHTTP:
     """RunPod GraphQL/REST and pod-agent contracts for the machine route."""
 
@@ -133,6 +149,8 @@ class MachineProviderHTTP:
     def _new_pod_state(self):
         self.pod_state, self.active_job, self.template = "absent", None, False
         self.watchdog_publications = []
+        # Plan 133 M6: each preparation arms the pod's own removal, at its watchdog's deadline.
+        self.self_termination = []  # the seconds each arming sleeps before runpodctl removes the pod
 
     def kinds(self, *names):
         return [c for c in self.commands if any(name in c for name in names)]
@@ -220,6 +238,23 @@ class MachineProviderHTTP:
                 assert (generation > previous_generation
                         or (generation == previous_generation and deadline == previous_deadline))
             self.watchdog_publications.append((deadline, generation))
+            return 0, ""
+        if command.startswith("command -v runpodctl "):
+            # Self-termination arming: the pod removes itself once its watchdog's deadline passes, without a host.
+            # This image has runpodctl, so the backgrounded timer is armed and the command exits 0 at once.
+            armed = re.fullmatch(
+                r"command -v runpodctl >/dev/null \|\| exit 97; setsid nohup sh -c "
+                r"'sleep (\d+); exec runpodctl remove pod \"\$RUNPOD_POD_ID\"' </dev/null >/dev/null 2>&1 &",
+                command)
+            assert armed, command
+            seconds = int(armed[1])
+            record = json.loads(self.claim_path.read_text())
+            # Armed for the deadline its watchdog was published with just before: the claim rounded up the
+            # lifetime left when it read its clock, which precedes this command by that publication (a spawned
+            # process: seconds at most, even on a loaded machine). The pod never outlives the deadline.
+            remaining = record["self_stop"]["deadline"] - time.time()
+            assert seconds - 6 < remaining <= seconds, (seconds, remaining)
+            self.self_termination.append(seconds)
             return 0, ""
         if command == "true":
             return 0, ""  # the claim's authenticated readiness probe
@@ -373,7 +408,7 @@ class MachineProviderHTTP:
         argv = shlex.split(next(line for line in detached.splitlines() if "--placement local" in line).split(" > ")[0])
         assert argv[1] == "generate" and argv[3:5] == ["--placement", "local"], argv
         assert self.expect_entry is None or argv[2] == self.expect_entry, argv
-        assert "17340" not in detached and "--port" not in detached
+        _assert_no_forbidden_port(detached)
         root = argv[argv.index("--job") + 1].rsplit("/", 1)[0]
         job = json.loads(self.files[root + "/job.json"])
         assert f"export ASTRID_PACKS_PATH={root}/selection/packs" in detached
@@ -1504,3 +1539,70 @@ def test_generate_failure_prints_the_journey_receipt(journey, capsys):
     assert generate(["failure", "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == on_disk
     _released(s["provider"], j.release())
+
+
+# -- Deterministic tests for the detached-command port check -------------------
+
+_COLLIDING_TASK_ID = "a" * 10 + "17340" + "b" * 17  # 32 lowercase hex chars
+
+
+def _detached_with_metadata(metadata, extra=""):
+    return (f"/opt/astrid/bin/python -c 'write-active-job' '{json.dumps(metadata)}' "
+            f"active-job.json {extra}").strip()
+
+
+@pytest.mark.parametrize("field", ["task"])
+def test_task_id_containing_the_forbidden_port_digits_passes(field):
+    assert len(_COLLIDING_TASK_ID) == 32 and "17340" in _COLLIDING_TASK_ID
+    text = _detached_with_metadata({"run_id": "run-1", field: _COLLIDING_TASK_ID},
+                                   "generate cpu-image --placement local")
+    _assert_no_forbidden_port(text)
+
+
+@pytest.mark.parametrize("field", ["task_id", "kernel_task_id"])
+def test_colliding_digits_under_a_task_id_field_fail(field):
+    assert len(_COLLIDING_TASK_ID) == 32 and "17340" in _COLLIDING_TASK_ID
+    text = _detached_with_metadata({"run_id": "run-1", field: _COLLIDING_TASK_ID},
+                                   "generate cpu-image --placement local")
+    with pytest.raises(AssertionError):
+        _assert_no_forbidden_port(text)
+
+
+def test_real_port_elsewhere_fails_even_alongside_a_colliding_task_id():
+    assert len(_COLLIDING_TASK_ID) == 32 and "17340" in _COLLIDING_TASK_ID
+    text = _detached_with_metadata({"task": _COLLIDING_TASK_ID}, "export DOOR_PORT=17340")
+    with pytest.raises(AssertionError):
+        _assert_no_forbidden_port(text)
+
+
+def test_port_flag_fails_even_with_a_colliding_task_id():
+    assert len(_COLLIDING_TASK_ID) == 32 and "17340" in _COLLIDING_TASK_ID
+    text = _detached_with_metadata({"task": _COLLIDING_TASK_ID}, "generate cpu-image --port 8000")
+    with pytest.raises(AssertionError):
+        _assert_no_forbidden_port(text)
+
+
+def test_port_in_a_url_fails_even_with_a_colliding_task_id():
+    assert len(_COLLIDING_TASK_ID) == 32 and "17340" in _COLLIDING_TASK_ID
+    text = _detached_with_metadata({"task": _COLLIDING_TASK_ID}, "curl https://pod.invalid:17340/jobs")
+    with pytest.raises(AssertionError):
+        _assert_no_forbidden_port(text)
+
+
+def test_colliding_digits_in_a_wrong_field_fail():
+    assert len(_COLLIDING_TASK_ID) == 32 and "17340" in _COLLIDING_TASK_ID
+    text = _detached_with_metadata({"run_id": _COLLIDING_TASK_ID})
+    with pytest.raises(AssertionError):
+        _assert_no_forbidden_port(text)
+
+
+@pytest.mark.parametrize(("task_id", "expected_len"), [
+    ("a" * 9 + "17340" + "b" * 17, 31),
+    ("a" * 11 + "17340" + "b" * 17, 33),
+    (_COLLIDING_TASK_ID.upper(), 32),
+    ("a" * 10 + "17340" + "b" * 16 + "g", 32),
+], ids=["31-chars", "33-chars", "uppercase", "non-hex"])
+def test_malformed_task_id_containing_the_port_digits_fails(task_id, expected_len):
+    assert len(task_id) == expected_len and "17340" in task_id
+    with pytest.raises(AssertionError):
+        _assert_no_forbidden_port(_detached_with_metadata({"task": task_id}))

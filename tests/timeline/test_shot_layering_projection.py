@@ -187,7 +187,18 @@ def test_missing_row_occurrences_keep_input_order_in_one_fallback_block(project,
 
 
 @pytest.mark.parametrize("case_id", ["child-audio-parent-visual", "child-visual-parent-audio"])
-def test_child_track_kind_wins_parent_collision_for_playback(project, case_id):
+def test_parent_track_kind_wins_lane_collision_for_playback(project, case_id):
+    """The Runtime flattens the child's lane definitions over the parent's.
+
+    ``visual_seam.normalize_closure`` builds ``{**child, **parent}`` and its own
+    comment says so: "Flattening keeps the parent's definition when lane IDs
+    collide." A colliding lane is therefore classified by the parent's ``kind``
+    and the occurrence speed is carried on it (visual) or dropped (audio). Both
+    fixture cases collide on ``shared``, so the child's declaration decides the
+    scoped row's kind and the parent's decides the timing: ``shared`` is
+    ``visual`` in ``child-audio-parent-visual`` (speed 1.5 carried) and
+    ``audio`` in ``child-visual-parent-audio`` (no speed).
+    """
     case = next(case for case in CASES if case["id"] == case_id)
     graph = copy.deepcopy(case["input"])
     parent = graph["parent_composition"]["config"]
@@ -200,15 +211,18 @@ def test_child_track_kind_wins_parent_collision_for_playback(project, case_id):
     projected_tracks = {track["id"]: track for track in projection.config["tracks"]}
     child_tracks = {track["id"]: track for track in timeline["tracks"]}
     source_clips = {clip["id"]: clip for clip in timeline["clips"]}
-    audio_collision = case_id == "child-audio-parent-visual"
+    # The parent's `shared` declaration classifies the colliding lane.
+    parent_audio = case_id == "child-visual-parent-audio"
     expected_timing = {
-        "trim-inherited": (0.125, 2.125, None, None, 2),
-        "hold-inherited": (0.125, None, 2, None, 2),
-        "trim-child-speed": (0.125, 4.125, None, 2, 2),
-        "hold-child-speed": (0.125, None, 4, 2, 2),
-        "compatible-audio": (0.125, 2.125, None, None, 2),
+        # Linked audio takes the occurrence source offset (350 ms) on its
+        # source clock (Plan 136 SWN-5, audio.md rule 1); speed stays metadata.
+        "trim-inherited": (0.475, 2.475, None, None, 2),
+        "hold-inherited": (0.475, None, 2, None, 2),
+        "trim-child-speed": (0.475, 4.475, None, 2, 2),
+        "hold-child-speed": (0.475, None, 4, 2, 2),
+        "compatible-audio": (0.475, 2.475, None, None, 2),
     }
-    if not audio_collision:
+    if not parent_audio:
         expected_timing.update({
             "trim-inherited": (0.475, 2.475, None, 1.5, 4 / 3),
             "hold-inherited": (0.475, None, 3, 1.5, 2),
@@ -219,6 +233,8 @@ def test_child_track_kind_wins_parent_collision_for_playback(project, case_id):
         provenance = clip["app"]["astrid_shot_composition"]
         source = source_clips[provenance["source_clip_id"]]
         target = projected_tracks[clip["track"]]
+        # The scoped row still carries the child's declaration; only the
+        # classification above follows the parent.
         assert target["kind"] == child_tracks[source["track"]]["kind"]
         assert ("group" in target.get("app", {})) == (target["kind"] == "visual")
         assert provenance["source_offset"] == 350
@@ -266,8 +282,8 @@ def test_track_resolution_is_independent_of_other_occurrences(project, reverse):
     assert visual["from"] == pytest.approx(0.475)
     assert visual["to"] == pytest.approx(3.475)
     assert "speed" not in audio
-    assert audio["from"] == 0.125
-    assert audio["to"] == 2.125
+    assert audio["from"] == pytest.approx(0.475)
+    assert audio["to"] == pytest.approx(2.475)
     assert all(clip_timeline_duration(clip) == pytest.approx(2) for clip in clips.values())
 
 
@@ -300,9 +316,9 @@ def test_grouping_preserves_media_specific_speed_and_source_offset(project, chil
     assert visual["speed"] == (child_speed or 1.5)
     assert audio.get("speed") == child_speed
     assert visual["from"] == pytest.approx(0.475)
-    assert audio["from"] == 0.125
+    assert audio["from"] == pytest.approx(0.475)
     assert visual["to"] == pytest.approx(0.475 + 2 * (child_speed or 1.5))
-    assert audio["to"] == pytest.approx(0.125 + 2 * (child_speed or 1))
+    assert audio["to"] == pytest.approx(0.475 + 2 * (child_speed or 1))
     for clip in (visual, audio):
         assert clip_timeline_duration(clip) == pytest.approx(2)
         provenance = clip["app"]["astrid_shot_composition"]
