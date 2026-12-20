@@ -221,6 +221,36 @@ jobs:
           path: runpod-checkout
           persist-credentials: false
 
+      # tests/core/generation/test_engine_release.py records the patch each product wheel carries as `git diff --binary`
+      # from the commit its BASES names. The checkouts above are depth 1, and the Agent base is not an ancestor of the
+      # branch, so no checkout here can be relied on to hold its base; fetch each one alone rather than the whole history.
+      - name: Fetch the base commits the release tests diff against
+        shell: bash
+        run: |
+          set -euo pipefail
+          while read -r name sha; do
+            case "$name" in
+              astrid) checkout="$GITHUB_WORKSPACE" ;;
+              astrid-runtime) checkout="$ASTRID_RUNTIME_CHECKOUT" ;;
+              runpod-lifecycle) checkout="$ASTRID_RUNPOD_LIFECYCLE_CHECKOUT" ;;
+              runpod) checkout="$ASTRID_RUNPOD_CHECKOUT" ;;
+              *) echo "unknown release-test base: $name" >&2; exit 1 ;;
+            esac
+            git -C "$checkout" fetch --no-tags --depth=1 origin "$sha"
+            test "$(git -C "$checkout" rev-parse "${sha}^{commit}")" = "$sha"
+            echo "- Release-test base $name: $sha" >> "$GITHUB_STEP_SUMMARY"
+          done < <(python3 - <<'PY'
+          import ast
+          from pathlib import Path
+
+          module = ast.parse(Path("tests/core/generation/test_engine_release.py").read_text())
+          bases = next(node.value for node in module.body if isinstance(node, ast.Assign)
+                       and any(getattr(target, "id", None) == "BASES" for target in node.targets))
+          for name, sha in ast.literal_eval(bases).items():
+              print(name, sha)
+          PY
+          )
+
       # The pinned-source fixture (tests/integrations/_pinned_source.py) needs a real ComfyUI checkout at the engine pin,
       # because the integrity check verifies the genuine commit; it reads ASTRID_TEST_COMFY_SOURCE, so no test needs network.
       - name: Read the pinned ComfyUI revision
