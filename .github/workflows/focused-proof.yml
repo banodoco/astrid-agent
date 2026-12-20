@@ -58,6 +58,9 @@ jobs:
       ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/astrid-runtime
       ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
       ASTRID_TEST_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
+      # The same checkout by the name tests/_checkouts.py resolves Git checkouts with;
+      # the dev extra's pip-installed runpod_lifecycle package is not a Git checkout.
+      ASTRID_RUNPOD_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
       ASTRID_TEST_COMFY_SOURCE: ${{ github.workspace }}/comfyui-checkout
       PYTEST_ADDOPTS: -rA
       PYTHONUNBUFFERED: 1
