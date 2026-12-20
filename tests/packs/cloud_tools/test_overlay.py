@@ -635,3 +635,15 @@ def test_a_refusal_leaves_the_container_as_the_versioned_envelope_the_host_reads
     envelope = json.loads(modal_worker.sync_models_entrypoint('{"schema": "not-an-overlay"}'))
     assert envelope["schema"] == modal_worker.REFUSAL_SCHEMA and envelope["code"] == "worker_refusal"
     assert "overlay schema must be" in envelope["message"]
+
+
+def test_the_audio_encoder_root_is_addressable_while_an_unknown_root_still_rejects():
+    """F15a: ``audio_encoders`` is an approved destination; a root outside the table is refused."""
+    assert "audio_encoders" in MODEL_ROOTS
+
+    accepted = validate_overlay(overlay_document(
+        models=[model(dest="audio_encoders/ace_music_flash.safetensors")]))
+    assert accepted["models"][0]["dest"] == "audio_encoders/ace_music_flash.safetensors"
+
+    with pytest.raises(OverlayRefusal, match="must be under one of"):
+        validate_overlay(overlay_document(models=[model(dest="hunyuan_foley/foley.safetensors")]))

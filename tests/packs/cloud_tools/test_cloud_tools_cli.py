@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -583,3 +585,102 @@ def test_the_shipped_pin_still_names_no_deployed_image():
     deployment = _machine_module().DEPLOYMENT
     assert deployment["app"] == cli.DEFAULT_APP and deployment["environment"] == "main"
     assert deployment["image_id"] is None
+
+
+# -- the pack must import and parse without the pinned SDK (minkhole R18, F2) ------------------------
+
+
+NO_SDK_SCRIPT = r'''
+import contextlib
+import importlib.abc
+import io
+import json
+import sys
+
+
+class _BlockModal(importlib.abc.MetaPathFinder):
+    """Make ``import modal`` fail, exactly as a machine without the ``dev`` extra would."""
+
+    def find_spec(self, name, path=None, target=None):
+        if name == "modal" or name.startswith("modal."):
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+        return None
+
+
+sys.meta_path.insert(0, _BlockModal())
+
+from astrid.packs.cloud_tools import cli  # noqa: E402
+
+sink = io.StringIO()
+with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+    try:
+        cli.main(["--help"])
+        help_code = None
+    except SystemExit as exc:
+        help_code = exc.code
+    status_code = cli.main(["status", "--json"])
+    transcript = sink.getvalue()
+
+envelope = json.loads([line for line in transcript.splitlines() if line.startswith("{")][-1])
+print(json.dumps({"help_code": help_code, "status_code": status_code,
+                  "status_error": envelope["error"]["code"],
+                  "modal_imported": "modal" in sys.modules}))
+'''
+
+
+def test_the_cli_parses_and_refuses_in_words_without_the_pinned_modal_sdk():
+    """F2: with no ``modal`` importable, ``--help`` exits 0 and ``status`` reaches the refusal."""
+    completed = subprocess.run([sys.executable, "-c", NO_SDK_SCRIPT],
+                               capture_output=True, text=True, timeout=120)
+    assert completed.returncode == 0, completed.stderr
+    result = json.loads(completed.stdout)
+
+    assert result["help_code"] == 0
+    assert result["status_code"] == cli.EXIT_FAILED
+    assert result["status_error"] == "sdk_unavailable"
+    assert result["modal_imported"] is False
+
+
+def test_the_sdk_free_fallback_table_mirrors_the_worker_module():
+    """The literals the CLI falls back to without the SDK must equal what ``modal_worker`` declares."""
+    from astrid.packs.cloud_tools import modal_worker
+
+    assert {name: getattr(modal_worker, name) for name in cli.WORKER_FALLBACK} == cli.WORKER_FALLBACK
+
+
+# -- the CLI and the machine resolve the same credential source (minkhole R18, F11/B8) ---------------
+
+
+def test_credentials_resolve_from_the_shared_astrid_env_file(monkeypatch, tmp_path):
+    """F11: the CLI honours ``astrid.env`` exactly as the machine transport does, and echoes nothing."""
+    env_file = tmp_path / "astrid.env"
+    env_file.write_text("MODAL_TOKEN_ID=file-id\nMODAL_TOKEN_SECRET=file-secret\n", encoding="utf-8")
+    monkeypatch.setenv("ASTRID_ENV_FILE", str(env_file))
+    monkeypatch.delenv("MODAL_TOKEN_ID", raising=False)
+    monkeypatch.delenv("MODAL_TOKEN_SECRET", raising=False)
+
+    assert cli._credentials() == ("file-id", "file-secret")
+
+    binding = cli._provider_binding()
+    assert binding["token_id"] == "present" and binding["token_secret"] == "present"
+    assert "file-secret" not in json.dumps(binding) and "file-id" not in json.dumps(binding)
+
+
+def test_credentials_fall_back_to_the_process_environment(monkeypatch, tmp_path):
+    monkeypatch.setenv("ASTRID_ENV_FILE", str(tmp_path / "absent.env"))
+    monkeypatch.setenv("MODAL_TOKEN_ID", TOKEN_ID)
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", TOKEN_SECRET)
+
+    assert cli._credentials() == (TOKEN_ID, TOKEN_SECRET)
+
+
+def test_credentials_refuse_in_words_when_neither_source_has_the_pair(monkeypatch, tmp_path):
+    monkeypatch.setenv("ASTRID_ENV_FILE", str(tmp_path / "absent.env"))
+    monkeypatch.delenv("MODAL_TOKEN_ID", raising=False)
+    monkeypatch.delenv("MODAL_TOKEN_SECRET", raising=False)
+
+    with pytest.raises(cli.CliRefusal) as caught:
+        cli._credentials()
+
+    assert caught.value.code == "credentials_missing"
+    assert "shared astrid.env" in str(caught.value)
