@@ -15,7 +15,7 @@ dependencies:
   python_requirements: [Pillow]
 rendering:
   square:
-    type: clip_renderer
+    type: renderer
     path: rendering/square/renderer.yaml
     resources:
       - {kind: implementation, path: rendering/square/render.py}
