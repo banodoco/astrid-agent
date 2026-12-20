@@ -40,6 +40,10 @@ from astrid.packs.rendering.rendering.renderers.ffmpeg import elements
 from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
 from astrid.packs.rendering.rendering.renderers.ffmpeg import run as ffmpeg_run
 
+# The ``py_fixture`` pack (its PACK_YAML/ENTRY and element manifests) is the
+# adapter test's own, imported so the two files cannot drift apart.
+from tests.packs.rendering.test_python_element_adapter import pack
+
 FPS = 10
 W, H = 160, 90
 
@@ -164,86 +168,26 @@ def test_element_source_digest_binds_every_pixel_input(tmp_path):
     assert elements.element_source_digest(root) != first
 
 
-# -- py_fixture adapter test fixture (mirrors test_python_element_adapter) ----
+# The window-cache tests need a render of the same element that fails after a
+# prior success at another size.  The adapter's pack renders any size, so its
+# entry is extended here with a size-99 rejection for the ``py-square`` element.
+_REJECT_SIZE_99 = textwrap.dedent('''
+
+    _render = render
 
 
-PACK_YAML = {
-    "schema_version": 3, "pack_api": "2.0", "id": "py_fixture",
-    "dependencies": {"python_requirements": ["Pillow", "numpy"]},
-    "name": "Python Fixture Pack", "version": "0.1.0", "status": "experimental", "domain": "media",
-    "stability": "experimental", "support": "project", "visibility": "visible",
-    "description": "Fixture pack with Python elements.", "keywords": ["fixture"],
-    "permissions": [{"id": "project_files", "reason": "fixture"}],
-    "documentation": {"kind": "skill", "path": "docs/SKILL.md"},
-    "agent": {"purpose": "fixture", "do_not_use_for": "anything", "normal_entrypoints": []},
-}
-
-ENTRY = textwrap.dedent('''
     def render(params, *, width, height, fps, frames, assets, media):
-        size = int(params.get("size", 20))
-        if size == 99:
+        if int(params.get("size", 20)) == 99:
             raise RuntimeError("boom from the fixture element: rejected size")
-        for t in range(frames):
-            buf = bytearray(width * height * 4)
-            for y in range(10, 10 + size):
-                for x in range(4, 4 + size):
-                    buf[(y * width + x) * 4:(y * width + x) * 4 + 4] = bytes((0, 0, 255, 128))
-            yield bytes(buf)
-
-
-    def crash(params, *, width, height, fps, frames, assets, media):
-        yield bytes(width * height * 4)
-        raise RuntimeError("boom from the fixture element")
+        yield from _render(params, width=width, height=height, fps=fps, frames=frames, assets=assets, media=media)
 ''')
 
 
-def _element_yaml(element_id: str, function: str) -> str:
-    lines = [
-        "schema_version: 1", f"id: {element_id}", "kind: effect", "pack_id: py_fixture",
-        "short_description: Fixture.", "description: Fixture element.", "keywords: [fixture]",
-        "outputs:", "- name: clip", "  type: clip", "  artifact_type: clip/visual", "  description: Fixture.",
-        "metadata:", "  label: Fixture", "  description: Fixture.",
-        '  geometry: {"position": null, "scale": null, "full_frame": true}',
-        "defaults: {}", "dependencies:", "  js_packages: []", "  python_requirements: [Pillow, numpy]",
-        "runtime:", '  adapter: "python"', '  entry: "rendering/python/square.py"',
-        f'  function: "{function}"', '  mode: "sequence"',
-        "schema:", "  type: object", "  additionalProperties: true",
-    ]
-    return "\n".join(lines) + "\n"
-
-
-def _write_pack(root: Path) -> Path:
-    pack = root / "py_fixture"
-    (pack / "docs").mkdir(parents=True)
-    (pack / "docs/SKILL.md").write_text("# fixture\n")
-    (pack / "rendering/python").mkdir(parents=True)
-    (pack / "rendering/python/square.py").write_text(ENTRY)
-    declarations = {}
-    for element_id, function in {"py-square": "render", "py-crash": "crash"}.items():
-        folder = pack / "rendering/elements/effects" / element_id
-        folder.mkdir(parents=True)
-        (folder / "element.yaml").write_text(_element_yaml(element_id, function))
-        declarations[f"effects/{element_id}"] = {
-            "type": "element", "path": f"rendering/elements/effects/{element_id}/element.yaml",
-            "resources": [
-                {"kind": "implementation", "path": f"rendering/elements/effects/{element_id}/element.yaml"},
-                {"kind": "implementation", "path": "rendering/python/square.py"},
-            ],
-        }
-    (pack / "pack.yaml").write_text(json.dumps({**PACK_YAML, "rendering": declarations}))
-    return pack
-
-
 @pytest.fixture
-def py_pack(tmp_path, monkeypatch):
-    packs = tmp_path / "packs"
-    packs.mkdir()
-    root = _write_pack(packs)
-    monkeypatch.setenv("ASTRID_PACKS_PATH", str(packs))
-    monkeypatch.setattr(elements, "cache_root", lambda: tmp_path / "cache")
-    clear_default_registry_cache()
-    yield root
-    clear_default_registry_cache()
+def py_pack(pack):
+    entry = pack / "rendering/python/square.py"
+    entry.write_text(entry.read_text() + _REJECT_SIZE_99)
+    return pack
 
 
 def _clip(clip_id: str, clip_type: str = "py-square", **params) -> dict:
