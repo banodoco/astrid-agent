@@ -353,6 +353,21 @@ def test_real_entry_declares_its_engine_beside_a_second_recipe(monkeypatch):
         assert entries.runpod_engine(entry) == 'comfyui'
 
 
+def test_live_runpod_selection_defaults_the_workflow_engine_beside_a_second_recipe(monkeypatch, image, live_machine):
+    """The facade's auto-selection hands ``runpod_engine`` a raw discovery row with no ``engine``.
+
+    Once W2 adds the Wan2GP ``linux-x86_64-cu130`` row, an undecided workflow candidate must
+    default to the local workflow engine rather than refuse (#4074/7890083114 finding 1).
+    """
+    monkeypatch.setattr(entries, 'runpod_engines', lambda: ('comfyui', 'wan2gp'))
+    seen: list = []
+    real = entries.runpod_engine
+    monkeypatch.setattr(entries, 'runpod_engine', lambda entry: seen.append(entry) or real(entry))
+    client = NoPodClient()
+    _call('video', 'i2v', image, placement=LIVE_PLACEMENT, client=client, project='demo', wait=False)
+    assert seen and seen[0]['engine'] == 'comfyui'
+
+
 def test_engine_choice_is_by_declared_identity_not_recipe_order(monkeypatch):
     monkeypatch.setattr(entries, 'runpod_engines', lambda: ('comfyui', 'wan2gp'))
     assert entries.runpod_engine({'id': 'x', 'engine': 'wan2gp'}) == 'wan2gp'

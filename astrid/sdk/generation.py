@@ -2371,8 +2371,13 @@ class GenerationFacade:
                         elif requested_engine is not None:
                             remote_engine = requested_engine
                         elif admitted.runpod:
-                            remote_engine = workflow_entries.runpod_engine(candidate if source == "workflow" else
-                                discovery.find_entry(template) if template else None)
+                            # A local workflow declaration runs on the local engine; the auto-selected
+                            # discovery row carries no ``engine`` key, so default it here rather than
+                            # refuse once a second RunPod recipe exists.
+                            runpod_entry = ({**candidate, 'engine': candidate.get('engine') or workflow_entries.WORKFLOW_ENGINE}
+                                            if source == "workflow" else
+                                            (discovery.find_entry(template) if template else None))
+                            remote_engine = workflow_entries.runpod_engine(runpod_entry)
                         else:
                             # This facade currently prepares only ComfyUI workflows.
                             remote_engine = "comfyui"
