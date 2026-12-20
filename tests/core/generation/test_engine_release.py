@@ -154,7 +154,8 @@ def test_actual_whole_wheels_build_extract_installed_canonical_dryrun(archive_fi
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     plan = json.loads(result.stdout)
-    assert {step['kind'] for step in plan['plan']['steps']} == {'source', 'environment', 'model', 'start', 'health'}
+    # An install is model-free (Plan 32 T5h): models arrive through align, one manifest row at a time.
+    assert {step['kind'] for step in plan['plan']['steps']} == {'source', 'environment', 'start', 'health'}
     assert release.verify_tree(root) == manifest
     assert release.extract_release(archive, sha, root.parent) == root
 
@@ -188,6 +189,27 @@ print(json.dumps({s.name:{'repository':s.pin.repository,'revision':s.pin.revisio
                     'revision': '6bfaacc67c2103481e5f0c84d75257cd0581d86a', 'path': 'runtime/ComfyUI'},
         'vibecomfy': {'repository': 'https://github.com/banodoco/VibeComfy.git',
                       'revision': engine_source_revision('comfyui', 'windows-x86_64-cu130', 'vibecomfy'), 'path': 'runtime/vibecomfy'},
+        # The custom nodes the engine installs are recipe sources too.
+        'h3-motion-context': {
+            'repository': 'https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git',
+            'revision': '361624fb406b63eb6694442eac6c895fc1533a70',
+            'path': 'runtime/ComfyUI/custom_nodes/ComfyUI-H3-Motion-Context-MultiRef'},
+        'videohelpersuite': {
+            'repository': 'https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git',
+            'revision': '4ee72c065db22c9d96c2427954dc69e7b908444b',
+            'path': 'runtime/ComfyUI/custom_nodes/ComfyUI-VideoHelperSuite'},
+        'comfyui-hunyuanvideo-foley': {
+            'repository': 'https://github.com/BobRandomNumber/ComfyUI-HunyuanVideo_Foley.git',
+            'revision': 'b94f7aca877ff2be5bc264b057abee3dac682c1b',
+            'path': 'runtime/ComfyUI/custom_nodes/ComfyUI-HunyuanVideo_Foley'},
+        'comfyui-qwentts': {
+            'repository': 'https://github.com/1038lab/ComfyUI-QwenTTS.git',
+            'revision': 'd8122a8ba835b65fd65c113d2b273b1ad1579293',
+            'path': 'runtime/ComfyUI/custom_nodes/ComfyUI-QwenTTS'},
+        'comfyui-whisper': {
+            'repository': 'https://github.com/yuvraj108c/ComfyUI-Whisper.git',
+            'revision': '006a709848259ed3d69e2f9fcfd7a75f6c860ddd',
+            'path': 'runtime/ComfyUI/custom_nodes/ComfyUI-Whisper'},
     }
 
 
