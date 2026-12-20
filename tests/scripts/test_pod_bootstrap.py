@@ -208,7 +208,7 @@ def _tool_bin(tmp_path: Path, with_uv: bool) -> Path:
             '  "venv "*) for a; do v="$a"; done; mkdir -p "$v/bin"; ln -sf "$PY" "$v/bin/python"\n'
             '    printf \'#!/bin/sh\\nwhile [ $# -gt 0 ]; do [ "$1" = --realm-root ] && { mkdir -p "$2"; : > "$2/realm.sqlite3"; }; shift; done\\n\' > "$v/bin/astrid-runtime"\n'
             '    chmod +x "$v/bin/astrid-runtime"; printf "home = /tmp\\n" > "$v/pyvenv.cfg";;\n'
-            '  "pip install") for a; do if [[ "$a" == */src/runpod-python ]]; then stage="${a%/src/runpod-python}"; fi; done\n'
+            '  "pip install") for a; do case "$a" in */src/astrid-agent) stage="${a%/src/astrid-agent}";; src/astrid-agent) stage=".";; esac; done\n'
             '    if [ -n "${stage:-}" ]; then\n'
             "    site=\"$(\"$ASTRID_VENV/bin/python\" -c 'import sysconfig; print(sysconfig.get_paths()[\"purelib\"])')\"\n"
             '    mkdir -p "$site/astrid/core/generation"; cp "$stage"/src/astrid-agent/astrid/core/generation/*.py "$site/astrid/core/generation/"\n'
