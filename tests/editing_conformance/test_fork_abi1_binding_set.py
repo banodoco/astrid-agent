@@ -1,4 +1,55 @@
 """Production reservation checks require the entire native ABI-1 binding set."""
+#
+# AG-A6d diagnosis (read-only verdict; no test, fixture or assertion changed).
+#
+# The card asks which of three causes explains the ABI-1 fork-binding failures
+# over its 22 ids: an outdated fixture (with source), a wrong restore_native_fork,
+# or ABI-1 retired (D5). None holds on the plan head release/18/plan-91 @
+# f9aae3012: 18 of the 22 ids already pass, and the 4 that fail are a different
+# cause.
+#
+# 1. The 18 fork-binding ids are already fixed in the product. At the base
+#    f7efe996 they failed with `CommitRejected: fork native binding schema
+#    changed` (astrid/sdk/timeline/commit.py:929, raised via commit.py:1590).
+#    Commit 7409c71f9 ("HF-4445: keep ABI-1 fork records native ...", PR #791,
+#    13 Dec 2026), an ancestor of the plan head, changed
+#    astrid/sdk/timeline/_commit_patch.py:642-647 so a legacy (ABI-1) step that
+#    contains occurrence.fork skips the commit.effect pins
+#    (`if self.v2 or (self.active and not fork_step)`). The record then keeps
+#    exactly the four native bindings the verifier compares at commit.py:899-929.
+#    The `runtime_abi` fixture (tests/sdk/test_timeline_commit_provider.py:38) is
+#    not implicated, restore_native_fork (commit.py:794) is not wrong, and ABI-1
+#    is not retired. Reverting only _commit_patch.py to f7efe996 reproduces the
+#    fork_abi1 failures locally.
+#
+# 2. The 4 remaining ids fail on the fps typed-location check, a distinct cause:
+#      tests/editing_conformance/test_authoring_item_observation_boundary.py::
+#        test_retained_source_copy_inverse_passes_the_same_runtime_validator[False|True]
+#      tests/editing_conformance/test_authoring_undo_projection.py::
+#        test_final_stage_uses_authenticated_parent_after_retained_pin_removal[False|True]
+#    First failure: `CommitRejected: candidate: all authored fps declarations must
+#    retain their typed locations` (astrid/sdk/timeline/validation.py:348, from
+#    validation.py:928). Both share the `retained_copy` fixture
+#    (tests/editing_conformance/test_authoring_undo_projection.py:102): an empty
+#    baseline receives a source timeline with config.output.fps = 30000/1001
+#    (tests/sdk/test_timeline_commit_provider_document.py:27), then the copy is
+#    undone. The copy writes parent['config'] wholesale
+#    (astrid/sdk/timeline/native_timeline_duplicate.py:83-87), introducing
+#    parent.config.output.fps; the inverse writes parent['config'] wholesale back.
+#    On the undo, authenticated_copy is False (op timeline.inverse), so
+#    _validate_fps runs and finds parent.config.output.fps missing;
+#    _authenticated_initialization_fps_removals (validation.py:226-287) does not
+#    excuse it - it needs a granular ['config','output'] write (validation.py:238-245)
+#    on a timeline.init/clip.set/track.set step (validation.py:263-276), while the
+#    copy's op is timeline.duplicate and its write path is ['config']. The sibling
+#    shot fps is excused by _authenticated_deleted_shot_fps_removals
+#    (validation.py:290-330), leaving only the parent slot missing.
+#
+# Proposed fix (product, outside this card's scope): teach
+# _authenticated_initialization_fps_removals to recognise a timeline.duplicate step
+# whose parent['config'] write introduces output.fps, mirroring the timeline.init
+# branch. Kind: product-bug. Proof: the 4 ids go green with no assertion change.
+#
 from __future__ import annotations
 
 import copy
