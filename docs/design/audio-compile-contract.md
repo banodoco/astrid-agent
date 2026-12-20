@@ -10,7 +10,7 @@ Reference for "audible today": `origin/main` e51595c6. The Python compiler is `a
 
 1. **One export contract, three projections.** Agent owns the export projection rules. App and Runtime retain their own projection implementations; shared golden vectors assert that the three projections agree on the covered timing and media-kind behavior. The vectors establish conformance for those cases, not a single shared code path.
 2. **Gain is multiplicative**: `child x occurrence`. Examples: 0.8 x 0.5 = 0.4; 1.5 x 2 = 3.
-3. **For audio clips, `source_offset` and occurrence `speed` follow main's audible playback**, not App's former adapter. Main ignores both on the playback path, so the compiler keeps them as metadata. Metadata-only is acceptable here only because main does not change what is heard. Visual clips use the media-specific placement rule below.
+3. **For audio clips, the occurrence `source_offset` enters the child's source window; occurrence `speed` stays metadata only.** Linked sound is the child audio of one occurrence: its projected start is the occurrence start plus its child `at`, and its source in-point is the child `from` plus the occurrence's millisecond `source_offset` on the source clock, exactly, with no millisecond or frame rounding (Plan 136 audio.md rule 1 and vector V5; Lead ruling option A, 2026-12-13, astrid-dev issue 4341). This retires the earlier audio-only "source offset is metadata-only" rule in the Agent, App and Runtime; the offset also stays in the provenance metadata. Occurrence `speed` still follows main's audible playback (child `speed` only), so vectors 8 and 9 are unchanged. Films whose audio occurrences carry a non-zero source offset now sound different; see `docs/design/owner-film-differences.md`. Visual clips use the media-specific placement rule below.
 4. **Fades use one continuous, source-time envelope** for App preview and Agent export. The public Composition `applyAudioEnvelope` is the policy (03:20). The normal render route now crosses the trusted prepared-source boundary; pure projection still cannot invent `audio.render_source`, and an unprepared or mismatched source refuses `ENVELOPE_UNRENDERED`.
 5. **Fade `curve=` is HONOURED in the unified path** (orchestrator 04:24Z). The author's `curve=NAME` is kept as `params.fadeInCurve` / `params.fadeOutCurve` and the envelope applies it. Main's playback ignores it, so main's audible fades are always linear. This is a deliberate change for films that use `curve=`; they are listed in `docs/design/owner-film-differences.md`.
 
@@ -20,7 +20,7 @@ Reference for "audible today": `origin/main` e51595c6. The Python compiler is `a
 |---|---|---|---|
 | Gain | `shot_composition_projection.py:359-363`: `clip.volume = clip.volume (default 1) * occurrence.gain`, written only when the child has a volume or the gain is not 1 (so an absent volume stays unity, not an invented 1.0) | `AudioTrack.tsx:43-45`: `baseVolume = track.volume * clip.volume`, zero when the track is muted | Multiplicative. **Applied.** |
 | Mute | `shot_composition_projection.py:364-365`: `volume = 0` | same `baseVolume` path | Silence. **Applied.** |
-| `source_offset` | `shot_composition_projection.py:353`: kept only in `app.astrid_shot_composition.source_offset`. The child window is computed from the child's own `from`/`to`/`hold` (`:316-326`). | `AudioTrack.tsx:75` uses `computeMediaTrim(clip)`, and `lib/trim.ts:4-18` reads only `clip.from` and `clip.to`. The occurrence offset is never read. | Metadata only. **Not applied.** `tests/timeline/test_shot_composition_projection.py:47` asserts `from == 2` while `:50` keeps `source_offset == 7` as metadata. |
+| `source_offset` | On main: kept only in `app.astrid_shot_composition.source_offset`; the child window came from the child's own `from`/`to`/`hold`. Now (decision 3, Plan 136 SWN-5): `_project_clip` adds the occurrence offset to the child `from`/`to` for audio as for visual clips, and keeps it in the metadata. | `AudioTrack.tsx:75` uses `computeMediaTrim(clip)`, and `lib/trim.ts:4-18` reads only `clip.from` and `clip.to`, so the offset reaches playback through the compiled `from`/`to`. | **Applied** to the source window (changed from main; vector 7 `source-offset-trims-linked-audio`). |
 | Occurrence `speed` | `shot_composition_projection.py:305-307` says the placement speed is a placement property and the child's speed stays intact. `:316` reads child speed only. `:354` stores the occurrence speed as metadata. | `AudioTrack.tsx:76`: `playbackRate = clip.speed` (child only) | Metadata only. **Not inherited.** |
 | Fades (`params.fadeIn/fadeOut`) | The duration is stored as the value. `clip_fields.py:358` drops the curve from the value (`raw, _curve = _audio_fade_parts(raw)`), but the curve itself is persisted at `params.fadeInCurve` / `params.fadeOutCurve` (`clip_fields.py:513-518`, written by `cli.py:3069-3070`; absent means linear). | `AudioTrack.tsx:48-70`: linear only, with a per-frame `volume(frame)` callback (`frame / fadeInFrames`). The stored curve never reaches playback. | Target: continuous source-time envelope (decision 4) with the curve applied (decision 5). This is a deliberate change from main's frame-step, recorded as ledger row VW-AUDIO-STEP. Main's per-frame step can be up to about 0.7 dB off mid-fade. |
 
@@ -32,7 +32,7 @@ The source clock follows what main plays, and nothing else:
 
 - `source_from` = the public `computeMediaTrim(compiledClip, fps).trimBefore / fps`, not raw `from`. The public helper rounds to a frame (`composition/typescript/src/lib/trim.ts`), so `from=0.125` gives trimBefore 4 at both 30 and 30000/1001 fps and the origin is `4/30` or `4/(30000/1001)`; `from=0.05` gives trimBefore 2 at 30 and 1 at 30000/1001. Those distinct origins must reach prepared-source admission unchanged.
 - `playback_rate` = the public `getSanitizedPlaybackRate(compiledClip.speed)` (the child's `speed`; absent means 1).
-- The occurrence `source_offset` and occurrence `speed` are **not** clock inputs (decision 3).
+- The occurrence `source_offset` reaches the clock only through the compiled `from` (decision 3); occurrence `speed` is **not** a clock input.
 - Gain is never part of the clock. Constant base gain (`track.volume * clip.volume * occurrence.gain`) is passed separately from the envelope.
 
 ## Curve semantics (decision 5)
@@ -56,7 +56,7 @@ Vectors 1-11 and 15 are the shared audio set; each is reconciled against Viewing
 | 4 | gain-unity-keeps-volume-absent | absent / gain 1 | no volume key | pass |
 | 5 | gain-zero-is-silent-not-absent | absent / gain 0 | volume 0 | pass |
 | 6 | muted-occurrence-silences-child-gain | volume 0.8 / gain 0.5, muted | volume 0, muted true | pass |
-| 7 | source-offset-is-metadata-only | trim 0.125..1.125 / source_offset 350 (ms) | trim unchanged; offset 350 as metadata | pass |
+| 7 | source-offset-trims-linked-audio | trim 0.125..1.125 / source_offset 350 (ms) | trim 0.475..1.475; offset 350 also as metadata | pass |
 | 8 | occurrence-speed-not-inherited | child speed absent / speed 1.5 | speed absent; 1.5 as metadata | pass |
 | 9 | child-speed-wins-over-occurrence-speed | speed 2 / speed 1.5 | speed 2; 1.5 as metadata | pass |
 | 10 | fade-in-needs-prepared-envelope-source | params.fadeIn 0.5 | `audio.render_source` present after trusted preparation | pass |
@@ -66,18 +66,18 @@ Vectors 1-11 and 15 are the shared audio set; each is reconciled against Viewing
 | 14 | linear-fade-has-no-curve-key | fadeIn 0.5, no curve | `params.fadeInCurve` absent | pass |
 | 15 | gain-unity-keeps-child-volume | volume 0.8 / gain 1 | volume 0.8 | pass |
 
-Vectors 1-9 and 12-14 pass on the current projection. Vectors 1-9 are main's behaviour. Vectors 12-14 pin the curve as metadata that survives compilation. Vectors 10-11 pass when the projected clips are handed to the existing trusted normal-audio preparation boundary; they do not claim that pure projection itself creates a source. The preparation path uses the public envelope policy and attempt-owned output, while the direct consumer still rejects an absent or mismatched prepared source.
+Vectors 1-9 and 12-14 pass on the current projection. Vectors 1-6 and 8-9 are main's behaviour; vector 7 is the deliberate change of decision 3 (formerly `source-offset-is-metadata-only`). Vectors 12-14 pin the curve as metadata that survives compilation. Vectors 10-11 pass when the projected clips are handed to the existing trusted normal-audio preparation boundary; they do not claim that pure projection itself creates a source. The preparation path uses the public envelope policy and attempt-owned output, while the direct consumer still rejects an absent or mismatched prepared source.
 
 The vector test now checks an absent dotted key with `_lookup(...) is None`. The old `key not in clip` check only looked at top-level keys and would have passed for `params.fadeInCurve` regardless of its value.
 
-The occurrence-offset and occurrence-speed rows (7-8) pin the audio-only metadata rule. App and Runtime apply the same media-specific split; their visual projections apply occurrence placement as described below.
+Row 7 pins the applied audio source offset and row 8 the audio-only speed metadata rule. App and Runtime apply the same media-specific split; their visual projections apply occurrence placement as described below.
 
 ## Media-specific occurrence timing
 
 The occurrence timing fields have distinct playback rules by media kind:
 
 - **Visual clips:** add the occurrence's millisecond `source_offset` to the child's source window once. A child `speed` takes precedence; otherwise inherit the occurrence `speed`. Clip duration and the applicable occurrence cap are computed with that effective speed.
-- **Audio clips:** leave the occurrence `source_offset` and occurrence `speed` as metadata. Preserve child trims and child `speed`; an absent child speed keeps the normal playback default of 1.
+- **Audio clips:** add the occurrence's millisecond `source_offset` to the child's source window once, exactly as for visual clips (decision 3). Leave occurrence `speed` as metadata; preserve child `speed`, and an absent child speed keeps the normal playback default of 1.
 - A declared domain track kind (`audio` or `visual`) classifies the clip first, regardless of the track ID. Parent output-track definitions win an ID collision; otherwise the child's declared track kind is carried into the projection. When no usable track kind exists, an explicit audio clip type or the selected asset's audio media type can identify audio. Asset fallback requires an exact asset ID match, and track-name strings do not determine media kind.
 
 The byte-identical vector set in `tests/editing_conformance/fixtures/occurrence_media_projection.json` is exercised through the Agent's canonical and Runtime-parent projectors, and copied unchanged to the App and Runtime test fixtures. It covers a nonzero trim and offset, inherited and child-overridden rates, trim and hold caps at a two-second occurrence window aligned with the next same-lane occurrence, audio classification from a child-only track with no clip or asset hint, parent-kind precedence on a same-ID collision, a nonstandard audio track ID, audio-kind inference from asset and clip metadata, unchanged standalone parent media, and preserved source registry identity.
@@ -93,23 +93,23 @@ Source: Viewing's `shotCompositionAudio.fixture.json` (11 rows, base clip `from 
 | 3 mute, child 0.8, gain 0.5 | 6 muted-occurrence-silences-child-gain | same: volume 0, muted metadata |
 | 4 child 0.8 x gain 0.5 | 1 gain-child-x-occurrence | same: 0.4 |
 | 5 child 1.5 x gain 2 | 2 gain-boost-x-occurrence | same: 3 |
-| 6 source_offset **350** | 7 source-offset-is-metadata-only | **differed in value** (ours was 0.35); now 350, see the unit decision below. Same rule: trim unchanged, offset kept as metadata |
+| 6 source_offset **350** | 7 source-offset-trims-linked-audio (formerly source-offset-is-metadata-only) | **differed in value** (ours was 0.35); now 350, see the unit decision below. The rule has since changed (decision 3): the offset now trims the audio source window |
 | 7 occurrence speed 1.5, child absent | 8 occurrence-speed-not-inherited | same: child speed absent, 1.5 metadata |
 | 8 hold 10 capped at next occurrence | none | Viewing-only: a projection cap, not audio policy. Covered by Viewing's corpus map (hold 7.5); not duplicated |
 | 9 trim to 10.125 capped | none | Viewing-only, same reason (to 7.625) |
 | 10 params fades 0.1 in/out on .05..0.55 | 10 and 11 (fade 0.5, from 0) | differs: combined vs separate, other durations and origin. The authored combined case remains a clock counterexample; the two current vectors use the trusted preparation boundary. Viewing's `.05` origin is the clock counterexample above |
 | 11 `effects:[{fade_in,fade_out}]` | none | Viewing-only: opaque shape, no public envelope, no compiler rule to pin |
 
-Ours without a Viewing counterpart: 4 (unity keeps volume absent), 5 (gain 0 is silent), 9 (child speed beats occurrence speed), 12-14 (curve). No disagreement on any scalar rule (gain, mute, metadata-only offset/speed).
+Ours without a Viewing counterpart: 4 (unity keeps volume absent), 5 (gain 0 is silent), 9 (child speed beats occurrence speed), 12-14 (curve). No disagreement on any scalar rule (gain, mute, metadata-only speed) at reconciliation; the offset rule was later changed by decision 3.
 
 **Unit decision: occurrence `source_offset` is milliseconds. 350 is canonical; 0.35 was our error.** Evidence in the tree:
 
 - Runtime `runtime_protocol/visual_seam.py:291-294` reads `source_offset` (alias `source_offset_ms`, or the `{start,end}` start) and divides by 1000.
 - App `shotCompositionProjection.ts:361` converts `sourceOffsetMs / 1000` to seconds; `shotCompositionAdapter.ts:245-246` feeds it `occurrence.source_offset`.
 - Agent `shot_composition_migration.py:779` accepts the legacy name `source_offset_ms`; authoring placements carry `source_offset: {start, end}` beside `duration_ms`.
-- Agent `shot_composition_projection.py:353` passes the value through verbatim, so the compiler is unit-agnostic. Only the consumers that apply it scale, and they scale from milliseconds. Nothing treats it as seconds.
+- Agent `shot_composition_projection.py` (`_source_offset_seconds`) reads the value as milliseconds and divides by 1000 when it applies it to the source window (visual clips, and audio clips since decision 3); the provenance metadata keeps the authored value verbatim. Nothing treats it as seconds.
 
-Our 0.35 read a milliseconds field as seconds. The compiler result is identical either way (metadata only), so only the fixture value and this note change.
+Our 0.35 read a milliseconds field as seconds. At reconciliation the compiler result was identical either way (metadata only); since decision 3 applies the offset to audio, the millisecond unit now matters for audio too.
 
 ## ENVELOPE_UNRENDERED preparation boundary
 
