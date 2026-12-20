@@ -2109,6 +2109,7 @@ class GenerationFacade:
             require_generation_target_readiness,
             select_generation_target,
         )
+        from astrid.packs.generation.extensions.points.machine_protocol import MAX_LIFETIME_S
 
         requested_align = controls.pop('align', None)  # None: not asked for; RunPod then aligns, local checks
         align = _align_mode(requested_align or 'check')
@@ -2636,15 +2637,19 @@ class GenerationFacade:
             readiness['entry'].update(preview)
             if align == 'trust':
                 readiness['alignment'] = {'mode': 'trust', 'verified': False}
+            if is_remote_target:
+                # A paid quote and an ordinary dry run run the same admitted
+                # local validate_policy as submission (no binding or transport),
+                # so a readiness never appears validated while its provider
+                # policy is unchecked.
+                placement_policy = _machine_policy(admitted, engine=remote_engine, consent=code_consent, preview=True)
+                if MAX_LIFETIME_S in placement_policy:
+                    # The preview names the one bound its submission carries:
+                    # a per-call preview and the job it precedes are one
+                    # pinned placement, bound alike.
+                    readiness["target"][MAX_LIFETIME_S] = placement_policy[MAX_LIFETIME_S]
             if not quote:
-                if is_remote_target:
-                    # Ordinary dry-run readiness must not appear validated
-                    # while the provider policy is unchecked: run the same
-                    # local validate_policy as submission (no binding or
-                    # transport) and refuse an invalid policy here.
-                    _machine_policy(admitted, engine=remote_engine, consent=code_consent, preview=True)
                 return readiness
-            placement_policy = _machine_policy(admitted, engine=remote_engine, consent=code_consent, preview=True)
 
         from vibecomfy.workflow_bundle import emit_bundle
         if source_ref is None:
