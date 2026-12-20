@@ -208,11 +208,11 @@ def _tool_bin(tmp_path: Path, with_uv: bool) -> Path:
             '  "venv "*) for a; do v="$a"; done; mkdir -p "$v/bin"; ln -sf "$PY" "$v/bin/python"\n'
             '    printf \'#!/bin/sh\\nwhile [ $# -gt 0 ]; do [ "$1" = --realm-root ] && { mkdir -p "$2"; : > "$2/realm.sqlite3"; }; shift; done\\n\' > "$v/bin/astrid-runtime"\n'
             '    chmod +x "$v/bin/astrid-runtime"; printf "home = /tmp\\n" > "$v/pyvenv.cfg";;\n'
-            '  "pip install") for a; do case "$a" in */src/astrid-agent) stage="${a%/src/astrid-agent}";; src/astrid-agent) stage=".";; esac; done\n'
-            '    if [ -n "${stage:-}" ]; then\n'
-            "    site=\"$(\"$ASTRID_VENV/bin/python\" -c 'import sysconfig; print(sysconfig.get_paths()[\"purelib\"])')\"\n"
-            '    mkdir -p "$site/astrid/core/generation"; cp "$stage"/src/astrid-agent/astrid/core/generation/*.py "$site/astrid/core/generation/"\n'
-            '    cp -R "$stage"/src/runpod-lifecycle/src/runpod_lifecycle "$site/"; fi;;\n'
+            '  "pip install") site="$("$ASTRID_VENV/bin/python" -c \'import sysconfig; print(sysconfig.get_paths()["purelib"])\')"\n'
+            '    mkdir -p "$site"; for a; do case "$a" in\n'
+            '      */src/astrid-agent|*/src/astrid-runtime) printf \'%s\\n\' "$a" >> "$site/_astrid_src.pth";;\n'
+            '      */src/runpod-lifecycle) printf \'%s\\n\' "$a/src" >> "$site/_astrid_src.pth";;\n'
+            '    esac; done;;\n'
             "esac\nexit 0\n"
         )
         uv.chmod(0o755)
@@ -233,6 +233,14 @@ def _boot(tmp_path: Path, extra: dict, with_uv=True) -> subprocess.CompletedProc
     gen.mkdir(parents=True, exist_ok=True)
     for name in PROBE_MODULES:
         (gen / name).write_text(PROBE_TEXT[name])
+    # The payload's source_install_current requires these four to resolve to the src/ trees, so the
+    # fixture must present them as real packages (the uv stub adds the src/ dirs to the venv path).
+    for pkg in ("astrid-agent/astrid", "astrid-agent/astrid_runtime_client",
+                "astrid-runtime/astrid_runtime", "astrid-runtime/runtime_protocol"):
+        (src / pkg).mkdir(parents=True, exist_ok=True)
+        (src / pkg / "__init__.py").write_text(f"# fixture {Path(pkg).name}\n")
+    for d in (src / "astrid-agent" / "astrid" / "core", gen):
+        (d / "__init__.py").write_text("# fixture namespace\n")
     lock_dir = src / "astrid-agent" / "requirements"
     lock_dir.mkdir(parents=True, exist_ok=True)
     (lock_dir / "runtime.lock").write_text((_REPO_ROOT / "requirements" / "runtime.lock").read_text())
