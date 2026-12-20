@@ -69,8 +69,8 @@ class _BuiltinH3Transport:
         _validate_h3_prepared_handoff(inputs, files)
 
 
-def _normalized_build_workflow(built: Mapping[str, Any], job_dir: Path) -> Path:
-    """One workflow path for a minimal or supplied build result.
+def _normalized_build_bundle(built: Mapping[str, Any], job_dir: Path) -> Path:
+    """One bundle path for a minimal or supplied build result.
 
     A minimal build returns only the graph; its bundle is emitted beside the
     job. A supplied bundle is accepted only after it agrees with the returned
@@ -92,7 +92,7 @@ def _normalized_build_workflow(built: Mapping[str, Any], job_dir: Path) -> Path:
         from vibecomfy.workflow_bundle import emit_bundle
 
         emit_bundle(graph, emitted / "workflow.py", {"operation": "authored"})
-        return emitted / "workflow.py"
+        return emitted
     path = Path(bundle)
     workflow = path / "workflow.py" if path.is_dir() else path
     if not workflow.is_file():
@@ -105,7 +105,7 @@ def _normalized_build_workflow(built: Mapping[str, Any], job_dir: Path) -> Path:
             raise JobFileError(f"entry build returned an unreadable bundle: {exc}") from exc
         if _canonical_bundle_value(graph).workflow != supplied:
             raise JobInputError("entry build bundle differs from the returned graph")
-    return workflow
+    return path
 
 
 def run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_identity: str,
@@ -495,7 +495,8 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
                 or execution_context.get("attempt_id") != attempt):
             raise JobInputError("build execution context differs from the current task or attempt")
         execution_context = dict(execution_context)
-    local_admission = named == "h3" and execution_context is None
+    transport = _admitted_transport(described)
+    local_admission = transport is not None and execution_context is None
     if local_admission and admit_build is None:
         raise JobInputError("H3 requires a complete trusted build execution context")
     try:
@@ -510,8 +511,8 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
     mode = description.get("mode") or mode
     if not isinstance(mode, str):
         raise JobInputError(f"entry {named!r} did not resolve a mode")
-    if named == "h3":
-        _validate_h3_prepared_handoff(inputs, files)
+    if transport is not None:
+        transport.validate_prepared_source(inputs, files)
     # (c) readiness and target schema, on the machine that runs the job. The pod has no attached
     # target client, which is the controller's managed-placement case (client None).
     prerequisite = SimpleNamespace(id=named, modes={mode: SimpleNamespace(
@@ -527,7 +528,7 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
 
         build_entry = {**described, "hooks": {**hooks, "build": partial(
             hooks["build"], local_native_bindings=bindings or {})}}
-    elif named == "h3" and execution_context is not None and files.get("managed_assets"):
+    elif transport is not None and execution_context is not None and files.get("managed_assets"):
         from functools import partial
 
         from astrid.packs.vibecomfy.asset_manifest import read_archive
@@ -537,7 +538,7 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
             build_entry = {**described, "hooks": {**hooks, "build": partial(
                 hooks["build"], archived_bindings=archive)}}
     run_files = dict(files)
-    if named == "h3":
+    if transport is not None:
         # The managed source was verified above. The hook binds its identical
         # archived copy through managed_assets, avoiding a second input path.
         run_files.pop("source_video", None)
@@ -556,8 +557,11 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
                 proposal = getattr(built.get("transport"), "build_commitment", None)
                 execution_context = admit_build(proposal)
                 task, attempt = execution_context["task_id"], execution_context["attempt_id"]
-            workflow, workflow_inputs = Path(built["bundle"]) / "workflow.py", dict(built["bindings"])
-            if named == "h3" and execution_context is not None:
+            bundle = _normalized_build_bundle(built, job_dir)
+            built = {**built, "bundle": str(bundle)}
+            workflow = bundle / "workflow.py" if bundle.is_dir() else bundle
+            workflow_inputs = dict(built["bindings"])
+            if transport is not None and execution_context is not None:
                 # The selected bundle is writable. Fix its expectation from
                 # independently authenticated retention before discovery or
                 # execution can change that copy, never from the selection.
@@ -609,7 +613,7 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
                     raise JobInputError("build commitment forbids replacement of admitted native bindings")
                 # Native bindings belong to the chosen graph, never to the public
                 # entry schema. Replay the controller's resolved seed and controls.
-                if named != "h3" or execution_context is None:
+                if transport is None or execution_context is None:
                     for name, value in bindings.items():
                         built["workflow"].set_input(name, value)
                     from vibecomfy.workflow_bundle import emit_bundle
@@ -622,19 +626,16 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
             manifest = entries.requirements({**chosen, "bundle": built["bundle"]}, inputs)
             entries.target_schema(described, built["workflow"], None, align=align)
             if assets:
-                import zipfile
-
-                from astrid.packs.vibecomfy.asset_manifest import build_asset_manifest
-                lineage = getattr(built.get("transport"), "lineage", None) if named == "h3" else None
+                from astrid.packs.vibecomfy.asset_manifest import (
+                    build_asset_manifest,
+                    write_manifest_archive,
+                )
+                lineage = getattr(built.get("transport"), "lineage", None) if transport is not None else None
                 binding_types = {name: row["binding_type"] for name, row in admitted_assets.items()
-                                 if "binding_type" in row} if named == "h3" and execution_context is not None else {}
+                                 if "binding_type" in row} if transport is not None and execution_context is not None else {}
                 asset_manifest = build_asset_manifest(assets, lineage=lineage, binding_types=binding_types)
                 archive = job_dir / "assets.zip"
-                with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zipped:
-                    zipped.writestr("manifest.json", json.dumps(asset_manifest))
-                    members = {row["member"]: assets[row["binding"]] for row in asset_manifest["assets"]}
-                    for member, asset in members.items():
-                        zipped.write(asset, member)
+                write_manifest_archive(asset_manifest, assets, archive)
                 run_files["managed_assets"] = str(archive)
                 workflow_inputs = {k: v for k, v in workflow_inputs.items() if k not in assets}
         else:
