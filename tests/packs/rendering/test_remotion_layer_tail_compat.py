@@ -78,6 +78,7 @@ const modules = {
     jsx: (type, props) => ({type, props}),
     jsxs: (type, props) => ({type, props}),
   },
+  react: {useMemo: factory => factory()},
   remotion: {Composition, Sequence, useVideoConfig: () => ({fps: 30})},
   '@remotion/media': {Video},
   '@banodoco/timeline-composition': {
