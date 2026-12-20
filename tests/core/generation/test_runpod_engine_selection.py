@@ -340,6 +340,19 @@ def test_uncovered_entry_selects_recipe():
     assert entries.runpod_engine(entry) == 'comfyui'
 
 
+def test_real_entry_declares_its_engine_beside_a_second_recipe(monkeypatch):
+    """A resolved entry carries its declared engine, so two RunPod rows still resolve by identity.
+
+    W2 adds the Wan2GP ``linux-x86_64-cu130`` row; the real ``h3`` and ``ltx2_3_i2v``
+    entries must keep resolving to their own engine rather than being refused.
+    """
+    monkeypatch.setattr(entries, 'runpod_engines', lambda: ('comfyui', 'wan2gp'))
+    for entry_id in ('h3', 'video/ltx2_3_i2v'):
+        entry = entries.find_entry(entry_id)
+        assert entry is not None and entry['engine'] == 'comfyui'
+        assert entries.runpod_engine(entry) == 'comfyui'
+
+
 def test_engine_choice_is_by_declared_identity_not_recipe_order(monkeypatch):
     monkeypatch.setattr(entries, 'runpod_engines', lambda: ('comfyui', 'wan2gp'))
     assert entries.runpod_engine({'id': 'x', 'engine': 'wan2gp'}) == 'wan2gp'

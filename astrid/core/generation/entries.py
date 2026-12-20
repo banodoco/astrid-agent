@@ -19,6 +19,10 @@ logger = logging.getLogger(__name__)
 _KINDS = frozenset({'image', 'video', 'audio'})
 # Mode tried first when an entry declares modes but the caller names none, per kind.
 _DEFAULT_MODE_CANDIDATES = {'image': ('t2i',), 'video': ('t2v',), 'audio': ('music',)}
+# The engine every local workflow declaration runs on. ``describe_entry`` states the same
+# default; ``find_entry`` carries it so a resolved entry declares its engine to callers
+# such as ``runpod_engine`` without re-deriving it from the source.
+WORKFLOW_ENGINE = 'comfyui'
 
 
 class MissingRequiredEntryInputsError(ValueError):
@@ -309,8 +313,11 @@ def find_entry(entry_id: str, *, _discovery: _EntryDiscovery | None = None) -> d
     if len(matches) > 1:
         raise ValueError(f'ambiguous workflow entry {entry_id!r}')
     if matches:
-        return {**matches[0], 'source': 'user-entry'}
-    return next(iter(ready_rows()), None)
+        return {**matches[0], 'source': 'user-entry', 'engine': WORKFLOW_ENGINE}
+    row = next(iter(ready_rows()), None)
+    # A resolved local workflow entry declares its engine, so callers never re-derive it
+    # from a source that is not present on a real row (``describe_entry`` states the same).
+    return None if row is None else {**row, 'engine': WORKFLOW_ENGINE}
 
 
 def _input_type(value: Any) -> str:
@@ -661,7 +668,7 @@ def describe_entry(entry_id: str, mode: str | None = None, *, registry: Any = No
         modes = entry['modes']
         if not modes or entry.get('kind') not in _KINDS:
             raise ValueError(f'entry {entry_id!r} kind or mode requires review')
-        base = {'id': entry_id, 'kind': entry['kind'], 'source': 'workflow', 'engine': 'comfyui',
+        base = {'id': entry_id, 'kind': entry['kind'], 'source': 'workflow', 'engine': WORKFLOW_ENGINE,
                 **({'default_mode': entry['default_mode']} if entry.get('default_mode') in modes else {}),
                 **({'license_notice': entry['license_notice']} if entry.get('license_notice') else {})}
         if entry.get('inputs') and entry.get('contribution'):
@@ -674,7 +681,7 @@ def describe_entry(entry_id: str, mode: str | None = None, *, registry: Any = No
     else:
         modes = list(catalog.modes)
         base = {'id': entry_id, 'kind': catalog.modality, 'source': 'catalog',
-                'engine': 'comfyui' if any('local' in spec.backends for spec in catalog.modes.values()) else None}
+                'engine': WORKFLOW_ENGINE if any('local' in spec.backends for spec in catalog.modes.values()) else None}
         schemas = {name: _catalog_inputs(catalog.modality, spec, name) for name, spec in catalog.modes.items()}
     if mode is not None and mode not in modes:
         raise ValueError(f'entry {entry_id!r} does not support mode {mode!r}')
