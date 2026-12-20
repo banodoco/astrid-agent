@@ -1738,6 +1738,7 @@ def test_vendored_runtime_client_preserves_server_failure_diagnostic():
     assert failure.value.details == {"retryable": False}
 
 
+@pytest.mark.usefixtures("restore_generic_host_stop_handlers")
 def test_cli_writes_terminal_correlated_registration_failure_marker(
     tmp_path, monkeypatch, capsys
 ):
