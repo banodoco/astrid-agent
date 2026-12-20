@@ -27,6 +27,11 @@ def test_bootstrap_reuses_only_the_selected_interpreter(
     monkeypatch.delenv("ASTRID_REMOTION_PROJECT_DIR", raising=False)
     source = tmp_path / "source"
     (source / "astrid" / "packs").mkdir(parents=True)
+    resources = source / "astrid" / "resources"
+    resources.mkdir()
+    shipped_resources = Path(__file__).resolve().parents[2] / "astrid" / "resources"
+    for name in ("astrid-beta-capabilities.json", "runtime.lock.json"):
+        (resources / name).write_bytes((shipped_resources / name).read_bytes())
     selected_python = "/selected-venv/bin/python"
     if use_override:
         override_python = tmp_path / "override-venv" / "bin" / "python"
