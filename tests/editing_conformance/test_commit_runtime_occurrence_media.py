@@ -195,12 +195,12 @@ def editing(request, tmp_path, monkeypatch, operation, media_owner, source_bytes
         internal = document['internal_timeline_revisions'][0]
         internal['payload'].pop('source_window')
         internal['timeline_id'] = 'film'
-        internal['payload']['output']['fps'] = 24
+        internal['payload']['output'] = {'resolution': '1280x720', 'fps': 24, 'file': 'output.mp4'}
         internal['payload']['registry']['assets']['picture'].update(type=kind)
         if kind == 'video':
             internal['payload']['clips'][0].update({'from': 2, 'to': 6, 'hold': 4, 'speed': 2})
         parent = document['parent_revision']['payload']
-        parent['config']['output']['fps'] = 24
+        parent['config']['output'] = {'resolution': '1280x720', 'fps': 24, 'file': 'output.mp4'}
         if media_owner == 'parent':
             parent['registry']['assets']['picture']['type'] = kind
             for rows in (parent['clips'], parent['config']['clips']):
