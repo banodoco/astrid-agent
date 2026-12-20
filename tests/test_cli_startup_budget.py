@@ -91,12 +91,12 @@ _GENERATE_HELP = (
     "from astrid.core.gateway import main; raise SystemExit(main(['generate', '--help']))"
 )
 
-# Card budget: ``generate --help`` under 150 ms of import work. The measured
-# value on the Release 19 host is about 165-175 ms; the residual is the eager
-# ``astrid.core.contracts`` package import (about 69 ms, outside this card's
-# file scope) and is tracked as ``SP-27c``. The CI ceiling records what this
-# card actually held, not the card's target.
-_GENERATE_HELP_SELF_US = 200_000
+# Card budget: ``generate --help`` under 150 ms of import work (Plan 54 SP-27).
+# ``SP-27b`` held about 165-175 ms and left the eager ``astrid.core.contracts``
+# package import in the trace; ``SP-27c`` made that package's re-exports lazy,
+# which dropped the ``schema``/``artifact_types``/``identifiers`` stack and
+# brought the measured value on the Release 19 host to about 105-110 ms.
+_GENERATE_HELP_SELF_US = 150_000
 
 
 def test_generate_help_skips_the_generation_stack() -> None:
@@ -114,6 +114,60 @@ def test_generate_help_skips_the_generation_stack() -> None:
         assert self_us < _GENERATE_HELP_SELF_US, (
             f"generate --help import work {self_us / 1000:.0f} ms over {_GENERATE_HELP_SELF_US / 1000:.0f} ms"
         )
+
+
+# Eager ``astrid.core.contracts`` submodules SP-27c took off the help path. The
+# help path still needs ``astrid.core.contracts.errors`` (the gateway error
+# boundary imports it directly), which is why only the package's other
+# re-exports are forbidden here.
+_FORBIDDEN_ON_GENERATE_HELP_LAZY_CONTRACTS = (
+    "astrid.core.contracts.schema",
+    "astrid.core.contracts.artifact_types",
+    "astrid.core.contracts.identifiers",
+    "astrid.core.contracts.scoped_config",
+    "astrid.core.contracts.writer",
+    "astrid.core.contracts.project_theme",
+    "astrid.core.contracts.managed_generation_result",
+)
+
+
+def test_generate_help_skips_the_eager_contracts_package() -> None:
+    """SP-27c: the contracts package is imported, its submodules are not."""
+    modules, _self_us, _stdout = _importtrace(_GENERATE_HELP)
+
+    offenders = sorted(
+        {
+            name
+            for name in modules
+            for bad in _FORBIDDEN_ON_GENERATE_HELP_LAZY_CONTRACTS
+            if name.startswith(bad)
+        }
+    )
+    assert offenders == [], f"generate help imported eager contracts submodules: {offenders}"
+
+
+def test_contracts_reexports_are_lazy_and_complete() -> None:
+    """SP-27c: every ``from astrid.core.contracts import X`` still resolves."""
+    script = (
+        "import sys\n"
+        "import astrid.core.contracts as c\n"
+        "eager = sorted(m for m in sys.modules if m.startswith('astrid.core.contracts.'))\n"
+        "missing = [n for n in c.__all__ if getattr(c, n, None) is None]\n"
+        "print('eager=' + ','.join(eager))\n"
+        "print('missing=' + ','.join(missing))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    assert result.returncode == 0, result.stderr
+    fields = dict(line.split("=", 1) for line in result.stdout.split())
+    assert fields["eager"] == "", f"bare contracts import pulled in {fields['eager']}"
+    assert fields["missing"] == "", f"unresolved contracts re-exports: {fields['missing']}"
 
 
 def test_generate_install_comfyui_keeps_its_default_destination(tmp_path, monkeypatch) -> None:
