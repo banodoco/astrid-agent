@@ -676,7 +676,7 @@ def main(argv=None):
             extract.add_argument('--root', required=True)
         if name in ('prepare-python', 'cli'):
             extract.add_argument('--seconds', type=float, default=1800)
-            extract.add_argument('--engine', type=_engine_token, default=HANDOFF_ENGINE)
+            extract.add_argument('--engine', type=_engine_token, default=None)
         if name == 'cli':
             extract.add_argument('cli_args', nargs='+')
     args = parser.parse_args(argv)
@@ -688,6 +688,8 @@ def main(argv=None):
             path = extract_release(args.archive, args.sha256, args.retain)
         else:
             started = time.monotonic()
+            if args.operation in ('prepare-python', 'cli') and args.engine is None:
+                raise ReleaseError('release bootstrap requires an explicit --engine')
             if args.operation == 'start' and any(
                     Path(args.volume) not in Path(path).parents
                     for path in (args.archive, args.retain, args.root)):
@@ -716,8 +718,9 @@ def main(argv=None):
                      '--step-seconds', str(min(args.step_seconds, remaining))])
         print(path)
         return 0
-    except (ReleaseError, OSError, zipfile.BadZipFile, subprocess.TimeoutExpired):
-        print('release verification/build failed', file=sys.stderr)
+    except (ReleaseError, OSError, zipfile.BadZipFile, subprocess.TimeoutExpired) as exc:
+        detail = f': {exc}' if isinstance(exc, ReleaseError) else ''
+        print(f'release verification/build failed{detail}', file=sys.stderr)
         return 1
 
 

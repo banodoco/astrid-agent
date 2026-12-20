@@ -328,3 +328,15 @@ def test_manifest_exact_member_set_and_duplicate_refused(tmp_path):
                     archive.writestr(item, data)
         with pytest.raises(release.ReleaseError):
             release.extract_release(path, hashlib.sha256(path.read_bytes()).hexdigest(), tmp_path / 'retained')
+
+
+def test_release_bootstrap_cli_requires_an_explicit_engine(capsys):
+    """The public CLI must never silently pick a default engine (R195 finding 3)."""
+    base = ['--archive', '/release.zip', '--sha256', 'a' * 64, '--retain', '/retained', '--root', '/engine']
+    for argv in (['prepare-python', *base],
+                 ['cli', *base, '--', 'engines', 'install', '/engine']):
+        assert release.main(argv) == 1
+        assert 'release bootstrap requires an explicit --engine' in capsys.readouterr().err
+    # A conflicting selector is refused even though the canonical arguments name a real engine.
+    assert release.main(['cli', *base, '--engine', 'wan2gp', '--', 'engines', 'install', 'comfyui', '--root', '/engine']) == 1
+    assert 'must select the handoff engine' in capsys.readouterr().err
