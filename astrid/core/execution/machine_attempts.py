@@ -425,12 +425,16 @@ class SubmissionUncertain(MachineRunError):
 
 
 def _mark_paid_transport(journal, attempt):
-    """Distinguish a possible paid call from a reservation refused before transport."""
+    """Distinguish a possible paid call from a reservation refused before transport.
+
+    Idempotent per attempt: the paid boundary may be crossed once, and a second
+    crossing records the same possible call instead of failing the submission.
+    """
     with journal._transaction(attempt) as db:
         if journal._row(db, attempt)["call_id"] is not None:
             raise SubmissionUncertain("a competing lookup already recorded a provider call")
         db.execute("CREATE TABLE IF NOT EXISTS paid_transport (identity TEXT PRIMARY KEY)")
-        db.execute("INSERT INTO paid_transport VALUES(?)", (attempt.idempotency_key,))
+        db.execute("INSERT INTO paid_transport VALUES(?) ON CONFLICT DO NOTHING", (attempt.idempotency_key,))
 
 
 def paid_submission_pending(reference, *, attempt=None):
@@ -511,12 +515,14 @@ def run_per_call(machine, job, *, journal, destination, cancelled, poll_seconds,
         if journal.reserve_submit(attempt):
             if destination.exists() and any(destination.iterdir()):
                 raise MachineRunError("machine destination is not empty")
-            submitting = False
+            reached_transport = False
 
             def check_paid_request():
-                # The cancellation callback can perform Runtime I/O. After it,
-                # reread the host-held approval and account (with expiry and
-                # bounds) and the admitted binding and request before transport.
+                # The last host check before transport. The adapter's cancellation
+                # read and its own policy revalidation run before this, so the
+                # host-held approval and account (with expiry and bounds) and the
+                # admitted binding and request are reread here, once, immediately
+                # before the provider is entered.
                 from astrid.core.generation.placement import PaidCallApproval
 
                 from .host_errors import HostError
@@ -535,22 +541,19 @@ def run_per_call(machine, job, *, journal, destination, cancelled, poll_seconds,
                         or job.require_attempt() != attempt or request != attempt.approval_sha256):
                     raise HostError("paid execution differs from the approved account, project, provider or request")
 
-            def submit_cancelled():
-                # The adapter revalidates policy and checks cancellation before
-                # it enters the provider. Failures up to this point are refusals.
-                nonlocal submitting
-                stop = cancelled()
-                if not stop and not submitting:
-                    if machine.paid:
-                        check_paid_request()
-                        _mark_paid_transport(journal, attempt)
-                    submitting = True
-                return stop
+            def before_paid_call():
+                # The provider is entered only after this returns, so everything
+                # before it stays a refusal and only what follows can be uncertain.
+                nonlocal reached_transport
+                if machine.paid:
+                    check_paid_request()
+                    _mark_paid_transport(journal, attempt)
+                reached_transport = True
 
             try:
-                call_id = machine.submit(job, cancelled=submit_cancelled)
+                call_id = machine.submit(job, cancelled=cancelled, before_paid_call=before_paid_call)
             except Exception as exc:
-                if not submitting:
+                if not reached_transport:
                     raise
                 call_id = _recover_submission(machine, attempt, submit_error=exc)
             _commit_submission(journal, attempt, call_id)

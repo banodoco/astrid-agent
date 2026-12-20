@@ -385,11 +385,11 @@ def test_h3_resolves_to_its_engine_through_the_same_helper(live_machine, monkeyp
 @pytest.fixture
 def burst_pack(tmp_path, monkeypatch):
     """The selected kind is not a pack name. Only policy validation may execute locally."""
-    root = tmp_path / 'cloud_tools'
+    root = tmp_path / 'burst_tools'
     folder = root / 'extensions/generation.machine'
     folder.mkdir(parents=True)
     (root / 'pack.yaml').write_text(
-        "schema_version: 3\nid: cloud_tools\nname: Offline tools\nversion: 1.0.0\n"
+        "schema_version: 3\nid: burst_tools\nname: Offline tools\nversion: 1.0.0\n"
         "pack_api: '2.0'\ndocumentation: {kind: none, reason: Test fixture.}\n"
         "resources:\n  - {kind: extension, path: extensions/generation.machine/burst.yaml}\n"
         "  - {kind: implementation, path: extensions/generation.machine/machine.py}\n")
@@ -405,7 +405,7 @@ class Provider:
         policy['kind'] = 'runpod'
     def binding(self, *, pack_roots, holds, credentials, environ): raise AssertionError
     def for_host(self, adapter): raise AssertionError
-    def submit(self, job, *, cancelled): raise AssertionError
+    def submit(self, job, *, cancelled, before_paid_call=None): raise AssertionError
     def recover(self, attempt): raise AssertionError
     def describe(self, call_id): raise AssertionError
     def poll(self, call_id): raise AssertionError
@@ -440,7 +440,7 @@ def test_per_call_preview_and_submit_use_one_pinned_placement(burst_pack, monkey
                                         dry_run=True, client=client)
     assert not client.calls and len(reads) == 1
     target = preview['target']
-    assert target['placement'] == 'burst' and target['machine_ref'].startswith('cloud_tools.burst@')
+    assert target['placement'] == 'burst' and target['machine_ref'].startswith('burst_tools.burst@')
     assert target['pack_digest'] == pack_digest(burst_pack)
     assert target['paid'] is False and target['lifecycle'] == 'per_call'
     reads.clear()
@@ -448,8 +448,10 @@ def test_per_call_preview_and_submit_use_one_pinned_placement(burst_pack, monkey
                              project='demo', client=client, consent=('user_env',))
     assert len(reads) == 1 and len(client.calls) == 1
     policy = json.loads(client.calls[0][1]['inputs']['placement_policy'])
+    # A per-call policy carries exactly one lifetime bound; the preview names the same one.
     assert policy == {'kind': 'burst', 'engine': target['engine'], 'consent': ['user_env'],
-                      **{key: target[key] for key in ('machine_ref', 'pack_digest', 'lifecycle', 'paid')}}
+                      **{key: target[key] for key in
+                         ('machine_ref', 'pack_digest', 'lifecycle', 'paid', 'max_lifetime_s')}}
 
 
 @pytest.mark.parametrize('options', [{'machine': 'pod-a'}, {'policy': {'idle_timeout_s': 0}}])
