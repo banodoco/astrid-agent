@@ -687,10 +687,13 @@ def _machine_policy(admitted, *, engine, consent, preview=False):
         policy["idle_timeout_s"] = idle
     if admitted.identity.get("lifecycle") == "per_call":
         # One authoritative bound on the call, inside the policy: the worker
-        # digest and the request the host approves both cover it.
-        policy[MAX_LIFETIME_S] = (placement.policy.requested_max_lifetime_s
-                                 if placement.policy.requested_max_lifetime_s is not None
-                                 else DEFAULT_MAX_LIFETIME_S)
+        # digest and the request the host approves both cover it. A requested
+        # bound always travels; a paid call that declares none takes the default.
+        requested = placement.policy.requested_max_lifetime_s
+        if requested is not None:
+            policy[MAX_LIFETIME_S] = requested
+        elif admitted.identity.get("paid"):
+            policy[MAX_LIFETIME_S] = DEFAULT_MAX_LIFETIME_S
     # A preview (dry-run readiness or a paid quote) runs the same admitted
     # local policy check as submission: check_policy only invokes the
     # machine's validate_policy on a copy, with no binding or transport, so
