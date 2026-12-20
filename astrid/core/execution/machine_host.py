@@ -20,6 +20,22 @@ def prepare_machine_inputs(terminal, inputs, build_context, baseline):
     terminal["machine_input_baseline"] = baseline
 
 
+# A paid refusal names the one field that disagreed: it is a custody refusal, never a retry.
+# The quoted dry run is the cheapest record of the request digest, so its hint names the seed
+# pin and the input files that change it.
+_QUOTE_REPLAY_HINT = ("hint: ensure all inputs including --input seed=<N> and input file contents "
+                      "match the quoted dry-run")
+# (MachineAttempt field, the dimension a person can act on)
+_APPROVAL_IDENTITY = (("account_id", "provider account"), ("project_id", "project"),
+                      ("provider_binding", "machine/pack binding"))
+
+
+def _paid_mismatch(dimension: str) -> HostError:
+    """One refusal naming the exact approved dimension that disagreed."""
+    hint = f" ({_QUOTE_REPLAY_HINT})" if dimension == "build or inputs" else ""
+    return HostError(f"paid execution differs from the approved {dimension}{hint}")
+
+
 def _check_paid_job(job, task_data, metadata):
     """Rebuild the approved request using host evidence, never worker declarations."""
     from astrid.core.generation.placement import PaidCallApproval, paid_request_sha256
@@ -47,9 +63,11 @@ def _check_paid_job(job, task_data, metadata):
         if paid_submission_pending(job.policy["approval_ref"], attempt=attempt):
             raise SubmissionUncertain(f"{exc} with an outstanding provider call") from exc
         raise HostError(str(exc)) from exc
-    if (approval.account_id != attempt.account_id or approval.project_id != attempt.project_id
-            or approval.provider_binding != attempt.provider_binding or approval.request_sha256 != request):
-        raise HostError("paid execution differs from the approved account, project, provider, build or inputs")
+    for field, dimension in _APPROVAL_IDENTITY:
+        if getattr(approval, field) != getattr(attempt, field):
+            raise _paid_mismatch(dimension)
+    if approval.request_sha256 != request:
+        raise _paid_mismatch("build or inputs")
 
 
 class _PaidCallJournal(SQLiteMachineAttemptJournal):
@@ -69,8 +87,9 @@ class _PaidCallJournal(SQLiteMachineAttemptJournal):
                 approval = PaidCallApproval.read(self._approval_ref)
             except ValueError as exc:
                 raise HostError(str(exc)) from exc
-            if (approval.account_id, approval.project_id, approval.provider_binding) != attempt.key[:3]:
-                raise HostError("paid execution differs from the approved account, project or provider")
+            for field, dimension in _APPROVAL_IDENTITY:
+                if getattr(approval, field) != getattr(attempt, field):
+                    raise _paid_mismatch(dimension)
             return approval
 
         # Commit the grant before the ordinary submit intent. A crash between
