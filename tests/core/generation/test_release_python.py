@@ -300,10 +300,16 @@ def test_matching_interpreter_execs_retained_cli_directly(tmp_path, tools):
     located = _loader(CURRENT, 'prepare-python', archive, sha, tmp_path / 'keep', root, env=env)
     assert located.returncode == 0, located.stderr
     locator = json.loads(located.stdout)
+    retained = tmp_path / 'keep' / ('sha256-' + sha)
+    # The locator carries the exact qualified contribution and the verified
+    # selection digest, resolved independently from the retained tree.
+    _, qualified, selection = release._resolve_handoff(retained, 'comfyui',
+                                                       release.verify_tree(retained)['files'], None)
+    assert qualified == 'vibecomfy.comfyui'
     assert locator == {'schema': 'astrid.release-python.v1', 'python': CURRENT, 'bootstrapped': False,
-                       'release': str(tmp_path / 'keep' / ('sha256-' + sha)),
-                       'run': str(tmp_path / 'keep' / ('sha256-' + sha) / 'run.py'),
-                       'identity': _identity(CURRENT_VERSION)}
+                       'release': str(retained), 'run': str(retained / 'run.py'),
+                       'identity': _identity(CURRENT_VERSION),
+                       'engine': 'vibecomfy.comfyui', 'selection_sha256': selection}
     result = _loader(CURRENT, 'cli', archive, sha, tmp_path / 'keep', root, '--',
                      *CLI, '--root', str(root), env=env)
     assert result.returncode == 0, result.stderr
@@ -311,6 +317,29 @@ def test_matching_interpreter_execs_retained_cli_directly(tmp_path, tools):
     assert out['argv'] == [*CLI, '--root', str(root)] and out['version'] == CURRENT_VERSION
     assert entries() == [] and not root.exists()
     assert imports() == [CURRENT_VERSION]
+
+
+# ---- `--engine` is a positive selector for every declared contribution --------
+
+@pytest.mark.parametrize('engine, declared', [('comfyui', 'vibecomfy.comfyui'),
+                                              ('wan2gp', 'wan2gp.wan2gp')])
+def test_prepare_python_accepts_each_declared_engine(tmp_path, tools, engine, declared):
+    """Each declared contribution hands off its own recipe under its qualified identity."""
+    env = tools.env
+    pin = '.'.join(map(str, CURRENT_VERSION))
+    archive, sha = make_release(tmp_path / 'r', python=_identity(CURRENT_VERSION), recipe=_recipe_bytes(pin))
+    root = tmp_path / 'engine'
+    located = _loader(CURRENT, 'prepare-python', archive, sha, tmp_path / 'keep', root, env=env, engine=engine)
+    assert located.returncode == 0, located.stderr
+    locator = json.loads(located.stdout)
+    assert locator['engine'] == declared
+    assert isinstance(locator['selection_sha256'], str) and len(locator['selection_sha256']) == 64
+    assert locator['identity'] == _identity(CURRENT_VERSION)
+    # The two contributions select different recipe content, so their digests differ.
+    other = 'wan2gp' if engine == 'comfyui' else 'comfyui'
+    twin = json.loads(_loader(CURRENT, 'prepare-python', archive, sha, tmp_path / 'keep2', root,
+                              env=env, engine=other).stdout)
+    assert twin['engine'] != declared and twin['selection_sha256'] != locator['selection_sha256']
 
 
 # ---- mismatched system interpreter: bootstrap, verify, exec --------------------
