@@ -507,7 +507,7 @@ def test_audio_help_lists_runpod_without_excluding_sound_effects(monkeypatch, ca
     assert exc.value.code == 0
     help_text = " ".join(capsys.readouterr().out.split())
     assert "Audio mode: music, tts, or sfx." in help_text
-    assert "auto (default), managed, a loopback ComfyUI URL, or runpod." in help_text
+    assert "auto (default), managed, a loopback ComfyUI URL, runpod or modal." in help_text
     assert "music/tts only" not in help_text
 
 

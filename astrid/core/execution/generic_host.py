@@ -68,6 +68,22 @@ from astrid.core.execution.execution_contract_helpers import (
 )
 from astrid.core.execution.host_errors import HostError
 from astrid.core.execution.host_matrix import load_matrix as _load_host_matrix
+from astrid.core.execution.host_pack_admission import (
+    capture_render_packs as _capture_render_packs,
+    selected_pack_map as _admission_selected_pack_map,
+)
+from astrid.core.execution.host_render_support import (
+    _command_visualize_lease,
+    _defer_readiness,
+    _invoke_visualize_lease,
+    _network_admission,
+    _prepare_action_environment,
+    _recompute_render_selection,
+    _refresh_render_record,
+    _remotion_selected,
+    _render_preflight,
+    _route_omitted_selector,
+)
 from astrid.core.execution.pipe_io import PipeReader, PipeWriter, close_pipe_workers
 from astrid.core.execution.platform_helpers import (
     PROCESS_CONTROL_SUPPORT_ENV,
@@ -76,12 +92,6 @@ from astrid.core.execution.platform_helpers import (
     process_control_support,
 )
 from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
-from astrid.core.execution.host_render_support import (
-    _route_omitted_selector, _defer_readiness, _command_visualize_lease,
-    _invoke_visualize_lease, _render_preflight, _remotion_selected,
-    _refresh_render_record, _recompute_render_selection,
-    _prepare_action_environment, _network_admission,
-)
 from astrid.core.execution.worker_admission import (
     _capability_digest,
     _source_digest_for_roots,
@@ -7609,39 +7619,9 @@ class GenericPackHost:
         }
         return tuple(records[key] for key in sorted(records))
 
-    def _selected_pack_map(self, record: CapabilityRecord) -> dict[str, dict[str, str]]:
-        """M2-05 resource-selection seam: live roots for the selected dependency closure.
-
-        Discovery owns inventory and compatibility. This construction reads only
-        manifests and source trees reached by dependencies.packs from that inventory.
-        Packs without actions remain eligible dependencies.
-        """
-        from astrid.core.pack.identity import pack_digest
-        from astrid.core.pack.imports import validate_selected_pack_map
-        from astrid.core.pack.loader import _load_manifest_payload
-
-        if not record.definition.metadata.get("action_invocation"):
-            return {}
-        root = Path(str(record.definition.metadata["pack_root"])).resolve()
-        inventory = getattr(self, "_pack_source_roots", {})
-        selected: dict[str, dict[str, str]] = {}
-
-        def visit(pack_id: str, pack_root: Path) -> None:
-            if pack_id in selected:
-                return
-            selected[pack_id] = {"root": str(pack_root), "source_digest": pack_digest(pack_root)}
-            payload = _load_manifest_payload(pack_root / "pack.yaml")
-            for dependency in sorted(payload.get("dependencies", {}).get("packs", ())):
-                dependency_root = inventory.get(dependency)
-                if dependency_root is None:
-                    raise HostError(f"selected pack dependency {dependency!r} is unavailable")
-                visit(dependency, dependency_root)
-
-        visit(str(record.definition.metadata.get("source_pack") or root.name), root)
-        try:
-            return validate_selected_pack_map(selected, verify_digests=False)
-        except (OSError, ValueError) as exc:
-            raise HostError(str(exc)) from exc
+    def _selected_pack_map(self, record: CapabilityRecord, *, task_data: Mapping[str, Any] | None = None) -> dict[str, dict[str, str]]:
+        """M2-05 resource-selection seam; see host_pack_admission.selected_pack_map."""
+        return _admission_selected_pack_map(self, record, task_data=task_data)
 
     def admit(self, capability_kind: str, capability_id: str) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
         """Capture the exact definition and source epoch used by a task child."""
@@ -12288,53 +12268,10 @@ class GenericPackHost:
                     "deterministic admission failure was not recorded by Runtime"
                 ) from runtime_exc
             raise HostError(str(error)) from error
-        captured_record = None
-        captured_pack_map = None
-        verified_pack_relocations = {}
-        execution_source_digest = None
         try:
-            selected_generation = _selected_pack_generation(record)
-            if self._pack_capture is _portable_pack_capture and selected_generation is not None:
-                from astrid.core.pack.identity import pack_digest
-
-                source = selected_generation[2]
-                source_roots = _admitted_source_roots(record.source_root, record.definition)
-                run_source_digest = _run_source_digest(record)
-                selected = self._selected_pack_map(record)
-                pack_id = selected_generation[0]
-                expected = selected.get(pack_id, {}).get("source_digest") or pack_digest(source)
-                selected_generation = _terminal["pack_captures"].enter_context(
-                    self._pack_capture(selected_generation, expected_digest=expected))
-                snapshot = selected_generation[2]
-                relocated_roots = {path: snapshot / path.relative_to(source) for path in source_roots}
-                if _source_digest_for_roots(source_roots, captured_roots=relocated_roots) != run_source_digest:
-                    raise PackCaptureError("admitted capability source digest changed; snapshot digest mismatch")
-                record = _relocate_pack_record(record, source, snapshot)
-                captured_record = record
-                captured_pack_map = {}
-                for dependency, selection in selected.items():
-                    if dependency == pack_id:
-                        dependency_snapshot = snapshot
-                    else:
-                        dependency_record = SimpleNamespace(definition=SimpleNamespace(metadata={
-                            "source_pack": dependency, "pack_root": selection["root"],
-                        }))
-                        dependency_generation = _selected_pack_generation(dependency_record)
-                        captured = _terminal["pack_captures"].enter_context(
-                            self._pack_capture(dependency_generation, expected_digest=selection["source_digest"]))
-                        dependency_snapshot = captured[2]
-                    captured_pack_map[dependency] = {**selection, "root": str(dependency_snapshot)}
-                    # Only successful digest-authenticated capture grants this
-                    # exact relocation; ordinary selected maps grant no alias.
-                    verified_pack_relocations[dependency] = {
-                        "original_root": selection["root"],
-                        "root": str(dependency_snapshot),
-                        "source_digest": selection["source_digest"],
-                    }
-                # Child admission uses physical roots. Receipts retain the
-                # original admission digest, including legacy root labels.
-                execution_source_digest = _source_digest_for_roots(
-                    _admitted_source_roots(record.source_root, record.definition))
+            (record, captured_record, captured_pack_map, verified_pack_relocations,
+             execution_source_digest, selected_generation, run_source_digest) = _capture_render_packs(
+                self, record, task_data, _terminal)
             with (nullcontext() if captured_record is not None else self._pack_capture(selected_generation)):
                 if captured_record is None:
                     run_source_digest = _run_source_digest(record)

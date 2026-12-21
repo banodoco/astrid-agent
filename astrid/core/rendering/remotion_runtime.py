@@ -658,10 +658,24 @@ def _refuse_git_config_indirection(paths: list[Path]) -> None:
             raise RemotionValidationError('registry validation refuses unqualified Git include indirection')
 
 
-def _managed_registry_configuration() -> tuple[list[str], list[Path]]:
-    """Locate config from unverified records; acquire no Git result authority."""
+# Ordinary Git metadata that binds the selected commit: refs resolve the
+# content-addressed objects, so walking .git/objects (gigabytes of packfiles)
+# would bind nothing these names do not already bind.
+_GIT_METADATA_NAMES = ('HEAD', 'index', 'packed-refs', 'config', 'config.worktree')
+
+
+def _git_metadata_files(git_dir: Path) -> list[Path]:
+    """Bounded Git metadata for one checkout; never the object store."""
+    files = [git_dir / name for name in _GIT_METADATA_NAMES]
+    refs = git_dir / 'refs'
+    if refs.is_dir():
+        files.extend(sorted(path for path in refs.rglob('*') if path.is_file()))
+    return files
+
+
+def _managed_registry_configuration() -> list[Path]:
+    """Bounded managed Git metadata from unverified records; acquire no Git result authority."""
     from astrid.core.pack.source_setup import active_source_inventory
-    roots: list[str] = []
     files: list[Path] = []
     for source in active_source_inventory(verify=False).sources:
         checkout = Path(source.pack_root)
@@ -673,11 +687,9 @@ def _managed_registry_configuration() -> tuple[list[str], list[Path]]:
             raise RemotionValidationError('managed Git directory indirection is unsupported')
         if (git_dir / 'commondir').exists():
             raise RemotionValidationError('managed Git common-directory indirection is unsupported')
-        configs = [git_dir / 'config', git_dir / 'config.worktree']
-        _refuse_git_config_indirection(configs)
-        roots.append(str(git_dir))
-        files.extend(configs)
-    return roots, files
+        _refuse_git_config_indirection([git_dir / 'config', git_dir / 'config.worktree'])
+        files.extend(_git_metadata_files(git_dir))
+    return files
 
 
 def _registry_observation() -> dict[str, Any]:
@@ -700,7 +712,7 @@ def _registry_observation() -> dict[str, Any]:
         )
     config_files = _registry_config_files(os.environ)
     _refuse_git_config_indirection(config_files)
-    managed_git_roots, managed_config_files = _managed_registry_configuration()
+    managed_git_files = _managed_registry_configuration()
     clear_default_registry_cache()
     registry = generator._element_registry()
     state = generator.compute_generated_registry_state(registry=registry)  # include_local=True
@@ -714,14 +726,12 @@ def _registry_observation() -> dict[str, Any]:
             root = Path(raw).expanduser()
             roots.append(str(root if root.is_absolute() else Path(generator.TOOLS_DIR) / root))
     roots.extend(str(pack.pack_dir) for pack in packs)
-    # Only ordinary Git directories qualified before any verified discovery.
-    roots.extend(managed_git_roots)
     files = sorted({str(Path(value).resolve()) for module in tuple(sys.modules.values())
                     for value in (getattr(module, '__file__', None), getattr(module, '__cached__', None))
                     if value and Path(value).is_file()})
     package_roots = sorted({str(Path(value).resolve()) for module in tuple(sys.modules.values())
                             for value in getattr(module, '__path__', ()) if Path(value).is_dir()})
-    optional_files = [str(source_state_path()), *(str(path) for path in (*config_files, *managed_config_files))]
+    optional_files = [str(source_state_path()), *(str(path) for path in (*config_files, *managed_git_files))]
     git = shutil.which('git')
     if inventory.sources and not git:
         raise RemotionValidationError('managed registry corpus requires the selected Git executable')
@@ -1026,7 +1036,7 @@ def _settle_registries(project: Path, contexts: Mapping[str, Any], python: str, 
         raise RemotionValidationError('settled registry four-file readback differs')
     bindings = [_file_binding(path) for path in (*output_paths, project / run._REGISTRY_STATE_PATH)]
     for item in probes.values():
-        if _registry_inputs(item['observation']) != item['inputs']:
+        if _registry_inputs(item['observation'], digest_memo=digest_memo) != item['inputs']:
             raise RemotionValidationError('registry corpus changed during owned generator settling')
     for item in selected.values():
         item.update(outputs=bindings, expected_state=expected, generator_wait=generator_wait)
@@ -1198,7 +1208,7 @@ def _prepare_remotion_validation_locked(*, artifact_directory: Path, host_enviro
             for side in ('renderer',):
                 for receipt in registry[side]['original_waits'].values():
                     _require_completed_probe(receipt, phase='registry_discovery')
-                if _registry_inputs(registry[side]['observation']) != registry[side]['inputs']:
+                if _registry_inputs(registry[side]['observation'], digest_memo=digest_memo) != registry[side]['inputs']:
                     raise RemotionValidationError('settled corpus changed before readiness publication')
     for proof_key, proof in proofs.items():
         if _runtime_inputs(project, proof_environments[proof_key], python_executable, proof['closure'], digest_memo=digest_memo) != proof['inputs']:
