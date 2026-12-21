@@ -1,0 +1,84 @@
+{
+  "schema": "astrid.engine-recipe.v1",
+  "engine": "wan2gp",
+  "platform": "linux-x86_64-cu130",
+  "pins": {
+    "path": "packs/wan2gp/pins.json",
+    "sha256": "3ab6d1b2fdcea48b3a84df1cd9a2ee4dc82b08384d6bf0810dd9629c80ac2c9a"
+  },
+  "source_bindings": [
+    {
+      "name": "wan2gp",
+      "pin": "wan2gp",
+      "relative_path": "runtime/Wan2GP"
+    }
+  ],
+  "environments": [
+    {
+      "name": "wan2gp",
+      "relative_path": "runtime/venv",
+      "python_version": "3.12.10",
+      "uv_version": "0.11.32",
+      "requirements": {
+        "mode": "resolve-once",
+        "packaged_lock": null,
+        "input_paths": [
+          {
+            "source": "wan2gp",
+            "path": "requirements.txt"
+          }
+        ],
+        "constraints": [],
+        "exclude_newer": "2026-10-19T00:00:00Z"
+      },
+      "final_wheels": [
+        {
+          "name": "torch",
+          "version": "2.10.0+cu130",
+          "url": "https://download.pytorch.org/whl/cu130/torch-2.10.0%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl",
+          "sha256": "858f0cbcc78d726fea9499eb3464faa98392fa093845a3262209bd226b7844d6"
+        },
+        {
+          "name": "torchvision",
+          "version": "0.25.0+cu130",
+          "url": "https://download.pytorch.org/whl/cu130/torchvision-0.25.0%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl",
+          "sha256": "c2f5e38f0cd57a2796e4503c0f13365deba01dbc167ef820f0beec7ca96f5f2e"
+        },
+        {
+          "name": "torchaudio",
+          "version": "2.10.0+cu130",
+          "url": "https://download.pytorch.org/whl/cu130/torchaudio-2.10.0%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl",
+          "sha256": "ed573e7319ba9a6e137b4895eddf4c9fcd424bb4e10a629267d64b55acc57fbb"
+        }
+      ],
+      "node_lock": null,
+      "source_installs": []
+    }
+  ],
+  "primary_environment": "wan2gp",
+  "models_lock": {
+    "path": "packs/wan2gp/models.linux.lock.json",
+    "sha256": "ebb3379140c96ea72af8fa21c5255a3298b8cbf205aef091861f471127bb5cbe"
+  },
+  "start": {
+    "argv": [
+      "{python}",
+      "wgp.py",
+      "--server_name",
+      "127.0.0.1",
+      "--server_port",
+      "{port}"
+    ],
+    "cwd": "{install_root}/runtime/Wan2GP",
+    "env": {},
+    "bind_host": "127.0.0.1",
+    "port": 7860
+  },
+  "health": {
+    "path": "/",
+    "object_info_path": "/",
+    "required_nodes": [],
+    "timeout_seconds": 120,
+    "poll_interval_seconds": 2
+  }
+}

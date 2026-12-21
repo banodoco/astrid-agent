@@ -102,11 +102,11 @@ def test_windows_whisper_soundfile_dependency_is_in_the_real_recipe():
     assert re.search(r"^import soundfile\b|^from soundfile\b", replacement, re.MULTILINE)
 
 
-def test_the_linux_base_engine_is_one_package_owned_row_with_the_merged_locks():
+def test_the_linux_platform_holds_the_base_engine_and_the_wan2gp_engine():
     platform = "linux-x86_64-cu130"
     index = recipes.load_recipe_index()
     entries = {(entry.engine, entry.platform): entry for entry in index.entries}
-    assert [key for key in entries if key[1] == platform] == [("comfyui", platform)]
+    assert [key for key in entries if key[1] == platform] == [("comfyui", platform), ("wan2gp", platform)]
     entry = entries[("comfyui", platform)]
     assert entry.recipe.path == "packs/runpod/recipe.linux-cu130.json"
     assert entry.recipe.sha256 == hashlib.sha256((recipes._ROOT / entry.recipe.path).read_bytes()).hexdigest()
@@ -218,7 +218,7 @@ def test_local_recipe_lookup_does_not_clone_or_call_network(monkeypatch):
 
 def test_engine_errors_expose_the_stable_public_fields():
     with pytest.raises(UnsupportedPlatform) as caught:
-        recipes.load_recipe("wan2gp", "linux-x86_64-cu130")
+        recipes.load_recipe("wan2gp", "linux-x86_64-cu124")
     error = caught.value
     assert (error.code, error.message, error.step_id, error.retryable, error.recovery_handle) == (
         "unsupported_platform", str(error), None, False, None,
@@ -381,7 +381,7 @@ def _wan2gp_workspace(folder: Path) -> Path:
 
 def _rewritten(pack: Path, mutate) -> None:
     """Rewrite a pack's recipe through ``mutate`` and re-pin its declared digest."""
-    recipe_path = next(pack.glob("recipe.*.json"))
+    recipe_path = pack / "recipe.windows-cu128.json"
     recipe = json.loads(recipe_path.read_text(encoding="utf-8"))
     mutate(recipe)
     recipe_path.write_text(json.dumps(recipe, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
@@ -417,7 +417,8 @@ def test_an_engine_name_two_owners_declare_is_ambiguous_until_qualified(monkeypa
         + _sha((twin / "recipe.windows-cu130.json").read_bytes()) + "\n", encoding="utf-8")
     monkeypatch.setattr(recipes, "_ROOT", root)
     assert {(row["owner"], row["engine"], row["platform"]) for row in recipes._index_rows()} == {
-        ("wan2gp", "wan2gp", WAN2GP), ("twin", "wan2gp", "windows-x86_64-cu130")}
+        ("wan2gp", "wan2gp", WAN2GP), ("wan2gp", "wan2gp", "linux-x86_64-cu130"),
+        ("twin", "wan2gp", "windows-x86_64-cu130")}
     # Whatever their platforms, the bare name is refused with the contributions that claim it.
     for refused in (lambda: recipes.load_recipe("wan2gp", WAN2GP), recipes.load_recipe_index):
         with pytest.raises(UnknownEngine, match="more than one contribution: twin.wan2gp, wan2gp.wan2gp") as caught:
@@ -432,7 +433,7 @@ def test_an_engine_name_two_owners_declare_is_ambiguous_until_qualified(monkeypa
     assert recipes.load_recipe("twin.wan2gp", "windows-x86_64-cu130").platform == "windows-x86_64-cu130"
     # An admitted snapshot that admits one owner leaves the other's declaration out entirely.
     admitted = _catalog(root / "packs", "wan2gp")
-    assert [entry.platform for entry in recipes.load_recipe_index(registry=admitted).entries] == [WAN2GP]
+    assert [entry.platform for entry in recipes.load_recipe_index(registry=admitted).entries] == ["linux-x86_64-cu130", WAN2GP]
     assert recipes.load_recipe("wan2gp", WAN2GP, registry=admitted).platform == WAN2GP
 
 
@@ -447,7 +448,7 @@ def test_an_admitted_contribution_is_selected_over_a_same_named_bundled_decoy(mo
     admitted = _catalog(installed, "wan2gp")
     recipe = recipes.load_recipe("wan2gp", WAN2GP, registry=admitted)
     assert (recipe.engine, recipe.health.timeout_seconds) == ("wan2gp", 99)
-    assert [(entry.engine, entry.platform) for entry in recipes.load_recipe_index(registry=admitted).entries] == [("wan2gp", WAN2GP)]
+    assert [(entry.engine, entry.platform) for entry in recipes.load_recipe_index(registry=admitted).entries] == [("wan2gp", "linux-x86_64-cu130"), ("wan2gp", WAN2GP)]
     # Without an admitted snapshot the bundled declaration is what is selected.
     assert recipes.load_recipe("wan2gp", WAN2GP).health.timeout_seconds == 7
 
@@ -537,7 +538,7 @@ def test_an_admitted_resource_may_not_escape_its_owner(monkeypatch, tmp_path):
     with pytest.raises(UnsafePathError, match="selected resource escapes its owner: escaped.json"):
         recipes.load_recipe("wan2gp", WAN2GP, registry=BundledCatalog(packs, (replace(entry, resources=(escaped,)),)))
     # A link inside the owner's tree that resolves elsewhere is refused when its bytes are read.
-    recipe_path = next(pack.glob("recipe.*.json"))
+    recipe_path = pack / "recipe.windows-cu128.json"
     moved = tmp_path / "moved-recipe.json"
     shutil.copy(recipe_path, moved)
     recipe_path.unlink()
