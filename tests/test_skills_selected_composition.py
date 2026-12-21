@@ -13,7 +13,7 @@ from pathlib import Path
 from astrid import mcp_server, skills
 from astrid.skills import discovery, registry, state
 from astrid.skills.view import compose_view
-from scripts import gen_capability_index, gen_tool_catalog
+from scripts import gen_tool_catalog
 
 
 def _empty_selection(tmp_path):
@@ -76,17 +76,11 @@ def test_missing_capability_refuses_before_process_or_acquisition(monkeypatch, t
     assert json.dumps(current, sort_keys=True) == before
 
 
-def test_capability_index_check_is_non_mutating(monkeypatch, tmp_path):
-    target = tmp_path / "capabilities.md"
-    target.write_text("stale\n")
-    monkeypatch.setattr("sys.argv", ["gen_capability_index.py", "--check", "--target", str(target)])
-    assert gen_capability_index.main() == 1
-    assert target.read_text() == "stale\n"
-    target.write_text(gen_capability_index.update_skill("stale\n", gen_capability_index.render_block()))
-    before = target.read_bytes()
-    assert gen_capability_index.main() == 0
-    assert target.read_bytes() == before
-    assert "pixel.sprites" not in before.decode()
+# D5: test_capability_index_check_is_non_mutating is retired as redundant (Plan 91 AG-P1). The script
+# has no ``--check`` mode; the non-mutating catalog check is the doc-refs gate
+# (scripts/reshape/check_doc_references.py), asserted by
+# tests/reshape/test_check_doc_references.py::test_stale_catalog_fails_and_names_the_generator,
+# ::test_fresh_catalog_passes and ::test_committed_catalog_is_fresh_for_the_in_repo_packs.
 
 
 def test_tool_catalog_selection_preserves_declared_bindings():

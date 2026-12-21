@@ -475,53 +475,14 @@ def test_training_run_live_mocked_pauses_at_review_gate_without_teardown(tmp_pat
     assert "/workspace" not in review_html
 
 
-def test_training_run_live_training_failure_preserves_pod_for_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    compute = MockLiveCompute(tmp_path)
-    remote = MockLiveRemote(fail_exec_index=2)
-    monkeypatch.setattr(training_run_module, "get_compute_backend", lambda backend_id: compute)
-    monkeypatch.setattr(training_run_module, "get_remote_execution_backend", lambda backend_id: remote)
-    monkeypatch.setenv("RUNPOD_API_KEY", "present")
-    clip, caption = _clip_fixture(tmp_path)
-    manifest = _flat_manifest(tmp_path / "manifest.json", clip, caption)
-    run_dir = tmp_path / "failed-live-run"
-    config_path = _training_config(tmp_path / "config.json", manifest_path=manifest.name, output_run_dir=run_dir.name)
-
-    rc = training_run_main(["--config", str(config_path), "--out", str(run_dir), "--confirm-spend", "--json"])
-
-    assert rc == 2
-    assert compute.teardown_calls == []
-    state = json.loads((run_dir / "last_run.json").read_text(encoding="utf-8"))
-    assert state["status"] == "FAILED_RECOVERABLE"
-    assert state["phase"] == "failed"
-    assert state["pod"]["id"] == "pod-live"
-    assert state["recoverability"]["manual_recovery_required"] is True
-    assert state["recoverability"]["unsafe_teardown_reason"] == "training_may_have_remote_artifacts"
-    assert state["recoverability"]["teardown_guard"]["required"] is True
-    assert state["final_error"]["phase"] == "training"
-
-
-def test_training_run_live_missing_handle_path_writes_recoverable_state_without_teardown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    compute = MockLiveCompute(tmp_path, include_handle_path=False)
-    remote = MockLiveRemote()
-    monkeypatch.setattr(training_run_module, "get_compute_backend", lambda backend_id: compute)
-    monkeypatch.setattr(training_run_module, "get_remote_execution_backend", lambda backend_id: remote)
-    monkeypatch.setenv("RUNPOD_API_KEY", "present")
-    clip, caption = _clip_fixture(tmp_path)
-    manifest = _flat_manifest(tmp_path / "manifest.json", clip, caption)
-    run_dir = tmp_path / "recoverable-live-run"
-    config_path = _training_config(tmp_path / "config.json", manifest_path=manifest.name, output_run_dir=run_dir.name)
-
-    rc = training_run_main(["--config", str(config_path), "--out", str(run_dir), "--confirm-spend", "--json"])
-
-    assert rc == 2
-    assert compute.teardown_calls == []
-    assert remote.exec_calls == []
-    state = json.loads((run_dir / "last_run.json").read_text(encoding="utf-8"))
-    assert state["status"] == "FAILED_RECOVERABLE"
-    assert state["phase"] == "failed"
-    assert state["recoverability"]["manual_recovery_required"] is True
-    assert state["recoverability"]["unsafe_teardown_reason"] == "missing_handle_path"
-    assert state["recoverability"]["teardown_guard"] == {"required": True, "pod_id": "pod-live", "handle_path": None}
+# D5: the live-run failure tests are retired (Plan 91 AG-P1):
+# test_training_run_live_training_failure_preserves_pod_for_recovery and
+# test_training_run_live_missing_handle_path_writes_recoverable_state_without_teardown. Since
+# 30af70b47 (04_G17_HONEST_AVAILABILITY) `_cmd_run` refuses at entry through
+# `require_action_available("training.checkpoint_review_sampler")`, which astrid/packs/training/pack.yaml
+# declares unavailable. That refusal is asserted by
+# tests/packs/builtin/test_training_run_ai_toolkit_support.py::
+# test_checkpoint_review_sampler_is_declared_unavailable_before_remote_work.
 
 
 def test_training_run_resume_registers_checkpoint_before_teardown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

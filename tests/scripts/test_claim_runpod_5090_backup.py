@@ -973,13 +973,10 @@ def test_active_claim_handle_refuses_before_any_provider_boundary(
         asyncio.run(claim._claim(_args(handle_path)))
 
 
-def test_wait_forever_is_explicit_and_storage_help_names_override():
-    parser = claim._parser()
-    assert parser.parse_args(['--wait-forever']).max_wait_seconds == 0
-    assert parser.parse_args(['--storage-name', 'storage']).storage_name == 'storage'
-    help_text = parser.format_help()
-    assert '--storage-name' in help_text
-    assert 'existing network volume name or ID' in help_text
+# D5: test_wait_forever_is_explicit_and_storage_help_names_override is retired (Plan 91 AG-P1).
+# `--wait-forever` and the `--storage-name` help text left `_parser()` before the Release 17 promote
+# (4b85af529); an unbounded wait is `--max-wait-seconds 0`, and the removed flag is refused by
+# test_unbounded_wait_requires_explicit_flag.
 
 
 @pytest.mark.parametrize('transport,phase', [
