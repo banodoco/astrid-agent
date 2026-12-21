@@ -94,7 +94,18 @@ class Wan2GPEngine:
         return result
 
     def execute(self, job: Any) -> Any:
-        raise NotImplementedError("generation.engine wan2gp execution is wired by Plan 12 W3")
+        """Run a machine job the common runner dispatched here (Plan 12 W3a).
+
+        A thin delegation to the pack's ``run_dispatched_job`` binder, which owns the
+        persistent native session and the harvest into ``job["out"]``.
+        """
+        from astrid.core.generation.local_job import MACHINE_JOB
+        if job.get("kind") != MACHINE_JOB:
+            raise ValueError("wan2gp executes only a dispatched machine job")
+        if job.get("engine") != self.name:
+            raise ValueError(f"wan2gp cannot execute a job selected for engine {job.get('engine')!r}")
+        from astrid.packs.wan2gp.local_job import run_dispatched_job
+        return run_dispatched_job(job)
 
 
 ENGINE = Wan2GPEngine()
