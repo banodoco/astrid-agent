@@ -522,14 +522,25 @@ def _load_compilation(preparation: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def build_commitment_proposal(state: Mapping[str, Any], *,
-                              compilation: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Compute a proposal, which becomes authority only at host admission."""
+                              compilation: Mapping[str, Any] | None = None,
+                              object_info_sha256: str | None = None) -> dict[str, Any]:
+    """Compute a proposal, which becomes authority only at host admission.
+
+    The build-time sealed projection digest (133/M9) is folded in, so a rebuilt
+    image cannot reuse a prior approval: a different ``object_info_sha256``
+    yields a different ``digest``. When omitted it is read from the sealed
+    manifest at :data:`astrid.core.generation.baked_object_info.BAKED_DIR`; a
+    host without one binds no seal and keeps prior behaviour.
+    """
     from .custody_payload import build_payload, payload_digest
+    from astrid.core.generation.baked_object_info import bind_object_info, sealed_object_info_sha256
 
     manifest = compilation if compilation is not None else _load_compilation(state["preparation"])
-    return {"version": 1, "namespace": "h3_av.build.v1",
-            "digest": payload_digest(build_payload(state, manifest)),
-            "output_roles": ["vibecomfy_run:0"]}
+    proposal = {"version": 1, "namespace": "h3_av.build.v1",
+                "digest": payload_digest(build_payload(state, manifest)),
+                "output_roles": ["vibecomfy_run:0"]}
+    seal = object_info_sha256 if object_info_sha256 is not None else sealed_object_info_sha256()
+    return bind_object_info(proposal, object_info_sha256=seal) if seal is not None else proposal
 
 
 def verify_build_execution_context(state: Mapping[str, Any], context: Mapping[str, Any], *,

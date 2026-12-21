@@ -253,6 +253,18 @@ def bind_object_info(proposal: Mapping[str, Any], *, object_info_sha256: str) ->
     return bound
 
 
+def sealed_object_info_sha256(baked_dir: str | Path = BAKED_DIR) -> str | None:
+    """The sealed projection digest, or ``None`` when no baked manifest is present.
+
+    The image build writes the manifest; a host without ``/astrid-baked`` (a
+    local or legacy job) binds no seal, preserving prior behaviour.
+    """
+    manifest_path = Path(baked_dir) / MANIFEST_NAME
+    if not manifest_path.exists():
+        return None
+    return read_baked_manifest(manifest_path)["object_info_sha256"]
+
+
 def _validate_seal(value: Any) -> None:
     if (not isinstance(value, str) or not value.startswith("sha256:")
             or len(value) != len("sha256:") + 64
