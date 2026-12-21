@@ -53,6 +53,7 @@ _OUTPUT_LIMIT = 1024 * 1024
 _CLEANUP_SECONDS = 8.0
 _RELEASE_POLL_SECONDS = 0.25
 _RELEASE_POLL_LIMIT_SECONDS = 3.0
+_PROVENANCE_KEYS = ("owner", "admission")
 _CAUSE_LIMIT = 600
 _CLEANUP_STAGES = {"terminate", "verify", "stdout_drain", "stderr_drain",
                    "stdout_close", "stderr_close", "drain"}
@@ -1603,6 +1604,10 @@ class _Supervisor:
 
 
 def _serve(identity, recipe, lock_fd, token):
+    # An identity may arrive carrying its launch provenance (owner/admission) from
+    # the launcher. The serving side and the session marker bind the installed
+    # (bare) identity only, so both publications describe one incarnation.
+    identity = {key: value for key, value in identity.items() if key not in _PROVENANCE_KEYS}
     owner = _Supervisor(identity, recipe, token)
     signalled = threading.Event()
     def stopping(*_args):
