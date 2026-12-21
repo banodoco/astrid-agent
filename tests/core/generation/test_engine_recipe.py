@@ -496,7 +496,8 @@ def test_a_digest_substituted_for_a_declared_resource_is_refused(monkeypatch, tm
     admitted = _catalog(packs, "wan2gp")
     entry = admitted.entries[0]
     substituted = next(handle for handle in entry.resources if handle.path == "recipe.windows-cu128.json")
-    catalog = BundledCatalog(packs, (replace(entry, resources=(replace(substituted, sha256="0" * 64),)),))
+    catalog = BundledCatalog(packs, (replace(entry, resources=tuple(
+        replace(handle, sha256="0" * 64) if handle is substituted else handle for handle in entry.resources)),))
     with pytest.raises(IntegrityError, match="digest differs from declaration: packs/wan2gp/recipe.windows-cu128.json") as caught:
         recipes.load_recipe("wan2gp", WAN2GP, registry=catalog)
     assert caught.value.reason == "selected pack resource digest differs from declaration"
@@ -519,8 +520,27 @@ def test_an_admitted_resource_may_not_escape_its_owner(monkeypatch, tmp_path):
     recipe_path.unlink()
     recipe_path.symlink_to(moved)
     with pytest.raises(UnsafePathError, match="packaged data path escapes Astrid: packs/wan2gp/" + recipe_path.name) as caught:
-        recipes.load_recipe("wan2gp", WAN2GP, registry=BundledCatalog(packs, (replace(entry, resources=()),)))
+        recipes.load_recipe("wan2gp", WAN2GP, registry=BundledCatalog(packs, (replace(entry, resources=entry.resources),)))
     assert caught.value.reason == "packaged data path escapes the package"
+
+
+def test_an_admitted_engine_declaration_is_read_only_as_a_declared_resource(monkeypatch, tmp_path):
+    root = _wan2gp_workspace(tmp_path)
+    monkeypatch.setattr(recipes, "_ROOT", root)
+    packs, pack = root / "packs", root / "packs/wan2gp"
+    entry = _catalog(packs, "wan2gp").entries[0]
+    declaration = next((pack / "extensions/generation.engine").glob("*.yaml"))
+    key = f"packs/wan2gp/extensions/generation.engine/{declaration.name}"
+    # A declaration the admitted snapshot never declared is refused, not read on trust.
+    undeclared = replace(entry, resources=tuple(h for h in entry.resources if h.path != declaration.relative_to(pack).as_posix()))
+    with pytest.raises(RecipeValidationError, match="engine declaration is not declared by the selected pack catalog: " + key) as caught:
+        recipes.load_recipe("wan2gp", WAN2GP, registry=BundledCatalog(packs, (undeclared,)))
+    assert caught.value.reason == "resource is not declared by the selected pack catalog"
+    # A declaration rewritten after admission is refused at its declared digest.
+    declaration.write_text(declaration.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    with pytest.raises(IntegrityError, match="packaged data digest mismatch: " + key) as caught:
+        recipes.load_recipe("wan2gp", WAN2GP, registry=BundledCatalog(packs, (entry,)))
+    assert caught.value.reason == "packaged data digest mismatch"
 
 
 def test_a_recipe_whose_pins_are_missing_is_refused(monkeypatch, tmp_path):

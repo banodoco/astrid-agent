@@ -447,11 +447,19 @@ def _declared_rows(allowed: _Admission | None = None) -> list[dict[str, Any]]:
                  for manifest in sorted(root.glob(f"{_ENGINE_POINT}/*.yaml"))]
     rows: list[dict[str, Any]] = []
     for owner, manifest in found:
-        try:
-            # The owner's tree is the pack folder holding the contribution.
-            text = _owner_file(manifest, manifest.parent.parent.parent, manifest.name).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError, IntegrityError) as exc:
-            raise RecipeValidationError(f"engine contribution is unreadable: {manifest.name}", reason='engine contribution is unreadable') from exc
+        if allowed is None:
+            try:
+                # The owner's tree is the pack folder holding the contribution.
+                text = _owner_file(manifest, manifest.parent.parent.parent, manifest.name).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError, IntegrityError) as exc:
+                raise RecipeValidationError(f"engine contribution is unreadable: {manifest.name}", reason='engine contribution is unreadable') from exc
+        else:
+            # An admitted declaration is read only as the resource the snapshot declared.
+            key = f"packs/{owner}/{_ENGINE_POINT}/{manifest.name}"
+            handle = allowed.handles.get(key)
+            if handle is None:
+                raise RecipeValidationError(f"engine declaration is not declared by the selected pack catalog: {key}", reason='resource is not declared by the selected pack catalog')
+            text = _owner_bytes(manifest, handle.sha256, allowed.owners[owner], key)[1].decode("utf-8")
         for row in parse_recipe_declarations(text, manifest.name):
             rows.append({"engine": manifest.stem, "owner": owner, "platform": row["platform"],
                          "recipe": {"path": row["path"], "sha256": row["sha256"]}})
