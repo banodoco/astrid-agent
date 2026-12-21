@@ -1,4 +1,4 @@
-"""Pins the taxonomy and declared content kinds of the twelve core packs.
+"""Pins the taxonomy and declared content kinds of the five shipped core packs.
 
 Packs are schema-v3 (``pack.yaml`` with ``actions`` / ``rendering`` maps; commit
 71d43e00). The retired v2 layout (``content`` roots of executors/orchestrators/
@@ -16,22 +16,21 @@ from astrid.core.pack import load_pack_manifest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKS_ROOT = REPO_ROOT / "astrid" / "packs"
 
+# D10: the packs ``understanding``, ``editorial``, ``video_editing``, ``foley``,
+# ``youtube``, ``fal`` and ``moirae`` moved to poms_packs, so their rows are
+# dropped here and the packs are tested in their own repository. Each is still
+# recorded as "Moved to poms_packs" in config/astrid-beta-capabilities.json
+# (lines 1105, 83, 122, 323, 1361, 293 and 744 respectively), and none is under
+# astrid/packs any more.
 # Reviewable table: pack id -> (domain, rendering descriptor types it declares).
 # Every pack here declares actions; only `rendering` also declares rendering
 # descriptors (renderers, finalizers, and the render-time elements).
 CORE_PACKS: dict[str, tuple[str, frozenset[str]]] = {
     "rendering": ("media", frozenset({"renderer", "finalizer", "element"})),
-    "understanding": ("media", frozenset()),
     "generation": ("generation", frozenset()),
-    "editorial": ("editorial", frozenset()),
-    "video_editing": ("media", frozenset()),
-    "foley": ("media", frozenset()),
     "training": ("development", frozenset()),
-    "youtube": ("integration", frozenset()),
-    "fal": ("integration", frozenset()),
     "vibecomfy": ("integration", frozenset()),
     "runpod": ("infrastructure", frozenset()),
-    "moirae": ("integration", frozenset()),
 }
 
 RETIRED_V2_MANIFESTS = {"executor.yaml", "orchestrator.yaml"}

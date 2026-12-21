@@ -33,7 +33,10 @@ class CanonicalAliasTest(unittest.TestCase):
 
         registry = load_executor_registry()
 
-        self.assertIn("editorial.transcribe", registry.as_mapping())
+        # D10: editorial.transcribe moved to poms_packs
+        # (config/astrid-beta-capabilities.json, "Moved to poms_packs") and is
+        # tested in its own repository; the shipped registry must not carry it.
+        self.assertNotIn("editorial.transcribe", registry.as_mapping())
         self.assertIn("vibecomfy.run", registry.as_mapping())
         self.assertIsInstance(registry, ExecutorRegistry)
 
