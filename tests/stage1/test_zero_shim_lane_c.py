@@ -1,16 +1,20 @@
-"""Negative coverage for the retired thread and local-selection authorities."""
+"""Negative coverage for the retired thread and local-selection authorities.
+
+D10: ``test_iteration_does_not_write_run_sidecars`` read
+``astrid/packs/iteration/actions/{experiment_import,experiment_prepare}/run.py``.
+The iteration pack moved to poms_packs
+(``config/astrid-beta-capabilities.json``, "Moved to poms_packs") and is tested
+in its own repository, so the guard is retired rather than retargeted.
+"""
 
 from __future__ import annotations
 
 import importlib.util
-from pathlib import Path
 
 import pytest
 
 from astrid.core.contracts.identifiers import generate_run_id, is_ulid
 from astrid.core.project.guidance import selected_project
-
-ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_retired_thread_package_and_preferences_are_not_importable() -> None:
@@ -31,15 +35,3 @@ def test_guidance_ignores_ambient_environment(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv("ASTRID_PROJECT_SLUG", "ambient-project")
     assert selected_project(None) == (None, "missing")
 
-
-@pytest.mark.parametrize(
-    "relative",
-    (
-        "astrid/packs/iteration/actions/experiment_import/run.py",
-        "astrid/packs/iteration/actions/experiment_prepare/run.py",
-    ),
-)
-def test_iteration_does_not_write_run_sidecars(relative: str) -> None:
-    source = (ROOT / relative).read_text(encoding="utf-8")
-    assert '"run.json"' not in source
-    assert ".astrid/threads" not in source
