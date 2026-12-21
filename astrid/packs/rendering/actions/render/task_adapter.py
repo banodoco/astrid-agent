@@ -16,6 +16,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -623,6 +624,15 @@ __all__ = [
 CLIP_CHECK_CAPABILITY = "rendering.clip_check"
 CLIP_COPY_CAPABILITY = "rendering.clip_copy"
 CLIP_OUTPUTS = {"clip_copy": "clip.webm", "contact_sheet": "contact-sheet.png"}
+# An approved copy is declared, never inferred from a filename.  One managed
+# copy takes the registry shape an archive carries (``managedCopy`` names the
+# archive member by content digest) and carries the copy binding naming the
+# saved-revision identity it was approved under (``declare_clip_copy``).
+CLIP_COPY_CONTRACT = "astrid.clip-copy.v1"
+CLIP_COPY_MEDIA_TYPE = "video/webm"
+COPY_STATUSES = ("current", "stale", "reopened")
+_SHA256_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+_CLIP_IDENTITY = re.compile(r"[0-9a-f]{64}")
 _NATIVE_CLIP_GUIDANCE = (
     "Native clips do not have a renderer-owned copy; use "
     "astrid timelines show --clip or astrid timelines render --range."
@@ -680,7 +690,7 @@ def _clip_identity(binding: Mapping[str, Any], clip_id: str, prepared: Any) -> s
     # The ref hashes the original, unmaterialized resolved config and registry.
     # Neither machine-local paths nor an earlier film export enter this key.
     data = {
-        "contract": "astrid.clip-copy.v1",
+        "contract": CLIP_COPY_CONTRACT,
         "snapshot": binding["ref"]["digest"],
         "timeline": binding["ref"]["timeline_id"],
         "revision": binding["ref"]["revision_id"],
@@ -689,6 +699,97 @@ def _clip_identity(binding: Mapping[str, Any], clip_id: str, prepared: Any) -> s
         "checked_sources": prepared.identity,
     }
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def declare_clip_copy(*, identity: str, authority: Mapping[str, Any], clip_id: str,
+                      copy_digest: str, task_id: str, attempt_id: Any) -> dict[str, Any]:
+    """One managed copy plus the copy binding that makes it an approved copy.
+
+    ``identity`` is the ``astrid.clip-copy.v1`` identity the copy was rendered
+    and verified under and ``copy_digest`` the verified content digest of its
+    ``clip_copy`` output.  The entry is registry-ready: ``media_id`` and
+    ``managedCopy`` follow the declared managed-copy archive shape, and
+    ``copyBinding`` names the saved revision, the clip and the exact bytes, so
+    a later reader can show the copy current, stale or reopened without the
+    producer (``clip_copy_status``).
+    """
+    timeline = authority.get("timeline_id")
+    revision = authority.get("parent_revision_id")
+    if not (isinstance(timeline, str) and timeline and isinstance(revision, str) and revision):
+        raise RenderExportRefused("Clip copy receipt names no saved timeline revision to bind")
+    if not (_SHA256_DIGEST.fullmatch(copy_digest) and _CLIP_IDENTITY.fullmatch(identity)):
+        raise RenderExportRefused("Clip copy receipt has no verified copy digest and render identity")
+    managed = {"digest": copy_digest, "entry": "media/" + copy_digest.removeprefix("sha256:")}
+    return {
+        "media_id": copy_digest,
+        "type": CLIP_COPY_MEDIA_TYPE.split("/", 1)[0],
+        "media_type": CLIP_COPY_MEDIA_TYPE,
+        "managedCopy": managed,
+        "copyBinding": {
+            "contract": CLIP_COPY_CONTRACT,
+            "identity": identity,
+            "timeline": timeline,
+            "revision": revision,
+            "clip": clip_id,
+            "copy": copy_digest,
+            "task_id": task_id,
+            "attempt_id": attempt_id,
+        },
+    }
+
+
+def copy_binding_problem(managed_copy: Mapping[str, Any]) -> str | None:
+    """Why a declared managed copy cannot stand as an approved copy; None when it can."""
+    if not isinstance(managed_copy, Mapping):
+        return "managed copy is not a declared object"
+    managed = managed_copy.get("managedCopy")
+    binding = managed_copy.get("copyBinding")
+    digest = managed.get("digest") if isinstance(managed, Mapping) else None
+    if not isinstance(digest, str) or not _SHA256_DIGEST.fullmatch(digest):
+        return "managed copy does not declare a content digest"
+    if managed.get("entry") != "media/" + digest.removeprefix("sha256:") or managed_copy.get("media_id") != digest:
+        return "managed copy archive member or media_id differs from its declared digest"
+    if not isinstance(binding, Mapping):
+        return "managed copy is carried without a declared copy binding"
+    if binding.get("contract") != CLIP_COPY_CONTRACT:
+        return "copy binding is not astrid.clip-copy.v1"
+    identity = binding.get("identity")
+    if not isinstance(identity, str) or not _CLIP_IDENTITY.fullmatch(identity):
+        return "copy binding declares no clip render identity"
+    if any(not isinstance(binding.get(field), str) or not binding[field]
+           for field in ("timeline", "revision", "clip")):
+        return "copy binding names no saved timeline revision and clip"
+    if binding.get("copy") != digest:
+        return "copy binding is declared for other copy bytes"
+    return None
+
+
+def clip_copy_status(managed_copy: Mapping[str, Any], *, timeline_id: str, revision_id: str,
+                     clip_id: str, render_identity: str | None) -> str:
+    """Current, stale or reopened for a declared managed copy.
+
+    ``render_identity`` is the identity the saved revision ``(timeline_id,
+    revision_id)`` derives to on this machine, or ``None`` when no executable
+    producer derived one here.  With an identity the copy is ``current`` only
+    when it equals the bound identity and ``stale`` otherwise, so a copy that
+    finished late under another revision, parameters, inputs or profile never
+    stands in for the current render.  Without one, the copy of another saved
+    revision of this timeline is still ``stale``; any other is ``reopened``: the
+    last approved render, shown for comparison and never claimed current.
+    """
+    problem = copy_binding_problem(managed_copy)
+    if problem is not None:
+        raise RenderExportRefused(problem)
+    binding = managed_copy["copyBinding"]
+    if binding["clip"] != clip_id:
+        raise RenderExportRefused("copy binding is declared for another clip")
+    if render_identity is not None:
+        if not isinstance(render_identity, str) or not _CLIP_IDENTITY.fullmatch(render_identity):
+            raise RenderExportRefused("checked clip render identity is malformed")
+        return "current" if render_identity == binding["identity"] else "stale"
+    if binding["timeline"] == timeline_id and binding["revision"] != revision_id:
+        return "stale"
+    return "reopened"
 
 
 def _clip_ffmpeg(prepared: Any, workspace: Path, *args: str) -> None:

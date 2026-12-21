@@ -1,11 +1,12 @@
 """PG-3 at this base: stage-copy identity on the element-window cache seam.
 
 What this file tests is the seam that exists at this Agent base, not the
-Plan 128/125 provider receipts PG-1 pins for PG-3.  The PG-1 interfaces
-(``lookup_clip_copy``, ``_clip_identity``, ``execute_clip_task``,
-``freeze_clip_render_request``; CR-3/3d/5, EA-2f/g/h) are not on this lineage
-until the Plan 128/125 join lands; ``ProviderReceiptInterfacesPendingJoin``
-fails loudly the day they arrive so the receipt tests get written then.
+Plan 128/125 provider receipts PG-1 pins for PG-3.  The Plan 128/125 join has
+landed on this lineage, so the three Agent-side PG-1 interfaces
+(``lookup_clip_copy``, ``_clip_identity``, ``execute_clip_task``;
+CR-3/3d/5, EA-2f/g/h) exist in their Agent modules and the fourth,
+``freeze_clip_render_request``, is a Runtime ``RealmStore`` method;
+``ProviderReceiptInterfacesLanded`` pins each to the module that owns it.
 
 Tested here: the FFmpeg element-window cache (``window_cache_key`` and the
 records/registry ``resolve_element_clips`` returns), the staged project-element
@@ -29,6 +30,7 @@ import json
 import shutil
 import subprocess
 import textwrap
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -39,9 +41,23 @@ from astrid.core.rendering.contracts import SCHEMA_VERSION, RenderRequest
 from astrid.packs.rendering.rendering.renderers.ffmpeg import elements
 from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
 from astrid.packs.rendering.rendering.renderers.ffmpeg import run as ffmpeg_run
+from astrid.packs.rendering.actions.render.task_adapter import (
+    CLIP_CHECK_CAPABILITY,
+    CLIP_COPY_CAPABILITY,
+    CLIP_COPY_CONTRACT,
+    COPY_STATUSES,
+    RenderExportRefused,
+    _clip_identity,
+    clip_copy_status,
+    copy_binding_problem,
+    declare_clip_copy,
+)
 
 # The ``py_fixture`` pack (its PACK_YAML/ENTRY and element manifests) is the
-# adapter test's own, imported so the two files cannot drift apart.
+# adapter test's own, and the settled-output rows are the provider test's own;
+# both are imported so the files cannot drift apart.
+from tests.packs.rendering.test_clip_render import _digest, _output
+from tests.packs.rendering.test_clip_render_host import clip_case
 from tests.packs.rendering.test_python_element_adapter import pack
 
 FPS = 10
@@ -166,6 +182,194 @@ def test_element_source_digest_binds_every_pixel_input(tmp_path):
     (assets / "badge.txt").write_text("v1\n")
     (root / "element.yaml").write_text("id: probe\n# edited\n")
     assert elements.element_source_digest(root) != first
+
+
+# -- PG-1 provider receipts: one declared managed copy and its binding --------
+#
+# The settled receipt itself declares the approved copy.  The host clip-copy
+# result carries one managed copy in the registry shape an archive carries and
+# the copy binding naming the saved-revision identity it was approved under, so
+# the copy can later be shown current, stale or reopened without the producer.
+# The provider host case (a real Runtime ledger over one published saved
+# revision) is reused; each stage is settled with fixture outputs, so no
+# producer runs here and no cache, hook or scheduler is added.
+
+COPY_BYTES = b"approved-clip-copy"
+COPY_DIGEST = _digest(COPY_BYTES)
+AUTHORITY = {"timeline_id": "timeline-1", "parent_revision_id": "revision-B"}
+SAVED_REVISION = "revision-1"  # the saved revision the host case publishes
+
+
+def _declared(identity: str = "a" * 64) -> dict:
+    return declare_clip_copy(identity=identity, authority=AUTHORITY, clip_id="clip-1",
+                             copy_digest=COPY_DIGEST, task_id="task-1", attempt_id="attempt-1")
+
+
+def _status(entry, *, timeline_id="timeline-1", revision_id="revision-B", clip_id="clip-1",
+           render_identity):
+    return clip_copy_status(entry, timeline_id=timeline_id, revision_id=revision_id,
+                            clip_id=clip_id, render_identity=render_identity)
+
+
+def _settle_without_producer(case, capability, identity=None):
+    """Settle the queued stage: a check derives ``identity``; a copy settles ``COPY_BYTES``."""
+    claim = case.claim(capability)
+    outputs = ([_output("clip_identity", json.dumps({"identity": identity}).encode(),
+                       "clip-identity.json", "application/json", 0)]
+               if capability == CLIP_CHECK_CAPABILITY else
+               [_output("clip_copy", COPY_BYTES, "clip.webm", "video/webm", 0),
+                _output("contact_sheet", b"contact-sheet", "contact-sheet.png", "image/png", 1)])
+    case.settle(claim, outputs)
+    return claim
+
+
+def _approve(case, key, identity):
+    """Drive one request through its check and copy stages, settling both without a producer."""
+    assert case.request(key)["phase"] == "check"
+    _settle_without_producer(case, CLIP_CHECK_CAPABILITY, identity)
+    assert case.request(key)["phase"] == "copy"
+    return _settle_without_producer(case, CLIP_COPY_CAPABILITY)
+
+
+def _task_count(case) -> int:
+    return case.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+
+
+def test_settled_clip_copy_declares_one_managed_copy_bound_to_its_approved_identity(clip_case):
+    identity = "a" * 64
+    claim = _approve(clip_case, "approve", identity)
+
+    complete = clip_case.request("approve")
+    copy = complete["copy"]
+    assert complete["phase"] == "complete" and copy["current"] is True
+    assert copy["copy_status"] == "current"
+    assert copy["managed_copy"] == {
+        "media_id": COPY_DIGEST, "type": "video", "media_type": "video/webm",
+        "managedCopy": {"digest": COPY_DIGEST, "entry": "media/" + COPY_DIGEST[7:]},
+        "copyBinding": {"contract": CLIP_COPY_CONTRACT, "identity": identity,
+                        "timeline": "timeline-1", "revision": SAVED_REVISION, "clip": "clip-1",
+                        "copy": COPY_DIGEST, "task_id": claim["task_id"],
+                        "attempt_id": claim["attempt_id"]},
+    }
+    # One managed copy: the verified clip_copy bytes, never the contact sheet or a local path.
+    assert copy["managed_copy"]["media_id"] == copy["outputs"]["clip_copy"]["object_id"] == COPY_DIGEST
+    assert copy["outputs"]["contact_sheet"]["object_id"] != COPY_DIGEST
+    assert "path" not in json.dumps(copy["managed_copy"])
+    # Repeating the request replays the same declaration; nothing new is admitted.
+    assert clip_case.request("approve")["copy"]["managed_copy"] == copy["managed_copy"]
+    assert _task_count(clip_case) == 2
+
+
+def test_copy_approved_for_another_identity_is_declared_stale_and_then_replaced(clip_case):
+    """B is approved; the saved revision then derives A.  B's copy is declared stale, never
+    current, and only A's own copy is current for A."""
+    approved_identity, edited_identity = "b" * 64, "a" * 64
+    approved_claim = _approve(clip_case, "approve-b", approved_identity)
+    approved = clip_case.request("approve-b")["copy"]
+    assert approved["render_identity"] == approved_identity and approved["copy_status"] == "current"
+
+    # A fresh check of the saved revision derives another identity (parameters, inputs,
+    # profile or revision changed): the same copy, the same binding, now stale.
+    assert clip_case.request("after-edit", lookup=True)["phase"] == "check"
+    _settle_without_producer(clip_case, CLIP_CHECK_CAPABILITY, edited_identity)
+    stale = clip_case.request("after-edit", lookup=True)["copy"]
+    assert stale["task_id"] == approved_claim["task_id"] and stale["current"] is False
+    assert stale["copy_status"] == "stale"
+    assert stale["managed_copy"] == approved["managed_copy"]
+
+    # Only the copy rendered for A is current for A.
+    assert clip_case.request("after-edit")["phase"] == "copy"
+    edited_claim = _settle_without_producer(clip_case, CLIP_COPY_CAPABILITY)
+    current = clip_case.request("after-edit")["copy"]
+    assert current["task_id"] == edited_claim["task_id"] and current["render_identity"] == edited_identity
+    assert current["copy_status"] == "current"
+    assert current["managed_copy"]["copyBinding"]["identity"] == edited_identity
+    assert _task_count(clip_case) == 4
+
+
+def test_declared_copy_is_current_stale_or_reopened_by_the_derived_identity(clip_case):
+    identity = "a" * 64
+    _approve(clip_case, "approve", identity)
+    entry = clip_case.request("approve")["copy"]["managed_copy"]
+    saved = dict(timeline_id="timeline-1", revision_id=SAVED_REVISION, clip_id="clip-1")
+    assert _status(entry, **saved, render_identity=identity) == "current"
+    assert _status(entry, **saved, render_identity="c" * 64) == "stale"
+    # No executable producer derived an identity here: the last approved render is
+    # reopened, shown for comparison and never claimed current.
+    assert _status(entry, **saved, render_identity=None) == "reopened"
+    # Without a producer the copy of another saved revision of this timeline is still stale;
+    # carried into another timeline it is reopened.
+    assert _status(entry, **{**saved, "revision_id": "revision-2"}, render_identity=None) == "stale"
+    assert _status(entry, timeline_id="timeline-2", revision_id="revision-9",
+                  clip_id="clip-1", render_identity=None) == "reopened"
+    assert COPY_STATUSES == ("current", "stale", "reopened")
+
+
+@pytest.mark.parametrize("damage, message", [
+    (lambda entry: entry.pop("copyBinding"), "without a declared copy binding"),
+    (lambda entry: entry["copyBinding"].update(contract="astrid.clip-copy.v2"), "not astrid.clip-copy.v1"),
+    (lambda entry: entry["copyBinding"].update(identity=None), "declares no clip render identity"),
+    (lambda entry: entry["copyBinding"].update(copy="sha256:" + "c" * 64), "other copy bytes"),
+    (lambda entry: entry["copyBinding"].update(revision=""), "names no saved timeline revision"),
+    (lambda entry: entry["managedCopy"].update(entry="media/other"), "differs from its declared digest"),
+    (lambda entry: entry.update(media_id="sha256:" + "c" * 64), "differs from its declared digest"),
+    (lambda entry: entry.pop("managedCopy"), "does not declare a content digest"),
+])
+def test_copy_without_an_intact_binding_has_no_status(damage, message):
+    entry = _declared()
+    damage(entry)
+    assert message in copy_binding_problem(entry)
+    with pytest.raises(RenderExportRefused, match=message):
+        _status(entry, render_identity="a" * 64)
+
+
+def test_copy_status_refuses_another_clip_and_a_malformed_derived_identity():
+    entry = _declared()
+    assert copy_binding_problem(entry) is None
+    assert copy_binding_problem(None) == "managed copy is not a declared object"
+    with pytest.raises(RenderExportRefused, match="another clip"):
+        _status(entry, clip_id="clip-2", render_identity="a" * 64)
+    with pytest.raises(RenderExportRefused, match="malformed"):
+        _status(entry, render_identity="")
+
+
+@pytest.mark.parametrize("authority, copy_digest, identity, message", [
+    ({"timeline_id": "timeline-1"}, COPY_DIGEST, "a" * 64, "no saved timeline revision"),
+    ({"parent_revision_id": "revision-B"}, COPY_DIGEST, "a" * 64, "no saved timeline revision"),
+    (AUTHORITY, "sha256:" + "z" * 64, "a" * 64, "no verified copy digest"),
+    (AUTHORITY, COPY_DIGEST, "a" * 63, "no verified copy digest"),
+])
+def test_producer_refuses_a_receipt_it_cannot_bind(authority, copy_digest, identity, message):
+    with pytest.raises(RenderExportRefused, match=message):
+        declare_clip_copy(identity=identity, authority=authority, clip_id="clip-1",
+                          copy_digest=copy_digest, task_id="task-1", attempt_id="attempt-1")
+
+
+def test_clip_identity_hashes_the_contract_and_fields_the_binding_names():
+    binding = {"ref": {"digest": "sha256:" + "1" * 64, "timeline_id": "timeline-1",
+                       "revision_id": "revision-B"}}
+    prepared = SimpleNamespace(identity=[("source-v1", "1")])
+
+    def identity(ref, clip_id, sources):
+        return _clip_identity({"ref": ref}, clip_id, SimpleNamespace(identity=sources))
+
+    def canonical(data):
+        return hashlib.sha256(
+            json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    expected = {"contract": CLIP_COPY_CONTRACT, "snapshot": binding["ref"]["digest"],
+                "timeline": "timeline-1", "revision": "revision-B", "clip": "clip-1",
+                "renderer": python_adapter.renderer_digest(), "checked_sources": prepared.identity}
+    current = identity(binding["ref"], "clip-1", prepared.identity)
+    assert current == canonical(expected)
+    assert _declared(current)["copyBinding"]["identity"] == current
+    # Each field the binding names, the snapshot, the clip and the checked sources
+    # enter the identity: none can differ and still be the approved copy.
+    for field, value in (("revision_id", "revision-C"), ("timeline_id", "timeline-2"),
+                         ("digest", "sha256:" + "2" * 64)):
+        assert identity({**binding["ref"], field: value}, "clip-1", prepared.identity) != current
+    assert identity(binding["ref"], "clip-2", prepared.identity) != current
+    assert identity(binding["ref"], "clip-1", [("source-v2", "1")]) != current
 
 
 # The window-cache tests need a render of the same element that fails after a
@@ -444,28 +648,42 @@ def test_failed_render_of_the_same_element_keeps_the_last_approved_copy(py_pack,
     assert _window_file(again) == last_file and _sha(last_file) == before[last_file]
 
 
-# -- PG-1 provider-receipt interfaces: not on this base until the join ----------
-
-
-PG1_RECEIPT_MODULES = (
-    "astrid.sdk.invocation",
-    "astrid.packs.rendering.actions.render.task_adapter",
-    "astrid.packs.rendering.rendering.renderers.ffmpeg.elements",
+# -- PG-1 provider-receipt interfaces: landed; pinned to their owning module ---
+#
+# The Plan 128/125 join landed on this lineage (Agent ``release/18/plan-138``
+# forward-merged ``release/18/main`` at ac32c4711), so the three Agent-side
+# provider-receipt interfaces (CR-3/3d/5, EA-2f/g/h) exist in their Agent
+# modules.  The fourth, ``freeze_clip_render_request``, is a Runtime
+# ``RealmStore`` method -- never an Agent module attribute -- so the earlier
+# guard that asserted all four names were absent from the Agent modules could
+# never fire for it (R1.11).  Pin each interface to the module that owns it.
+PG1_AGENT_RECEIPT_INTERFACES = (
+    ("astrid.sdk.invocation", "lookup_clip_copy"),
+    ("astrid.packs.rendering.actions.render.task_adapter", "_clip_identity"),
+    ("astrid.packs.rendering.actions.render.task_adapter", "execute_clip_task"),
 )
-PG1_RECEIPT_INTERFACES = (
-    "lookup_clip_copy", "_clip_identity", "execute_clip_task", "freeze_clip_render_request",
-)
+PG1_RUNTIME_RECEIPT_MODULE = "runtime_protocol.store"
+PG1_RUNTIME_RECEIPT_CLASS = "RealmStore"
+PG1_RUNTIME_RECEIPT_INTERFACE = "freeze_clip_render_request"
 
 
-class ProviderReceiptInterfacesPendingJoin:
+class ProviderReceiptInterfacesLanded:
     __test__ = True
 
-    def test_pg1_receipt_interfaces_are_absent_until_the_join(self):
-        modules = [importlib.import_module(name) for name in PG1_RECEIPT_MODULES]
-        for interface in PG1_RECEIPT_INTERFACES:
-            for module in modules:
-                assert not hasattr(module, interface), (
-                    f"{module.__name__}.{interface} now exists. PG-3 provider-receipt cases "
-                    "(CR-3/3d/5, EA-2f/g/h) wait for the Plan 128/125 join; replace this "
-                    "guard with the receipt tests"
-                )
+    def test_pg1_agent_receipt_interfaces_live_in_their_agent_modules(self):
+        for module_name, interface in PG1_AGENT_RECEIPT_INTERFACES:
+            module = importlib.import_module(module_name)
+            assert hasattr(module, interface), (
+                f"{module_name}.{interface} is missing. The Plan 128/125 provider join "
+                "(CR-3/3d/5, EA-2f/g/h) landed on this lineage; restore the interface or "
+                "re-pin the receipt tests"
+            )
+
+    def test_pg1_runtime_receipt_interface_lives_on_the_runtime_store(self):
+        module = importlib.import_module(PG1_RUNTIME_RECEIPT_MODULE)
+        store = getattr(module, PG1_RUNTIME_RECEIPT_CLASS)
+        assert hasattr(store, PG1_RUNTIME_RECEIPT_INTERFACE), (
+            f"{PG1_RUNTIME_RECEIPT_MODULE}.{PG1_RUNTIME_RECEIPT_CLASS}."
+            f"{PG1_RUNTIME_RECEIPT_INTERFACE} is missing. The Runtime side of the Plan 128/125 "
+            "provider join (EA-2f/g/h) owns this provider receipt"
+        )
