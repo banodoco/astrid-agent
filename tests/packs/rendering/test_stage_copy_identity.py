@@ -227,16 +227,17 @@ def _assets() -> dict:
                                 "fps": FPS, "resolution": f"{W}x{H}"}}}
 
 
-def _resolve(ws: Path, timeline: dict, config: dict | None = None):
+def _resolve(ws: Path, timeline: dict, config: dict | None = None, *, assets: dict | None = None):
+    registry = assets if assets is not None else _assets()
     (ws / "timeline.json").write_text(json.dumps(timeline))
-    (ws / "assets.json").write_text(json.dumps(_assets()))
+    (ws / "assets.json").write_text(json.dumps(registry))
     request = RenderRequest(
         schema_version=SCHEMA_VERSION, timeline_path=str(ws / "timeline.json"),
         assets_registry_path=str(ws / "assets.json"), output_name="out.mp4",
         backend_config={ffmpeg_run.BACKEND_ID: {}},
     )
     return elements.resolve_element_clips(
-        request, workspace=ws, timeline_data=timeline, assets=_assets(), config=config or {})
+        request, workspace=ws, timeline_data=timeline, assets=registry, config=config or {})
 
 
 def _window_file(resolved) -> Path:
@@ -330,6 +331,79 @@ def test_window_cache_key_follows_the_profile_end_to_end(py_pack, workspace, tmp
     # Back on the original profile, the original copy is current again.
     _, again = _resolve(workspace, _timeline(_clip("a", size=20)), {"theme_path": str(theme)})
     assert again[0]["cache_hit"] is True and again[0]["cache_key"] == base[0]["cache_key"]
+
+
+@needs_ffmpeg
+def test_window_cache_key_binds_the_referenced_asset_bytes_end_to_end(py_pack, workspace):
+    """A clip that names a registry asset keys on that asset's bytes: re-encoding
+    the media makes the old copy stale, not a hit."""
+    timeline = _timeline(_clip("a", size=20, backdrop="base"))
+    resolved, records = _resolve(workspace, timeline)
+    assert records[0]["cache_hit"] is False
+    first_file = _window_file(resolved)
+    assert first_file == _cached_mov(workspace, records[0]["cache_key"])
+    first_sha = _sha(first_file)
+
+    # The same identity is current: the copy is reused, not re-rendered.
+    _, again = _resolve(workspace, timeline)
+    assert again[0]["cache_hit"] is True and again[0]["cache_key"] == records[0]["cache_key"]
+
+    # Re-encode the referenced media in place; the pixels the element composes change.
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+         f"color=blue:s={W}x{H}:r={FPS}:d=6", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+         str(workspace / "base.mp4")],
+        check=True, capture_output=True,
+    )
+
+    rekeyed, changed = _resolve(workspace, timeline)
+    assert changed[0]["cache_key"] != records[0]["cache_key"]
+    assert changed[0]["cache_hit"] is False
+    new_file = _window_file(rekeyed)
+    assert new_file != first_file and new_file.is_file()
+    # The stale copy is left untouched beside the fresh one.
+    assert _sha(first_file) == first_sha
+
+
+@needs_ffmpeg
+def test_window_cache_key_binds_only_the_referenced_asset_bytes_end_to_end(py_pack, workspace):
+    """Only the assets the window names key it: re-encoding an unreferenced
+    registry asset leaves the copy current, re-encoding the referenced one
+    makes it stale."""
+    (workspace / "extra.mp4").write_bytes((workspace / "base.mp4").read_bytes())
+    assets = _assets()
+    assets["assets"]["extra"] = {"file": "extra.mp4", "type": "video/mp4", "duration": 6,
+                                 "fps": FPS, "resolution": f"{W}x{H}"}
+    timeline = _timeline(_clip("a", size=20, backdrop="base"))
+    resolved, records = _resolve(workspace, timeline, assets=assets)
+    assert records[0]["cache_hit"] is False
+    first_file = _window_file(resolved)
+    first_sha = _sha(first_file)
+
+    # The element never names "extra"; re-encoding it cannot change the key.
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+         f"color=green:s={W}x{H}:r={FPS}:d=6", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+         str(workspace / "extra.mp4")],
+        check=True, capture_output=True,
+    )
+    _, unrelated = _resolve(workspace, timeline, assets=assets)
+    assert unrelated[0]["cache_key"] == records[0]["cache_key"]
+    assert unrelated[0]["cache_hit"] is True
+
+    # The element names "base"; re-encoding it makes the copy stale.
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+         f"color=blue:s={W}x{H}:r={FPS}:d=6", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+         str(workspace / "base.mp4")],
+        check=True, capture_output=True,
+    )
+    rekeyed, changed = _resolve(workspace, timeline, assets=assets)
+    assert changed[0]["cache_key"] != records[0]["cache_key"]
+    assert changed[0]["cache_hit"] is False
+    new_file = _window_file(rekeyed)
+    assert new_file != first_file and new_file.is_file()
+    assert _sha(first_file) == first_sha
 
 
 @needs_ffmpeg
