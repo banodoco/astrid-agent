@@ -399,7 +399,11 @@ def check_graph(transport: ModalTransport, deployment: Any, payload: bytes) -> N
     from astrid.packs.cloud_tools import modal_worker
     from astrid.packs.cloud_tools.transport import _sdk
 
-    if not modal_worker.envelope_graphs(payload):
+    try:
+        graphs = modal_worker.envelope_graphs(payload)
+    except modal_worker.GraphDecodeError as exc:
+        raise MachineRunError(f"the job's shipped graph could not be read back: {exc}") from exc
+    if not graphs:
         return
     sdk = _sdk()
     check = sdk.Function.from_name(deployment.app, modal_worker.CHECK_FUNCTION,

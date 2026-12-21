@@ -649,11 +649,22 @@ def bake_object_info(*, destination: str | Path = BAKED_DIR, models_root: str | 
 # -- CPU preflight -------------------------------------------------------------------------------
 
 
+class GraphDecodeError(ValueError):
+    """A declared graph input's bytes cannot be read back and decoded.
+
+    :func:`envelope_graphs` returns ``{}`` for a payload that ships no graph input; a declared
+    ``source``/``companion`` input whose bytes are missing or undecodable raises this instead, so
+    the CPU preflight refuses the job rather than silently shipping no graph (Plan 133 R1.5).
+    """
+
+
 def envelope_graphs(payload: bytes) -> dict[str, Any]:
     """The ComfyUI graphs a payload ships, by input name: JSON ``source`` or ``companion`` inputs.
 
     A file input ships as its worker path in ``execution``; an entry archive's public input ships as
-    ``inputs``, either as that path or as an object carrying it.
+    ``inputs``, either as that path or as an object carrying it. A payload that ships no graph input
+    yields ``{}``; a declared graph input whose bytes cannot be read back raises
+    :class:`GraphDecodeError`, so the preflight refuses it rather than skipping the graph silently.
     """
     try:
         envelope = json.loads(payload.decode("utf-8"))
@@ -670,12 +681,15 @@ def envelope_graphs(payload: bytes) -> dict[str, Any]:
             if isinstance(mapping, Mapping) and name in mapping:
                 value = mapping[name]
         path = value.get("path") if isinstance(value, Mapping) else value
-        if not isinstance(path, str) or not path.endswith(".json") or not isinstance(files, dict):
+        if not isinstance(path, str) or not path.endswith(".json"):
             continue
+        if not isinstance(files, dict) or path not in files:
+            raise GraphDecodeError(f"the {name} graph input {path!r} is not among the shipped files")
         try:
             graphs[name] = json.loads(base64.b64decode(files[path], validate=True).decode("utf-8"))
-        except (KeyError, ValueError):
-            continue
+        except ValueError as exc:
+            raise GraphDecodeError(
+                f"the {name} graph input {path!r} could not be decoded: {exc}") from exc
     return graphs
 
 
@@ -809,7 +823,10 @@ def check_report(payload: bytes, *, baked_dir: str | Path = BAKED_DIR,
     filenames are validated against ``inventory`` (the CPU ``sync_models`` Volume), and a live
     projection, when supplied, must equal ``sealed + inventory``.
     """
-    graphs = envelope_graphs(payload)
+    try:
+        graphs = envelope_graphs(payload)
+    except GraphDecodeError as exc:
+        return {"schema": CHECK_SCHEMA, "checked": True, "problems": [str(exc)], "refusals": []}
     if not graphs:
         return {"schema": CHECK_SCHEMA, "checked": False, "problems": [], "refusals": []}
     sealed = object_info if object_info is not None else read_sealed_object_info(baked_dir)[1]
