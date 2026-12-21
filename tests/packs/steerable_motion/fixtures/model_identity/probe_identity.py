@@ -21,18 +21,23 @@ PROBE_SURFACE = 'wrapper:diffusion_model/sm_probe_attention'
 
 
 class SteerableMotionProbeModelIdentity:
-    """MODEL -> MODEL identity. Returns the patcher it was handed, unchanged."""
+    """MODEL -> MODEL identity. Returns the patcher it was handed, unchanged.
+
+    ``model_in`` is the keyword the compiler binds for a ``model`` socket lowering
+    (``ports`` and ``lowerings[].inputs`` in ``provider.yaml``). ComfyUI calls a node
+    with the graph's input names, so the class declares that name, not ``model``.
+    """
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {'required': {'model': ('MODEL',)}}
+        return {'required': {'model_in': ('MODEL',)}}
 
     RETURN_TYPES = ('MODEL',)
     FUNCTION = 'apply'
     CATEGORY = 'steerable_motion/probe'
 
-    def apply(self, model):
-        return (model,)
+    def apply(self, model_in):
+        return (model_in,)
 
 
 def build(context):
