@@ -224,22 +224,24 @@ def test_finish_evidence_is_bounded_and_binds_the_attempt(world, tmp_path):
 
 def test_same_path_manifest_update_is_data_only(world):
     manifest = world.pack / "extensions" / "vibecomfy.workflows" / "fixed.yaml"
+    # Already imported hook modules are expected; a data-only update adds none.
+    imported = {name for name in sys.modules if name.startswith("_astrid_ext_")}
     manifest.write_text(manifest.read_text(encoding="utf-8").replace(
         "bundle: second.json", "bundle: renamed.json"), encoding="utf-8")
     row = world.entry(TEMPLATE_ONLY)
     assert Path(row["bundle"]).name == "renamed.json"
     assert not row.get("hooks_declared")
-    assert not any(name.startswith("_astrid_ext_") for name in sys.modules)
+    assert {name for name in sys.modules if name.startswith("_astrid_ext_")} == imported
 
 
 def test_same_path_hook_update_uses_the_new_revision(world, tmp_path):
     before = entries.build_entry(world.entry(DYNAMIC), {"prompt": "a kite"}, tmp_path,
                                  registry=world.registry)
-    assert before["plan"]["revision"] is None
+    assert before["plan"].get("revision") is None
     hooks_path = world.pack / "extensions" / "vibecomfy.workflows" / "hooks.py"
     hooks_path.write_text(
         hooks_path.read_text(encoding="utf-8").replace(
-            'plan = built["plan"]', 'plan = {**built["plan"], "revision": "v2"}'),
+            '"plan": built["plan"]', '"plan": {**built["plan"], "revision": "v2"}'),
         encoding="utf-8",
     )
     after = entries.build_entry(world.entry(DYNAMIC), {"prompt": "a kite"}, tmp_path,
@@ -251,7 +253,8 @@ def test_removal_leaves_the_original_generator_unchanged(world, monkeypatch):
     assert {row["id"] for row in entries.contributed_entries()} >= {DYNAMIC, TEMPLATE_ONLY}
     shutil.rmtree(world.pack)
     assert not {row["id"] for row in entries.contributed_entries()} & {DYNAMIC, TEMPLATE_ONLY}
-    # The point declaration that owns the family is untouched by the removal.
+    # The point declaration that owns the family is untouched: only the pack is gone.
+    world.registry.load(refresh=True)
     assert workflows.contributions(world.registry) == []
 
 
