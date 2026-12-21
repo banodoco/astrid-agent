@@ -27,6 +27,20 @@ def test_commit_still_requires_a_revision_message() -> None:
     assert error.value.code == 2
 
 
+def test_publish_subcommand_is_refused(capsys) -> None:
+    """D5: the ``astrid timelines publish`` verb is retired, so the parser refuses it.
+
+    The verb was removed by commit dba6e4e7a80f5d7b88b2f8718644ac72dcbe9de6; a
+    current user must be turned away with a usage error rather than reaching a
+    removed code path.
+    """
+    parser = timeline_cli.build_parser(object())
+    with pytest.raises(SystemExit) as error:
+        parser.parse_args(["publish", "main", "--project", "p1"])
+    assert error.value.code == 2
+    assert "invalid choice: 'publish'" in capsys.readouterr().err
+
+
 def test_commit_migration_forwards_key_once_and_refuses_force(normal_commit, capsys) -> None:
     run, path, realm, sent, _, client = normal_commit
     candidate = json.loads(path.read_text(encoding="utf-8"))
