@@ -269,7 +269,7 @@ def _placeholder_check(values: list[str], where: str) -> None:
 
 
 def _load_recipe(ref: DataRef, index_engine: str, index_platform: str, *,
-                 allowed: _Admission | None = None, owner: str = "") -> EngineRecipe:
+                 allowed: _Admission | None = None, owner: str = "") -> tuple[EngineRecipe, tuple[DataRef, ...]]:
     _, payload = _read_ref(ref, allowed=allowed)
     try:
         raw = json.loads(payload)
@@ -283,7 +283,7 @@ def _load_recipe(ref: DataRef, index_engine: str, index_platform: str, *,
     if platform not in _PLATFORMS: raise RecipeValidationError("recipe.platform is unsupported")
     if engine != index_engine or platform != index_platform: raise RecipeValidationError("recipe identity differs from index entry")
     pins_ref = _resolve_ref(top["pins"], "recipe.pins")
-    pins, _ = _load_pins(pins_ref, allowed=allowed)
+    pins, pin_refs = _load_pins(pins_ref, allowed=allowed)
     bindings = _array(top["source_bindings"], "recipe.source_bindings")
     sources, names, source_paths = [], set(), set()
     for i, binding_raw in enumerate(bindings):
@@ -399,7 +399,10 @@ def _load_recipe(ref: DataRef, index_engine: str, index_platform: str, *,
             timeout <= 0 or interval <= 0 or interval > timeout):
         raise RecipeValidationError("health timeouts must be positive and poll interval cannot exceed timeout")
     health = HealthSpec(health_raw["path"], health_raw["object_info_path"], nodes, float(timeout), float(interval))
-    return EngineRecipe(top["schema"], engine, platform, pins_ref, tuple(sources), tuple(environments), primary, models_ref, StartSpec(argv, cwd, MappingProxyType(dict(start_env)), "127.0.0.1", port), health, tuple(patches), owner=owner)
+    recipe = EngineRecipe(top["schema"], engine, platform, pins_ref, tuple(sources), tuple(environments),
+                          primary, models_ref, StartSpec(argv, cwd, MappingProxyType(dict(start_env)),
+                                                        "127.0.0.1", port), health, tuple(patches), owner=owner)
+    return recipe, pin_refs
 
 
 def declaration_paths() -> list[str]:
@@ -450,7 +453,8 @@ def _declared_rows(allowed: _Admission | None = None) -> list[dict[str, Any]]:
         if allowed is None:
             try:
                 # The owner's tree is the pack folder holding the contribution.
-                text = _owner_file(manifest, manifest.parent.parent.parent, manifest.name).read_text(encoding="utf-8")
+                payload = _owner_file(manifest, manifest.parent.parent.parent, manifest.name).read_bytes()
+                text = payload.decode("utf-8")
             except (OSError, UnicodeDecodeError, IntegrityError) as exc:
                 raise RecipeValidationError(f"engine contribution is unreadable: {manifest.name}", reason='engine contribution is unreadable') from exc
         else:
@@ -459,9 +463,12 @@ def _declared_rows(allowed: _Admission | None = None) -> list[dict[str, Any]]:
             handle = allowed.handles.get(key)
             if handle is None:
                 raise RecipeValidationError(f"engine declaration is not declared by the selected pack catalog: {key}", reason='resource is not declared by the selected pack catalog')
-            text = _owner_bytes(manifest, handle.sha256, allowed.owners[owner], key)[1].decode("utf-8")
+            payload = _owner_bytes(manifest, handle.sha256, allowed.owners[owner], key)[1]
+            text = payload.decode("utf-8")
+        declaration_sha256 = hashlib.sha256(payload).hexdigest()
         for row in parse_recipe_declarations(text, manifest.name):
             rows.append({"engine": manifest.stem, "owner": owner, "platform": row["platform"],
+                         "declaration_sha256": declaration_sha256,
                          "recipe": {"path": row["path"], "sha256": row["sha256"]}})
     return rows
 
@@ -523,9 +530,13 @@ def load_recipe(engine: str, platform: str, *, registry: BundledCatalog | None =
     admitted tree. A supplied catalog never falls back to a same-named file in
     an unadmitted or bundled pack.
     """
+    return _select_recipe(engine, platform, _selected_resources(registry))[0]
+
+
+def _select_recipe(engine: str, platform: str, allowed: _Admission | None
+                   ) -> tuple[EngineRecipe, dict[str, Any], tuple[DataRef, ...]]:
     if not isinstance(engine, str) or not (_ENGINE.fullmatch(engine) or _QUALIFIED_ENGINE.fullmatch(engine)):
         raise UnknownEngine('engine id has invalid syntax')
-    allowed = _selected_resources(registry)
     matches = _rows_for(engine, _index_rows(allowed=allowed))
     if not matches:
         try:
@@ -538,7 +549,43 @@ def load_recipe(engine: str, platform: str, *, registry: BundledCatalog | None =
     if platform not in _PLATFORMS or not any(item["platform"] == platform for item in matches):
         raise UnsupportedPlatform('engine does not support the requested platform')
     entry = next(item for item in matches if item["platform"] == platform)
-    return _load_recipe(_resolve_ref(entry["recipe"], "index.recipe"), entry["engine"], platform, allowed=allowed, owner=entry["owner"])
+    recipe, pins = _load_recipe(_resolve_ref(entry["recipe"], "index.recipe"), entry["engine"], platform,
+                                allowed=allowed, owner=entry["owner"])
+    return recipe, entry, pins
+
+
+def load_recipe_selection(engine: str, platform: str, *, registry: BundledCatalog | None = None) -> tuple[EngineRecipe, str]:
+    """Bind preview to exact declaration bytes and every participating pack manifest.
+
+    The declaration transitively pins the raw recipe and its resource graph.
+    This digest is separate from the canonical recipe/receipt content digest.
+    """
+    allowed = _selected_resources(registry)
+    recipe, entry, pins = _select_recipe(engine, platform, allowed)
+    # The loader already verified the recipe, transitive pins and patches. Locks
+    # are normally deferred until execution; a release preview requires them now.
+    locks = [recipe.models_lock]
+    locks.extend(env.requirements.packaged_lock for env in recipe.environments if env.requirements.packaged_lock)
+    for ref in locks:
+        _read_ref(ref, allowed=allowed)
+    paths = [entry["recipe"]["path"], *(ref.path for ref in pins), *(ref.path for ref in locks),
+             *(patch.replacement for patch in recipe.source_patches)]
+    owners = {recipe.owner}
+    for path in paths:
+        owner = _packs_owner(path)
+        if owner is None:
+            raise RecipeValidationError("selection resource has no pack owner")
+        owners.add(owner)
+    if registry is not None:
+        manifests = {e.id: e.manifest.sha256 for e in registry.ordered_entries if e.id in owners}
+    else:
+        manifests = {}
+        for owner in owners:
+            root = _ROOT / "packs" / owner
+            path = _owner_file(root / "pack.yaml", root, "pack.yaml")
+            manifests[owner] = hashlib.sha256(path.read_bytes()).hexdigest()
+    identity = [f"{recipe.owner}.{recipe.engine}", platform, entry["declaration_sha256"], manifests]
+    return recipe, hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def _load_model_lock_ref(ref: DataRef, *, allowed: _Admission | None = None) -> ModelLock:

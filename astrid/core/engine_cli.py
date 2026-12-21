@@ -21,7 +21,7 @@ from astrid.core.generation.engine_contracts import (
     EngineError, RecipeValidationError, UnsafePathError, UnsupportedPlacement, UnsupportedPlatform,
     custody_diagnostics, custody_message, engine_reason,
 )
-from astrid.core.generation.engine_recipe import load_recipe
+from astrid.core.generation.engine_recipe import load_recipe, load_recipe_selection
 from astrid.core.generation.engine_runner import (
     _disk_anchor, engine_status, install_engine, plan_install,
 )
@@ -41,6 +41,7 @@ def _parser():
         command.add_argument('engine', help='Engine ID, for example comfyui')
         command.add_argument('--platform', default='linux-x86_64-cu130',
                              help='Target platform (default: linux-x86_64-cu130)')
+        command.add_argument('--selection-sha256', help='Require the exact contribution from a verified preview')
         command.add_argument('--placement', choices=('local', 'runpod'), default='local',
                              help='Target placement (default: local)')
         command.add_argument('--root', help='Absolute target-native root (local default: registered root, ASTRID_ENGINE_ROOT, or ~/.astrid-data/engines/ENGINE; RunPod default: /root/astrid/engines/ENGINE; required for Windows)')
@@ -189,7 +190,7 @@ def _managed_root_state(plan, deadline, *, locked=False):
         return 'unknown', None
 
 
-def _managed_preview(plan, recipe, seconds, *, deadline=None, locked=False):
+def _managed_preview(plan, recipe, seconds, *, deadline=None, locked=False, selection=None):
     """Return an inert offer; live free bytes are observations, not consent identity."""
     offer = {'schema': 'astrid.engine-managed-offer.v1', 'available': False,
              'offer_sha256': None, 'location': plan.root, 'cost_usd': 0,
@@ -307,8 +308,10 @@ def _managed_preview(plan, recipe, seconds, *, deadline=None, locked=False):
         offer['reason'] = 'insufficient_disk'
     else:
         offer.update(available=True, reason=None,
-                     apply_argv=['astrid', 'engines', 'install', plan.engine, '--platform', plan.platform,
+                     apply_argv=['astrid', 'engines', 'install', f'{recipe.owner}.{recipe.engine}',
+                                 '--platform', plan.platform,
                                  '--placement', 'local', '--root', plan.root, '--deadline', str(seconds),
+                                 *(['--selection-sha256', selection] if selection is not None else []),
                                  '--apply', digest])
     return offer
 
@@ -327,7 +330,12 @@ def main(argv=None, *, backend_factory=None):
         args = _parser().parse_args(argv)
         if not math.isfinite(args.deadline) or args.deadline <= 0 or args.deadline > 604800:
             raise RecipeValidationError('deadline must be greater than zero and at most 604800 seconds')
-        recipe = load_recipe(args.engine, args.platform)
+        if args.selection_sha256 is not None or getattr(args, 'dry_run', False):
+            recipe, selection = load_recipe_selection(args.engine, args.platform)
+            if args.selection_sha256 is not None and args.selection_sha256 != selection:
+                raise RecipeValidationError('engine selection differs from preview')
+        else:
+            recipe = load_recipe(args.engine, args.platform)
         plan = plan_install(recipe, root=_root(args), placement=args.placement,
                             models_root=getattr(args, 'models_root', None))
         if args.command == 'install':
@@ -346,8 +354,9 @@ def main(argv=None, *, backend_factory=None):
                 else:
                     disk.update(free_bytes=free, status='ok' if free >= required else 'blocked')
             if args.dry_run:
-                offer = _managed_preview(plan, recipe, args.deadline)
+                offer = _managed_preview(plan, recipe, args.deadline, selection=selection)
                 print(json.dumps({'plan': _plain(plan), 'recipe': _plain(recipe), 'disk_check': disk,
+                                  'selection_sha256': selection,
                                   'managed_offer': offer}, sort_keys=True, ensure_ascii=False))
                 return 0
             if args.apply is not None:

@@ -277,6 +277,11 @@ def test_release_handoff_refuses_an_ambiguous_engine_and_selects_the_qualified_p
         release._handoff_recipe(str(tmp_path), engine='beta.video')
     with pytest.raises(release.ReleaseError, match='unsupported handoff engine'):
         release._handoff_recipe(str(tmp_path), engine='alpha..video')
+    declaration = site / 'packs/alpha/extensions/generation.engine/video.yaml'
+    windows_row = (site / 'packs/beta/extensions/generation.engine/video.yaml').read_text().split('recipes:\n')[1]
+    declaration.write_text(declaration.read_text() + windows_row * 2)
+    with pytest.raises(release.ReleaseError, match='no unique handoff recipe'):
+        release._handoff_recipe(tmp_path, engine='alpha.video')
     # A declaration whose recipe names another engine is not that engine's recipe.
     raw = json.dumps({'schema': 'astrid.engine-recipe.v1', 'engine': 'impostor',
                       'platform': 'linux-x86_64-cu130', 'primary_environment': 'env',
@@ -290,6 +295,76 @@ def test_release_handoff_refuses_an_ambiguous_engine_and_selects_the_qualified_p
         f'    sha256: "{hashlib.sha256(raw).hexdigest()}"\n')
     with pytest.raises(release.ReleaseError, match='handoff recipe identity differs'):
         release._handoff_recipe(str(tmp_path), engine='gamma.video')
+
+
+def test_release_handoff_binds_the_selected_contribution_not_a_same_owner_decoy(tmp_path, monkeypatch, capsys):
+    from astrid.core.generation import engine_recipe as recipes
+    from tests.core.generation.test_engine_recipe import _catalog
+
+    engine = 'vibecomfy.comfyui'
+    recipe_path = 'packs/runpod/recipe.linux-cu130.json'
+    declaration = 'packs/vibecomfy/extensions/generation.engine/comfyui.yaml'
+    bundled = recipes._ROOT
+    recipe = recipes.load_recipe(engine, release.HANDOFF_PLATFORM)
+    paths = [recipe_path, declaration, 'packs/vibecomfy/pack.yaml', 'packs/runpod/pack.yaml',
+             recipe.models_lock.path, *(ref.path for ref in recipes.pin_set_refs(recipe.pins)),
+             *(env.requirements.packaged_lock.path for env in recipe.environments),
+             *(patch.replacement for patch in recipe.source_patches)]
+    installed = tmp_path / 'installed'
+    for path in paths:
+        (installed / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(bundled / path, installed / path)
+    # Same owner, engine and interpreter; the admitted recipe has a different health policy.
+    raw = json.loads((installed / recipe_path).read_bytes())
+    raw['health']['timeout_seconds'] += 1
+    (installed / recipe_path).write_bytes(release.canonical(raw))
+    original = (bundled / declaration).read_text()
+    (installed / declaration).write_text(original.replace(
+        release.digest((bundled / recipe_path).read_bytes()), release.digest((installed / recipe_path).read_bytes())))
+    registry = _catalog(installed / 'packs', 'vibecomfy', 'runpod')
+    selected, selection = recipes.load_recipe_selection(engine, release.HANDOFF_PLATFORM, registry=registry)
+    assert selected.health != recipe.health
+    identity = release.expected_identity('3.12.10')
+    monkeypatch.setattr(release, 'interpreter_identity', lambda: identity)
+    executed = []
+
+    def record_exec(python, argv):
+        executed.append(argv)
+        raise SystemExit(0)
+    monkeypatch.setattr(release.os, 'execv', record_exec)
+
+    def launch(source, *, omit=None):
+        # Even the decoy has a valid independent archive digest and every declared file hash.
+        data = {'site/astrid/' + path: (source / path).read_bytes() for path in paths if path != omit}
+        manifest = dict(format=1, complete=True, fixture=False, python=identity, missing=[], sources={}, wheels=[],
+                        files={k: dict(sha256=release.digest(v), bytes=len(v)) for k, v in data.items()})
+        data['release.json'] = release.canonical(manifest)
+        archive = tmp_path / 'release.zip'
+        with zipfile.ZipFile(archive, 'w') as bundle:
+            for name, payload in data.items():
+                item = zipfile.ZipInfo(name)
+                item.create_system = 3
+                item.external_attr = 0o100444 << 16
+                bundle.writestr(item, payload)
+        argv = release.release_cli_argv(archive=str(archive), sha256=release.digest(archive.read_bytes()),
+                                        retain=str(tmp_path / 'keep'), root='/engine', engine=engine,
+                                        selection_sha256=selection,
+                                        cli_args=('engines', 'install', engine, '--root', '/engine'))
+        return release.main(argv[5:])
+
+    assert launch(bundled) == 1
+    assert 'handoff selection differs from preview' in capsys.readouterr().err
+    assert launch(installed, omit=recipe.pins.path) == 1
+    assert 'handoff resource missing' in capsys.readouterr().err
+    with (installed / 'packs/runpod/pack.yaml').open('a') as stream:
+        stream.write('\n# changed owner\n')
+    assert launch(installed) == 1
+    assert 'handoff selection differs from preview' in capsys.readouterr().err
+    shutil.copyfile(bundled / 'packs/runpod/pack.yaml', installed / 'packs/runpod/pack.yaml')
+    assert not executed
+    with pytest.raises(SystemExit):
+        launch(installed)
+    assert executed[0][-7:] == ['engines', 'install', engine, '--root', '/engine', '--selection-sha256', selection]
 
 
 def test_fixture_cannot_launch_install_or_startup(archive_fixture):
@@ -407,6 +482,19 @@ def test_release_bootstrap_cli_requires_an_explicit_engine(capsys):
     # A conflicting selector is refused even though the canonical arguments name a real engine.
     assert release.main(['cli', *base, '--engine', 'wan2gp', '--', 'engines', 'install', 'comfyui', '--root', '/engine']) == 1
     assert 'must select the handoff engine' in capsys.readouterr().err
+
+def test_release_cli_binds_embedded_selection_and_refuses_conflicting_preview():
+    engine = 'vibecomfy.comfyui'
+    kwargs = dict(archive='/release.zip', sha256='a' * 64, retain='/retained', root='/engine', engine=engine)
+    args = ('engines', 'install', engine, '--root', '/engine', '--selection-sha256', 'b' * 64)
+    argv = release.release_cli_argv(**kwargs, cli_args=args)
+    handoff = argv[:argv.index('--')]
+    assert handoff[handoff.index('--selection-sha256') + 1] == 'b' * 64
+    with pytest.raises(release.ReleaseError, match='handoff contribution'):
+        release.release_cli_argv(**kwargs, cli_args=args, selection_sha256='c' * 64)
+    with pytest.raises(release.ReleaseError, match='handoff platform'):
+        release.release_cli_argv(**kwargs, cli_args=(*args, '--platform=windows-x86_64-cu130'))
+
 
 @pytest.mark.parametrize('engine', ['comfyui', 'wan2gp'])
 def test_release_cli_argv_names_each_explicit_engine(engine):

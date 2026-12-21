@@ -154,6 +154,21 @@ def test_dry_run_is_pure_and_includes_identity(monkeypatch, capsys):
     assert data['recipe']['start']['bind_host'] == '127.0.0.1'
 
 
+def test_cli_requires_the_previewed_contribution_before_execution(capsys):
+    args = ['install', 'vibecomfy.comfyui', '--root', ROOT]
+    code, out, _ = invoke([*args, '--dry-run'], capsys)
+    assert code == 0
+    preview = json.loads(out)
+    assert preview['recipe']['owner'] == preview['plan']['owner'] == 'vibecomfy'
+    selection = preview['selection_sha256']
+    assert len(selection) == 64 and selection != preview['plan']['recipe_sha256']
+    code, out, _ = invoke([*args, '--selection-sha256', selection, '--dry-run'], capsys)
+    assert code == 0 and json.loads(out)['selection_sha256'] == selection
+    code, _, err = invoke([*args, '--selection-sha256', '0' * 64], capsys,
+                          backend_factory=lambda **kw: pytest.fail('backend'))
+    assert code == 1 and json.loads(err)['error']['code'] == 'invalid_recipe'
+
+
 def test_comfyui_linux_dry_run_resolves_packaged_recipe_and_model_lock(capsys):
     code, out, err = invoke(
         ['install', 'comfyui', '--platform', 'linux-x86_64-cu130', '--root', '/tmp/astrid-comfyui-resolution', '--dry-run'],
@@ -643,6 +658,8 @@ def test_managed_volume_peak_and_digest_are_separate_from_free_space(measured_ma
     assert [row['required_bytes'] for row in offer['volumes']] == [70, 70]
     assert offer['retained_working_copy_sample_bytes'] == 200
     assert offer['apply_argv'][-2:] == ['--apply', offer['offer_sha256']]
+    assert offer['apply_argv'][3] == 'vibecomfy.comfyui'
+    assert offer['apply_argv'][-4] == '--selection-sha256'
     case.free['temp'] = 69
     blocked = managed_preview(case, capsys)
     assert not blocked['available'] and blocked['reason'] == 'insufficient_disk'
