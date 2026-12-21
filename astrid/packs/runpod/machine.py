@@ -57,6 +57,7 @@ from .remote_placement import (
     RemotePlacement,
     RemotePlacementError,
     RemoteRun,
+    input_cache_command,
     manifest_command,
     sha256_file,
 )
@@ -959,14 +960,30 @@ class RunPodMachine:
         staging = Path(job.scratch) / "machine"
         staging.mkdir(parents=True, exist_ok=True)
 
+        # Keep each job's existing input paths. Only immutable content identities cross jobs,
+        # scoped to this paid claim and verified on the pod before a member is skipped from the
+        # upload (Plan 132 CT-10, re-derived on R19; R17's CT-4 archive does not exist here).
+        def _remote_input(name: str, local: Path) -> str:
+            return f"in/{name}{''.join(local.suffixes)[-16:]}"
+
+        input_rows = [{"path": _remote_input(name, local), "sha256": sha256_file(local),
+                       "size": local.stat().st_size}
+                      for name, local in sorted(files.items()) if name != "entry_inputs"]
+        cache_root = f"{RUNS_ROOT}/.inputs/{lease.lease.operation_id}"
+        ready = any(step.get("step") == "pod_ready" and step.get("status") == "ready"
+                    for step in state.steps)
+        reused = (placement.reuse_inputs(state, remote_root, cache_root, input_rows)
+                  if input_rows and lease.warm and ready else set())
+        store_rows = [row for row in input_rows if row["path"] not in reused]
         for name, local in sorted(files.items()):
             check_cancelled()
             if name == "entry_inputs":
                 continue  # this controller-side envelope becomes the job's public inputs below
-            remote = f"{remote_root}/in/{name}{''.join(local.suffixes)[-16:]}"
+            remote = f"{remote_root}/{_remote_input(name, local)}"
             if admission:
                 admission["file_sha256"][remote] = admission["input_identity"][name]
-            placement._put_checked(state, local, remote)
+            if _remote_input(name, local) not in reused:
+                placement._put_checked(state, local, remote)
             check_cancelled()
             body["execution"][name] = remote
         if job.entry and "entry_inputs" in files:
@@ -1013,6 +1030,8 @@ class RunPodMachine:
         # The entry check runs inside the job's one command, on the prepared connection.
         command = generation_command(job.entry, remote_root, mode=job.mode, active_job={
             "run_id": run_id, "task": job.task_id, "attempt": job.attempt_id})
+        if store_rows:
+            command = input_cache_command("store", remote_root, cache_root, store_rows) + " || exit 3\n" + command
         command = f"export {job.WORKER_DIGEST_ENV}={expected_digest}\n{command}"
         lease.run_dir = remote_root
         job_id = uuid.uuid4().hex

@@ -2293,6 +2293,32 @@ def test_two_jobs_retain_verified_managed_launch_refresh(machine_case, monkeypat
     assert len(refreshed) == 2 and c.creates == 1 and not c.deletes
     c.host.release()
 
+def test_a_warm_second_job_reuses_verified_inputs_without_upload(machine_case):
+    """Plan 132 CT-10 on R19: a warm job restores verified inputs and re-uploads none."""
+    c = machine_case
+    _claim_machine(c)
+    first = c.job(1)
+    run_on_machine(c.machine, first, destination=first.scratch / "outputs", cancelled=lambda: False,
+                   sleep=lambda s: None)
+    shipped = [path for path in c.pod.put_log if "/in/" in path]
+    assert len(shipped) == 3, c.pod.put_log  # python, companion and source cross once
+    del c.pod.put_log[:]
+    second = c.job(2)
+    run_on_machine(c.machine, second, destination=second.scratch / "outputs", cancelled=lambda: False,
+                   sleep=lambda s: None)
+    # The warm job re-uploads no input: each is restored from the claim cache, byte for byte.
+    assert [path for path in c.pod.put_log if "/in/" in path] == []
+    # The claim cache holds each input's exact bytes under its digest, so the warm job's
+    # restore is byte-identical to what job one uploaded.
+    import hashlib
+    cached = {path.rsplit("/", 1)[-1]: data for path, data in c.pod.files.items() if "/.inputs/" in path}
+    assert sorted(cached) == sorted(hashlib.sha256(Path(second.inputs[name]).read_bytes()).hexdigest()
+                                    for name in ("python", "companion", "source"))
+    for name in ("python", "companion", "source"):
+        body = Path(second.inputs[name]).read_bytes()
+        assert cached[hashlib.sha256(body).hexdigest()] == body
+    assert c.creates == 1 and not c.deletes  # one warm pod served both jobs
+
 
 def test_machines_setup_failure_names_safe_action_details_never_its_message(monkeypatch, capsys):
     import json as _json
