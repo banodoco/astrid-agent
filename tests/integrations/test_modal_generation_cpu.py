@@ -189,6 +189,24 @@ class H3WorkerStub(GpuStub):
         self.tamper_input = False
         self.tamper_output = False
 
+    def _deployment_object_info(self, payload: bytes) -> dict:
+        """The stand-in deployment's ``/object_info``: the pinned H3 closure plus every class the job names.
+
+        A real image reports ComfyUI's whole vocabulary, core loader/sampler nodes included, so the
+        sealed projection it writes at build covers any admitted graph. Offline there is no ComfyUI
+        to read, and the pinned fixtures hold only the H3 pack's own nodes; a stand-in that served
+        just those would refuse the core nodes every H3 graph uses. It therefore declares exactly
+        the classes its own job needs — spec-less, so no model-input requirement is invented for a
+        node the fixtures do not cover — and the preflight stays non-vacuous on the graph it runs.
+        """
+        sealed = json.loads(CLOSURE.read_text(encoding="utf-8"))
+        for graph in modal_worker.envelope_graphs(payload).values():
+            for node in modal_worker.graph_nodes(graph):
+                kind = node.get("class_type")
+                if isinstance(kind, str) and kind:
+                    sealed.setdefault(kind, {})
+        return sealed
+
     def _FunctionPutInputs(self, request):
         payload = _spawned_payload(request)
         function_id = self.maps[-1]
@@ -205,8 +223,7 @@ class H3WorkerStub(GpuStub):
             empty = self.worker_root.parent / "empty-models"
             empty.mkdir(parents=True, exist_ok=True)
             report = modal_worker.check_report(
-                payload, object_info=json.loads(CLOSURE.read_text(encoding="utf-8")),
-                models_root=empty)
+                payload, object_info=self._deployment_object_info(payload), models_root=empty)
             self.check_reports.append(report)
             return json.dumps(report).encode("utf-8")
         if self.tamper_input:
@@ -348,7 +365,7 @@ def test_ordinary_h3_path_imports_valid_media_once_from_the_result_document(h3_s
     assert stub.maps == ["fu-check", "fu-job"]
     assert [json.loads(payload)["job"]["entry"] for payload in stub.payloads] == ["h3", "h3"]
     assert stub.check_reports == [
-        {"schema": modal_worker.CHECK_SCHEMA, "checked": True, "problems": []}]
+        {"schema": modal_worker.CHECK_SCHEMA, "checked": True, "problems": [], "refusals": []}]
     # The payload build digest, checked separately from the media digest:
     # every spawn carried the admitted worker digest of its job document.
     assert stub.worker_digests == [MachineJob.worker_digest(json.loads(p)["job"]) for p in stub.payloads]
