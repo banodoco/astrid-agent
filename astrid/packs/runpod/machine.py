@@ -976,15 +976,17 @@ class RunPodMachine:
         placement, state, ops = adapter.placement, lease.state, lease.claim.ops
         run_id = uuid.uuid4().hex
         remote_root = f"{RUNS_ROOT}/{run_id}"
-        placement._exec_ok(state, f"mkdir -p {shlex.quote(remote_root + '/in')} {shlex.quote(remote_root + '/out')}",
-                           "job directory")
         check_cancelled()
         staging = Path(job.scratch) / "machine"
         staging.mkdir(parents=True, exist_ok=True)
 
+        # One handoff archive replaces the per-file uploads: its directory entries
+        # replace the job-directory exec (Plan 132 CT-11a, re-derived from R17 CT-4).
+        members: list[tuple[str, Path]] = []
+
         # Keep each job's existing input paths. Only immutable content identities cross jobs,
         # scoped to this paid claim and verified on the pod before a member is skipped from the
-        # upload (Plan 132 CT-10, re-derived on R19; R17's CT-4 archive does not exist here).
+        # archive (Plan 132 CT-10 on R19).
         def _remote_input(name: str, local: Path) -> str:
             return f"in/{name}{''.join(local.suffixes)[-16:]}"
 
@@ -1004,10 +1006,9 @@ class RunPodMachine:
             remote = f"{remote_root}/{_remote_input(name, local)}"
             if admission:
                 admission["file_sha256"][remote] = admission["input_identity"][name]
-            if _remote_input(name, local) not in reused:
-                placement._put_checked(state, local, remote)
-            check_cancelled()
             body["execution"][name] = remote
+            if _remote_input(name, local) not in reused:
+                members.append((_remote_input(name, local), local))
         if job.entry and "entry_inputs" in files:
             from astrid.core.generation.job_inputs import read_archive
             def ship(local):
@@ -1015,8 +1016,7 @@ class RunPodMachine:
                 remote = f"{remote_root}/in/entry-{local.name}"
                 if admission:
                     admission["file_sha256"][remote] = sha256_file(local)
-                placement._put_checked(state, local, remote)
-                check_cancelled()
+                members.append((f"in/entry-{local.name}", local))
                 return remote
             archive = files["entry_inputs"]
             body["inputs"] = read_archive(archive, staging / "entry-inputs", map_file=ship)
@@ -1037,23 +1037,53 @@ class RunPodMachine:
         local_job.write_text(json.dumps(body, sort_keys=True, indent=2) + "\n", encoding="utf-8")
         from .failure_diagnostics import graph_facts
         lease.node_ids, lease.node_names = graph_facts(job.inputs.get("source"))
-        check_cancelled()
-        placement._put_checked(state, local_job, f"{remote_root}/{JOB_NAME}")
+        members.append((JOB_NAME, local_job))
         check_cancelled()
         # The active pack selection and the user entry ship with the job; the
         # pod-side run resolves its entry from them only.
         archive, selection = build_selection(job.entry, staging)
-        check_cancelled()
-        placement._put_checked(state, archive, f"{remote_root}/{SELECTION_NAME}")
-        check_cancelled()
-        archive.unlink(missing_ok=True)
+        members.append((SELECTION_NAME, archive))
+        import tarfile
+
+        handoff = staging / "job-inputs.tar"
+        remote_handoff = f"{remote_root}/{handoff.name}"
+        try:
+            # Media is already compressed. Stream one archive with the same member
+            # paths and job envelope, then let the pod upload verify its digest.
+            with tarfile.open(handoff, "w", dereference=True) as payload:
+                for directory in ("in", "out"):
+                    info = tarfile.TarInfo(directory)
+                    info.type, info.mode = tarfile.DIRTYPE, 0o755
+                    payload.addfile(info)
+                for name, local in members:
+                    check_cancelled()
+                    if Path(name).is_absolute() or ".." in Path(name).parts:
+                        raise MachineError(f"unsafe job input path {name!r}")
+                    if local.is_symlink() or not local.is_file():
+                        raise MachineError(f"job input {name!r} is not a regular file")
+                    with local.open("rb") as stream:
+                        info = payload.gettarinfo(fileobj=stream, arcname=name)
+                        info.uid = info.gid = 0
+                        info.uname = info.gname = "root"
+                        info.mode = 0o600
+                        payload.addfile(info, stream)
+            check_cancelled()
+            # put creates its parent directory and waits for pod-side digest verification.
+            placement._put_checked(state, handoff, remote_handoff)
+            check_cancelled()
+        finally:
+            handoff.unlink(missing_ok=True)
+            archive.unlink(missing_ok=True)
         lease.state.note("selection", "shipped", packs=[row["pack_id"] for row in selection["packs"]],
                          entries=[row["id"] for row in selection["entries"]])
-        # The entry check runs inside the job's one command, on the prepared connection.
-        command = generation_command(job.entry, remote_root, mode=job.mode, active_job={
-            "run_id": run_id, "task": job.task_id, "attempt": job.attempt_id})
+        # Extract inside the existing detached start: before the cache store and
+        # before the entry check, on the prepared connection.
+        command = (f"tar -xf {shlex.quote(remote_handoff)} -C {shlex.quote(remote_root)} || exit 3\n"
+                   f"rm -f {shlex.quote(remote_handoff)} || exit 3\n")
         if store_rows:
-            command = input_cache_command("store", remote_root, cache_root, store_rows) + " || exit 3\n" + command
+            command += input_cache_command("store", remote_root, cache_root, store_rows) + " || exit 3\n"
+        command += generation_command(job.entry, remote_root, mode=job.mode, active_job={
+            "run_id": run_id, "task": job.task_id, "attempt": job.attempt_id})
         command = f"export {job.WORKER_DIGEST_ENV}={expected_digest}\n{command}"
         lease.run_dir = remote_root
         job_id = uuid.uuid4().hex
