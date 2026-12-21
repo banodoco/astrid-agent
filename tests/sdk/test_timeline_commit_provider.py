@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager
 import json
 import sys
 import types
-
 import pytest
 
 from astrid.sdk.timeline._trim_commands import capture_clip_trim
@@ -1614,3 +1614,64 @@ def test_inverse_historical_source_requires_authenticated_boundaries(damage):
     with pytest.raises(CommitRejected):
         realm.call([inverse([target["receipt"]["receipt_id"]])])
     assert realm.head == head and realm.accepted == accepted
+
+
+class TimingSink:
+    """The Runtime's request-local timing record, as its log line consumes it."""
+
+    def __init__(self):
+        self.stages = []
+        self.sizes = {}
+
+    @contextmanager
+    def stage(self, name):
+        self.stages.append(name)
+        yield
+
+    def set_size(self, name, value):
+        self.sizes[name] = value
+
+
+@pytest.fixture
+def timing_sink(monkeypatch):
+    # FS-0: the provider records its own commit stages and sizes on the
+    # Runtime's standing timing record (N11), which the Runtime logs.
+    sink = TimingSink()
+    module = types.ModuleType("runtime_protocol.timeline_commit_execution")
+    module.current_commit_timing = lambda: sink
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(sys.modules["runtime_protocol"], "timeline_commit_execution", module,
+                        raising=False)
+    return sink
+
+
+def test_commit_records_every_provider_stage_and_size_on_the_timing_line(timing_sink):
+    realm = DetachedRealm()
+    before = detached(realm.head)
+    accepted = realm.call([realm.move()])
+
+    assert timing_sink.stages == ["compile_evaluate", "delta_gate", "document_build",
+                                  "reader_check", "records"]
+    assert realm.head != before and accepted["receipt"] is not None
+    # The spans are a diagnostic only: the hoisted digest is still the one the
+    # Runtime authenticates against the document it was handed.
+    document = accepted["data"]["canonical_document"]
+    assert accepted["data"]["document_digest"] == _digest(document)
+    assert timing_sink.sizes == {
+        "document": len(json.dumps(document, sort_keys=True, separators=(",", ":"),
+                                   ensure_ascii=False, allow_nan=False).encode("utf-8")),
+        "reply": len(json.dumps(accepted, sort_keys=True, separators=(",", ":"),
+                                ensure_ascii=False, allow_nan=False).encode("utf-8")),
+    }
+
+
+def test_preview_records_the_same_stages_and_the_reply_size(timing_sink):
+    realm = DetachedRealm()
+    previewed = realm.call([realm.move()], dry_run=True)
+
+    assert previewed["data"]["status"] == "preview" and realm.accepted == []
+    assert timing_sink.stages == ["compile_evaluate", "delta_gate", "document_build",
+                                  "reader_check", "records"]
+    assert timing_sink.sizes["reply"] == len(
+        json.dumps(previewed, sort_keys=True, separators=(",", ":"),
+                   ensure_ascii=False, allow_nan=False).encode("utf-8"))

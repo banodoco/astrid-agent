@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping
+from contextlib import nullcontext
 
 from astrid.core.timeline.authoring_bundle import (
     AuthoringBundleError,
@@ -1106,6 +1107,35 @@ def _check_readers(service, document, baseline_document, base, current):
         suggested_command="timelines visualize"))
 
 
+def _commit_timing():
+    """The Runtime's request-local commit timing record, or None when absent.
+
+    Timing is the Runtime's standing diagnostic (N11): one line carries every
+    stage of a commit, so a later task states its prediction and checks it by
+    reading the log. The provider records its own stages and sizes on the
+    record the Runtime publishes; a Runtime without that record (or without
+    the stage field) records nothing and the commit contract is unchanged.
+    """
+    try:
+        from runtime_protocol.timeline_commit_execution import current_commit_timing
+    except ImportError:  # dependency-only Agent environments need not install Runtime
+        return None
+    return current_commit_timing()
+
+
+def _commit_stage(name):
+    """Time one Agent-owned commit stage on the Runtime's timing line."""
+    timing = _commit_timing()
+    return timing.stage(name) if timing is not None else nullcontext()
+
+
+def _commit_size(name, value):
+    """Record one bounded byte count (a commit input or the reply) for the log."""
+    timing = _commit_timing()
+    if timing is not None:
+        timing.set_size(name, value)
+
+
 class RuntimeCommitService:
     provider_id = "astrid-v1"
     interface_version = 1
@@ -1437,11 +1467,12 @@ class RuntimeCommitService:
                                               context=context, through=base)
             from .native_occurrence_shared import resolve_source
             resolve_inputs = resolve_source(port, resolve_inputs, inverse_records)
-            original = execute(bundle, execution_calls, inverse_records=inverse_records,
-                               intervening_records=inverse_intervening, closures=closures,
-                               verified_media=verified_media, realm_id=context['realm_id'],
-                               resolve_inputs=resolve_inputs, verified_producer=verified_producer,
-                               commit_request=request, evaluated_head=base)
+            with _commit_stage("compile_evaluate"):
+                original = execute(bundle, execution_calls, inverse_records=inverse_records,
+                                   intervening_records=inverse_intervening, closures=closures,
+                                   verified_media=verified_media, realm_id=context['realm_id'],
+                                   resolve_inputs=resolve_inputs, verified_producer=verified_producer,
+                                   commit_request=request, evaluated_head=base)
             for attempt in range(3):
                 bindings = {}
                 if attempt:
@@ -1525,46 +1556,53 @@ class RuntimeCommitService:
                     validation_bundle = bundle_from_document(document_from_bundle(plan.bundle))
                     validation_bundle['source_mapping']['pinned_documents'] = copy.deepcopy(
                         plan.bundle['source_mapping'].get('pinned_documents', []))
-                validate_final_candidate(
-                    validation_bundle,
-                    before_canonical_reopen=plan.bundle if validation_bundle is not plan.bundle else None,
-                    # A source copy is Runtime-authenticated content; it is checked for shape only.
-                    authenticated_copy=bool(plan.records) and all(
-                        record['command']['op'] == 'timeline.duplicate' for record in plan.records),
-                    baseline=(closures[restored_from['revision_id']] if restored_from is not None
-                              else bundle if current == base else head_bundle),
-                    schema_inputs=schema_inputs,
-                    snapshot_loader=lambda verified, objects, admission: _retained_element_object(
-                        port, verified, objects, admission),
-                    realm_id=context.get('realm_id'),
-                    source_bundles=[*inverse_sources, *closures.values()],
-                    restoration_records=plan.records if inverse_records or restore else (),
-                    inverse_records=inverse_records,
-                )
-                document = document_from_bundle(plan.bundle, source_bundles=inverse_sources,
-                                                inverse_records=inverse_records)
-                # What a commit accepts, every reader must be able to open.
-                reader_baseline = (bundle if current == base else head_bundle)
-                baseline_document = reader_baseline["source_mapping"]["_runtime_document"]
-                if len(plan.records) == 1 and plan.records[0]['command']['op'] == 'timeline.duplicate':
-                    # A copy is as readable as its source, not as the empty
-                    # destination: copying an unreadable timeline (to repair
-                    # it) is no readable-to-unreadable change, while a copy of
-                    # a readable source that comes out unreadable is refused.
-                    baseline_document = port.revision_closure(
-                        copy.deepcopy(plan.records[0]['command']['args']['source_ref']))
-                _check_readers(self, document, baseline_document, base, current)
+                with _commit_stage("delta_gate"):
+                    validate_final_candidate(
+                        validation_bundle,
+                        before_canonical_reopen=plan.bundle if validation_bundle is not plan.bundle else None,
+                        # A source copy is Runtime-authenticated content; it is checked for shape only.
+                        authenticated_copy=bool(plan.records) and all(
+                            record['command']['op'] == 'timeline.duplicate' for record in plan.records),
+                        baseline=(closures[restored_from['revision_id']] if restored_from is not None
+                                  else bundle if current == base else head_bundle),
+                        schema_inputs=schema_inputs,
+                        snapshot_loader=lambda verified, objects, admission: _retained_element_object(
+                            port, verified, objects, admission),
+                        realm_id=context.get('realm_id'),
+                        source_bundles=[*inverse_sources, *closures.values()],
+                        restoration_records=plan.records if inverse_records or restore else (),
+                        inverse_records=inverse_records,
+                    )
+                with _commit_stage("document_build"):
+                    document = document_from_bundle(plan.bundle, source_bundles=inverse_sources,
+                                                    inverse_records=inverse_records)
+                    document_digest = _digest(document)
+                    _commit_size("document", len(_json(document).encode("utf-8")))
+                with _commit_stage("reader_check"):
+                    # What a commit accepts, every reader must be able to open.
+                    reader_baseline = (bundle if current == base else head_bundle)
+                    baseline_document = reader_baseline["source_mapping"]["_runtime_document"]
+                    if (len(plan.records) == 1
+                            and plan.records[0]['command']['op'] == 'timeline.duplicate'):
+                        # A copy is as readable as its source, not as the empty
+                        # destination: copying an unreadable timeline (to repair
+                        # it) is no readable-to-unreadable change, while a copy of
+                        # a readable source that comes out unreadable is refused.
+                        baseline_document = port.revision_closure(
+                            copy.deepcopy(plan.records[0]['command']['args']['source_ref']))
+                    _check_readers(self, document, baseline_document, base, current)
                 from ._commit_preview import capture_sequential_execution, prepared_records
 
-                records = prepared_records(plan, undo_of=undo_of,
-                                           restored_from=restored_from)
-                # R2's guarded per-step inverse selection is part of the
-                # authenticated recorder, including when the official v2
-                # preview helper builds the common record fields.
-                records["undo_steps"] = copy.deepcopy(undo_steps)
+                with _commit_stage("records"):
+                    records = prepared_records(plan, undo_of=undo_of,
+                                               restored_from=restored_from)
+                    # R2's guarded per-step inverse selection is part of the
+                    # authenticated recorder, including when the official v2
+                    # preview helper builds the common record fields.
+                    records["undo_steps"] = copy.deepcopy(undo_steps)
                 prepared = {
                     "expected_head": copy.deepcopy(current), "canonical_document": document,
-                    "document_digest": _digest(document),
+                    "document_digest": document_digest,
                     "records": records,
                     "id_map": {}, "semantic_events": copy.deepcopy(plan.semantic_events),
                     "provider_version": PROVIDER_VERSION, "compiler_version": COMPILER_VERSION,
@@ -1576,8 +1614,11 @@ class RuntimeCommitService:
                         # the port.  Any response projection after this call
                         # would make the provider's result differ from the
                         # authenticated candidate.
-                        return port.preview(prepared)
-                    return port.accept(prepared)
+                        result = port.preview(prepared)
+                    else:
+                        result = port.accept(prepared)
+                    _commit_size("reply", len(_json(result).encode("utf-8")))
+                    return result
                 except StaleHead as exc:
                     current = copy.deepcopy(exc.current_head)
                     if restore:
