@@ -22,7 +22,8 @@ class ElementsCliTest(unittest.TestCase):
                     "id": "demo",
                     "name": "Demo Pack",
                     "version": "0.1.0",
-                    "schema_version": 2,
+                    "schema_version": 3,
+                    "pack_api": "2.0",
                     "extensions": {
                         "elements": {
                             "kinds": [
@@ -30,12 +31,18 @@ class ElementsCliTest(unittest.TestCase):
                             ]
                         }
                     },
+                    "rendering": {
+                        "widgets/glow": {
+                            "type": "element",
+                            "path": "rendering/elements/widgets/glow/element.yaml",
+                        }
+                    },
                 }
             )
             + "\n",
             encoding="utf-8",
         )
-        element_root = pack_root / "elements" / "widgets" / "glow"
+        element_root = pack_root / "rendering" / "elements" / "widgets" / "glow"
         element_root.mkdir(parents=True)
         (element_root / "component.tsx").write_text(
             "export default function Glow() { return null; }\n",
