@@ -647,3 +647,42 @@ def test_the_audio_encoder_root_is_addressable_while_an_unknown_root_still_rejec
 
     with pytest.raises(OverlayRefusal, match="must be under one of"):
         validate_overlay(overlay_document(models=[model(dest="hunyuan_foley/foley.safetensors")]))
+
+
+# -- F43: the upscale-model root is approved without loosening the record --------------------------
+
+
+def test_the_upscale_model_root_is_addressable_while_an_unknown_root_still_rejects():
+    """F43: ``upscale_models`` is an approved destination; a root outside the table is refused."""
+    assert "upscale_models" in MODEL_ROOTS
+
+    accepted = validate_overlay(overlay_document(
+        models=[model(dest="upscale_models/RealESRGAN_x2plus.pth",
+                      repo_id="ai-forever/Real-ESRGAN",
+                      filename="RealESRGAN_x2plus.pth")]))
+    assert accepted["models"][0]["dest"] == "upscale_models/RealESRGAN_x2plus.pth"
+
+    with pytest.raises(OverlayRefusal, match="must be under one of"):
+        validate_overlay(overlay_document(models=[model(dest="hunyuan_foley/foley.safetensors")]))
+
+
+def test_a_cpu_overlay_with_supplied_metadata_passes_under_the_upscale_root(tmp_path):
+    """F43: a fully recorded ``upscale_models`` model syncs cleanly on the CPU-only path."""
+    payload = b"a RealESRGAN upscaler"
+    digest = hashlib.sha256(payload).hexdigest()
+    overlay = overlay_document(models=[model(
+        dest="upscale_models/RealESRGAN_x2plus.pth",
+        repo_id="ai-forever/Real-ESRGAN",
+        filename="RealESRGAN_x2plus.pth",
+        sha256=digest)])
+
+    report = sync_models(overlay, root=tmp_path, fetch=Fetcher(payload))
+    assert report == {"schema": SYNC_SCHEMA, "models": [
+        {"dest": "upscale_models/RealESRGAN_x2plus.pth", "status": "downloaded",
+         "bytes": len(payload), "sha256": digest}]}
+    assert (tmp_path / "upscale_models" / "RealESRGAN_x2plus.pth").read_bytes() == payload
+
+    with pytest.raises(OverlayRefusal, match="repository id like owner/name"):
+        validate_overlay(overlay_document(models=[model(
+            dest="upscale_models/RealESRGAN_x2plus.pth", repo_id="",
+            filename="RealESRGAN_x2plus.pth")]))
