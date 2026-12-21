@@ -295,6 +295,9 @@ def run_machine_job_in_scope(host, record, task_data, policy, target_context, in
     }
     if fetched.get("logs_unavailable"):
         terminal["machine"]["logs_unavailable"] = fetched["logs_unavailable"]
+    if "not_fetched" in fetched:
+        # Every pod file the job left behind, with its inventory digest.
+        terminal["machine"]["not_fetched"] = fetched["not_fetched"]
     return SimpleNamespace(
         payload={}, output_root=output_root,
         process_id=fetched.get("process_id"), returncode=fetched.get("returncode"),

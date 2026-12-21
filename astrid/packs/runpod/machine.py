@@ -1186,14 +1186,16 @@ class RunPodMachine:
             raise MachineError("remote result is not JSON") from None
         placement._check_deadline("fetch")
         logs_unavailable: dict[str, str] = {}
+        not_fetched: list[dict[str, Any]] = []
         files = self._fetch_verified(ops, f"{run.remote_root}/out", destination, run.scratch,
                                      manifest_line[len(MANIFEST_MARK):].strip(),
-                                     logs_unavailable=logs_unavailable)
+                                     logs_unavailable=logs_unavailable, not_fetched=not_fetched)
         self._checkpoint_installed(run, files)
         state.note("fetch", "done", files=len(files))
         _stamp(timing, "collection_ended_at")
         pid = str(record.get("pid") or "").strip()
         return {"files": files, "result": result if isinstance(result, Mapping) else {},
+                "not_fetched": not_fetched,
                 **({"logs_unavailable": logs_unavailable} if logs_unavailable else {}),
                 **({"policy_notice": run.lease.policy_notice} if run.lease.policy_notice is not None else {}),
                 "manifest_sha256": manifest_line[len(MANIFEST_MARK):].strip(),
@@ -1281,16 +1283,24 @@ class RunPodMachine:
     @staticmethod
     def _fetch_verified(ops: Any, remote_dir: str, destination: Path, scratch: Path,
                         manifest_digest: str, *,
-                        logs_unavailable: dict[str, str] | None = None) -> dict[str, str]:
+                        logs_unavailable: dict[str, str] | None = None,
+                        not_fetched: list[dict[str, Any]] | None = None) -> dict[str, str]:
         """Copy one pod folder back, every file against its digest manifest.
 
         The manifest is downloaded and checked against the digest the pod
         printed, then each file is downloaded over the same pod-agent transport,
         rejecting unsafe paths and any digest or size mismatch. Returns
         ``{relative path: local path}``. Shared by the output fetch and any
-        later folder fetch (the failure folder). On success, passing
-        ``logs_unavailable`` verifies all non-log outputs first, then attempts
-        each log once; only verified log bytes are installed in the destination.
+        later folder fetch (the failure folder).
+
+        A completed result supplies ``not_fetched``: the authenticated pod
+        inventory is the signed list of everything the pod kept, the result
+        manifest (``manifest.json``) is fetched first, and only the entries it
+        declares are collected. Every inventory row the job leaves behind is
+        reported as ``not_fetched`` with its digest. Optional logs follow the
+        result on their existing bounded per-file path; passing
+        ``logs_unavailable`` keeps optional log failures separate, and only
+        verified bytes are installed in the destination.
         """
         manifest_local = scratch / MANIFEST_NAME
         ops.get(f"{remote_dir}/{MANIFEST_NAME}", manifest_local)
@@ -1302,6 +1312,22 @@ class RunPodMachine:
             raise MachineError("remote job reported no output files")
         destination = Path(destination)
         destination.mkdir(parents=True, exist_ok=True)
+
+        def discard(path: Path) -> None:
+            try:
+                relative = path.relative_to(destination)
+            except ValueError:
+                return
+            if ".." in relative.parts:  # an unsafe manifest path never wrote here
+                return
+            path.unlink(missing_ok=True)
+            parent = path.parent
+            while parent != destination:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
 
         def fetch_file(relative: str, root: Path) -> Path:
             entry = recorded[relative]
@@ -1318,7 +1344,64 @@ class RunPodMachine:
             return local
 
         files: dict[str, str] = {}
+        if not_fetched is not None:
+            from astrid.core._shared.result_manifest import RESULT_MANIFEST_NAME
+
+            def relative_path(value: Any) -> str:
+                if (not isinstance(value, str) or not Path(value).parts
+                        or Path(value).is_absolute() or ".." in Path(value).parts
+                        or value != Path(value).as_posix()):
+                    raise DigestMismatch(f"pod manifest names an unsafe path: {value!r}")
+                return value
+
+            # Validate the whole signed inventory, including rows not downloaded.
+            for name, entry in recorded.items():
+                relative_path(name)
+                if (not isinstance(entry, Mapping)
+                        or not isinstance(entry.get("sha256"), str)
+                        or re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]) is None
+                        or type(entry.get("size")) is not int or entry["size"] < 0):
+                    raise DigestMismatch(f"pod manifest has invalid metadata: {name!r}")
+            if RESULT_MANIFEST_NAME not in recorded:
+                raise MachineError("remote job reported no result manifest")
+            try:
+                # Authenticate the result manifest first, then collect only its entries.
+                files[RESULT_MANIFEST_NAME] = str(fetch_file(RESULT_MANIFEST_NAME, destination))
+                payload = json.loads((destination / RESULT_MANIFEST_NAME).read_text(encoding="utf-8"))
+                outputs = payload.get("outputs") if isinstance(payload, Mapping) else None
+                if not isinstance(outputs, list):
+                    raise MachineError("result manifest outputs must be a list")
+                selected: set[str] = set()
+                for output in outputs:
+                    if not isinstance(output, Mapping):
+                        raise MachineError("result manifest output must be an object")
+                    parent = relative_path(output.get("path"))
+                    children = output.get("entries")
+                    if children is None:
+                        names = [parent]
+                    else:
+                        if not isinstance(children, list):
+                            raise MachineError("result manifest directory entries must be a list")
+                        names = []
+                        for child in children:
+                            if not isinstance(child, Mapping):
+                                raise MachineError("result manifest directory entry must be an object")
+                            names.append(parent + "/" + relative_path(child.get("path")))
+                    for name in names:
+                        if name not in recorded:
+                            raise DigestMismatch(f"result manifest names an unrecorded file: {name!r}")
+                        selected.add(name)
+                for name in sorted(selected):
+                    files[name] = str(fetch_file(name, destination))
+            except BaseException:
+                # A failed or refused collection leaves nothing at the destination.
+                for installed in list(files.values()):
+                    discard(Path(installed))
+                raise
         ordered = sorted(recorded)
+        if not_fetched is not None:
+            # Only optional logs remain after the manifest-selected result.
+            ordered = [name for name in ordered if name not in files and name.split("/", 1)[0] == "logs"]
         if logs_unavailable is not None:
             ordered.sort(key=lambda relative: relative.split("/", 1)[0] == "logs")
         for relative in ordered:
@@ -1334,7 +1417,18 @@ class RunPodMachine:
                 except Exception as exc:  # noqa: BLE001 - optional logs cannot change a completed result
                     logs_unavailable[relative] = type(exc).__name__
             else:
-                files[relative] = str(fetch_file(relative, destination))
+                try:
+                    files[relative] = str(fetch_file(relative, destination))
+                except BaseException:
+                    # A failed output fetch leaves nothing at the destination.
+                    for installed in list(files.values()):
+                        discard(Path(installed))
+                    discard(destination / relative)
+                    raise
+        if not_fetched is not None:
+            not_fetched.extend({"path": name, "status": "not_fetched",
+                                "sha256": recorded[name]["sha256"], "size": recorded[name]["size"]}
+                               for name in sorted(set(recorded) - set(files)))
         return files
 
     @staticmethod
