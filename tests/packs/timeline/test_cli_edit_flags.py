@@ -100,8 +100,10 @@ def local(tmp_path):
 def test_edit_parses_to_its_handler(argv):
     from astrid.core.cli import domain_timelines
 
-    # `edit` is composed through `_as_timeline_verb`/`_guarded`, which present the wrapped name.
-    assert domain_timelines._lookup(_parse(*argv).handler.__name__) is cli._cmd_edit
+    # `edit` is composed through `_as_timeline_verb`/`_guarded`; the wrapper names the verb it runs.
+    handler = _parse(*argv).handler
+    assert handler.__name__ == "_cmd_edit"
+    assert domain_timelines._lookup(handler.__name__) is cli._cmd_edit
 
 
 def test_edit_parses_operations_and_values():

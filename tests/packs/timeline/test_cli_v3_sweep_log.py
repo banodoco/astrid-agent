@@ -37,6 +37,7 @@ def test_timeline_cli_binds_check_log_and_sweep_to_the_shared_client() -> None:
     assert log.client is client
     assert log.verify is True
     assert log.json is True
+    assert log.handler is domain_timelines._log_run_log
     assert domain_timelines._lookup(log.handler.__name__) is cli_log.run_log
 
 

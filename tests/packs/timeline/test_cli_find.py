@@ -8,6 +8,8 @@ from astrid.packs.timeline import cli_find
 def test_find_verb_registered_and_a_miss_suggests_nearest_phrases(monkeypatch, capsys) -> None:
     parser = timeline_cli.build_parser(object())
     parsed = parser.parse_args(["find", "--project", "p1", "main", "all the tools"])
+    # The parser binds the module's lazy `_provided()` wrapper; identity is asserted through it.
+    assert parsed.handler is domain_timelines._find_run_find
     assert domain_timelines._lookup(parsed.handler.__name__) is cli_find.run_find
 
     class Hit:
