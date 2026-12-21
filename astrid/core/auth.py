@@ -98,15 +98,25 @@ def _resolve_auth_cli(*, provision_if_missing: bool) -> list[str]:
 
     from astrid.installer.service import default_program_root
 
-    root = Path(os.environ.get("ASTRID_INSTALL_PROGRAM_ROOT") or default_program_root(Path.home(), sys.platform))
-    if sys.platform == "win32":
-        launcher = root / "run-astrid.cmd"
-        login = f"& '{str(launcher).replace(chr(39), chr(39) * 2)}' login"
-    else:
-        login = f"{shlex.quote(str(root / 'run-astrid'))} login"
+    # The installed program ships a ``run-astrid`` launcher; a source checkout does not. Point at
+    # the launcher only when one is actually there (or an operator named the program root), and
+    # otherwise give the source-usable form spelled in ``docs/setup/run-from-source.md``.
+    install_root = os.environ.get("ASTRID_INSTALL_PROGRAM_ROOT", "").strip()
+    root = Path(install_root).expanduser() if install_root else default_program_root(Path.home(), sys.platform)
+    launcher = root / ("run-astrid.cmd" if sys.platform == "win32" else "run-astrid")
+    if install_root or launcher.exists():
+        if sys.platform == "win32":
+            login = f"& '{str(launcher).replace(chr(39), chr(39) * 2)}' login"
+        else:
+            login = f"{shlex.quote(str(launcher))} login"
+        raise AuthCommandError(
+            "Astrid's Hivemind authentication helper is unavailable. "
+            f"Run the Astrid install line again, then retry `{login}`."
+        )
     raise AuthCommandError(
-        "Astrid's Hivemind authentication helper is unavailable. "
-        f"Run the Astrid install line again, then retry `{login}`."
+        "Astrid's Hivemind authentication helper is unavailable. This looks like a source "
+        "checkout, which has no installed launcher; run `python -m astrid auth login` instead "
+        "(see docs/setup/run-from-source.md)."
     )
 
 

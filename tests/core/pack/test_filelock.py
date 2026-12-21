@@ -61,11 +61,21 @@ def test_unsupported_platform_is_refused_cleanly(monkeypatch, tmp_path):
 def test_directory_sync_is_skipped_without_o_directory(monkeypatch, tmp_path):
     from astrid.core.pack import transaction
 
-    monkeypatch.delattr(os, "O_DIRECTORY")
-    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
     opened = []
-    monkeypatch.setattr(os, "open", lambda *a, **k: opened.append(a) or 0)
-    transaction._sync_directory(tmp_path)
+
+    def recording_open(*args, **kwargs):
+        opened.append(args)
+        raise AssertionError("_sync_directory must not open a directory without O_DIRECTORY")
+
+    # Undo the os patches before fixture teardown. The tmp_path teardown runs
+    # before monkeypatch's and its rmtree calls os.open/os.close: a fake os.open
+    # that returned 0 made it close the session's real stdin, so every later
+    # subprocess in the shard started with sys.stdin = None.
+    with monkeypatch.context() as patch:
+        patch.delattr(os, "O_DIRECTORY")
+        patch.delattr(os, "O_NOFOLLOW", raising=False)
+        patch.setattr(os, "open", recording_open)
+        transaction._sync_directory(tmp_path)
     assert opened == []
 
 

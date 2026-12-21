@@ -19,6 +19,19 @@ def candidate():
     return bundle_from_document(document_fixture(shared=False))
 
 
+def shared_candidate():
+    return bundle_from_document(document_fixture())
+
+
+def _placement(value, occurrence_id):
+    return next(row for row in value["placements"] if row["occurrence_id"] == occurrence_id)
+
+
+def _shared_child_clips(value):
+    return [clip for shot in value["shots"].values()
+            for clip in shot["internal_timeline"]["clips"]]
+
+
 def test_valid_candidate_keeps_unknown_authored_fields_verbatim():
     value = candidate()
     before = copy.deepcopy(value)
@@ -176,3 +189,82 @@ def test_unchanged_selected_known_params_use_only_consumed_retained_schema(
                                  schema_inputs=[(verified, {})])
     validate_final_candidate(value, baseline=baseline, **{
         key: options[key] for key in ("realm_id", "schema_inputs")})
+
+
+# SWN-1 recorded the boundary; SWN-3 saves the chosen window: in the shared
+# fixture both uses (occ-a, occ-b) place the same shot whose retained child
+# ends at 7s (clip-b at 5 + hold 2). Shortening a use to exactly that end, one
+# ms short of it, or 500 ms below it all pass, although the retained child
+# overruns the new bound, because only the placement window changed. A window
+# ending at the retained clip's start (5000 ms) or before it (4000 ms) passes
+# too, provided duration_ms stays positive.
+@pytest.mark.parametrize(("occurrence_id", "duration_ms", "accepted"), [
+    ("occ-b", 7000, True),
+    ("occ-b", 6999, True),
+    ("occ-b", 6500, True),
+    ("occ-b", 5000, True),
+    ("occ-b", 4000, True),
+    # Wrong-use control: the first use is bounded by the same retained child end.
+    ("occ-a", 7000, True),
+    ("occ-a", 6500, True),
+])
+def test_second_use_cut_records_retained_child_end_boundary(occurrence_id, duration_ms, accepted):
+    baseline = shared_candidate()
+    value = copy.deepcopy(baseline)
+    _placement(value, occurrence_id)["duration_ms"] = duration_ms
+    before = copy.deepcopy(value)
+    if accepted:
+        validate_final_candidate(value, baseline=baseline)
+    else:
+        with pytest.raises(AuthoringBundleError, match="half-open bounds"):
+            validate_final_candidate(value, baseline=baseline)
+    assert value == before
+    other = "occ-a" if occurrence_id == "occ-b" else "occ-b"
+    assert _placement(value, other) == _placement(baseline, other)
+    assert value["shots"] == baseline["shots"]
+
+
+@pytest.mark.parametrize(("hold", "accepted"), [(1.5, True), (2, True)])
+def test_second_use_cut_boundary_tracks_retained_child_end(hold, accepted):
+    # Fixed 6500 ms cut (the 3000 -> 2500 shape): accepted when the retained
+    # child ends at 6500 and when it ends at 7000 alike.
+    baseline = shared_candidate()
+    for clip in _shared_child_clips(baseline):
+        if clip["id"] == "clip-b":
+            clip["hold"] = hold
+    value = copy.deepcopy(baseline)
+    _placement(value, "occ-b")["duration_ms"] = 6500
+    before = copy.deepcopy(value)
+    if accepted:
+        validate_final_candidate(value, baseline=baseline)
+    else:
+        with pytest.raises(AuthoringBundleError, match="half-open bounds"):
+            validate_final_candidate(value, baseline=baseline)
+    assert value == before
+    assert _placement(value, "occ-a") == _placement(baseline, "occ-a")
+    assert value["shots"] == baseline["shots"]
+
+
+def test_fractional_duration_ms_is_refused():
+    baseline = shared_candidate()
+    value = copy.deepcopy(baseline)
+    _placement(value, "occ-b")["duration_ms"] = 2500.5
+    before = copy.deepcopy(value)
+    with pytest.raises(AuthoringBundleError, match="must be an integer"):
+        validate_final_candidate(value, baseline=baseline)
+    assert value == before
+
+
+def test_newly_overlong_child_is_refused_even_at_the_exact_boundary():
+    # Guard SWN-3 must keep: extending the child itself past the window is a
+    # child edit, not a placement cut, and stays refused at the exact boundary.
+    baseline = shared_candidate()
+    value = copy.deepcopy(baseline)
+    _placement(value, "occ-b")["duration_ms"] = 7000
+    for clip in _shared_child_clips(value):
+        if clip["id"] == "clip-b":
+            clip["hold"] = 2.5
+    before = copy.deepcopy(value)
+    with pytest.raises(AuthoringBundleError, match="half-open bounds"):
+        validate_final_candidate(value, baseline=baseline)
+    assert value == before

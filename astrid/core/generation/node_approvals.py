@@ -170,14 +170,23 @@ def entry_approval_directory(entry):
 
 
 def _consent_retry(argv, nodes):
-    """Retain the invocation but freeze every offered --add to its displayed SHA."""
+    """Retain the invocation but freeze every offered --add to its displayed SHA.
+
+    A caller's ``--dry-run`` is retained exactly once: the retry replays the
+    same invocation, so a read-only preview can never become a live paid
+    submission merely because node code needed consent.
+    """
     result = []
     pinned = {row["repo"].rstrip("/").removesuffix(".git"): row for row in nodes}
+    dry_run_seen = False
     index = 0
     while index < len(argv):
         value = argv[index]
         index += 1
         if value == "--dry-run" or value.startswith("--dry-run="):
+            if not dry_run_seen:
+                result.append(value)
+                dry_run_seen = True
             continue
         if value.startswith("--consent="):
             if value == "--consent=user_env":
