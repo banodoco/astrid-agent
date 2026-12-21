@@ -247,8 +247,13 @@ CLI = ('engines', 'install', 'comfyui', '--placement', 'local', '--platform', KE
 
 
 def _refusal(stderr):
-    """``REFUSED``, with the loader's optional ``': <reason>'`` detail after it."""
-    return stderr.strip().split(':', 1)[0] == REFUSED
+    """``REFUSED`` alone, or ``REFUSED: <non-empty reason>`` on its own line (R230.4.1)."""
+    lines = stderr.strip().splitlines()
+    if len(lines) != 1:
+        return False
+    line = lines[0]
+    return line == REFUSED or (
+        line.startswith(REFUSED + ': ') and bool(line[len(REFUSED) + 2:].strip()))
 
 
 # ---- shared argv: one construction, byte-equivalent to the adapter -------------

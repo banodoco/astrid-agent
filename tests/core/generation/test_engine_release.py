@@ -378,8 +378,14 @@ def test_fixture_cannot_launch_install_or_startup(archive_fixture):
 
 
 def _refusal(stderr):
-    """The canonical refusal line, with the loader's optional ``': <reason>'`` detail."""
-    return stderr.strip().split(':', 1)[0] == 'release verification/build failed'
+    """The canonical refusal line alone, or with a non-empty ``': <reason>'`` (R230.4.1)."""
+    lines = stderr.strip().splitlines()
+    if len(lines) != 1:
+        return False
+    line = lines[0]
+    marker = 'release verification/build failed'
+    return line == marker or (
+        line.startswith(marker + ': ') and bool(line[len(marker) + 2:].strip()))
 
 
 def test_explicit_entrypoint_verifier_refuses_fixture_and_tamper(archive_fixture, tmp_path):
