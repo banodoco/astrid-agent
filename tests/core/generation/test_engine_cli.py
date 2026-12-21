@@ -674,6 +674,22 @@ def test_managed_volume_peak_and_digest_are_separate_from_free_space(measured_ma
     assert managed_preview(case, capsys)['reason'] == 'insufficient_disk'
 
 
+def test_a_pure_selection_owner_does_not_move_the_managed_offer_token(measured_managed_offer, monkeypatch, capsys):
+    """Plan 12 W1: `owner` is selection provenance, not recipe content.
+
+    It is excluded from the canonical serialization, so `recipe_sha256` already
+    determines the installed bytes; a different declaring pack is a byte-identical
+    offer and must not invalidate the outstanding `--apply` token.
+    """
+    from dataclasses import replace
+    case = measured_managed_offer
+    digest = managed_preview(case, capsys)['offer_sha256']
+    real = engine_cli.plan_install
+    monkeypatch.setattr(engine_cli, 'plan_install',
+                        lambda *args, **kwargs: replace(real(*args, **kwargs), owner='another-pack'))
+    assert managed_preview(case, capsys)['offer_sha256'] == digest
+
+
 @pytest.mark.parametrize('change', ['duration', 'budget', 'capacity', 'foreign'])
 def test_managed_apply_rejects_changed_offer_before_backend(measured_managed_offer, monkeypatch, capsys, change):
     case = measured_managed_offer

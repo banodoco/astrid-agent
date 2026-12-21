@@ -285,7 +285,12 @@ def _managed_preview(plan, recipe, seconds, *, deadline=None, locked=False, sele
         return offer
     # The previous working copy remains allocated, so current free space
     # already excludes it. Never subtract it again or credit deletion.
-    identity = {'schema': offer['schema'], 'plan': _plain(plan), 'previous_root': previous,
+    # `owner` is selection provenance, not recipe content: it is excluded from the
+    # canonical recipe serialization, so it is already subsumed by `recipe_sha256` in
+    # the plan. Binding it here would only invalidate an outstanding --apply token for
+    # a byte-identical offer, with no discriminating power gained.
+    plan_identity = {key: item for key, item in _plain(plan).items() if key != 'owner'}
+    identity = {'schema': offer['schema'], 'plan': plan_identity, 'previous_root': previous,
                 'receipt_sha256': receipt_sha, 'measured_seconds': elapsed,
                 'estimated_seconds': estimate, 'deadline_seconds': seconds,
                 'retained_working_copy_sample_bytes': previous_bytes,
