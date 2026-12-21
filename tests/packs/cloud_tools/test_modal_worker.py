@@ -265,6 +265,34 @@ def test_check_report_reads_the_shipped_graph_without_starting_comfyui(setup, tm
         "schema": modal_worker.CHECK_SCHEMA, "checked": False, "problems": [], "refusals": []}
 
 
+def test_a_graph_input_present_but_undecodable_is_refused_not_skipped(setup, tmp_path):  # noqa: F811
+    s = setup
+    s.job = graph_job(s.job, s.job.scratch / "graph.json", {"1": {"class_type": "KSampler"}})
+    payload = json.loads(modal_worker.ship_job(s.job, tmp_path / "staging").decode("utf-8"))
+    remote = payload["job"]["execution"]["source"]
+    assert remote.endswith(".json") and remote in payload["files"]
+
+    # Declared but its bytes no longer decode: a refusal, never read as "ships no graph".
+    payload["files"][remote] = base64.b64encode(b"not a comfyui graph").decode("utf-8")
+    corrupt = json.dumps(payload).encode("utf-8")
+    with pytest.raises(modal_worker.GraphDecodeError, match="could not be decoded"):
+        modal_worker.envelope_graphs(corrupt)
+    report = modal_worker.check_report(corrupt, object_info=OBJECT_INFO)
+    assert report["checked"] is True and report["refusals"] == []
+    assert any(remote in problem for problem in report["problems"])
+
+    # Declared but its bytes are not among the shipped files: also a refusal.
+    missing = json.loads(json.dumps(payload))
+    del missing["files"][remote]
+    with pytest.raises(modal_worker.GraphDecodeError, match="not among the shipped files"):
+        modal_worker.envelope_graphs(json.dumps(missing).encode("utf-8"))
+
+    # The host refuses before it ever spawns the CPU check or a GPU call.
+    machine_module = sys.modules[type(load_machine()._entry).__module__]
+    with pytest.raises(MachineRunError, match="could not be read back"):
+        machine_module.check_graph(transport=object(), deployment=object(), payload=corrupt)
+
+
 def test_a_failed_cpu_check_is_reported_not_spawned(setup, stub):  # noqa: F811 - fixture imported above
     s = setup
     s.job = graph_job(s.job, s.job.scratch / "graph.json", {"1": {"class_type": "KSampler"}})
