@@ -22,7 +22,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from astrid.core.execution.machine_attempts import journal_directory
 
@@ -207,7 +207,7 @@ def _registered_reapers(host, records: list[CallRecord]) -> list[tuple[str, Any,
                 # A provider is shown only its own calls: one provider's call ID is never another's machine.
                 machines = [record.machine() for record in records if record.kind == kind]
                 bound.append((kind, reaper(bound_owner, lambda listed=machines: listed), bound_owner))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - a provider that refuses to bind is never asked to list or stop
                 _LOGGER.warning("machine reaper not bound for %s (%s)", kind, type(exc).__name__)
     return bound
 
@@ -230,7 +230,7 @@ class _StopRecorded:
     def stop(self, machine):
         try:
             return self._reaper.stop(machine)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - a failed stop is a receipt, never the end of the pass
             _LOGGER.warning("machine %s was not stopped (%s)", machine.id, type(exc).__name__)
             return False
 
@@ -269,7 +269,7 @@ class MachineReapScheduler:
         while True:
             try:
                 self.reap_once()
-            except Exception as exc:  # a serving host keeps its reaper through any provider fault
+            except Exception as exc:  # noqa: BLE001 - a serving host keeps its reaper through any provider fault
                 _LOGGER.warning("machine reap pass failed (%s)", type(exc).__name__)
             if self._stop.wait(self._interval_s):
                 return
@@ -284,7 +284,7 @@ class MachineReapScheduler:
         for kind, reaper, owner in _registered_reapers(self._host, records):
             try:
                 receipts.extend(reap(_StopRecorded(reaper), live=live, now=self._now()))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - one provider's fault never aborts the other providers' reap
                 _LOGGER.warning("machine reap failed for %s (%s)", kind, type(exc).__name__)
             finally:
                 _release(owner)
@@ -305,6 +305,24 @@ class MachineReapMixin:
     never served has none. The loop itself lives here too, beside the reaper it
     brackets, so ``GenericPackHost`` declares neither as its own method.
     """
+
+    if TYPE_CHECKING:
+        # The serving host this mixin composes with (``GenericPackHost``) owns the claim
+        # loop and its bookkeeping; declared here so the mixin's own loop type-checks.
+        max_concurrency: int
+        _shutdown: threading.Event
+        _registration_refresh_deadline: float
+
+        def _recover_terminal_requests(self) -> None: ...
+        def _run_claim_slots(
+            self, *, poll_seconds: float, max_tasks: int | None) -> list[Mapping[str, Any]]: ...
+        def acknowledge_pack_refresh(self) -> bool: ...
+        def _record_pack_refresh_failure(self, reason: str) -> None: ...
+        def _pack_refresh_delay(self) -> float: ...
+        def _renew_executor_registration(
+            self, *, idle: bool = True, deliberate: bool = False,
+            source_inventory: Mapping[str, tuple[str, str]] | None = None) -> None: ...
+        def claim_once(self) -> Mapping[str, Any] | None: ...
 
     #: The host's machine reaper thread while this host serves.
     _machine_reaper = None
