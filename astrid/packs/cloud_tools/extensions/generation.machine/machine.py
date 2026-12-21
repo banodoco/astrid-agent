@@ -19,6 +19,13 @@ must also be bounded the way this pack requires (a deployed or an ephemeral
 app alike): no warm containers, at most ``MAX_CONTAINERS_BOUND`` containers,
 no retries and a short ``scaledown_window``; each breach is refused by name.
 
+An H3 job also carries an admitted build commitment, and that commitment may
+be bound only to the sealed projection digest the *deployment's own image
+manifest* sealed, never to a manifest on the submitting host. The CPU
+preflight reports the digest it read from its image; the driver hands it to
+the build commitment across the host's paid boundary, and a deployment that
+reports none is refused before any GPU call.
+
 The deployment record below is the operator-deployed, pinned worker
 (Plan 133 decision D1). Nothing here deploys, builds an image or substitutes
 another provider; the setup instructions live in ``docs/SKILL.md``.
@@ -41,11 +48,13 @@ import json
 import math
 import re
 import time
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping, NamedTuple
 
 from astrid.core.execution.machine_run import MachineRunCancelled, MachineRunError
+from astrid.core.generation.baked_object_info import deployment_seal_handoff
 from astrid.packs.cloud_tools.transfer import TransferError, safe_join
 from astrid.packs.cloud_tools.transport import (
     SKILL,
@@ -112,6 +121,10 @@ class CostOverageError(ModalRefusal):
 
 class LifetimeTooShortError(ModalRefusal):
     """The deployed function's own timeout outlives the job's declared machine lifetime."""
+
+
+class SealUnavailableError(ModalRefusal):
+    """The deployment reported no sealed projection digest, so no H3 build commitment can be bound to it."""
 
 
 class ResidentDeploymentError(ModalRefusal):
@@ -386,16 +399,21 @@ def ship_job(job: Any) -> bytes:
     return ship(job)
 
 
-def check_graph(transport: ModalTransport, deployment: Any, payload: bytes) -> None:
-    """Run the CPU-only preflight on a job that ships a ComfyUI graph, before any GPU call.
+def check_graph(transport: ModalTransport, deployment: Any, payload: bytes) -> str | None:
+    """Run the CPU-only preflight before any GPU call; return the seal the deployment reported.
+
+    A job that ships a ComfyUI graph has it checked against the deployment's
+    sealed ``/object_info`` and Volume listing. A job that carries an admitted
+    H3 build commitment is preflighted even without a graph, because its
+    commitment may be bound only to the sealed projection digest the
+    deployment reports from its own image manifest; a deployment that reports
+    none is refused here, before the paid call.
 
     The check is a ``modal_worker.check_job`` call on the worker's own image,
     bounded by its own decoration: it cannot outlive ``CHECK_DEADLINE_SECONDS``,
     and at that deadline the host stops the call and its container rather than
     leave a check running unwatched.
     """
-    from contextlib import suppress
-
     from astrid.packs.cloud_tools import modal_worker
     from astrid.packs.cloud_tools.transport import _sdk
 
@@ -403,8 +421,9 @@ def check_graph(transport: ModalTransport, deployment: Any, payload: bytes) -> N
         graphs = modal_worker.envelope_graphs(payload)
     except modal_worker.GraphDecodeError as exc:
         raise MachineRunError(f"the job's shipped graph could not be read back: {exc}") from exc
-    if not graphs:
-        return
+    commitment = modal_worker.ships_build_commitment(payload)
+    if not graphs and not commitment:
+        return None
     sdk = _sdk()
     check = sdk.Function.from_name(deployment.app, modal_worker.CHECK_FUNCTION,
                                    environment_name=deployment.environment, client=transport._connect())
@@ -425,8 +444,15 @@ def check_graph(transport: ModalTransport, deployment: Any, payload: bytes) -> N
     refusal = _refusal_message(report)
     if refusal is not None:
         raise MachineRunError(refusal)
-    if not isinstance(report, dict) or report.get("checked") is not True or not isinstance(report.get("problems"), list):
+    if (not isinstance(report, dict) or not isinstance(report.get("problems"), list)
+            or graphs and report.get("checked") is not True):
         raise MachineRunError("the CPU check returned no graph report")
+    seal = modal_worker.report_seal(report)
+    if commitment and seal is None:
+        raise SealUnavailableError(
+            f"the deployed worker {deployment.app}/{modal_worker.CHECK_FUNCTION} reported no sealed "
+            f"projection digest for its image, so the job's build commitment cannot be bound to the "
+            f"deployment; redeploy the pinned worker, see {SKILL}")
     refusals = report.get("refusals")
     if refusals:
         raise GraphRefused("the job's graph needs a node the deployment failed to import on the CPU: "
@@ -436,6 +462,7 @@ def check_graph(transport: ModalTransport, deployment: Any, payload: bytes) -> N
     if report["problems"]:
         raise GraphRefused("the job's graph names what the deployment does not have: "
                            + "; ".join(map(str, report["problems"])))
+    return seal
 
 
 def wait_for_check(call: Any) -> Any:
@@ -509,21 +536,25 @@ class _Driver:
             raise GpuMismatchError(refusal)
         if cancelled():
             raise MachineRunCancelled("generation cancelled before submission")
-        # Every input ships by its admitted digest; a graph then gets the CPU check before any GPU call.
+        # Every input ships by its admitted digest; the CPU preflight then checks a graph and
+        # reads the seal the deployment reports from its own image manifest.
         payload = ship_job(job)
-        check_graph(transport, deployment, payload)
-        # Everything above this line refused offline. The host's boundary is the one
-        # point where the call becomes paid, so it is crossed once, immediately before
+        seal = check_graph(transport, deployment, payload)
+        # Everything above this line refused offline. The deployment's seal stays in force
+        # across the host's paid boundary, so an H3 build commitment proposed or checked there
+        # binds what the deployment sealed, never this host's /astrid-baked. The boundary is
+        # the one point where the call becomes paid, so it is crossed once, immediately before
         # the provider is entered.
-        before_paid_call()
-        try:
-            request = CallRequest(job_id=f"{job.task_id}:{job.attempt_id}",
-                                  target=f"{deployment.app}/{DEPLOYMENT['function']}@{deployment.environment}",
-                                  payload=payload, timeout_seconds=float(DEPLOYMENT["max_run_seconds"]))
-            return transport.submit(request, deployment=deployment).call_id
-        except BaseException:
-            self._release()
-            raise
+        with deployment_seal_handoff(seal) if seal is not None else nullcontext():
+            before_paid_call()
+            try:
+                request = CallRequest(job_id=f"{job.task_id}:{job.attempt_id}",
+                                      target=f"{deployment.app}/{DEPLOYMENT['function']}@{deployment.environment}",
+                                      payload=payload, timeout_seconds=float(DEPLOYMENT["max_run_seconds"]))
+                return transport.submit(request, deployment=deployment).call_id
+            except BaseException:
+                self._release()
+                raise
 
     def recover(self, attempt):
         # Modal addresses calls by call ID only; the pinned SDK has no lookup

@@ -15,13 +15,24 @@ parity is defined as ``live == sealed + inventory`` (see :func:`parity_holds`).
 This module is pure: no network, no GPU, no ComfyUI.  It is the shared home for
 the projection, its digest and the fail-closed refusal shape; the image build
 and ``check_job`` both consume it.
+
+Whose seal a build commitment binds (133/R1.1b): the *selected deployment's*.
+A submitting host has no ``/astrid-baked`` to speak for the deployment it is
+about to pay for, so the machine that resolves the deployment hands off the
+digest the deployment's own image manifest sealed
+(:func:`deployment_seal_handoff`) and :func:`sealed_object_info_sha256` binds
+that first. The manifest on the local disk is read only where no deployment was
+handed off: inside a baked image it *is* the deployment's, and a genuinely
+local job with none binds no seal.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 #: Where the image build writes the captured projection.
 BAKED_DIR = "/astrid-baked"
@@ -253,20 +264,62 @@ def bind_object_info(proposal: Mapping[str, Any], *, object_info_sha256: str) ->
     return bound
 
 
-def sealed_object_info_sha256(baked_dir: str | Path = BAKED_DIR) -> str | None:
-    """The sealed projection digest, or ``None`` when no baked manifest is present.
+def sealed_object_info_sha256(baked_dir: str | Path | None = None) -> str | None:
+    """The sealed projection digest an H3 build commitment binds, or ``None`` when none is known.
 
-    The image build writes the manifest; a host without ``/astrid-baked`` (a
-    local or legacy job) binds no seal, preserving prior behaviour.
+    The selected deployment's own seal comes first: a machine that read the
+    deployment's image manifest hands it off with :func:`deployment_seal_handoff`,
+    and what that deployment sealed is what the commitment must bind, whatever
+    this host has on disk. Otherwise the manifest at ``baked_dir`` (default
+    :data:`BAKED_DIR`) is read where one exists: inside a baked image it is the
+    deployment's own manifest, and a genuinely local job with none binds no
+    seal, as before.
     """
-    manifest_path = Path(baked_dir) / MANIFEST_NAME
+    handed_off = _DEPLOYMENT_SEAL.get()
+    if handed_off is not None:
+        _validate_seal(handed_off)
+        return handed_off
+    manifest_path = Path(BAKED_DIR if baked_dir is None else baked_dir) / MANIFEST_NAME
     if not manifest_path.exists():
         return None
     return read_baked_manifest(manifest_path)["object_info_sha256"]
 
 
+#: The seal of the selected deployment, handed off by the machine that read it from the
+#: deployment itself. ``None`` wherever no machine handed one off.
+_DEPLOYMENT_SEAL: ContextVar[str | None] = ContextVar("astrid_deployment_seal", default=None)
+
+
+def deployment_seal() -> str | None:
+    """The seal the selected deployment reported, while a machine's handoff is in force."""
+    return _DEPLOYMENT_SEAL.get()
+
+
+@contextmanager
+def deployment_seal_handoff(seal: str) -> Iterator[None]:
+    """Scope ``seal`` as the selected deployment's own sealed projection digest.
+
+    A machine that resolved a deployment hands off what the deployment's image
+    manifest sealed, so a build commitment proposed on the submitting host binds
+    *that* digest rather than whatever this host has at ``/astrid-baked``. The
+    handoff lasts only inside the block: it never outlives the attempt that
+    established it.
+    """
+    _validate_seal(seal)
+    token = _DEPLOYMENT_SEAL.set(seal)
+    try:
+        yield
+    finally:
+        _DEPLOYMENT_SEAL.reset(token)
+
+
+def is_seal(value: Any) -> bool:
+    """Whether ``value`` is a sealed projection digest: ``sha256:<64 lower hex>``."""
+    return (isinstance(value, str) and value.startswith("sha256:")
+            and len(value) == len("sha256:") + 64
+            and all(ch in "0123456789abcdef" for ch in value[len("sha256:"):]))
+
+
 def _validate_seal(value: Any) -> None:
-    if (not isinstance(value, str) or not value.startswith("sha256:")
-            or len(value) != len("sha256:") + 64
-            or any(ch not in "0123456789abcdef" for ch in value[len("sha256:"):])):
+    if not is_seal(value):
         raise BakedManifestError("object_info_sha256 must be 'sha256:<64 hex>'")

@@ -22,6 +22,7 @@ from astrid.core._shared.result_manifest import build_manifest, write_manifest
 from astrid.core.execution.machine_attempts import _verified_files
 from astrid.core.execution.machine_run import MachineJob, MachineRunError
 from astrid.packs.cloud_tools import modal_worker
+from astrid.core.generation import baked_object_info
 from astrid.core.generation.baked_object_info import (
     BakedManifestError,
     MANIFEST_NAME,
@@ -29,6 +30,7 @@ from astrid.core.generation.baked_object_info import (
     canonical_bytes,
     normalize_object_info,
     object_info_sha256,
+    read_baked_manifest,
     write_baked_manifest,
 )
 from astrid.packs.cloud_tools.transfer import DEFAULT_LIMITS, LimitError
@@ -262,7 +264,8 @@ def test_check_report_reads_the_shipped_graph_without_starting_comfyui(setup, tm
     assert modal_worker.envelope_graphs(modal_worker.ship_job(plain, tmp_path / "staging-plain")) == {}
     assert modal_worker.check_report(modal_worker.ship_job(plain, tmp_path / "staging-plain"),
                                      object_info=OBJECT_INFO) == {
-        "schema": modal_worker.CHECK_SCHEMA, "checked": False, "problems": [], "refusals": []}
+        "schema": modal_worker.CHECK_SCHEMA, "checked": False, "problems": [], "refusals": [],
+        "object_info_sha256": object_info_sha256(OBJECT_INFO)}
 
 
 def test_a_graph_input_present_but_undecodable_is_refused_not_skipped(setup, tmp_path):  # noqa: F811
@@ -327,11 +330,46 @@ def test_check_report_reads_the_sealed_projection_and_never_boots_comfyui(setup,
 
     monkeypatch.setattr(modal_worker, "comfy_object_info", refuse_to_boot)
     baked = _baked_dir(tmp_path / "baked", OBJECT_INFO)
+    seal = read_baked_manifest(baked / MANIFEST_NAME)["object_info_sha256"]
     report = modal_worker.check_report(payload, baked_dir=baked,
                                        inventory={"checkpoints/model-a.safetensors"})
-    assert report == {"schema": modal_worker.CHECK_SCHEMA, "checked": True, "problems": [], "refusals": []}
+    # The report carries the deployment's own seal, read from the image manifest it was built with.
+    assert report == {"schema": modal_worker.CHECK_SCHEMA, "checked": True, "problems": [], "refusals": [],
+                      "object_info_sha256": seal}
+    assert modal_worker.report_seal(report) == seal
     missing = modal_worker.check_report(payload, baked_dir=baked, inventory=set())
     assert any("checkpoints/model-a.safetensors" in problem for problem in missing["problems"])
+
+
+def test_every_check_report_carries_the_deployment_seal_from_its_own_image_manifest(setup, tmp_path):  # noqa: F811
+    """The seal a report carries is the deployment's: read from its image manifest, reported even with no graph."""
+    plain = modal_worker.ship_job(setup.job, tmp_path / "staging-plain")
+    assert modal_worker.envelope_graphs(plain) == {}
+    baked = _baked_dir(tmp_path / "baked", OBJECT_INFO)
+    seal = read_baked_manifest(baked / MANIFEST_NAME)["object_info_sha256"]
+    # A job that ships no graph reports the deployment's seal just the same: the host binds an H3
+    # build commitment to it even when there is no graph to check.
+    assert modal_worker.check_report(plain, baked_dir=baked) == {
+        "schema": modal_worker.CHECK_SCHEMA, "checked": False, "problems": [], "refusals": [],
+        "object_info_sha256": seal}
+    assert modal_worker.sealed_projection(baked_dir=baked) == seal == object_info_sha256(OBJECT_INFO)
+    # The offline proof's injected projection stands in for the image's; its digest is the seal.
+    assert modal_worker.check_report(plain, object_info=OBJECT_INFO) == {
+        "schema": modal_worker.CHECK_SCHEMA, "checked": False, "problems": [], "refusals": [],
+        "object_info_sha256": object_info_sha256(OBJECT_INFO)}
+    # Only a seal of the agreed shape is read back; a missing or malformed one is "none".
+    assert modal_worker.report_seal({"object_info_sha256": seal}) == seal
+    assert modal_worker.report_seal(graph_report()) is None
+    assert modal_worker.report_seal({"object_info_sha256": None}) is None
+    assert modal_worker.report_seal({"object_info_sha256": "sha256:nothex"}) is None
+    assert modal_worker.report_seal({"object_info_sha256": "sha256:" + "AB" * 32}) is None
+    assert modal_worker.report_seal(b"not json") is None
+    # Only a job carrying an admitted H3 build commitment is preflighted for its seal alone.
+    assert modal_worker.ships_build_commitment(plain) is False
+    assert modal_worker.ships_build_commitment(b"not json") is False
+    committed = json.loads(plain.decode("utf-8"))
+    committed["job"]["execution"]["build_execution_context"] = {"expected_digest": "sha256:" + "11" * 32}
+    assert modal_worker.ships_build_commitment(json.dumps(committed).encode("utf-8")) is True
 
 
 def test_check_report_refuses_a_missing_or_tampered_projection(setup, tmp_path):  # noqa: F811
@@ -342,6 +380,42 @@ def test_check_report_refuses_a_missing_or_tampered_projection(setup, tmp_path):
     (baked / OBJECT_INFO_NAME).write_bytes(b'{"tampered": true}')
     with pytest.raises(BakedManifestError):
         modal_worker.check_report(payload, baked_dir=baked)
+
+
+def test_an_h3_job_whose_deployment_reports_no_seal_is_refused_before_any_gpu_call(
+        setup, stub):  # noqa: F811 - fixture imported above
+    """The seal of an H3 build commitment is REQUIRED: a deployment reporting none never reaches the GPU."""
+    from dataclasses import replace
+
+    s = setup
+    stub.state = "succeeded"  # every preflight answers; only what it reports varies below
+    context = {"version": 1, "namespace": "h3_av.build.v1", "expected_digest": "sha256:" + "11" * 32,
+               "task_id": "t", "attempt_id": "a", "output_role": "vibecomfy_run:0"}
+    s.job = replace(s.job, inputs={"build_execution_context": context})
+    stub.result = json.dumps(graph_report()).encode("utf-8")  # the deployment reports no seal at all
+    with pytest.raises(s.pin.SealUnavailableError, match="reported no sealed projection digest"):
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
+    assert stub.maps == ["fu-check"]  # the CPU check ran; no GPU was spawned
+    for malformed in ({"object_info_sha256": None}, {"object_info_sha256": "sha256:nothex"},
+                      {"object_info_sha256": "sha256:" + "AB" * 32}):
+        stub.result = json.dumps({**graph_report(), **malformed}).encode("utf-8")
+        with pytest.raises(s.pin.SealUnavailableError, match="reported no sealed projection digest"):
+            s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
+    assert stub.maps == ["fu-check"] * 4  # four preflights so far; none reached the GPU
+
+    # A deployment that reports its seal is handed off across the host's paid boundary: what an
+    # H3 build commitment binds there is the deployment's seal, not this host's /astrid-baked.
+    seal = "sha256:" + "ab" * 32
+    stub.result = json.dumps({**graph_report(), "object_info_sha256": seal}).encode("utf-8")
+    seen = []
+    assert s.host.submit(s.job, cancelled=lambda: False,
+                         before_paid_call=lambda: seen.append(baked_object_info.deployment_seal())) == "fc-1"
+    assert seen == [seal] and stub.maps == ["fu-check"] * 5 + ["fu-job"]
+    assert baked_object_info.deployment_seal() is None  # the handoff never outlives the attempt
+    # A graph-less job with no build commitment is not preflighted at all, as before.
+    plain = replace(s.job, inputs={})
+    assert s.host.submit(plain, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY) == "fc-1"
+    assert stub.maps == ["fu-check"] * 5 + ["fu-job"] * 2
 
 
 def test_check_report_defines_parity_as_live_equals_sealed_plus_inventory(setup, tmp_path):  # noqa: F811

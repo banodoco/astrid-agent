@@ -9,8 +9,11 @@
   ``astrid.cloud_tools.result/v1`` document the host imports. Nothing here places a paid call.
 * ``check_job``: the CPU-only preflight the host runs before any GPU call. It starts ComfyUI without
   a GPU, reads its ``/object_info`` and the models Volume listing, and reports a graph that names a
-  node or a model file the deployment does not have. Its own decoration bounds it: the container is
-  given ``CHECK_DEADLINE_SECONDS`` to answer, and the host stops the call and its container then.
+  node or a model file the deployment does not have. Every report also carries the sealed
+  projection digest the deployment's own image manifest sealed, so the host binds an H3 build
+  commitment to the deployment it is about to pay for and refuses one that reports none. Its own
+  decoration bounds it: the container is given ``CHECK_DEADLINE_SECONDS`` to answer, and the host
+  stops the call and its container then.
 * ``sync_models``: the CPU-only sync of one declared overlay (``overlay.py``). It fetches every
   model the overlay names into the models Volume, verifies each file against its approved digest and
   publishes it with one atomic rename; a model already there is left alone. No GPU, no paid call.
@@ -64,9 +67,11 @@ from astrid.core.generation.baked_object_info import (
     PLACEHOLDER,
     canonical_bytes,
     cpu_import_failed,
+    is_seal,
     normalize_object_info,
     object_info_sha256,
     parity_holds,
+    read_baked_manifest,
     read_sealed_object_info,
     write_baked_manifest,
 )
@@ -811,6 +816,36 @@ def import_refusals(graph: Any, sealed: Mapping[str, Any]) -> list[dict[str, Any
     return refusals
 
 
+def sealed_projection(*, baked_dir: str | Path | None = None,
+                      object_info: Mapping[str, Any] | None = None) -> str:
+    """The deployment's own sealed projection digest: what its image manifest sealed at build.
+
+    Inside the image this reads ``/astrid-baked``; the offline proof injects the
+    projection a stand-in deployment serves, whose digest then stands in for its seal.
+    """
+    if object_info is not None:
+        return object_info_sha256(object_info)
+    return read_baked_manifest(Path(BAKED_DIR if baked_dir is None else baked_dir) / BAKED_MANIFEST_NAME)[
+        "object_info_sha256"]
+
+
+def report_seal(report: Any) -> str | None:
+    """The sealed projection digest a check report carries, or ``None`` when the deployment reported none."""
+    seal = report.get("object_info_sha256") if isinstance(report, Mapping) else None
+    return seal if is_seal(seal) else None
+
+
+def ships_build_commitment(payload: bytes) -> bool:
+    """Whether the job a payload ships carries an admitted H3 build commitment (its execution context)."""
+    try:
+        envelope = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    job = envelope.get("job") if isinstance(envelope, dict) else None
+    execution = job.get("execution") if isinstance(job, dict) else None
+    return isinstance(execution, Mapping) and isinstance(execution.get("build_execution_context"), Mapping)
+
+
 def check_report(payload: bytes, *, baked_dir: str | Path = BAKED_DIR,
                  inventory: Iterable[str] | None = None, models_root: Path | None = None,
                  object_info: Mapping[str, Any] | None = None,
@@ -821,13 +856,19 @@ def check_report(payload: bytes, *, baked_dir: str | Path = BAKED_DIR,
     ``check_job`` leaves them unset and reads ``/astrid-baked`` written at image build. Model
     filenames are validated against ``inventory`` (the CPU ``sync_models`` Volume), and a live
     projection, when supplied, must equal ``sealed + inventory``.
+
+    Every report carries ``object_info_sha256``, the seal of the deployment that ran it, read from
+    its own image manifest: it is what the host binds an H3 build commitment to.
     """
+    seal = sealed_projection(baked_dir=baked_dir, object_info=object_info)
     try:
         graphs = envelope_graphs(payload)
     except GraphDecodeError as exc:
-        return {"schema": CHECK_SCHEMA, "checked": True, "problems": [str(exc)], "refusals": []}
+        return {"schema": CHECK_SCHEMA, "checked": True, "problems": [str(exc)], "refusals": [],
+                "object_info_sha256": seal}
     if not graphs:
-        return {"schema": CHECK_SCHEMA, "checked": False, "problems": [], "refusals": []}
+        return {"schema": CHECK_SCHEMA, "checked": False, "problems": [], "refusals": [],
+                "object_info_sha256": seal}
     sealed = object_info if object_info is not None else read_sealed_object_info(baked_dir)[1]
     files = set(inventory) if inventory is not None else list_models(Path(models_root or MODELS_MOUNT))
     problems, refusals = [], []
@@ -836,11 +877,12 @@ def check_report(payload: bytes, *, baked_dir: str | Path = BAKED_DIR,
     for name, graph in sorted(graphs.items()):
         problems.extend(f"{name}: {problem}" for problem in graph_problems(graph, sealed, files))
         refusals.extend(import_refusals(graph, sealed))
-    return {"schema": CHECK_SCHEMA, "checked": True, "problems": problems, "refusals": refusals}
+    return {"schema": CHECK_SCHEMA, "checked": True, "problems": problems, "refusals": refusals,
+            "object_info_sha256": seal}
 
 
 def check_job(payload: bytes) -> bytes:
-    """The CPU-only preflight: read the sealed projection; never boot ComfyUI or reach a GPU."""
+    """The CPU-only preflight: read the sealed projection and report its seal; never boot ComfyUI or reach a GPU."""
     return json.dumps(check_report(payload)).encode("utf-8")
 
 

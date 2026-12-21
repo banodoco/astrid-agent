@@ -5,13 +5,23 @@ guarantees M9 promises: the projection is normalized and stable, its digest is
 sealed into both the manifest and the build commitment, model-filename parity is
 ``live == sealed + inventory``, and a CPU import failure is a structured,
 fail-closed refusal.
+
+133/R1.1b: the seal a build commitment binds is the *selected deployment's*,
+read from its own image manifest and handed off by the machine that resolved
+it.  A submitting host has no ``/astrid-baked`` to speak for the deployment,
+so the last test drives the ordinary H3 proposal and the paid request on such
+a host against two deployments that differ only in what they sealed.
 """
 
 import json
+from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from astrid.core.generation import baked_object_info
 from astrid.core.generation.baked_object_info import (
     BakedManifestError,
     MANIFEST_NAME,
@@ -21,6 +31,7 @@ from astrid.core.generation.baked_object_info import (
     SCHEMA,
     bind_object_info,
     cpu_import_failed,
+    is_seal,
     normalize_object_info,
     object_info_sha256,
     parity_holds,
@@ -28,6 +39,20 @@ from astrid.core.generation.baked_object_info import (
     read_sealed_object_info,
     sealed_object_info_sha256,
     write_baked_manifest,
+)
+from astrid.packs.cloud_tools import modal_worker
+from astrid.packs.h3_av.shared import stages
+from tests.packs.cloud_tools.test_modal_worker import (  # noqa: E402
+    _baked_dir,
+    graph_report,
+    stub,  # noqa: F401, F811 - fixture: the deployment the pin names
+)
+from tests.packs.cloud_tools.test_submit import (  # noqa: E402
+    pin,  # noqa: F401, F811 - fixture: the modal price card
+    setup,  # noqa: F401, F811 - fixture: an admitted attempt with a current approval
+)
+from tests.packs.h3_av.test_rs1_custody import (
+    admitted_build,  # noqa: E402, F401 - fixture: an honest H3 build
 )
 
 SEAL = "sha256:" + "ab" * 32
@@ -189,7 +214,146 @@ def test_binding_the_seal_survives_the_frozen_authority_and_moves_the_digest():
     assert ctx_a.digest != ctx_b.digest
 
 
-def test_the_sealed_digest_is_read_from_the_baked_dir(tmp_path):
+def test_the_sealed_digest_is_read_from_the_baked_dir(tmp_path, monkeypatch):
     write_baked_manifest(tmp_path / MANIFEST_NAME, object_info_sha256=SEAL)
     assert sealed_object_info_sha256(tmp_path) == SEAL
     assert sealed_object_info_sha256(tmp_path / "absent") is None
+    # With no directory named, ``BAKED_DIR`` is resolved as of the call: whatever host this is.
+    absent = tmp_path / "no-astrid-baked"
+    monkeypatch.setattr(baked_object_info, "BAKED_DIR", absent)
+    assert sealed_object_info_sha256() is None
+    monkeypatch.setattr(baked_object_info, "BAKED_DIR", tmp_path)
+    assert sealed_object_info_sha256() == SEAL
+
+
+def test_a_deployment_seal_is_handed_off_only_while_a_machine_scope_is_in_force(tmp_path):
+    """A handed-off deployment seal outranks anything on disk, and never outlives the scope that set it."""
+    write_baked_manifest(tmp_path / MANIFEST_NAME, object_info_sha256="sha256:" + "cd" * 32)
+    assert baked_object_info.deployment_seal() is None
+    with baked_object_info.deployment_seal_handoff(SEAL):
+        assert baked_object_info.deployment_seal() == SEAL
+        assert sealed_object_info_sha256(tmp_path) == SEAL
+    assert baked_object_info.deployment_seal() is None
+    # Outside the handoff, the local manifest is read as before.
+    assert sealed_object_info_sha256(tmp_path) == "sha256:" + "cd" * 32
+    with pytest.raises(BakedManifestError):
+        with baked_object_info.deployment_seal_handoff("nope"):
+            pass
+    assert baked_object_info.deployment_seal() is None
+
+
+# Two otherwise identical deployments: the same pin, image and worker. Only what each image
+# build sealed into ``/astrid-baked`` differs, and only structurally (loader filenames collapse).
+FIRST_PROJECTION = _object_info(ckpt_name="model-a.safetensors")
+SECOND_PROJECTION = {**_object_info(ckpt_name="model-a.safetensors"),
+                     "KSampler": {"input": {"required": {"steps": [20, {"min": 1, "max": 100}]}},
+                                  "output": ["LATENT"]}}
+METADATA = {"model": "h3", "mode": None, "code_approvals": []}
+
+
+def _admit(state, policy, seal, *, task="t", attempt="a"):
+    """The host's admitted H3 authority for the selected deployment, and the request an operator approves.
+
+    ``seal`` is what the selected deployment reported; ``None`` is a host that knows of no
+    deployment.  The proposal is the ordinary H3 one, computed where a submission computes it: on
+    the submitting host, bound to whatever seal a machine handed off.
+    """
+    from astrid.core.execution.build_commitment import freeze_proposal_authority, retain_context
+    from astrid.core.generation.placement import paid_request_sha256
+
+    with nullcontext() if seal is None else baked_object_info.deployment_seal_handoff(seal):
+        proposal = stages.build_commitment_proposal(state)
+    authority = freeze_proposal_authority(None, proposal)
+    context = retain_context(authority, task_id=task, attempt_id=attempt).for_role("vibecomfy_run:0")
+    files = {"python": "a" * 64, "companion": "b" * 64, "source": "c" * 64}
+    request = paid_request_sha256(policy=policy, metadata=METADATA, files=files, execution={},
+                                  build_commitment=authority["build_commitment"])
+    return SimpleNamespace(proposal=proposal, authority=authority, context=context, request=request, files=files)
+
+
+def test_the_selected_deployment_seal_binds_the_h3_proposal_and_the_paid_request(
+        admitted_build, setup, stub, tmp_path, monkeypatch):  # noqa: F811 - fixtures imported above
+    """R1.1b: on a submitting host without ``/astrid-baked``, the H3 build commitment binds the seal of the
+    deployment it will pay for, so the paid request does too, and an approval for another image is refused."""
+    from astrid.core.execution.host_errors import HostError
+    from astrid.core.execution.machine_host import _check_paid_job
+    from astrid.packs.h3_av.shared.custody_payload import build_payload, payload_digest
+
+    _, state = admitted_build
+    s = setup
+    # The submitting host: no baked directory of its own, as on any host that submits to Modal.
+    monkeypatch.setattr(baked_object_info, "BAKED_DIR", tmp_path / "submit-host" / "astrid-baked")
+    assert not Path(baked_object_info.BAKED_DIR).exists()
+    deployed = [_baked_dir(tmp_path / "deployment-a", FIRST_PROJECTION),
+                _baked_dir(tmp_path / "deployment-b", SECOND_PROJECTION)]
+    # What each deployment's own CPU preflight reports, read from the manifest its image build sealed.
+    seals = [modal_worker.report_seal(modal_worker.check_report(b"", baked_dir=image)) for image in deployed]
+    assert seals[0] != seals[1] and all(is_seal(seal) for seal in seals)
+
+    bound = [_admit(state, s.policy, seal) for seal in seals]
+    unbound = _admit(state, s.policy, None)
+
+    # 1. The deployment's actual seal is folded into the ordinary H3 proposal, so it reaches the
+    #    frozen build commitment and therefore the paid request.
+    for admitted, seal in zip(bound, seals):
+        assert admitted.proposal["object_info_sha256"] == seal
+        assert admitted.authority["build_commitment"]["object_info_sha256"] == seal
+    assert bound[0].request != bound[1].request
+    assert {admitted.request for admitted in bound}.isdisjoint({unbound.request})
+    assert len({admitted.proposal["digest"] for admitted in (*bound, unbound)}) == 3
+    # Nothing else about the two builds differs: same namespace, same output roles.
+    assert {admitted.proposal["namespace"] for admitted in (*bound, unbound)} == {"h3_av.build.v1"}
+    assert {tuple(admitted.proposal["output_roles"]) for admitted in (*bound, unbound)} == {("vibecomfy_run:0",)}
+    assert all(admitted.context["expected_digest"] == admitted.proposal["digest"] for admitted in bound)
+
+    # 2. The operator approved deployment A. The deployment is then rebuilt with another sealed
+    #    projection, so the run's admitted authority binds B's seal. The host's own paid admission
+    #    refuses the old approval before the machine is ever asked to submit: nothing is spawned.
+    old = s.approver.issue(provider_binding=s.attempt.provider_binding, request_sha256=bound[0].request)
+    rebuilt = replace(s.job, policy={**s.policy, "approval_ref": old},
+                      inputs={"build_execution_context": bound[1].context}, input_identity=bound[1].files)
+    task = {"spec": {"authority_context": bound[1].authority}}
+    with pytest.raises(HostError, match="approved build or inputs"):
+        _check_paid_job(rebuilt, task, METADATA)
+    assert stub.calls == [] and stub.maps == []
+    # The approval for the deployment that is actually selected is the one admission accepts.
+    current = s.approver.issue(provider_binding=s.attempt.provider_binding, request_sha256=bound[1].request)
+    _check_paid_job(replace(rebuilt, policy={**s.policy, "approval_ref": current}), task, METADATA)
+    assert stub.calls == [] and stub.maps == []
+
+    # 3. The seal is REQUIRED. A deployment whose preflight reports none is refused by the machine
+    #    before the paid boundary is crossed, so no GPU call is ever spawned.
+    shippable = replace(s.job, inputs={"build_execution_context": bound[1].context}, input_identity={})
+    stub.state = "succeeded"
+    stub.result = json.dumps(graph_report()).encode("utf-8")  # a deployment that reports no seal
+
+    def boundary():
+        raise AssertionError("the paid boundary must not be crossed without the deployment's seal")
+
+    with pytest.raises(s.pin.SealUnavailableError, match="reported no sealed projection digest"):
+        s.host.submit(shippable, cancelled=lambda: False, before_paid_call=boundary)
+    assert stub.maps == ["fu-check"]  # the CPU preflight ran to read the seal; no GPU was spawned
+    # A deployment that reports its seal crosses the boundary with that seal handed off: an H3
+    # build commitment proposed or checked there binds the deployment's seal, not this host's disk.
+    stub.result = json.dumps({**graph_report(), "object_info_sha256": seals[1]}).encode("utf-8")
+    seen = []
+    assert s.host.submit(shippable, cancelled=lambda: False,
+                         before_paid_call=lambda: seen.append(baked_object_info.deployment_seal())) == "fc-1"
+    # Each submission runs its own CPU preflight: the refused one, then this one, then the GPU call.
+    assert seen == [seals[1]] and stub.maps == ["fu-check", "fu-check", "fu-job"]
+    assert baked_object_info.deployment_seal() is None  # the handoff never outlives the attempt
+
+    # 4. A genuinely local job is unchanged. With no deployment handed off and no baked directory,
+    #    the proposal binds no seal and keeps the shape it had before M9.
+    assert unbound.proposal == {
+        "version": 1, "namespace": "h3_av.build.v1",
+        "digest": payload_digest(build_payload(state, stages._load_compilation(state["preparation"]))),
+        "output_roles": ["vibecomfy_run:0"]}
+    # A local baked image still binds its own manifest, as before ...
+    local = _baked_dir(tmp_path / "submit-host" / "astrid-baked", SECOND_PROJECTION)
+    local_seal = read_baked_manifest(local / MANIFEST_NAME)["object_info_sha256"]
+    assert local_seal == seals[1]
+    assert _admit(state, s.policy, None).proposal["object_info_sha256"] == local_seal
+    # ... but it never speaks for a selected deployment: the handed-off seal outranks it.
+    assert _admit(state, s.policy, seals[0]).request == bound[0].request
+    assert sealed_object_info_sha256() == local_seal
