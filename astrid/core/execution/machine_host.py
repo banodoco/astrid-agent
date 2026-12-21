@@ -5,12 +5,44 @@ A retained machine can leave one deferred finalizer for the host to run after pu
 """
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 
 from runtime_protocol.dirfd import filesystem
 
 from .host_errors import HostError
 from .machine_attempts import SQLiteMachineAttemptJournal
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def execution_receipt(task_data, fetched, *, outcome, task_id, attempt_id):
+    """Compose and validate the shared execution receipt for one rented run.
+
+    The rented transport keeps its own fetch and custody implementation; this
+    is only its adapter onto the one contract in
+    :mod:`astrid.sdk.execution_receipt`. ``fetched["files"]`` holds the
+    digest-verified inventory the RunPod transport installed (SP-35: a failed
+    fetch leaves nothing at the destination), so it is the exact authority for
+    the receipt's content digests. A ``not_fetched`` outcome proves no output
+    was published and therefore carries none.
+    """
+    from astrid.sdk.execution_receipt import (
+        RENTED_TRANSPORT,
+        build_execution_receipt,
+        output_digests_from_files,
+    )
+    from astrid.sdk.execution_request import execution_request_from_task
+
+    files = {str(name): str(path) for name, path in (fetched or {}).get("files", {}).items()}
+    return build_execution_receipt(
+        execution_request_from_task(task_data),
+        transport=RENTED_TRANSPORT,
+        outcome=outcome,
+        outputs=output_digests_from_files(files) if files else (),
+        task_id=task_id,
+        attempt_id=attempt_id,
+    )
 
 
 def prepare_machine_inputs(terminal, inputs, build_context, baseline):
@@ -190,6 +222,8 @@ def run_machine_job_in_scope(host, record, task_data, policy, target_context, in
 
     from astrid.core.contracts.errors import AstridError
     from astrid.core.foundation.paths import REPO_ROOT
+    from astrid.sdk.execution_receipt import NOT_FETCHED, RESET_FAILED, SETTLED
+
 
     from . import phase_timing
     from .machine_run import MachineRunCancelled, run_on_machine
@@ -236,9 +270,18 @@ def run_machine_job_in_scope(host, record, task_data, policy, target_context, in
                                 f"selected machine {policy['machine']!r}")
         terminal["machine"] = description
 
-    # The registered machine owns its optional failure receipt.
+    # The registered machine owns its optional failure receipt. The shared
+    # execution receipt latches the same facts, so a failed run still records
+    # whether its custody was returned or could not be reset for reuse.
     recorder = getattr(machine, "failure_recorder", None)
     failed = recorder(job, lambda: terminal.get("machine"), job.timing) if callable(recorder) else None
+    observed: dict[str, str] = {}
+
+    def observe_failure(facts):
+        release_failed = bool(facts.get("release_failed")) or facts.get("stage") == "release"
+        observed["outcome"] = RESET_FAILED if release_failed else NOT_FETCHED
+        if failed is not None:
+            failed(facts)
 
     poll_seconds = float(filesystem.environ.get("ASTRID_MACHINE_POLL_SECONDS") or 5.0)
 
@@ -267,7 +310,8 @@ def run_machine_job_in_scope(host, record, task_data, policy, target_context, in
             try:
                 fetched = run_on_machine(
                     machine, job, destination=output_root, cancelled=cancelled,
-                    poll_seconds=poll_seconds, on_claim=claimed, on_failure=failed, journal=journal,
+                    poll_seconds=poll_seconds, on_claim=claimed, on_failure=observe_failure,
+                    journal=journal,
                 )
                 break
             except (AstridError, OSError, ValueError) as exc:
@@ -284,6 +328,20 @@ def run_machine_job_in_scope(host, record, task_data, policy, target_context, in
                 if receipt is None or time.monotonic() >= recovery_deadline:
                     raise
                 time.sleep(min(poll_seconds, 0.25))
+    except BaseException:
+        # No output was published. Record the shared receipt anyway: it names
+        # whether the run was never fetched or its custody could not be reset.
+        try:
+            terminal["machine"] = {
+                **terminal.get("machine", {}),
+                "execution_receipt": execution_receipt(
+                    task_data, None, outcome=observed.get("outcome", NOT_FETCHED),
+                    task_id=task_id, attempt_id=attempt_id,
+                ),
+            }
+        except Exception:  # noqa: BLE001 - a receipt must never mask the job's own error
+            _LOGGER.warning("could not record the failed run's execution receipt", exc_info=True)
+        raise
     finally:
         # Deferred cleanup may still hold the lease active at publication.
         phase_timing.attach(terminal.get("machine"), job.timing)
@@ -292,6 +350,9 @@ def run_machine_job_in_scope(host, record, task_data, policy, target_context, in
         "manifest_sha256": fetched.get("manifest_sha256"),
         "files": sorted(fetched.get("files", {})),
         "process_id": fetched.get("process_id"),
+        "execution_receipt": execution_receipt(
+            task_data, fetched, outcome=SETTLED, task_id=task_id, attempt_id=attempt_id,
+        ),
     }
     if fetched.get("logs_unavailable"):
         terminal["machine"]["logs_unavailable"] = fetched["logs_unavailable"]

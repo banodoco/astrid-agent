@@ -8,6 +8,7 @@ from types import FrameType
 from typing import Any, Mapping, NotRequired, TypedDict
 
 from astrid.core.generation.local_job import JobFileError, JobInputError
+from astrid.sdk.execution_receipt import SETTLED
 
 
 class _RunState(TypedDict):
@@ -16,21 +17,61 @@ class _RunState(TypedDict):
     failure: NotRequired[BaseException]
 
 
+def execution_receipt(result: Mapping[str, Any] | None, *, out: Path, request: Any = None,
+                      task_identity: str, attempt_identity: str | None = None,
+                      outcome: str = SETTLED) -> dict[str, Any]:
+    """Compose and validate the shared execution receipt for one local run.
+
+    The local transport keeps its own preparation, execution and custody
+    implementation; this is only its adapter onto the one contract in
+    :mod:`astrid.sdk.execution_receipt`. ``result`` is the run's returned
+    envelope, whose universal result manifest declares each published output
+    and its ``content_hash``; those declarations are re-checked against the
+    bytes on disk, so the receipt never carries a digest the local run cannot
+    prove. A run that published no result manifest passes ``result=None``.
+    """
+    from astrid.sdk.execution_receipt import (
+        LOCAL_TRANSPORT,
+        build_execution_receipt,
+        output_digests_from_manifest,
+    )
+
+    return build_execution_receipt(
+        request,
+        transport=LOCAL_TRANSPORT,
+        outcome=outcome,
+        outputs=() if result is None else output_digests_from_manifest(result, output_root=out),
+        task_id=task_identity,
+        attempt_id=None if attempt_identity in (None, "", "-") else attempt_identity,
+    )
+
+
 def run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_identity: str,
                      align: str, expected_execution_identity: str | None = None,
-                     **kwargs: Any) -> dict[str, Any]:
-    """Run a direct local managed job under this action's owned preparation custody."""
+                     execution_request: Any = None, **kwargs: Any) -> dict[str, Any]:
+    """Run a direct local managed job under this action's owned preparation custody.
+
+    The returned envelope adds the one shared ``execution_receipt`` contract.
+    """
     from astrid.core.generation.target_inventory import POD_ALIGN
     from astrid.pack_api import canonical_runtime_entrypoint
 
     align_token = POD_ALIGN.set(align)
     try:
         with canonical_runtime_entrypoint("vibecomfy.run"):
-            return _run_owned_action(workflow, out, task_identity=task_identity,
-                                     attempt_identity=attempt_identity, align=align,
-                                     expected_execution_identity=expected_execution_identity, **kwargs)
+            result = _run_owned_action(workflow, out, task_identity=task_identity,
+                                       attempt_identity=attempt_identity, align=align,
+                                       expected_execution_identity=expected_execution_identity,
+                                       execution_request=execution_request, **kwargs)
     finally:
         POD_ALIGN.reset(align_token)
+    return {
+        **result,
+        "execution_receipt": execution_receipt(
+            result, out=out, request=execution_request, task_identity=task_identity,
+            attempt_identity=attempt_identity,
+        ),
+    }
 
 
 def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_identity: str,
