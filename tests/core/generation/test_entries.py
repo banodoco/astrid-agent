@@ -284,7 +284,7 @@ def test_runpod_engines_derive_from_engine_declarations():
     rows = _index_rows()
     assert entries.runpod_engines() == tuple(
         row["engine"] for row in rows if row["platform"] == entries.RUNPOD_PLATFORM)
-    assert entries.runpod_engines() == ("comfyui",)
+    assert entries.runpod_engines() == ("comfyui", "wan2gp")
 
 
 def test_file_map_input_ships_in_the_managed_assets_archive(tmp_path):
