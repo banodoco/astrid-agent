@@ -42,11 +42,13 @@ T0 = 1_700_000_000.0
 
 _DRIVER = '''
 """A ``generation.machine`` provider whose reaper is the real ``ModalReaper`` over a doubled account."""
+import asyncio
 import importlib.util
 import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 MACHINE_PY = {machine_py!r}
 
@@ -113,6 +115,19 @@ class Transport:
 
     def _connect(self):
         return Client()
+
+    def cancel(self, call_id):
+        """Stop one call and report it stopped, the way ``ModalTransport.cancel`` reports.
+
+        A call the provider already reports terminal is returned untouched, so no
+        second stop is sent; otherwise the stop terminates the call's containers
+        and the provider acknowledges it, which is what makes the status terminal.
+        """
+        if self.status(call_id).is_terminal:
+            return Status(True)
+        asyncio.run(self._connect()._stub.FunctionCallCancel(
+            SimpleNamespace(function_call_id=call_id, terminate_containers=True)))
+        return Status(True)
 
 
 class Owner:
