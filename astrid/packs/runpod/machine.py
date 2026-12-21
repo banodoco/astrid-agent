@@ -57,6 +57,7 @@ from .remote_placement import (
     RemotePlacement,
     RemotePlacementError,
     RemoteRun,
+    count_ops,
     manifest_command,
     sha256_file,
 )
@@ -596,6 +597,14 @@ class MachineLease:
     cost_usd: float | None = None
     preparation_state: str | None = None
     policy_notice: Mapping[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        # One shared meter: this job's collector counts every operation its ops make.
+        try:
+            if self.timing is not None:
+                self.claim.ops.meter = self.timing
+        except Exception:  # noqa: BLE001 - telemetry must never fail a claim
+            pass
 
 
 @dataclass
@@ -1275,6 +1284,7 @@ class RunPodMachine:
         """
         manifest_local = scratch / MANIFEST_NAME
         ops.get(f"{remote_dir}/{MANIFEST_NAME}", manifest_local)
+        count_ops(ops, "hash_passes")
         if sha256_file(manifest_local) != manifest_digest:
             manifest_local.unlink(missing_ok=True)
             raise DigestMismatch("downloaded manifest does not match the digest the job reported")
@@ -1294,6 +1304,7 @@ class RunPodMachine:
             local.parent.mkdir(parents=True, exist_ok=True)
             try:
                 ops.get(f"{remote_dir}/{relative}", local)
+                count_ops(ops, "hash_passes")
                 if sha256_file(local) != entry.get("sha256") or local.stat().st_size != entry.get("size"):
                     raise DigestMismatch(f"downloaded {relative} does not match the pod manifest")
             except Exception:  # noqa: BLE001 - a failed or partial fetch must leave nothing at the destination

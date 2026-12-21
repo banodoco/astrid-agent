@@ -268,6 +268,16 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def count_ops(ops: Any, name: str, n: int = 1) -> None:
+    """Count one operation into the transport's shared job meter, when it carries one.
+
+    Best-effort: a count must never fail the operation it measures.
+    """
+    counter = getattr(ops, "_count", None)
+    if callable(counter):
+        counter(name, n)
+
+
 _SOURCE_DIGEST_MEMO: dict[Path, tuple[str, str]] = {}
 
 
@@ -1066,6 +1076,7 @@ class RemotePlacement:
 
     def _put_checked(self, state: RemoteRun, local: Path, remote: str) -> None:
         assert state.claim is not None
+        count_ops(state.claim.ops, "hash_passes")
         expected = sha256_file(local)
         state.claim.ops.put(local, remote)
         code, stdout, _e = self._exec(state, f"sha256sum {shlex.quote(remote)}", timeout=300)
@@ -1130,10 +1141,21 @@ class _HttpsOps:
         self.pod_id, self.token, self.deadline, self.base_url = pod_id, token, deadline, base_url
         self.abort_event = abort_event
         self.cancelled = cancelled
+        #: The job's one meter (``phase_timing.PhaseTiming``); every pod operation counts here.
+        self.meter: Any = None
+
+    def _count(self, name: str, n: int = 1) -> None:
+        if self.meter is not None:
+            try:
+                self.meter.count(name, n)
+            except Exception:  # noqa: BLE001 - a count must never fail a remote operation
+                pass
 
     def cancellable(self, cancelled: Callable[[], bool]) -> "_HttpsOps":
-        return type(self)(self.pod_id, self.token, deadline=self.deadline, base_url=self.base_url,
-                          abort_event=self.abort_event, cancelled=cancelled)
+        ops = type(self)(self.pod_id, self.token, deadline=self.deadline, base_url=self.base_url,
+                         abort_event=self.abort_event, cancelled=cancelled)
+        ops.meter = self.meter
+        return ops
 
     def _check_cancelled(self) -> None:
         if self.cancelled is not None and self.cancelled():
@@ -1141,8 +1163,10 @@ class _HttpsOps:
             raise MachineRunCancelled("generation cancelled during remote machine work")
 
     def bounded(self, deadline: float, *, abort_event: threading.Event | None = None) -> "_HttpsOps":
-        return type(self)(self.pod_id, self.token, deadline=deadline, base_url=self.base_url,
-                          abort_event=abort_event)
+        ops = type(self)(self.pod_id, self.token, deadline=deadline, base_url=self.base_url,
+                         abort_event=abort_event)
+        ops.meter = self.meter
+        return ops
 
     def _transport(self):
         from runpod_lifecycle.https import HttpsPodTransport
@@ -1201,6 +1225,8 @@ class _HttpsOps:
         try:
             child.start()
             started = True
+            # The one local child process this path starts, counted with the job's meter.
+            self._count("process_starts")
             send.close()
             # poll() can wake on a partial frame; recv_bytes() may then block
             # indefinitely. The watchdog also observes exact owner release,
@@ -1289,6 +1315,9 @@ class _HttpsOps:
             send.close()
 
     def _call(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        # The one place a pod operation is dispatched: every remote operation,
+        # poll included, counts into the job's shared meter.
+        self._count("polls" if name == "detached_poll" else "remote_operations")
         return (self._call_direct(name, *args, **kwargs) if self.deadline is None
                 else self._bounded_call(name, *args, **kwargs))
 

@@ -117,14 +117,14 @@ def machine_case(retained, tmp_path, monkeypatch):
     c.machine = rm.MACHINE.for_host(c.adapter, begin=lambda lease: c.active.append(("begin", lease.generation)),
                                     done=lambda lease: c.active.append(("done", lease.generation)))
 
-    def job(n=1):
+    def job(n=1, timing=None):
         attempt = tmp_path / f"attempt-{n}"
         attempt.mkdir(exist_ok=True)
         return MachineJob(entry="cpu-image", mode="t2i", policy=policy,
                           inputs={"python": str(root / "workflow.py"), "companion": str(root / "workflow.vibe.json"),
                                   "source": str(source), "workflow_inputs": "{}"},
                           invocation_id=f"task:attempt:{n}", task_id="task", attempt_id=f"attempt-{n}",
-                          scratch=attempt, progress_path=attempt / ".astrid-progress.json")
+                          scratch=attempt, progress_path=attempt / ".astrid-progress.json", timing=timing)
     c.job = job
     return c
 
@@ -179,6 +179,46 @@ def test_a_job_runs_ships_fetches_and_settles_warm(machine_case, tmp_path):
     assert c.creates == 1 and c.read()["lease"]["state"] == "idle"
     c.host.release()
     assert c.deletes == ["pod-1"]
+
+
+def test_a_warm_second_job_reports_one_meter_and_a_complete_clock(machine_case):
+    """SP-1: one shared meter and a clock whose phases plus `unaccounted` are the wall."""
+    from astrid.core.execution import phase_timing
+
+    c = machine_case
+    _claim_machine(c)
+    first = c.job(1)
+    run_on_machine(c.machine, first, destination=first.scratch / "outputs", cancelled=lambda: False,
+                   sleep=lambda s: None)
+    gets, polls = len(c.pod.get_log), len(c.pod.poll_log)
+
+    timing = phase_timing.PhaseTiming()
+    second = c.job(2, timing=timing)
+    run_on_machine(c.machine, second, destination=second.scratch / "outputs", cancelled=lambda: False,
+                   sleep=lambda s: None)
+    # The host publishes the block through attach(); the same call closes the wall clock.
+    machine: dict = {}
+    phase_timing.attach(machine, timing)
+    block = machine["timing"]
+
+    counts = block["counts"]
+    # One meter, fed by the real pod transport the machine used.
+    assert counts["remote_operations"] > 0 and counts["polls"] > 0
+    assert counts["hash_passes"] > 0
+    # The fake pod counts the same operations it served.
+    assert len(c.pod.get_log) > gets and len(c.pod.poll_log) > polls
+
+    # A complete clock: the named phases and `unaccounted` sum to the wall.
+    wall = block["wall"]["seconds"]
+    assert wall is not None and wall >= 0
+    assert abs(block["accounted_seconds"] + block["unaccounted"] - wall) < 0.01
+    assert block["stamps"]["job_path_started_at"] <= block["wall"]["end"]
+
+    # The pod's whole job is one span, split into the phases the controller saw.
+    pod = block["pod"]
+    assert pod is not None and pod["phases"] and pod["seconds"] >= 0
+    assert abs(sum(row["seconds"] for row in pod["phases"]) - pod["seconds"]) < 0.01
+    assert [row["phase"] for row in pod["phases"]] == [row["phase"] for row in block["pod_phases"]]
 
 
 def test_job_cannot_change_claim_idle_timeout(machine_case):

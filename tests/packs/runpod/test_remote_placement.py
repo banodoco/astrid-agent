@@ -34,6 +34,10 @@ class FakePod:
         self.exec_log: list[str] = []
         self.job_log: list[str] = []
         self.put_log: list[str] = []
+        # The operations the controller made through this pod, so a test can
+        # check the job's one meter against what the machine actually saw.
+        self.get_log: list[str] = []
+        self.poll_log: list[str] = []
         self.fail_jobs: set[str] = set()  # substrings of commands that exit 1
         self.corrupt_put = False
         self.corrupt_get: str | None = None
@@ -102,6 +106,7 @@ class FakePod:
         self.files[remote] = data + b"X" if self.corrupt_put else data
 
     def get(self, remote, local):
+        self.get_log.append(remote)
         data = self.files[remote]
         if self.corrupt_get and remote.endswith(self.corrupt_get):
             data = data + b"tampered"
@@ -132,6 +137,7 @@ class FakePod:
         return {"id": job_id, "dir": directory}
 
     def job_poll(self, job_id):
+        self.poll_log.append(job_id)
         return {"id": job_id, "state": "exited", "exit_code": self.jobs[job_id]}
 
     def _reset(self, command: str, *, ok: bool) -> str:
