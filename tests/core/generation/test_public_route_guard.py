@@ -1,4 +1,40 @@
 """Guard the public generation facade against routes that bypass its hub."""
+#
+# AG-WC-CA21 verdict (read-only; no test, fixture or assertion changed).
+#
+# Guards: GenerationFacade in astrid/sdk/generation.py exposes exactly the four
+# registered media routes (audio, image, video, workflow), each reaching the
+# hub through a literal _invoke("generation.*") / invoke_result("vibecomfy.run"),
+# and no provider call sits outside the approved modules. The guard was last
+# changed on 2026-10-31 (f7a89bcc4) and is red on the plan head.
+#
+# Drift (three red ids; two pass):
+#   test_public_generation_routes_use_the_registered_central_paths - the facade
+#     now has 15 public methods. added=['claim','defaults','describe','generate',
+#     'keep','launch','list','release','set_default','targets','unset_default'],
+#     and audio/image/video no longer call _invoke with a literal route id
+#     (found=[]), because each now delegates to self._media_request(modality)
+#     -> _media_request_impl -> self._invoke(kind.capability, ...).
+#   test_route_guard_rejects_a_planted_public_bypass - 4 errors, not 1, for the
+#     same reason (the three route errors are already present).
+#   test_route_guard_rejects_a_registered_method_that_skips_its_route -
+#     IndexError: image no longer holds a direct _invoke call to mutate.
+#
+# Commits: the facade grew and the media routes moved behind one helper.
+#   targets, list, launch, describe: 93fb00da2 (2026-11-01);
+#   defaults, set_default, unset_default: ee3015a5a (2026-11-09);
+#   generate: 65037c218 (2026-11-09, Plan 32 T6c);
+#   claim, keep, release: c0f505d4d (2026-11-10);
+#   _media_request/_media_request_impl: bb6f0e158 (2026-11-22, "Reuse
+#   generation discovery within commands").
+#
+# Verdict: cited decision. The central route is preserved - _media_request_impl
+# still calls self._invoke(kind.capability, kind="executor", ...) - and the new
+# public methods are deliberate machine-lifecycle verbs (Plan 32 paid claims),
+# not bypasses. The guard pins the pre-refactor shape, so the fix is to update
+# it (follow _media_request_impl for the media routes; list the machine verbs),
+# citing Plan 32 and c0f505d4d, not a product change. No code fix is owed.
+#
 
 from __future__ import annotations
 

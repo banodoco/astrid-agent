@@ -1,4 +1,44 @@
 """The core/pack boundary ratchet is enforced by the suite, not only by a manual run."""
+#
+# AG-WC-CA21 verdict (read-only; no test, fixture or assertion changed).
+#
+# Guards: core-facing Python (astrid/core, astrid/sdk, astrid/*.py) must not
+# name a non-core pack, and the coupling may only shrink. The ratchet is the
+# committed baseline scripts/reshape/baselines/core_pack_boundary.json, whose
+# own comment says "Adding a file or increasing a count requires an explicit
+# architecture review".
+#
+# Drift (test_core_pack_boundary_ratchet_holds, the only red id here): the
+# tree carries 19 couplings absent from the baseline, which was last rebuilt
+# on 2026-11-12 (cb5de6f23). runpod: astrid/core/cli/domain_tasks.py
+# (pack_import), astrid/core/execution/{execution_contract_helpers,machine_host,
+# target_provider}.py (target_provider x4), astrid/core/gateway/dispatch.py,
+# astrid/core/generation/{entries,local_job,placement,requirements,
+# requirements_apply_io}.py, astrid/sdk/invocation.py (x2). cloud_tools:
+# astrid/sdk/generation.py (x3). The other four ids in this file pass.
+#
+# Commits: not one change; the portable-generation / machine-host work landing
+# runpod and cloud_tools coupling in core. cef4da11e (2026-11-09) and
+# e26c4bd09 (2026-11-10) Placement; 16701fe58 (2026-11-22) execution contract
+# helpers; 9bbbf9c90 (2026-11-24) VibeComfy node recognition; 99704b1bf,
+# dae6a80c6, 9ca09c812, 131d0b116 (2026-12-12, Plan 32 R18-2..R18-5.1);
+# cec907eed (2026-12-02) and 363f7e5d3 (2026-12-15, Plan 90) requirements;
+# cc6087efb (2026-12-14, Plan 66) domain_tasks; eadbbaa2e, 2109c2f77,
+# 5909af431 (2026-12-19) cloud_tools.
+#
+# Verdict: split, and the ratchet's own contract decides it. The machine-host
+# files the plan names as Plan 32's (astrid/core/execution/{machine_host,
+# target_provider}.py, astrid/core/generation/placement.py,
+# astrid/sdk/{generation,invocation}.py) name runpod by design, so those rows
+# are a cited decision: rebuild the baseline in one architecture review under
+# the plan's portable-generation section (Plan 32). The remaining rows are
+# leaks a review should reject and are fixed in code:
+#   astrid/core/cli/domain_tasks.py:253 imports astrid.packs.runpod.failure_receipt;
+#   astrid/core/gateway/dispatch.py:625 builds f"astrid.packs.{pack}.cli";
+#   astrid/core/execution/execution_contract_helpers.py:245 names "runpod";
+#   astrid/core/generation/{entries,local_job,requirements,requirements_apply_io}.py
+#     name "runpod" as a placement literal.
+#
 from __future__ import annotations
 
 import subprocess

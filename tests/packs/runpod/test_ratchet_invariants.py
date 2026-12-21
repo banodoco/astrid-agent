@@ -1,4 +1,45 @@
 """Ratchets for hand-maintained RunPod contracts and provider boundaries."""
+#
+# AG-WC-CA21 verdict (read-only; no test, fixture or assertion changed).
+#
+# Guards: three hand-maintained RunPod contracts - the per-file provider-import
+# baseline (provider.py is the sole boundary), the receipt-safe exception-name
+# set, and the host_target_operation metadata matching adapter.operate. Three
+# ids are red, two pass.
+#
+# Drift and commits, one per red id:
+#   1. test_provider_imports_do_not_grow_past_committed_per_file_baseline -
+#      new file remote_placement.py imports runpod_lifecycle.api directly
+#      (remote_placement.py:1389). Introduced by 69fa48d570 (2026-12-13, "M6
+#      (133): ... one reaper interface"), the RunPodReaper default. This is the
+#      only red id here that is NOT on the Phase 0 ceiling: it was green at
+#      f7efe996 and is new red on the plan head.
+#   2. test_every_runpod_exception_name_is_receipt_safe_or_explicitly_excluded -
+#      RunPodPolicyMismatch (reuse_policy.py:10, a ValueError) is neither in
+#      failure_diagnostics.EXCEPTIONS nor in EXCEPTION_NAME_EXCLUSIONS.
+#      Introduced by 1c08bd3c4 (2026-11-14, "RunPod reuse policy: ls and
+#      release are never blocked; paid paths fail closed").
+#   3. test_runpod_host_target_operations_match_manifest_metadata - the manifest
+#      declares {claim,keep,ls,release,setup,status} but the AST scan finds no
+#      "operation not in {..}" set, because adapter.operate now reads
+#      RETAINED_OPERATION_POLICY (adapter.py:667). Introduced by a5198a148
+#      (2026-11-14, "RunPod: one reuse-policy fence for every path that can
+#      spend or extend custody"); the dict keys still equal the manifest.
+#
+# Verdict: 1 is in code; 2 and 3 are cited decisions.
+#   1. In code. The reaper's lazy "from runpod_lifecycle import api" breaks the
+#      provider.py-only boundary; route it through provider.py (or extend that
+#      boundary deliberately). This is a genuine new regression, not a stale
+#      pin, and it is the one row to fix now.
+#   2. Cited decision. RunPodPolicyMismatch is a fixed-vocabulary refusal
+#      ("invoke runpod.setup before spending") caught at target_selection.py:1003
+#      and adapter.py:20, so it is receipt-safe: add it to
+#      failure_diagnostics.EXCEPTIONS, citing 1c08bd3c4. No product change.
+#   3. Cited decision. The adapter's operation set is unchanged (the dict has
+#      the same six keys the manifest declares); only the source form moved from
+#      a literal set to RETAINED_OPERATION_POLICY, so the guard's AST pattern is
+#      stale. Teach it to read the dict, citing a5198a148. No product change.
+#
 
 import ast
 import builtins
