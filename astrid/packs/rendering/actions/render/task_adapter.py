@@ -711,12 +711,14 @@ def declare_clip_copy(*, identity: str, authority: Mapping[str, Any], clip_id: s
     ``managedCopy`` follow the declared managed-copy archive shape, and
     ``copyBinding`` names the saved revision, the clip and the exact bytes, so
     a later reader can show the copy current, stale or reopened without the
-    producer (``clip_copy_status``).
+    producer (``clip_copy_status``).  A receipt naming no saved revision, clip,
+    verified bytes or render identity is refused, never declared.
     """
     timeline = authority.get("timeline_id")
     revision = authority.get("parent_revision_id")
-    if not (isinstance(timeline, str) and timeline and isinstance(revision, str) and revision):
-        raise RenderExportRefused("Clip copy receipt names no saved timeline revision to bind")
+    if not (isinstance(timeline, str) and timeline and isinstance(revision, str) and revision
+            and isinstance(clip_id, str) and clip_id):
+        raise RenderExportRefused("Clip copy receipt names no saved timeline revision and clip to bind")
     if not (_SHA256_DIGEST.fullmatch(copy_digest) and _CLIP_IDENTITY.fullmatch(identity)):
         raise RenderExportRefused("Clip copy receipt has no verified copy digest and render identity")
     managed = {"digest": copy_digest, "entry": "media/" + copy_digest.removeprefix("sha256:")}

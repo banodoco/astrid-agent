@@ -19,6 +19,14 @@ inputs and profile.  Finishing revision A after B must leave B's bytes and
 file untouched, and a failed render keeps the last approved copy.
 
 No new cache, completion hook or scheduler is introduced or assumed.
+
+The settled provider receipt is then read back as one declared managed copy:
+a settled ``clip_copy`` receipt is declared (``declare_clip_copy``) in the
+archive registry shape, carrying the copy binding that names the saved
+revision, the clip, the verified bytes and the ``astrid.clip-copy.v1``
+identity it was approved under.  The status of that copy for a saved revision
+is computed from the binding alone (``clip_copy_status``): current, stale or
+reopened.
 """
 
 from __future__ import annotations
@@ -30,8 +38,8 @@ import json
 import shutil
 import subprocess
 import textwrap
-from types import SimpleNamespace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -310,6 +318,7 @@ def test_declared_copy_is_current_stale_or_reopened_by_the_derived_identity(clip
     (lambda entry: entry["copyBinding"].update(contract="astrid.clip-copy.v2"), "not astrid.clip-copy.v1"),
     (lambda entry: entry["copyBinding"].update(identity=None), "declares no clip render identity"),
     (lambda entry: entry["copyBinding"].update(copy="sha256:" + "c" * 64), "other copy bytes"),
+    (lambda entry: entry["copyBinding"].update(timeline=""), "names no saved timeline revision"),
     (lambda entry: entry["copyBinding"].update(revision=""), "names no saved timeline revision"),
     (lambda entry: entry["managedCopy"].update(entry="media/other"), "differs from its declared digest"),
     (lambda entry: entry.update(media_id="sha256:" + "c" * 64), "differs from its declared digest"),
@@ -333,15 +342,16 @@ def test_copy_status_refuses_another_clip_and_a_malformed_derived_identity():
         _status(entry, render_identity="")
 
 
-@pytest.mark.parametrize("authority, copy_digest, identity, message", [
-    ({"timeline_id": "timeline-1"}, COPY_DIGEST, "a" * 64, "no saved timeline revision"),
-    ({"parent_revision_id": "revision-B"}, COPY_DIGEST, "a" * 64, "no saved timeline revision"),
-    (AUTHORITY, "sha256:" + "z" * 64, "a" * 64, "no verified copy digest"),
-    (AUTHORITY, COPY_DIGEST, "a" * 63, "no verified copy digest"),
+@pytest.mark.parametrize("authority, copy_digest, identity, clip_id, message", [
+    ({"timeline_id": "timeline-1"}, COPY_DIGEST, "a" * 64, "clip-1", "no saved timeline revision"),
+    ({"parent_revision_id": "revision-B"}, COPY_DIGEST, "a" * 64, "clip-1", "no saved timeline revision"),
+    (AUTHORITY, COPY_DIGEST, "a" * 64, "", "no saved timeline revision and clip"),
+    (AUTHORITY, "sha256:" + "z" * 64, "a" * 64, "clip-1", "no verified copy digest"),
+    (AUTHORITY, COPY_DIGEST, "a" * 63, "clip-1", "no verified copy digest"),
 ])
-def test_producer_refuses_a_receipt_it_cannot_bind(authority, copy_digest, identity, message):
+def test_producer_refuses_a_receipt_it_cannot_bind(authority, copy_digest, identity, clip_id, message):
     with pytest.raises(RenderExportRefused, match=message):
-        declare_clip_copy(identity=identity, authority=authority, clip_id="clip-1",
+        declare_clip_copy(identity=identity, authority=authority, clip_id=clip_id,
                           copy_digest=copy_digest, task_id="task-1", attempt_id="attempt-1")
 
 

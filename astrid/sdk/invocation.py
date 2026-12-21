@@ -1523,6 +1523,9 @@ def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
     Runtime supplies the snapshot and the authenticated task-admission callback.
     No stage waits while its SQLite writer is held. Repeating the request uses
     the same durable check/copy tasks, including after a disconnect or restart.
+    A settled copy is returned as one declared managed copy (``managed_copy``,
+    carrying its copy binding) with the status that binding has for the
+    requested saved revision (``copy_status``: current or stale).
     """
     def invoke_stage(capability_id, *, inputs, idempotency_key, **_):
         task = submit(capability_id, inputs, idempotency_key)
