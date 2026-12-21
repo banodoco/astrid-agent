@@ -11,6 +11,7 @@ import hashlib
 import importlib
 import importlib.util
 import inspect
+import os
 import sys
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
@@ -105,7 +106,12 @@ _MACHINE_IMPORT_LOCK = RLock()
 # fingerprint below, so registries built in the same process share the parse
 # and re-parse only when the manifests change on disk.
 _PARSED_SNAPSHOTS: dict[Any, "_Snapshot"] = {}
+_PARSED_SNAPSHOTS_LOCK = RLock()
 _MAX_PARSED_SNAPSHOTS = 8
+# POSIX ``st_ctime_ns`` is bumped by every inode write and cannot be rewound by
+# ``os.utime``; off POSIX (NTFS ``st_ctime_ns`` is creation time) it is not
+# content-safe, so manifest bytes are hashed into the stamp instead.
+_POSIX_STAT_KEY = os.name == "posix"
 
 
 def _import_ref(ref: Ref, *, machine_source: tuple[str, bytes] | None = None) -> Any:
@@ -273,11 +279,15 @@ class ExtensionRegistry:
         for m, _pack in items:
             try:
                 st = m.path.stat()
-                # Kind, size, mtime and ctime: ctime cannot be restored by
-                # ``os.utime``, so a same-size edit with a rewritten timestamp
-                # still changes the key. Nothing here reads manifest contents;
-                # the parse below is the only reader, and only on a miss.
-                stamp: tuple[int, int, int] | None = (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                # Kind, size, mtime and ctime: POSIX ``ctime`` cannot be restored
+                # by ``os.utime``, so a same-size edit with a rewritten timestamp
+                # still changes the key. Off POSIX the stat key is not
+                # content-safe, so the manifest bytes are hashed instead.
+                stamp: tuple[int, int, int] | str | None = (
+                    (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                    if _POSIX_STAT_KEY
+                    else hashlib.sha256(m.path.read_bytes()).hexdigest()
+                )
             except OSError:
                 stamp = None
             files.append((str(m.path), stamp))
@@ -308,12 +318,16 @@ class ExtensionRegistry:
             # One parse per process per manifest set: a fresh registry that
             # discovers the same manifests adopts the published snapshot
             # instead of re-reading them. ``refresh=True`` always re-parses.
-            snapshot = None if refresh else _PARSED_SNAPSHOTS.get(key)
-            if snapshot is None:
-                snapshot = _parse(items)
-                if len(_PARSED_SNAPSHOTS) >= _MAX_PARSED_SNAPSHOTS:
-                    _PARSED_SNAPSHOTS.clear()
-                _PARSED_SNAPSHOTS[key] = snapshot
+            # The cache is process-global and may be touched by concurrent
+            # discovery, so the read, the bounded trim and the publish share one
+            # lock. ``RLock`` because ``_parse`` may re-enter discovery.
+            with _PARSED_SNAPSHOTS_LOCK:
+                snapshot = None if refresh else _PARSED_SNAPSHOTS.get(key)
+                if snapshot is None:
+                    snapshot = _parse(items)
+                    if len(_PARSED_SNAPSHOTS) >= _MAX_PARSED_SNAPSHOTS:
+                        _PARSED_SNAPSHOTS.clear()
+                    _PARSED_SNAPSHOTS[key] = snapshot
             self._snap = snapshot
             self._snap_key = key
             self._loaded.clear()

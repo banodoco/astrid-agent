@@ -110,27 +110,34 @@ def pack_discovery_scope():
         _discovery_cache.reset(token)
 
 
+# A POSIX ``st_ctime_ns`` is bumped by every inode write and cannot be rewound
+# by ``os.utime``, so a stat key alone is content-safe there; other filesystems
+# (e.g. NTFS, where ``st_ctime_ns`` is creation time) must hash contents instead.
+_POSIX_STAT_KEY = os.name == "posix"
+
+
 def _tree_fingerprint(root: Path) -> str:
-    """Fingerprint names, kinds and inode change metadata; never read contents.
+    """Fingerprint names, kinds and inode change metadata; content only off POSIX.
 
     Every entry under *root* contributes its relative path, its file kind and —
     for directories and regular files — ``st_mtime_ns`` / ``st_ctime_ns``;
-    regular files add ``st_size`` and symlinks add their target. Nothing is
-    opened, so an unchanged tree costs one ``lstat`` per entry instead of a
-    full content read, while the walk still covers added manifests, alternate
-    manifests, deleted resources and new symlinks that canonical admission
-    must reject.
+    regular files add ``st_size`` and symlinks add their target. On POSIX
+    nothing is opened, so an unchanged tree costs one ``lstat`` per entry
+    instead of a full content read, while the walk still covers added
+    manifests, alternate manifests, deleted resources and new symlinks that
+    canonical admission must reject.
 
     An edited pack file is still observed: any write updates both
-    ``st_mtime_ns`` and ``st_ctime_ns``, and ``ctime`` cannot be rewound —
-    ``os.utime`` restores ``mtime`` but never ``ctime`` — so even a same-size
+    ``st_mtime_ns`` and ``st_ctime_ns``, and POSIX ``ctime`` cannot be rewound
+    — ``os.utime`` restores ``mtime`` but never ``ctime`` — so even a same-size
     edit with a restored timestamp changes the key. Names are re-enumerated on
     every walk, so a subtree that appears or disappears changes it too.
 
-    The fast path assumes identical inode metadata (kind, size, mtime, ctime)
-    implies identical bytes: nothing may change a file without touching its
-    inode. Forging ``ctime`` requires root (or a non-POSIX filesystem with
-    coarse stamps) and is out of scope; ordinary edits never dodge the key.
+    The fast stat path assumes identical inode metadata (kind, size, mtime,
+    ctime) implies identical bytes: nothing may change a file without touching
+    its inode, and forging ``ctime`` requires root. That holds on POSIX; off
+    POSIX (NTFS ``st_ctime_ns`` is creation time) the stat key is not
+    content-safe, so regular files are hashed instead.
     """
     digest = hashlib.sha256()
 
@@ -154,7 +161,13 @@ def _tree_fingerprint(root: Path) -> str:
             for child in sorted(path.iterdir()):
                 visit(child)
         elif stat.S_ISREG(mode):
-            add(f"{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}".encode())
+            if _POSIX_STAT_KEY:
+                add(f"{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}".encode())
+            else:
+                # Off POSIX the stat key is not content-safe (NTFS ``st_ctime_ns``
+                # is creation time), so hash the bytes to keep edits observable.
+                with path.open("rb") as stream:
+                    add(hashlib.file_digest(stream, "sha256").digest())
         else:
             raise OSError(f"cannot fingerprint non-regular pack resource: {path}")
 
