@@ -145,17 +145,9 @@ def test_renderer_authoring_cli_has_no_unadmitted_smoke_render_route() -> None:
 
 
 def test_attached_render_module_and_nested_runner_are_deleted() -> None:
+    # D10: the editorial and video_editing pack actions moved to poms_packs, so
+    # this repository no longer ships the sources the retired loop sampled.
     assert not (ROOT / "astrid/core/rendering/attached.py").exists()
-    for path in (
-        ROOT / "astrid/packs/editorial/actions/human_notes/run.py",
-        ROOT / "astrid/packs/video_editing/actions/cut/run.py",
-        ROOT / "astrid/packs/video_editing/actions/cut/resume.py",
-        ROOT / "astrid/packs/video_editing/actions/hype/steps.py",
-        ROOT / "astrid/packs/video_editing/actions/iteration_video/run.py",
-    ):
-        source = path.read_text()
-        assert "invoke_attached_render" not in source
-        assert "run_executor" not in source
 
 
 def test_stale_timeline_visualize_task_adapter_is_deleted() -> None:

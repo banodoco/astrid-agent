@@ -140,13 +140,16 @@ def test_export_plan_closure_equals_runtime_publish_manifest(tmp_path):
         parent["content_digest"] = _digest(parent["payload"])
         shots[0]["content_digest"] = _digest(shots[0]["payload"])
         internals[0]["content_digest"] = _digest(internals[0]["payload"])
-        published = service.publish_parent_composition(project_id, "main", {
+        from tests.helpers.trusted_seed import seed_trusted_parent
+
+        # The retired composition-revisions save route is gone; store the parent chain through the
+        # timeline commit acceptance boundary (TEST SETUP, not Agent semantic acceptance).
+        published = seed_trusted_parent(service, {
             "project_id": project_id, "timeline_id": "main", "expected_head": None,
             "parent_revision_id": "parent-1", "parent_composition": parent["payload"],
             "shot_revisions": shots, "internal_timeline_revisions": internals,
         }, idempotency_key="publish")
-        published_data = published.get("data", published)
-        published_manifest = published_data["dependency_manifest"]
+        published_manifest = published["data"]["canonical_document"]["dependency_manifest"]
         saved_parent = service.get_project_parent_composition_revision(project_id, "main", "parent-1")
         saved_shot = service.get_project_shot_revision(project_id, "shot-shared", "shot-rev-1")
         saved_internal = service.get_project_timeline_revision(project_id, "main", "internal-1")
