@@ -1,11 +1,12 @@
 """PG-3 at this base: stage-copy identity on the element-window cache seam.
 
 What this file tests is the seam that exists at this Agent base, not the
-Plan 128/125 provider receipts PG-1 pins for PG-3.  The PG-1 interfaces
-(``lookup_clip_copy``, ``_clip_identity``, ``execute_clip_task``,
-``freeze_clip_render_request``; CR-3/3d/5, EA-2f/g/h) are not on this lineage
-until the Plan 128/125 join lands; ``ProviderReceiptInterfacesPendingJoin``
-fails loudly the day they arrive so the receipt tests get written then.
+Plan 128/125 provider receipts PG-1 pins for PG-3.  The Plan 128/125 join has
+landed on this lineage, so the three Agent-side PG-1 interfaces
+(``lookup_clip_copy``, ``_clip_identity``, ``execute_clip_task``;
+CR-3/3d/5, EA-2f/g/h) exist in their Agent modules and the fourth,
+``freeze_clip_render_request``, is a Runtime ``RealmStore`` method;
+``ProviderReceiptInterfacesLanded`` pins each to the module that owns it.
 
 Tested here: the FFmpeg element-window cache (``window_cache_key`` and the
 records/registry ``resolve_element_clips`` returns), the staged project-element
@@ -444,28 +445,42 @@ def test_failed_render_of_the_same_element_keeps_the_last_approved_copy(py_pack,
     assert _window_file(again) == last_file and _sha(last_file) == before[last_file]
 
 
-# -- PG-1 provider-receipt interfaces: not on this base until the join ----------
-
-
-PG1_RECEIPT_MODULES = (
-    "astrid.sdk.invocation",
-    "astrid.packs.rendering.actions.render.task_adapter",
-    "astrid.packs.rendering.rendering.renderers.ffmpeg.elements",
+# -- PG-1 provider-receipt interfaces: landed; pinned to their owning module ---
+#
+# The Plan 128/125 join landed on this lineage (Agent ``release/18/plan-138``
+# forward-merged ``release/18/main`` at ac32c4711), so the three Agent-side
+# provider-receipt interfaces (CR-3/3d/5, EA-2f/g/h) exist in their Agent
+# modules.  The fourth, ``freeze_clip_render_request``, is a Runtime
+# ``RealmStore`` method -- never an Agent module attribute -- so the earlier
+# guard that asserted all four names were absent from the Agent modules could
+# never fire for it (R1.11).  Pin each interface to the module that owns it.
+PG1_AGENT_RECEIPT_INTERFACES = (
+    ("astrid.sdk.invocation", "lookup_clip_copy"),
+    ("astrid.packs.rendering.actions.render.task_adapter", "_clip_identity"),
+    ("astrid.packs.rendering.actions.render.task_adapter", "execute_clip_task"),
 )
-PG1_RECEIPT_INTERFACES = (
-    "lookup_clip_copy", "_clip_identity", "execute_clip_task", "freeze_clip_render_request",
-)
+PG1_RUNTIME_RECEIPT_MODULE = "runtime_protocol.store"
+PG1_RUNTIME_RECEIPT_CLASS = "RealmStore"
+PG1_RUNTIME_RECEIPT_INTERFACE = "freeze_clip_render_request"
 
 
-class ProviderReceiptInterfacesPendingJoin:
+class ProviderReceiptInterfacesLanded:
     __test__ = True
 
-    def test_pg1_receipt_interfaces_are_absent_until_the_join(self):
-        modules = [importlib.import_module(name) for name in PG1_RECEIPT_MODULES]
-        for interface in PG1_RECEIPT_INTERFACES:
-            for module in modules:
-                assert not hasattr(module, interface), (
-                    f"{module.__name__}.{interface} now exists. PG-3 provider-receipt cases "
-                    "(CR-3/3d/5, EA-2f/g/h) wait for the Plan 128/125 join; replace this "
-                    "guard with the receipt tests"
-                )
+    def test_pg1_agent_receipt_interfaces_live_in_their_agent_modules(self):
+        for module_name, interface in PG1_AGENT_RECEIPT_INTERFACES:
+            module = importlib.import_module(module_name)
+            assert hasattr(module, interface), (
+                f"{module_name}.{interface} is missing. The Plan 128/125 provider join "
+                "(CR-3/3d/5, EA-2f/g/h) landed on this lineage; restore the interface or "
+                "re-pin the receipt tests"
+            )
+
+    def test_pg1_runtime_receipt_interface_lives_on_the_runtime_store(self):
+        module = importlib.import_module(PG1_RUNTIME_RECEIPT_MODULE)
+        store = getattr(module, PG1_RUNTIME_RECEIPT_CLASS)
+        assert hasattr(store, PG1_RUNTIME_RECEIPT_INTERFACE), (
+            f"{PG1_RUNTIME_RECEIPT_MODULE}.{PG1_RUNTIME_RECEIPT_CLASS}."
+            f"{PG1_RUNTIME_RECEIPT_INTERFACE} is missing. The Runtime side of the Plan 128/125 "
+            "provider join (EA-2f/g/h) owns this provider receipt"
+        )
