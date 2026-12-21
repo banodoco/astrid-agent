@@ -509,6 +509,23 @@ def _parse(items: Sequence[tuple[ManifestFile, _Pack]]) -> _Snapshot:
     return _Snapshot(points, tuple(point_problems), tuple(entries))
 
 
+def point_owner_problem(*, contribution_id: str, point_id: str, owner: str, pack: str,
+                        declared_packs: Sequence[str], path: Path) -> Quarantined | None:
+    """Report a contribution whose point owner is neither itself, the SDK, nor a declared dependency.
+
+    One pack contributes to another's point only through a direct
+    ``dependencies.packs`` edge. Bundled-core exemptions stay with the caller,
+    which knows which roots it supplied.
+    """
+    if owner in (pack, SDK_OWNER) or owner in declared_packs:
+        return None
+    return Quarantined(
+        id=contribution_id, point=point_id, path=path,
+        error=f"{contribution_id} contributes to {point_id} without a direct dependency on {owner}",
+        fix=f"add {owner!r} to dependencies.packs in {pack}/pack.yaml",
+    )
+
+
 def parse_staged_candidate(
     packs: Mapping[str, tuple[Path, Mapping[str, Any]]],
     *,
@@ -557,10 +574,10 @@ def parse_staged_candidate(
         manifest = packs[contribution.pack][1]
         dependencies = manifest.get("dependencies", {})
         owners = dependencies.get("packs", ()) if isinstance(dependencies, Mapping) else ()
-        if not isinstance(owners, (list, tuple)) or point.owner not in owners:
-            problems.append(Quarantined(
-                id=entry.id, point=entry.point, path=entry.path,
-                error=f"{entry.id} contributes to {point.id} without a direct dependency on {point.owner}",
-                fix=f"add {point.owner!r} to dependencies.packs in {contribution.pack}/pack.yaml",
-            ))
+        problem = point_owner_problem(
+            contribution_id=entry.id, point_id=point.id, owner=point.owner, pack=contribution.pack,
+            declared_packs=owners if isinstance(owners, (list, tuple)) else (), path=entry.path,
+        )
+        if problem is not None:
+            problems.append(problem)
     return tuple(problems)

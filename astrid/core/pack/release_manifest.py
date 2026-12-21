@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from astrid.core.pack.defaults import _requested_pack_ids
-from astrid.core.pack.install import PackInstallError
+from astrid.core.pack.install import BundleLayout, PackInstallError
 from astrid.core.pack.manifest import load_manifest_mapping
 from astrid.core.pack.transaction import GroupResult, install_group
 
@@ -26,6 +26,26 @@ def release_pins(manifest: Mapping[str, Any]) -> dict[str, dict[str, str]]:
     """The compatibility snapshot of the manifest's validated default list."""
     _source, revision, packs, digests = _default_pins(manifest)
     return {pack_id: {"commit": revision, "digest": digests[pack_id]} for pack_id in packs}
+
+
+def bundle_release_pins(layout: BundleLayout, *, repo: str, commit: str) -> dict[str, dict[str, str]]:
+    """The flat release pins for one bundle's generated release tree.
+
+    A bundle is flattened before release, so every approved pack is pinned at
+    its own top-level path and the release pin schema is unchanged: one
+    repository and revision, with each pack's projected digest. The layout
+    stays the authority for which packs are approved.
+    """
+    if (not isinstance(repo, str) or not repo.strip()
+            or not isinstance(commit, str) or not _SHA.fullmatch(commit)):
+        raise PackInstallError("invalid_release_manifest", "Flat release pins need one repository and a full commit.")
+    missing = sorted(pack_id for pack_id in layout.pack_ids() if pack_id not in layout.digests)
+    if missing:
+        raise PackInstallError("invalid_release_manifest",
+                               f"Bundle layout has no projected digest for: {', '.join(missing)}.")
+    return {pack_id: {"repo": repo.strip(), "commit": commit, "digest_rule": "pack-tree-v1",
+                      "digest": layout.digests[pack_id]}
+            for pack_id in layout.pack_ids()}
 
 
 def installed_release_manifest(*, selected: bool = True) -> tuple[Path, dict[str, Any]] | None:
@@ -234,10 +254,12 @@ def install_release_manifest(*, manifest: str | Path | Mapping[str, Any], packs_
     ``install_group`` and removed in the same publication. They do not create
     user-removal tombstones. User-origin calls install only named packs and
     never bulk-remove other user packs.
+    ``companions`` carries one attempt-bound confirmation of the offered soft
+    companions (see ``install_group``).
     """
     if origin not in {"default", "user"}:
         raise PackInstallError("invalid_origin", "Release manifests support default or user provenance.")
-    if set(group_options) - {"selected", "selected_roots", "core_root", "import_contract", "builds", "toolchain", "consent", "boundary", "on_prepared"}:
+    if set(group_options) - {"selected", "selected_roots", "core_root", "import_contract", "builds", "toolchain", "consent", "boundary", "on_prepared", "companions"}:
         raise PackInstallError("invalid_request", "Release manifests accept only frozen group validation/build options.")
     data = load_release_manifest(manifest)
     source, revision, packs, digests = _default_pins(data)
@@ -256,5 +278,5 @@ def install_release_manifest(*, manifest: str | Path | Mapping[str, Any], packs_
     )
 
 
-__all__ = ["load_release_manifest", "install_release_manifest", "release_pins",
+__all__ = ["load_release_manifest", "install_release_manifest", "release_pins", "bundle_release_pins",
            "installed_release_manifest", "installed_release_pins"]

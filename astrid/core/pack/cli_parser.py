@@ -97,6 +97,10 @@ def build_parser() -> argparse.ArgumentParser:
     validate_parser.add_argument(
         "--json", action="store_true", help="Emit machine-readable validation diagnostics."
     )
+    validate_parser.add_argument(
+        "--point", dest="point",
+        help="Validate only the contributions to one extension point (e.g. colorpack.palette).",
+    )
     validate_parser.set_defaults(handler=_handle_validate)
 
     new_parser = subparsers.add_parser(
@@ -130,6 +134,14 @@ def build_parser() -> argparse.ArgumentParser:
         default="external_package",
         dest="external_module",
         help="Importable module used by the wrapper action.",
+    )
+    new_parser.add_argument(
+        "--point", dest="point",
+        help="Scaffold a starter contribution to this extension point (e.g. colorpack.palette).",
+    )
+    new_parser.add_argument(
+        "--key", dest="key",
+        help="Contribution key for --point (default: the point name).",
     )
     new_parser.set_defaults(handler=_handle_new)
 
@@ -176,6 +188,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="json",
         help="Output as JSON.",
+    )
+    inspect_parser.add_argument(
+        "--point", dest="point",
+        help="Read one extension point's author contract instead of the pack view.",
     )
     inspect_parser.add_argument(
         "--pack-root", action="append", dest="pack_roots",
