@@ -1041,6 +1041,31 @@ def test_a_tampered_output_is_refused_and_the_pod_released(machine_case):
     assert c.read()["state"] == "cleanup_complete" and c.deletes == ["pod-1"]
 
 
+def test_a_failed_output_get_leaves_nothing_at_the_destination(tmp_path):
+    """SP-35: a `get` that raises mid-file removes its landing file."""
+    import hashlib
+
+    manifest = {"schema_version": 1,
+                "files": {"artifacts/cpu.png": {"sha256": "0" * 64, "size": 4096}}}
+    body = json.dumps(manifest).encode()
+
+    class Ops:
+        def get(self, remote, local):
+            if remote.endswith(rm.MANIFEST_NAME):
+                Path(local).write_bytes(body)
+                return
+            Path(local).write_bytes(b"partial")  # a mid-file write, then the transport dies
+            raise TimeoutError("transport died mid-file while fetching the output")
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    destination = tmp_path / "dest"
+    with pytest.raises(TimeoutError):
+        rm.RunPodMachine._fetch_verified(Ops(), "/r/out", destination, scratch,
+                                         hashlib.sha256(body).hexdigest())
+    assert not (destination / "artifacts" / "cpu.png").exists()
+
+
 def test_an_unsafe_manifest_path_is_refused(machine_case, tmp_path):
     c = machine_case
     _claim_machine(c)

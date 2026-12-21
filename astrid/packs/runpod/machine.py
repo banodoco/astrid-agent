@@ -1292,10 +1292,13 @@ class RunPodMachine:
                 raise DigestMismatch(f"pod manifest names an unsafe path: {relative!r}")
             local = root / relative
             local.parent.mkdir(parents=True, exist_ok=True)
-            ops.get(f"{remote_dir}/{relative}", local)
-            if sha256_file(local) != entry.get("sha256") or local.stat().st_size != entry.get("size"):
+            try:
+                ops.get(f"{remote_dir}/{relative}", local)
+                if sha256_file(local) != entry.get("sha256") or local.stat().st_size != entry.get("size"):
+                    raise DigestMismatch(f"downloaded {relative} does not match the pod manifest")
+            except Exception:  # noqa: BLE001 - a failed or partial fetch must leave nothing at the destination
                 local.unlink(missing_ok=True)
-                raise DigestMismatch(f"downloaded {relative} does not match the pod manifest")
+                raise
             return local
 
         files: dict[str, str] = {}
