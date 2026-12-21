@@ -85,6 +85,20 @@ def test_engine_control_resolves_admitted_contributions_not_a_comfyui_literal(st
         _sdk_generation._generation_controls(engine="absent", consent=())
 
 
+def test_engine_override_is_refused_on_comfyui_only_paths(stub_engine):
+    """Plan 12 E1: launch, RunPod describe and a workflow with no explicit target
+    address ComfyUI directly, so another admitted engine is refused before any
+    work rather than silently dropped and run on ComfyUI."""
+    facade = GenerationFacade()
+    for call in (
+        lambda: facade.launch(engine="stub"),
+        lambda: facade.describe(placement="runpod", engine="stub"),
+        lambda: facade.workflow(engine="stub"),
+    ):
+        with pytest.raises(GenerationInputError, match=r"implements only 'comfyui'"):
+            call()
+
+
 def test_engine_mismatch_fails_before_provisioning(stub_engine, monkeypatch):
     provisioned = []
     monkeypatch.setattr(_sdk_generation, "_admit_generation_placement",
