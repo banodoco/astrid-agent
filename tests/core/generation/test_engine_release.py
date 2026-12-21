@@ -252,6 +252,46 @@ def test_release_handoff_selects_the_declared_engine_not_a_fixed_name(tmp_path):
         release._handoff_recipe(str(tmp_path), engine='wan2gp')
 
 
+def test_release_handoff_refuses_an_ambiguous_engine_and_selects_the_qualified_pack(tmp_path):
+    """A contribution's identity is its declaring pack plus the manifest stem, never the stem alone."""
+    site = tmp_path / 'site/astrid'
+    for pack, platform in (('alpha', 'linux-x86_64-cu130'), ('beta', 'windows-x86_64-cu128')):
+        recipe = {'schema': 'astrid.engine-recipe.v1', 'engine': 'video', 'platform': platform,
+                  'primary_environment': 'env',
+                  'environments': [{'name': 'env', 'relative_path': f'runtime/{pack}',
+                                    'python_version': '3.12.10', 'uv_version': '0.11.32'}]}
+        raw = json.dumps(recipe).encode()
+        rel = f'packs/{pack}/recipe.json'
+        (site / rel).parent.mkdir(parents=True, exist_ok=True)
+        (site / rel).write_bytes(raw)
+        manifest = site / 'packs' / pack / 'extensions/generation.engine'
+        manifest.mkdir(parents=True, exist_ok=True)
+        (manifest / 'video.yaml').write_text(
+            f'api: 1\nrecipes:\n  - platform: {platform}\n    path: {rel}\n'
+            f'    sha256: "{hashlib.sha256(raw).hexdigest()}"\n')
+    # Only alpha declares a Linux row, yet the bare name still belongs to two contributions.
+    with pytest.raises(release.ReleaseError, match='ambiguous handoff engine: alpha.video, beta.video'):
+        release._handoff_recipe(str(tmp_path), engine='video')
+    assert release._handoff_recipe(str(tmp_path), engine='alpha.video')['relative_path'] == 'runtime/alpha'
+    with pytest.raises(release.ReleaseError, match='no unique handoff recipe'):
+        release._handoff_recipe(str(tmp_path), engine='beta.video')
+    with pytest.raises(release.ReleaseError, match='unsupported handoff engine'):
+        release._handoff_recipe(str(tmp_path), engine='alpha..video')
+    # A declaration whose recipe names another engine is not that engine's recipe.
+    raw = json.dumps({'schema': 'astrid.engine-recipe.v1', 'engine': 'impostor',
+                      'platform': 'linux-x86_64-cu130', 'primary_environment': 'env',
+                      'environments': [{'name': 'env', 'relative_path': 'runtime/impostor',
+                                        'python_version': '3.12.10', 'uv_version': '0.11.32'}]}).encode()
+    (site / 'packs/gamma/recipe.json').parent.mkdir(parents=True)
+    (site / 'packs/gamma/recipe.json').write_bytes(raw)
+    (site / 'packs/gamma/extensions/generation.engine').mkdir(parents=True)
+    (site / 'packs/gamma/extensions/generation.engine/video.yaml').write_text(
+        'api: 1\nrecipes:\n  - platform: linux-x86_64-cu130\n    path: packs/gamma/recipe.json\n'
+        f'    sha256: "{hashlib.sha256(raw).hexdigest()}"\n')
+    with pytest.raises(release.ReleaseError, match='handoff recipe identity differs'):
+        release._handoff_recipe(str(tmp_path), engine='gamma.video')
+
+
 def test_fixture_cannot_launch_install_or_startup(archive_fixture):
     _, _, _, root = archive_fixture
     for args in (('cli', 'engines', 'install', 'comfyui', '--placement', 'local'),
@@ -401,6 +441,35 @@ def test_release_bootstrap_cli_forwards_each_explicit_engine(engine, monkeypatch
                       '--root', '/engine', '--engine', engine, '--', *cli_args])
     assert parsed['engine'] == engine
     assert parsed['exec'][1][-len(cli_args):] == cli_args
+
+
+@pytest.mark.parametrize('engine', ['vibecomfy.comfyui', 'wan2gp.wan2gp'])
+def test_release_bootstrap_cli_forwards_a_qualified_engine(engine, monkeypatch):
+    """A qualified ``<pack>.<engine>`` reaches the handoff and the canonical CLI unchanged."""
+    cli_args = ('engines', 'status', engine, '--root', '/engine')
+    argv = release.release_cli_argv(archive='/release.zip', sha256='a' * 64, retain='/retained',
+                                    root='/engine', cli_args=cli_args, engine=engine)
+    assert argv[argv.index('--engine') + 1] == engine
+    parsed = {}
+    monkeypatch.setattr(release, 'prepare_release_python',
+                        lambda **kw: parsed.update(kw) or {'python': '/py', 'run': '/run'})
+
+    def _record_exec(path, exec_argv):
+        parsed['exec'] = (path, tuple(exec_argv))
+        raise SystemExit(0)
+
+    monkeypatch.setattr(release.os, 'execv', _record_exec)
+    with pytest.raises(SystemExit):
+        release.main(['cli', '--archive', '/release.zip', '--sha256', 'a' * 64, '--retain', '/retained',
+                      '--root', '/engine', '--engine', engine, '--', *cli_args])
+    assert parsed['engine'] == engine
+    assert parsed['exec'][1][-len(cli_args):] == cli_args
+    # The public parser still refuses a malformed selector before any release work.
+    with pytest.raises(SystemExit) as stopped:
+        release.main(['prepare-python', '--archive', '/release.zip', '--sha256', 'a' * 64,
+                      '--retain', '/retained', '--root', '/engine', '--engine', 'Bad..Engine'])
+    assert stopped.value.code == 2
+
 
 
 def test_release_cli_argv_refuses_a_conflicting_explicit_engine():

@@ -1231,9 +1231,12 @@ RUNPOD_PLATFORM = "linux-x86_64-cu130"
 
 @lru_cache(maxsize=1)
 def runpod_engines() -> tuple[str, ...]:
-    """RunPod engines, from the generation.engine recipe rows for the RunPod platform."""
-    from astrid.core.generation.engine_recipe import _index_rows
-    return tuple(row["engine"] for row in _index_rows() if row["platform"] == RUNPOD_PLATFORM)
+    """RunPod engines: one name per generation.engine contribution with a RunPod recipe row.
+
+    Read from the recipe index, which refuses a name that more than one contribution declares.
+    """
+    from astrid.core.generation.engine_recipe import load_recipe_index
+    return tuple(entry.engine for entry in load_recipe_index().entries if entry.platform == RUNPOD_PLATFORM)
 
 
 @lru_cache(maxsize=1)

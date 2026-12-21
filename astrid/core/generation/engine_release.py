@@ -44,12 +44,13 @@ REQUIRED = (
 
 
 # Any declared engine selects its own hash-indexed recipe; expected identity
-# always comes from the verified tree, never from a fixed engine name.
+# always comes from the verified tree, never from a fixed engine name. An engine
+# is a bare name while one pack declares it, else ``<pack>.<engine>``.
 
 HANDOFF_ENGINE = 'comfyui'
 HANDOFF_PLATFORM = 'linux-x86_64-cu130'
 HANDOFF_SCHEMA = 'astrid.release-python.v1'
-_ENGINE = re.compile(r'^[a-z][a-z0-9-]*$')
+_ENGINE = re.compile(r'^(?:[a-z][a-z0-9_]*\.)?[a-z][a-z0-9-]*$')
 
 # Bootstrap children get ONLY these inherited public variables plus the
 # recipe overlay: no agent/owner/bridge tokens, provider keys, SSH material,
@@ -446,17 +447,27 @@ def _recipe_rows(text):
 
 
 def _handoff_recipe(release, *, engine=HANDOFF_ENGINE):
-    """Primary environment of the hash-indexed recipe inside a VERIFIED tree."""
+    """Primary environment of the hash-indexed recipe inside a VERIFIED tree.
+
+    ``engine`` is a bare name or ``<pack>.<engine>``. A contribution's identity
+    is its declaring pack and manifest stem together, so a bare name that more
+    than one pack declares is refused, whatever those declarations' platforms.
+    """
     if not isinstance(engine, str) or not _ENGINE.fullmatch(engine):
         raise ReleaseError('unsupported handoff engine')
+    owner, _, name = engine.rpartition('.')
     site = Path(release) / 'site/astrid'
     try:
+        declarations = [manifest for manifest in sorted(site.glob('packs/*/extensions/generation.engine/*.yaml'))
+                        if manifest.stem == name and not (owner and manifest.parents[2].name != owner)]
+        owners = sorted({manifest.parents[2].name for manifest in declarations})
+        if len(owners) != 1:
+            raise ReleaseError('release has no unique handoff recipe' if not owners else
+                               'ambiguous handoff engine: ' + ', '.join(f'{o}.{name}' for o in owners))
         entries = []
-        for manifest in sorted(site.glob('packs/*/extensions/generation.engine/*.yaml')):
-            if manifest.stem != engine:
-                continue
+        for manifest in declarations:
             _regular(manifest)
-            entries += [{'engine': engine, **row} for row in _recipe_rows(manifest.read_bytes().decode())
+            entries += [{'engine': name, **row} for row in _recipe_rows(manifest.read_bytes().decode())
                         if row.get('platform') == HANDOFF_PLATFORM]
         if len(entries) != 1 or set(entries[0]) != {'engine', 'platform', 'path', 'sha256'}:
             raise ReleaseError('release has no unique handoff recipe')
@@ -471,7 +482,7 @@ def _handoff_recipe(release, *, engine=HANDOFF_ENGINE):
             raise ReleaseError('handoff recipe differs from its declared digest')
         recipe = _json(raw)
         if (not isinstance(recipe, dict) or recipe.get('schema') != 'astrid.engine-recipe.v1'
-                or recipe.get('engine') != engine or recipe.get('platform') != HANDOFF_PLATFORM):
+                or recipe.get('engine') != name or recipe.get('platform') != HANDOFF_PLATFORM):
             raise ReleaseError('handoff recipe identity differs')
         primary = [e for e in recipe['environments']
                    if isinstance(e, dict) and e.get('name') == recipe.get('primary_environment')]
@@ -612,7 +623,7 @@ def release_cli_argv(*, archive, sha256, retain, root, cli_args, seconds=1800,
 
 def _engine_token(value):
     if not isinstance(value, str) or not _ENGINE.fullmatch(value):
-        raise argparse.ArgumentTypeError('engine must be a lowercase token')
+        raise argparse.ArgumentTypeError('engine must be a lowercase name or <pack>.<engine>')
     return value
 
 
