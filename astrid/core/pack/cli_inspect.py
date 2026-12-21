@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from astrid.core.contracts.errors import AstridError
 from astrid.core.env_vars import ASTRID_PACKS_PATH
@@ -32,10 +34,16 @@ def cmd_inspect(argv: list[str]) -> int:
         help="Read one extension point's author contract instead of the pack view.",
     )
     parser.add_argument(
+        "--relationships", action="store_true",
+        help="Show the pack's declared relationships (extensions, works with, used by) from both ends.",
+    )
+    parser.add_argument(
         "--pack-root", action="append", dest="pack_roots",
         help="Additional pack collection root (also honors ASTRID_PACKS_PATH).",
     )
     args = parser.parse_args(argv)
+    if args.relationships:
+        return _inspect_relationships(pack_id=args.pack_id, json_output=bool(args.json))
     return _inspect_discovered_pack(
         pack_id=args.pack_id,
         agent=bool(args.agent),
@@ -108,6 +116,8 @@ def _inspect_discovered_pack(
 
 
 def _handle_inspect(args: argparse.Namespace) -> int:
+    if getattr(args, "relationships", False):
+        return _inspect_relationships(pack_id=args.pack_id, json_output=bool(args.json))
     return _inspect_discovered_pack(
         pack_id=args.pack_id,
         agent=bool(args.agent),
@@ -115,6 +125,93 @@ def _handle_inspect(args: argparse.Namespace) -> int:
         pack_roots=tuple(args.pack_roots or ()),
         point=getattr(args, "point", None),
     )
+
+
+def _personal_collection_root() -> Path | None:
+    """The canonical writable collection the management commands mutate, if absolute."""
+    from astrid.core.pack.personal import resolve_personal_packs_root
+
+    return resolve_personal_packs_root(Path.home() / "Astrid" / "packs")
+
+
+def _names_pack(problem: Mapping[str, Any], pack_id: str) -> bool:
+    """A problem names a pack through its contribution id or its point owner."""
+    identifier = str(problem.get("id", ""))
+    return (identifier == pack_id or identifier.startswith(pack_id + ".")
+            or problem.get("point") == pack_id)
+
+
+def _print_relationship_row(row: Mapping[str, Any]) -> None:
+    """Render one pack's declared relationships, in both directions."""
+    print(f"pack: {row['pack_id']}")
+    print(f"installed: {row['installed']}")
+    print(f"origin: {row.get('origin') or ''}")
+    print(f"commit: {row.get('commit') or ''}")
+    print(f"digest: {row.get('digest') or ''}")
+    entries = row.get("public_entries") or ()
+    print("public entries: " + (", ".join(f"{entry['id']} ({'active' if entry['active'] else 'inactive'})"
+                                          for entry in entries) or "none"))
+    for label, key in (("requires", "requires"), ("required by", "required_by"),
+                       ("recommends", "recommends"), ("recommended by", "recommended_by")):
+        values = row.get(key) or ()
+        print(f"{label}: " + (", ".join(values) or "none"))
+    print("extensions:")
+    for edge in row.get("extends") or ():
+        print(f"  {edge['key']} -> {edge['point']} ({edge['state']})")
+    if not row.get("extends"):
+        print("  none")
+    print("extended by:")
+    for edge in row.get("extended_by") or ():
+        print(f"  {edge['pack_id']}: {edge['key']} ({edge['state']})")
+    if not row.get("extended_by"):
+        print("  none")
+    print("works with (declared calls):")
+    for call in row.get("calls") or ():
+        print(f"  {call['host']} {call['entry']} {call['operation']} v{call['version']}")
+    if not row.get("calls"):
+        print("  none")
+    print("used by (receipts):")
+    for receipt in row.get("used_by") or ():
+        print(f"  {receipt['pack_id']} -> {receipt['host']} {receipt['entry']} "
+              f"{receipt['operation']} v{receipt['version']}")
+    if not row.get("used_by"):
+        print("  none")
+
+
+def _inspect_relationships(*, pack_id: str, json_output: bool) -> int:
+    """Show one pack's declared relationships; loads the registry, never pack code."""
+    from astrid.core.extensions.registry import ExtensionRegistry
+    from astrid.core.pack.relationships import build_relationship_view
+    from astrid.core.pack.transaction import read_group
+
+    root = _personal_collection_root()
+    group = read_group(root) if root is not None else None
+    view = build_relationship_view(registry=ExtensionRegistry().load(), group=group)
+    row = next((item for item in view["packs"] if item["pack_id"] == pack_id), None)
+    problems = [item for item in view["problems"] if _names_pack(item, pack_id)]
+    if row is None and not problems:
+        raise AstridError(
+            f"packs inspect: unknown pack {pack_id!r}",
+            recovery_command="List available packs: python3 -m astrid packs list",
+        )
+    if json_output:
+        print(json.dumps({"version": view["version"], "revision": view["revision"],
+                          "transaction_id": view["transaction_id"], "pack": row,
+                          "problems": problems}, indent=2, sort_keys=True))
+        return 0
+    if row is None:
+        print(f"pack: {pack_id} (no admitted declaration)")
+    else:
+        _print_relationship_row(row)
+    print("problems:")
+    for problem in problems:
+        print(f"  {problem['kind']}: {problem['id']} ({problem['path']})")
+        print(f"    {problem['error']}")
+        if problem.get("fix"):
+            print(f"    fix: {problem['fix']}")
+    if not problems:
+        print("  none")
+    return 0
 
 
 def _inspect_point(pack: PackDefinition, point_id: str, *, json_output: bool) -> int:
@@ -161,6 +258,8 @@ __all__ = [
     "_handle_inspect",
     "_inspect_discovered_pack",
     "_inspect_point",
+    "_inspect_relationships",
+    "_personal_collection_root",
     "_INSPECT_COMPONENT_MANIFEST_NAMES",
     "_find_component_manifest",
 ]

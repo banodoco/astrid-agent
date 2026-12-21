@@ -2,11 +2,14 @@
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from astrid.core.pack import cli_manage
+from astrid.core.pack.identity import pack_digest
 from astrid.core.pack.install import PackInstallError
+from astrid.core.pack.transaction import install_group, read_group
 
 
 def managed(tmp_path, monkeypatch):
@@ -222,3 +225,186 @@ def test_managed_release_snapshot_preserves_exact_companion_pins(tmp_path, monke
     assert dict(pins) == expected
     if with_pack:
         assert cli_manage._exact_pin(pins["toolkit"])
+
+
+# ── PK-2: CLI inspection and individual companion selection ─────────────────
+
+
+@pytest.fixture
+def selection_world(tmp_path, monkeypatch):
+    """A host with two recommended companions and one required dependency."""
+    from tests.core.pack.test_defaults import Repository
+
+    repo = Repository(tmp_path / "source")
+    repo.write_pack("host", "host v1\n")
+    repo.write_pack("core_dep", "core\n")
+    repo.write_pack("nkd", "nkd\n")
+    repo.write_pack("ramp", "ramp\n")
+    host = repo.work / "host" / "pack.yaml"
+    host.write_text(host.read_text() + "default_addons: [nkd, ramp]\ndependencies: {packs: [core_dep]}\n",
+                    encoding="utf-8")
+    repo.publish()
+    pins = {pack_id: {"repo": str(repo.bare), "commit": repo.commit,
+                      "digest_rule": "pack-tree-v1", "digest": pack_digest(repo.work / pack_id)}
+            for pack_id in ("nkd", "ramp", "core_dep")}
+    snapshot = tmp_path / "approved.json"
+    snapshot.write_text(json.dumps(pins), encoding="utf-8")
+    monkeypatch.setenv("ASTRID_RELEASE_PACK_PINS", str(snapshot))
+    monkeypatch.setenv("ASTRID_PACKS_PATH", "")
+    root = tmp_path / "Astrid" / "packs"
+    # The host's required dependency is an ordinary independent install, not a companion.
+    install_group(source=repo.bare, revision=repo.commit, packs={"core_dep": "core_dep"},
+                  packs_root=root, python_packages={}, origin="user")
+    return SimpleNamespace(repo=repo, root=root, pins=pins)
+
+
+def _add_args(world, *extra):
+    return ["add", str(world.repo.bare), "--pack-id", "host", "--subpath", "host",
+            "--revision", world.repo.commit, "--packs-root", str(world.root), *extra]
+
+
+def test_add_selects_one_companion_and_declines_the_rest(selection_world, capsys):
+    from astrid.core.pack.cli import main as packs_cli_main
+
+    assert packs_cli_main(_add_args(selection_world, "--companion", "nkd", "--yes")) == 0
+    snapshot = read_group(selection_world.root)
+    assert set(snapshot.paths) == {"core_dep", "host", "nkd"}
+    assert snapshot.removals == ("ramp",)
+    output = capsys.readouterr().out
+    assert "Selected companions: nkd" in output
+    assert "Declined companions: ramp" in output
+    assert "Optional companion ramp for host not selected: declined." in output
+
+
+def test_add_declines_an_explicit_companion_and_keeps_the_others(selection_world, capsys):
+    from astrid.core.pack.cli import main as packs_cli_main
+
+    assert packs_cli_main(_add_args(selection_world, "--decline", "ramp", "--yes")) == 0
+    snapshot = read_group(selection_world.root)
+    assert set(snapshot.paths) == {"core_dep", "host", "nkd"}
+    assert snapshot.removals == ("ramp",)
+    assert "Selected companions: nkd" in capsys.readouterr().out
+
+
+def test_add_host_only_takes_no_recommended_companion(selection_world, capsys):
+    from astrid.core.pack.cli import main as packs_cli_main
+
+    assert packs_cli_main(_add_args(selection_world, "--host-only", "--yes")) == 0
+    snapshot = read_group(selection_world.root)
+    assert set(snapshot.paths) == {"core_dep", "host"}
+    assert snapshot.removals == ("nkd", "ramp")
+    output = capsys.readouterr().out
+    assert "Selected companions: none" in output
+    assert "Declined companions: nkd, ramp" in output
+
+
+def test_add_refuses_a_selection_taken_from_a_stale_preview(selection_world, monkeypatch, capsys):
+    from astrid.core.pack.cli import main as packs_cli_main
+
+    real = cli_manage.preview_companions
+
+    def stale(**options):
+        offer = real(**options)
+        # The collection moved after the preview was taken.
+        offer["default_addons"]["group_revision"] += 1
+        return offer
+
+    monkeypatch.setattr(cli_manage, "preview_companions", stale)
+    before = read_group(selection_world.root)
+    assert packs_cli_main(_add_args(selection_world, "--companion", "nkd", "--yes")) == 1
+    assert "preview was taken at another source or collection revision" in capsys.readouterr().err.lower()
+    after = read_group(selection_world.root)
+    assert (after.revision, after.transaction_id) == (before.revision, before.transaction_id)
+    assert set(after.paths) == {"core_dep"}
+
+
+def test_add_rejects_unknown_conflicting_and_folder_companion_choices(selection_world, tmp_path, capsys):
+    from astrid.core.pack.cli import main as packs_cli_main
+
+    assert packs_cli_main(_add_args(selection_world, "--companion", "nope", "--yes")) == 1
+    assert "not offered companions" in capsys.readouterr().err
+    assert packs_cli_main(_add_args(selection_world, "--companion", "nkd", "--decline", "nkd", "--yes")) == 1
+    assert "both selected and declined" in capsys.readouterr().err
+    assert packs_cli_main(_add_args(selection_world, "--host-only", "--companion", "nkd", "--yes")) == 1
+    assert "--host-only" in capsys.readouterr().err
+
+    folder = tmp_path / "host"
+    folder.mkdir()
+    (folder / "pack.yaml").write_text(
+        "schema_version: 3\nid: host\nname: host\nversion: 1.0.0\npack_api: '2.0'\n"
+        "documentation: {kind: none, reason: Fixture.}\n", encoding="utf-8")
+    assert packs_cli_main(["add", str(folder), "--pack-id", "host", "--subpath", ".",
+                           "--packs-root", str(selection_world.root), "--companion", "nkd", "--yes"]) == 1
+    assert "Git --revision" in capsys.readouterr().err
+
+
+def test_update_preserves_an_explicit_companion_opt_out(selection_world, monkeypatch):
+    from astrid.core.pack.cli import main as packs_cli_main
+
+    assert packs_cli_main(_add_args(selection_world, "--decline", "ramp", "--yes")) == 0
+    assert read_group(selection_world.root).removals == ("ramp",)
+
+    host = selection_world.repo.work / "host" / "pack.yaml"
+    host.write_text(host.read_text().replace("version: 1.0.0", "version: 2.0.0"), encoding="utf-8")
+    (selection_world.repo.work / "host" / "payload.txt").write_text("host v2\n", encoding="utf-8")
+    selection_world.repo.publish()
+    monkeypatch.setattr("builtins.input", lambda _prompt: "yes")
+
+    assert packs_cli_main(["update", "--source", str(selection_world.repo.bare),
+                           "--revision", selection_world.repo.commit, "--pack", "host=host",
+                           "--packs-root", str(selection_world.root)]) == 0
+    snapshot = read_group(selection_world.root)
+    assert set(snapshot.paths) == {"core_dep", "host", "nkd"}
+    assert snapshot.removals == ("ramp",)
+
+
+def test_remove_refuses_a_pack_another_installed_pack_requires(selection_world, capsys):
+    from astrid.core.pack.cli import main as packs_cli_main
+
+    assert packs_cli_main(_add_args(selection_world, "--host-only", "--yes")) == 0
+    before = read_group(selection_world.root)
+    assert packs_cli_main(["remove", "core_dep", "--packs-root", str(selection_world.root), "--yes"]) == 1
+    err = capsys.readouterr().err
+    assert "core_dep" in err and "host" in err and "unavailable" in err
+    after = read_group(selection_world.root)
+    assert (after.revision, after.transaction_id) == (before.revision, before.transaction_id)
+    assert set(after.paths) == {"core_dep", "host"}
+
+
+def test_inspect_relationships_renders_declared_and_actual_use(tmp_path, monkeypatch, capsys):
+    from astrid.core.pack import cli_inspect, relationships
+
+    view = {
+        "version": 1, "revision": 4, "transaction_id": "a" * 32,
+        "packs": [{
+            "pack_id": "host", "installed": True, "origin": "default", "source": "s",
+            "commit": "c" * 40, "digest": "d" * 64,
+            "public_entries": [{"id": "host.run", "active": True}],
+            "requires": ["core_dep"], "required_by": [],
+            "recommends": ["nkd"], "recommended_by": ["caller"],
+            "extends": [], "extended_by": [],
+            "calls": [{"host": "host", "entry": "h3", "operation": "reference.strength",
+                       "version": 1, "summary": "Reference strength"}],
+            "used_by": [{"pack_id": "retake", "host": "host", "entry": "h3",
+                         "operation": "reference.strength", "version": 1, "receipt": {"job": "j1"}}],
+        }],
+        "problems": [{"kind": "disabled", "id": "host.palette", "point": "host.palette",
+                      "path": "/p/host.palette.yaml", "error": "host.palette is disabled",
+                      "fix": "remove it from [extensions] disable"}],
+    }
+    monkeypatch.setattr(relationships, "build_relationship_view", lambda **kwargs: view)
+    monkeypatch.setattr(cli_inspect, "_personal_collection_root", lambda: None)
+    monkeypatch.setattr("astrid.core.extensions.registry.ExtensionRegistry.load", lambda self: object())
+
+    assert cli_inspect._inspect_relationships(pack_id="host", json_output=False) == 0
+    output = capsys.readouterr().out
+    assert "requires: core_dep" in output
+    assert "recommends: nkd" in output
+    assert "works with (declared calls):" in output and "host h3 reference.strength v1" in output
+    assert "used by (receipts):" in output and "retake -> host h3 reference.strength v1" in output
+    assert "disabled: host.palette" in output
+
+    assert cli_inspect._inspect_relationships(pack_id="host", json_output=True) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["pack"]["pack_id"] == "host" and payload["revision"] == 4
+    assert payload["problems"][0]["kind"] == "disabled"

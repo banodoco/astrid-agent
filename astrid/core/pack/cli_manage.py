@@ -19,6 +19,7 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any, Mapping
+from uuid import uuid4
 
 import yaml
 
@@ -27,7 +28,12 @@ from astrid.core.pack.defaults import _exact_pin
 from astrid.core.pack.identity import pack_digest, read_pin
 from astrid.core.pack.install import PackInstallError, _fetch_tree, _git_source
 from astrid.core.pack.personal import resolve_personal_packs_root
-from astrid.core.pack.transaction import GroupCommitError, install_group, rollback_group
+from astrid.core.pack.transaction import (
+    GroupCommitError,
+    install_group,
+    preview_companions,
+    rollback_group,
+)
 from astrid.installer._pack_cleanup import remove_pack_tree
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -316,11 +322,76 @@ def _build_inputs(source: str, revision: str | None, packs: Mapping[str, str],
 PACK_AVAILABLE_AFTER_HOST_START = "The pack is installed. Host refresh is pending."
 
 
+def _companion_decisions(args: argparse.Namespace, offered: Mapping[str, Mapping[str, str]]
+                         ) -> tuple[dict[str, str], dict[str, str]]:
+    """Resolve the user's individual companion choices against the previewed offer.
+
+    ``--host-only`` takes the host and its required dependencies alone;
+    ``--companion`` names the recommended add-ons to confirm, so every other
+    offered one is declined; ``--decline`` names the ones to leave out, so every
+    other offered one is confirmed. Every offered companion is decided, binding
+    the confirmation to the exact staged identities the preview reported.
+    """
+    confirm = tuple(dict.fromkeys(getattr(args, "companion", None) or ()))
+    decline = tuple(dict.fromkeys(getattr(args, "decline", None) or ()))
+    host_only = bool(getattr(args, "host_only", False))
+    unknown = sorted({*confirm, *decline} - set(offered))
+    if unknown:
+        raise PackInstallError("invalid_request",
+                               "These packs are not offered companions of this install: " + ", ".join(unknown) + ".")
+    if set(confirm) & set(decline):
+        raise PackInstallError("invalid_request", "A companion cannot be both selected and declined: "
+                               + ", ".join(sorted(set(confirm) & set(decline))) + ".")
+    if host_only and (confirm or decline):
+        raise PackInstallError("invalid_request", "--host-only cannot be combined with --companion or --decline.")
+    if host_only:
+        confirmed: set[str] = set()
+    elif confirm:
+        confirmed = set(confirm)
+    else:
+        confirmed = set(offered) - set(decline)
+    return ({pack_id: offered[pack_id]["digest"] for pack_id in sorted(confirmed)},
+            {pack_id: offered[pack_id]["digest"] for pack_id in sorted(set(offered) - confirmed)})
+
+
+def _select_companions(args: argparse.Namespace, *, source: str, revision: str | None, pack_id: str,
+                       subpath: str, root: Path, packages: Mapping[str, str], pins: Mapping[str, Any],
+                       approved_pins: Mapping[str, Mapping[str, Any]], selected_roots: tuple[Path, ...],
+                       core_root: Path, origin: str) -> dict[str, Any]:
+    """Preview the offered companions, then bind the user's decision to their staged identities.
+
+    The preview stages and validates the real candidate without holding custody
+    across the review; the returned choice carries the source revision, the
+    collection revision and every offered companion's digest, so the confirming
+    transaction refuses a selection taken from a different offer.
+    """
+    if revision is None:
+        raise PackInstallError(
+            "invalid_request",
+            "Individual companion selection needs a Git --revision; a local folder install takes its approved"
+            " companions as one group.")
+    offer = preview_companions(source=source, revision=revision, packs={pack_id: subpath}, packs_root=root,
+                               selected_roots=selected_roots, core_root=core_root, python_packages=packages,
+                               release_pins=pins, approved_pins=approved_pins, origin=origin)
+    plan = offer.get("default_addons") or {}
+    confirmed, declined = _companion_decisions(args, plan.get("offered") or {})
+    return {"attempt_id": uuid4().hex, "revision": offer["revision"],
+            "group_revision": plan.get("group_revision"), "confirmed": confirmed, "declined": declined}
+
+
+def _show_companion_choice(choice: Mapping[str, Any]) -> None:
+    """Report the exact staged identities this confirmation binds to."""
+    print("Selected companions: " + (", ".join(sorted(choice["confirmed"])) or "none"))
+    print("Declined companions: " + (", ".join(sorted(choice["declined"])) or "none"))
+
+
 def _handle_add(args: argparse.Namespace) -> int:
     pack_id = args.pack_id
     subpath = args.subpath
     source = args.source
     root = _selected_root(args.packs_root)
+    selecting = bool(getattr(args, "host_only", False)
+                     or getattr(args, "companion", None) or getattr(args, "decline", None))
 
     builds, toolchain = _build_inputs(source, args.revision, {pack_id: subpath}, args.toolchain)
 
@@ -365,14 +436,22 @@ def _handle_add(args: argparse.Namespace) -> int:
     root_was_present = root.exists()
     try:
         packages, pins = _validation_snapshot()
+        approved_pins = {i: pin for i, pin in pins.items() if _exact_pin(pin)}
+        origin = "folder" if args.revision is None else "user"
+        selected_roots = _composition_roots(root, include_default=args.packs_root is None)
+        core_root = _core_root()
+        companions = None
+        if selecting:
+            companions = _select_companions(args, source=source, revision=args.revision, pack_id=pack_id,
+                                            subpath=subpath, root=root, packages=packages, pins=pins,
+                                            approved_pins=approved_pins, selected_roots=selected_roots,
+                                            core_root=core_root, origin=origin)
+            _show_companion_choice(companions)
         result = install_group(source=source, revision=args.revision, packs={pack_id: subpath},
-                              packs_root=root,
-                              selected_roots=_composition_roots(root, include_default=args.packs_root is None),
-                              core_root=_core_root(), python_packages=packages, release_pins=pins,
-                              approved_pins={i: pin for i, pin in pins.items() if _exact_pin(pin)},
-                              origin="folder" if args.revision is None else "user",
-                              builds=builds, toolchain=toolchain, consent=consent,
-                              plan_companion_builds=plan_companion_builds)
+                              packs_root=root, selected_roots=selected_roots, core_root=core_root,
+                              python_packages=packages, release_pins=pins, approved_pins=approved_pins,
+                              origin=origin, builds=builds, toolchain=toolchain, consent=consent,
+                              plan_companion_builds=plan_companion_builds, companions=companions)
     except PackInstallError as exc:
         if exc.code in {"user_cancelled", "source_changed"} and not root_was_present:
             try:
@@ -386,11 +465,46 @@ def _handle_add(args: argparse.Namespace) -> int:
     return 0
 
 
+def _required_dependents(root: Path, ids: tuple[str, ...]) -> dict[str, list[str]]:
+    """Installed packs that declare a required dependency on any pack being removed.
+
+    Removal must explain the dependants it would break. The transaction refuses
+    the same break independently; this reports it, by name, before consent.
+    """
+    from astrid.core.pack.loader import load_pack_manifest, pack_manifest_path
+    from astrid.core.pack.transaction import read_group
+
+    targets = set(ids)
+    dependents: dict[str, set[str]] = {}
+    for pack_id, path in read_group(root).paths.items():
+        if pack_id in targets:
+            continue
+        manifest_path = pack_manifest_path(path)
+        if manifest_path is None:
+            continue
+        try:
+            data = load_pack_manifest(manifest_path).to_dict()
+        except Exception:  # noqa: BLE001 - an unreadable pack is the transaction's refusal to make
+            continue
+        declared = data.get("dependencies", {})
+        declared = declared.get("packs", ()) if isinstance(declared, Mapping) else ()
+        for dependency in declared:
+            if dependency in targets:
+                dependents.setdefault(dependency, set()).add(pack_id)
+    return {dependency: sorted(users) for dependency, users in dependents.items()}
+
+
 def _handle_remove(args: argparse.Namespace) -> int:
     root = _selected_root(args.packs_root)
     ids = tuple(dict.fromkeys(args.pack_ids))
     if not ids:
         raise PackInstallError("invalid_request", "Supply at least one pack id to remove.")
+    blocked = _required_dependents(root, ids)
+    if blocked:
+        detail = "; ".join(f"{dependency} is required by {', '.join(users)};"
+                           " removing it would leave an unavailable dependency"
+                           for dependency, users in sorted(blocked.items()))
+        raise PackInstallError("required_dependency", f"Refusing to remove packs: {detail}.")
     print("Remove packs through the dependency-group transaction: " + ", ".join(ids))
     if not _confirm("Continue? [y/N] ", yes=args.yes):
         print("Pack removal cancelled.")
@@ -434,6 +548,14 @@ def build_add_parser(subparsers: Any) -> None:
     parser.add_argument("--subpath", default=".", help="Pack path inside the source (default: .).")
     parser.add_argument("--revision", help="Git ref or commit to resolve and show before consent.")
     parser.add_argument("--packs-root", help="User pack collection root (defaults to ~/Astrid/packs).")
+    parser.add_argument("--companion", action="append", metavar="PACK_ID",
+                        help="Confirm one offered companion (repeatable); every other offered companion is declined."
+                             " Needs a Git --revision.")
+    parser.add_argument("--decline", action="append", metavar="PACK_ID",
+                        help="Decline one offered companion (repeatable); every other offered companion is confirmed."
+                             " Needs a Git --revision.")
+    parser.add_argument("--host-only", action="store_true", dest="host_only",
+                        help="Install the host and its required dependencies without any offered companion.")
     parser.add_argument("--yes", action="store_true", help="Accept the displayed source and permission declarations.")
     add_toolchain_argument(parser)
     parser.set_defaults(handler=_handle_add_error)

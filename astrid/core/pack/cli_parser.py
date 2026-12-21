@@ -194,6 +194,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Read one extension point's author contract instead of the pack view.",
     )
     inspect_parser.add_argument(
+        "--relationships",
+        action="store_true",
+        help="Show the pack's declared relationships (extensions, works with, used by) from both ends.",
+    )
+    inspect_parser.add_argument(
         "--pack-root", action="append", dest="pack_roots",
         help="Additional pack collection root (also honors ASTRID_PACKS_PATH).",
     )
