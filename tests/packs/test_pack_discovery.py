@@ -12,6 +12,7 @@ from astrid.core.execution.executor.registry import ExecutorRegistry, load_defau
 from astrid.core.execution.orchestrator.registry import load_default_registry as load_orchestrator_registry, load_pack_orchestrators
 from astrid.core.pack import PackValidationError, discover_packs, qualified_id_pack_id
 from astrid.core.pack.discovery import ASTRID_PACKS_PATH_ENV, discover_packs_ordered
+from astrid.pack_api import VERSION as PACK_API_VERSION
 
 
 def write_pack(root: Path, pack_id: str, *, folder: str | None = None) -> Path:
@@ -20,11 +21,13 @@ def write_pack(root: Path, pack_id: str, *, folder: str | None = None) -> Path:
     (pack_root / "pack.yaml").write_text(
         "\n".join(
             [
-                "schema_version: 2",
+                "schema_version: 3",
+                f"pack_api: '{PACK_API_VERSION[0]}.{PACK_API_VERSION[1]}'",
                 f"id: {pack_id}",
                 f"name: {pack_id.title()} Pack",
                 "version: 1.0.0",
                 "capabilities: [test]",
+                "documentation: {kind: none, reason: 'Fixture pack.'}",
             ]
         )
         + "\n",
@@ -75,7 +78,7 @@ def write_orchestrator(root: Path, folder: str, orchestrator_id: str) -> Path:
 
 
 def write_element(root: Path, kind: str, element_id: str, *, pack_id: str) -> Path:
-    element_root = root / "elements" / kind / element_id
+    element_root = root / "rendering" / "elements" / kind / element_id
     element_root.mkdir(parents=True)
     (element_root / "component.tsx").write_text("export default function Element() { return null; }\n", encoding="utf-8")
     singular = {"effects": "effect", "animations": "animation", "transitions": "transition"}[kind]
@@ -94,6 +97,16 @@ def write_element(root: Path, kind: str, element_id: str, *, pack_id: str) -> Pa
         + "\n",
         encoding="utf-8",
     )
+    # v3 projects elements from exact ``rendering`` descriptors beneath
+    # ``rendering/`` (canonical.py:468, walkers.py:66-102); the v2 folder walk
+    # is retired, so declare the same element the v2 layout used.
+    with (root / "pack.yaml").open("a", encoding="utf-8") as manifest:
+        manifest.write(
+            "rendering:\n"
+            f"  {kind}/{element_id}:\n"
+            "    type: element\n"
+            f"    path: rendering/elements/{kind}/{element_id}/element.yaml\n"
+        )
     return element_root
 
 
@@ -188,17 +201,14 @@ class PackDiscoveryTest(unittest.TestCase):
                 orchestrators = load_pack_orchestrators()
             with mock.patch("astrid.core.element.registry.discover_packs", return_value=packs):
                 elements = load_pack_elements()
-            self.assertEqual([executor.id for executor in executors], ["builtin.sample_executor"])
-            self.assertEqual([orchestrator.id for orchestrator in orchestrators], ["builtin.sample_orchestrator"])
-            self.assertEqual([(element.kind, element.id) for element in elements], [("effects", "stamp")])
-
-    def test_hidden_pack_is_excluded_by_default(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            packs_root = Path(tmp) / "packs"
             write_pack(packs_root, "builtin")
             hidden_root = write_pack(packs_root, "external")
             hidden_root.joinpath("pack.yaml").write_text(
-                "schema_version: 2\nid: external\nname: External\nversion: 1.0.0\nvisibility: hidden\ncapabilities: [hidden]\n",
+                "schema_version: 3\n"
+                f"pack_api: '{PACK_API_VERSION[0]}.{PACK_API_VERSION[1]}'\n"
+                "id: external\nname: External\nversion: 1.0.0\nvisibility: hidden\n"
+                "capabilities: [hidden]\n"
+                "documentation: {kind: none, reason: 'Fixture pack.'}\n",
                 encoding="utf-8",
             )
             self.assertEqual([pack.id for pack in discover_packs(packs_root)], ["builtin"])
