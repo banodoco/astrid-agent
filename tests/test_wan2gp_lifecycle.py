@@ -319,3 +319,83 @@ def test_generated_mp4_wall_clock_comments_canonicalize_to_equal_digest(
     after = [hashlib.sha256(path.read_bytes()).hexdigest() for path in (cold, warm)]
     assert after[0] == after[1]
     assert mutagen_mp4.MP4(cold).tags["©cmt"] == ['{"prompt":"fixed prompt"}']
+
+
+def test_run_dispatched_job_binds_one_persistent_session_and_harvests(tmp_path: Path) -> None:
+    """12/W3a: the local binder owns the native session and harvests its exact bytes."""
+    from astrid.packs.wan2gp.local_job import run_dispatched_job
+
+    created: list[object] = []
+
+    class _Result:
+        def __init__(self, files: tuple[str, ...]) -> None:
+            self.generated_files = files
+            self.success = True
+            self.errors: tuple[str, ...] = ()
+
+    class _Job:
+        def __init__(self, path: Path) -> None:
+            self.path = path
+
+        def result(self, timeout: float | None = None) -> _Result:
+            del timeout
+            self.path.write_bytes(b"native-bytes\n")
+            return _Result((str(self.path),))
+
+        def cancel(self) -> dict[str, bool]:
+            return {"ok": True, "done": True}
+
+    class _Session:
+        def __init__(self, key: str) -> None:
+            self.key = key
+            self.output_dir: Path | None = None
+            self.closed = False
+            self.settings: dict[str, object] = {}
+            created.append(self)
+
+        def rebind_output_dir(self, output_dir: Path) -> bool:
+            self.output_dir = Path(output_dir).resolve()
+            return True
+
+        def observe_output_dir(self) -> str:
+            return str(self.output_dir)
+
+        def submit_task(self, settings: dict[str, object]) -> _Job:
+            self.settings = dict(settings)
+            return _Job(Path(self.output_dir) / "out.mp4")
+
+        def close(self) -> None:
+            self.closed = True
+
+        def observe_closed(self) -> bool:
+            return self.closed
+
+    out = tmp_path / "harvest"
+    out.mkdir()
+    job = {
+        "engine": "wan2gp",
+        "inputs": {"prompt": "a paper kite over a quiet lake", "model": "wan-2.2", "seed": 1},
+        "out": out,
+    }
+    mapped = run_dispatched_job(job, session_factory=lambda key: _Session(key))
+
+    assert mapped["output_root"] == str(out.resolve())
+    assert mapped["generated_files"] == ["out.mp4"]
+    assert (out / "out.mp4").read_bytes() == b"native-bytes\n"
+    assert (out / "manifest.json").is_file()
+    session = created[0]
+    assert isinstance(session, _Session)
+    # The content digest residency admission demands is injected before submit_task.
+    assert str(session.settings["model_artifact_digest"]).startswith("sha256:")
+    assert session.closed is True
+
+
+def test_run_dispatched_job_refuses_without_a_native_checkout(tmp_path: Path) -> None:
+    """No pinned checkout resolves => structured refusal, never a guessed session."""
+    from astrid.packs.wan2gp.local_job import Wan2GPJobError, run_dispatched_job
+
+    out = tmp_path / "harvest"
+    out.mkdir()
+    job = {"engine": "wan2gp", "inputs": {"prompt": "x", "model": "wan-2.2"}, "out": out}
+    with pytest.raises(Wan2GPJobError, match="no native Wan2GP checkout"):
+        run_dispatched_job(job)
