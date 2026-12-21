@@ -2601,3 +2601,50 @@ def test_remote_storage_refusal_renders_only_bounded_capacity_facts(tmp_path, co
     assert str(caught.value) == message
     assert caught.value.code == (code if code == 'insufficient_storage' else None)
     assert getattr(caught.value, 'details', {}) == counts
+
+
+def test_collect_fetches_only_the_result_manifest_entries(tmp_path):
+    """SP-36: only what the result manifest lists is fetched; the rest is not_fetched."""
+    import hashlib
+    from astrid.core._shared.result_manifest import RESULT_MANIFEST_NAME
+
+    take = b"the take"
+    staging = b"S" * 4096
+    dup = b"the take"
+    manifest_bytes = json.dumps({"outputs": [{"path": "artifacts/take.mp4"}]}).encode()
+    wrapper = {"schema_version": 1, "files": {
+        "artifacts/take.mp4": {"sha256": hashlib.sha256(take).hexdigest(), "size": len(take)},
+        "staging/scratch.bin": {"sha256": hashlib.sha256(staging).hexdigest(), "size": len(staging)},
+        "artifacts/copy.mp4": {"sha256": hashlib.sha256(dup).hexdigest(), "size": len(dup)},
+        RESULT_MANIFEST_NAME: {"sha256": hashlib.sha256(manifest_bytes).hexdigest(), "size": len(manifest_bytes)},
+    }}
+    wrapper_bytes = json.dumps(wrapper).encode()
+    payloads = {
+        f"out/{rm.MANIFEST_NAME}": wrapper_bytes,
+        f"out/{RESULT_MANIFEST_NAME}": manifest_bytes,
+        "out/artifacts/take.mp4": take,
+        "out/staging/scratch.bin": staging,
+        "out/artifacts/copy.mp4": dup,
+    }
+    reads: list[str] = []
+
+    class Ops:
+        def get(self, remote, local):
+            reads.append(remote)
+            Path(local).write_bytes(payloads[remote])
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    dest = tmp_path / "dest"
+    not_fetched: list[dict] = []
+    files = rm.RunPodMachine._fetch_verified(
+        Ops(), "out", dest, scratch, hashlib.sha256(wrapper_bytes).hexdigest(),
+        result_not_fetched=not_fetched)
+    assert set(files) == {"artifacts/take.mp4", RESULT_MANIFEST_NAME}
+    assert (dest / "artifacts/take.mp4").read_bytes() == take
+    assert not (dest / "staging/scratch.bin").exists()
+    assert not (dest / "artifacts/copy.mp4").exists()
+    assert not_fetched == [
+        {"path": "artifacts/copy.mp4", "sha256": hashlib.sha256(dup).hexdigest()},
+        {"path": "staging/scratch.bin", "sha256": hashlib.sha256(staging).hexdigest()},
+    ]

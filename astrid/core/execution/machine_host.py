@@ -349,6 +349,7 @@ def run_machine_job_in_scope(host, record, task_data, policy, target_context, in
         **terminal.get("machine", {}),
         "manifest_sha256": fetched.get("manifest_sha256"),
         "files": sorted(fetched.get("files", {})),
+        "not_fetched": list(fetched.get("not_fetched", ())),
         "process_id": fetched.get("process_id"),
         "execution_receipt": execution_receipt(
             task_data, fetched, outcome=SETTLED, task_id=task_id, attempt_id=attempt_id,
