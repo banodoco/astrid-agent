@@ -2609,6 +2609,12 @@ def _paid_machine_request(policy, inputs, metadata, authority):
                                build_commitment=(authority or {}).get("build_commitment"))
 
 
+# The quoted dry run is the cheapest record of the request digest, so its hint names the seed
+# pin and the input files that change it. (The host names the same dimension at dispatch.)
+_QUOTE_REPLAY_HINT = ("hint: ensure all inputs including --input seed=<N> and input file contents "
+                      "match the quoted dry-run")
+
+
 def _paid_machine_key(policy, *, project, inputs, metadata, authority, idempotency_key):
     from astrid.core.generation.placement import PaidCallApproval
 
@@ -2618,8 +2624,11 @@ def _paid_machine_key(policy, *, project, inputs, metadata, authority, idempoten
         digest = _paid_machine_request(policy, inputs, metadata, authority)
     except (TypeError, ValueError) as exc:
         raise CapabilityValidationError(str(exc)) from exc
-    if approval.project_id != project or approval.request_sha256 != digest:
-        raise CapabilityValidationError("paid execution differs from the approved project, build or inputs")
+    if approval.project_id != project:
+        raise CapabilityValidationError("paid execution differs from the approved project")
+    if approval.request_sha256 != digest:
+        raise CapabilityValidationError(
+            f"paid execution differs from the approved build or inputs ({_QUOTE_REPLAY_HINT})")
     key = f"machine-call-{reference}"
     if idempotency_key not in (None, key):
         raise CapabilityValidationError("paid execution requires the approved call's idempotency key")

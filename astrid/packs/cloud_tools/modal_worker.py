@@ -1,15 +1,24 @@
 """The deployable Modal worker app of the ``modal`` generation machine.
 
-``modal deploy astrid/packs/cloud_tools/modal_worker.py`` deploys two functions of the app
-``astrid-cloud-tools``, tagged ``astrid``, from the image recipe pinned in ``worker-manifest.json``:
+``modal deploy astrid/packs/cloud_tools/modal_worker.py`` deploys three functions of the app
+``astrid-cloud-tools``, tagged ``astrid``, from the engine image ``recipe.linux-cu130.json`` owns:
 
 * ``run_job``: one L40S call per approved generation job. It takes an ``astrid.cloud_tools.job/v1``
   payload, verifies every shipped file against the admitted digests, rebuilds the approved worker
-  bundle and runs the job the way the pod does. It returns the ``astrid.cloud_tools.result/v1``
-  document the host imports. Nothing here places a paid call.
+  bundle and runs the job on the engine the image sealed at build time. It returns the
+  ``astrid.cloud_tools.result/v1`` document the host imports. Nothing here places a paid call.
 * ``check_job``: the CPU-only preflight the host runs before any GPU call. It starts ComfyUI without
   a GPU, reads its ``/object_info`` and the models Volume listing, and reports a graph that names a
-  node or a model file the deployment does not have.
+  node or a model file the deployment does not have. Its own decoration bounds it: the container is
+  given ``CHECK_DEADLINE_SECONDS`` to answer, and the host stops the call and its container then.
+* ``sync_models``: the CPU-only sync of one declared overlay (``overlay.py``). It fetches every
+  model the overlay names into the models Volume, verifies each file against its approved digest and
+  publishes it with one atomic rename; a model already there is left alone. No GPU, no paid call.
+
+The engine image is the recipe's own layers. An operator may name an overlay at ``modal deploy``
+time (``ASTRID_MODAL_OVERLAY=<profile name or path>``): its custom nodes and packages are layered
+after the cached engine layers, and the image re-seals the baked engine facts and records the
+overlay it was baked with. With the variable unset the image is exactly the recipe's.
 
 The host side of the pack (``extensions/generation.machine/machine.py``) builds the payload with
 ``ship_job`` and imports the result document. ``PaidCallIssuer`` is host-side too: it writes the
@@ -20,33 +29,35 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import functools
 import hashlib
 import json
 import os
+import re
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
 import tarfile
-import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 import modal
 
 from astrid.core.execution.machine_run import WORKFLOW_FILE_ENTRY, MachineJob
 from astrid.core.foundation.hash import canonical_json_digest, validate_digest
+from astrid.core.foundation.paths import PACKAGE_ROOT
+from astrid.core.generation.engine_preparation import BAKED, BAKED_MANIFEST_ENV, PREPARATION_ENV
+from astrid.core.generation.engine_recipe import load_recipe
+from astrid.core.generation.progress import PROGRESS_PATH_ENV
 from astrid.packs.cloud_tools.transfer import DEFAULT_LIMITS, LimitError, safe_join
-from astrid.packs.cloud_tools.worker import (
-    WorkerManifestError,
-    build_worker_bundle,
-    load_worker_manifest,
-)
+from astrid.packs.cloud_tools.worker import build_worker_bundle, load_worker_manifest
 from astrid.packs.runpod.machine import SELECTION_NAME, build_selection, selection_env
-from astrid.core.generation.baked_preparation import (
+from astrid.core.generation.baked_object_info import (
     BAKED_DIR,
     MANIFEST_NAME as BAKED_MANIFEST_NAME,
     OBJECT_INFO_NAME,
@@ -64,6 +75,7 @@ APP_NAME = "astrid-cloud-tools"
 APP_TAG = {"astrid": "cloud-tools"}
 JOB_FUNCTION = "run_job"
 CHECK_FUNCTION = "check_job"
+SYNC_FUNCTION = "sync_models"
 #: The deployment the pin names: one pinned GPU, one models Volume, a bounded call.
 GPU = "L40S"
 VOLUME = "astrid-r18-h3av-weights"
@@ -82,6 +94,10 @@ CHECK_TIMEOUT_S = 180
 #: but a crash-looping function never answers, so the client must not wait forever (MS3, 13 Dec 2026).
 CHECK_DEADLINE_S = 600
 CHECK_PORT = 8189
+#: The CPU-only model sync: two CPUs, no GPU, and one call long enough for a multi-gigabyte file.
+SYNC_CPU = 2.0
+SYNC_MEMORY_MIB = 4096
+SYNC_TIMEOUT_S = 1800
 #: The job subprocess stops before the provider-side timeout ends the call.
 JOB_GRACE_S = 30
 #: The input names that may hold a ComfyUI graph for the CPU preflight.
@@ -109,6 +125,43 @@ def bake_command() -> str:
     """The image-build step that writes ``/astrid-baked`` inside the built image."""
     return f"{sys.executable} -m astrid.packs.cloud_tools.bake"
 
+#: The one platform this pack builds and runs: ``recipe.linux-cu130.json`` owns the engine image.
+PLATFORM = "linux-x86_64-cu130"
+#: The engine that recipe selects.
+ENGINE = "comfyui"
+#: The pack directory the admitted worker files are read from.
+PACK_ROOT = Path(build_worker_bundle.__code__.co_filename).resolve().parent
+#: Where the image seals the engine facts every later attempt reads back.
+BAKED_MANIFEST_PATH = "/astrid-baked/baked-engine.json"
+#: Where the image records the overlay it was baked with.
+BAKED_OVERLAY_PATH = "/astrid-baked/overlay.json"
+#: The variable an operator names an overlay by, at ``modal deploy`` time.
+OVERLAY_ENV = "ASTRID_MODAL_OVERLAY"
+#: The versioned refusal envelope a deployed entrypoint returns instead of a pickled exception. A
+#: class only the deployed module could rebuild would surface as Modal's own deserialization
+#: failure, so a refusal crosses the boundary as JSON both sides can parse.
+REFUSAL_SCHEMA = "astrid.cloud_tools.refusal/v1"
+#: The engine's loopback port, as the recipe starts it and the seal records it.
+ENGINE_PORT = 8188
+#: The attempt's progress document, inside its own job directory.
+PROGRESS_NAME = "progress.json"
+#: The staged worker bundle: its admitted source copy, then the bundle the job runs.
+BUNDLE_SRC_NAME = "bundle-src"
+BUNDLE_NAME = "bundle"
+#: The image's own mount of the Agent: its build-time Python steps import it from here.
+AGENT_MOUNT = "/root"
+#: The host tools the engine build needs and Debian slim does not carry.
+APT_PACKAGES = ("git", "ffmpeg")
+#: The ComfyUI packages the engine's nodes import, pinned by the recipe's own packaged lock.
+COMFY_PACKAGES = ("comfy-kitchen", "comfy-aimdo")
+#: The recipe's loopback and model flags: the sealed command records the engine's own flags only.
+START_TRANSPORT_FLAGS = ("--listen", "--host", "--port", "--models-directory")
+#: The CPU check's own budget: its startup plus its call, then the host's stop deadline.
+CHECK_STARTUP_TIMEOUT_S = STARTUP_TIMEOUT_S
+CHECK_BOUND_SECONDS = CHECK_STARTUP_TIMEOUT_S + CHECK_TIMEOUT_S
+CHECK_DEADLINE_SECONDS = CHECK_BOUND_SECONDS + 60
+_PIN = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s\\]+)", re.MULTILINE)
+
 
 class WorkerRefusal(ValueError):
     """The payload, the image or the job's result is not what the host admitted."""
@@ -118,37 +171,115 @@ class GraphRefusal(WorkerRefusal):
     """The shipped graph names a node or a model file the deployment does not have."""
 
 
+def refusal_document(message: str, *, code: str) -> bytes:
+    """The one versioned refusal envelope: the worker's own words, readable by both sides."""
+    return json.dumps({"schema": REFUSAL_SCHEMA, "code": code, "message": message}).encode("utf-8")
+
+
+def refusal_message(document: Any) -> str | None:
+    """The message of a versioned refusal envelope, or ``None`` when this is not one."""
+    if not isinstance(document, Mapping) or document.get("schema") != REFUSAL_SCHEMA:
+        return None
+    message = document.get("message")
+    return message if isinstance(message, str) and message else "the worker refused the job"
+
+
+def _refusals(function: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap one entrypoint so a refusal crosses the boundary as the versioned JSON envelope.
+
+    ``WorkerRefusal`` and ``OverlayRefusal`` are classes of this pack. A deployment reached as
+    ``modal deploy .../modal_worker.py`` publishes them under a module name the caller does not
+    have, so a refusal raised inside the container cannot be rebuilt locally: Modal reports its own
+    deserialization failure and the refusal is lost. Returning ``REFUSAL_SCHEMA`` bytes instead
+    carries the worker's own text across unaltered, and any other failure returns the same envelope
+    as a ``worker_error`` rather than a pickled traceback.
+    """
+    from astrid.packs.cloud_tools.overlay import OverlayRefusal
+
+    @functools.wraps(function)
+    def entrypoint(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return function(*args, **kwargs)
+        except (WorkerRefusal, OverlayRefusal) as exc:
+            return refusal_document(str(exc), code="worker_refusal")
+        except Exception as exc:  # noqa: BLE001 - every other failure still crosses as this envelope
+            return refusal_document(str(exc) or type(exc).__name__, code="worker_error")
+
+    return entrypoint
+
+
 # -- image and app -----------------------------------------------------------------------------
 
 
-def image_recipe(manifest=None) -> dict[str, Any]:
-    """Return the pinned image recipe, refusing one that cannot build."""
+def _torch_recipe(environment: Any) -> dict[str, Any]:
+    """The engine environment's torch pins, exactly as the recipe's own final wheels name them."""
+    wheels = {wheel.name: wheel for wheel in environment.final_wheels}
+    missing = [name for name in ("torch", "torchvision", "torchaudio") if name not in wheels]
+    if missing:
+        raise WorkerRefusal(f"the {PLATFORM} recipe does not pin " + ", ".join(missing))
+    cuda = PLATFORM.rsplit("-", 1)[-1]
+    index_url = wheels["torch"].url.rpartition("/")[0]
+    if not index_url.endswith(f"/{cuda}"):
+        raise WorkerRefusal(f"the {PLATFORM} recipe's torch wheel is not served from its own {cuda} index")
+    return {"version": wheels["torch"].version, "index_url": index_url,
+            "packages": [f"{name}=={wheels[name].version}" for name in ("torchvision", "torchaudio")]}
 
-    def required(mapping: Mapping[str, Any], key: str, kind: type) -> Any:
-        value = mapping.get(key)
-        if isinstance(value, bool) or not isinstance(value, kind) or not value:
-            raise WorkerManifestError(f"worker manifest image.{key} must be a non-empty {kind.__name__}")
-        return value
 
-    def strings(items: Any) -> list[str]:
-        if not isinstance(items, list):
-            raise WorkerManifestError("worker manifest image lists must be arrays")
-        return [required({"item": item}, "item", str) for item in items]
+def _comfy_packages(lock: str) -> list[str]:
+    """The ComfyUI packages the engine's nodes import, at the versions its packaged lock pins."""
+    pins = dict(_PIN.findall(lock))
+    missing = [name for name in COMFY_PACKAGES if name not in pins]
+    if missing:
+        raise WorkerRefusal("the recipe's packaged lock does not pin " + ", ".join(missing))
+    return [f"{name}=={pins[name]}" for name in COMFY_PACKAGES]
 
-    recipe = getattr(manifest or load_worker_manifest(), "image", None)
-    if not isinstance(recipe, Mapping):
-        raise WorkerManifestError("worker manifest image recipe is missing")
-    torch = required(recipe, "torch", dict)
-    comfy = required(recipe, "comfyui", dict)
+
+def _start_flags(start: Any) -> list[str]:
+    """The engine's own flags, without the loopback transport and model mount the seal records."""
+    argv, kept, index = list(start.argv), [], 0
+    if argv and argv[0].startswith("{"):
+        argv = argv[1:]
+    while index < len(argv):
+        if argv[index] in START_TRANSPORT_FLAGS:
+            index += 2
+            continue
+        kept.append(argv[index])
+        index += 1
+    if not kept or kept[0] != "main.py":
+        raise WorkerRefusal(f"the {PLATFORM} recipe does not start ComfyUI's main.py")
+    return kept[1:]
+
+
+def image_recipe() -> dict[str, Any]:
+    """The pinned engine recipe, projected to what the deployable image installs.
+
+    ``recipe.linux-cu130.json`` owns the engine image: the same ComfyUI commit, custom
+    nodes, wheels and start command the pods build. Everything the run path needs beyond
+    the recipe's own projection — the ``comfy-kitchen`` and ``comfy-aimdo`` pins the
+    engine's nodes import — is read from the recipe's packaged lock, so the image cannot
+    drift from the engine the recipe names.
+    """
+    recipe = load_recipe(ENGINE, PLATFORM)
+    environment = next((item for item in recipe.environments
+                        if item.name == recipe.primary_environment), None)
+    if environment is None or environment.requirements.packaged_lock is None:
+        raise WorkerRefusal(f"the {PLATFORM} recipe declares no packaged engine environment")
+    engine = next((source for source in recipe.sources if source.name == ENGINE), None)
+    if engine is None:
+        raise WorkerRefusal(f"the {PLATFORM} recipe pins no {ENGINE} source")
+    nodes = [source for source in recipe.sources
+             if PurePosixPath(source.relative_path).parent.name == "custom_nodes"]
+    lock = (PACKAGE_ROOT / environment.requirements.packaged_lock.path).read_text(encoding="utf-8")
     return {
-        "base_python": required(recipe, "base_python", str),
-        "apt": strings(recipe.get("apt", [])),
-        "torch": {"version": required(torch, "version", str), "index_url": required(torch, "index_url", str),
-                  "packages": strings(torch.get("packages", []))},
-        "comfyui": {"repository": required(comfy, "repository", str), "revision": required(comfy, "revision", str)},
-        "custom_nodes": [{"name": required(node, "name", str), "repository": required(node, "repository", str),
-                          "revision": required(node, "revision", str)}
-                         for node in [required({"node": node}, "node", dict) for node in required(recipe, "custom_nodes", list)]],
+        "base_python": ".".join(environment.python_version.split(".")[:2]),
+        "apt": list(APT_PACKAGES),
+        "torch": _torch_recipe(environment),
+        "comfy_packages": _comfy_packages(lock),
+        "comfyui": {"repository": engine.pin.repository, "revision": engine.pin.revision},
+        "custom_nodes": [{"name": PurePosixPath(source.relative_path).name,
+                          "repository": source.pin.repository, "revision": source.pin.revision}
+                         for source in nodes],
+        "start_flags": _start_flags(recipe.start),
     }
 
 
@@ -162,56 +293,117 @@ def engine_commands(recipe: Mapping[str, Any]) -> list[str]:
     for node in recipe["custom_nodes"]:
         target = f"{COMFY_ROOT}/custom_nodes/{node['name']}"
         commands.append(f"git clone {node['repository']} {target} && git -C {target} checkout {node['revision']}")
-        commands.append(f"if [ -f {target}/requirements.txt ]; then pip install -r {target}/requirements.txt; fi")
+        commands.append(
+            f"if [ -f {target}/requirements.txt ]; then "
+            f"grep -viE '^[[:space:]]*uuid([[:space:]]|$|[=<>!~])' {target}/requirements.txt > /tmp/node-reqs.txt || true; "
+            f"if [ -s /tmp/node-reqs.txt ]; then pip install -r /tmp/node-reqs.txt; fi; fi"
+        )
     return commands
 
 
 def astrid_commands() -> list[str]:
     """The shell steps that install the Agent's pinned Runtime and VibeComfy sources."""
     from astrid.core.foundation.paths import REPO_ROOT
-    from astrid.core.generation.vibecomfy_dependency import VIBECOMFY_ENGINE_REVISION
 
     runtime = json.loads((REPO_ROOT / "runtime.lock.json").read_text(encoding="utf-8"))["source_commit"]
     return [
         f"git clone https://github.com/banodoco/astrid-runtime {RUNTIME_ROOT} && git -C {RUNTIME_ROOT} checkout {runtime}"
         f" && pip install --no-deps {RUNTIME_ROOT} {RUNTIME_ROOT}/packages/python",
         f"git clone https://github.com/banodoco/VibeComfy {VIBECOMFY_ROOT}"
-        f" && git -C {VIBECOMFY_ROOT} checkout {VIBECOMFY_ENGINE_REVISION}",
+        f" && git -C {VIBECOMFY_ROOT} checkout 861ce4f2593d3cfc086a72e4922dfdf99815a34c",
     ]
 
 
-def worker_image(manifest=None) -> "modal.Image":
+def baked_manifest_command(recipe: Mapping[str, Any]) -> str:
+    """The one build step that seals the image's engine facts for every later attempt.
+
+    It runs after the engine, its packages and the Agent are installed, so the seal records
+    what the image really holds: the interpreter that starts ComfyUI, the engine's own flags
+    and the mount its models come from. A run reads that seal back and never re-derives it.
+    """
+    script = (
+        "import sys; from pathlib import Path; "
+        "from astrid.core.generation.baked_preparation import write_baked_manifest; "
+        f"write_baked_manifest(Path({BAKED_MANIFEST_PATH!r}), comfy_root=Path({COMFY_ROOT!r}), "
+        f"models_root=Path({MODELS_MOUNT!r}), platform={PLATFORM!r}, port={ENGINE_PORT}, "
+        f"argv=[sys.executable, 'main.py', *{list(recipe['start_flags'])!r}])"
+    )
+    return (f"mkdir -p {MODELS_MOUNT} {PurePosixPath(BAKED_MANIFEST_PATH).parent} && "
+            f"python -c {shlex.quote(script)}")
+
+
+def overlay_marker_command(overlay: Mapping[str, Any]) -> str:
+    """The one build step that records the overlay this image was baked with.
+
+    It runs after the engine is sealed, on the overlay's own image, and writes the same two digests
+    the host computes from the profile: the record cannot drift from the layers beneath it.
+    """
+    from astrid.packs.cloud_tools.overlay import overlay_marker
+
+    marker = json.dumps(overlay_marker(overlay), sort_keys=True, indent=2) + "\n"
+    script = (f"from pathlib import Path; p = Path({BAKED_OVERLAY_PATH!r}); "
+              f"p.parent.mkdir(parents=True, exist_ok=True); "
+              f"p.write_text({marker!r}, encoding='utf-8')")
+    return f"python -c {shlex.quote(script)}"
+
+
+def worker_image(recipe: Mapping[str, Any] | None = None,
+                 overlay: Mapping[str, Any] | None = None) -> "modal.Image":
     """The image both functions run from: the pinned engine, plus the Agent that runs the job.
 
-    The Agent ships as local source, so the image carries the whole package, not just its ``.py``
-    files: ``pyproject.toml`` (``astrid/version.py`` reads the checkout's metadata when the
-    container has no installed ``astrid`` distribution) and the pack's declared resources
-    (``pack.yaml``, ``worker-manifest.json``, ``docs/SKILL.md``). ``add_local_python_source``'s
-    default ``ignore`` drops every file that is not ``.py``.
+    The Agent's sources, its ``pyproject.toml`` and its ``runtime.lock.json`` are added with
+    ``copy=True`` so the build can keep going after them: the engine is sealed last, once the
+    image holds everything a run imports. An ``overlay`` layers its own custom nodes *after* the
+    recipe's engine and pip layers and before the Agent's sources are copied in, so naming an
+    overlay never rebuilds — or re-resolves — the engine ``recipe.linux-cu130.json`` owns.
     """
     from importlib.metadata import requires
 
     from astrid.core.foundation.paths import REPO_ROOT
 
-    recipe = image_recipe(manifest)
+    recipe = image_recipe() if recipe is None else recipe
     torch = recipe["torch"]
+    checkout = Path(REPO_ROOT)
+    dependencies = [requirement for requirement in requires("astrid") or [] if "extra ==" not in requirement]
     image = (
         modal.Image.debian_slim(python_version=recipe["base_python"])
-        .env({"VIBECOMFY_HEADLESS": "1", "PYTHONPATH": VIBECOMFY_ROOT,
+        .env({"VIBECOMFY_HEADLESS": "1", "PYTHONPATH": f"{AGENT_MOUNT}:{VIBECOMFY_ROOT}",
               "ASTRID_VIBECOMFY_CHECKOUT": VIBECOMFY_ROOT})
         .apt_install(*recipe["apt"])
         .pip_install(f"torch=={torch['version']}", *torch["packages"], index_url=torch["index_url"])
+        .pip_install(*recipe["comfy_packages"])
         .run_commands(*engine_commands(recipe), *astrid_commands())
+        .pip_install(*dependencies)
     )
-    dependencies = [requirement for requirement in requires("astrid") or [] if "extra ==" not in requirement]
-    mounted = image.pip_install(*dependencies)
-    for name in REPO_INPUTS:
-        mounted = mounted.add_local_file(REPO_ROOT / name, f"{SITE_ROOT}/{name}")
-    return mounted.add_local_python_source("astrid", ignore=[]).run_commands(bake_command())
+    if overlay is not None:
+        from astrid.packs.cloud_tools.overlay import overlay_commands
+
+        image = image.run_commands(*overlay_commands(overlay))
+    image = (
+        image.add_local_python_source("astrid", ignore=[], copy=True)
+        .add_local_file(str(checkout / "pyproject.toml"), f"{AGENT_MOUNT}/pyproject.toml", copy=True)
+        .add_local_file(str(checkout / "runtime.lock.json"), f"{AGENT_MOUNT}/runtime.lock.json", copy=True)
+        .run_commands(baked_manifest_command(recipe))
+        .run_commands(bake_command())
+    )
+    return image if overlay is None else image.run_commands(overlay_marker_command(overlay))
+
+
+def deployable_image() -> "modal.Image":
+    """The image ``modal deploy`` builds: the recipe's own layers, plus the overlay an operator names.
+
+    ``ASTRID_MODAL_OVERLAY`` is a profile name (``profiles/<name>.json``) or a path to an overlay
+    document. Unset — the shipped state — this is exactly the recipe's image.
+    """
+    from astrid.packs.cloud_tools.overlay import load_overlay
+
+    source = os.environ.get(OVERLAY_ENV, "").strip()
+    return worker_image(overlay=load_overlay(source) if source else None)
 
 
 app = modal.App(APP_NAME, tags=APP_TAG)
-image = worker_image()
+#: One shared image: both functions run the same sealed engine, and ``modal deploy`` builds it once.
+image = deployable_image() if modal.is_local() else None
 weights = modal.Volume.from_name(VOLUME)
 
 
@@ -341,19 +533,41 @@ def stage_job(payload: bytes, root: Path | None = None) -> dict[str, Any]:
     return {"job": job, "worker_sha256": digest, "job_file": job_file, "out": home / "out"}
 
 
+def stage_worker_bundle(source: Path, destination: Path, manifest: Any = None) -> Any:
+    """Copy the admitted worker files into ``source`` and rebuild the bundle at ``destination``.
+
+    The image ships the pack directory, not a bundle: the worker stages exactly the files
+    ``worker-manifest.json`` declares and re-admits them by digest, so a run never executes
+    a file the manifest does not cover.
+    """
+    manifest = manifest if manifest is not None else load_worker_manifest()
+    source = Path(source)
+    for entry in manifest.files.entries:
+        target = safe_join(source, entry.path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(PACK_ROOT / entry.path, target)
+    return build_worker_bundle(source, destination, manifest)
+
+
 def unpack_selection(staged: Mapping[str, Any], root: Path) -> dict[str, str]:
-    """Unpack the shipped pack selection and return the environment that points the run at it."""
+    """Unpack the shipped pack selection and return the environment that points the run at it.
+
+    The run resolves its entry from the selection alone: the mount it unpacks into carries the
+    empty ``packs``, ``entries`` and ``no-user-packs`` roots the pod-side layout describes, so
+    nothing installed in this image or in a user's home is ever reached.
+    """
     archive = root / SELECTION_NAME
     if not archive.is_file():
         return {}
     selection = root / "selection"
-    selection.mkdir(parents=True, exist_ok=True)
+    for name in ("packs", "entries", "no-user-packs"):
+        (selection / name).mkdir(parents=True, exist_ok=True)
     with tarfile.open(archive) as handle:
         handle.extractall(selection, filter="data")
     environment = {}
-    for item in selection_env(str(root)).split(" "):
+    for item in shlex.split(selection_env(str(root))):
         name, _, value = item.partition("=")
-        environment[name] = value[1:-1] if value.startswith("'") and value.endswith("'") else value
+        environment[name] = value
     return environment
 
 
@@ -384,21 +598,27 @@ def result_document(out: Path, *, process_id: int, returncode: int) -> dict[str,
 
 def run_job(payload: bytes) -> bytes:
     """One approved generation job as a single call."""
-    home = Path(tempfile.mkdtemp(prefix="astrid-job-"))
+    home = Path(JOB_ROOT)
+    shutil.rmtree(home, ignore_errors=True)
+    home.mkdir(parents=True)
     staged = stage_job(payload, home)
-    build_worker_bundle(Path(__file__).resolve().parent, home / "bundle")
+    stage_worker_bundle(home / BUNDLE_SRC_NAME, home / BUNDLE_NAME)
     process = subprocess.Popen(
         generation_argv(staged["job"], root=home), cwd=home, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True,
-        env={**os.environ, **unpack_selection(home), MachineJob.WORKER_DIGEST_ENV: staged["worker_sha256"]},
+        env={**os.environ, **unpack_selection(staged, home),
+             PREPARATION_ENV: BAKED, BAKED_MANIFEST_ENV: BAKED_MANIFEST_PATH,
+             PROGRESS_PATH_ENV: str(home / PROGRESS_NAME),
+             MachineJob.WORKER_DIGEST_ENV: staged["worker_sha256"]},
     )
     try:
-        _, stderr = process.communicate(timeout=TIMEOUT_S - JOB_GRACE_S)
+        stdout, stderr = process.communicate(timeout=TIMEOUT_S - JOB_GRACE_S)
     except subprocess.TimeoutExpired:
         process.kill()
         raise WorkerRefusal(f"generation outlived its {TIMEOUT_S - JOB_GRACE_S}s") from None
     if process.returncode != 0:
-        raise WorkerRefusal(f"generation exited {process.returncode}: {stderr[-2000:]}")
+        raise WorkerRefusal(f"generation exited {process.returncode}:\n"
+                            f"stdout: {stdout[-2000:]}\nstderr: {stderr[-2000:]}")
     document = result_document(staged["out"], process_id=process.pid, returncode=0)
     return json.dumps(document).encode("utf-8")
 
@@ -411,7 +631,7 @@ def bake_object_info(*, destination: str | Path = BAKED_DIR, models_root: str | 
     """Capture ``/object_info`` once, project it and seal ``/astrid-baked`` (133/M9, image build).
 
     The model Volume is not mounted during image build, so every model-filename dropdown is
-    collapsed to :data:`~astrid.core.generation.baked_preparation.PLACEHOLDER`; live Volume
+    collapsed to :data:`~astrid.core.generation.baked_object_info.PLACEHOLDER`; live Volume
     filenames are validated separately at preflight against the ``sync_models`` inventory.
     """
     live = comfy_object_info(port, models_root=Path(models_root), wait_s=wait_s)
@@ -478,8 +698,22 @@ def graph_nodes(graph: Any) -> list[dict[str, Any]]:
     return []
 
 
-def _is_model_input(options: Any) -> bool:
-    """A dropdown of model filenames: real names, or the build-time ``PLACEHOLDER``."""
+_UPLOAD_META_KEYS = ("image_upload", "audio_upload", "video_upload")
+_USER_MEDIA_NODES = frozenset({
+    "LoadImage", "LoadImageMask", "LoadAudio", "LoadVideo",
+    "VHS_LoadVideo", "VHS_LoadVideoPath", "VHS_LoadAudio", "VHS_LoadAudioUpload",
+})
+
+
+def _is_model_input(kind: str, spec: Any) -> bool:
+    if kind in _USER_MEDIA_NODES:
+        return False
+    if not (isinstance(spec, list) and spec):
+        return False
+    meta = spec[1] if len(spec) > 1 and isinstance(spec[1], Mapping) else None
+    if meta and any(meta.get(key) for key in _UPLOAD_META_KEYS):
+        return False
+    options = spec[0]
     return isinstance(options, list) and bool(options) and any(
         option == PLACEHOLDER or "." in str(option) for option in options)
 
@@ -487,6 +721,7 @@ def _is_model_input(options: Any) -> bool:
 def graph_problems(graph: Any, object_info: Mapping[str, Any], files: set[str]) -> list[str]:
     """Refuse a graph whose nodes or model files the deployment does not have."""
     problems = []
+    basenames = {PurePosixPath(path).name for path in files}
     for index, node in enumerate(graph_nodes(graph)):
         kind = node.get("class_type")
         if kind not in object_info:
@@ -495,27 +730,49 @@ def graph_problems(graph: Any, object_info: Mapping[str, Any], files: set[str]) 
         required = (object_info[kind].get("input") or {}).get("required") or {}
         inputs = node.get("inputs") or {}
         for name, spec in required.items():
-            if _is_model_input(spec[0] if isinstance(spec, list) and spec else None):
+            if _is_model_input(kind, spec):
                 value = inputs.get(name)
-                if isinstance(value, str) and value not in spec[0] and value not in files:
+                if isinstance(value, str) and value not in spec[0] and value not in files and value not in basenames:
                     problems.append(f"node {index} ({kind}) names missing {name} {value!r}")
     return problems
 
 
 def list_models(root: Path) -> set[str]:
-    """Every regular file under the models Volume, relative to its mount."""
-    return {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file() and not path.is_symlink()}
+    """Every regular file under the models Volume, relative to its mount.
+
+    A hidden path is never a model the engine can load: the sync function stages its downloads
+    under the volume's own ``.tmp`` directory, so skipping hidden components keeps a
+    half-downloaded checkpoint out of the listing a graph is checked against.
+    """
+    found = set()
+    for path in Path(root).rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        relative = path.relative_to(root)
+        if any(part.startswith(".") for part in relative.parts):
+            continue
+        found.add(relative.as_posix())
+    return found
 
 def comfy_object_info(port: int = CHECK_PORT, *, models_root: Path | None = None, wait_s: float = 120.0) -> dict[str, Any]:
-    """Start ComfyUI on the CPU, read its ``/object_info`` and stop it."""
+    """Start ComfyUI on the CPU, read its ``/object_info`` and stop it.
+
+    The read uses the Agent's audited ComfyUI HTTP opener rather than a raw ``urlopen``: it refuses
+    redirects and bypasses environment proxies on this literal loopback leg, so the walk of a
+    starting engine keeps the same transport policy the host uses for every other ComfyUI request.
+    """
+    from astrid.core.generation.backends.comfy_target import open_comfy_http
+
     command = [sys.executable, "main.py", "--cpu", "--listen", "127.0.0.1", "--port", str(port),
                "--disable-comfy-compiler", "--models-directory", str(models_root or MODELS_MOUNT)]
     with subprocess.Popen(command, cwd=COMFY_ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server:
         try:
             deadline = time.monotonic() + wait_s
+            request = urllib.request.Request(f"http://127.0.0.1:{port}/object_info",
+                                             headers={"Accept": "application/json"}, method="GET")
             while True:
                 try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/object_info", timeout=5) as response:
+                    with open_comfy_http(request, timeout=5) as response:
                         return json.load(response)
                 except (urllib.error.URLError, OSError, ValueError):
                     if time.monotonic() > deadline:
@@ -571,14 +828,41 @@ def check_job(payload: bytes) -> bytes:
     return json.dumps(check_report(payload)).encode("utf-8")
 
 
+# -- CPU-only model sync -------------------------------------------------------------------------
+
+
+def sync_models(overlay_json: str) -> bytes:
+    """The CPU-only sync of one overlay's models into the mounted models Volume.
+
+    The caller passes the overlay document itself, so a container syncs exactly what the host
+    approved rather than whatever profile happens to sit beside this module in the image.
+    """
+    from astrid.packs.cloud_tools.overlay import sync_models as sync
+
+    report = sync(overlay_json, root=Path(MODELS_MOUNT), commit=weights.commit)
+    return json.dumps(report, sort_keys=True).encode("utf-8")
+
+
+#: The deployed entrypoints. See ``_refusals``: a refusal leaves the container as the versioned
+#: ``REFUSAL_SCHEMA`` JSON envelope, never as a class only this module could rebuild.
+run_job_entrypoint = _refusals(run_job)
+check_job_entrypoint = _refusals(check_job)
+sync_models_entrypoint = _refusals(sync_models)
+
+#: The check carries its own startup budget, so its whole call is bounded by ``CHECK_BOUND_SECONDS``.
 app.function(image=image, volumes={MODELS_MOUNT: weights}, cpu=2.0, memory=8192, timeout=CHECK_TIMEOUT_S,
-             retries=RETRIES, min_containers=MIN_CONTAINERS, max_containers=MAX_CONTAINERS,
-             scaledown_window=SCALEDOWN_WINDOW_S)(check_job)
+             startup_timeout=CHECK_STARTUP_TIMEOUT_S, retries=RETRIES, min_containers=MIN_CONTAINERS,
+             max_containers=MAX_CONTAINERS, scaledown_window=SCALEDOWN_WINDOW_S)(check_job_entrypoint)
 
 app.function(image=image, volumes={MODELS_MOUNT: weights}, gpu=GPU, cpu=CPU, memory=MEMORY_MIB,
              timeout=TIMEOUT_S, startup_timeout=STARTUP_TIMEOUT_S, retries=RETRIES,
              min_containers=MIN_CONTAINERS, max_containers=MAX_CONTAINERS,
-             scaledown_window=SCALEDOWN_WINDOW_S)(run_job)
+             scaledown_window=SCALEDOWN_WINDOW_S)(run_job_entrypoint)
+
+#: The model sync never needs a GPU: one container, two CPUs, and a call long enough for one file.
+app.function(image=image, volumes={MODELS_MOUNT: weights}, cpu=SYNC_CPU, memory=SYNC_MEMORY_MIB,
+             timeout=SYNC_TIMEOUT_S, retries=RETRIES, min_containers=MIN_CONTAINERS,
+             max_containers=MAX_CONTAINERS, scaledown_window=SCALEDOWN_WINDOW_S)(sync_models_entrypoint)
 
 
 # -- host-side approval issuer --------------------------------------------------------------------

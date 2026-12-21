@@ -206,11 +206,11 @@ ask the person to follow the returned start instructions, and wait before
 running the read-only recheck. Do not claim the listener or compute is ready
 from installation alone.
 
-**No target in Release 16 (Linux/CPU).** This manual fallback is still emitted
+**No target in Release 18 (Linux/CPU).** This manual fallback is still emitted
 on unsupported routes. Only when `ladder.stopped_at` is `installed`, its reason
 is `no_install_found`, `next_action.who=person`, and the separate-copy
 `alternative` has `available=false`, report the emitted step and refusal, if
-any (for example, "Managed ComfyUI install is not available in Release 16.").
+any (for example, "Managed ComfyUI install is not available in Release 18.").
 First ask whether the person knows an existing ComfyUI address; if so, check
 it explicitly as below before suggesting an install. Otherwise, tell the person
 to manually install and start their own ComfyUI, in CPU mode on Linux without
@@ -296,7 +296,7 @@ route above. If the emitted offer is unavailable, for confirmed absence use the 
 not the managed engine instructions in the generation skill's
 [Placement](https://github.com/banodoco/astrid-agent/blob/main/astrid/packs/generation/docs/SKILL.md#placement).
 The [RunPod machine skill](https://github.com/banodoco/astrid-agent/blob/main/astrid/packs/runpod/docs/SKILL.md#runpod-generation-machines)
-describes a separate paid route, not a Release 16 setup fallback or an automatic
+describes a separate paid route, not a Release 18 setup fallback or an automatic
 Release 17 fallback. Never rent a RunPod GPU automatically. Do not infer managed
 installation availability or physical hardware qualification from this guide.
 

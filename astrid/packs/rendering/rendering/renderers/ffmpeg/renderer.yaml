@@ -1,7 +1,7 @@
 schema_version: 1
 id: rendering.ffmpeg
 name: FFmpeg Media Renderer
-version: 1.1.0
+version: 1.2.0
 protocol_version: 1
 command:
   - python3
@@ -26,7 +26,10 @@ capabilities:
     sequential_audio: true
     static_image_overlay: true
   supports_full_timeline: true
-  supports_windows: false
+  # A window re-encodes the composed picture and the mixed audio cut to
+  # [start_frame, end_frame) with ffmpeg alone, so a partial-range preview
+  # never launches Chromium/Remotion.
+  supports_windows: true
   support_during_render: true
   output_profiles:
     - video/mp4

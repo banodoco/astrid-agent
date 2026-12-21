@@ -523,23 +523,46 @@ class _ReflowMixin:
         self.notes.extend(self._sync_film_length())  # the film's length follows its content
         return list(moved.values())
 
-    def _sync_film_length(self) -> list[str]:
-        """The last shot follows its last picture: its placement length becomes the end of its last picture clip
-        (a plate, or a full-frame element) minus the shot's start. Middle shots are not resized here. Returns the
-        plain-words note when it changed something (the caller adds it to ``notes``)."""
+    def _last_window(self) -> tuple[str, dict[str, Any], float, int] | None:
+        """The last shot's window and its last picture: ``(shot id, placement row, shot start, picture end in ms
+        from the shot's start)``, or None when there is no shot or the last shot has no picture clip."""
         ids = self._shot_ids()
         if not ids:
-            return []
+            return None
         sid = ids[-1]
-        clips = self.clips  # the Selection property, read once; call it to filter
-        pictures = [c for c in clips() if c.shot_id == sid and not c.is_audio
+        pictures = [c for c in self.clips() if c.shot_id == sid and not c.is_audio
                     and (c.track == "plate" or c.element in self.FULL_FRAME)]
         if not pictures:
-            return []
-        row = self._row(sid)
+            return None
         start = self._shot_start(sid)
+        return sid, self._row(sid), start, int(round((max(c.end for c in pictures) - start) * 1000))
+
+    def _window_cut_at_open(self) -> str | None:
+        """The reference Checkout takes when it opens a bundle: the last placement's occurrence id when its window
+        is a cut (shorter than its last picture end), else None. ``_sync_film_length`` keeps that cut."""
+        last = self._last_window()
+        if last is None:
+            return None
+        sid, row, _start, picture_ms = last
+        if picture_ms - _num(row.get("duration_ms")) < 1:
+            return None
+        return str(row.get("occurrence_id") or sid)
+
+    def _sync_film_length(self) -> list[str]:
+        """The last shot follows its last picture: its placement length becomes the end of its last picture clip
+        (a plate, or a full-frame element) minus the shot's start. Middle shots are not resized here. A last window
+        that was a cut when the checkout opened it (shorter than its last picture end) stays cut: it is never grown,
+        and it shrinks only when the picture now ends before it. Returns the plain-words note when it changed
+        something (the caller adds it to ``notes``)."""
+        last = self._last_window()
+        if last is None:
+            return []
+        sid, row, start, picture_ms = last
         old_ms = _num(row.get("duration_ms"))
-        new_ms = int(round((max(c.end for c in pictures) - start) * 1000))
+        new_ms = picture_ms
+        if getattr(self, "_cut_at_open", None) == str(row.get("occurrence_id") or sid) and old_ms < picture_ms:
+            new_ms = old_ms  # a cut stays cut: kept, never grown (it shrinks with a picture that now ends before it)
+        clips = self.clips  # the Selection property, read once; call it to filter
         notes = []
         if abs(new_ms - old_ms) >= 1:
             row["duration_ms"] = new_ms

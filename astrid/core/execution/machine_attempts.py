@@ -101,9 +101,16 @@ class SQLiteMachineAttemptJournal:
 
     def __init__(self, attempt: MachineAttempt, *, excluded_roots: tuple[Path, ...]):
         from astrid.core.execution.generic_host import GenericPackHost
+        from astrid.sdk.storage_root import resolve_machine_attempt_directory
 
         self._attempt = attempt
-        directory = journal_directory()
+        try:
+            # One shared location for this journal and the approval reader: a
+            # checkout's own default cannot hold it, and a location that
+            # already holds attempts is never traded for an empty one.
+            directory = resolve_machine_attempt_directory()
+        except ValueError as exc:
+            raise MachineRunError(str(exc)) from exc
         if any(directory.resolve().is_relative_to(root.resolve()) for root in excluded_roots):
             raise MachineRunError("machine journal must be outside project, pack and attempt roots")
         self._directory_identity = GenericPackHost._ensure_private_attempt_directory(directory)
@@ -248,12 +255,39 @@ class SQLiteMachineAttemptJournal:
             raise MachineRunError("remote cancellation uncertain: stop already requested")
 
     @classmethod
-    def _publication(cls, db, attempt, call_id, destination):
+    def _publication(cls, db, attempt, call_id, destination, *, spool=False):
+        """Return the fenced publication row, and with ``spool`` its reserved destination.
+
+        A fresh host retries the same attempt in a new sibling spool. The
+        journal stores only the reserved destination's digest, so it
+        authenticates the one sibling whose output path has that digest.
+        A missing or ambiguous, linked or shared spool stays uncertain.
+        """
         row = cls._row(db, attempt, call_id)
         cls._check_cancel(row)
+        reserved = destination
         if row["destination"] is not None and row["destination"] != canonical_json_digest(str(destination)):
-            raise MachineRunError("machine publication destination changed")
-        return row
+            try:
+                matches = [root for root in destination.parent.parent.iterdir()
+                           if root != destination.parent
+                           and canonical_json_digest(str(root / "outputs")) == row["destination"]]
+            except OSError as exc:
+                raise MachineRunError("machine publication uncertain: destination changed and the "
+                                      "original attempt spool cannot be listed") from exc
+            if not matches:
+                raise MachineRunError("machine publication uncertain: destination changed and the "
+                                      "original attempt spool is missing")
+            reserved = matches[0] / "outputs"
+            try:
+                spool_info, output_info = matches[0].lstat(), reserved.lstat()
+            except OSError as exc:
+                raise MachineRunError("machine publication uncertain: the original attempt spool "
+                                      "has no installed output") from exc
+            if (len(matches) != 1 or not stat.S_ISDIR(spool_info.st_mode) or not stat.S_ISDIR(output_info.st_mode)
+                    or reserved.resolve() != reserved
+                    or not platform.is_owner_only(matches[0], directory=True)):
+                raise MachineRunError("machine publication uncertain: original attempt spool custody conflicts")
+        return (row, reserved) if spool else row
 
     def publication(self, attempt: MachineAttempt, call_id: str, destination: Path) -> str | None:
         with self._transaction(attempt) as db:
@@ -393,9 +427,28 @@ def fetch_retained(machine, run, job, destination, cancelled):
 
 
 def _reconcile(journal, attempt, call_id, destination, manifest_sha256):
-    files = _verified_files(destination, manifest_sha256, attempt)
+    with journal._transaction(attempt) as db:
+        _, reserved = journal._publication(db, attempt, call_id, destination, spool=True)
+    files = _verified_files(reserved, manifest_sha256, attempt)
     evidence, receipt = journal.process_evidence(attempt, call_id, destination, manifest_sha256)
     journal.commit_publication(attempt, call_id, receipt)
+    if reserved != destination:
+        # A retry in a new spool never refetches or moves the reserved
+        # publication. It copies the verified bytes and checks the copy
+        # against the same manifest before the host harvests its own spool.
+        import shutil
+
+        with TemporaryDirectory(dir=destination.parent) as temp:
+            staging = Path(temp)
+            for name in files:
+                (staging / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(reserved / name, staging / name)
+            copied = _verified_files(staging, manifest_sha256, attempt)
+            if (destination.is_symlink() or destination.exists()
+                    and (not destination.is_dir() or any(destination.iterdir()))):
+                raise MachineRunError("machine publication requires the exact attempt output directory")
+            _install(staging, destination)
+        files = {name: str(destination / name) for name in copied}
     return {"files": files, "manifest_sha256": manifest_sha256,
             "process_id": evidence.process_id, "returncode": evidence.returncode}
 
@@ -410,12 +463,16 @@ class SubmissionUncertain(MachineRunError):
 
 
 def _mark_paid_transport(journal, attempt):
-    """Distinguish a possible paid call from a reservation refused before transport."""
+    """Distinguish a possible paid call from a reservation refused before transport.
+
+    Idempotent per attempt: the paid boundary may be crossed once, and a second
+    crossing records the same possible call instead of failing the submission.
+    """
     with journal._transaction(attempt) as db:
         if journal._row(db, attempt)["call_id"] is not None:
             raise SubmissionUncertain("a competing lookup already recorded a provider call")
         db.execute("CREATE TABLE IF NOT EXISTS paid_transport (identity TEXT PRIMARY KEY)")
-        db.execute("INSERT INTO paid_transport VALUES(?)", (attempt.idempotency_key,))
+        db.execute("INSERT INTO paid_transport VALUES(?) ON CONFLICT DO NOTHING", (attempt.idempotency_key,))
 
 
 def paid_submission_pending(reference, *, attempt=None):
@@ -496,12 +553,14 @@ def run_per_call(machine, job, *, journal, destination, cancelled, poll_seconds,
             journal.reserve_machine(job, time.time())
             if destination.exists() and any(destination.iterdir()):
                 raise MachineRunError("machine destination is not empty")
-            submitting = False
+            reached_transport = False
 
             def check_paid_request():
-                # The cancellation callback can perform Runtime I/O. After it,
-                # reread the host-held approval and account (with expiry and
-                # bounds) and the admitted binding and request before transport.
+                # The last host check before transport. The adapter's cancellation
+                # read and its own policy revalidation run before this, so the
+                # host-held approval and account (with expiry and bounds) and the
+                # admitted binding and request are reread here, once, immediately
+                # before the provider is entered.
                 from astrid.core.generation.placement import PaidCallApproval
 
                 from .host_errors import HostError
@@ -520,22 +579,19 @@ def run_per_call(machine, job, *, journal, destination, cancelled, poll_seconds,
                         or job.require_attempt() != attempt or request != attempt.approval_sha256):
                     raise HostError("paid execution differs from the approved account, project, provider or request")
 
-            def submit_cancelled():
-                # The adapter revalidates policy and checks cancellation before
-                # it enters the provider. Failures up to this point are refusals.
-                nonlocal submitting
-                stop = cancelled()
-                if not stop and not submitting:
-                    if machine.paid:
-                        check_paid_request()
-                        _mark_paid_transport(journal, attempt)
-                    submitting = True
-                return stop
+            def before_paid_call():
+                # The provider is entered only after this returns, so everything
+                # before it stays a refusal and only what follows can be uncertain.
+                nonlocal reached_transport
+                if machine.paid:
+                    check_paid_request()
+                    _mark_paid_transport(journal, attempt)
+                reached_transport = True
 
             try:
-                call_id = machine.submit(job, cancelled=submit_cancelled)
+                call_id = machine.submit(job, cancelled=cancelled, before_paid_call=before_paid_call)
             except Exception as exc:
-                if not submitting:
+                if not reached_transport:
                     raise
                 call_id = _recover_submission(machine, attempt, submit_error=exc)
             _commit_submission(journal, attempt, call_id)

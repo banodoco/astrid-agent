@@ -88,6 +88,18 @@ def _transport_factory(backend: str) -> CommandTransport:
     return _ParityTransport(backend)
 
 
+def _managed_transport_factory(backend: str) -> CommandTransport:
+    """Plain production transport: no wrapper command substitution.
+
+    The real backend then uses the production ``AssetMaterializer``
+    (``needs_server`` is true), so root preparation serves its staging
+    directory through ``InvocationAssetServer`` on 127.0.0.1 for the
+    duration of the render.
+    """
+
+    return CommandTransport(backend)
+
+
 def _json(path: Path) -> dict:
     payload = json.loads(path.read_text(encoding="utf-8"))
     assert isinstance(payload, dict), f"fixture must be a JSON object: {path}"
@@ -167,6 +179,35 @@ def service(tmp_path: Path) -> RenderService:
 
 
 @pytest.fixture
+def service_managed_assets(tmp_path: Path) -> RenderService:
+    """Same isolated registries as ``service``, without the static wrapper.
+
+    Used only by ``test_element_only_ffmpeg_remotion_parity``: its timeline
+    carries an audio clip, and audio preparation requires the managed
+    asset server, which the static-public wrapper deliberately lacks.
+    With the plain transport the production materializer starts
+    ``InvocationAssetServer`` (loopback 127.0.0.1 only, no external
+    network) when ``materializer.needs_server`` is true, and the render's
+    own lifecycle closes it.  Every other test keeps the wrapper path.
+    The witness also supplies its silent audio through the production
+    host handoff (``materialized_root``/``materialized_objects`` on the
+    request), which is the only form the real materializer accepts.
+    """
+
+    extra_root = tmp_path / "extra-packs"
+    extra_root.mkdir()
+    shutil.copytree(RAW_PACK, extra_root / "raw_command")
+    registries = load_default_registries(
+        ROOT,
+        extra_pack_roots=(str(extra_root),),
+    )
+    return RenderService(
+        registries=registries,
+        transport_factory=_managed_transport_factory,
+    )
+
+
+@pytest.fixture
 def remotion_static_assets(monkeypatch: pytest.MonkeyPatch):
     """Use Remotion's bundle server where this harness forbids extra sockets."""
 
@@ -186,6 +227,8 @@ def _request(
     *,
     audio: AudioOwnership | None = None,
     backend_config: dict[str, dict] | None = None,
+    materialized_root: str | None = None,
+    materialized_objects: dict[str, str] | None = None,
 ) -> RenderRequest:
     return RenderRequest(
         schema_version=SCHEMA_VERSION,
@@ -194,6 +237,8 @@ def _request(
         output_name=output_name,
         audio=audio,
         backend_config=backend_config or {},
+        materialized_root=materialized_root,
+        materialized_objects=materialized_objects or {},
         metadata={"fixture": fixture, "gate": "renderer-parity"},
     )
 
@@ -208,6 +253,8 @@ def _render(
     output_name: str | None = None,
     audio: AudioOwnership | None = None,
     backend_config: dict[str, dict] | None = None,
+    materialized_root: str | None = None,
+    materialized_objects: dict[str, str] | None = None,
 ) -> tuple[Path, dict]:
     name = output_name or f"{fixture}-{selector.replace('.', '-')}.mp4"
     output = tmp_path / name
@@ -218,6 +265,8 @@ def _render(
             name,
             audio=audio,
             backend_config=backend_config,
+            materialized_root=materialized_root,
+            materialized_objects=materialized_objects,
         ),
         selector=selector,
         out_path=output,
@@ -424,6 +473,376 @@ def test_real_ffmpeg_renders_supported_semantic_variants(
     if fixture == "audio-reactive-colour":
         fragment = sidecar["backend_fragments"]["rendering.ffmpeg"]
         assert fragment["specialization"]["id"] == "audio-reactive-colour/v1"
+
+
+ELEMENT_ONLY_RECT = (40, 20, 80, 50)  # x, y, width, height on the 160x90 canvas
+ELEMENT_ONLY_COLOUR = (255, 0, 0)
+ELEMENT_ONLY_FRAMES = 10
+ELEMENT_ONLY_SILENCE_OBJECT = "object-silence"
+
+
+def _local_text_card_ref() -> dict:
+    """The local pack's ``text-card`` effect, pinned at its registered revision (a stale pin is refused)."""
+
+    from astrid.core.element import catalog as element_catalog
+
+    for descriptor in element_catalog.list_element_descriptors(include_shadowed=True):
+        if (descriptor["kind"], descriptor["id"], descriptor["packId"]) == ("effect", "text-card", "local"):
+            return {"id": "text-card", "kind": "effect", "packId": "local", "revision": descriptor["revision"]}
+    raise AssertionError("local text-card element not registered")
+
+
+def _element_only_root(parity_media: Path, tmp_path: Path) -> Path:
+    """Stage an element-only timeline: one Remotion element, no media clips."""
+
+    root = tmp_path / "element-only"
+    root.mkdir()
+    # Remotion always renders an audio track, so the picture-only element
+    # timeline carries one silent audio clip (no visual media clips).
+    shutil.copy2(parity_media / "silence.m4a", root / "silence.m4a")
+    # Derived managed form: the production AssetMaterializer rejects a
+    # bare ``file`` locator, while rendering.ffmpeg probes the local file.
+    # The witness therefore hands the staged bytes to the render request
+    # as a runtime-materialized object (the production host handoff),
+    # keyed by ELEMENT_ONLY_SILENCE_OBJECT under ``root``, and points
+    # ``file`` at that same attempt-local path inside the root.
+    (root / "assets.json").write_text(
+        json.dumps(
+            {
+                "assets": {
+                    "silence": {
+                        "file": str(root / "silence.m4a"),
+                        "media_id": ELEMENT_ONLY_SILENCE_OBJECT,
+                        "content_sha256": sha256_file(root / "silence.m4a"),
+                        "type": "audio/mp4",
+                        "duration": 2.0,
+                    }
+                }
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    staged = _json(parity_media / "media-only.timeline.json")
+    x, y, width, height = ELEMENT_ONLY_RECT
+    seconds = ELEMENT_ONLY_FRAMES / CANVAS["fps"]
+    timeline = {
+        "theme": "banodoco-default",
+        "theme_overrides": staged["theme_overrides"],
+        "tracks": [
+            {"id": "cards", "kind": "visual", "label": "Cards"},
+            {"id": "audio", "kind": "audio", "label": "Audio"},
+        ],
+        "clips": [
+            {
+                "id": "solid",
+                "track": "cards",
+                "clipType": "text-card",
+                "at": 0,
+                "hold": seconds,
+                "x": x,
+                "y": y,
+                "width": width,
+                "height": height,
+                # The public rendering-pack text-card has no ``background`` and fades glyphs in from frame 18, so
+                # a 10-frame clip never shows it. The local pack's card draws a full-bleed ``background`` rectangle
+                # when ``content`` is empty (``content`` is still required by the shared schema).
+                "elementRef": _local_text_card_ref(),
+                "params": {"content": "", "background": "#FF0000"},
+            },
+            {
+                "id": "audio_silence",
+                "track": "audio",
+                "clipType": "media",
+                "asset": "silence",
+                "at": 0,
+                "from": 0,
+                "to": seconds,
+                "speed": 1,
+                "volume": 0,
+            },
+        ],
+    }
+    (root / "element-only.timeline.json").write_text(
+        json.dumps(timeline, indent=2) + "\n", encoding="utf-8"
+    )
+    return root
+
+
+def _decode_frames(path: Path) -> list[bytes]:
+    raw = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(path),
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ],
+        check=True,
+        capture_output=True,
+    ).stdout
+    frame_size = CANVAS["width"] * CANVAS["height"] * 3
+    assert len(raw) % frame_size == 0, f"ragged frame bytes decoding {path}"
+    return [raw[i : i + frame_size] for i in range(0, len(raw), frame_size)]
+
+
+def _region_mean(frame: bytes, x0: int, y0: int, x1: int, y1: int) -> tuple[float, float, float]:
+    totals = [0, 0, 0]
+    count = 0
+    width = CANVAS["width"]
+    for row in range(y0, y1):
+        base = (row * width + x0) * 3
+        for offset in range(base, base + (x1 - x0) * 3, 3):
+            totals[0] += frame[offset]
+            totals[1] += frame[offset + 1]
+            totals[2] += frame[offset + 2]
+            count += 1
+    return tuple(total / count for total in totals)  # type: ignore[return-value]
+
+
+def _region_max_diff(a: bytes, b: bytes, x0: int, y0: int, x1: int, y1: int) -> int:
+    width = CANVAS["width"]
+    worst = 0
+    for row in range(y0, y1):
+        base = (row * width + x0) * 3
+        end = base + (x1 - x0) * 3
+        for offset in range(base, end):
+            worst = max(worst, abs(a[offset] - b[offset]))
+    return worst
+
+
+def _is_element_only_venue_refusal(exc: RendererException) -> bool:
+    # The static-public parity wrapper has no managed server for audio
+    # preparation. This exact fixture limitation is not measured parity.
+    # On the plain (managed-asset) transport path a venue that forbids
+    # loopback sockets instead fails to start InvocationAssetServer,
+    # which root preparation surfaces with this exact message; that is
+    # likewise a venue refusal, never measured parity.
+    return (
+        _is_managed_chromium_denial(exc)
+        or (
+            exc.error.kind == "protocol"
+            and exc.error.backend == "rendering.remotion"
+            and exc.error.message == "audio preparation requires the managed asset server"
+            and exc.error.details.get("error_type") == "ValueError"
+        )
+        or "Permission denied (1100): local HTTP asset server blocked:" in exc.error.message
+    )
+
+
+def _assert_element_only_venue_refusal(
+    exc: RendererException, output: Path, request: pytest.FixtureRequest,
+) -> None:
+    assert _is_element_only_venue_refusal(exc)
+    if _is_managed_chromium_denial(exc):
+        _assert_managed_chromium_denial(exc, output)
+    else:
+        assert not output.exists()
+        assert not Path(f"{output}.provenance.json").exists()
+        assert not list(output.parent.glob(f".{output.name}.render-service-*"))
+    request.node.user_properties.extend([
+        ("ea3c_outcome", "venue_refused"),
+        ("ea3c_refusal", exc.error.message),
+        ("ea3c_parity_measured", "false"),
+    ])
+    print(
+        f"EA-3c VENUE-REFUSED: {exc.error.message}; "
+        "frame count and pixel parity were not measured"
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "accepted"),
+    (
+        ({}, True),
+        ({"backend": "rendering.ffmpeg"}, False),
+        ({"kind": "internal"}, False),
+        ({"kind": "timeout"}, False),
+        ({"message": "audio managed source failed integrity check"}, False),
+        ({"message": "audio preparation requires the managed asset server: unexpected"}, False),
+        ({"details": {}}, False),
+        ({"details": {"error_type": "RuntimeError"}}, False),
+    ),
+)
+def test_element_only_venue_refusal_requires_exact_cause(overrides: dict, accepted: bool) -> None:
+    fields = {
+        "kind": "protocol",
+        "backend": "rendering.remotion",
+        "message": "audio preparation requires the managed asset server",
+        "details": {"error_type": "ValueError"},
+        **overrides,
+    }
+    exc = exception_from_error(make_renderer_error(**fields))
+    assert _is_element_only_venue_refusal(exc) is accepted
+
+
+@pytest.mark.ffmpeg
+def test_element_only_ffmpeg_remotion_parity(
+    parity_media: Path,
+    service_managed_assets: RenderService,
+    tmp_path: Path,
+    remotion_static_assets: None,
+    remotion_runtime_environment: None,
+    request: pytest.FixtureRequest,
+) -> None:
+    """Element-only witness (RS1.10): FFmpeg's element pass over black vs whole-timeline Remotion.
+
+    The same resolved snapshot (160x90 canvas, 10 fps, 10 frames, one solid red
+    ``text-card`` element and no media clips) is rendered through
+    ``rendering.ffmpeg`` (Remotion renders only the element window to an alpha
+    intermediate; FFmpeg composites it over a black spine) and through the old
+    whole-timeline ``rendering.remotion`` path.  Frame counts must match, the
+    solid interior must match the known colour in both outputs, and the only
+    explained full-frame difference is the background: transparent in the
+    intermediate, hence black under FFmpeg, while Remotion paints the theme
+    background.  Any other discrepancy fails here with the measured per-frame
+    RGB mean/max error in the assertion message. A recognized venue refusal
+    checks cleanup and records that parity was not measured.
+
+    Both renders go through ``service_managed_assets`` (plain production
+    transport, no static-public wrapper), so the real backend runs with
+    the managed loopback asset server that audio preparation requires.
+    A venue that blocks loopback sockets still ends in the recognised
+    venue refusal above, recorded as not measured.
+    """
+
+    root = _element_only_root(parity_media, tmp_path)
+    materialized_objects = {
+        ELEMENT_ONLY_SILENCE_OBJECT: str(root / "silence.m4a"),
+    }
+    remotion_expected = tmp_path / "element-only-remotion.mp4"
+    try:
+        remotion_out, remotion_sidecar = _render(
+            service_managed_assets,
+            root,
+            tmp_path,
+            "element-only",
+            "rendering.remotion",
+            output_name=remotion_expected.name,
+            audio=AudioOwnership.RENDERED,
+            backend_config={
+                "rendering.remotion": {
+                    "project_dir": str(REMOTION),
+                    "composition_id": "TimelineComposition",
+                }
+            },
+            materialized_root=str(root),
+            materialized_objects=materialized_objects,
+        )
+    except RendererException as exc:
+        if not _is_element_only_venue_refusal(exc):
+            raise
+        _assert_element_only_venue_refusal(exc, remotion_expected, request)
+        return
+    ffmpeg_expected = tmp_path / "element-only-ffmpeg.mp4"
+    try:
+        ffmpeg_out, ffmpeg_sidecar = _render(
+            service_managed_assets,
+            root,
+            tmp_path,
+            "element-only",
+            "rendering.ffmpeg",
+            output_name=ffmpeg_expected.name,
+            audio=AudioOwnership.RENDERED,
+            backend_config={
+                "rendering.ffmpeg": {
+                    "remotion": {
+                        "project_dir": str(REMOTION),
+                        "composition_id": "TimelineComposition",
+                    }
+                }
+            },
+            materialized_root=str(root),
+            materialized_objects=materialized_objects,
+        )
+    except RendererException as exc:
+        if not _is_element_only_venue_refusal(exc):
+            raise
+        _assert_element_only_venue_refusal(exc, ffmpeg_expected, request)
+        return
+
+    assert remotion_sidecar["routing"]["resolved_backends"] == ["rendering.remotion"]
+    assert ffmpeg_sidecar["routing"]["resolved_backends"] == ["rendering.ffmpeg"]
+    fragment = ffmpeg_sidecar["backend_fragments"]["rendering.ffmpeg"]
+    assert [w["clip_ids"] for w in fragment["element_windows"]] == [["solid"]]
+
+    remotion_frames = _decode_frames(remotion_out)
+    ffmpeg_frames = _decode_frames(ffmpeg_out)
+    assert len(remotion_frames) == len(ffmpeg_frames) == ELEMENT_ONLY_FRAMES, (
+        f"frame counts differ: remotion={len(remotion_frames)} ffmpeg={len(ffmpeg_frames)}"
+    )
+
+    x, y, width, height = ELEMENT_ONLY_RECT
+    inset = 10  # stay clear of rect edges and chroma subsampling bleed
+    inner = (x + inset, y + inset, x + width - inset, y + height - inset)
+    known = ELEMENT_ONLY_COLOUR
+    per_frame: list[str] = []
+    background_per_frame: list[str] = []
+    for index, (remotion_frame, ffmpeg_frame) in enumerate(
+        zip(remotion_frames, ffmpeg_frames, strict=True)
+    ):
+        total = 0
+        worst = 0
+        for offset in range(len(remotion_frame)):
+            diff = abs(remotion_frame[offset] - ffmpeg_frame[offset])
+            total += diff
+            worst = max(worst, diff)
+        mean = total / len(remotion_frame)
+        interior_max = _region_max_diff(remotion_frame, ffmpeg_frame, *inner)
+        per_frame.append(
+            f"frame {index}: mean={mean:.3f} max={worst} interior_max={interior_max}"
+        )
+        for label, frame in (("remotion", remotion_frame), ("ffmpeg", ffmpeg_frame)):
+            # Solid interior: opaque pixels at the known colour (the card
+            # background and/or its glyph ink) must be present in both outputs.
+            ink = 0
+            for row in range(inner[1], inner[3]):
+                base = (row * CANVAS["width"] + inner[0]) * 3
+                for offset in range(base, base + (inner[2] - inner[0]) * 3, 3):
+                    if all(
+                        abs(frame[offset + c] - known[c]) <= 8 for c in range(3)
+                    ):
+                        ink += 1
+            assert ink >= 50, (
+                f"{label} frame {index} interior has only {ink} pixels within 8/255 "
+                f"of known colour {known}; " + "; ".join(per_frame)
+            )
+        assert interior_max <= 8, (
+            f"frame {index}: interior RGB max error {interior_max} exceeds 8/255; "
+            f"mean={mean:.3f} max={worst}; " + "; ".join(per_frame)
+        )
+        # The transparent element background is black in the FFmpeg output and
+        # the theme background (#050814) in the Remotion output; that delta is
+        # the only explained full-frame difference.
+        ffmpeg_bg = _region_mean(ffmpeg_frame, 0, 0, 5, 5)
+        remotion_bg = _region_mean(remotion_frame, 0, 0, 5, 5)
+        background_per_frame.append(
+            f"frame {index}: ffmpeg_bg={ffmpeg_bg} remotion_bg={remotion_bg}"
+        )
+        assert all(abs(v) <= 8 for v in ffmpeg_bg), (
+            f"frame {index}: ffmpeg transparent background {ffmpeg_bg} is not black "
+            f"(within 8/255); " + "; ".join(per_frame)
+        )
+        assert all(abs(v - want) <= 8 for v, want in zip(remotion_bg, (5, 8, 20), strict=True)), (
+            f"frame {index}: remotion background {remotion_bg} is not the theme "
+            f"background (5, 8, 20) within 8/255; " + "; ".join(per_frame)
+        )
+        assert mean <= 12, (
+            f"frame {index}: unexplained full-frame mean RGB error {mean:.3f} "
+            f"(background black-vs-theme delta accounts for about 8); "
+            + "; ".join(per_frame)
+        )
+
+    request.node.user_properties.extend([
+        ("ea3c_outcome", "measured"),
+        ("ea3c_parity_measured", "true"),
+        ("ea3c_remotion_frames", str(len(remotion_frames))),
+        ("ea3c_ffmpeg_frames", str(len(ffmpeg_frames))),
+        ("ea3c_per_frame", "; ".join(per_frame)),
+        ("ea3c_background", "; ".join(background_per_frame)),
+    ])
+    print(
+        f"EA-3c MEASURED: remotion_frames={len(remotion_frames)} "
+        f"ffmpeg_frames={len(ffmpeg_frames)}; " + "; ".join(per_frame)
+        + "; backgrounds: " + "; ".join(background_per_frame)
+    )
 
 
 @pytest.mark.ffmpeg

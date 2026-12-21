@@ -20,6 +20,22 @@ def prepare_machine_inputs(terminal, inputs, build_context, baseline):
     terminal["machine_input_baseline"] = baseline
 
 
+# A paid refusal names the one field that disagreed: it is a custody refusal, never a retry.
+# The quoted dry run is the cheapest record of the request digest, so its hint names the seed
+# pin and the input files that change it.
+_QUOTE_REPLAY_HINT = ("hint: ensure all inputs including --input seed=<N> and input file contents "
+                      "match the quoted dry-run")
+# (MachineAttempt field, the dimension a person can act on)
+_APPROVAL_IDENTITY = (("account_id", "provider account"), ("project_id", "project"),
+                      ("provider_binding", "machine/pack binding"))
+
+
+def _paid_mismatch(dimension: str) -> HostError:
+    """One refusal naming the exact approved dimension that disagreed."""
+    hint = f" ({_QUOTE_REPLAY_HINT})" if dimension == "build or inputs" else ""
+    return HostError(f"paid execution differs from the approved {dimension}{hint}")
+
+
 def _check_paid_job(job, task_data, metadata):
     """Rebuild the approved request using host evidence, never worker declarations."""
     from astrid.core.generation.placement import PaidCallApproval, paid_request_sha256
@@ -47,9 +63,11 @@ def _check_paid_job(job, task_data, metadata):
         if paid_submission_pending(job.policy["approval_ref"], attempt=attempt):
             raise SubmissionUncertain(f"{exc} with an outstanding provider call") from exc
         raise HostError(str(exc)) from exc
-    if (approval.account_id != attempt.account_id or approval.project_id != attempt.project_id
-            or approval.provider_binding != attempt.provider_binding or approval.request_sha256 != request):
-        raise HostError("paid execution differs from the approved account, project, provider, build or inputs")
+    for field, dimension in _APPROVAL_IDENTITY:
+        if getattr(approval, field) != getattr(attempt, field):
+            raise _paid_mismatch(dimension)
+    if approval.request_sha256 != request:
+        raise _paid_mismatch("build or inputs")
 
 
 class _PaidCallJournal(SQLiteMachineAttemptJournal):
@@ -69,8 +87,9 @@ class _PaidCallJournal(SQLiteMachineAttemptJournal):
                 approval = PaidCallApproval.read(self._approval_ref)
             except ValueError as exc:
                 raise HostError(str(exc)) from exc
-            if (approval.account_id, approval.project_id, approval.provider_binding) != attempt.key[:3]:
-                raise HostError("paid execution differs from the approved account, project or provider")
+            for field, dimension in _APPROVAL_IDENTITY:
+                if getattr(approval, field) != getattr(attempt, field):
+                    raise _paid_mismatch(dimension)
             return approval
 
         # Commit the grant before the ordinary submit intent. A crash between
@@ -167,10 +186,13 @@ def _admit_machine_job(owner, selected, task_data, policy, inputs, *, root, task
 def run_machine_job_in_scope(host, record, task_data, policy, target_context, inputs, *, root, output_root,
                              cancelled, cancel_signal, task_id, attempt_id, fence, terminal):
     """Bind the driver selected alongside its owner and return the fetched outputs for harvest."""
+    import time
+
+    from astrid.core.contracts.errors import AstridError
     from astrid.core.foundation.paths import REPO_ROOT
 
     from . import phase_timing
-    from .machine_run import run_on_machine
+    from .machine_run import MachineRunCancelled, run_on_machine
 
     if record.id != "vibecomfy.run":
         raise HostError("only generation runs on a rented machine")
@@ -218,12 +240,50 @@ def run_machine_job_in_scope(host, record, task_data, policy, target_context, in
     recorder = getattr(machine, "failure_recorder", None)
     failed = recorder(job, lambda: terminal.get("machine"), job.timing) if callable(recorder) else None
 
+    poll_seconds = float(filesystem.environ.get("ASTRID_MACHINE_POLL_SECONDS") or 5.0)
+
+    def sibling_publication():
+        """The receipt of a publication a sibling retry of this attempt reserved, else None."""
+        from astrid.core.foundation.hash import canonical_json_digest
+
+        try:
+            with journal._transaction(job.attempt) as db:
+                row = journal._row(db, job.attempt)
+        except Exception:  # noqa: BLE001 - an unreadable or missing row means no sibling publication
+            return None
+        if row["destination"] is None or row["destination"] == canonical_json_digest(str(output_root)):
+            return None
+        return row["receipt"] or ""
+
+    # Retries of one attempt run in separate spools. A retry that loses the
+    # reservation never fetches or publishes its own result. It reconciles
+    # the reserved one, waits (bounded) while a sibling installs it, and
+    # stands down once that sibling acknowledged it: then the publication
+    # and its Runtime settlement belong to the sibling, not to this host.
+    recovery_deadline = time.monotonic() + float(
+        filesystem.environ.get("ASTRID_MACHINE_RECOVERY_SECONDS") or 30.0)
     try:
-        fetched = run_on_machine(
-            machine, job, destination=output_root, cancelled=cancelled,
-            poll_seconds=float(filesystem.environ.get("ASTRID_MACHINE_POLL_SECONDS") or 5.0),
-            on_claim=claimed, on_failure=failed, journal=journal,
-        )
+        while True:
+            try:
+                fetched = run_on_machine(
+                    machine, job, destination=output_root, cancelled=cancelled,
+                    poll_seconds=poll_seconds, on_claim=claimed, on_failure=failed, journal=journal,
+                )
+                break
+            except (AstridError, OSError, ValueError) as exc:
+                if isinstance(exc, MachineRunCancelled) or journal is None:
+                    raise
+                receipt = sibling_publication()
+                if receipt:
+                    from .generic_host import HostLeaseLost
+
+                    reason = "a sibling retry of this attempt holds its acknowledged machine publication"
+                    terminal.update(recorded=True, status="failed", settled=False, retain_spool=True,
+                                    error=HostLeaseLost(reason), disposition="authority_refused")
+                    raise HostLeaseLost(reason) from exc
+                if receipt is None or time.monotonic() >= recovery_deadline:
+                    raise
+                time.sleep(min(poll_seconds, 0.25))
     finally:
         # Deferred cleanup may still hold the lease active at publication.
         phase_timing.attach(terminal.get("machine"), job.timing)
