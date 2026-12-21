@@ -501,7 +501,11 @@ def test_png_overlay_command_preserves_current_text_audio_input_order(tmp_path: 
         ("missing_video_stream", "no video stream"),
         ("missing_audio_stream", "no audio stream"),
         ("missing_binary", "required binary is unavailable"),
-        ("window", "frame windows"),
+        # A window this renderer cannot honour exactly is still refused; a
+        # window it can honour is served by re-encoding the cut (see
+        # test_ffmpeg_window_support.py).
+        ("window_rate", "but the timeline renders at 30 fps"),
+        ("window_beyond_clock", "beyond the timeline's"),
     ],
 )
 def test_support_fails_closed_for_every_unsupported_semantic(
@@ -569,14 +573,15 @@ def test_support_fails_closed_for_every_unsupported_semantic(
         probes["audio.wav"] = _audio_probe(present=False)
     elif case == "missing_binary":
         which = lambda binary: None if binary == "ffmpeg" else "/usr/bin/ffprobe"
-    elif case == "window":
+    elif case == "window_rate":
         request = _request(
             tmp_path,
-            window=FrameWindow(
-                start_frame=0,
-                end_frame=30,
-                fps_rational=(30, 1),
-            ),
+            window=FrameWindow(start_frame=0, end_frame=24, fps_rational=(24, 1)),
+        )
+    elif case == "window_beyond_clock":
+        request = _request(
+            tmp_path,
+            window=FrameWindow(start_frame=0, end_frame=600, fps_rational=(30, 1)),
         )
 
     report = _evaluate(
