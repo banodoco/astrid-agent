@@ -973,12 +973,16 @@ def test_active_claim_handle_refuses_before_any_provider_boundary(
         asyncio.run(claim._claim(_args(handle_path)))
 
 
-# D5: test_wait_forever_is_explicit_and_storage_help_names_override is retired (Plan 91 AG-P1).
-# `--wait-forever` and the `--storage-name` help text left `_parser()` before the Release 17 promote
-# (4b85af529); an unbounded wait is `--max-wait-seconds 0`, and the removed flag is refused by
-# test_unbounded_wait_requires_explicit_flag[arguments2] (green). The sibling nodes
-# [arguments0]/[arguments1] are red on the Phase 0 ceiling (ci:C66, AG-C142) and are not part of
-# this retirement.
+def test_wait_forever_is_explicit_and_storage_help_names_override():
+    # D5: only the `--wait-forever` half is retired (Plan 91 AG-P1). An unbounded wait is
+    # `--max-wait-seconds 0` since 30af70b47, and the removed flag is refused by
+    # test_unbounded_wait_requires_explicit_flag[arguments2] (green). `--storage-name` is live
+    # (`_parser()` registers it, `_claim` consumes it), so its assertion is restored here rather
+    # than deleted. The sibling nodes [arguments0]/[arguments1] stay red on the Phase 0 ceiling
+    # (ci:C12, AG-P1).
+    parser = claim._parser()
+    assert parser.parse_args(["--storage-name", "storage"]).storage_name == "storage"
+    assert "--storage-name" in parser.format_help()
 
 
 @pytest.mark.parametrize('transport,phase', [

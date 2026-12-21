@@ -480,8 +480,9 @@ def test_training_run_live_mocked_pauses_at_review_gate_without_teardown(tmp_pat
 # test_training_run_live_missing_handle_path_writes_recoverable_state_without_teardown. Since
 # 30af70b47 (04_G17_HONEST_AVAILABILITY) `_cmd_run` refuses at entry through
 # `require_action_available("training.checkpoint_review_sampler")`, which astrid/packs/training/pack.yaml
-# declares unavailable. That refusal is asserted by
-# tests/packs/builtin/test_training_run_ai_toolkit_support.py::
+# declares unavailable. That training-run refusal (rc 2, `generation_action_unavailable`) is asserted by
+# tests/packs/builtin/test_training_run_ai_toolkit_support.py:142-151::
+# test_training_public_action_refuses_before_loading_config_or_provisioning, not the review-side
 # test_checkpoint_review_sampler_is_declared_unavailable_before_remote_work.
 
 
