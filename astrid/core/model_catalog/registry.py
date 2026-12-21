@@ -109,7 +109,32 @@ class ModelRegistry:
         project_root: str | Path = REPO_ROOT,
         extra_pack_roots: tuple[str, ...] = (),
     ) -> ModelRegistry:
-        """Load the shipped ``models.yaml`` from the catalog directory."""
+        """Load ``models.yaml`` and its pack-contributed backends, once per scope.
+
+        The catalog is a pure projection of the pack roots, so a discovery
+        scope reuses one load instead of re-reading ``models.yaml`` and
+        re-scanning every pack per call; an edited or added pack changes the
+        fingerprint and the catalog is re-loaded, keeping the content
+        guarantee. Outside a scope this is the historical plain load.
+        """
+        from astrid.core.pack.discovery import reuse_discovery
+
+        extra = tuple(extra_pack_roots)
+        return reuse_discovery(
+            ("model-registry", str(project_root), extra),
+            lambda: cls._load_default(project_root=project_root, extra_pack_roots=extra),
+            project_root=project_root,
+            extra_pack_roots=extra,
+        )
+
+    @classmethod
+    def _load_default(
+        cls,
+        *,
+        project_root: str | Path = REPO_ROOT,
+        extra_pack_roots: tuple[str, ...] = (),
+    ) -> ModelRegistry:
+        """Read ``models.yaml`` and validate it against the discovered packs."""
         yaml_path = Path(__file__).resolve().parent / "models.yaml"
         if not yaml_path.is_file():
             raise AstridError(

@@ -101,6 +101,12 @@ def _scope_of(pack_dir: Path, roots: Sequence[Root]) -> str:
 
 _MACHINE_IMPORT_LOCK = RLock()
 
+# One parse per process per manifest set: `load()` keys this by the manifest
+# fingerprint below, so registries built in the same process share the parse
+# and re-parse only when the manifests change on disk.
+_PARSED_SNAPSHOTS: dict[Any, "_Snapshot"] = {}
+_MAX_PARSED_SNAPSHOTS = 8
+
 
 def _import_ref(ref: Ref, *, machine_source: tuple[str, bytes] | None = None) -> Any:
     """Import a reference lazily. A file is loaded under a unique module name; ``attr`` is then looked up."""
@@ -267,7 +273,11 @@ class ExtensionRegistry:
         for m, _pack in items:
             try:
                 st = m.path.stat()
-                stamp: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+                # Kind, size, mtime and ctime: ctime cannot be restored by
+                # ``os.utime``, so a same-size edit with a rewritten timestamp
+                # still changes the key. Nothing here reads manifest contents;
+                # the parse below is the only reader, and only on a miss.
+                stamp: tuple[int, int, int] | None = (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
             except OSError:
                 stamp = None
             files.append((str(m.path), stamp))
@@ -295,7 +305,16 @@ class ExtensionRegistry:
         items = self._collect(packs, sdk_pack)
         key = self._fingerprint(roots, packs, items)
         if refresh or self._snap is None or key != self._snap_key:
-            self._snap = _parse(items)
+            # One parse per process per manifest set: a fresh registry that
+            # discovers the same manifests adopts the published snapshot
+            # instead of re-reading them. ``refresh=True`` always re-parses.
+            snapshot = None if refresh else _PARSED_SNAPSHOTS.get(key)
+            if snapshot is None:
+                snapshot = _parse(items)
+                if len(_PARSED_SNAPSHOTS) >= _MAX_PARSED_SNAPSHOTS:
+                    _PARSED_SNAPSHOTS.clear()
+                _PARSED_SNAPSHOTS[key] = snapshot
+            self._snap = snapshot
             self._snap_key = key
             self._loaded.clear()
             self._runtime_failed.clear()
