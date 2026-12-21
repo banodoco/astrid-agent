@@ -100,10 +100,12 @@ def _normalized_build_bundle(built: Mapping[str, Any], job_dir: Path) -> Path:
     graph = built.get("workflow")
     if graph is not None:
         try:
-            supplied = _canonical_bundle_value(load_workflow_path(workflow, job_dir / "bundle-load")).workflow
+            loaded = load_workflow_path(workflow, job_dir / "bundle-load")
+            supplied = _canonical_bundle_value(loaded.resolved).workflow
         except Exception as exc:  # noqa: BLE001 - an unreadable bundle is a clean refusal
             raise JobFileError(f"entry build returned an unreadable bundle: {exc}") from exc
-        if _canonical_bundle_value(graph).workflow != supplied:
+        returned = _canonical_bundle_value(graph).workflow
+        if returned.canonical_semantic_bytes() != supplied.canonical_semantic_bytes():
             raise JobInputError("entry build bundle differs from the returned graph")
     return path
 
