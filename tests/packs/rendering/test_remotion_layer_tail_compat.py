@@ -13,6 +13,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import tarfile
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -198,20 +199,19 @@ def _duration_chunk(archive: Path) -> bytes:
     cannot name one; it reads the dist chunk that exports ``_DURATION_SYMBOL`` instead.
     """
 
-    members = subprocess.run(
-        ["tar", "-tf", str(archive)], check=True, capture_output=True, text=True,
-    ).stdout.split()
     found: bytes | None = None
-    for member in members:
-        name = member.rsplit("/", 1)[-1]
-        if not (member.startswith("package/dist/") and name.startswith("chunk-") and name.endswith(".js")):
-            continue
-        body = subprocess.run(
-            ["tar", "-xOf", str(archive), member], check=True, capture_output=True,
-        ).stdout
-        if _DURATION_SYMBOL.encode() in body:
-            assert found is None, f"more than one dist chunk exports {_DURATION_SYMBOL}"
-            found = body
+    with tarfile.open(archive, "r:gz") as package:
+        for member in package.getmembers():
+            name = member.name.rsplit("/", 1)[-1]
+            if not (member.name.startswith("package/dist/") and name.startswith("chunk-")
+                    and name.endswith(".js")):
+                continue
+            extracted = package.extractfile(member)
+            assert extracted is not None, member.name
+            body = extracted.read()
+            if _DURATION_SYMBOL.encode() in body:
+                assert found is None, f"more than one dist chunk exports {_DURATION_SYMBOL}"
+                found = body
     assert found is not None, f"no dist chunk exports {_DURATION_SYMBOL} in {archive.name}"
     return found
 
