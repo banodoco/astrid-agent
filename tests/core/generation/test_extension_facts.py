@@ -14,6 +14,7 @@ from astrid.core.generation.engine_facts import comfyui_facts
 from astrid.core.pack.identity import pack_digest, read_pin
 from astrid.core.pack.transaction import read_group
 from tests.core.extensions.test_installed_provider_host import (
+    _host_dependency,
     installed_metadata_statuses,  # noqa: F401 - shared fixture
 )
 from tests.core.pack.test_transaction import (
@@ -26,7 +27,7 @@ from tests.core.pack.test_transaction import (
 
 
 @pytest.fixture
-def installed_provider(tmp_path, monkeypatch):
+def installed_provider(tmp_path, monkeypatch, steerable_motion_host):
     """Publish the maintained provider fixture as an exact real Git group."""
     source = Path(__file__).resolve().parents[2] / "fixtures/h3_provider/fixture"
     repository = Repository(tmp_path / "provider-repository")
@@ -45,7 +46,7 @@ def installed_provider(tmp_path, monkeypatch):
         repository, collection, packs={"fixture": "packs/fixture"},
         expected_digests={"fixture": digest},
         consent=lambda preview: consent.append(preview) or True,
-        refresh=accepted_refresh,
+        refresh=accepted_refresh, **_host_dependency(steerable_motion_host),
     )
     assert consent, "the group must pass through ordinary consent"
     assert set(result.paths) == {"fixture"}

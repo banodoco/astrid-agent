@@ -1888,7 +1888,7 @@ def test_source_bound_installer_then_h3_held_accounting(tmp_path, monkeypatch, f
     ({"id": "timeline", "modality": "video"}, None),
     ({"asset": "timeline", "inspection": {"modality": "video"}}, None),
     ("timeline", None)])
-def test_review_derivative_prefers_v2_timeline_video(tmp_path, monkeypatch, binding, modality):
+def test_review_derivative_prefers_v2_timeline_video(tmp_path, monkeypatch, binding, modality, steerable_motion_host):
     assets = tmp_path / "inputs/assets"
     assets.mkdir(parents=True)
     reference, timeline = assets / "reference.png", assets / "timeline.mp4"
@@ -1899,7 +1899,8 @@ def test_review_derivative_prefers_v2_timeline_video(tmp_path, monkeypatch, bind
     if modality:
         row["modality"] = modality
     value = REQUEST | {"media": [*REQUEST["media"], row]}
-    from astrid.packs.h3_av.shared.request_v2 import normalize_v2
+    from tests.helpers.steerable_motion import import_module
+    normalize_v2 = import_module(steerable_motion_host, "generation.request_v2").normalize_v2
     normalize_v2(value)
     request.write_text(json.dumps(value))
     session = object.__new__(ps.JobListSession)
@@ -1919,13 +1920,14 @@ def test_review_derivative_prefers_v2_timeline_video(tmp_path, monkeypatch, bind
 
 
 @pytest.mark.parametrize("mask", ["mask", {"asset": {"id": "mask", "modality": "image"}}])
-def test_job_manifest_requires_public_v2_object_and_mask_bindings(tmp_path, mask):
+def test_job_manifest_requires_public_v2_object_and_mask_bindings(tmp_path, mask, steerable_motion_host):
     manifest, document = make_manifest(tmp_path)
     request = REQUEST | {"media": [
         {"id": "shot", "asset": {"id": "source", "modality": "video"},
          "role": "timeline", "at": 0, "range": [0, 9],
          "edit": [{"stream": "video", "during": [1, 2], "mask": mask}]}]}
-    from astrid.packs.h3_av.shared.request_v2 import normalize_v2
+    from tests.helpers.steerable_motion import import_module
+    normalize_v2 = import_module(steerable_motion_host, "generation.request_v2").normalize_v2
     normalize_v2(request)
     (tmp_path / "request.json").write_text(json.dumps(request))
     document["jobs"][0]["assets"] = {"source": "reference.png"}

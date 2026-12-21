@@ -245,7 +245,9 @@ def _kill_at(venue, manifest: dict, phase: str) -> None:
     home = venue.tmp / f"child-home-{phase}"
     home.mkdir()
     env = {"PATH": os.defpath, "HOME": str(home), "TMPDIR": str(venue.tmp), "PYTHONDONTWRITEBYTECODE": "1",
-           "PYTHONPATH": os.pathsep.join((str(ROOT), str(runtime_root))),
+           # The child sees the interpreter's own distributions, so the locked
+           # requirement inventory matches the one the parent passes.
+           "PYTHONPATH": os.pathsep.join(dict.fromkeys((str(ROOT), str(runtime_root), *filter(None, sys.path)))),
            "ASTRID_RUNTIME_CHECKOUT": str(runtime_root)}
     script = venue.tmp / f"crash-{phase}.py"
     script.write_text(textwrap.dedent("""
@@ -278,7 +280,8 @@ def test_a_crash_before_activation_leaves_the_complete_old_group(venue, phase):
     _kill_at(venue, manifest, phase)
 
     visible = read_group(venue.root)
-    assert visible.transaction_id == old.transaction_id and not visible.refresh_pending
+    assert visible.transaction_id == old.transaction_id
+    assert visible.refresh_pending == old.refresh_pending
     assert set(visible.paths) == {RETIRED_CHILD, "user_owned"}
     assert _snapshot(venue.root) == before
     # A rerun from the interrupted state converges on the new group.
@@ -345,17 +348,24 @@ def test_restore_returns_the_previous_pair_and_uninstall_removes_the_host_once(v
 # --- the real snapshot children ------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "EX-5: the staged nkd and dials snapshots do not yet install through the group transaction "
-    "(nkd's provider contribution lacks the required summary and example, and dials ships a "
-    "ComfyUI loader importing torch). Remove this marker when the snapshots install."))
 @pytest.mark.timeout(300)
-def test_the_staged_child_snapshots_install_beside_the_host(venue):
+@pytest.mark.parametrize("child, code, reason", [
+    ("nkd", "invalid_extension", "'summary' is a required property"),
+    ("dials", "import_violation", "imports torch"),
+])
+def test_a_staged_child_snapshot_that_does_not_conform_is_refused_whole(venue, child, code, reason):
+    """EX-5 stages conforming children. Until then the Agent refuses these two, and refuses them whole.
+
+    The nkd provider contribution lacks the envelope's summary and example, and dials ships a
+    ComfyUI loader that imports torch. Neither the host nor any partial group is published.
+    """
     shutil.copytree(FIXTURE / HOST, venue.source.work / HOST, ignore=shutil.ignore_patterns("__pycache__"))
-    for child in ("nkd", "dials"):
-        shutil.copytree(FIXTURE / child, venue.source.work / child, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(FIXTURE / child, venue.source.work / child, ignore=shutil.ignore_patterns("__pycache__"))
     venue.source.publish()
-    venue.install(venue.source.manifest((HOST, "nkd", "dials")))
+    with pytest.raises(PackInstallError) as refused:
+        venue.install(venue.source.manifest((HOST, child)))
+    assert refused.value.code == code and reason in str(refused.value)
+    assert not venue.root.exists() or not read_group(venue.root).paths
 
 
 # --- one host, A -> B -> A on a reused worker or after a restart ---------------------

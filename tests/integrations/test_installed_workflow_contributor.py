@@ -284,7 +284,7 @@ def test_no_h3_source_present_for_the_independent_run(world, tmp_path):
         "spec.loader.exec_module(module)\n"
         f"built = module.build({{'prompt': 'a kite', 'branch': True}}, {{}}, Path({str(tmp_path)!r}))\n"
         "assert set(built) == {'workflow', 'bindings', 'plan'}, sorted(built)\n"
-        "leaked = [name for name in sys.modules if name == 'h3_av' or name.startswith('h3_av.')]\n"
+        "leaked = [name for name in sys.modules if name.partition('.')[0] in {'h3_av', 'steerable_motion', 'generation', 'h3', 'providers'}]\n"
         "assert not leaked, leaked\n"
         "print('cold-ok')\n"
     )

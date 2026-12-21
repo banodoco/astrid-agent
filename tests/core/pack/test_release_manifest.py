@@ -528,17 +528,17 @@ def test_h3_nkd_frozen_release_pin_group(tmp_path):
     from tests.core.pack.test_defaults import Repository as DefaultRepository
     from tests.core.pack.test_transaction import tree_snapshot
 
-    checkout = Path(__file__).resolve().parents[3]
+    from tests.core.pack.test_defaults import HOST_PACKAGES, stage_default_group
+
     repo = DefaultRepository(tmp_path / "source")
     repo.write_pack("astrid_motion", "synthetic motion control, not the released motion pack\n")
-    shutil.copytree(checkout / "tests/fixtures/h3_nkd_package/h3_nkd_steering",
-                    repo.work / "h3_nkd_steering")
+    stage_default_group(repo)
     repo.publish()
-    data = repo.defaults_manifest(("astrid_motion", "h3_nkd_steering"))
+    data = repo.defaults_manifest(("astrid_motion", "steerable_motion", "nkd"))
     root = tmp_path / "Astrid/packs"
     previews, receipts = [], []
     result = install_release_manifest(
-        manifest=data, packs_root=root,
+        manifest=data, packs_root=root, python_packages=HOST_PACKAGES,
         consent=lambda preview: previews.append(preview) or True,
         on_prepared=receipts.append)
     assert result.revision == 1
@@ -550,26 +550,26 @@ def test_h3_nkd_frozen_release_pin_group(tmp_path):
     for pack_id, pin in data["packs"].items():
         installed = verify_release_default(root / pack_id, pin)
         assert receipts[0]["pins"][pack_id] == installed == previews[0]["packs"][pack_id]["after"]
-    assert previews[0]["packs"]["h3_nkd_steering"]["permissions"] == []
+    assert previews[0]["packs"]["nkd"]["permissions"] == []
     before = tree_snapshot(root)
-    bad = {**data, "packs": {**data["packs"], "h3_nkd_steering": {
-        **data["packs"]["h3_nkd_steering"], "digest": "0" * 64}}}
+    bad = {**data, "packs": {**data["packs"], "nkd": {
+        **data["packs"]["nkd"], "digest": "0" * 64}}}
     with pytest.raises(PackInstallError) as failure:
-        install_release_manifest(manifest=bad, packs_root=root)
+        install_release_manifest(manifest=bad, packs_root=root, python_packages=HOST_PACKAGES)
     assert failure.value.code == "pin_mismatch"
     assert tree_snapshot(root) == before
 
-    # Separate requested roots from approved candidates: H3's actual bundled
-    # declaration is the only route by which the omitted root can join.
+    # Separate requested roots from approved candidates: the Steerable Motion host's
+    # actual declaration is the only route by which the omitted root can join.
     soft_root = tmp_path / "soft/packs"
     soft = install_release_manifest(
-        manifest={**data, "requested_packs": ["astrid_motion"]}, packs_root=soft_root)
-    assert soft.default_addons.pack_ids == ("astrid_motion", "h3_nkd_steering")
+        manifest={**data, "requested_packs": ["astrid_motion", "steerable_motion"]}, packs_root=soft_root, python_packages=HOST_PACKAGES)
+    assert soft.default_addons.pack_ids == ("astrid_motion", "nkd", "steerable_motion")
     assert set(soft.paths) == set(data["packs"])
-    install_group(source="", packs={}, packs_root=soft_root, python_packages={},
-                  remove=("h3_nkd_steering",))
+    install_group(source="", packs={}, packs_root=soft_root, python_packages=HOST_PACKAGES,
+                  remove=("nkd",))
     opt_out = install_release_manifest(
-        manifest={**data, "requested_packs": ["astrid_motion"]}, packs_root=soft_root)
-    assert set(opt_out.paths) == {"astrid_motion"}
-    assert ("h3_av", "h3_nkd_steering", "removed") in opt_out.default_addons.skipped
-    assert read_group(soft_root).removals == ("h3_nkd_steering",)
+        manifest={**data, "requested_packs": ["astrid_motion", "steerable_motion"]}, packs_root=soft_root, python_packages=HOST_PACKAGES)
+    assert set(opt_out.paths) == {"astrid_motion", "steerable_motion"}
+    assert ("steerable_motion", "nkd", "removed") in opt_out.default_addons.skipped
+    assert read_group(soft_root).removals == ("nkd",)

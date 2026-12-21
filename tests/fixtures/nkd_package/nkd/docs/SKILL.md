@@ -1,5 +1,5 @@
 ---
-name: h3_nkd_steering
+name: nkd
 description: Identify the independently pinned NKD steering provider and its availability for H3.
 ---
 

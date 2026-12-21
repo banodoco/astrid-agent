@@ -419,10 +419,11 @@ def _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, extra_class
         return invoke(capability, **kwargs)
     client.invoke_result = bounded
     packs = Path(__file__).resolve().parents[2] / "astrid" / "packs"
+    h3_pack = Path(os.environ["ASTRID_PACKS_PATH"]) / "steerable_motion"  # the pinned snapshot host (see conftest)
     # RunPod cells submit one job at a time. Spare 20ms claim loops compete
     # with source preparation; the attached/local cells retain their slots.
     concurrency = 1 if target_kind == "runpod" else 4
-    host = GenericPackHost(pack_roots=[packs / "vibecomfy", packs / "h3_av", packs / "runpod"],
+    host = GenericPackHost(pack_roots=[packs / "vibecomfy", h3_pack, packs / "runpod"],
         client=RuntimeProtocolClient(daemon.endpoint, worker_token), max_concurrency=concurrency, attempt_base=tmp_path / "attempts",
         credential_source={"RUNPOD_RUNPOD_FAKE_CREDENTIAL": "synthetic-only"})
     host.discover()
@@ -551,7 +552,7 @@ H3_REQUEST = Path(__file__).resolve().parents[1] / "fixtures" / "h3_cpu" / "requ
 
 # Slow on purpose: measured about 327 s on hosted Lanes; the suite default is 120 s.
 @pytest.mark.timeout(600)
-def test_h3_av_through_the_runpod_machine(tmp_path, monkeypatch, real_runtime, tuple_sources,
+def test_h3_through_the_runpod_machine(tmp_path, monkeypatch, real_runtime, tuple_sources,
                                           pinned_h3_managed_install, pinned_worker_h3_managed_install):
     """The Matrix continuation request (57 frames, 24 fps, 1024x576 source) through the host bind."""
     import hashlib

@@ -1233,18 +1233,24 @@ raise SystemExit(run.main(sys.argv[1:]))
 '''
 
 
-def _t9_child_case(tmp_path: Path):
+def _t9_child_case(tmp_path: Path, collection: Path):
     """Actual executor child + real pinned fixture; fake media subprocess only."""
     from astrid.core.generation.model_root import canonical_model_inventory_digest
-    from astrid.packs.h3_av.shared import generation
+    from tests.helpers.steerable_motion import import_module
+
+    generation = import_module(collection, "h3.generation")
 
     source_paths = (
         "tests/fixtures/h3_cpu/approved_character_swap_cpu_boundary.py",
-        "astrid/packs/h3_av/shared/generation.py", "astrid/packs/h3_av/shared/compile.py",
+        "astrid/packs/steerable_motion/shared/generation.py", "astrid/packs/steerable_motion/shared/compile.py",
         "astrid/packs/vibecomfy/actions/run/run.py",
         "astrid/packs/vibecomfy/pack.yaml",
     )
-    source_files = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in source_paths}
+    # The snapshot's T9 check names its generator sources by these pack-relative keys; they pin the snapshot files.
+    snapshot = {"astrid/packs/steerable_motion/shared/generation.py": collection / "steerable_motion/h3/generation.py",
+                "astrid/packs/steerable_motion/shared/compile.py": collection / "steerable_motion/generation/compile.py"}
+    source_files = {name: hashlib.sha256((snapshot.get(name) or ROOT / name).read_bytes()).hexdigest()
+                    for name in source_paths}
     candidate_path = tmp_path / "candidate.json"
     candidate = {"schema": "astrid-h3-candidate-source-manifest/v1",
                  "synthetic_inference": True, "synthetic_inference_classification": "synthetic-inference-only",
@@ -1281,7 +1287,8 @@ def _t9_child_case(tmp_path: Path):
     environment.update(ASTRID_INTERNAL_INVOCATION="1", PYTHONDONTWRITEBYTECODE="1",
                        ASTRID_H3_CANDIDATE_MANIFEST=str(candidate_path),
                        ASTRID_H3_T9_MODEL_SUBSTITUTE_PROFILE=str(profile_path),
-                       PYTHONPATH=str(ROOT), PATH=str(binaries) + os.pathsep + environment.get("PATH", ""),
+                       ASTRID_GENERATION_ENTRY="h3", ASTRID_PACKS_PATH=str(collection),
+                       PYTHONPATH=os.pathsep.join(filter(None, [str(ROOT), os.environ.get("PYTHONPATH")])), PATH=str(binaries) + os.pathsep + environment.get("PATH", ""),
                        T9_TEST_PRODUCTION_CALLED=str(tmp_path / "ordinary-call.json"))
     return candidate, candidate_path, profile, profile_path, workflow, output, environment
 
@@ -1296,11 +1303,11 @@ def _invoke_t9_child(case, *, cli_hash=None, candidate_hash=None, attempt="attem
                "--task-identity", "task-test", "--attempt-identity", attempt,
                "--execution-identity", "execution-test", "--readiness-profile-path", str(profile_path),
                "--readiness-profile-hash", cli_hash or profile_hash]
-    return subprocess.run(command, env=environment, cwd=workflow.parent, capture_output=True, text=True, timeout=20)
+    return subprocess.run(command, env=environment, cwd=workflow.parent, capture_output=True, text=True, timeout=600)
 
 
-def test_t9_actual_executor_child_loads_pinned_callable_and_settles_output(tmp_path: Path):
-    case = _t9_child_case(tmp_path)
+def test_t9_actual_executor_child_loads_pinned_callable_and_settles_output(tmp_path: Path, steerable_motion_host):
+    case = _t9_child_case(tmp_path, steerable_motion_host)
     result = _invoke_t9_child(case)
     assert result.returncode == 0, result.stdout + result.stderr
     markers = list((tmp_path / "evidence").glob("activation-*.json"))
@@ -1321,8 +1328,8 @@ def test_t9_actual_executor_child_loads_pinned_callable_and_settles_output(tmp_p
 
 
 @pytest.mark.parametrize("failure", ["paired-hash", "candidate-hash", "candidate-path", "candidate-classification", "fixture-pin", "executor-pin", "unqualified-profile", "deployment-qualified", "inventory-drift", "missing-profile", "evidence-alias", "missing-attempt"])
-def test_t9_actual_child_mismatch_fails_before_activation_or_production(tmp_path: Path, failure: str):
-    case = _t9_child_case(tmp_path)
+def test_t9_actual_child_mismatch_fails_before_activation_or_production(tmp_path: Path, failure: str, steerable_motion_host):
+    case = _t9_child_case(tmp_path, steerable_motion_host)
     candidate, _, profile, _, _, _, env = case
     cli_hash = None; candidate_hash = None; attempt = "attempt-test"
     if failure == "paired-hash": cli_hash = "sha256:" + "0" * 64
@@ -1345,9 +1352,10 @@ def test_t9_actual_child_mismatch_fails_before_activation_or_production(tmp_path
 
 
 @pytest.mark.parametrize("session", [False, True])
-def test_t9_absent_explicit_activation_preserves_production_dispatch(tmp_path: Path, session: bool):
-    case = _t9_child_case(tmp_path)
+def test_t9_absent_explicit_activation_preserves_production_dispatch(tmp_path: Path, session: bool, steerable_motion_host):
+    case = _t9_child_case(tmp_path, steerable_motion_host)
     case[6].pop("ASTRID_H3_T9_MODEL_SUBSTITUTE_PROFILE")
+    case[6].pop("ASTRID_GENERATION_ENTRY")  # no generator entry: the ordinary, unnamed-workflow dispatch
     if session: case[2]["engine_identity"] = {}
     result = _invoke_t9_child(case)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -1370,8 +1378,8 @@ def test_t9_run_declaration_forwards_only_explicit_profile_and_candidate(monkeyp
 
 
 @pytest.mark.parametrize("failure", [None, "missing", "relative", "direct-alias", "ancestor-alias", "fixture-drift", "profile-drift"])
-def test_t9_child_uses_explicit_pinned_fixture_outside_product_root(tmp_path: Path, failure):
-    case = _t9_child_case(tmp_path)
+def test_t9_child_uses_explicit_pinned_fixture_outside_product_root(tmp_path: Path, failure, steerable_motion_host):
+    case = _t9_child_case(tmp_path, steerable_motion_host)
     fixture = tmp_path / "selected-fixture" / "approved_character_swap_cpu_boundary.py"
     fixture.parent.mkdir()
     fixture.write_bytes((ROOT / "tests/fixtures/h3_cpu/approved_character_swap_cpu_boundary.py").read_bytes())

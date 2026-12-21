@@ -16,7 +16,7 @@ Push to `task/**`, or dispatch the workflow on a selected ref. The optional `ref
 gh workflow run focused-proof.yml --ref task/example \
   -f selectors='tests/core/generation/test_h3_local_job.py::test_job_runs_h3_build_and_after_outputs_once_each[public-job]
 tests/test_external_h3_upgrade.py tests/test_steerable_motion_migration.py' \
-  -f deselect='tests/test_external_h3_upgrade.py::test_example_deselected_node'
+  -f deselect='tests/test_external_h3_upgrade.py::test_a_reused_worker_drops_the_graph_of_the_replaced_bundle'
 ```
 
 The run uploads JUnit XML per selector, including failures when a report is produced. Ordinary file selectors keep the default marker exclusions. An explicit ordinary node (`::`) clears those exclusions for that selector only. Explicit deselections still apply.

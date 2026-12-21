@@ -76,7 +76,7 @@ def test_h3_source_av_rejects_non_cfr_24_input(
         preflight.measure_source_av(source)
 
 
-def test_remote_admission_uses_bundled_manifest_for_media_and_task_inputs(monkeypatch, tmp_path):
+def test_remote_admission_uses_bundled_manifest_for_media_and_task_inputs(monkeypatch, tmp_path, steerable_motion_host):
     source = tmp_path / "source.mp4"
     source.write_bytes(b"source-bytes")
     workflow_members = {
@@ -84,7 +84,9 @@ def test_remote_admission_uses_bundled_manifest_for_media_and_task_inputs(monkey
         "workflow.vibe.json": b"{}",
         "source.json": b"{}",
     }
-    from astrid.packs.h3_av.shared.compile import _write_asset_bundle
+    from tests.helpers.steerable_motion import import_module
+
+    _write_asset_bundle = import_module(steerable_motion_host, "generation.managed_assets")._write_asset_bundle
 
     managed_path = tmp_path / "managed-assets.zip"
     _write_asset_bundle(
