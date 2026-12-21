@@ -559,8 +559,14 @@ def test_engine_install_success_and_coded_error_envelopes(monkeypatch):
     class Recipe(dict):
         models_lock = None
 
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.engine = kwargs.get('id')
+
     monkeypatch.setattr(engine_cli, "load_recipe", lambda engine, platform, **kwargs: Recipe(id=engine, platform=platform))
-    monkeypatch.setattr(engine_cli, "_root", lambda args: "/fake/engine")
+    monkeypatch.setattr(engine_cli, "load_recipe_selection",
+                        lambda engine, platform, **kwargs: (Recipe(id=engine, platform=platform), 'a' * 64))
+    monkeypatch.setattr(engine_cli, "_root", lambda args, engine: "/fake/engine")
     monkeypatch.setattr(engine_cli, "plan_install", lambda recipe, root, placement, models_root=None: Plan(
         root=root, platform=recipe["platform"], placement=placement, engine=recipe["id"]))
     monkeypatch.setattr(engine_cli, "_disk_anchor", lambda root: ("/", 1, 1, 100 * 1024 ** 3))
@@ -600,6 +606,7 @@ def test_engine_install_success_and_coded_error_envelopes(monkeypatch):
     assert dry_run["structuredContent"] == {
         "plan": {"root": "/fake/engine", "platform": "linux-x86_64-cu130", "placement": "local", "engine": "e"},
         "recipe": {"id": "e", "platform": "linux-x86_64-cu130"},
+        "selection_sha256": "a" * 64,
         "disk_check": {"required_bytes": engine_cli.ENGINE_INSTALL_MIN_FREE_BYTES, "free_bytes": 100 * 1024 ** 3,
                        "status": "ok", "basis": "minimum_free_space_floor"},
         "managed_offer": {
