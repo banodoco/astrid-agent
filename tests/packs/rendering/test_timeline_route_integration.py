@@ -14,7 +14,7 @@ from astrid.packs.timeline.cli import (
     _visualization_show_range,
     build_parser,
 )
-from astrid.sdk.contracts import DomainResult, ErrorObject
+from astrid.sdk.contracts import DomainResult
 from astrid.sdk.remote import RemoteTimelines
 from astrid.sdk.results import InvocationResult
 
@@ -89,21 +89,6 @@ class _Client:
             manifest_path=None,
             outputs={},
         )
-
-
-class _InputAwareClient(_Client):
-    def visualize(self, project, ref, **kwargs):  # noqa: ANN001
-        self.visualize_inputs = kwargs["options"]
-        self.visualize_mode = kwargs["mode"]
-        if kwargs["mode"] == "inputs" and kwargs["options"].get("view") != "filmstrip":
-            return DomainResult.failure(
-                ErrorObject(
-                    "validation_error",
-                    "render-free input mode supports only view=filmstrip; composed views require output authority",
-                    {"field": "view", "mode": "inputs"},
-                )
-            )
-        return DomainResult.success({"kind": "timeline-view", "inspection": {"revision_id": "head-1"}})
 
 
 def _presentation_bundle() -> dict:
@@ -316,47 +301,12 @@ def test_visualize_forwards_admitted_contact_and_motion_options(capsys) -> None:
     capsys.readouterr()
 
 
-def test_visualize_inputs_defaults_to_native_filmstrip_but_explicit_contact_rejects(capsys) -> None:
-    client = _InputAwareClient()
-    parser = build_parser(client)
-
-    args = parser.parse_args([
-        "visualize", "main", "--project", "demo", "--mode", "inputs", "--format", "md", "--json",
-    ])
-    assert _cmd_visualize(args) == 0
-    result = json.loads(capsys.readouterr().out)
-    assert result["ok"] is True
-    assert client.visualize_mode == "inputs"
-    assert client.visualize_inputs == {
-        "formats": ["md"],
-        "timeline_slug": "main",
-        "view": "filmstrip",
-    }
-
-    args = parser.parse_args([
-        "visualize", "main", "--project", "demo", "--hide", "output", "--preset", "overview", "--json",
-    ])
-    assert _cmd_visualize(args) == 0
-    json.loads(capsys.readouterr().out)
-    assert client.visualize_mode == "inputs"
-    assert client.visualize_inputs["view"] == "filmstrip"
-
-    args = parser.parse_args([
-        "visualize", "main", "--project", "demo", "--mode", "inputs", "--view", "contact", "--json",
-    ])
-    assert _cmd_visualize(args) == 1
-    result = json.loads(capsys.readouterr().out)
-    assert result["error"] == {
-        "code": "validation_error",
-        "message": "render-free input mode supports only view=filmstrip; composed views require output authority",
-        "details": {"field": "view", "mode": "inputs"},
-    }
-
-    args = parser.parse_args(["visualize", "main", "--project", "demo", "--json"])
-    assert _cmd_visualize(args) == 0
-    json.loads(capsys.readouterr().out)
-    assert client.visualize_mode == "auto"
-    assert client.visualize_inputs["view"] == "contact"
+# D5: test_visualize_inputs_defaults_to_native_filmstrip_but_explicit_contact_rejects is retired
+# (Plan 91 AG-P1): the render-free `--mode inputs` and `--view` left the parser in bf900dc8d
+# ("Route visualize windows to the scan page and --show to layers": "the removed page options are
+# rejected") and the SDK in 1b5569722 ("Remove obsolete visualize consumer paths"). Their refusal is
+# asserted by tests/core/rendering/test_timeline_visualize_cli_grammar.py::
+# test_retired_paired_filmstrip_flags_are_not_public_cli_routes.
 
 
 def test_visualize_forwards_admitted_diff_revision_selectors(capsys) -> None:

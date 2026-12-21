@@ -59,12 +59,11 @@ class CanonicalAliasTest(unittest.TestCase):
 class TimelineProductParserAliasTest(unittest.TestCase):
     """The m4 product timelines parser (plan step 26, task T28) is alias-free.
 
-    The planned timeline verbs (including ``visualize`` and canonical ``render``)
-    are registered — plus the
-    manifest-owned nested ``shots`` mount (``astrid timelines shots``,
-    plan step 26, task T29) — while obsolete aliases (``ls``, ...) and the
-    legacy migration/push/pull/sync/audit/erase/repair verbs are absent,
-    and ``copy`` (reserved save-as-copy, m6) is never registered.
+    The registered verbs and their alias-freedom are asserted by
+    ``tests/v10/test_domain_cli_projects_timelines.py::test_timelines_parser_has_visualize_and_no_aliases``
+    (D5: the two older copies here were retired as redundant, Plan 91 AG-P1). Here: obsolete
+    aliases (``ls``, ...) and the legacy migration/push/pull/sync/audit/erase/repair verbs are
+    absent, and ``copy`` (reserved save-as-copy, m6) is never registered.
     """
 
     @staticmethod
@@ -78,101 +77,6 @@ class TimelineProductParserAliasTest(unittest.TestCase):
             if isinstance(action, argparse._SubParsersAction):
                 return set(action.choices)
         raise AssertionError("timelines product parser has no subparsers")
-
-    def test_product_timeline_parser_has_no_obsolete_aliases(self) -> None:
-        from astrid.packs.timeline.cli import COMMANDS
-
-        # ``save`` (whole-document CAS) was retired with the legacy timeline
-        # document routes; ``commit`` is the SDK merge/CAS boundary.
-        self.assertEqual(
-            tuple(spec.name for spec in COMMANDS),
-            (
-                "import",
-                "export",
-                "checkout",
-                "commit",
-                "edit",
-                "assets",
-                "find",
-                "apply",
-                "undo",
-                "redo",
-                "check",
-                "status",
-                "discard",
-                "duplicate",
-                "rename",
-                "restructure",
-                "lines",
-                "words",
-                "create",
-                "list",
-                "show",
-                "script",
-                "elements",
-                "update-element",
-                "replace-parent-media",
-                "archive",
-                "recover",
-                "history",
-                "log",
-                "diff",
-                "visualize",
-                "lint",
-                "inspect",
-                "render",
-            ),
-        )
-        for spec in COMMANDS:
-            with self.subTest(command=spec.name):
-                self.assertEqual(spec.aliases, ())
-
-    def test_product_timeline_parser_exposes_only_the_supported_verbs(self) -> None:
-        # The manifest-owned nested ``shots`` mount and the ``transcripts``
-        # mount (narration transcript sync) are declared parser choices
-        # beneath ``timelines``; timeline verbs are the only SDK-adapter verbs, and
-        # ``copy`` plus every legacy/obsolete alias stays absent.
-        self.assertEqual(
-            self._choices(),
-            {
-                "import",
-                "export",
-                "checkout",
-                "commit",
-                "edit",
-                "assets",
-                "find",
-                "apply",
-                "undo",
-                "redo",
-                "check",
-                "status",
-                "discard",
-                "duplicate",
-                "rename",
-                "restructure",
-                "lines",
-                "words",
-                "create",
-                "list",
-                "show",
-                "script",
-                "elements",
-                "update-element",
-                "replace-parent-media",
-                "archive",
-                "recover",
-                "history",
-                "log",
-                "diff",
-                "visualize",
-                "lint",
-                "inspect",
-                "render",
-                "shots",
-                "transcripts",
-            },
-        )
 
     def test_legacy_timeline_verbs_are_absent_from_product_parser(self) -> None:
         choices = self._choices()
