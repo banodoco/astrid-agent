@@ -526,11 +526,16 @@ def build_commitment_proposal(state: Mapping[str, Any], *,
                               object_info_sha256: str | None = None) -> dict[str, Any]:
     """Compute a proposal, which becomes authority only at host admission.
 
-    The build-time sealed projection digest (133/M9) is folded in, so a rebuilt
-    image cannot reuse a prior approval: a different ``object_info_sha256``
-    yields a different ``digest``. When omitted it is read from the sealed
-    manifest at :data:`astrid.core.generation.baked_object_info.BAKED_DIR`; a
-    host without one binds no seal and keeps prior behaviour.
+    The sealed projection digest (133/M9) is folded in, so a rebuilt image
+    cannot reuse a prior approval: a different ``object_info_sha256`` yields a
+    different ``digest``. When omitted, the seal is the *selected
+    deployment's*: the machine that resolved the deployment hands off what its
+    own image manifest sealed
+    (:func:`astrid.core.generation.baked_object_info.deployment_seal_handoff`),
+    and only where no deployment was handed off is the manifest at
+    :data:`~astrid.core.generation.baked_object_info.BAKED_DIR` read (inside a
+    baked image it is the deployment's own). A genuinely local job with neither
+    binds no seal and keeps prior behaviour.
     """
     from .custody_payload import build_payload, payload_digest
     from astrid.core.generation.baked_object_info import bind_object_info, sealed_object_info_sha256
