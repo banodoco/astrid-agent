@@ -537,18 +537,7 @@ class ManagedEnginePreparation:
             raise EngineNotInstalled(self.recipe.engine, f"install status {receipt.status}, engine not healthy")
         require_current_receipt(receipt, plan, self.recipe)
         runner = _Runner(plan, self.context, self.adapter, self.deadline, device=self.device, visibility=self.visibility)
-        runner.step_id = "helper-identity"
-        if runner.helper("identity") != {"helper_sha256": runner.helper_sha256}:
-            raise IntegrityError("managed engine helper identity differs")
-        # These checks read the saved environment identities; they do not
-        # re-enter the install lock or require the HTTP service to be running.
-        for step in plan.steps:
-            if step.kind in {"source", "environment"}:
-                runner.execute(step, readonly=True)
-        if runner.locks != receipt.requirements_locks or runner.commits != receipt.source_commits:
-            raise IntegrityError("managed installation evidence differs from its receipt")
         self._runtime_requirements = None
-        self._guard_runtime(canonical_workflow, runner, post=False)
         manifest, source_format = judge_declarations(canonical_workflow, self.scratch, engine)
         approved_nodes = target_approvals(manifest["extra"]["nodes"], approved_nodes,
                                         placement_class=self.placement_class)
@@ -584,25 +573,51 @@ class ManagedEnginePreparation:
             for node_id, node in api.items()
             for name in node.get("inputs", {})
         )
-        if self.mode == "align":
-            self._preflight_model_storage(manifest)
+        warm = self._compare_warm_preparation(canonical_workflow, runner, manifest)
+        if warm is None:
+            runner.step_id = "helper-identity"
+            if runner.helper("identity") != {"helper_sha256": runner.helper_sha256}:
+                raise IntegrityError("managed engine helper identity differs")
+            for step in plan.steps:
+                if step.kind in {"source", "environment"}:
+                    runner.execute(step, readonly=True)
+            if runner.locks != receipt.requirements_locks or runner.commits != receipt.source_commits:
+                raise IntegrityError("managed installation evidence differs from its receipt")
+            self._guard_runtime(canonical_workflow, runner, post=False)
+            if self.mode == "align":
+                self._preflight_model_storage(manifest)
         callback = getattr(self, "on_phase", None)
         if callback is not None:
-            callback("align")
-        alignment = engine.align(manifest, self.mode, workflow=canonical_path)
+            callback("check" if warm is not None else "align")
+        alignment = engine.align(manifest, "check" if warm is not None else self.mode, workflow=canonical_path)
         if alignment.get("status") == "missing":
             raise IntegrityError("managed engine is missing declared models: " + ", ".join(alignment["missing"]))
         self.check()
         self._verify_alignment(*self._alignment_verification)
-        runner.step_id = "start"
-        if callback is not None:
-            callback("start_engine")
-        (start_action, start_facts), (health_action, health_facts) = self._start_checked_engine(runner)
-        receipt_sha256 = refresh_installed_launch(runner, raw, start_action=start_action, start_facts=start_facts,
-                                                  health_action=health_action, health_facts=health_facts, check=self.check)
+        if warm is None:
+            runner.step_id = "start"
+            if callback is not None:
+                callback("start_engine")
+            (start_action, start_facts), (health_action, health_facts) = self._start_checked_engine(runner)
+            receipt_sha256 = refresh_installed_launch(runner, raw, start_action=start_action, start_facts=start_facts,
+                                                      health_action=health_action, health_facts=health_facts, check=self.check)
+            health = {"healthy": True, "object_info_sha256": runner.health.object_info_sha256,
+                      "required_nodes_present": runner.health.required_nodes_present}
+            self._retain_warm_preparation(manifest, receipt_sha256, runner.service_owner, health)
+        else:
+            # Retain the authenticated peer on this preparation's client, so
+            # later idle release is still fenced to this exact supervisor.
+            self.engine_start_attempted = True
+            action, _ = self._time_engine(lambda: runner.start(readonly=True))
+            if action != "skipped" or runner.service_owner != warm["engine_owner_id"]:
+                raise IntegrityError("warm managed engine owner changed")
+            self._verify_alignment(*self._alignment_verification)
+            receipt_sha256, health = warm["receipt_sha256"], dict(warm["health"])
+            self.engine_reused = True
+            # The report attests fulfilment of the requested policy. The timing
+            # event records that its unchanged alignment was checked, not run.
+            alignment = {**alignment, "mode": self.mode}
         self.check()
-        health = {"healthy": True, "object_info_sha256": runner.health.object_info_sha256,
-                  "required_nodes_present": runner.health.required_nodes_present}
         report: dict[str, Any] = {"schema": SCHEMA, "task_id": self.task, "attempt_id": self.attempt,
             "execution_identity": execution_identity, "inputs": dict(input_digests),
             "manifest": manifest, "manifest_sha256": digest(manifest),
@@ -618,6 +633,42 @@ class ManagedEnginePreparation:
             if getattr(self, "pip_bootstrap", None) is not None:
                 native_preparation["pip_bootstrap"] = self.pip_bootstrap
         return report
+
+    def _compare_warm_preparation(self, workflow, runner, manifest):
+        """Only a pod-owned job can reuse D2; local preparation keeps its checks."""
+        self._warm_attestation = self._attestation_context = None
+        if self.placement_class != "runpod":
+            return None
+        from astrid.packs.runpod import attestation
+        from vibecomfy.runtime.dependencies import runtime_requirements_from_workflow
+
+        from .settings import model_trust_unchanged
+
+        context = attestation.job_context(self.root)
+        if context is None:
+            return None
+        requirements = runtime_requirements_from_workflow(workflow)
+        self._attestation_key = digest({"manifest": manifest,
+            "runtime": requirements.to_dict() if requirements is not None else None,
+            "launch": runner.launch_spec(), "visibility": self.visibility,
+            "approvals": self.code_approvals, "classes": self._workflow_classes,
+            "input_labels": self._workflow_input_labels})
+        self._attestation_context = context
+        warm, reason = attestation.compare(self.root, scope=context["scope"], installed=context["installed"],
+            entry_sha256=context["entry_sha256"], preparation_sha256=self._attestation_key)
+        if self.mode == "trust" or not model_trust_unchanged():
+            warm, reason = None, "full_verification"
+        self._warm_attestation = warm
+        attestation.event(Path(os.environ[attestation.JOB_ENV]), "check" if warm is not None else "full", reason)
+        return warm
+
+    def _retain_warm_preparation(self, manifest, receipt_sha256, owner, health):
+        context = getattr(self, "_attestation_context", None)
+        if context is not None and self.mode == "align":
+            from astrid.packs.runpod import attestation
+            attestation.retain(self.root, context, manifest=manifest,
+                preparation_sha256=self._attestation_key, receipt_sha256=receipt_sha256,
+                engine_owner_id=owner, health=health)
 
     def _start_checked_engine(self, runner):
         """Return matching start and health facts from the engine that passed the class check."""
@@ -689,6 +740,16 @@ class ManagedEnginePreparation:
         if any(path.is_symlink() or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected
                for path, expected in staged_digests.items()):
             raise IntegrityError("managed alignment changed the canonical workflow bytes")
+        if getattr(self, "_warm_attestation", None) is not None:
+            from astrid.packs.runpod import attestation
+            context = self._attestation_context
+            current, reason = attestation.compare(self.root, scope=context["scope"], installed=context["installed"],
+                entry_sha256=context["entry_sha256"], preparation_sha256=self._attestation_key)
+            if current != self._warm_attestation:
+                attestation.event(Path(os.environ[attestation.JOB_ENV]), "full", reason)
+                raise IntegrityError("warm managed attestation changed during preparation: " + reason)
+            self.check()
+            return
         if self.mode != "trust":
             self.verification_attempted = True
             started = time.monotonic()
@@ -937,6 +998,15 @@ print(json.dumps(compare_runtime(requirements,target=actual)))
         if any(path.is_symlink() or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected
                for path, expected in getattr(self, "_canonical_members", {}).items()):
             raise IntegrityError("managed CLI canonical capsule changed before command")
+        if argv[0] in {"nodes", "prepare"}:
+            from astrid.packs.runpod import attestation
+            stamp = attestation._path(self.root, attestation.STAMP)
+            if stamp.exists() or stamp.is_symlink():
+                attestation.invalidate(self.root, "node_install")
+                # Packages/nodes can change under a live supervisor. Retire it
+                # through its authenticated client before the mutation starts.
+                self.context.service_client.stop_owned(deadline=min(self.deadline, time.monotonic() + _ENGINE_STOP_TIMEOUT_SECONDS))
+                self._alignment_runner.service_owner = None
         if argv[0] == "nodes" and self.mode == "align" and getattr(self, "_has_declared_nodes", False):
             from astrid.packs.vibecomfy.native_preparation import native_pip_program
             primary = next(e for e in self.recipe.environments if e.name == self.recipe.primary_environment)

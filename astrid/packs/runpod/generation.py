@@ -7,6 +7,7 @@ publication and cancellation; this adapter creates no task or output ledger.
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Mapping
 
@@ -161,6 +162,9 @@ def prepare_retained_generation(
                 deadline_seconds=remaining, installation=installation,
                 checkpoint=lambda job: save(job=dict(job)),
                 reuse_snapshot=previous["installed"] if reuse else None,
+                requirements_sha256=hashlib.sha256(json.dumps(
+                    {"sources": sources, "models": manifest_rows}, sort_keys=True,
+                    separators=(",", ":")).encode()).hexdigest(),
                 # Only a pinned volume carries the engine environment snapshot.
                 volume=({"mount_path": preferences.mount_path, "size_gb": claimed.get("network_volume_size_gb")}
                         if storage.get("mode") == "volume" else None),
