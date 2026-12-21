@@ -254,10 +254,12 @@ def install_release_manifest(*, manifest: str | Path | Mapping[str, Any], packs_
     ``install_group`` and removed in the same publication. They do not create
     user-removal tombstones. User-origin calls install only named packs and
     never bulk-remove other user packs.
+    ``companions`` carries one attempt-bound confirmation of the offered soft
+    companions (see ``install_group``).
     """
     if origin not in {"default", "user"}:
         raise PackInstallError("invalid_origin", "Release manifests support default or user provenance.")
-    if set(group_options) - {"selected", "selected_roots", "core_root", "import_contract", "builds", "toolchain", "consent", "boundary", "on_prepared"}:
+    if set(group_options) - {"selected", "selected_roots", "core_root", "import_contract", "builds", "toolchain", "consent", "boundary", "on_prepared", "companions"}:
         raise PackInstallError("invalid_request", "Release manifests accept only frozen group validation/build options.")
     data = load_release_manifest(manifest)
     source, revision, packs, digests = _default_pins(data)
