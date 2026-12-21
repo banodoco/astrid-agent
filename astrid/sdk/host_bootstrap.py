@@ -585,6 +585,16 @@ def _descendant_snapshot(pid: int) -> dict[int, tuple[str, int]]:
     return descendants
 
 
+def _native_process_query(message: str, query: str, call: Callable[[], Any]) -> Any:
+    """Run one native process-metadata query, naming the query and OS error on refusal."""
+    try:
+        return call()
+    except OSError as exc:
+        raise PackHostBootstrapError(
+            f"{message}; query={query}; os_error={type(exc).__name__}: {exc}; field=registered_host"
+        ) from exc
+
+
 def _registered_host_status(state: Mapping[str, Any]) -> str:
     """Classify a host registration without any launcher-side custody.
 
@@ -612,12 +622,10 @@ def _registered_host_status(state: Mapping[str, Any]) -> str:
         # The registration itself is published in the support directory after
         # this host starts; requiring its exact creation token prevents a reused
         # PID from inheriting that registration.
-        try:
-            identity = platform.process_identity(pid)
-        except OSError as exc:
-            raise PackHostBootstrapError(
-                "host native process identity unavailable; field=registered_host"
-            ) from exc
+        identity = _native_process_query(
+            "host native process identity unavailable", "platform.process_identity",
+            lambda: platform.process_identity(pid),
+        )
         if identity is None:
             return "gone"
         if (not isinstance(identity.get("birth_id"), str)
@@ -629,14 +637,18 @@ def _registered_host_status(state: Mapping[str, Any]) -> str:
         expected_executable = str(state.get("python_executable") or "")
         if not support_root or not expected_executable:
             return "foreign"
-        try:
-            executable = platform.process_executable(pid)
-            argv = _windows_process_argv(pid)
-            after = platform.process_identity(pid)
-        except OSError as exc:
-            raise PackHostBootstrapError(
-                "host native process metadata unavailable; field=registered_host"
-            ) from exc
+        executable = _native_process_query(
+            "host native process metadata unavailable", "platform.process_executable",
+            lambda: platform.process_executable(pid),
+        )
+        argv = _native_process_query(
+            "host native process metadata unavailable", "_windows_process_argv",
+            lambda: _windows_process_argv(pid),
+        )
+        after = _native_process_query(
+            "host native process metadata unavailable", "platform.process_identity",
+            lambda: platform.process_identity(pid),
+        )
         if after is None:
             return "gone"
         if (not isinstance(after.get("birth_id"), str)

@@ -573,8 +573,12 @@ def test_registered_windows_host_fails_closed_when_identity_is_denied(monkeypatc
     monkeypatch.setattr(host_bootstrap.platform, "process_identity", denied)
     monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: pytest.fail("Windows used POSIX census"))
 
-    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="native process identity unavailable"):
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as refused:
         host_bootstrap._registered_host_status({"pid": 4321, "process_birth_id": "windows-creation:1234"})
+    message = str(refused.value)
+    assert "native process identity unavailable" in message
+    assert "query=platform.process_identity" in message
+    assert "os_error=PermissionError: access denied" in message
 
 
 def test_registered_windows_host_rechecks_identity_after_executable_observation(monkeypatch):
@@ -671,8 +675,31 @@ def test_registered_windows_host_fails_closed_when_command_observation_is_denied
     state = {"pid": 4321, "process_birth_id": "windows-creation:1234",
              "support_root": r"C:\Astrid\support", "python_executable": r"C:\Astrid\venv\Scripts\python.exe"}
 
-    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="native process metadata unavailable"):
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as refused:
         host_bootstrap._registered_host_status(state)
+    message = str(refused.value)
+    assert "native process metadata unavailable" in message
+    assert "query=_windows_process_argv" in message
+    assert "os_error=OSError: access denied" in message
+
+
+def test_registered_windows_host_names_the_failing_metadata_query(monkeypatch):
+    monkeypatch.setattr(host_bootstrap.sys, "platform", "win32")
+    monkeypatch.setattr(host_bootstrap.platform, "process_identity", lambda pid: {
+        "pid": pid, "birth_id": "windows-creation:1234",
+    })
+    def denied(_pid):
+        raise OSError(13, "the process cannot be opened")
+    monkeypatch.setattr(host_bootstrap.platform, "process_executable", denied)
+    state = {"pid": 4321, "process_birth_id": "windows-creation:1234",
+             "support_root": r"C:\Astrid\support", "python_executable": r"C:\Astrid\venv\Scripts\python.exe"}
+
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as refused:
+        host_bootstrap._registered_host_status(state)
+    message = str(refused.value)
+    assert "native process metadata unavailable" in message
+    assert "query=platform.process_executable" in message
+    assert "os_error=PermissionError: [Errno 13] the process cannot be opened" in message
 
 
 def test_windows_live_host_retirement_requires_retained_job(monkeypatch):
