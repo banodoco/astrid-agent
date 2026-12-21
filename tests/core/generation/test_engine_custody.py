@@ -1175,7 +1175,7 @@ recipes._read_ref=read_ref
 canonical_load_recipe=recipes.load_recipe
 no_catalog=object()
 def load_cpu_recipe(engine,platform,*,registry=no_catalog):
- if registry is no_catalog and (engine,platform)==(recipe.engine,recipe.platform):
+ if registry is no_catalog and platform==recipe.platform and engine in (recipe.engine,recipe.owner+"."+recipe.engine):
   return recipe
  return canonical_load_recipe(engine,platform,registry=None if registry is no_catalog else registry)
 recipes.load_recipe=load_cpu_recipe
