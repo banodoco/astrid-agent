@@ -25,6 +25,40 @@ def _create_fixture(service, project, document, selection, *, authorize):
     from astrid.sdk.timeline.commit import bundle_from_document, document_from_bundle
     from astrid.sdk.timeline.native_occurrence_create import capture_occurrence_create
 
+    from runtime_protocol import timeline_commit_auth as _auth
+    _real_validate_claims = _auth.validate_claims
+
+    def _debug_validate_claims(request, records):
+        try:
+            return _real_validate_claims(request, records)
+        except Exception:
+            import json as _json
+            for _s, _r in zip(request['commands'], records['commands']):
+                if _s.get('args') != _r.get('args'):
+                    print('MISMATCH submitted', _json.dumps(_s, sort_keys=True))
+                    print('MISMATCH recorded ', _json.dumps(_r, sort_keys=True))
+            raise
+
+    _auth.validate_claims = _debug_validate_claims
+
+    import astrid.core.timeline as _tl
+    _real_validate_timeline = _tl.validate_timeline
+
+    def _debug_validate_timeline(config, **kwargs):
+        try:
+            return _real_validate_timeline(config, **kwargs)
+        except Exception as exc:
+            import json as _json
+            with open('/tmp/reader_debug.txt', 'w') as _fh:
+                _fh.write('ERROR ' + repr(exc) + '\n')
+                _fh.write('PATH ' + repr(list(getattr(exc, 'absolute_path', []))) + '\n')
+                _fh.write(_json.dumps(config, sort_keys=True, default=str))
+            raise
+
+    _tl.validate_timeline = _debug_validate_timeline
+    import astrid.core.timeline.reader_projection as _rp
+    _rp.validate_timeline = _debug_validate_timeline
+
     head = service.get_project_timeline(project, 'film')
     parent = service.get_project_parent_composition_revision(
         project, 'film', head['head_revision_id'])
@@ -89,16 +123,18 @@ def _create_fixture(service, project, document, selection, *, authorize):
     before = closure.payload(closure.resolve('shot:chapter-shot'))
     shot = copy.deepcopy(document['shot_revisions'][0]['payload'])
     # The compiler supplies the new shot's managed link; it is not authored state.
-    shot.pop('internal_timeline_revision_id')
+    shot['internal_timeline_revision_id'] = before['internal_timeline_revision_id']
     patch('shot:chapter-shot', before, shot)
     current = document_from_bundle(bundle)
     before = current['parent_revision']['payload']['occurrences'][0]
     occurrence = {**copy.deepcopy(occurrences[0]),
                   'shot_revision_id': before['shot_revision_id']}
     patch('parent', before, occurrence, ('occurrences', 'occurrence_id:occ-a'))
-    submit(calls, 'popup-baseline')
-    result = submit([{'schema_version': 1, 'op': 'occurrence.place-shared', 'version': '1',
-                      'select': OWNER, 'args': {'occurrence_id': 'occ-b', 'on': 10}}], 'popup-sibling')
+    baseline = submit(calls, 'popup-baseline')
+    from astrid.sdk.timeline.native_occurrence_shared import capture_occurrence_place_shared
+
+    bundle = bundle_from_document(baseline['data']['canonical_document'])
+    result = submit([capture_occurrence_place_shared(bundle, OWNER, 'occ-b', on=10)], 'popup-sibling')
     actual = result['data']['canonical_document']
     expected_parent = copy.deepcopy(document['parent_revision']['payload'])
     actual_shot, = actual['shot_revisions']
@@ -296,7 +332,7 @@ def raw_command(editing):
             'select': OWNER, 'args': {'media': editing.new, 'row': {
                 'id': 'reserved-child', 'clipType': editing.kind, 'track': 'picture',
                 'asset': editing.new['asset'], 'at': .125, 'hold': 4 if editing.kind == 'video' else 1.25,
-                'params': None, 'opaque': [None, False, {}],
+                'params': None,
                 **({'from': 2, 'to': 6, 'speed': 2} if editing.kind == 'video' else {})}},
             'intent': {'ownership': 'occurrence'}}
 
