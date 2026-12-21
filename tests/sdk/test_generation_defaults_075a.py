@@ -16,6 +16,17 @@ from tests.core.generation.backends.test_comfy_target import (  # noqa: F401
 )
 
 
+def _assert_names_a_remote_route(message):
+    """The refusal names the local GPU and every registered remote machine kind."""
+    from astrid.core.generation.placement import registered_machine_kinds
+
+    kinds = registered_machine_kinds()
+    assert kinds, 'no remote machine kind is registered to run this on'
+    assert 'needs a local GPU' in message
+    for kind in kinds:
+        assert f'--placement {kind}' in message, message
+
+
 @pytest.mark.parametrize('failure', ['missing_model', 'pin'])
 def test_failed_qwen_default_surfaces_own_error_without_z_image(network, monkeypatch, failure):
     info = target_info()
@@ -136,7 +147,7 @@ def test_no_gpu_envelope_names_target_and_explicit_voice_option(mode, monkeypatc
     assert envelope['status'] == 'blocked' and envelope['task_id'] is None
     assert envelope['issues'][0]['code'] == 'engine_not_found'
     message = envelope['issues'][0]['message']
-    assert 'needs a local GPU or --placement runpod' in message
+    _assert_names_a_remote_route(message)
     assert ('Edge TTS' in message) == (mode == 'tts')
     if mode == 'tts':
         assert 'generation.generate_speech with provider=edge-tts' in message
@@ -161,5 +172,5 @@ def test_installed_engine_refusal_retains_default_context(mode, monkeypatch):
     assert envelope['entry'] == {'id': 'preferred', 'mode': mode, 'engine': 'comfyui'}
     assert envelope['issues'][0]['code'] == 'engine_not_found'
     message = envelope['issues'][0]['message']
-    assert 'needs a local GPU or --placement runpod' in message
+    _assert_names_a_remote_route(message)
     assert ('Edge TTS' in message) == (mode == 'tts')

@@ -283,7 +283,11 @@ class _Call(_Provider):
         self.events.append(("describe", call_id))
         return {"id": call_id}
 
-    def submit(self, job, *, cancelled):
+    def submit(self, job, *, cancelled, before_paid_call=None):
+        # The host's paid boundary is the last thing before transport, exactly
+        # as a real driver crosses it, so a refusal records no submit at all.
+        if callable(before_paid_call):
+            before_paid_call()
         self.events.append(("submit", job.attempt.key, cancelled))
         self.calls[job.attempt.key] = "call-1"
         return "call-1"
@@ -835,7 +839,7 @@ def test_per_call_checks_host_identity_before_transport(machines, tmp_path, chan
 
 def test_missing_durable_call_id_is_uncertain(machines, tmp_path):
     provider = _Call()
-    provider.submit = lambda job, *, cancelled: " "
+    provider.submit = lambda job, *, cancelled, before_paid_call=None: " "
     registry = machines(burst=(2, provider, PER_CALL))
     entry = machine_run.resolve_machine("burst", registry)
     machine = entry.for_host(_owner(entry), attempt=_attempt())
@@ -1051,9 +1055,9 @@ def test_valid_one_lease_callbacks_are_preserved(machines):
 class _DurableCall(_Call):
     process_id = 7913
 
-    def submit(self, job, *, cancelled):
+    def submit(self, job, *, cancelled, before_paid_call=None):
         self.job = job
-        return super().submit(job, cancelled=cancelled)
+        return super().submit(job, cancelled=cancelled, before_paid_call=before_paid_call)
 
     def fetch(self, call_id, destination):
         import json
@@ -1076,6 +1080,9 @@ class _DurableCall(_Call):
 @pytest.fixture
 def durable_call(machines, tmp_path, monkeypatch):
     from astrid.core.execution.machine_attempts import SQLiteMachineAttemptJournal
+    from astrid.packs.generation.extensions.points.machine_protocol import (
+        DEFAULT_MAX_LIFETIME_S, MAX_LIFETIME_S,
+    )
 
     state = tmp_path / "host-state"
     monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(state))
@@ -1088,7 +1095,8 @@ def durable_call(machines, tmp_path, monkeypatch):
     output = scratch / "outputs"
     output.mkdir()
     job = replace(_job(scratch), policy={"kind": "burst", "engine": "comfyui",
-                  "lifecycle": "per_call", "paid": False, "machine_ref": entry.contribution.ref,
+                  "lifecycle": "per_call", "paid": False, MAX_LIFETIME_S: DEFAULT_MAX_LIFETIME_S,
+                  "machine_ref": entry.contribution.ref,
                   "pack_digest": "1" * 64}, attempt=_attempt(), input_identity={}, requirements={})
 
     def journal(attempt=job.attempt):
@@ -1301,6 +1309,143 @@ def test_machine_journal_is_private_outside_attempt_and_pack(durable_call, monke
     database.symlink_to(directory / "replaced")
     with pytest.raises(MachineRunError, match="private regular file"):
         c.journal()
+
+
+def _fresh_checkout(monkeypatch, tmp_path) -> Path:
+    """No installed, persisted or environment support root: the checked-in checkout default.
+
+    Return the machine-attempts directory of an isolated home.
+    """
+    from astrid.sdk import storage_root
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("ASTRID_STATE_HOME", str(home / "state"))
+    monkeypatch.delenv(storage_root.DATA_ROOT_ENV, raising=False)
+    monkeypatch.delenv("ASTRID_PROJECTS_ROOT", raising=False)
+    assert storage_root.resolve_runtime_data_root() == storage_root.CONFIG_PATH.parent.parent / ".astrid-data"
+    return home / ".astrid-data" / storage_root.MACHINE_ATTEMPTS
+
+
+def test_checkout_default_keeps_the_journal_in_trusted_user_state(durable_call, monkeypatch, tmp_path):
+    from runtime_protocol import platform
+
+    from astrid.core.foundation.paths import REPO_ROOT
+    from astrid.sdk import storage_root
+
+    c = durable_call
+    user_state = _fresh_checkout(monkeypatch, tmp_path)
+    result = c.run()
+    assert result["manifest_sha256"] and result["process_id"] == c.provider.process_id
+    assert c.journal()._path == user_state / "attempts.sqlite3"
+    with c.journal()._transaction(c.job.attempt) as db:
+        assert db.execute("SELECT call_id FROM attempts").fetchone()[0] == "call-1"
+    assert platform.is_owner_only(user_state, directory=True)
+    assert not user_state.resolve().is_relative_to(REPO_ROOT)
+    assert not (storage_root.CONFIG_PATH.parent.parent / ".astrid-data" / "machine-attempts").exists()
+    # The same journal answers the replay.
+    assert c.run()["manifest_sha256"] == result["manifest_sha256"]
+    assert [event[0] for event in c.events].count("submit") == 1
+
+
+def test_checkout_default_never_trades_a_journal_that_holds_attempts_for_an_empty_one(monkeypatch, tmp_path):
+    import shutil
+
+    from astrid.sdk import storage_root
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("ASTRID_STATE_HOME", str(home / "state"))
+    monkeypatch.delenv(storage_root.DATA_ROOT_ENV, raising=False)
+    config = tmp_path / "checkout" / "config" / "astrid-runtime.json"
+    config.parent.mkdir(parents=True)
+    config.write_text('{"version": 1, "data_root": ".astrid-data"}')
+    monkeypatch.setattr(storage_root, "CONFIG_PATH", config)
+    checkout_state = tmp_path / "checkout" / ".astrid-data" / "machine-attempts"
+    user_state = home / ".astrid-data" / "machine-attempts"
+    checkout_state.mkdir(parents=True)
+    (checkout_state / "attempts.sqlite3").write_bytes(b"journal")
+
+    with pytest.raises(ValueError, match="already exist at") as caught:
+        storage_root.resolve_machine_attempt_directory()
+    assert str(checkout_state) in str(caught.value) and str(user_state) in str(caught.value)
+    assert not user_state.exists()
+    assert [path.name for path in checkout_state.iterdir()] == ["attempts.sqlite3"]
+
+    # An explicit support root is a deliberate choice of the operator.
+    monkeypatch.setenv(storage_root.DATA_ROOT_ENV, str(checkout_state.parent))
+    assert storage_root.resolve_machine_attempt_directory() == checkout_state
+
+    # A wheel has no checkout config: its support root is the user-state root.
+    monkeypatch.delenv(storage_root.DATA_ROOT_ENV, raising=False)
+    shutil.rmtree(checkout_state.parent)
+    monkeypatch.setattr(storage_root, "CONFIG_PATH", tmp_path / "absent" / "config" / "astrid-runtime.json")
+    user_state.mkdir(parents=True)
+    (user_state / "attempts.sqlite3").write_bytes(b"journal")
+    assert storage_root.resolve_machine_attempt_directory() == user_state
+
+
+def test_paid_call_runs_on_the_checkout_default_until_its_journal_would_move(paid_job, monkeypatch, tmp_path):
+    import json
+    import shutil
+
+    from astrid.core.execution.host_errors import HostError
+    from astrid.core.foundation.paths import REPO_ROOT
+    from astrid.core.generation.placement import PaidCallApproval
+    from astrid.sdk import storage_root
+
+    p = paid_job
+    user_state = _fresh_checkout(monkeypatch, tmp_path)
+    # The host issued its approval where the journal now reads.
+    user_state.parent.mkdir(parents=True)
+    shutil.move(str(p.approver.directory), str(user_state))
+    p.approver.directory = user_state
+    assert PaidCallApproval.read(p.policy["approval_ref"]).project_id == "project"
+    receipt = p.execute()
+    assert receipt["id"] == "call-1" and len(p.transfers) == 1
+    assert (user_state / "attempts.sqlite3").is_file()
+    assert not user_state.resolve().is_relative_to(REPO_ROOT)
+    assert not (storage_root.CONFIG_PATH.parent.parent / ".astrid-data" / "machine-attempts").exists()
+    assert p.execute() == receipt and len(p.transfers) == 1
+
+    # A later installed or persisted support root has no journal. It must not
+    # fund the same approval a second time, and nothing is moved for it.
+    installed = tmp_path / "installed"
+    selection = tmp_path / "later-state" / "astrid" / "skills.json"
+    selection.parent.mkdir(parents=True)
+    selection.write_text(json.dumps({"setup_selection": {"support_root": str(installed)}}))
+    monkeypatch.setenv("ASTRID_STATE_HOME", str(tmp_path / "later-state"))
+    monkeypatch.delenv(storage_root.DATA_ROOT_ENV, raising=False)
+    before = list(p.events)
+    with pytest.raises(HostError, match="already exist at") as caught:
+        p.execute()
+    assert str(user_state) in str(caught.value) and str(installed / "machine-attempts") in str(caught.value)
+    assert not installed.exists() and p.events == before and len(p.transfers) == 1
+
+
+def test_machine_state_refuses_an_explicit_project_local_root(durable_call, paid_job, monkeypatch, tmp_path):
+    import shutil
+
+    from astrid.core.execution.host_errors import HostError
+    from astrid.core.generation.placement import PaidCallApproval
+
+    c, p = durable_call, paid_job
+    project = tmp_path / "user-project"
+    approver = project / "host-state" / "machine-attempts"
+    approver.parent.mkdir(parents=True)
+    shutil.move(str(p.approver.directory), str(approver))
+    p.approver.directory = approver
+    monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(approver.parent))
+    monkeypatch.setenv("ASTRID_PROJECTS_ROOT", str(project))
+
+    with pytest.raises(ValueError, match="outside the user projects root"):
+        PaidCallApproval.read(p.policy["approval_ref"])
+    with pytest.raises(MachineRunError, match="outside the user projects root"):
+        c.journal()
+    with pytest.raises(HostError, match="outside the user projects root"):
+        p.execute()
+    assert p.transfers == [] and not any(event[0] in {"submit", "recover"} for event in p.events)
+    assert not (approver / "attempts.sqlite3").exists()
 
 
 @pytest.mark.parametrize("confirmed", [True, False])
@@ -1596,9 +1741,12 @@ def paid_job(durable_call, machines, tmp_path, monkeypatch):
     transfers = []
     submit = c.provider.submit
 
-    def transport(job, *, cancelled):
+    def transport(job, *, cancelled, before_paid_call=None):
+        # The host's paid boundary is crossed inside the provider, before the request moves.
+        if callable(before_paid_call):
+            before_paid_call()
         transfers.append(job.worker_document())
-        return submit(job, cancelled=cancelled)
+        return submit(job, cancelled=cancelled, before_paid_call=before_paid_call)
 
     monkeypatch.setattr(c.provider, "submit", transport)
 
@@ -1676,8 +1824,8 @@ def test_paid_call_recovers_when_host_loses_the_acknowledgement(paid_job, monkey
 def _lose_submit_response(provider, monkeypatch, error):
     submit = provider.submit
 
-    def lose_response(job, *, cancelled):
-        submit(job, cancelled=cancelled)
+    def lose_response(job, *, cancelled, before_paid_call=None):
+        submit(job, cancelled=cancelled, before_paid_call=before_paid_call)
         raise error
 
     monkeypatch.setattr(provider, "submit", lose_response)
@@ -1901,10 +2049,10 @@ def test_unique_intent_precedes_transport_and_blocks_competing_submission(durabl
     started, finish = threading.Event(), threading.Event()
     submit = c.provider.submit
 
-    def transport(job, *, cancelled):
+    def transport(job, *, cancelled, before_paid_call=None):
         started.set()
         assert finish.wait(10)
-        return submit(job, cancelled=cancelled)
+        return submit(job, cancelled=cancelled, before_paid_call=before_paid_call)
 
     monkeypatch.setattr(c.provider, "submit", transport)
     with ThreadPoolExecutor(max_workers=1) as pool:

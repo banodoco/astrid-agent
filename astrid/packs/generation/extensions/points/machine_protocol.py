@@ -23,11 +23,16 @@ API 1 keeps its convention of raising on failure.
 
 For one per-call job the host supplies its trusted attempt to the adapter,
 which calls the provider's for_host(adapter). Only the host's durable intent
-winner may submit(job, *, cancelled). Return one durable call ID. On uncertain
-transport recover(attempt) by authenticated lookup of the same scoped attempt,
-never by resubmission. Use describe, poll, cancel and fetch with that call ID.
-Confirm cancellation explicitly. Fetch into staging for host verification.
-There are no lease operations or warm finalizers for this lifecycle.
+winner may submit(job, *, cancelled, before_paid_call). ``cancelled`` is a
+read-only stop flag, never a place for host side effects. ``before_paid_call``
+is the host's one paid boundary and must run immediately before the provider is
+entered, so a refusal before it stays a refusal. Return one durable call ID. On
+uncertain transport recover(attempt) by authenticated lookup of the same scoped
+attempt, never by resubmission. Use describe, poll, cancel and fetch with that
+call ID. Confirm cancellation explicitly. Fetch into staging for host
+verification. A paid policy carries its one bound on the call's lifetime as
+``max_lifetime_s``. There are no lease operations or warm finalizers for this
+lifecycle.
 
 Both drivers may expose failure_recorder(job, machine_of, timing) for a
 post-settlement callback. Local and attached placements remain built in.
@@ -52,8 +57,10 @@ lease, keep-warm and idle options at the policy top level and inside any
 ``policy`` or ``preferences`` sub-mapping, and refuses the lease of a
 separate ``execution_request.lifecycle`` (``validate_policy(policy,
 lifecycle=...)``), retained policies accept those
-lease options, and per-call ``recover`` returns the durable call ID recorded
-for the admitted attempt without resubmitting. Each driver's ``describe``
+lease options, per-call ``submit`` reads ``cancelled`` and crosses the host's
+``before_paid_call`` immediately before its provider call, and per-call
+``recover`` returns the durable call ID recorded for the admitted attempt
+without resubmitting. Each driver's ``describe``
 supplies the machine record's real ``id``, ``placement`` (its kind) and
 ``machine`` (its ``<pack>.<kind>`` contribution ID), for the call ID on
 per-call and for the lease ID on retained. The example is replayed as a
@@ -77,6 +84,7 @@ from typing import Any, Callable, Mapping, Protocol, runtime_checkable
 from astrid.core.execution.machine_run import (
     MachineAttempt,
     MachineJob,
+    MachineLifetimeUndeclared,
     MachineRunCancelled,
     MachineRunError,
 )
@@ -90,6 +98,12 @@ _LEASE_OPTIONS = frozenset({
 _COMMON = frozenset({"describe", "poll", "cancel", "fetch", "failure_recorder", "entry_refusal"})
 _RETAINED = frozenset({"claim", "start", "release", "defer_cleanup", "release_after_storage_refusal"})
 _LEASE_MODES = frozenset({"keep_warm", "leave_running", "reuse_or_start_owned"})
+
+#: The one declaration that bounds a paid call's lifetime, in seconds, carried in
+#: the job's machine policy. Additive: a provider that implements it declares the key.
+MAX_LIFETIME_S = "max_lifetime_s"
+#: What a paid call gets when neither the request nor the machine declares one.
+DEFAULT_MAX_LIFETIME_S = 600.0
 
 
 def lease_requested(lifecycle: Any) -> bool:
@@ -205,7 +219,9 @@ def _check_driver(obj: Any, lifecycle: str | None, *, live: bool = False) -> Non
     if lifecycle is not None or live:
         _require(obj, "describe", "call_id" if per_call else "lease")
     if per_call:
-        _require(obj, "submit", "job", keywords=("cancelled",))
+        # Every API 2 per-call driver declares the host's one paid boundary,
+        # so it can never treat a cancellation read as its entry into transport.
+        _require(obj, "submit", "job", keywords=("cancelled", "before_paid_call"))
         _require(obj, "recover", "attempt")
         return
     for name, args in (("claim", ("job",)), ("start", ("lease", "job"))):
@@ -295,6 +311,15 @@ class Machine:
             if lease_requested(lifecycle):
                 raise MachineRunError(
                     "per-call machines refuse the lease, keep-warm and idle options of execution_request.lifecycle")
+            if self.paid:
+                # The host bounds every paid call by one declared lifetime, and
+                # that declaration is part of what it approved. Refuse a
+                # malformed one here rather than at the transport boundary. An
+                # omitted bound is not filled in here: the SDK writes the
+                # default into every per-call policy, and a provider that
+                # implements the lifetime refuses at submit a job that declares none.
+                if policy.get(MAX_LIFETIME_S) is not None:
+                    declared_lifetime(policy)
         # A validator can refuse, but cannot rewrite host approvals or select a fallback.
         if self._entry.validate_policy(deepcopy(dict(policy))) is not None:
             raise MachineRunError("validate_policy must raise on refusal and return None on success")
@@ -377,15 +402,21 @@ class _Retained(Machine):
 class _PerCall(Machine):
     """Recovery and submission share identity. Only the host journal authorizes a submit."""
 
-    def submit(self, job: MachineJob, *, cancelled: Callable[[], bool]) -> str:
+    def submit(self, job: MachineJob, *, cancelled: Callable[[], bool],
+               before_paid_call: Callable[[], None] | None = None) -> str:
         if self._bound is None or not callable(cancelled):
             raise MachineRunError("per-call submission requires host binding and cancellation")
         if job.require_attempt() != self._attempt:
             raise MachineRunError("submission differs from the admitted attempt")
         self.validate_policy(job.policy)
+        if self.paid and not callable(before_paid_call):
+            raise MachineRunError("paid per-call submission requires the host's before_paid_call boundary")
+        # ``cancelled`` is only read here: the driver crosses the paid boundary
+        # itself, right before it enters the provider, so a refusal that never
+        # reached transport can never be reported as an uncertain call.
         if cancelled():
             raise MachineRunCancelled("generation cancelled before submission")
-        call_id = self._bound.submit(job, cancelled=cancelled)
+        call_id = self._bound.submit(job, cancelled=cancelled, before_paid_call=before_paid_call)
         if not isinstance(call_id, str) or not call_id.strip():
             raise MachineRunError("submission uncertain: missing durable call ID")
         return call_id
@@ -405,20 +436,18 @@ class _PerCall(Machine):
 
 # --- Machine lifetime and the reaper (Plan 133 M6) ---------------------------#
 
-#: The declared lifetime of the machine a job may start, in seconds, carried in
-#: the job's machine policy. Additive: a provider that implements it declares the key.
-MAX_LIFETIME_S = "max_lifetime_s"
 #: Seconds a tagged machine may outlive its declared lifetime before ``reap`` stops it.
 DEFAULT_REAP_GRACE_S = 60.0
 _TAG_PREFIX = "astrid.generation.machine/v1:"
 
 
-class MachineLifetimeUndeclared(MachineRunError):
-    """The job declares no positive finite ``max_lifetime_s``; no machine starts for it."""
-
-
 def declared_lifetime(policy: Mapping[str, Any]) -> float:
-    """Return the job's declared machine lifetime in seconds, or refuse before any provider call."""
+    """Return the job's declared machine lifetime in seconds, or refuse before any provider call.
+
+    ``max_lifetime_s`` travels inside the job policy, so it is covered by the
+    worker digest and by the request the host approves. A malformed declaration
+    is a refusal, never a silent fallback to the default.
+    """
     seconds = policy.get(MAX_LIFETIME_S) if isinstance(policy, Mapping) else None
     if (isinstance(seconds, bool) or not isinstance(seconds, (int, float))
             or not math.isfinite(seconds) or seconds <= 0):

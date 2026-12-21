@@ -37,6 +37,7 @@ from astrid.packs.generation.extensions.points.machine_protocol import (  # noqa
 )
 from astrid.packs.runpod import remote_placement as rp  # noqa: E402
 from tests.packs.cloud_tools.test_submit import (  # noqa: E402
+    PAID_BOUNDARY,
     PRICED,
     Stub,
     load_machine,
@@ -53,6 +54,15 @@ from tests.packs.runpod.test_remote_placement import (  # noqa: E402
 )
 
 LIFETIME = PRICED["max_run_seconds"]  # 100s: the pinned worker's own provider-side timeout
+
+
+def driver_protocol():
+    """The ``machine_protocol`` copy the registered driver was loaded with.
+
+    A driver module is executed against its own vendored copy of the protocol, so the
+    classes it refuses with are not the ones a plain import of the same file returns.
+    """
+    return sys.modules[type(load_machine()).__module__]
 
 
 class DeadlineStub(Stub):
@@ -80,16 +90,17 @@ def test_job_without_a_declared_lifetime_is_refused_before_any_provider_call(set
     s = setup
     policy = {k: v for k, v in s.job.policy.items() if k != MAX_LIFETIME_S} if value is None else {
         **s.job.policy, MAX_LIFETIME_S: value}
-    with pytest.raises(MachineLifetimeUndeclared):
-        s.host.submit(replace(s.job, policy=policy), cancelled=lambda: False)
+    with pytest.raises(driver_protocol().MachineLifetimeUndeclared):
+        s.host.submit(replace(s.job, policy=policy), cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
     assert stub.calls == []  # no approval lookup, no deployment lookup, no spawn
 
 
 def test_policy_admits_only_a_positive_finite_lifetime(pin): # noqa: F811 - fixture imported above
     selected = load_machine()
+    undeclared = driver_protocol().MachineLifetimeUndeclared
     assert selected.validate_policy({"kind": "modal", "engine": "comfyui", MAX_LIFETIME_S: 1}) is None
     for value in (0, -1, True, None, "10"):
-        with pytest.raises(MachineLifetimeUndeclared):
+        with pytest.raises(undeclared):
             selected.validate_policy({"kind": "modal", "engine": "comfyui", MAX_LIFETIME_S: value})
 
 
@@ -98,10 +109,10 @@ def test_deployed_timeout_beyond_the_declared_lifetime_refuses_before_spawn(setu
     module = sys.modules[type(s.selected._entry).__module__]
     stub.timeout_secs = LIFETIME + 1
     with pytest.raises(module.LifetimeTooShortError, match="timeout"):
-        s.host.submit(s.job, cancelled=lambda: False)
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
     assert stub.spawns == 0 and "FunctionPutInputs" not in stub.calls
     stub.timeout_secs = LIFETIME  # equal is within the declaration
-    assert s.host.submit(s.job, cancelled=lambda: False) == "fc-1"
+    assert s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY) == "fc-1"
     assert stub.spawns == 1
 
 
@@ -120,10 +131,10 @@ def test_deployed_function_without_the_bounded_limits_is_refused_by_field_before
     compliant = getattr(stub, field)
     setattr(stub, field, value)
     with pytest.raises(getattr(module, error), match=named):
-        s.host.submit(s.job, cancelled=lambda: False)
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
     assert stub.spawns == 0 and "FunctionPutInputs" not in stub.calls
     setattr(stub, field, compliant)
-    assert s.host.submit(s.job, cancelled=lambda: False) == "fc-1"
+    assert s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY) == "fc-1"
 
 
 def test_a_deployed_app_at_the_bounds_is_admitted_without_an_app_lookup(setup, stub): # noqa: F811 - fixture imported above
@@ -133,7 +144,7 @@ def test_a_deployed_app_at_the_bounds_is_admitted_without_an_app_lookup(setup, s
     s = setup
     module = sys.modules[type(s.selected._entry).__module__]
     assert (stub.max_containers, stub.scaledown_window) == (module.MAX_CONTAINERS_BOUND, module.SCALEDOWN_WINDOW_MAX_S)
-    assert s.host.submit(s.job, cancelled=lambda: False) == "fc-1"
+    assert s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY) == "fc-1"
     assert [name for name in stub.calls if "App" in name] == []
 
 
@@ -150,7 +161,7 @@ def deadline(monkeypatch):
 def test_modal_call_stops_at_the_provider_deadline_after_the_client_is_killed(deadline, stub, setup): # noqa: F811 - fixture imported above
     s = setup
     provider = stub
-    assert s.host.submit(s.job, cancelled=lambda: False) == "fc-1"
+    assert s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY) == "fc-1"
     assert provider.state == "running"
     spawned_at, calls_at_spawn = provider.now, list(provider.calls)
 
@@ -170,7 +181,11 @@ def test_modal_call_stops_at_the_provider_deadline_after_the_client_is_killed(de
 # --- One reaper interface ------------------------------------------------------#
 
 class Account:
-    """A provider account: machines by ID with a state, and a log of the cancels it received."""
+    """A provider account: machines by ID with a state, and a log of the cancels it received.
+
+    ``cancel`` is the transport's own stop: it terminates the call's container, and a call
+    the provider already ended is reported as it is, without a second stop.
+    """
 
     def __init__(self, machines):
         self.machines = machines
@@ -179,18 +194,13 @@ class Account:
     def status(self, machine_id):
         return CallStatus(machine_id, self.machines[machine_id])
 
-    def _connect(self):
-        account = self
-
-        class Stub:
-
-            @staticmethod
-            async def FunctionCallCancel(request):
-                account.cancels.append((request.function_call_id, request.terminate_containers))
-                if not account.machines[request.function_call_id].is_terminal:
-                    account.machines[request.function_call_id] = CallState.CANCELLED
-
-        return SimpleNamespace(_stub=Stub)
+    def cancel(self, call_id):
+        status = self.status(call_id)
+        if status.is_terminal:
+            return status
+        self.cancels.append((call_id, True))
+        self.machines[call_id] = CallState.CANCELLED
+        return self.status(call_id)
 
 
 def test_reap_stops_unowned_and_overdue_tagged_machines_only():
@@ -222,8 +232,8 @@ def test_reap_stops_unowned_and_overdue_tagged_machines_only():
     assert sorted(account.cancels) == [("fc-overdue", True), ("fc-unowned", True)]
     assert [m.id for m in reaper.list_tagged()] == ["fc-owned"]
     assert reaper.stop(records[0]) is True and account.cancels[-1] == ("fc-owned", True)
-    assert reaper.stop(records[3]) is True  # an ended call too is confirmed ended by the provider
-    assert account.cancels[-1] == ("fc-ended", True)
+    assert reaper.stop(records[3]) is True  # an ended call is confirmed ended, untouched
+    assert account.cancels == [("fc-overdue", True), ("fc-unowned", True), ("fc-owned", True)]
 
 
 def test_tag_round_trips_and_refuses_every_other_value():
@@ -314,15 +324,23 @@ def test_self_termination_needs_a_positive_lifetime(seconds):
         rp.self_termination_command(seconds)
 
 
+def pod_tool(bin_dir: Path, name: str, body: str) -> None:
+    """One host tool the pod-side command calls, standing in for the Linux pod's own."""
+    path = bin_dir / name
+    path.write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
+    path.chmod(0o755)
+
+
 def test_self_termination_command_really_removes_the_pod_after_the_delay(tmp_path):
     """The production command under a real shell: detached, and it removes exactly its own pod."""
-    if shutil.which("setsid") is None or shutil.which("nohup") is None:
-        pytest.skip("setsid and nohup are needed to run the pod-side command")
     log = tmp_path / "removed"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    (bin_dir / "runpodctl").write_text(f'#!/bin/sh\nprintf "%s %s" "$2" "$3" > "{log}"\n')
-    (bin_dir / "runpodctl").chmod(0o755)
+    pod_tool(bin_dir, "runpodctl", f'printf "%s %s" "$2" "$3" > "{log}"\n')
+    # ``setsid`` is util-linux and the pod is Linux, so a host without it runs the command with
+    # the session detacher it does have instead of skipping the only proof the timer really fires.
+    if shutil.which("setsid") is None:
+        pod_tool(bin_dir, "setsid", 'exec "$@"\n')
     command = rp.self_termination_command(1)
     environment = {"PATH": f"{bin_dir}:/usr/bin:/bin", "RUNPOD_POD_ID": "pod-xyz", "HOME": str(tmp_path)}
     assert command.startswith("command -v runpodctl >/dev/null || exit 97; ")

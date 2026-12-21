@@ -190,6 +190,16 @@ DEPLOYMENT_FIELDS = frozenset({
 SKILL = "astrid/packs/cloud_tools/docs/SKILL.md"
 
 
+def provider_account_ref(token_id: str) -> str:
+    """The provider binding one paid-call approval names, as a 64-character hex digest.
+
+    ``sha256(b"modal\\x00" + token_id)``: only the token *id* enters the digest, never the
+    secret, and the token itself never leaves the caller. This is the single home of the
+    value the machine binding stamps and the operator CLI reports.
+    """
+    return hashlib.sha256(b"modal\x00" + token_id.strip().encode("utf-8")).hexdigest()
+
+
 class SdkUnavailableError(TransportError):
     """The pinned Modal SDK is not importable in this interpreter."""
 

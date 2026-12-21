@@ -5,7 +5,7 @@ The Modal worker image runs this once as ``python -m astrid.packs.cloud_tools.ba
 ``/comfy`` with the model Volume unmounted, projects the result and seals it, so the deployed
 ``check_job`` reads a fixed projection instead of booting ComfyUI on every preflight.
 
-It imports only :mod:`astrid.core.generation.baked_preparation`: importing
+It imports only :mod:`astrid.core.generation.baked_object_info`: importing
 :mod:`astrid.packs.cloud_tools.modal_worker` would build the ``modal.App`` at import time and
 cannot run on the build layer, where the ``astrid`` distribution is not installed.
 """
@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from astrid.core.generation.baked_preparation import (
+from astrid.core.generation.baked_object_info import (
     BAKED_DIR,
     MANIFEST_NAME,
     OBJECT_INFO_NAME,

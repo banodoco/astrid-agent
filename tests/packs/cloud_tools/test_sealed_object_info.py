@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from astrid.core.generation.baked_preparation import (
+from astrid.core.generation.baked_object_info import (
     BakedManifestError,
     MANIFEST_NAME,
     MODEL_DROPDOWN_INPUTS,

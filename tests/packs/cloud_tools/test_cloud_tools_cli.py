@@ -1,0 +1,686 @@
+"""The ``cloud_tools`` operator CLI: its four commands, offline and behind intercepted calls.
+
+The real pinned SDK (``modal==1.7.0``) drives a recorded gRPC stand-in, so ``status`` is exercised
+through the same public calls it makes in production — no credential, network, deployment or spend
+is real — and ``deploy``/``sync-models`` are stopped at their own seam. Nothing here spends money.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import modal.client
+import modal.exception
+import modal_proto.api_pb2 as pb
+import pytest
+
+from astrid.packs.cloud_tools import cli, transport
+from astrid.packs.cloud_tools.overlay import (
+    load_overlay,
+    overlay_code_digest,
+    overlay_full_digest,
+    overlay_from_requirements_plan,
+)
+from tests.packs.cloud_tools.test_overlay import requirements_plan
+
+TOKEN_ID = "tok-id-0123456789"
+TOKEN_SECRET = "tok-secret-abcdef"
+DEPLOY_ARGV = ["modal", "deploy", "-e", "main", str(cli.WORKER)]
+
+
+# -- the stand-in for the SDK's control plane --------------------------------------------------------
+
+
+class Rpc:
+    """One endpoint on the stand-in: awaitable for unary calls, ``unary_stream`` for listings."""
+
+    def __init__(self, stub: "Stub", name: str) -> None:
+        self._stub, self._name = stub, name
+
+    async def __call__(self, request, **_):
+        self._stub.calls.append(self._name)
+        return getattr(self._stub, f"_{self._name}")(request)
+
+    def unary_stream(self, request):
+        self._stub.calls.append(self._name)
+        return getattr(self._stub, f"_{self._name}")(request)
+
+
+class Stub:
+    """The deployed worker as the SDK's RPCs report it: one app, some functions, one cache volume."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.present = {"run_job", "check_job"}
+        self.deployed = True
+        self.listed = True
+        self.image_id = "im-approved"
+        self.entries = [("diffusion_models", 12), ("vae", 4096)]
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return Rpc(self, name)
+
+    def _function(self):
+        function = pb.Function(image_id=self.image_id)
+        function.resources.gpu_config.gpu_type = "L40S"
+        function.resources.gpu_config.count = 1
+        return function
+
+    def _data(self):
+        return pb.FunctionData(
+            ranked_functions=[pb.FunctionData.RankedFunction(function=self._function())],
+            timeout_secs=600,
+            autoscaler_settings=pb.AutoscalerSettings(scaledown_window=2))
+
+    def _FunctionGet(self, request):
+        if not self.deployed or request.object_tag not in self.present:
+            raise modal.exception.NotFoundError("Lookup failed for Function")
+        return pb.FunctionGetResponse(function_id="fu-job",
+                                      handle_metadata=pb.FunctionHandleMetadata(app_id="ap-1"),
+                                      function=self._data())
+
+    def _FunctionGetById(self, _request):
+        return pb.FunctionGetByIdResponse(function=self._data())
+
+    def _FunctionGetSchedulingParams(self, _request):
+        return pb.FunctionGetSchedulingParamsResponse(
+            autoscaler_configuration=pb.AutoscalerConfiguration(
+                settings=pb.AutoscalerSettings(min_containers=0, max_containers=1,
+                                               scaledown_window=2)))
+
+    def _VolumeGetOrCreate(self, _request):
+        return pb.VolumeGetOrCreateResponse(volume_id="vo-models")
+
+    def _VolumeListFiles2(self, request):
+        return self._generator(pb.VolumeListFiles2Response, request)
+
+    def _VolumeListFiles(self, request):
+        return self._generator(pb.VolumeListFilesResponse, request)
+
+    async def _generator(self, response, _request):
+        if not self.listed:
+            raise modal.exception.NotFoundError("no such volume")
+        yield response(entries=[pb.FileEntry(path=path, type=pb.FileEntry.DIRECTORY, size=size)
+                                for path, size in self.entries])
+
+
+@pytest.fixture
+def stub(monkeypatch: pytest.MonkeyPatch) -> Stub:
+    """The pinned SDK, pointed at the stand-in, with one complete set of token credentials."""
+    stand_in = Stub()
+    client = modal.client._Client("https://fake.invalid", pb.CLIENT_TYPE_CLIENT, ("id", "secret"))
+    client._control_plane_stub = stand_in
+    monkeypatch.setattr(modal.client.Client, "from_credentials",
+                        classmethod(lambda cls, token_id, token_secret: client))
+    monkeypatch.setenv("MODAL_TOKEN_ID", TOKEN_ID)
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", TOKEN_SECRET)
+    return stand_in
+
+
+@pytest.fixture
+def plan_path(tmp_path: Path) -> Path:
+    """One resolved Plan 90 plan on disk, wrapped as ``generate requirements --json`` writes it."""
+    path = tmp_path / "requirements.json"
+    path.write_text(json.dumps({"plan": requirements_plan()}), encoding="utf-8")
+    return path
+
+
+def run(capsys: pytest.CaptureFixture[str], argv: list[str]) -> tuple[int, dict, str, str]:
+    """Run one command and return its status, its JSON envelope, its stdout and its stderr."""
+    status = cli.main(argv)
+    captured = capsys.readouterr()
+    envelope = json.loads(captured.out) if captured.out.strip().startswith("{") else {}
+    return status, envelope, captured.out, captured.err
+
+
+# -- status ------------------------------------------------------------------------------------------
+
+
+def test_status_reports_the_deployed_worker_and_never_a_credential(stub, capsys):
+    status, payload, out, _ = run(capsys, ["status", "--json"])
+
+    assert status == 0
+    assert payload["deployed"] is True
+    assert payload["app"] == cli.DEFAULT_APP and payload["environment"] == "main"
+    assert payload["image_id"] == "im-approved"
+    assert payload["gpus"] == [["L40S", 1]] and payload["timeout"] == 600
+    assert payload["autoscaler"] == {"min_containers": 0, "max_containers": 1,
+                                     "scaledown_window": 2, "buffer_containers": None}
+    assert sorted(payload["functions"]) == ["check_job", "run_job"]
+    assert payload["volume"]["listed"] is True and payload["volume"]["truncated"] is False
+    assert payload["volume"]["entries"] == [{"path": "diffusion_models", "size": 12},
+                                            {"path": "vae", "size": 4096}]
+    assert payload["credentials"] == {
+        "token_id": "present", "token_secret": "present",
+        "provider_account_ref": transport.provider_account_ref(TOKEN_ID)}
+    assert payload["notes"] == ["sync_models is not deployed in astrid-cloud-tools/main"]
+    assert TOKEN_ID not in out and TOKEN_SECRET not in out
+    assert payload["pricing"] == {"priced": False, "conservative_ceiling_usd_micros": None,
+                                  "conservative_ceiling_usd": None, "max_run_seconds": 600}
+    assert "FunctionGet" in stub.calls and "VolumeGetOrCreate" in stub.calls
+
+
+def test_status_without_the_deployed_function_exits_two(stub, capsys):
+    stub.deployed = False
+
+    status, payload, _, err = run(capsys, ["status", "--json"])
+
+    assert status == cli.EXIT_NOT_DEPLOYED == 2
+    assert payload["ok"] is False and payload["error"]["code"] == "not_deployed"
+    assert "run_job" in payload["error"]["message"]
+    assert err == ""
+
+
+def test_status_notes_any_function_the_app_does_not_hold(stub, capsys):
+    stub.present = {"run_job"}
+
+    status, payload, _, _ = run(capsys, ["status", "--json"])
+
+    assert status == 0
+    assert list(payload["functions"]) == ["run_job"]
+    assert payload["notes"] == ["check_job is not deployed in astrid-cloud-tools/main",
+                               "sync_models is not deployed in astrid-cloud-tools/main"]
+
+
+def test_status_reports_an_unavailable_volume_listing_without_failing(stub, capsys):
+    stub.listed = False
+
+    status, payload, _, _ = run(capsys, ["status", "--json"])
+
+    assert status == 0
+    assert payload["volume"]["listed"] is False and payload["volume"]["entries"] == []
+    assert "NotFoundError" in payload["volume"]["reason"]
+
+
+def test_status_missing_credentials_refuses_before_any_call(stub, capsys, monkeypatch):
+    monkeypatch.delenv("MODAL_TOKEN_ID")
+    monkeypatch.delenv("MODAL_TOKEN_SECRET")
+
+    status, payload, _, _ = run(capsys, ["status", "--json"])
+
+    assert status == cli.EXIT_FAILED == 1
+    assert payload["error"]["code"] == "credentials_missing"
+    assert "MODAL_TOKEN_ID" in payload["error"]["message"]
+    assert stub.calls == []
+
+
+def test_status_missing_credentials_still_names_the_pin_price(stub, capsys, monkeypatch):
+    """Step 1 of the cold-start path is 'is it priced?'; no credential may hide the static pin."""
+    monkeypatch.delenv("MODAL_TOKEN_ID")
+    monkeypatch.delenv("MODAL_TOKEN_SECRET")
+
+    status, payload, _, _ = run(capsys, ["status", "--json"])
+
+    assert status == cli.EXIT_FAILED == 1
+    assert payload["error"]["code"] == "credentials_missing"
+    assert payload["pricing"] == cli.deployment_pricing()
+    assert payload["pricing"] == {"priced": False, "conservative_ceiling_usd_micros": None,
+                                  "conservative_ceiling_usd": None, "max_run_seconds": 600}
+    assert stub.calls == []
+
+
+def test_status_human_prints_the_limits_and_names_no_secret(stub, capsys):
+    status, _, out, _ = run(capsys, ["status"])
+
+    assert status == 0
+    assert f"app {cli.DEFAULT_APP} environment main: deployed" in out
+    assert "scaledown 2s" in out
+    assert "token id present, token secret present" in out
+    assert TOKEN_ID not in out and TOKEN_SECRET not in out
+
+
+def test_status_surfaces_a_priced_ceiling_from_the_shipped_pin(stub, monkeypatch, capsys):
+    """A priced pin reports its own ceiling, in the envelope and in the human block."""
+    pinned = {"priced": True, "conservative_ceiling_usd_micros": 660000,
+              "conservative_ceiling_usd": 0.66, "max_run_seconds": 600}
+    monkeypatch.setattr(cli, "_machine", lambda: SimpleNamespace(deployment_pricing=lambda: pinned))
+
+    status, payload, _, _ = run(capsys, ["status", "--json"])
+    assert status == 0 and payload["pricing"] == pinned
+
+    status, _, out, _ = run(capsys, ["status"])
+    assert status == 0 and "conservative ceiling $0.660000 for <=600s" in out
+
+
+def test_status_human_names_the_unpriced_pin_until_an_operator_records_it(stub, capsys):
+    status, _, out, _ = run(capsys, ["status"])
+
+    assert status == 0
+    assert "pricing: unpriced (operator pin required)" in out
+
+
+# -- emit-overlay ------------------------------------------------------------------------------------
+
+
+def test_emit_overlay_prints_the_overlay_and_its_two_digests(plan_path, capsys):
+    status, _, out, err = run(capsys, ["emit-overlay", str(plan_path), "--name", "sam-exp1"])
+
+    overlay = overlay_from_requirements_plan(requirements_plan(), name="sam-exp1")
+    assert status == 0
+    assert json.loads(out) == overlay
+    assert f"code_digest: {overlay_code_digest(overlay)}" in err
+    assert f"full_digest: {overlay_full_digest(overlay)}" in err
+
+
+def test_emit_overlay_reads_the_plan_out_of_a_requirements_envelope(plan_path, tmp_path, capsys):
+    bare = tmp_path / "plan.json"
+    bare.write_text(json.dumps(requirements_plan()), encoding="utf-8")
+
+    _, _, wrapped, _ = run(capsys, ["emit-overlay", str(plan_path), "--name", "sam-exp1"])
+    _, _, unwrapped, _ = run(capsys, ["emit-overlay", str(bare), "--name", "sam-exp1"])
+
+    assert json.loads(wrapped) == json.loads(unwrapped)
+
+
+def test_emit_overlay_writes_out_a_file_and_refuses_to_clobber_it(plan_path, tmp_path, capsys):
+    target = tmp_path / "overlay.json"
+
+    status, _, out, _ = run(capsys, ["emit-overlay", str(plan_path), "--name", "sam-exp1",
+                                     "--out", str(target)])
+    assert status == 0 and out == ""
+    written = json.loads(target.read_text(encoding="utf-8"))
+    assert written["name"] == "sam-exp1"
+
+    status, payload, _, _ = run(capsys, ["emit-overlay", str(plan_path), "--name", "sam-exp1",
+                                         "--out", str(target), "--json"])
+    assert status == cli.EXIT_FAILED and payload["error"]["code"] == "exists"
+    assert json.loads(target.read_text(encoding="utf-8")) == written
+
+    status, payload, _, _ = run(capsys, ["emit-overlay", str(plan_path), "--name", "sam-exp1",
+                                         "--out", str(target), "--replace", "--json"])
+    assert status == 0 and payload["out"] == str(target)
+    assert payload["code_digest"] == overlay_code_digest(written)
+
+
+def test_emit_overlay_json_envelope_carries_the_identity(plan_path, capsys):
+    status, payload, _, err = run(capsys, ["emit-overlay", str(plan_path), "--name", "sam-exp1",
+                                           "--json"])
+
+    overlay = overlay_from_requirements_plan(requirements_plan(), name="sam-exp1")
+    assert status == 0
+    assert payload["overlay"] == overlay and payload["out"] is None
+    assert payload["code_digest"] == overlay_code_digest(overlay)
+    assert payload["full_digest"] == overlay_full_digest(overlay)
+    assert err == ""
+
+
+def test_emit_overlay_refuses_an_unresolved_plan(tmp_path, capsys):
+    plan = requirements_plan(gaps=[{"code": "missing_sha256", "requirement": "some-model"}])
+    path = tmp_path / "gaps.json"
+    path.write_text(json.dumps(plan), encoding="utf-8")
+
+    status, payload, _, _ = run(capsys, ["emit-overlay", str(path), "--name", "sam-exp1", "--json"])
+
+    assert status == cli.EXIT_FAILED
+    assert payload["error"]["code"] == "invalid_plan"
+    assert "gaps remain" in payload["error"]["message"]
+
+
+def test_emit_overlay_defaults_the_name_to_the_plans_own(plan_path, capsys):
+    plan = requirements_plan()
+    plan["name"] = "sam-exp1"
+    named = plan_path.parent / "named.json"
+    named.write_text(json.dumps(plan), encoding="utf-8")
+
+    status, _, out, _ = run(capsys, ["emit-overlay", str(named)])
+
+    assert status == 0 and json.loads(out)["name"] == "sam-exp1"
+
+
+def test_emit_overlay_names_a_missing_plan_file(tmp_path, capsys):
+    status, payload, _, _ = run(capsys, ["emit-overlay", str(tmp_path / "absent.json"), "--json"])
+
+    assert status == cli.EXIT_FAILED and payload["error"]["code"] == "invalid_plan"
+    assert "cannot read the plan" in payload["error"]["message"]
+
+
+# -- deploy ------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def refused_deploy(monkeypatch: pytest.MonkeyPatch) -> list:
+    """A ``run_deploy`` that records the call and then fails the test that made it."""
+    runs: list = []
+
+    def record(command, environment):
+        runs.append((command, environment))
+        raise AssertionError("run_deploy must not be called")
+
+    monkeypatch.setattr(cli, "run_deploy", record)
+    return runs
+
+
+def test_deploy_dry_run_prints_the_exact_command_and_calls_nothing(refused_deploy, capsys):
+    status, payload, _, _ = run(capsys, ["deploy", "--overlay", "mozart-exp1", "--dry-run",
+                                         "--json"])
+
+    profile = load_overlay("mozart-exp1")
+    assert status == 0
+    assert payload["dry_run"] is True
+    assert payload["argv"] == DEPLOY_ARGV
+    assert payload["env"] == {"ASTRID_MODAL_OVERLAY": "mozart-exp1"}
+    assert payload["overlay_name"] == "mozart-exp1"
+    assert payload["code_digest"] == overlay_code_digest(profile)
+    assert payload["full_digest"] == overlay_full_digest(profile)
+    assert payload["image_id"] is None and payload["autoscaler"] is None
+    assert refused_deploy == []
+
+
+def test_deploy_dry_run_without_an_overlay_names_no_variable(refused_deploy, capsys):
+    status, payload, _, _ = run(capsys, ["deploy", "--dry-run", "--json"])
+
+    assert status == 0
+    assert payload["overlay_name"] is None and payload["env"] == {}
+    assert payload["argv"] == DEPLOY_ARGV
+
+
+def test_deploy_dry_run_human_names_the_command_and_its_overlay(refused_deploy, capsys):
+    status, _, out, _ = run(capsys, ["deploy", "--overlay", "mozart-exp1", "--env", "staging",
+                                     "--dry-run"])
+
+    assert status == 0
+    assert f"modal deploy -e staging {cli.WORKER}" in out
+    assert "ASTRID_MODAL_OVERLAY=mozart-exp1" in out
+    assert "dry run: nothing was deployed" in out
+
+
+def test_deploy_runs_the_command_and_reads_the_deployed_function(stub, monkeypatch, capsys):
+    runs: list = []
+    monkeypatch.setattr(cli, "run_deploy",
+                        lambda command, environment: runs.append((command, environment)) or 0)
+
+    status, payload, _, _ = run(capsys, ["deploy", "--overlay", "mozart-exp1", "--json"])
+
+    profile = load_overlay("mozart-exp1")
+    assert status == 0
+    assert [command for command, _ in runs] == [DEPLOY_ARGV]
+    assert runs[0][1]["ASTRID_MODAL_OVERLAY"] == "mozart-exp1"
+    assert payload == {"ok": True, "command": "deploy", "app": cli.DEFAULT_APP,
+                       "environment": "main", "image_id": "im-approved",
+                       "overlay_name": "mozart-exp1", "code_digest": overlay_code_digest(profile),
+                       "full_digest": overlay_full_digest(profile),
+                       "autoscaler": {"min_containers": 0, "max_containers": 1,
+                                      "scaledown_window": 2, "buffer_containers": None}}
+
+
+def test_deploy_reports_a_failed_command_without_inspecting(stub, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "run_deploy", lambda command, environment: 2)
+
+    status, payload, _, _ = run(capsys, ["deploy", "--json"])
+
+    assert status == cli.EXIT_FAILED
+    assert payload["error"]["code"] == "deploy_failed" and "exited 2" in payload["error"]["message"]
+    assert stub.calls == []
+
+
+def test_deploy_refuses_an_unknown_overlay_before_running_anything(refused_deploy, capsys):
+    status, payload, _, _ = run(capsys, ["deploy", "--overlay", "no-such-overlay", "--json"])
+
+    assert status == cli.EXIT_FAILED and payload["error"]["code"] == "invalid_overlay"
+    assert refused_deploy == []
+
+
+def test_deploy_reports_a_worker_the_deploy_did_not_leave_behind(stub, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "run_deploy", lambda command, environment: 0)
+    stub.deployed = False
+
+    status, payload, _, _ = run(capsys, ["deploy", "--json"])
+
+    assert status == cli.EXIT_FAILED and payload["error"]["code"] == "not_deployed"
+
+
+# -- sync-models -------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def refused_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(app, environment, overlay_json):
+        raise AssertionError("sync_models_remote must not be called")
+
+    monkeypatch.setattr(cli, "sync_models_remote", refuse)
+
+
+def test_sync_models_dry_run_prints_the_declared_models(refused_sync, capsys):
+    status, payload, _, _ = run(capsys, ["sync-models", "--overlay", "mozart-exp1", "--dry-run",
+                                         "--json"])
+
+    profile = load_overlay("mozart-exp1")
+    assert status == 0
+    assert payload["dry_run"] is True and payload["report"] is None
+    assert payload["models"] == [{"dest": model["dest"], "repo_id": model["repo_id"],
+                                  "filename": model["filename"], "sha256": model["sha256"]}
+                                 for model in profile["models"]]
+    assert payload["code_digest"] == overlay_code_digest(profile)
+    assert payload["full_digest"] == overlay_full_digest(profile)
+
+
+def test_sync_models_dry_run_human_lists_each_destination(refused_sync, capsys):
+    status, _, out, _ = run(capsys, ["sync-models", "--overlay", "mozart-exp1", "--dry-run"])
+
+    assert status == 0
+    assert "sapiens2/sapiens2_1b_pose.safetensors" in out
+    assert "dry run: nothing was fetched or verified" in out
+
+
+def test_sync_models_returns_the_workers_own_report(monkeypatch, capsys):
+    calls: list = []
+    report = {"schema": "astrid.cloud_tools.sync/v1", "root": "/models",
+              "models": [{"dest": "sapiens2/sapiens2_1b_pose.safetensors", "status": "kept",
+                          "bytes": 4, "sha256": "a" * 64}]}
+
+    def remote(app, environment, overlay_json):
+        calls.append((app, environment, json.loads(overlay_json)))
+        return json.dumps(report).encode("utf-8")
+
+    monkeypatch.setattr(cli, "sync_models_remote", remote)
+
+    status, payload, _, _ = run(capsys, ["sync-models", "--overlay", "mozart-exp1", "--json"])
+
+    assert status == 0
+    assert calls == [(cli.DEFAULT_APP, "main", load_overlay("mozart-exp1"))]
+    assert payload["report"] == report and payload["dry_run"] is False
+
+
+def test_sync_models_reports_a_report_that_is_not_json(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "sync_models_remote", lambda app, environment, overlay_json: b"nope")
+
+    status, payload, _, _ = run(capsys, ["sync-models", "--overlay", "mozart-exp1", "--json"])
+
+    assert status == cli.EXIT_FAILED and payload["error"]["code"] == "invalid_report"
+
+
+def test_sync_models_requires_an_overlay(capsys):
+    with pytest.raises(SystemExit) as caught:
+        cli.main(["sync-models"])
+
+    assert caught.value.code == cli.EXIT_USAGE
+    assert "--overlay" in capsys.readouterr().err
+
+
+def test_sync_models_refuses_an_unknown_overlay(refused_sync, capsys):
+    status, payload, _, _ = run(capsys, ["sync-models", "--overlay", "no-such-overlay", "--json"])
+
+    assert status == cli.EXIT_FAILED and payload["error"]["code"] == "invalid_overlay"
+
+
+# -- the gateway route -------------------------------------------------------------------------------
+
+
+def test_the_gateway_route_lists_every_command(capsys):
+    from astrid.core.gateway import main as gateway_main
+
+    assert gateway_main(["cloud_tools", "--help"]) == 0
+    out = capsys.readouterr().out
+    assert "astrid cloud_tools" in out
+    for name in ("status", "emit-overlay", "deploy", "sync-models"):
+        assert name in out
+    assert "approve" not in out
+
+
+def test_the_gateway_route_runs_a_command(plan_path, capsys):
+    from astrid.core.gateway import main as gateway_main
+
+    assert gateway_main(["cloud_tools", "emit-overlay", str(plan_path), "--name", "sam-exp1"]) == 0
+    assert json.loads(capsys.readouterr().out) == overlay_from_requirements_plan(
+        requirements_plan(), name="sam-exp1")
+
+
+def test_the_gateway_route_propagates_a_refusal(capsys):
+    from astrid.core.gateway import main as gateway_main
+
+    assert gateway_main(["cloud_tools", "sync-models", "--overlay", "nope"]) == cli.EXIT_FAILED
+    assert "invalid_overlay" in capsys.readouterr().err
+
+
+def test_a_pack_without_a_cli_of_its_own_keeps_the_runtime_message(capsys):
+    from astrid.core.gateway.dispatch import _dispatch_pack
+
+    assert _dispatch_pack("vibecomfy", []) == 0
+    assert "no declared CLI commands" in capsys.readouterr().out
+
+
+def test_a_pack_module_that_is_not_a_cli_is_not_adopted():
+    from astrid.core.gateway.dispatch import _pack_cli_main
+
+    assert _pack_cli_main("h3_av") is None  # it exposes main() but no build_parser()
+    assert _pack_cli_main("no_such_pack") is None
+    assert _pack_cli_main("cloud_tools") is cli.main
+
+
+def _machine_module():
+    """The shipped ``machine.py``, loaded by path: the registry's protocol wrapper hides its seams."""
+    path = Path(cli.__file__).resolve().parent / "extensions" / "generation.machine" / "machine.py"
+    spec = importlib.util.spec_from_file_location("cloud_tools_machine_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# -- the one provider binding ------------------------------------------------------------------------
+
+
+def test_the_provider_account_ref_is_the_documented_digest():
+    assert transport.provider_account_ref(TOKEN_ID) == hashlib.sha256(
+        b"modal\x00" + TOKEN_ID.encode("utf-8")).hexdigest()
+    assert transport.provider_account_ref(f"  {TOKEN_ID}  ") == transport.provider_account_ref(TOKEN_ID)
+
+
+def test_the_machine_binding_reuses_the_one_provider_account_ref():
+    credentials = {"MODAL_TOKEN_ID": TOKEN_ID, "MODAL_TOKEN_SECRET": TOKEN_SECRET}
+    owner = _machine_module()._Owner(credentials.__getitem__)
+
+    assert owner.provider_account_ref == transport.provider_account_ref(TOKEN_ID)
+    assert TOKEN_SECRET not in owner.provider_account_ref
+
+
+def test_the_shipped_pin_still_names_no_deployed_image():
+    deployment = _machine_module().DEPLOYMENT
+    assert deployment["app"] == cli.DEFAULT_APP and deployment["environment"] == "main"
+    assert deployment["image_id"] is None
+
+
+# -- the pack must import and parse without the pinned SDK (minkhole R18, F2) ------------------------
+
+
+NO_SDK_SCRIPT = r'''
+import contextlib
+import importlib.abc
+import io
+import json
+import sys
+
+
+class _BlockModal(importlib.abc.MetaPathFinder):
+    """Make ``import modal`` fail, exactly as a machine without the ``dev`` extra would."""
+
+    def find_spec(self, name, path=None, target=None):
+        if name == "modal" or name.startswith("modal."):
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+        return None
+
+
+sys.meta_path.insert(0, _BlockModal())
+
+from astrid.packs.cloud_tools import cli  # noqa: E402
+
+sink = io.StringIO()
+with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+    try:
+        cli.main(["--help"])
+        help_code = None
+    except SystemExit as exc:
+        help_code = exc.code
+    status_code = cli.main(["status", "--json"])
+    transcript = sink.getvalue()
+
+envelope = json.loads([line for line in transcript.splitlines() if line.startswith("{")][-1])
+print(json.dumps({"help_code": help_code, "status_code": status_code,
+                  "status_error": envelope["error"]["code"],
+                  "modal_imported": "modal" in sys.modules}))
+'''
+
+
+def test_the_cli_parses_and_refuses_in_words_without_the_pinned_modal_sdk():
+    """F2: with no ``modal`` importable, ``--help`` exits 0 and ``status`` reaches the refusal."""
+    completed = subprocess.run([sys.executable, "-c", NO_SDK_SCRIPT],
+                               capture_output=True, text=True, timeout=120)
+    assert completed.returncode == 0, completed.stderr
+    result = json.loads(completed.stdout)
+
+    assert result["help_code"] == 0
+    assert result["status_code"] == cli.EXIT_FAILED
+    assert result["status_error"] == "sdk_unavailable"
+    assert result["modal_imported"] is False
+
+
+def test_the_sdk_free_fallback_table_mirrors_the_worker_module():
+    """The literals the CLI falls back to without the SDK must equal what ``modal_worker`` declares."""
+    from astrid.packs.cloud_tools import modal_worker
+
+    assert {name: getattr(modal_worker, name) for name in cli.WORKER_FALLBACK} == cli.WORKER_FALLBACK
+
+
+# -- the CLI and the machine resolve the same credential source (minkhole R18, F11/B8) ---------------
+
+
+def test_credentials_resolve_from_the_shared_astrid_env_file(monkeypatch, tmp_path):
+    """F11: the CLI honours ``astrid.env`` exactly as the machine transport does, and echoes nothing."""
+    env_file = tmp_path / "astrid.env"
+    env_file.write_text("MODAL_TOKEN_ID=file-id\nMODAL_TOKEN_SECRET=file-secret\n", encoding="utf-8")
+    monkeypatch.setenv("ASTRID_ENV_FILE", str(env_file))
+    monkeypatch.delenv("MODAL_TOKEN_ID", raising=False)
+    monkeypatch.delenv("MODAL_TOKEN_SECRET", raising=False)
+
+    assert cli._credentials() == ("file-id", "file-secret")
+
+    binding = cli._provider_binding()
+    assert binding["token_id"] == "present" and binding["token_secret"] == "present"
+    assert "file-secret" not in json.dumps(binding) and "file-id" not in json.dumps(binding)
+
+
+def test_credentials_fall_back_to_the_process_environment(monkeypatch, tmp_path):
+    monkeypatch.setenv("ASTRID_ENV_FILE", str(tmp_path / "absent.env"))
+    monkeypatch.setenv("MODAL_TOKEN_ID", TOKEN_ID)
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", TOKEN_SECRET)
+
+    assert cli._credentials() == (TOKEN_ID, TOKEN_SECRET)
+
+
+def test_credentials_refuse_in_words_when_neither_source_has_the_pair(monkeypatch, tmp_path):
+    monkeypatch.setenv("ASTRID_ENV_FILE", str(tmp_path / "absent.env"))
+    monkeypatch.delenv("MODAL_TOKEN_ID", raising=False)
+    monkeypatch.delenv("MODAL_TOKEN_SECRET", raising=False)
+
+    with pytest.raises(cli.CliRefusal) as caught:
+        cli._credentials()
+
+    assert caught.value.code == "credentials_missing"
+    assert "shared astrid.env" in str(caught.value)

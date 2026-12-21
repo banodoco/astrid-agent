@@ -40,13 +40,14 @@ from astrid.packs.cloud_tools.transport import (  # noqa: E402
     UnknownCallError,
 )
 from tests.packs.cloud_tools.test_submit import (  # noqa: E402
+    LIMIT_READS,
     LOOKUPS,
     Stub,
     pin,  # noqa: F401  (pytest fixture)
     setup,  # noqa: F401  (pytest fixture)
 )
 
-ALLOWED = {*LOOKUPS, "FunctionMap", "FunctionPutInputs", "FunctionGetOutputs", "FunctionCallCancel"}
+ALLOWED = {*LOOKUPS, *LIMIT_READS, "FunctionMap", "FunctionPutInputs", "FunctionGetOutputs", "FunctionCallCancel"}
 CLIP = b"offline clip"
 NO_CANCELLATION = lambda: False  # noqa: E731
 ASKED_TO_CANCEL = lambda: True  # noqa: E731

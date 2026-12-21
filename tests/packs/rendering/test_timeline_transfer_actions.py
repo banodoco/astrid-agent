@@ -8,7 +8,11 @@ import pytest
 from astrid.core._shared.result_manifest import harvest_staged_outputs
 from astrid.packs.rendering.actions.timeline_transfer_common import decode_manifest
 from astrid.packs.rendering.actions.timeline_transfer_common import open_worker_runtime_client
-from astrid.packs.rendering.actions.timeline_export_plan.run import _summary, build_export_plan_artifacts
+from astrid.packs.rendering.actions.timeline_export_plan.run import (
+    _decode_selection,
+    _summary,
+    build_export_plan_artifacts,
+)
 from astrid.packs.rendering.actions.timeline_prepare_import.run import build_prepare_import_artifacts
 
 
@@ -199,6 +203,233 @@ def test_transfer_action_receipts_harvest_every_staged_json_output(tmp_path, mon
     }
     assert prepare_json["prepared"]["publication"]["project_id"] == "target-project"
     assert prepare_json["result"]["timeline_id"] == prepare_json["prepared"]["timeline_id"]
+
+
+def _effective_selection() -> dict:
+    return {
+        "mode": "referenced",
+        "referenced": ["doc-production"],
+        "extra": ["doc-draft"],
+        "excluded": [],
+        "snapshot": {
+            "timeline": "timeline-digest",
+            "referenced": "references-digest",
+            "transcripts": {"transcripts/production.json": "production-digest"},
+        },
+    }
+
+
+def _selected_plan() -> dict:
+    return {
+        "manifest": {"name": "Saved edit"},
+        "timeline": {"timeline_id": "main"},
+        "media": [{"size": 13}],
+        "transcripts": {"transcripts/production.json": {"document_id": "doc-production"}},
+        "selection": _effective_selection(),
+    }
+
+
+def test_decode_selection_is_optional_bounded_and_exclusive(tmp_path):
+    assert _decode_selection(None, None) is None
+    inline = '{"mode":"referenced","extra":["doc-draft"]}'
+    assert _decode_selection(inline, None) == {"mode": "referenced", "extra": ["doc-draft"]}
+    path = tmp_path / "selection.json"
+    path.write_text('{"mode":"backup"}', encoding="utf-8")
+    assert _decode_selection(None, str(path)) == {"mode": "backup"}
+    with pytest.raises(ValueError, match="at most one"):
+        _decode_selection(inline, str(path))
+    with pytest.raises(ValueError, match="selection_file"):
+        _decode_selection(json.dumps({"mode": "referenced", "extra": ["x" * (256 * 1024)]}), None)
+    with pytest.raises(ValueError, match="selection must be a JSON object"):
+        _decode_selection('["doc-draft"]', None)
+
+
+def test_export_action_carries_reviewed_selection_into_plan_and_receipt(tmp_path, monkeypatch):
+    from astrid.packs.rendering.actions.timeline_export_plan import run as export_action
+
+    calls = []
+
+    def fake_export_plan(client, project, timeline, *, selection=None):
+        calls.append((project, timeline, selection))
+        return _selected_plan()
+
+    monkeypatch.setattr(export_action, "export_plan", fake_export_plan)
+    requested = {
+        "mode": "referenced",
+        "extra": ["doc-draft"],
+        "snapshot": _effective_selection()["snapshot"],
+    }
+    root = tmp_path / "selected"
+    summary = build_export_plan_artifacts(object(), "source-project", "main", root, selection=requested)
+
+    assert calls == [("source-project", "main", requested)]
+    plan = json.loads((root / "plan.json").read_text(encoding="utf-8"))
+    assert plan == _selected_plan()
+    assert plan["selection"] == _effective_selection()
+    assert summary == {
+        "project": "source-project", "timeline": "main", "name": "Saved edit",
+        "media_count": 1, "media_bytes": 13, "transcript_count": 1,
+    }
+    assert json.loads((root / "result.json").read_text(encoding="utf-8")) == summary
+    receipt = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    assert receipt["kind"] == "rendering.timeline_export_plan"
+    assert receipt["inputs"] == {
+        "project": "source-project", "timeline": "main", "selection": _effective_selection(),
+    }
+    assert [row["name"] for row in receipt["outputs"]] == ["plan", "result"]
+
+
+def test_export_action_without_selection_keeps_legacy_call_and_receipt(tmp_path, monkeypatch):
+    from astrid.packs.rendering.actions.timeline_export_plan import run as export_action
+
+    calls = []
+
+    def fake_export_plan(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {
+            "manifest": {"name": "Saved edit"},
+            "timeline": {"timeline_id": "main"},
+            "media": [{"size": 13}],
+            "transcripts": {"transcripts/one.json": {}},
+        }
+
+    monkeypatch.setattr(export_action, "export_plan", fake_export_plan)
+    root = tmp_path / "unselected"
+    summary = build_export_plan_artifacts(object(), "source-project", "main", root)
+
+    assert len(calls) == 1
+    assert calls[0][1] == {}
+    assert summary == {
+        "project": "source-project", "timeline": "main", "name": "Saved edit",
+        "media_count": 1, "media_bytes": 13, "transcript_count": 1,
+    }
+    receipt = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    assert receipt["inputs"] == {"project": "source-project", "timeline": "main"}
+    assert "selection" not in json.loads((root / "plan.json").read_text(encoding="utf-8"))
+
+
+def test_export_action_rejected_selection_leaves_no_usable_export(tmp_path, monkeypatch):
+    from astrid.packs.rendering.actions.timeline_export_plan import run as export_action
+
+    calls = []
+
+    def stale_export_plan(client, project, timeline, *, selection=None):
+        calls.append(selection)
+        raise ValueError(
+            "export selection is stale: timeline changed since it was previewed; "
+            "preview the export again to choose what to share"
+        )
+
+    monkeypatch.setattr(export_action, "export_plan", stale_export_plan)
+    stale_root = tmp_path / "stale"
+    with pytest.raises(ValueError, match="stale: timeline changed"):
+        build_export_plan_artifacts(
+            object(), "source-project", "main", stale_root, selection=_effective_selection(),
+        )
+    assert calls == [_effective_selection()]
+    for name in ("plan.json", "result.json", "manifest.json"):
+        assert not (stale_root / name).exists()
+
+    calls.clear()
+    malformed_root = tmp_path / "malformed"
+    with pytest.raises(ValueError, match="must be a mapping"):
+        build_export_plan_artifacts(object(), "source-project", "main", malformed_root, selection="referenced")
+    assert calls == []
+    assert not (malformed_root / "plan.json").exists()
+    assert not (malformed_root / "manifest.json").exists()
+
+    whole_plan = {**_selected_plan(), "transcripts": {}}
+    with pytest.raises(ValueError, match="selection block from a previewed plan"):
+        build_export_plan_artifacts(
+            object(), "source-project", "main", tmp_path / "whole-plan", selection=whole_plan,
+        )
+    assert calls == []
+    assert not (tmp_path / "whole-plan" / "plan.json").exists()
+    assert not (tmp_path / "whole-plan" / "manifest.json").exists()
+
+
+def test_selection_plan_harvests_through_the_managed_artifact(tmp_path, monkeypatch):
+    """Stage a selected plan and harvest it through Runtime's output harvester."""
+    from astrid.core.execution.generic_host import GenericPackHost
+    from astrid.packs.rendering.actions.timeline_export_plan import run as export_action
+
+    packs_root = Path(__file__).resolve().parents[3] / "astrid" / "packs"
+    host = GenericPackHost(pack_roots=[packs_root])
+    records = {record.id: record for record in host.discover()}
+    monkeypatch.setattr(
+        export_action, "export_plan", lambda *_args, **_kwargs: _selected_plan(),
+    )
+
+    root = tmp_path / "export"
+    build_export_plan_artifacts(
+        object(), "source-project", "main", root,
+        selection={"mode": "referenced", "extra": ["doc-draft"], "snapshot": _effective_selection()["snapshot"]},
+    )
+    record = records["rendering.timeline_export_plan"]
+    descriptors = harvest_staged_outputs(
+        root,
+        definition=record.definition,
+        declared_outputs=record.definition.outputs,
+        require=True,
+    )
+    exported = host._typed_outputs(record, descriptors, tmp_path)
+    assert {item["name"]: item["artifact_type"] for item in exported} == {
+        "plan": "timeline/export-plan",
+        "result": "application/json",
+    }
+    exported_json = {
+        item["name"]: json.loads(Path(item["path"]).read_text(encoding="utf-8"))
+        for item in exported
+    }
+    assert exported_json["plan"]["selection"] == _effective_selection()
+    assert exported_json["plan"]["selection"]["excluded"] == []
+    assert exported_json["result"]["media_bytes"] == 13
+    receipt = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    assert receipt["inputs"]["selection"] == _effective_selection()
+
+
+def test_export_action_binds_plan_to_the_previewed_snapshot(tmp_path, monkeypatch):
+    """Drive the real SDK planner through the action, preview to export."""
+    from tests.sdk.test_timeline_export import (
+        _ARC3_PRODUCTION_ENTRY,
+        _arc1_bundle,
+        _arc1_client,
+        _Arc1Transport,
+        _arc3_compile,
+        _arc3_documents,
+    )
+
+    _arc3_compile(monkeypatch)
+    transport = _Arc1Transport(_arc3_documents())
+    client = _arc1_client(_arc1_bundle([{"documentId": "doc-production"}]), transport, [])
+
+    preview_root = tmp_path / "preview"
+    build_export_plan_artifacts(client, "slug", "main", preview_root, selection={"mode": "referenced"})
+    preview_plan = json.loads((preview_root / "plan.json").read_text(encoding="utf-8"))
+    assert set(preview_plan["transcripts"]) == {_ARC3_PRODUCTION_ENTRY}
+    assert preview_plan["selection"]["mode"] == "referenced"
+    assert preview_plan["selection"]["excluded"] == ["doc-draft"]
+    preview_receipt = json.loads((preview_root / "manifest.json").read_text(encoding="utf-8"))
+    assert preview_receipt["inputs"]["selection"] == preview_plan["selection"]
+
+    confirmed_root = tmp_path / "confirmed"
+    build_export_plan_artifacts(
+        client, "slug", "main", confirmed_root, selection=preview_plan["selection"],
+    )
+    confirmed_plan = json.loads((confirmed_root / "plan.json").read_text(encoding="utf-8"))
+    assert set(confirmed_plan["transcripts"]) == {_ARC3_PRODUCTION_ENTRY}
+    assert confirmed_plan["selection"] == preview_plan["selection"]
+
+    # The saved head holds, but the selected transcript changes on its own:
+    # the carried snapshot refuses the export and leaves nothing usable.
+    next(row for row in transport.documents if row["document_id"] == "doc-production")["content"]["marker"] = "edited-body"
+    stale_root = tmp_path / "stale"
+    with pytest.raises(ValueError, match="stale: transcript " + _ARC3_PRODUCTION_ENTRY + " changed"):
+        build_export_plan_artifacts(
+            client, "slug", "main", stale_root, selection=preview_plan["selection"],
+        )
+    for name in ("plan.json", "result.json", "manifest.json"):
+        assert not (stale_root / name).exists()
 
 
 @pytest.mark.integration

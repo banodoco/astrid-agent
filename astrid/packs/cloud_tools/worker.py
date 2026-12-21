@@ -53,13 +53,8 @@ class WorkerManifest:
     files: TransferManifest
     entrypoint: str = "worker.py"
     python_requires: str = ">=3.11"
-    #: The image recipe the deployable app builds (``modal_worker.py``), if
-    #: the bundle has one. The pack pins it here, beside the worker files.
-    image: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
-        if self.image is not None and not isinstance(self.image, Mapping):
-            raise WorkerManifestError("worker manifest image must be an object")
         object.__setattr__(self, "entrypoint", validate_relative_path(self.entrypoint))
         if self.entrypoint not in {entry.path for entry in self.files.entries}:
             raise WorkerManifestError(
@@ -74,7 +69,6 @@ class WorkerManifest:
             "python_requires": self.python_requires,
             "entrypoint": self.entrypoint,
             "files": [entry.to_dict() for entry in self.files.entries],
-            **({} if self.image is None else {"image": dict(self.image)}),
         }
 
     def to_json(self) -> str:
@@ -82,9 +76,9 @@ class WorkerManifest:
 
     @classmethod
     def from_dict(cls, data: Any) -> "WorkerManifest":
-        if not isinstance(data, Mapping) or not set(data) <= {
-            "schema", "python_requires", "entrypoint", "files", "image",
-        } or not {"schema", "python_requires", "entrypoint", "files"} <= set(data):
+        if not isinstance(data, Mapping) or set(data) != {
+            "schema", "python_requires", "entrypoint", "files",
+        }:
             raise WorkerManifestError(f"malformed worker manifest: {data!r}")
         if data["schema"] != WORKER_SCHEMA:
             raise WorkerManifestError(f"unsupported worker schema: {data['schema']!r}")
@@ -94,7 +88,6 @@ class WorkerManifest:
             )),
             entrypoint=data["entrypoint"],
             python_requires=data["python_requires"],
-            image=data.get("image"),
         )
 
     @classmethod

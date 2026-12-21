@@ -6,6 +6,7 @@ import base64
 import hashlib
 import importlib.util
 import json
+import shlex
 import shutil
 import subprocess
 import sys
@@ -21,7 +22,7 @@ from astrid.core._shared.result_manifest import build_manifest, write_manifest
 from astrid.core.execution.machine_attempts import _verified_files
 from astrid.core.execution.machine_run import MachineJob, MachineRunError
 from astrid.packs.cloud_tools import modal_worker
-from astrid.core.generation.baked_preparation import (
+from astrid.core.generation.baked_object_info import (
     BakedManifestError,
     MANIFEST_NAME,
     OBJECT_INFO_NAME,
@@ -31,7 +32,9 @@ from astrid.core.generation.baked_preparation import (
     write_baked_manifest,
 )
 from astrid.packs.cloud_tools.transfer import DEFAULT_LIMITS, LimitError
+from astrid.packs.cloud_tools.worker import load_worker_manifest, verify_worker_bundle
 from tests.packs.cloud_tools.test_submit import (  # noqa: E402
+    PAID_BOUNDARY,
     PRICE_KEYS,
     PRICED,
     Stub,
@@ -239,11 +242,11 @@ def test_a_graph_naming_a_missing_node_is_refused_by_the_cpu_check_with_no_gpu_c
     stub.state = "succeeded"
     stub.result = json.dumps(graph_report(["source: node 0 names unknown class_type 'NopeLoader'"])).encode("utf-8")
     with pytest.raises(s.pin.GraphRefused, match="NopeLoader"):
-        s.host.submit(s.job, cancelled=lambda: False)
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
     assert "fu-check" in stub.maps and "fu-job" not in stub.maps  # the CPU function ran; no GPU spawn
 
     stub.result = json.dumps(graph_report()).encode("utf-8")
-    assert s.host.submit(s.job, cancelled=lambda: False) == "fc-1"
+    assert s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY) == "fc-1"
     assert stub.maps[-1] == "fu-job" and set(stub.maps) == {"fu-check", "fu-job"}
 
 
@@ -267,7 +270,7 @@ def test_a_failed_cpu_check_is_reported_not_spawned(setup, stub):  # noqa: F811 
     s.job = graph_job(s.job, s.job.scratch / "graph.json", {"1": {"class_type": "KSampler"}})
     stub.state = "failed"
     with pytest.raises(MachineRunError, match="CPU check"):
-        s.host.submit(s.job, cancelled=lambda: False)
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
     assert "fu-job" not in stub.maps
 
 
@@ -351,15 +354,35 @@ def test_the_pin_names_the_l40s_the_h3_weights_volume_and_a_600_second_call():
     assert "2xL40S" in module.gpu_refusal([("L40S", 2)], "L40S")
 
 
+def test_deployment_pricing_stays_unpriced_while_no_price_card_is_pinned():
+    """The shipped unpinned state: an unknown price stays unknown (``None``), never zero."""
+    module = sys.modules[type(load_machine()._entry).__module__]
+    assert all(module.DEPLOYMENT[key] is None for key in PRICE_KEYS)
+    assert module.deployment_pricing() == {
+        "priced": False, "conservative_ceiling_usd_micros": None,
+        "conservative_ceiling_usd": None, "max_run_seconds": 600}
+
+
+def test_deployment_pricing_exposes_the_one_authoritative_ceiling_when_priced():
+    """A complete price card yields the conservative ceiling exactly as ``conservative_ceiling`` does."""
+    module = sys.modules[type(load_machine()._entry).__module__]
+    deployment = {**module.DEPLOYMENT, "usd_micros_per_second": 1000, "setup_usd_micros": 20000,
+                  "storage_usd_micros": 30000, "transfer_usd_micros": 10000}
+
+    assert module.deployment_pricing(deployment) == {
+        "priced": True, "conservative_ceiling_usd_micros": 600 * 1000 + 60000,
+        "conservative_ceiling_usd": 0.66, "max_run_seconds": 600}
+
+
 def test_a_deployment_without_the_pinned_gpu_is_refused_before_any_spawn(setup, stub):  # noqa: F811 - fixture imported above
     s = setup
     stub.gpu = "H100"
     with pytest.raises(s.pin.GpuMismatchError, match="1xH100"):
-        s.host.submit(s.job, cancelled=lambda: False)
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
     assert stub.maps == [] and stub.uploads == []
     stub.gpu = None
     with pytest.raises(s.pin.GpuMismatchError, match="no GPU"):
-        s.host.submit(s.job, cancelled=lambda: False)
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
     assert stub.maps == []
 
 
@@ -368,11 +391,11 @@ def test_price_and_approval_bound_the_call_before_the_worker(setup, stub, monkey
     priced = {**s.pin.DEPLOYMENT, **PRICED}
     monkeypatch.setattr(s.pin, "DEPLOYMENT", {**priced, "usd_micros_per_second": 2})
     with pytest.raises(s.pin.CostOverageError):
-        s.host.submit(s.job, cancelled=lambda: False)
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
     monkeypatch.setattr(s.pin, "DEPLOYMENT", priced)
     s.approver.now += 61
     with pytest.raises(s.pin.ApprovalStaleError):
-        s.host.submit(s.job, cancelled=lambda: False)
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
     assert stub.calls == [] and stub.maps == []
 
 
@@ -400,24 +423,148 @@ def test_both_functions_carry_the_pinned_decoration(monkeypatch):
     assert job["volumes"] == {"/models": module.weights} and module.weights.name == "astrid-r18-h3av-weights"
     check = recorded["check_job"][0]
     assert "gpu" not in check and check["image"] is job["image"]
+    # The check is bounded by its own decoration: its startup and its call, then the host's deadline.
+    assert check["timeout"] == 180 and check["startup_timeout"] == modal_worker.CHECK_STARTUP_TIMEOUT_S
     assert check["retries"] == 0 and check["min_containers"] == 0 and check["max_containers"] == 1
     assert check["volumes"] == job["volumes"]
 
 
-def test_the_image_recipe_is_pinned_in_the_worker_manifest():
+def test_the_model_sync_is_cpu_only_and_shares_the_pinned_image_and_volume(monkeypatch):
+    module, recorded = load_deployable(monkeypatch)
+    assert sorted(recorded) == ["check_job", "run_job", "sync_models"]
+    sync = recorded["sync_models"][0]
+    assert "gpu" not in sync  # a checkpoint download never holds a GPU
+    assert sync["cpu"] == modal_worker.SYNC_CPU == 2.0
+    assert sync["memory"] == modal_worker.SYNC_MEMORY_MIB == 4096
+    assert sync["timeout"] == modal_worker.SYNC_TIMEOUT_S == 1800
+    assert sync["retries"] == 0 and sync["min_containers"] == 0 and sync["max_containers"] == 1
+    assert sync["scaledown_window"] == modal_worker.SCALEDOWN_WINDOW_S == 2
+    assert sync["image"] is recorded["run_job"][0]["image"]
+    assert sync["volumes"] == {"/models": module.weights}
+    assert modal_worker.SYNC_FUNCTION == "sync_models"
+    # Modal addresses a function by its name, so the deployed entrypoint keeps the module's own.
+    assert recorded["run_job"][1] is module.run_job_entrypoint is not module.run_job
+    assert recorded["run_job"][1].__name__ == modal_worker.JOB_FUNCTION == "run_job"
+
+
+def test_the_image_is_the_recipe_the_pods_build():
+    """One engine, one image: the ``linux-x86_64-cu130`` recipe is what the app installs."""
+    assert modal_worker.PLATFORM == "linux-x86_64-cu130"
     recipe = modal_worker.image_recipe()
     assert recipe["base_python"] == "3.12" and recipe["apt"] == ["git", "ffmpeg"]
-    assert recipe["torch"] == {"version": "2.10.0", "index_url": "https://download.pytorch.org/whl/cu128",
-                               "packages": ["torchvision==0.25.0", "torchaudio==2.10.0"]}
+    assert recipe["torch"] == {"version": "2.10.0+cu130",
+                               "index_url": "https://download.pytorch.org/whl/cu130",
+                               "packages": ["torchvision==0.25.0+cu130", "torchaudio==2.10.0+cu130"]}
     assert recipe["comfyui"]["revision"] == "6bfaacc67c2103481e5f0c84d75257cd0581d86a"
     assert [node["name"] for node in recipe["custom_nodes"]] == [
-        "ComfyUI-H3-Motion-Context-MultiRef", "ComfyUI-VideoHelperSuite"]
+        "ComfyUI-H3-Motion-Context-MultiRef", "ComfyUI-VideoHelperSuite", "ComfyUI-HunyuanVideo_Foley",
+        "ComfyUI-QwenTTS", "ComfyUI-Whisper"]
     assert all(len(node["revision"]) == 40 for node in recipe["custom_nodes"])
+    # The packages the engine's nodes import come from the recipe's own packaged lock, not a second pin.
+    assert recipe["comfy_packages"] == ["comfy-kitchen==0.2.35", "comfy-aimdo==0.5.5"]
+    # The engine keeps its own flags; the loopback transport and the model mount are the seal's.
+    assert recipe["start_flags"] == ["--use-ck-attention", "--disable-comfy-compiler"]
     commands = modal_worker.engine_commands(recipe)
-    assert commands[0].endswith(f"checkout {recipe['comfyui']['revision']}")
-    assert sum("requirements.txt" in command for command in commands) == 3
-    with pytest.raises(Exception, match="image recipe"):
-        modal_worker.image_recipe(SimpleNamespace(image=None))
+    assert commands[0] == (f"git clone {recipe['comfyui']['repository']} /comfy"
+                           f" && git -C /comfy checkout {recipe['comfyui']['revision']}")
+    assert [command for command in commands if command.startswith("git clone")] == (
+        [commands[0]] + [f"git clone {node['repository']} /comfy/custom_nodes/{node['name']}"
+                         f" && git -C /comfy/custom_nodes/{node['name']} checkout {node['revision']}"
+                         for node in recipe["custom_nodes"]])
+    assert sum("requirements.txt" in command for command in commands) == 1 + len(recipe["custom_nodes"])
+
+
+def test_the_vibecomfy_checkout_is_the_pr_240_head_the_plan_names():
+    """The image's VibeComfy source is the revision that carries the multi-output node attribution."""
+    commands = modal_worker.astrid_commands()
+    assert [command for command in commands if "VibeComfy" in command] == [
+        "git clone https://github.com/banodoco/VibeComfy /vibecomfy"
+        " && git -C /vibecomfy checkout 861ce4f2593d3cfc086a72e4922dfdf99815a34c"]
+
+
+def test_the_build_seals_the_baked_engine_the_run_reads_back():
+    """The image's last build step records the engine facts every attempt reads back."""
+    recipe = modal_worker.image_recipe()
+    command = modal_worker.baked_manifest_command(recipe)
+    assert command.startswith("mkdir -p /models /astrid-baked && python -c ")
+    assert "\n" not in command
+    assert modal_worker.BAKED_MANIFEST_PATH == "/astrid-baked/baked-engine.json"
+    script = shlex.split(command)[shlex.split(command).index("-c") + 1]
+    assert "write_baked_manifest" in script and modal_worker.BAKED_MANIFEST_PATH in script
+    assert f"comfy_root=Path({modal_worker.COMFY_ROOT!r})" in script
+    assert f"models_root=Path({modal_worker.MODELS_MOUNT!r})" in script
+    assert f"platform={modal_worker.PLATFORM!r}" in script
+    assert f"argv=[sys.executable, 'main.py', *{recipe['start_flags']!r}]" in script
+    # The CPU check's own budget: its startup plus its call, then the host's stop deadline.
+    assert modal_worker.CHECK_STARTUP_TIMEOUT_S == modal_worker.STARTUP_TIMEOUT_S == 180
+    assert modal_worker.CHECK_BOUND_SECONDS == modal_worker.CHECK_STARTUP_TIMEOUT_S + modal_worker.CHECK_TIMEOUT_S
+    assert modal_worker.CHECK_DEADLINE_SECONDS == 420 > modal_worker.CHECK_BOUND_SECONDS
+
+
+def test_the_worker_bundle_is_staged_from_the_admitted_files_only(tmp_path):
+    """The image ships the pack directory; the worker stages exactly the files the manifest declares."""
+    manifest = load_worker_manifest()
+    assert modal_worker.PACK_ROOT == PACK
+    bundle = modal_worker.stage_worker_bundle(tmp_path / "bundle-src", tmp_path / "bundle")
+    assert sorted(path.name for path in (tmp_path / "bundle-src").iterdir()) == sorted(
+        entry.path for entry in manifest.files.entries)
+    assert bundle.destination == tmp_path / "bundle" and bundle.manifest == manifest
+    verify_worker_bundle(bundle.destination, manifest)  # the admitted digests, reproduced
+
+
+# -- a refusal crosses the deployed boundary as the versioned JSON envelope -------------------------
+
+
+def test_a_refusal_crosses_the_boundary_as_the_versioned_json_envelope():
+    """A class only the deployed module could rebuild would become Modal's deserialization failure."""
+
+    def entrypoint():
+        raise modal_worker.WorkerRefusal("the payload is not what the host admitted")
+
+    wrapped = modal_worker._refusals(entrypoint)
+    assert wrapped is not entrypoint and wrapped.__name__ == "entrypoint"
+    assert modal_worker.REFUSAL_SCHEMA == "astrid.cloud_tools.refusal/v1"
+    assert json.loads(wrapped()) == {"schema": modal_worker.REFUSAL_SCHEMA, "code": "worker_refusal",
+                                     "message": "the payload is not what the host admitted"}
+
+
+def test_an_unexpected_worker_failure_crosses_as_the_same_envelope():
+    def entrypoint():
+        raise KeyError("a worker bug, not a refusal")
+
+    assert json.loads(modal_worker._refusals(entrypoint)()) == {
+        "schema": modal_worker.REFUSAL_SCHEMA, "code": "worker_error",
+        "message": "'a worker bug, not a refusal'"}
+
+
+def test_only_a_versioned_envelope_is_read_as_a_refusal():
+    assert modal_worker.refusal_message({"schema": modal_worker.RESULT_SCHEMA}) is None
+    assert modal_worker.refusal_message(b"not json") is None
+    assert modal_worker.refusal_message({"schema": modal_worker.REFUSAL_SCHEMA}) == "the worker refused the job"
+    assert modal_worker.refusal_message(
+        {"schema": modal_worker.REFUSAL_SCHEMA, "code": "worker_error", "message": "boom"}) == "boom"
+
+
+def test_a_refused_call_is_published_as_the_workers_own_message_with_no_pickle_noise(setup, stub):  # noqa: F811
+    s = setup
+    stub.state = "succeeded"
+    stub.result = json.dumps({"schema": modal_worker.REFUSAL_SCHEMA, "code": "worker_refusal",
+                              "message": "generation outlived its 570s"}).encode("utf-8")
+    with pytest.raises(MachineRunError, match="generation outlived its 570s") as caught:
+        run(s)
+    assert "deserializ" not in str(caught.value) and "pickle" not in str(caught.value)
+    assert stub.maps == ["fu-job"]
+
+
+def test_a_refused_cpu_check_is_a_machine_error_before_any_gpu_call(setup, stub):  # noqa: F811
+    s = setup
+    s.job = graph_job(s.job, s.job.scratch / "graph.json", {"1": {"class_type": "NopeLoader"}})
+    stub.state = "succeeded"
+    stub.result = json.dumps({"schema": modal_worker.REFUSAL_SCHEMA, "code": "worker_error",
+                              "message": "the check cannot start ComfyUI"}).encode("utf-8")
+    with pytest.raises(MachineRunError, match="the check cannot start ComfyUI"):
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
+    assert "fu-check" in stub.maps and "fu-job" not in stub.maps
 
 
 # -- the image ships the package the container imports -----------------------------------------------

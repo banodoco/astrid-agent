@@ -36,6 +36,7 @@ from astrid.packs.cloud_tools.transport import (  # noqa: E402
     ResultFormatError,
     UnknownCallError,
 )
+from astrid.packs.generation.extensions.points.machine_protocol import MAX_LIFETIME_S  # noqa: E402
 from tests.core.generation.test_placement_refused import OfflineApprover  # noqa: E402
 
 
@@ -50,7 +51,12 @@ PRICED = {
     "storage_usd_micros": 0, "transfer_usd_micros": 0, "max_run_seconds": 100,
 }
 PRICE_KEYS = ("usd_micros_per_second", "setup_usd_micros", "storage_usd_micros", "transfer_usd_micros")
+#: The lookups every submission makes: the pinned function, its image and the approved cache volume.
 LOOKUPS = ["FunctionGet", "FunctionGetById", "VolumeGetOrCreate"]
+#: The public reads that resolve the deployed function's own limits (M6), after the lookups.
+LIMIT_READS = ["FunctionGetById", "FunctionGetSchedulingParams"]
+#: The host's paid-call boundary: the driver crosses it once, immediately before the provider.
+PAID_BOUNDARY = lambda: None  # noqa: E731
 
 
 class Stub:
@@ -94,27 +100,37 @@ class Stub:
     def _FunctionGet(self, _request):
         if not self.deployment:
             raise modal.exception.NotFoundError("Lookup failed for Function")
-        function = self._function()
-        if self.retries:
-            function.retry_policy.retries = self.retries
         scaler = pb.AutoscalerSettings(min_containers=self.min_containers, max_containers=self.max_containers,
                                        scaledown_window=self.scaledown_window)
         return pb.FunctionGetResponse(
             function_id="fu-1", handle_metadata=pb.FunctionHandleMetadata(app_id="ap-1"),
-            function=pb.FunctionData(ranked_functions=[pb.FunctionData.RankedFunction(function=function)],
+            function=pb.FunctionData(ranked_functions=[pb.FunctionData.RankedFunction(function=self._function())],
                                      timeout_secs=self.timeout_secs, autoscaler_settings=scaler))
 
     def _function(self):
+        """The deployed function: its image, its one GPU request and the retries it would repeat."""
         function = pb.Function(image_id=self.image_id)
         if self.gpu:
             function.resources.gpu_config.gpu_type = self.gpu
             function.resources.gpu_config.count = 1
+        if self.retries:
+            function.retry_policy.retries = self.retries
         return function
 
     def _FunctionGetById(self, _request):
         return pb.FunctionGetByIdResponse(function=pb.FunctionData(ranked_functions=[
             pb.FunctionData.RankedFunction(function=self._function())],
             timeout_secs=self.timeout_secs))
+
+    def _FunctionGetSchedulingParams(self, _request):
+        # ``Function.autoscaler.settings()``: the container counts and the scaledown window, as
+        # the operator set them. Modal reports a setting nobody set as unset, and a zero
+        # ``max_containers`` is read back as None.
+        return pb.FunctionGetSchedulingParamsResponse(
+            autoscaler_configuration=pb.AutoscalerConfiguration(
+                settings=pb.AutoscalerSettings(min_containers=self.min_containers,
+                                               max_containers=self.max_containers,
+                                               scaledown_window=self.scaledown_window)))
 
     def _VolumeGetOrCreate(self, _request):
         if not self.cache:
@@ -217,10 +233,11 @@ def test_modal_is_the_pack_s_registered_paid_per_call_machine():
 
 def test_registered_policy_refuses_lease_options_and_unapproved_policies(pin):
     selected = load_machine()
-    base = {"kind": "modal", "engine": "comfyui"}
+    base = {"kind": "modal", "engine": "comfyui", MAX_LIFETIME_S: 100}
     assert selected.validate_policy(base) is None
     for extra in ({"machine": "any"}, {"lease": "warm"}, {"lifecycle": "retained"}, {"paid": False},
-                  {"engine": "other"}, {"approval_ref": "not-a-digest"}):
+                  {"engine": "other"}, {"approval_ref": "not-a-digest"},
+                  {"max_lifetime_s": None}, {"max_lifetime_s": 0}, {"max_lifetime_s": True}):
         with pytest.raises(Exception) as caught:
             selected.validate_policy({**base, **extra})
         assert not isinstance(caught.value, AssertionError)
@@ -248,8 +265,9 @@ def test_intent_is_journaled_before_the_spawn_and_the_attempt_maps_to_the_call_i
     assert [row["call_id"] for row in seen] == [None]
     assert (seen[0]["identity"], seen[0]["fence"]) == (s.attempt.idempotency_key, s.attempt.fence)
     assert s.journal.call_id(s.attempt) == "fc-1"
-    # The lifetime check reads the deployed function's own limits once more; no app lookup.
-    assert stub.calls[:6] == [*LOOKUPS, "FunctionGet", "FunctionMap", "FunctionPutInputs"]
+    # The deployed function's own limits are read through the public API: one more look at the
+    # function, then its scheduling parameters. No app lookup.
+    assert stub.calls[:7] == [*LOOKUPS, *LIMIT_READS, "FunctionMap", "FunctionPutInputs"]
     assert stub.spawns == 1 and stub.uploads == []
 
 
@@ -292,7 +310,7 @@ def test_refuses_before_any_upload_or_spawn(setup, stub, monkeypatch, case, refu
         pin = {**pin, case.removeprefix("overage_") + "_usd_micros": 1}
     monkeypatch.setattr(s.pin, "DEPLOYMENT", pin)
     with pytest.raises(refusal):
-        s.host.submit(s.job, cancelled=lambda: False)
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
     assert stub.spawns == 0 and stub.uploads == []
 
 
