@@ -104,6 +104,12 @@ PROJECT_METADATA = "pyproject.toml"
 REPO_INPUTS = (PROJECT_METADATA, "runtime.lock.json")
 
 
+
+def bake_command() -> str:
+    """The image-build step that writes ``/astrid-baked`` inside the built image."""
+    return f"{sys.executable} -m astrid.packs.cloud_tools.bake"
+
+
 class WorkerRefusal(ValueError):
     """The payload, the image or the job's result is not what the host admitted."""
 
@@ -419,10 +425,6 @@ def bake_object_info(*, destination: str | Path = BAKED_DIR, models_root: str | 
                                 object_info_sha256=object_info_sha256(normalized),
                                 provenance=provenance, required_nodes=required)
 
-
-def bake_command() -> str:
-    """The image-build step that writes ``/astrid-baked`` inside the built image."""
-    return f"{sys.executable} -m astrid.packs.cloud_tools.bake"
 
 # -- CPU preflight -------------------------------------------------------------------------------
 
