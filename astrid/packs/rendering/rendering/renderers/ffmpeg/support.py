@@ -8,8 +8,8 @@ the FFmpeg renderer cannot preserve the requested semantics.
 from __future__ import annotations
 
 import hashlib
-import os
 import math
+import os
 import re
 import shutil
 import struct
@@ -22,16 +22,20 @@ from typing import Any
 
 from astrid.core.media import MediaProbe, ffprobe_metadata_strict
 from astrid.core.rendering.assets import AssetMaterializer
-from astrid.core.rendering.contracts import SCHEMA_VERSION
-from astrid.core.rendering.contracts import AudioOwnership, RenderRequest, SupportReport
+from astrid.core.rendering.contracts import (
+    SCHEMA_VERSION,
+    AudioOwnership,
+    RenderRequest,
+    SupportReport,
+)
 from astrid.core.rendering.profile import _mp4_time_base
+from astrid.core.theme import ThemeValidationError, builtin_theme, load_runtime_theme
 from astrid.core.timeline.duration import (
     clip_end_frame,
     clip_source_duration,
     clip_start_frame,
     validate_clip_timing,
 )
-from astrid.core.theme import ThemeValidationError, builtin_theme, load_runtime_theme
 from astrid.packs.rendering.rendering.renderers.ffmpeg import audio_reactive_colour
 from astrid.packs.rendering.rendering.renderers.ffmpeg.text import (
     _finite_number,
@@ -448,6 +452,7 @@ def structural_reasons(
     *,
     allow_audio_reactive: bool = True,
     allow_elements: bool = False,
+    element_adapter: Callable[[Mapping[str, Any]], str] | None = None,
 ) -> list[str]:
     """Return semantic rejections that do not require filesystem probing.
 
@@ -572,7 +577,29 @@ def structural_reasons(
         )
         cursor = 0
         previous_element = False
+        active_elements: list[tuple[int, Mapping[str, Any]]] = []
         for start, end, clip, is_element in spans:
+            active_elements = [item for item in active_elements if item[0] > start]
+            if is_element:
+                if active_elements:
+                    if element_adapter is None:
+                        from astrid.packs.rendering.rendering.renderers.ffmpeg.elements import (
+                            clip_adapter,
+                        )
+
+                        element_adapter = clip_adapter
+                    try:
+                        adapter = element_adapter(clip)
+                        for _, other in active_elements:
+                            other_adapter = element_adapter(other)
+                            if adapter != other_adapter:
+                                reasons.append(
+                                    f"Visual overlap on track {track_id!r}: clip {other.get('id')!r} "
+                                    f"({other_adapter}) and {clip.get('id')!r} ({adapter}) use different renderers"
+                                )
+                    except Exception as exc:  # noqa: BLE001 - support returns refusal evidence
+                        reasons.append(f"Clip {clip.get('id')!r}: {exc}")
+                active_elements.append((end, clip))
             if start < cursor and not (is_element and previous_element):
                 reasons.append(
                     f"Visual overlap at clip {clip.get('id')!r}: starts at frame {start}, previous visual ends at frame {cursor}"
@@ -607,6 +634,25 @@ def structural_reasons(
                     f"the visual media coverage end {media_coverage_end / fps:.6f}"
                 )
     return _dedupe(reasons)
+
+
+def pack_renderer_clip_reasons(clip: Mapping[str, Any]) -> list[str]:
+    """The per-clip pack contract draws a full canvas, without compositing effects."""
+    label = f"Pack-rendered clip {clip.get('id')!r}"
+    reasons = []
+    transforms = sorted(key for key in (_POSITION_KEYS | _CROP_KEYS |
+                         {"position", "rotation", "rotate", "scale", "scaleX", "scaleY", "transform"})
+                        if key in clip)
+    if transforms:
+        reasons.append(f"{label} uses unsupported transforms: {', '.join(transforms)}")
+    opacity = clip.get("opacity")
+    if opacity is not None and (isinstance(opacity, bool) or not _is_default(opacity, 1)):
+        reasons.append(f"{label} uses unsupported non-default opacity")
+    effects = sorted(key for key in (_EFFECT_KEYS | {"transition"})
+                     if _nonempty(clip.get(key)))
+    if effects:
+        reasons.append(f"{label} uses unsupported effects: {', '.join(effects)}")
+    return reasons
 
 
 def _validate_element_semantics(clip: Mapping[str, Any]) -> list[str]:
@@ -1232,7 +1278,7 @@ def support(
         reasons.append(str(exc))
     else:
         reasons.extend(_theme_canvas_reasons(request, timeline_data))
-    reasons.extend(structural_reasons(timeline_data, allow_elements=True))
+    reasons.extend(structural_reasons(timeline_data, allow_elements=True, element_adapter=element_adapter))
     elements = element_clips(timeline_data)
     if elements:
         unresolved = {}
@@ -1242,9 +1288,19 @@ def support(
                 unresolved[id(clip)] = why
                 reasons.append(f"Clip {clip.get('id')!r}: {why}")
         resolved = [clip for clip in elements if id(clip) not in unresolved]
-        python_clips = [clip for clip in resolved
-                        if element_adapter is not None and element_adapter(clip) == "python"]
-        remotion_clips = [clip for clip in resolved if clip not in python_clips]
+        python_clips = []
+        remotion_clips = []
+        for clip in resolved:
+            try:
+                adapter = element_adapter(clip) if element_adapter is not None else "remotion"
+            except Exception as exc:  # noqa: BLE001 - report invalid renderer claims
+                reasons.append(f"Clip {clip.get('id')!r}: {exc}")
+                continue
+            if adapter == "python" or "." in adapter:
+                reasons.extend(pack_renderer_clip_reasons(clip))
+                python_clips.append(clip)
+            else:
+                remotion_clips.append(clip)
         problem = (
             None if not remotion_clips
             else "rendering.ffmpeg was given no Remotion runtime for its element pass"

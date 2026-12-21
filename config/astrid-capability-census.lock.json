@@ -18,6 +18,8 @@
     "hivemind.search",
     "iteration.prepare",
     "rendering.assemble_timeline",
+    "rendering.clip_check",
+    "rendering.clip_copy",
     "rendering.html_canvas_effect",
     "rendering.render",
     "rendering.sprite_sheet",
