@@ -16,21 +16,16 @@ class _RunState(TypedDict):
     failure: NotRequired[BaseException]
 
 
-#: The built-in H3 pack's root, resolved from this file's own pack. A pack that
-#: publishes a managed source owns generator-specific host steps; the built-in
-#: pack keeps its established ones.
-_H3_PACK_ROOT = Path(__file__).resolve().parents[1] / "h3_av"
-
-
 def _admitted_transport(described: Mapping[str, Any], registry: Any = None) -> Any:
     """The host-side transport of the admitted contribution, or ``None``.
 
     Resolution matches the admitted contribution (owner, point contribution,
-    entry, pack root and current bundle), never the entry name: masking an
-    unrelated pack or selecting a second generator never imports the built-in
-    H3 pack. An admitted pack that ships a ``transport`` factory beside its
-    hooks owns its host steps through that contract; the built-in H3 pack keeps
-    its established steps.
+    entry, pack root and current bundle), never the entry name: selecting an
+    unrelated generator never loads another pack's modules. A contribution
+    that ships a ``transport`` factory beside its hooks owns its host steps. A
+    contribution whose ``build`` takes the committed-build keywords
+    (``local_native_bindings`` and ``archived_bindings``) is a committed-build
+    pack: its host steps run against its own modules, found under its own root.
     """
     from astrid.core.generation import entries as entries_module
 
@@ -40,9 +35,25 @@ def _admitted_transport(described: Mapping[str, Any], registry: Any = None) -> A
     factory = _hook_module_attribute(contribution, "transport", registry)
     if factory is not None:
         return factory()
-    if contribution.path.parents[2].resolve() == _H3_PACK_ROOT:
-        return _BuiltinH3Transport()
+    if _takes_committed_builds(contribution, registry):
+        return _CommittedBuildTransport(contribution.path.parents[2].resolve())
     return None
+
+
+def _takes_committed_builds(contribution: Any, registry: Any = None) -> bool:
+    """Whether the contribution's ``build`` accepts the committed-build keywords."""
+    import inspect
+
+    from astrid.core.generation import workflows
+
+    if not contribution.fields.get("build"):
+        return False
+    try:
+        build = workflows.hook(registry, contribution, "build")
+        parameters = inspect.signature(build).parameters
+    except (TypeError, ValueError):
+        return False
+    return {"local_native_bindings", "archived_bindings"} <= parameters.keys()
 
 
 def _hook_module_attribute(contribution: Any, name: str, registry: Any = None) -> Any:
@@ -61,12 +72,85 @@ def _hook_module_attribute(contribution: Any, name: str, registry: Any = None) -
     return None
 
 
-class _BuiltinH3Transport:
-    """The built-in H3 pack's host steps; its modules load only when it is admitted."""
+def pack_module(root: Path, name: str) -> Any:
+    """Import ``name`` from the admitted pack at ``root``; a same-named module from elsewhere is refused."""
+    import importlib
+    import sys
 
-    @staticmethod
-    def validate_prepared_source(inputs: dict[str, Any], files: dict[str, str]) -> None:
-        _validate_h3_prepared_handoff(inputs, files)
+    text = str(root)
+    if text not in sys.path:
+        sys.path.insert(0, text)
+    module = importlib.import_module(name)
+    origin = getattr(module, "__file__", None)
+    if not origin or not Path(origin).resolve().is_relative_to(root.resolve()):
+        raise JobInputError(f"{name} is not a module of the admitted pack")
+    return module
+
+
+class _CommittedBuildTransport:
+    """The host steps of a committed-build pack, run on that pack's own modules.
+
+    Modules are imported from the admitted pack root and refused from anywhere
+    else, so a same-named module from another checkout is never trusted.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def module(self, name: str) -> Any:
+        return pack_module(self.root, name)
+
+    def validate_prepared_source(self, inputs: dict[str, Any], files: dict[str, str]) -> None:
+        _validate_prepared_handoff(self.module("generation.request"), self.module("generation.stages"),
+                                   inputs, files)
+
+    def retained_execution(self, job_dir: Path, execution_context: Mapping[str, Any]) -> dict[str, Any]:
+        """The execution this job was admitted for, read from its independently retained build.
+
+        The selected bundle is writable. Its expectation is fixed from
+        authenticated retention before discovery or execution can change that
+        copy, never from the selection.
+        """
+        import hashlib
+        import tempfile
+
+        from astrid.core.generation.engine_facts import comfyui_facts
+        from astrid.packs.vibecomfy.asset_manifest import execution_asset_identity
+        from astrid.packs.vibecomfy.production_engine import (
+            load_workflow_path,
+            loaded_workflow_execution_identity,
+        )
+
+        engine_facts, stages = self.module("h3.engine_facts"), self.module("generation.stages")
+        # The hook installs its facts in its own import. This host also loads
+        # the normal module, including in a fresh worker.
+        engine_facts.install(comfyui_facts())
+        retained_state = stages.load_build_state(job_dir / "h3", execution_context=execution_context)
+        retained_compilation = stages.load_compilation_manifest(
+            job_dir / "h3", expected_digest=retained_state["plan"]["compilation_digest"],
+            expected_request_digest=retained_state["preparation"]["request_digest"],
+            preparation=retained_state["preparation"],
+        )
+        admitted_inputs = retained_compilation["workflow_inputs"]
+        admitted_assets = {
+            row["binding"]: execution_asset_identity(row)
+            for row in retained_compilation.get("managed_assets", {}).get("manifest", {}).get("assets", [])
+            if row["binding"] in admitted_inputs}
+        expected_inputs = json.dumps({
+            "workflow_inputs": {name: value for name, value in admitted_inputs.items()
+                                if name not in admitted_assets},
+            "managed_assets": admitted_assets,
+        }, sort_keys=True, allow_nan=False)
+        with tempfile.TemporaryDirectory(prefix="admitted-execution-", dir=job_dir) as retained_dir:
+            retained_bundle = Path(retained_dir)
+            for name, member in retained_compilation["workflow"].items():
+                data = Path(member["path"]).read_bytes()
+                if hashlib.sha256(data).hexdigest() != member["sha256"]:
+                    raise JobInputError("admitted execution member changed before retention")
+                (retained_bundle / name).write_bytes(data)
+            identity = loaded_workflow_execution_identity(
+                load_workflow_path(retained_bundle / "workflow.py", retained_bundle / "load"))
+        return {"identity": identity, "inputs": expected_inputs, "assets": admitted_assets}
 
 
 def _normalized_build_bundle(built: Mapping[str, Any], job_dir: Path) -> Path:
@@ -363,12 +447,10 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
                 shutil.rmtree(scratch, ignore_errors=True)
 
 
-def _validate_h3_prepared_handoff(inputs: dict[str, Any], files: dict[str, str]) -> None:
+def _validate_prepared_handoff(request_module: Any, stages: Any, inputs: dict[str, Any],
+                               files: dict[str, str]) -> None:
     """Refuse a remote H3 source unless both managed copies match its sealed digest."""
     import hashlib
-
-    from astrid.packs.h3_av.shared.request import load_request_document, normalize_request
-    from astrid.packs.h3_av.shared.stages import _authoritative_source_asset_id
 
     request_path = inputs.get("request")
     if not request_path:
@@ -376,8 +458,8 @@ def _validate_h3_prepared_handoff(inputs: dict[str, Any], files: dict[str, str])
             raise JobInputError("H3 worker requires a frozen prepared-source handoff")
         return
     try:
-        request = normalize_request(load_request_document(request_path))
-        source_id = _authoritative_source_asset_id(request)
+        request = request_module.normalize_request(request_module.load_request_document(request_path))
+        source_id = stages._authoritative_source_asset_id(request)
     except (OSError, ValueError, KeyError) as exc:
         raise JobInputError(f"H3 worker cannot read the source request: {exc}") from exc
     if source_id is None:
@@ -563,49 +645,13 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
             built = {**built, "bundle": str(bundle)}
             workflow = bundle / "workflow.py" if bundle.is_dir() else bundle
             workflow_inputs = dict(built["bindings"])
-            if transport is not None and execution_context is not None:
-                # The selected bundle is writable. Fix its expectation from
-                # independently authenticated retention before discovery or
-                # execution can change that copy, never from the selection.
-                import hashlib
-
-                from astrid.core.generation.engine_facts import comfyui_facts
-                from astrid.packs.h3_av.shared import engine_facts, stages
-                from astrid.packs.vibecomfy.production_engine import (
-                    load_workflow_path,
-                    loaded_workflow_execution_identity,
-                )
-
-                # The hook installs its private pack namespace. This host also
-                # loads the normal namespace, including in a fresh worker.
-                engine_facts.install(comfyui_facts())
-                retained_state = stages.load_build_state(job_dir / "h3", execution_context=execution_context)
-                retained_compilation = stages.load_compilation_manifest(
-                    job_dir / "h3", expected_digest=retained_state["plan"]["compilation_digest"],
-                    expected_request_digest=retained_state["preparation"]["request_digest"],
-                    preparation=retained_state["preparation"],
-                )
-                from astrid.packs.vibecomfy.asset_manifest import execution_asset_identity
-
-                admitted_inputs = retained_compilation["workflow_inputs"]
-                admitted_assets = {
-                    row["binding"]: execution_asset_identity(row)
-                    for row in retained_compilation.get("managed_assets", {}).get("manifest", {}).get("assets", [])
-                    if row["binding"] in admitted_inputs}
-                expected_execution_inputs = json.dumps({
-                    "workflow_inputs": {name: value for name, value in admitted_inputs.items()
-                                        if name not in admitted_assets},
-                    "managed_assets": admitted_assets,
-                }, sort_keys=True, allow_nan=False)
-                with tempfile.TemporaryDirectory(prefix="admitted-execution-", dir=job_dir) as retained_dir:
-                    retained_bundle = Path(retained_dir)
-                    for name, member in retained_compilation["workflow"].items():
-                        data = Path(member["path"]).read_bytes()
-                        if hashlib.sha256(data).hexdigest() != member["sha256"]:
-                            raise JobInputError("admitted execution member changed before retention")
-                        (retained_bundle / name).write_bytes(data)
-                    expected_execution_identity = loaded_workflow_execution_identity(
-                        load_workflow_path(retained_bundle / "workflow.py", retained_bundle / "load"))
+            admitted_assets: dict[str, Any] = {}
+            retention = getattr(transport, "retained_execution", None)
+            if retention is not None and execution_context is not None:
+                retained = retention(job_dir, execution_context)
+                expected_execution_identity = retained["identity"]
+                expected_execution_inputs = retained["inputs"]
+                admitted_assets = retained["assets"]
             if bindings:
                 if execution_context is not None and any(
                         name not in workflow_inputs or

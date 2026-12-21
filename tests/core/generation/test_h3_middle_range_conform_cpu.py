@@ -11,8 +11,7 @@ import pytest
 from astrid.core.generation import entries
 from astrid.core.generation import engine_facts  # noqa: F401
 from astrid.core.generation.local_job import _admit_local_build
-from astrid.packs.h3_av.shared.compose import _sample_digest
-from astrid.packs.h3_av.shared.request import normalize_request
+from tests.helpers.steerable_motion import import_module
 
 
 def _ffmpeg(*args: str) -> None:
@@ -49,9 +48,12 @@ def _clip(path: Path, *, color: str, frequency: int, duration: str) -> Path:
 
 @pytest.mark.integration
 @pytest.mark.ffmpeg
-def test_h3_build_binds_middle_conform_and_after_outputs_verifies_protected_av(tmp_path: Path) -> None:
-    import astrid.packs.vibecomfy.extensions  # noqa: F401  (register the contribution and hooks)
-
+@pytest.mark.timeout(900)
+def test_h3_build_binds_middle_conform_and_after_outputs_verifies_protected_av(
+    tmp_path: Path, steerable_motion_host,
+) -> None:
+    _sample_digest = import_module(steerable_motion_host, "generation.compose")._sample_digest
+    normalize_request = import_module(steerable_motion_host, "generation.request").normalize_request
     entry = entries.find_entry("h3")
     source = _source(tmp_path / "source.mp4")
     public = {

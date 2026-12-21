@@ -76,7 +76,7 @@ def _description(source="catalog", kind="image", mode="t2i"):
     row = {"id": source, "kind": kind, "source": source, "modes": modes,
            "mode": mode, "inputs": fields}
     if source == "action":
-        row["action"] = "h3_av.transform"
+        row["action"] = "example.transform"
     return row
 
 

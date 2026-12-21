@@ -10,7 +10,6 @@
 | developer / fast-iteration | Iterate fast on Astrid with evidence you can trust.; developer skill: `astrid skills sync --developer` | `astrid/packs/developer/docs/fast-iteration/SKILL.md` |
 | developer / releasing | Astrid's release gates and qualification, from candidate to go/no-go.; developer skill: `astrid skills sync --developer` | `astrid/packs/developer/docs/releasing/SKILL.md` |
 | generation | Generate images and videos from text prompts using the elegant `astrid.generate` facade.  Image, audio, and video gen... | `astrid/packs/generation/docs/SKILL.md` |
-| h3_av | Request-driven MiniMax H3 audiovisual transformations with explicit video/audio scopes, references, and approval evid... | `astrid/packs/h3_av/docs/SKILL.md` |
 | local | Local rendering elements pack — authored Remotion visual effect elements and immutable assets. | `astrid/packs/local/docs/SKILL.md` |
 | rendering | Render timelines, inspect render output, author worlds and effects, and add generated visual elements. | `astrid/packs/rendering/docs/SKILL.md` |
 | runpod | Set up, claim, inspect, keep and release RunPod generation machines with paid consent; also run remote GPU scripts. | `astrid/packs/runpod/docs/SKILL.md` |

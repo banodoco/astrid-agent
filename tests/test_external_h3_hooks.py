@@ -98,9 +98,10 @@ def test_a_contribution_without_transport_admits_none_and_loads_no_builtin_h3(mo
 
     assert local_job._admitted_transport(described, registry) is None
     # Transport is admitted per contribution, so resolving an unrelated pack
-    # never drags the built-in H3 pack's modules into the process.
+    # never drags an H3 generator pack's modules (``generation``, ``h3``,
+    # ``providers``: top-level names of the generator's own root) into the process.
     newly_loaded = {name for name in set(sys.modules) - before
-                    if name == "astrid.packs.h3_av" or name.startswith("astrid.packs.h3_av.")}
+                    if name.partition(".")[0] in {"generation", "h3", "providers"}}
     assert not newly_loaded
 
 

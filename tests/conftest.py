@@ -384,9 +384,7 @@ def generation_settings_store():
     settings.set_store_factory(None)
 
 
-@pytest.fixture(autouse=True)
-def _h3_engine_facts():
-    """h3_av imports nothing from Astrid; its host installs the engine facts (production: each run.py)."""
-    from astrid.core.generation.engine_facts import comfyui_facts
-    from astrid.packs.h3_av.shared import engine_facts
-    engine_facts.install(comfyui_facts())
+from tests.helpers.steerable_motion import (  # noqa: E402,F401 - fixtures shared by the tests that run the stock generator
+    steerable_motion_collection,
+    steerable_motion_host,
+)

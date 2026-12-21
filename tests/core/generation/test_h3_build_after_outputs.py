@@ -6,8 +6,10 @@ production engine methods (``ComfyUIEngine.prepare`` / ``run`` / ``finish``) run
 the job directory; after_outputs composes and verifies from that state without preparing or
 compiling again.
 """
+import hashlib
 import json
 import subprocess
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -15,6 +17,10 @@ import pytest
 from astrid.core.execution.build_commitment import retain_context
 from astrid.core.generation import entries
 from astrid.core.generation import engine_facts  # noqa: F401  (the facts the engine hands the hooks)
+from tests.helpers.steerable_motion import host_root, import_module
+
+# Every test here runs the stock generator: the pinned Steerable Motion snapshot.
+pytestmark = [pytest.mark.usefixtures("steerable_motion_host"), pytest.mark.timeout(900)]
 
 REQUEST = Path(__file__).resolve().parents[2] / "fixtures" / "h3_cpu" / "request.v2.json"
 
@@ -30,6 +36,46 @@ def _write_request(tmp_path, request):
     path = tmp_path / "request.json"
     path.write_text(json.dumps(request))
     return path
+
+
+def _seal(receipt):
+    receipt.pop("receipt_digest", None)
+    receipt["receipt_digest"] = hashlib.sha256(json.dumps(
+        receipt, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    return receipt
+
+
+def fixture_receipt_for_native_snapshot(snapshot):
+    """Synthetic identity-matched data, not a CPU-kit run or measured cost."""
+    document = snapshot.as_dict()
+    owners = sorted(document["selected"])
+    assert owners
+    # Native contributions declare zero additional evaluations. These test
+    # counters are fixed fixture values, not measurements inferred from cost.
+    assert all(document["footprints"][owner]["cost"][0] == 0 for owner in owners)
+    engine = {"comfyui": {"repository": "https://example.invalid/fixture.git",
+                          "revision": "b" * 40}, "packages": {"torch": "fixture"}}
+    adapters = {owner: {"source_tree_sha256": "c" * 64,
+                        "adapter_sha256": "d" * 64, "symbol": "fixture_apply"}
+                for owner in owners}
+
+    def probe(selected):
+        return _seal({"api": 1, "status": "verified compiles", "kit_sha256": "a" * 64,
+                      "snapshot_digest": snapshot.digest, "selected": selected,
+                      "engine": engine, "adapters": {owner: adapters[owner] for owner in selected},
+                      "observed": {"model_calls": 1, "baseline_model_calls": 1,
+                                   "worker_routes_reachable": False},
+                      "findings": [], "limits": ["synthetic projection fixture; no executed kit or live proof"],
+                      "individual_measurements": []})
+
+    receipt = probe(owners)
+    if len(owners) > 1:
+        receipt["individual_measurements"] = [probe([owner]) for owner in owners]
+        _seal(receipt)
+    # This fixture stands in for the host's independent expected record.
+    expected = {"receipt_digest": receipt["receipt_digest"], "kit_sha256": "a" * 64,
+                "engine": deepcopy(engine), "adapters": deepcopy(adapters)}
+    return receipt, expected
 
 
 def _admitted_context(proposal):
@@ -49,7 +95,7 @@ def _video(path, *, seconds=3, size="1024x576", frames=None):
 
 def test_h3_is_the_contribution_not_an_action_entry():
     entry = entries.find_entry("h3")
-    assert entry["source"] == "user-entry" and entry["contribution"] == "h3_av.h3"
+    assert entry["source"] == "user-entry" and entry["contribution"] == "steerable_motion.h3"
     assert "action" not in entry
     assert entry["hooks_declared"] == ["build", "after_outputs"]
     assert [(p["name"], p["type"]) for p in entry["inputs"]] == [
@@ -62,7 +108,7 @@ def test_h3_is_the_contribution_not_an_action_entry():
         "request", "asset_map", "prompt", "image_ref", "video_ref", "frames", "seed", "steps"]
 
 
-def test_h3_contribution_build_and_after_outputs_end_to_end(tmp_path):
+def test_h3_contribution_build_and_after_outputs_end_to_end(tmp_path, steerable_motion_host):
     engine = entries.engine_table()["comfyui"]
     entry = entries.find_entry("h3")
     source = _video(tmp_path / "source.mp4", frames=57)
@@ -101,7 +147,6 @@ def test_h3_contribution_build_and_after_outputs_end_to_end(tmp_path):
         def __getattr__(self, name):
             return lambda *a, **k: None
 
-    import astrid.packs.vibecomfy.extensions  # noqa: F401
     job = {**entries.entry_job(entry, inputs, job_dir, hooks=hooks),
            "manifest": {"models": [], "extra": {"nodes": []}},
            "execution_context": _admitted_context(built["transport"].build_commitment)}
@@ -116,7 +161,7 @@ def test_h3_contribution_build_and_after_outputs_end_to_end(tmp_path):
 
     # after_outputs alone must not run prepare or compile again: it reads build's saved state.
     import importlib
-    stages = importlib.import_module("_h3_av_pack.shared.stages")
+    stages = import_module(steerable_motion_host, "generation.stages")
     original = stages.compile_stages
     stages.compile_stages = lambda *a, **k: pytest.fail("after_outputs re-ran prepare/compile")
     try:
@@ -177,7 +222,8 @@ def test_settled_hook_refuses_same_digest_resolved_view_corruption(tmp_path):
 
 
 @pytest.mark.parametrize("receipt_case", ["absent-receipt", "unverified", "verified", "absent-labels"])
-def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_removal(tmp_path, monkeypatch, receipt_case):
+def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_removal(
+        tmp_path, monkeypatch, receipt_case, steerable_motion_host):
     import hashlib
     import importlib
     import shutil
@@ -186,7 +232,7 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
     entry = entries.find_entry("h3")
     hooks = entries.entry_hooks(entry)
     if receipt_case == "absent-labels":
-        generation = hooks["build"].__globals__["_shared"]("generation")
+        generation = import_module(steerable_motion_host, "h3.generation")
         original_assembly = generation.prepare_socket_assembly
 
         def assembly_without_labels(*args, **kwargs):
@@ -215,7 +261,7 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
                             "reference": str(image)}}
     job_dir = tmp_path / "job"
     engine = entries.engine_table()["comfyui"]
-    stages = hooks["build"].__globals__["_shared"]("stages")
+    stages = import_module(steerable_motion_host, "generation.stages")
     serialized = []
     original_serializer = stages._sealed_plan
 
@@ -227,8 +273,7 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
     monkeypatch.setattr(stages, "_sealed_plan", observe_serializer)
     with monkeypatch.context() as host:
         if receipt_case in {"verified", "unverified"}:
-            from astrid.packs.h3_av.shared.contributions import snapshot_from_job
-            from tests.packs.h3_av.test_socket_receipt_labels import fixture_receipt_for_native_snapshot
+            snapshot_from_job = import_module(steerable_motion_host, "providers.contributions").snapshot_from_job
 
             baseline = engine.dry_run(entries.entry_job(entry, inputs, tmp_path / "baseline", hooks=hooks))
             snapshot = snapshot_from_job(baseline["plan"]["resolved_job_view"]["job"])
@@ -237,7 +282,7 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
             if receipt_case == "verified":
                 proof["expected"] = expected
             facts = SimpleNamespace(**{**vars(engine_facts.comfyui_facts()), "extension_facts": {
-                "h3_av.testkit_proofs": {snapshot.digest: proof},
+                "steerable_motion.testkit_proofs": {snapshot.digest: proof},
             }})
             host.setattr(engine_facts, "comfyui_facts", lambda: facts)
         serialized.clear()  # Exclude the optional test-kit baseline dry run.
@@ -371,11 +416,11 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
             kernel_attempt_id="attempt-1", raw_result=missing))
 
 
-def test_h3_builds_the_same_request_from_the_kinds_plain_inputs(tmp_path):
+def test_h3_builds_the_same_request_from_the_kinds_plain_inputs(tmp_path, steerable_motion_host):
     """A prompt with one media file is the request document h3 would be handed: no second path."""
     import importlib.util
     spec = importlib.util.spec_from_file_location(
-        "h3_hooks_plain", "astrid/packs/h3_av/extensions/vibecomfy.workflows/hooks.py")
+        "h3_hooks_plain", host_root(steerable_motion_host) / "extensions/vibecomfy.workflows/hooks.py")
     hooks = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(hooks)
 
@@ -384,7 +429,7 @@ def test_h3_builds_the_same_request_from_the_kinds_plain_inputs(tmp_path):
         def measure_source_av(path):
             return {"video_frames": 60}
 
-    request_module = hooks._shared("request")
+    request_module = import_module(steerable_motion_host, "generation.request")
     document, assets = hooks._plain_request({"prompt": "a kite", "frames": 72, "seed": 7}, {"image_ref": "/x/look.png"}, Facts)
     assert assets == {"image_ref": "/x/look.png"}
     value = request_module.normalize_request(document).value

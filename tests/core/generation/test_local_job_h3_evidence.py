@@ -21,10 +21,13 @@ from astrid.packs.runpod.failure_receipt import build_receipt
 from astrid.packs.vibecomfy import local_job, production_engine
 from astrid.sdk.contracts import DomainResult
 from tests.core.generation.test_h3_local_job import REQUEST, _video
+from tests.helpers.steerable_motion import import_module
 
 
+@pytest.mark.timeout(900)
 @pytest.mark.parametrize("verify_fails", [False, True], ids=["verified", "verification-refused"])
-def test_h3_evidence_survives_cleanup_and_tasks_logs_lists_it(tmp_path, monkeypatch, capsys, verify_fails):
+def test_h3_evidence_survives_cleanup_and_tasks_logs_lists_it(tmp_path, monkeypatch, capsys, verify_fails,
+                                                       steerable_motion_host):
     source = _video(tmp_path / "source.mp4", 3, frames=57)
     generated = _video(tmp_path / "generated.mp4", 4.5)
     request = json.loads(REQUEST.read_text())
@@ -32,12 +35,11 @@ def test_h3_evidence_survives_cleanup_and_tasks_logs_lists_it(tmp_path, monkeypa
     request["media"][0]["asset"]["id"] = "source"
     request_path = tmp_path / "request.json"
     request_path.write_text(json.dumps(request), encoding="utf-8")
-    from astrid.core.generation.engine_facts import comfyui_facts
-    from astrid.packs.h3_av.shared import engine_facts
-    from astrid.packs.h3_av.shared.prepare import prepare_request
-    from astrid.packs.h3_av.shared.request import normalize_request
+    _prepare = import_module(steerable_motion_host, "generation.prepare")
+    prepare_request = _prepare.prepare_request
+    _request = import_module(steerable_motion_host, "generation.request")
+    normalize_request = _request.normalize_request
 
-    engine_facts.install(comfyui_facts())
     source_id = request["media"][0]["asset"]["id"]
     normalized_request = normalize_request(request)
     prepared = prepare_request(
@@ -90,7 +92,7 @@ def test_h3_evidence_survives_cleanup_and_tasks_logs_lists_it(tmp_path, monkeypa
         engine_log.write_text("engine evidence\n")
         run_logs.declare(out, run_logs.LogDecl("engine", "engine", str(engine_log)))
         if verify_fails:
-            verify = importlib.import_module("_h3_av_pack.shared.verify")
+            verify = import_module(steerable_motion_host, "generation.verify")
 
             def refuse(**kwargs):
                 raise verify.VerificationError("candidate digest does not match composition evidence")
@@ -130,7 +132,7 @@ def test_h3_evidence_survives_cleanup_and_tasks_logs_lists_it(tmp_path, monkeypa
         assert index[name]["sha256"] == hashlib.sha256(data).hexdigest()
         assert declared[name].is_file()
     assert json.loads(original_bytes["h3.plan"])["plan"]["request_digest"]
-    assert json.loads(original_bytes["h3.composition"])["kind"] == "h3_av_composition"
+    assert json.loads(original_bytes["h3.composition"])["kind"] == "steerable_motion_composition"
     if verify_fails:
         assert index["h3.verification"]["missing"]
     else:
@@ -228,13 +230,20 @@ def test_cold_download_timeout_receipt_tells_user_to_rerun():
     assert "rerun to retry preparation; completed model files are kept and verified; interrupted models download again from the start" not in receipt["message"]
 
 
-def test_source_free_composition_and_verification_enforce_requested_dimensions(tmp_path):
+def test_source_free_composition_and_verification_enforce_requested_dimensions(tmp_path, steerable_motion_host):
     import subprocess
-    from astrid.packs.h3_av.shared.compose import CompositionError, compose_candidate
-    from astrid.packs.h3_av.shared.generation import generation_timing
-    from astrid.packs.h3_av.shared.prepare import prepare_request
-    from astrid.packs.h3_av.shared.request import normalize_request
-    from astrid.packs.h3_av.shared.verify import VerificationError, verify_candidate
+    _compose = import_module(steerable_motion_host, "generation.compose")
+    CompositionError = _compose.CompositionError
+    compose_candidate = _compose.compose_candidate
+    _generation = import_module(steerable_motion_host, "h3.generation")
+    generation_timing = _generation.generation_timing
+    _prepare = import_module(steerable_motion_host, "generation.prepare")
+    prepare_request = _prepare.prepare_request
+    _request = import_module(steerable_motion_host, "generation.request")
+    normalize_request = _request.normalize_request
+    _verify = import_module(steerable_motion_host, "generation.verify")
+    VerificationError = _verify.VerificationError
+    verify_candidate = _verify.verify_candidate
 
     request = normalize_request({"version": 2, "prompt": "A scene", "duration": 1,
                                  "output": {"size": [512, 288]}, "media": []})
@@ -278,12 +287,17 @@ def test_source_free_composition_and_verification_enforce_requested_dimensions(t
         verify_candidate(preparation=preparation, composition=composition)
 
 
-def test_source_backed_generated_video_must_match_canvas(tmp_path):
+def test_source_backed_generated_video_must_match_canvas(tmp_path, steerable_motion_host):
     import subprocess
-    from astrid.packs.h3_av.shared.compose import CompositionError, compose_candidate
-    from astrid.packs.h3_av.shared.prepare import prepare_request
-    from astrid.packs.h3_av.shared.request import normalize_request
-    from astrid.packs.h3_av.shared.verify import verify_candidate
+    _compose = import_module(steerable_motion_host, "generation.compose")
+    CompositionError = _compose.CompositionError
+    compose_candidate = _compose.compose_candidate
+    _prepare = import_module(steerable_motion_host, "generation.prepare")
+    prepare_request = _prepare.prepare_request
+    _request = import_module(steerable_motion_host, "generation.request")
+    normalize_request = _request.normalize_request
+    _verify = import_module(steerable_motion_host, "generation.verify")
+    verify_candidate = _verify.verify_candidate
 
     def video(path, size, color):
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
@@ -324,14 +338,21 @@ def test_source_backed_generated_video_must_match_canvas(tmp_path):
 
 @pytest.mark.parametrize("source_backed", [False, True])
 @pytest.mark.parametrize("media", [None, {}, {"width": 512, "height": "288"}])
-def test_public_h3_dimension_checks_reject_missing_or_malformed_media(tmp_path, source_backed, media):
+def test_public_h3_dimension_checks_reject_missing_or_malformed_media(tmp_path, source_backed, media, steerable_motion_host):
     import copy
     import subprocess
-    from astrid.packs.h3_av.shared.compose import CompositionError, compose_candidate
-    from astrid.packs.h3_av.shared.generation import generation_timing
-    from astrid.packs.h3_av.shared.prepare import prepare_request
-    from astrid.packs.h3_av.shared.request import normalize_request
-    from astrid.packs.h3_av.shared.verify import VerificationError, verify_candidate
+    _compose = import_module(steerable_motion_host, "generation.compose")
+    CompositionError = _compose.CompositionError
+    compose_candidate = _compose.compose_candidate
+    _generation = import_module(steerable_motion_host, "h3.generation")
+    generation_timing = _generation.generation_timing
+    _prepare = import_module(steerable_motion_host, "generation.prepare")
+    prepare_request = _prepare.prepare_request
+    _request = import_module(steerable_motion_host, "generation.request")
+    normalize_request = _request.normalize_request
+    _verify = import_module(steerable_motion_host, "generation.verify")
+    VerificationError = _verify.VerificationError
+    verify_candidate = _verify.verify_candidate
 
     def video(path, frames):
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
@@ -366,14 +387,20 @@ def test_public_h3_dimension_checks_reject_missing_or_malformed_media(tmp_path, 
         verify_candidate(preparation=invalid, composition=composition, source=source)
 
 
-def test_public_h3_boundaries_reject_missing_decoded_dimensions(tmp_path, monkeypatch):
+def test_public_h3_boundaries_reject_missing_decoded_dimensions(tmp_path, monkeypatch, steerable_motion_host):
     import subprocess
-    from astrid.packs.h3_av.shared import compose as compose_module
-    from astrid.packs.h3_av.shared.compose import CompositionError, compose_candidate
-    from astrid.packs.h3_av.shared.generation import generation_timing
-    from astrid.packs.h3_av.shared.prepare import prepare_request
-    from astrid.packs.h3_av.shared.request import normalize_request
-    from astrid.packs.h3_av.shared.verify import VerificationError, verify_candidate
+    _compose = compose_module = import_module(steerable_motion_host, "generation.compose")
+    CompositionError = _compose.CompositionError
+    compose_candidate = _compose.compose_candidate
+    _generation = import_module(steerable_motion_host, "h3.generation")
+    generation_timing = _generation.generation_timing
+    _prepare = import_module(steerable_motion_host, "generation.prepare")
+    prepare_request = _prepare.prepare_request
+    _request = import_module(steerable_motion_host, "generation.request")
+    normalize_request = _request.normalize_request
+    _verify = import_module(steerable_motion_host, "generation.verify")
+    VerificationError = _verify.VerificationError
+    verify_candidate = _verify.verify_candidate
 
     preparation = prepare_request(normalize_request({
         "version": 2, "prompt": "A scene", "duration": 1,

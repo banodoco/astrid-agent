@@ -26,7 +26,7 @@ clock or random input. `build` and `after_outputs` share one directory: the job'
 A hook that declares an `engine` keyword parameter receives the engine's facts
 (`astrid.core.generation.engine_facts.EngineFacts`: pinned ComfyUI commit, model lock, asset
 manifest, atomic JSON write, source checks). That is how a contribution stays free of Astrid
-imports; h3_av's AST test (`tests/packs/h3_av/test_no_astrid_imports.py`) pins it. `build` may
+imports; the external `steerable_motion` pack's own import scan pins it (the pack validator's complete import scan, with no donor exception). `build` may
 also return `assets` (`{binding: path}`, the media the graph binds) and `bundle` (the folder of
 the chosen graph) beside `workflow`, `bindings` and `plan`.
 

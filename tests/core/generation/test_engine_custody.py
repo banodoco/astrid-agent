@@ -1080,7 +1080,8 @@ def cpu_h3_install(session, monkeypatch, request):
         # H3's complete inventory; attested model roots reject unlisted files.
         model_path.unlink()
         pinned_models = {m.destination: m for m in engine_recipe.load_model_lock(original.models_lock).models}
-        original, model_lock, model_results = prepare_outer_service(original, root, started)
+        original, model_lock, model_results = prepare_outer_service(
+            original, root, started, request.getfixturevalue("steerable_motion_collection"))
         # Keep the selected source declaration with each synthetic model. H3
         # validates those pins before resolving the local, hash-checked bytes.
         for model in model_lock["models"]:
