@@ -191,13 +191,23 @@ class ComfyUIEngine:
                     else:
                         nodes[repo] = row
         if any(row["sha256"] is None or row["size"] is None for row in models.values()):
-            pinned = _pinned_locks()  # a workflow that pins only a url takes digest and size from the lock
+            pinned = _pinned_locks()  # fill digest/size from shipped lock by (dest, rev) or unique dest
+            by_dest: dict[str, list[Any]] = {}
+            for (dest, _rev), entry in pinned.items():
+                by_dest.setdefault(dest, []).append(entry)
             for row in models.values():
+                dest = f"{row['subdir']}/{row['name']}" if row["subdir"] else str(row["name"])
                 revision = (row["url"] or "").split("/resolve/")[-1].split("/")[0]
-                model = pinned.get((f"{row['subdir']}/{row['name']}", revision))
+                model = pinned.get((dest, revision))
+                if model is None and not row["url"]:
+                    candidates = by_dest.get(dest) or []
+                    if len(candidates) == 1:
+                        model = candidates[0]
                 if model is not None:
                     row["sha256"] = row["sha256"] or model.sha256.removeprefix("sha256:")
                     row["size"] = row["size"] if row["size"] is not None else model.bytes
+                    if not row["url"] and getattr(model, "url", None):
+                        row["url"] = model.url
         extra = {"nodes": list(nodes.values())}
         self.validate_extra(extra)
         return {"engine": self.name, "base": base, "models": list(models.values()), "extra": extra}

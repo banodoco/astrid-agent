@@ -32,11 +32,11 @@ def test_the_removed_packs_and_the_index_are_deleted():
         assert not (ROOT / "astrid/packs" / gone).exists()
 
 
-def test_one_engine_row_per_platform():
+def test_one_recipe_row_per_engine_and_platform():
     rows = [(row.engine, row.platform) for row in load_recipe_index().entries]
-    assert len({platform for _, platform in rows}) == len(rows)
+    assert len(set(rows)) == len(rows)
     assert ("comfyui", entries.RUNPOD_PLATFORM) in rows
-    assert entries.runpod_engines() == ("comfyui",)
+    assert "comfyui" in entries.runpod_engines()
 
 
 def test_the_base_engine_carries_the_h3_nodes_and_vibecomfys_comfyui_pin():
