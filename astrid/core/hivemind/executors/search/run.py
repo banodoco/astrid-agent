@@ -42,7 +42,8 @@ request with zero added recall.
 
 A scope that cannot answer must say so.  The JSON envelope carries ``status``
 (``ok`` / ``partial`` / ``error``) and ``errors`` (``{scope, kind, detail}``
-with ``kind`` one of ``missing_relation`` / ``timeout`` / ``unavailable``).
+with ``kind`` one of ``surface_missing`` / ``timeout`` / ``error``; the
+vocabulary is the corpus-wide taxonomy settled on ``banodoco/hivemind#3``).
 A repeated statement timeout is reported as a timeout — it is never collapsed
 into an empty result set, because "the corpus could not be queried" and "the
 corpus has no match" are different answers.
@@ -607,13 +608,13 @@ def _run_scope(
             rows.extend(_fetch("or"))
     except urllib.error.HTTPError as exc:
         errors.append(
-            _failure(table, _classify_failure(exc) or FAILURE_UNAVAILABLE, _exc_detail(exc))
+            _failure(table, _classify_failure(exc) or FAILURE_ERROR, _exc_detail(exc))
         )
     except Exception as exc:  # URLError, JSON decode failure, socket errors
         errors.append(
             _failure(
                 table,
-                _classify_failure(exc) or FAILURE_UNAVAILABLE,
+                _classify_failure(exc) or FAILURE_ERROR,
                 f"{type(exc).__name__}: {exc}",
             )
         )
@@ -624,35 +625,40 @@ def _run_scope(
 # Failure classification
 # ---------------------------------------------------------------------------
 #
-# One transport failure has exactly one meaning on the wire:
+# One transport failure has exactly one meaning on the wire.  The vocabulary is
+# the corpus-wide taxonomy settled on ``banodoco/hivemind#3`` (amendment
+# ``P2``) so the lexical client here and the RPC client there name the same
+# condition with the same word:
 #
-#   * ``missing_relation`` — the deployed schema does not have the table or
-#     function this query needs (SQLSTATE ``42P01`` / ``42883``, or the
-#     PostgREST schema-cache codes ``PGRST205`` / ``PGRST202``).  Retrying it
-#     is pointless; it needs a deploy, not a cheaper query shape.
+#   * ``surface_missing`` — the deployed schema does not have the table,
+#     function or column this query needs (SQLSTATE ``42P01`` / ``42883`` /
+#     ``42703`` / ``3F000``, or the PostgREST schema-cache codes ``PGRST205`` /
+#     ``PGRST202``).  Retrying it is pointless; it needs a deploy, not a
+#     cheaper query shape.
 #   * ``timeout`` — the backend or the read hit its budget (SQLSTATE
 #     ``57014``, HTTP 408/504, ``TimeoutError``, ``URLError(TimeoutError)``).
-#   * ``unavailable`` — anything else the scope could not serve.
+#   * ``error`` — anything else the scope could not serve.
 
 STATUS_OK = "ok"
 STATUS_PARTIAL = "partial"
 STATUS_ERROR = "error"
 
-FAILURE_MISSING_RELATION = "missing_relation"
+FAILURE_SURFACE_MISSING = "surface_missing"
 FAILURE_TIMEOUT = "timeout"
-FAILURE_UNAVAILABLE = "unavailable"
+FAILURE_ERROR = "error"
 
 _FAILURE_LABELS = {
-    FAILURE_MISSING_RELATION: "missing relation",
-    FAILURE_TIMEOUT: "timeout",
-    FAILURE_UNAVAILABLE: "unavailable",
+    FAILURE_SURFACE_MISSING: "search surface missing (schema unapplied)",
+    FAILURE_TIMEOUT: "query timed out (not an empty result)",
+    FAILURE_ERROR: "search error",
 }
 
 # HTTP codes that mean "the gateway/read gave up", not "the request is wrong".
 _TIMEOUT_HTTP_CODES = frozenset({408, 504})
 
-_MISSING_RELATION_RE = re.compile(
-    r"(42P01|42883|PGRST20[25])|(relation|function|table)\s+\"[^\"]+\"\s+does not exist",
+_SURFACE_MISSING_RE = re.compile(
+    r"(42P01|42883|42703|3F000|PGRST20[25])"
+    r"|(relation|function|table|column|schema)\s+\"[^\"]+\"\s+does not exist",
     re.IGNORECASE,
 )
 
@@ -693,12 +699,12 @@ def _classify_failure(exc: BaseException) -> str | None:
     """Map *exc* to a wire failure kind, or None when it is not recognised.
 
     ``None`` means "let the caller decide": a scope that cannot classify its
-    failure still reports it, as ``unavailable``.
+    failure still reports it, as ``error``.
     """
     if isinstance(exc, urllib.error.HTTPError):
         body = _http_error_body(exc)
-        if _MISSING_RELATION_RE.search(body):
-            return FAILURE_MISSING_RELATION
+        if _SURFACE_MISSING_RE.search(body):
+            return FAILURE_SURFACE_MISSING
         if exc.code in _TIMEOUT_HTTP_CODES or _TIMEOUT_TEXT_RE.search(body):
             return FAILURE_TIMEOUT
         return None
@@ -768,7 +774,7 @@ def _run_scopes(
             errors[index] = [
                 _failure(
                     table,
-                    _classify_failure(exc) or FAILURE_UNAVAILABLE,
+                    _classify_failure(exc) or FAILURE_ERROR,
                     f"{type(exc).__name__}: {exc}",
                 )
             ]

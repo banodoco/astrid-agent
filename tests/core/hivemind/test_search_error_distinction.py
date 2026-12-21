@@ -16,7 +16,8 @@ Pinned contract (JSON emitted on stdout / ``--out``):
     ``results`` key, so an outage can never masquerade as an empty page.
 
 ``errors`` is a list of ``{"scope", "kind", "detail"}`` with ``kind`` one of
-``"missing_relation"``, ``"timeout"`` or ``"unavailable"``.
+``"surface_missing"``, ``"timeout"`` or ``"error"`` — the taxonomy settled on
+``banodoco/hivemind#3`` (amendment ``P2``).
 """
 
 from __future__ import annotations
@@ -52,7 +53,7 @@ def _http_error(code: int, reason: str, body: dict[str, object] | str) -> urllib
     )
 
 
-def _missing_relation_error() -> urllib.error.HTTPError:
+def _surface_missing_error() -> urllib.error.HTTPError:
     """PostgREST surfaces undefined_table as HTTP 404 with SQLSTATE 42P01."""
     return _http_error(
         404,
@@ -142,9 +143,12 @@ def _run_search(tmp_path: Path, *extra: str) -> tuple[int, dict[str, object]]:
 @pytest.mark.parametrize(
     ("exc", "expected"),
     [
-        (_missing_relation_error(), "missing_relation"),
-        (_http_error(404, "Not Found", {"code": "PGRST205", "message": "Could not find the table"}), "missing_relation"),
-        (_http_error(500, "Internal Server Error", {"code": "42883", "message": 'function "public.nope" does not exist'}), "missing_relation"),
+        (_surface_missing_error(), "surface_missing"),
+        (_http_error(404, "Not Found", {"code": "PGRST205", "message": "Could not find the table"}), "surface_missing"),
+        (_http_error(404, "Not Found", {"code": "PGRST202", "message": "Could not find the function"}), "surface_missing"),
+        (_http_error(500, "Internal Server Error", {"code": "42883", "message": 'function "public.nope" does not exist'}), "surface_missing"),
+        (_http_error(400, "Bad Request", {"code": "42703", "message": 'column "body" does not exist'}), "surface_missing"),
+        (_http_error(404, "Not Found", {"code": "3F000", "message": 'schema "public" does not exist'}), "surface_missing"),
         (_statement_timeout_error(), "timeout"),
         (_gateway_timeout_error(), "timeout"),
         (TimeoutError("read timed out"), "timeout"),
@@ -159,20 +163,19 @@ def test_classify_failure_names_the_wire_kind(exc: BaseException, expected: str 
 
 def test_classification_is_distinct_across_kinds() -> None:
     """Missing schema and timeout must never share a category."""
-    assert search_run._classify_failure(_missing_relation_error()) != search_run._classify_failure(
+    assert search_run._classify_failure(_surface_missing_error()) != search_run._classify_failure(
         _statement_timeout_error()
     )
 
 
-# ---------------------------------------------------------------------------
-# Missing relation/function (42P01) — never a silent empty page
+# Missing surface (42P01 / PGRST205 / PGRST202) — never a silent empty page
 # ---------------------------------------------------------------------------
 
 
-def test_missing_relation_surfaces_distinct_error_not_silent_empty(
+def test_surface_missing_surfaces_distinct_error_not_silent_empty(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _install_transport(monkeypatch, lambda _table: _raise(_missing_relation_error()))
+    _install_transport(monkeypatch, lambda _table: _raise(_surface_missing_error()))
 
     code, payload = _run_search(tmp_path, "--kinds", "message")
 
@@ -180,15 +183,15 @@ def test_missing_relation_surfaces_distinct_error_not_silent_empty(
     assert payload["status"] == "error"
     assert "results" not in payload
     assert payload["errors"][0]["scope"] == "message_feed"
-    assert payload["errors"][0]["kind"] == "missing_relation"
+    assert payload["errors"][0]["kind"] == "surface_missing"
     assert "42P01" in str(payload["error"])
 
 
-def test_missing_relation_writes_no_empty_results_success(
+def test_surface_missing_writes_no_empty_results_success(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """A schema outage must not be reported as ``results: []`` with exit 0."""
-    _install_transport(monkeypatch, lambda _table: _raise(_missing_relation_error()))
+    _install_transport(monkeypatch, lambda _table: _raise(_surface_missing_error()))
 
     code, payload = _run_search(tmp_path, "--kinds", "message")
 
@@ -300,13 +303,13 @@ def test_partial_timeout_preserves_successful_scope_rows(
     assert any("message_feed" in warning for warning in payload["warnings"])  # type: ignore[union-attr]
 
 
-def test_partial_missing_relation_preserves_successful_scope_rows(
+def test_partial_surface_missing_preserves_successful_scope_rows(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     def handler(table: str) -> object:
         if table == "resources":
             return [_resource_row()]
-        return _raise(_missing_relation_error())
+        return _raise(_surface_missing_error())
 
     _install_transport(monkeypatch, handler)
 
@@ -315,7 +318,7 @@ def test_partial_missing_relation_preserves_successful_scope_rows(
     assert code == 0
     assert payload["status"] == "partial"
     assert len(payload["results"]) == 1  # type: ignore[arg-type]
-    assert payload["errors"][0]["kind"] == "missing_relation"
+    assert payload["errors"][0]["kind"] == "surface_missing"
 
 
 # ---------------------------------------------------------------------------
