@@ -1,0 +1,166 @@
+"""133/M9: the build-time ``/object_info`` projection sealed into the Modal image.
+
+Offline: no GPU, no ComfyUI boot, no network.  The tests pin the four
+guarantees M9 promises: the projection is normalized and stable, its digest is
+sealed into both the manifest and the build commitment, model-filename parity is
+``live == sealed + inventory``, and a CPU import failure is a structured,
+fail-closed refusal.
+"""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from astrid.core.generation.baked_preparation import (
+    BakedManifestError,
+    MANIFEST_NAME,
+    MODEL_DROPDOWN_INPUTS,
+    OBJECT_INFO_NAME,
+    PLACEHOLDER,
+    SCHEMA,
+    bind_object_info,
+    cpu_import_failed,
+    normalize_object_info,
+    object_info_sha256,
+    parity_holds,
+    read_baked_manifest,
+    read_sealed_object_info,
+    write_baked_manifest,
+)
+
+SEAL = "sha256:" + "ab" * 32
+
+
+def _object_info(**dropdowns):
+    """A minimal object_info: one loader class whose inputs may hold filenames."""
+    required = {name: [[value], {"tooltip": name}] for name, value in dropdowns.items()}
+    required["steps"] = [20, {"min": 1, "max": 100}]
+    return {"CheckpointLoaderSimple": {"input": {"required": required},
+                                       "output": ["MODEL"], "output_name": ["MODEL"]}}
+
+
+def test_normalize_collapses_loader_filenames_and_records_provenance():
+    objects = _object_info(ckpt_name="sd_xl.safetensors", lora_name="detail.safetensors")
+
+    normalized, provenance = normalize_object_info(objects)
+
+    required = normalized["CheckpointLoaderSimple"]["input"]["required"]
+    assert required["ckpt_name"] == [[PLACEHOLDER], {"tooltip": "ckpt_name"}]
+    assert required["lora_name"] == [[PLACEHOLDER], {"tooltip": "lora_name"}]
+    # A non-dropdown input keeps its value verbatim.
+    assert required["steps"] == [20, {"min": 1, "max": 100}]
+    assert provenance == {"CheckpointLoaderSimple": 2}
+    # The caller's mapping is untouched.
+    assert objects["CheckpointLoaderSimple"]["input"]["required"]["ckpt_name"][0] == ["sd_xl.safetensors"]
+
+
+def test_only_declared_dropdown_inputs_are_normalized():
+    objects = _object_info(ckpt_name="a.safetensors", sampler_name="euler")
+
+    normalized, _ = normalize_object_info(objects)
+
+    required = normalized["CheckpointLoaderSimple"]["input"]["required"]
+    assert required["ckpt_name"][0] == [PLACEHOLDER]
+    # `sampler_name` is not a model filename: it is left exactly as built.
+    assert required["sampler_name"][0] == ["euler"]
+    assert "sampler_name" not in MODEL_DROPDOWN_INPUTS
+
+
+def test_seal_is_stable_and_changes_with_the_projection():
+    first = object_info_sha256(_object_info(ckpt_name="a.safetensors"))
+    again = object_info_sha256(_object_info(ckpt_name="a.safetensors"))
+    # Loader filenames are collapsed, so two builds of the same graph seal equal.
+    collapsed = object_info_sha256(_object_info(ckpt_name="b.safetensors"))
+    # A structural change moves the seal.
+    grown = _object_info(ckpt_name="a.safetensors")
+    grown["EmptyLatentImage"] = {"input": {"required": {"width": [608, {}]}}, "output": ["LATENT"]}
+    other = object_info_sha256(grown)
+
+    assert first == again == collapsed
+    assert first != other
+    assert first.startswith("sha256:") and len(first) == len("sha256:") + 64
+
+
+def test_manifest_round_trips_and_refuses_tampering(tmp_path: Path):
+    write_baked_manifest(tmp_path / MANIFEST_NAME, object_info_sha256=SEAL,
+                         provenance={"CheckpointLoaderSimple": 1}, required_nodes=["H3MotionContext"])
+
+    manifest = read_baked_manifest(tmp_path / MANIFEST_NAME)
+    assert manifest["schema"] == SCHEMA
+    assert manifest["object_info_sha256"] == SEAL
+    assert manifest["object_info_path"] == OBJECT_INFO_NAME
+    assert manifest["provenance"] == {"CheckpointLoaderSimple": 1}
+
+    (tmp_path / MANIFEST_NAME).write_text(json.dumps({"schema": SCHEMA, "object_info_path": OBJECT_INFO_NAME,
+                                                      "object_info_sha256": "sha256:nothex"}))
+    with pytest.raises(BakedManifestError):
+        read_baked_manifest(tmp_path / MANIFEST_NAME)
+
+
+def test_missing_manifest_is_refused(tmp_path: Path):
+    with pytest.raises(BakedManifestError):
+        read_baked_manifest(tmp_path / "absent.json")
+
+
+def test_read_sealed_object_info_verifies_projection_against_its_seal(tmp_path: Path):
+    objects = _object_info(ckpt_name="sd_xl.safetensors")
+    (tmp_path / OBJECT_INFO_NAME).write_text(json.dumps(objects))
+    write_baked_manifest(tmp_path / MANIFEST_NAME, object_info_sha256=object_info_sha256(objects))
+
+    _, projection = read_sealed_object_info(tmp_path)
+    assert "CheckpointLoaderSimple" in projection
+
+    # A structurally tampered projection no longer matches the manifest seal.
+    tampered = _object_info(ckpt_name="sd_xl.safetensors")
+    tampered["CheckpointLoaderSimple"]["input"]["required"]["steps"] = [30, {"min": 1, "max": 100}]
+    (tmp_path / OBJECT_INFO_NAME).write_text(json.dumps(tampered))
+    with pytest.raises(BakedManifestError):
+        read_sealed_object_info(tmp_path)
+
+
+def test_parity_is_live_equals_sealed_plus_inventory():
+    sealed = _object_info(ckpt_name="ignored.safetensors")
+    live = _object_info(ckpt_name="ignored.safetensors")
+    # `live` saw the Volume: it adds the loader filenames the build could not.
+    live["CheckpointLoaderSimple"]["input"]["required"]["ckpt_name"] = [["sd_xl.safetensors", "extra.safetensors"]]
+
+    assert parity_holds(live=live, sealed=sealed, inventory=["sd_xl.safetensors", "extra.safetensors"])
+    # A live filename absent from the inventory is drift.
+    assert not parity_holds(live=live, sealed=sealed, inventory=["sd_xl.safetensors"])
+    # A sealed input that vanished from the live read is drift too.
+    missing = {"CheckpointLoaderSimple": {"input": {"required": {"steps": [20, {}]}}}}
+    assert not parity_holds(live=missing, sealed=sealed, inventory=[])
+
+
+def test_cpu_import_failure_is_a_structured_fail_closed_refusal():
+    refusal = cpu_import_failed(node="H3MotionContext", pack="comfyui-h3",
+                                error_class="ModuleNotFoundError",
+                                then_argv=["astrid", "packs", "install", "comfyui-h3"])
+
+    assert refusal["reason"] == "cpu_import_failed"
+    assert refusal["node"] == "H3MotionContext"
+    assert refusal["fixes"] == [{"kind": "human",
+                                 "then_argv": ["astrid", "packs", "install", "comfyui-h3"]}]
+    with pytest.raises(BakedManifestError):
+        cpu_import_failed(node="", pack="p", error_class="E", then_argv=["x"])
+    with pytest.raises(BakedManifestError):
+        cpu_import_failed(node="n", pack="p", error_class="E", then_argv=[])
+
+
+def test_binding_the_seal_changes_the_commitment_digest():
+    """A rebuilt image cannot reuse a prior approval: a new seal moves the digest."""
+    proposal = {"version": 1, "namespace": "h3_av.build.v1", "digest": "sha256:" + "11" * 32,
+                "output_roles": ["vibecomfy_run:0"]}
+
+    bound_a = bind_object_info(proposal, object_info_sha256=SEAL)
+    bound_b = bind_object_info(proposal, object_info_sha256="sha256:" + "cd" * 32)
+
+    assert bound_a["digest"] != bound_b["digest"]
+    assert bound_a["object_info_sha256"] == SEAL
+    assert bound_a["namespace"] == proposal["namespace"]
+    assert bound_a["output_roles"] == proposal["output_roles"]
+    # Same seal, same proposal -> same digest (deterministic).
+    assert bind_object_info(proposal, object_info_sha256=SEAL)["digest"] == bound_a["digest"]
+    with pytest.raises(BakedManifestError):
+        bind_object_info(proposal, object_info_sha256="nope")
