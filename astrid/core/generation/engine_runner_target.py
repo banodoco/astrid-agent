@@ -357,9 +357,15 @@ def dispatch(operation, payload):
         keys.add("entries")
     if operation == "cleanup-legacy-model-links":
         keys.add("models_root")
-    if not isinstance(payload, dict) or set(payload) != keys or payload["schema"] != _HELPER_SCHEMA:
+    # `owner` is optional: when the runner supplies the declaring pack, the helper
+    # re-selects exactly that contribution rather than re-discovering the engine by
+    # bare stem; a request without it resolves the bare name exactly as before.
+    if (not isinstance(payload, dict) or not keys <= set(payload) <= keys | {"owner"}
+            or payload["schema"] != _HELPER_SCHEMA):
         raise RecipeValidationError("invalid engine helper request")
-    recipe = recipes.load_recipe(payload["engine"], payload["platform"])
+    owner = payload.get("owner", "")
+    recipe = recipes.load_recipe(f"{owner}.{payload['engine']}" if owner else payload["engine"],
+                                 payload["platform"])
     windows_whisper_operations = {
         "lock-inputs", "commit-lock", "install-locks", "stage-whisper-artifacts"
     }

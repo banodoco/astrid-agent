@@ -211,6 +211,16 @@ def _models_root(root: str, models_root: str | None) -> str | None:
     return models_root
 
 
+def _qualified(owner: str, engine: str) -> str:
+    """The ``<owner>.<engine>`` a selection re-resolves by.
+
+    A consumer that re-derives the verified recipe from the carried selection uses
+    this identity, never a bare stem, so it can never silently fall back to another
+    pack's same-named declaration.
+    """
+    return f"{owner}.{engine}" if owner else engine
+
+
 def plan_install(recipe: EngineRecipe, *, root: TargetPath, placement: Placement,
                  models_root: str | None = None) -> InstallPlan:
     if not isinstance(recipe, EngineRecipe):
@@ -222,7 +232,7 @@ def plan_install(recipe: EngineRecipe, *, root: TargetPath, placement: Placement
             raise UnsupportedPlacement("unknown engine placement")
         if is_runpod_placement(placement) and not recipe.platform.startswith("linux-"):
             raise UnsupportedPlatform("RunPod requires a Linux target")
-    verified = recipes.load_recipe(recipe.engine, recipe.platform)
+    verified = recipes.load_recipe(_qualified(recipe.owner, recipe.engine), recipe.platform)
     if recipes.recipe_digest(recipe) != recipes.recipe_digest(verified):
         raise IntegrityError("recipe differs from the verified packaged recipe")
     root = _root(root, verified.platform)
@@ -249,7 +259,7 @@ def plan_install(recipe: EngineRecipe, *, root: TargetPath, placement: Placement
                   InstallStep("health", "health", ("start",), "Validate owned health and required nodes")))
     return InstallPlan("astrid.engine-plan.v1", verified.engine, verified.platform, placement,
                        root, recipes.recipe_digest(verified), verified.models_lock.sha256, tuple(steps),
-                       models_root=models_root)
+                       models_root=models_root, owner=verified.owner)
 
 
 def plan_from_receipt(recipe: EngineRecipe, receipt: InstallReceipt, *, root: TargetPath,
@@ -326,7 +336,7 @@ class _Runner:
         _deadline(deadline)
         if not isinstance(plan, InstallPlan):
             raise RecipeValidationError("install_engine requires an InstallPlan")
-        self.recipe = recipes.load_recipe(plan.engine, plan.platform)
+        self.recipe = recipes.load_recipe(_qualified(plan.owner, plan.engine), plan.platform)
         expected = plan_install(self.recipe, root=plan.root, placement=plan.placement,
                                 models_root=plan.models_root)
         if plan != expected:
@@ -454,13 +464,21 @@ class _Runner:
                                 step_id="sanity")
 
     def payload(self, **extra):
-        return {"schema": _HELPER_SCHEMA, "engine": self.plan.engine, "platform": self.plan.platform,
-                "root": self.plan.root, "recipe_sha256": self.plan.recipe_sha256,
+        """The shared runner/target/service identity: the bare `plan.engine` every
+        consumer resolves, and the exact recipe identity. The declared owner is not
+        part of it, because the service identity is keyed on the bare name."""
+        return {"schema": _HELPER_SCHEMA, "engine": self.plan.engine,
+                "platform": self.plan.platform, "root": self.plan.root,
+                "recipe_sha256": self.plan.recipe_sha256,
                 "helper_sha256": self.helper_sha256, **extra}
 
     def helper(self, operation, **extra):
+        # The declared owner travels with the helper request, so the target helper
+        # re-selects exactly this contribution instead of re-discovering the engine
+        # by bare stem.
+        request = {**self.payload(**extra), "owner": self.plan.owner}
         result = self.run(("python3", "-I", "-m", "astrid.core.generation.engine_runner_target",
-                           operation, _json(self.payload(**extra))))
+                           operation, _json(request)))
         value = self.response(result, _HELPER_SCHEMA, operation)
         if "error_code" in value:
             if set(value) != {"error_code", "reason"} or engine_reason(value["reason"]) is None:

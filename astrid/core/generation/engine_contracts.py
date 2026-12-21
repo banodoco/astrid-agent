@@ -673,6 +673,10 @@ class EngineRecipe:
     start: StartSpec
     health: HealthSpec
     source_patches: tuple[SourcePatch, ...] = ()
+    # The pack that declares this contribution. Carried so a consumer re-resolves
+    # the same qualified selection instead of re-discovering by bare stem. It is
+    # identity, not recipe content, so it never enters the serialized recipe.
+    owner: str = ""
 
 
 @dataclass(frozen=True)
@@ -680,6 +684,7 @@ class RecipeIndexEntry:
     engine: EngineId
     platform: PlatformKey
     recipe: DataRef
+    owner: str = ""
 
 
 @dataclass(frozen=True)
@@ -803,6 +808,7 @@ class InstallPlan:
     steps: tuple[InstallStep, ...]
     # Where the engine's model files live; None means <root>/models (the default install).
     models_root: TargetPath | None = None
+    owner: str = ""
 
 
 @dataclass(frozen=True)

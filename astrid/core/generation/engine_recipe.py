@@ -269,7 +269,7 @@ def _placeholder_check(values: list[str], where: str) -> None:
 
 
 def _load_recipe(ref: DataRef, index_engine: str, index_platform: str, *,
-                 allowed: _Admission | None = None) -> EngineRecipe:
+                 allowed: _Admission | None = None, owner: str = "") -> EngineRecipe:
     _, payload = _read_ref(ref, allowed=allowed)
     try:
         raw = json.loads(payload)
@@ -399,7 +399,7 @@ def _load_recipe(ref: DataRef, index_engine: str, index_platform: str, *,
             timeout <= 0 or interval <= 0 or interval > timeout):
         raise RecipeValidationError("health timeouts must be positive and poll interval cannot exceed timeout")
     health = HealthSpec(health_raw["path"], health_raw["object_info_path"], nodes, float(timeout), float(interval))
-    return EngineRecipe(top["schema"], engine, platform, pins_ref, tuple(sources), tuple(environments), primary, models_ref, StartSpec(argv, cwd, MappingProxyType(dict(start_env)), "127.0.0.1", port), health, tuple(patches))
+    return EngineRecipe(top["schema"], engine, platform, pins_ref, tuple(sources), tuple(environments), primary, models_ref, StartSpec(argv, cwd, MappingProxyType(dict(start_env)), "127.0.0.1", port), health, tuple(patches), owner=owner)
 
 
 def declaration_paths() -> list[str]:
@@ -505,7 +505,7 @@ def _load_index(*, allowed: _Admission | None = None) -> RecipeIndex:
     for item in rows:
         ref = _resolve_ref(item["recipe"], "index.recipe")
         _check_ref_selection(ref, allowed)
-        entries.append(RecipeIndexEntry(item["engine"], item["platform"], ref))
+        entries.append(RecipeIndexEntry(item["engine"], item["platform"], ref, item["owner"]))
     return RecipeIndex("astrid.engine-index.v1", tuple(entries))
 
 
@@ -538,7 +538,7 @@ def load_recipe(engine: str, platform: str, *, registry: BundledCatalog | None =
     if platform not in _PLATFORMS or not any(item["platform"] == platform for item in matches):
         raise UnsupportedPlatform('engine does not support the requested platform')
     entry = next(item for item in matches if item["platform"] == platform)
-    return _load_recipe(_resolve_ref(entry["recipe"], "index.recipe"), entry["engine"], platform, allowed=allowed)
+    return _load_recipe(_resolve_ref(entry["recipe"], "index.recipe"), entry["engine"], platform, allowed=allowed, owner=entry["owner"])
 
 
 def _load_model_lock_ref(ref: DataRef, *, allowed: _Admission | None = None) -> ModelLock:
@@ -608,9 +608,16 @@ def engine_source_revision(engine: str, platform: str, source: str, *, registry:
     raise RecipeValidationError(f"{engine} has no pinned source named {source}", reason='engine has no pinned source with the requested name')
 
 
+_IDENTITY_FIELDS = frozenset({"owner"})
+
+
 def _plain(value: Any) -> Any:
+    """Canonical JSON form. Identity a dataclass carries but the packaged document
+    never contains (the declaring owner) is omitted, so a recipe's canonical digest
+    stays exactly the digest of its on-disk bytes."""
     if is_dataclass(value):
-        return {field.name: _plain(getattr(value, field.name)) for field in fields(value)}
+        return {field.name: _plain(getattr(value, field.name)) for field in fields(value)
+                if field.name not in _IDENTITY_FIELDS}
     if isinstance(value, Mapping):
         return {key: _plain(value[key]) for key in sorted(value)}
     if isinstance(value, (tuple, list)):

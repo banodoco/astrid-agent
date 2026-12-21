@@ -1894,7 +1894,7 @@ def test_named_environments_have_distinct_lock_paths_and_complete_dependencies(s
     extra = replace(primary, name="second", relative_path="runtime/second-venv", node_lock=None)
     recipe = replace(context.recipe, environments=(primary, extra))
     original_load = recipes.load_recipe
-    monkeypatch.setattr(recipes, "load_recipe", lambda engine, platform: recipe if engine == recipe.engine else original_load(engine, platform))
+    monkeypatch.setattr(recipes, "load_recipe", lambda engine, platform: recipe if engine in (recipe.engine, f"{recipe.owner}.{recipe.engine}") else original_load(engine, platform))
     context.recipe = recipe
     plan = runner.plan_install(recipe, root=ROOT, placement="local")
     receipt = runner.install_engine(plan, context=context, adapter=adapter, deadline=deadline)
@@ -2529,7 +2529,7 @@ def test_plan_from_receipt_rejects_locator_mismatches(setup):
 def test_install_plan_bound_fields_are_recorded_or_recipe_derived():
     # Add every newly bound InstallPlan field to exactly one category here.
     recorded = {"root", "placement", "models_root"}
-    recipe_derived = {"schema", "engine", "platform", "recipe_sha256", "models_lock_sha256", "steps"}
+    recipe_derived = {"schema", "engine", "platform", "recipe_sha256", "models_lock_sha256", "steps", "owner"}
     assert {field.name for field in fields(runner.InstallPlan)} == recorded | recipe_derived
 
 
@@ -2587,3 +2587,18 @@ def test_object_info_digest_is_the_node_schema_not_the_listed_choices():
     assert installed["UNETLoader"]["input"]["required"]["unet_name"][0] == ["a.safetensors"]  # never altered in place
     assert _object_info_sha256(installed) != _object_info_sha256(schema(["a.safetensors"], ["euler"], extra_node=True))
     assert _object_info_sha256(installed) != _object_info_sha256(schema(["a.safetensors"], ["euler"], sampler_type="STRING"))
+
+
+def test_plan_install_re_resolves_the_carried_owner_not_a_bare_stem():
+    """Plan 12 W1 (a): an install plan is re-derived from the selection's declared owner.
+
+    The recipe keeps its bare name, but the plan carries the declaring pack, so the
+    verified recipe is re-selected by ``<owner>.<engine>``. A carried owner that no
+    longer declares the engine is refused rather than silently re-resolved by stem.
+    """
+    recipe = recipes.load_recipe("comfyui", PLATFORM)
+    assert recipe.owner
+    plan = runner.plan_install(recipe, root=ROOT, placement="local")
+    assert (plan.owner, plan.engine) == (recipe.owner, "comfyui")
+    with pytest.raises((IntegrityError, recipes.UnknownEngine)):
+        runner.plan_install(replace(recipe, owner="not-a-pack"), root=ROOT, placement="local")

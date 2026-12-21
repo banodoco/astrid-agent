@@ -452,6 +452,29 @@ def test_an_admitted_contribution_is_selected_over_a_same_named_bundled_decoy(mo
     assert recipes.load_recipe("wan2gp", WAN2GP).health.timeout_seconds == 7
 
 
+def test_a_selected_recipe_carries_its_declaring_owner_as_identity_not_content(monkeypatch, tmp_path):
+    """Plan 12 W1 (a): the declaring owner travels with the selection.
+
+    The recipe keeps its bare ``engine`` name, and the index entry names the pack that
+    declares it, so a consumer re-resolves the exact contribution rather than
+    re-discovering the engine by bare stem. The owner is identity, never recipe
+    content: it does not move the canonical digest.
+    """
+    bundled = _wan2gp_workspace(tmp_path / "bundled")
+    installed = tmp_path / "installed"
+    shutil.copytree(bundled / "packs/wan2gp", installed / "wan2gp")
+    monkeypatch.setattr(recipes, "_ROOT", bundled)
+    admitted = _catalog(installed, "wan2gp")
+    recipe = recipes.load_recipe("wan2gp", WAN2GP, registry=admitted)
+    assert (recipe.owner, recipe.engine) == ("wan2gp", "wan2gp")
+    entry = next(e for e in recipes.load_recipe_index(registry=admitted).entries
+                 if (e.engine, e.platform) == (recipe.engine, recipe.platform))
+    assert entry.owner == "wan2gp"
+    # Identity is outside the serialized recipe, so a different owner is the same digest.
+    assert (recipes.serialize_recipe(recipe)
+            == recipes.serialize_recipe(replace(recipe, owner="another-pack")))
+
+
 def test_an_admitted_contribution_never_falls_back_to_a_same_named_bundled_file(monkeypatch, tmp_path):
     bundled = _wan2gp_workspace(tmp_path / "bundled")
     installed = tmp_path / "installed"
