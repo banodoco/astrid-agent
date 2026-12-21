@@ -401,6 +401,22 @@ def _generation_controls(*, engine, consent):
     return {name: value for name, value in
             (('engine', engine), ('consent', tuple(consent)))
             if value is not None and value != ()}
+def _refuse_unbindable_engine(engine, *, site):
+    """Refuse an engine override a ComfyUI-only path cannot bind (Plan 12 E1).
+
+    ``launch``, ``describe`` and a workflow with no explicit target address the
+    local or RunPod ComfyUI owner directly, so an admitted engine other than
+    ``comfyui`` must fail here, before any work, rather than be silently dropped
+    and run on ComfyUI. ``engine`` is already canonical and admitted by
+    ``_generation_controls``.
+    """
+    if engine is None:
+        return
+    from astrid.core.generation.targets import canonical_engine
+    selected = canonical_engine(engine)
+    if selected != 'comfyui':
+        raise GenerationInputError(
+            f"{site} implements only 'comfyui'; the {selected!r} engine cannot be bound here")
 
 
 def _runpod_preferences(client):
@@ -1615,6 +1631,7 @@ class GenerationFacade:
         from astrid.core.generation.target_launch import launch_target
 
         _generation_controls(engine=engine, consent=consent)
+        _refuse_unbindable_engine(engine, site='launch')
         from astrid.core.generation.placement import is_runpod_placement
         if is_runpod_placement(placement):
             raise GenerationInputError('launch requires a selected local human ComfyUI')
@@ -1767,6 +1784,7 @@ class GenerationFacade:
         from astrid.core.generation.entries import describe_entry, describe_workflow
         if placement is not None:
             _generation_controls(engine=engine, consent=())
+            _refuse_unbindable_engine(engine, site='a RunPod target describe')
             from astrid.core.generation import placement as placements
             resolved = placements.validate_placement(placements.resolve_placement(
                 placements.request_from_selector(placement), client=client))
@@ -1992,6 +2010,7 @@ class GenerationFacade:
                     timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
                     check_binaries=check_binaries, python_exec=python_exec,
                     verbose=verbose, argv=argv, **controls)
+        _refuse_unbindable_engine(engine, site='a workflow with no explicit target')
         if inputs is not None:
             raise GenerationInputError('workflow inputs require an explicit target')
         if placement_policy is not None:
