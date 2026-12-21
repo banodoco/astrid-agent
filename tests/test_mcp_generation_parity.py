@@ -554,7 +554,7 @@ def test_engine_install_success_and_coded_error_envelopes(monkeypatch):
     class Recipe(dict):
         models_lock = None
 
-    monkeypatch.setattr(engine_cli, "load_recipe", lambda engine, platform: Recipe(id=engine, platform=platform))
+    monkeypatch.setattr(engine_cli, "load_recipe", lambda engine, platform, **kwargs: Recipe(id=engine, platform=platform))
     monkeypatch.setattr(engine_cli, "_root", lambda args: "/fake/engine")
     monkeypatch.setattr(engine_cli, "plan_install", lambda recipe, root, placement, models_root=None: Plan(
         root=root, platform=recipe["platform"], placement=placement, engine=recipe["id"]))
