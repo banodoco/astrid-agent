@@ -354,9 +354,10 @@ def test_canonical_basis_uses_whole_partial_canvas_and_rational_rate(source_quer
 
 # D5: test_persistent_renderer_forwards_final_props_callback is retired as redundant (Plan 91 AG-P1).
 # It drove `_PersistentRemotionRenderer`, which no product code constructs. The shipped provider path
-# forwards `on_scene_props` and `theme_path` to `capture_remotion_frames`; that is asserted by
-# test_final_props_must_match_the_same_frozen_source_before_query and
-# test_canonical_basis_uses_whole_partial_canvas_and_rational_rate.
+# forwards `on_scene_props` and `theme_path` to `capture_remotion_frames`; that is asserted green by
+# test_final_props_must_match_the_same_frozen_source_before_query (all four `changed` params) and
+# test_canonical_basis_uses_whole_partial_canvas_and_rational_rate[transport] ([native] runs only in
+# the hosted venue, where Remotion is provisioned).
 
 
 def test_candidate_retains_real_compiled_candidate_and_uncertified_base_hint(source_query, tmp_path, monkeypatch):

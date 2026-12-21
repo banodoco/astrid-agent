@@ -976,7 +976,9 @@ def test_active_claim_handle_refuses_before_any_provider_boundary(
 # D5: test_wait_forever_is_explicit_and_storage_help_names_override is retired (Plan 91 AG-P1).
 # `--wait-forever` and the `--storage-name` help text left `_parser()` before the Release 17 promote
 # (4b85af529); an unbounded wait is `--max-wait-seconds 0`, and the removed flag is refused by
-# test_unbounded_wait_requires_explicit_flag.
+# test_unbounded_wait_requires_explicit_flag[arguments2] (green). The sibling nodes
+# [arguments0]/[arguments1] are red on the Phase 0 ceiling (ci:C66, AG-C142) and are not part of
+# this retirement.
 
 
 @pytest.mark.parametrize('transport,phase', [
