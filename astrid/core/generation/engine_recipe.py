@@ -39,7 +39,7 @@ from .engine_contracts import (
 )
 
 if TYPE_CHECKING:
-    from astrid.core.pack.canonical import BundledCatalog, ResourceHandle
+    from astrid.core.pack.canonical import BundledCatalog
 
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -53,6 +53,10 @@ _OWNER = re.compile(r"^[a-z][a-z0-9_]*$")
 _QUALIFIED_ENGINE = re.compile(r"^([a-z][a-z0-9_]*)\.([a-z][a-z0-9-]*)$")
 _PACKS_REF = re.compile(r"^packs/([a-z][a-z0-9_]*)/.+$")
 _PLACEHOLDERS = {"install_root", "python", "comfy_root", "models_root", "host", "port"}
+
+
+def valid_engine_id(engine: object) -> bool:
+    return isinstance(engine, str) and bool(_ENGINE.fullmatch(engine) or _QUALIFIED_ENGINE.fullmatch(engine))
 
 
 def _object(value: Any, required: set[str], optional: set[str] | None = None, where: str = "object") -> dict[str, Any]:
@@ -120,7 +124,34 @@ class _Admission:
     """One admitted snapshot: each admitted owner's tree and its declared resource handles."""
 
     owners: Mapping[str, Path]
-    handles: Mapping[str, ResourceHandle]
+    manifests: Mapping[str, str]
+    handles: Mapping[str, str]
+
+    def verify(self) -> None:
+        for owner, root in self.owners.items():
+            _owner_bytes(root / "pack.yaml", self.manifests[owner], root, f"packs/{owner}/pack.yaml")
+
+    def transport(self) -> dict:
+        # The declaration hash pins the recipe graph transitively. Do not send
+        # an entire pack's unrelated resources in a bounded helper command.
+        return {"roots": {owner: str(root) for owner, root in self.owners.items()},
+                "manifests": dict(self.manifests),
+                "declarations": {key: digest for key, digest in self.handles.items()
+                                 if f"/{_ENGINE_POINT}/" in key and key.endswith(".yaml")}}
+
+
+def _target_admission(raw: Any) -> _Admission:
+    obj = _object(raw, {"roots", "manifests", "declarations"}, where="admission")
+    roots, manifests, declarations = obj["roots"], obj["manifests"], obj["declarations"]
+    if (not all(isinstance(item, dict) for item in (roots, manifests, declarations))
+            or not roots or roots.keys() != manifests.keys()
+            or any(not _OWNER.fullmatch(owner) or not isinstance(path, str) or not Path(path).is_absolute()
+                   for owner, path in roots.items())
+            or any(not isinstance(digest, str) or not _DIGEST.fullmatch(digest)
+                   for digest in (*manifests.values(), *declarations.values()))):
+        raise RecipeValidationError("invalid engine helper request")
+    return _Admission(MappingProxyType({owner: Path(path) for owner, path in roots.items()}),
+                      MappingProxyType(manifests), MappingProxyType(declarations))
 
 
 def _packs_owner(path: str) -> str | None:
@@ -136,7 +167,7 @@ def _check_ref_selection(ref: DataRef, allowed: _Admission | None) -> None:
     if owner is None or owner not in allowed.owners:
         raise RecipeValidationError(f"resource is not declared by the selected pack catalog: {ref.path}", reason='resource is not declared by the selected pack catalog')
     handle = allowed.handles.get(ref.path)
-    if handle is not None and ref.sha256 != handle.sha256:
+    if handle is not None and ref.sha256 != handle:
         raise IntegrityError(f"selected pack resource digest differs from declaration: {ref.path}", reason='selected pack resource digest differs from declaration')
 
 
@@ -203,20 +234,22 @@ def _selected_resources(registry: BundledCatalog | None) -> _Admission | None:
     if registry is None:
         return None
     owners: dict[str, Path] = {}
-    handles: dict[str, ResourceHandle] = {}
+    manifests: dict[str, str] = {}
+    handles: dict[str, str] = {}
     for entry in registry.ordered_entries:
         root = Path(entry.root)
         owners[entry.id] = root
-        where = f"packs/{entry.id}/{entry.manifest.path}"
-        _owner_bytes(entry.manifest.resolved, entry.manifest.sha256, root, where)
+        manifests[entry.id] = entry.manifest.sha256
         for handle in entry.resources:
             if not handle.resolved.is_relative_to(root):
                 raise UnsafePathError(f"selected resource escapes its owner: {handle.path}", reason='selected resource escapes its owner')
             key = f"packs/{entry.id}/{handle.path}"
-            if key in handles and handles[key].sha256 != handle.sha256:
+            if key in handles and handles[key] != handle.sha256:
                 raise IntegrityError(f"conflicting selected resource digests: {key}", reason='conflicting selected resource digests')
-            handles[key] = handle
-    return _Admission(MappingProxyType(owners), MappingProxyType(handles))
+            handles[key] = handle.sha256
+    admission = _Admission(MappingProxyType(owners), MappingProxyType(manifests), MappingProxyType(handles))
+    admission.verify()
+    return admission
 
 
 def _load_pins(ref: DataRef, *, allowed: _Admission | None = None,
@@ -401,7 +434,8 @@ def _load_recipe(ref: DataRef, index_engine: str, index_platform: str, *,
     health = HealthSpec(health_raw["path"], health_raw["object_info_path"], nodes, float(timeout), float(interval))
     recipe = EngineRecipe(top["schema"], engine, platform, pins_ref, tuple(sources), tuple(environments),
                           primary, models_ref, StartSpec(argv, cwd, MappingProxyType(dict(start_env)),
-                                                        "127.0.0.1", port), health, tuple(patches), owner=owner)
+                                                        "127.0.0.1", port), health, tuple(patches), owner=owner,
+                          admission=allowed)
     return recipe, pin_refs
 
 
@@ -463,7 +497,7 @@ def _declared_rows(allowed: _Admission | None = None) -> list[dict[str, Any]]:
             handle = allowed.handles.get(key)
             if handle is None:
                 raise RecipeValidationError(f"engine declaration is not declared by the selected pack catalog: {key}", reason='resource is not declared by the selected pack catalog')
-            payload = _owner_bytes(manifest, handle.sha256, allowed.owners[owner], key)[1]
+            payload = _owner_bytes(manifest, handle, allowed.owners[owner], key)[1]
             text = payload.decode("utf-8")
         declaration_sha256 = hashlib.sha256(payload).hexdigest()
         for row in parse_recipe_declarations(text, manifest.name):
@@ -533,9 +567,16 @@ def load_recipe(engine: str, platform: str, *, registry: BundledCatalog | None =
     return _select_recipe(engine, platform, _selected_resources(registry))[0]
 
 
+def _reload(engine: str, platform: str, admission: _Admission | None) -> EngineRecipe:
+    if admission is None:
+        return load_recipe(engine, platform)
+    admission.verify()
+    return _select_recipe(engine, platform, admission)[0]
+
+
 def _select_recipe(engine: str, platform: str, allowed: _Admission | None
                    ) -> tuple[EngineRecipe, dict[str, Any], tuple[DataRef, ...]]:
-    if not isinstance(engine, str) or not (_ENGINE.fullmatch(engine) or _QUALIFIED_ENGINE.fullmatch(engine)):
+    if not valid_engine_id(engine):
         raise UnknownEngine('engine id has invalid syntax')
     matches = _rows_for(engine, _index_rows(allowed=allowed))
     if not matches:
@@ -655,7 +696,7 @@ def engine_source_revision(engine: str, platform: str, source: str, *, registry:
     raise RecipeValidationError(f"{engine} has no pinned source named {source}", reason='engine has no pinned source with the requested name')
 
 
-_IDENTITY_FIELDS = frozenset({"owner"})
+_IDENTITY_FIELDS = frozenset({"owner", "admission"})
 
 
 def _plain(value: Any) -> Any:

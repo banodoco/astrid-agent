@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import posixpath
 import random
-from dataclasses import dataclass
-from typing import Any, Callable, ClassVar, ContextManager, Literal, Mapping, Protocol, TypeAlias
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, ContextManager, Literal, Mapping, Protocol, TypeAlias
+
+if TYPE_CHECKING:
+    from .engine_recipe import _Admission
 
 MANAGED_ENGINE_PREPARATION_ENV = "ASTRID_MANAGED_ENGINE_PREPARATION_JSON"
 
@@ -677,6 +680,7 @@ class EngineRecipe:
     # the same qualified selection instead of re-discovering by bare stem. It is
     # identity, not recipe content, so it never enters the serialized recipe.
     owner: str = ""
+    admission: _Admission | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -809,6 +813,13 @@ class InstallPlan:
     # Where the engine's model files live; None means <root>/models (the default install).
     models_root: TargetPath | None = None
     owner: str = ""
+
+
+@dataclass(frozen=True)
+class AdmittedInstallPlan(InstallPlan):
+    """Process-local provenance, not a field of the persisted install contract."""
+
+    admission: _Admission = field(kw_only=True, repr=False)
 
 
 @dataclass(frozen=True)

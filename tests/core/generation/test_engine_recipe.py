@@ -610,3 +610,53 @@ def test_read_ref_verifies_digest_and_refuses_links_and_escapes(monkeypatch, tmp
     with pytest.raises(UnsafePathError, match="packaged data path escapes Astrid: packs/o/r.json"):
         recipes._read_ref(ref)
 
+
+def test_admitted_qualified_selection_survives_planning_helper_and_service(tmp_path):
+    import socket
+    import time
+    from astrid.core.generation import engine_runner as runner
+    from astrid.core.generation.engine_execution import create_local_backend
+
+    packs = tmp_path / "installed"
+    for owner in ("vibecomfy", "runpod"):
+        shutil.copytree(recipes._ROOT / "packs" / owner, packs / owner)
+    declaration = packs / "vibecomfy/extensions/generation.engine/comfyui.yaml"
+    path = packs / "runpod/recipe.linux-cu130.json"
+    original = _sha(path.read_bytes())
+    data = json.loads(path.read_bytes())
+    data["health"]["timeout_seconds"] = 99
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        data["start"]["port"] = sock.getsockname()[1]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    declaration.write_text(declaration.read_text().replace(original, _sha(path.read_bytes())))
+    twin = packs / "twin"
+    shutil.copytree(declaration.parent, twin / "extensions/generation.engine")
+    (twin / "pack.yaml").write_text("id: twin\n")
+    catalog = _catalog(packs, "vibecomfy", "runpod", "twin")
+    platform, engine = "linux-x86_64-cu130", "vibecomfy.comfyui"
+    with pytest.raises(UnknownEngine, match="more than one contribution"):
+        recipes.load_recipe("comfyui", platform, registry=catalog)
+    recipe, _ = recipes.load_recipe_selection(engine, platform, registry=catalog)
+    root = tmp_path / "engine"
+    root.mkdir()
+    plan = runner.plan_install(recipe, root=str(root), placement="local")
+    assert plan.recipe_sha256 == recipes.recipe_digest(recipe)
+    manifest = runner.helper_manifest(recipe)
+    assert manifest["packs/runpod/recipe.linux-cu130.json"] == _sha(path.read_bytes())
+    assert "packs/twin/extensions/generation.engine/comfyui.yaml" not in manifest
+    deadline = time.monotonic() + 30
+    context, adapter = create_local_backend(engine=engine, platform=platform, root=str(root),
+                                            placement="local", deadline=deadline, registry=catalog)
+    run = runner._Runner(plan, context, adapter, deadline)
+    assert run.recipe.health.timeout_seconds == 99
+    try:
+        assert run.helper("identity") == {"helper_sha256": runner._sha(manifest)}
+        assert run.service("probe", launch=run.launch_spec())["state"] == "absent"
+        (packs / "runpod/pack.yaml").write_text("id: changed\n")
+        with pytest.raises(IntegrityError, match="packaged data digest mismatch"):
+            runner.plan_install(recipe, root=str(root), placement="local")
+        with pytest.raises(IntegrityError):
+            run.helper("identity")
+    finally:
+        context.service_client.stop_owned(deadline=time.monotonic() + 10)

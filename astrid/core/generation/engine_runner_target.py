@@ -360,12 +360,13 @@ def dispatch(operation, payload):
     # `owner` is optional: when the runner supplies the declaring pack, the helper
     # re-selects exactly that contribution rather than re-discovering the engine by
     # bare stem; a request without it resolves the bare name exactly as before.
-    if (not isinstance(payload, dict) or not keys <= set(payload) <= keys | {"owner"}
+    if (not isinstance(payload, dict) or not keys <= set(payload) <= keys | {"owner", "admission"}
             or payload["schema"] != _HELPER_SCHEMA):
         raise RecipeValidationError("invalid engine helper request")
     owner = payload.get("owner", "")
-    recipe = recipes.load_recipe(f"{owner}.{payload['engine']}" if owner else payload["engine"],
-                                 payload["platform"])
+    admission = recipes._target_admission(payload["admission"]) if "admission" in payload else None
+    recipe = recipes._reload(f"{owner}.{payload['engine']}" if owner else payload["engine"],
+                             payload["platform"], admission)
     windows_whisper_operations = {
         "lock-inputs", "commit-lock", "install-locks", "stage-whisper-artifacts"
     }
@@ -416,7 +417,8 @@ def dispatch(operation, payload):
                         continue
                     if operation == "verify-source-patches" or current != patch.sha256_before:
                         raise IntegrityError(f"source patch digest mismatch: {source.name} {patch.path}", reason='source patch digest mismatch')
-                    _, replacement = recipes._read_ref(recipes.DataRef(patch.replacement, patch.sha256_after))
+                    _, replacement = recipes._read_ref(recipes.DataRef(patch.replacement, patch.sha256_after),
+                                                       allowed=admission)
                     _atomic(path, replacement)
                     if _hash(path) != patch.sha256_after:
                         raise IntegrityError(f"source patch digest mismatch: {source.name} {patch.path}", reason='source patch digest mismatch')
@@ -441,7 +443,7 @@ def dispatch(operation, payload):
         models_dir = _safe(root, comfy.relative_path, "models")
         base = Path(_models_base(root, payload["models_root"]))
         folders = sorted({model.destination.split("/", 1)[0]
-                          for model in recipes.load_model_lock(recipe.models_lock).models})
+                          for model in recipes._load_model_lock_ref(recipe.models_lock, allowed=admission).models})
         removed = []
         for name in folders:
             link = models_dir / name
@@ -497,7 +499,7 @@ def dispatch(operation, payload):
                         "facts": {"lock_exists": True}}
             req = environment.requirements
             if req.mode == "packaged":
-                _, data = recipes._read_ref(req.packaged_lock)
+                _, data = recipes._read_ref(req.packaged_lock, allowed=admission)
                 _atomic(_safe(root, str(directory.relative_to(root)), "requirements.lock.tmp"), data)
             else:
                 lines = list(req.constraints)

@@ -63,15 +63,15 @@ def _default_backend(*, engine, platform, placement, root, deadline):
                                 root=root, deadline=deadline)
 
 
-def _root(args):
+def _root(args, engine):
     if args.root is not None:
         return args.root
     if args.platform.startswith('windows-'):
         raise RecipeValidationError('A target-native --root is required for Windows')
     if args.placement == 'runpod':
-        return '/root/astrid/engines/' + args.engine
+        return '/root/astrid/engines/' + engine
     from .generation.engine_local_endpoint import default_engine_root
-    return default_engine_root(args.engine)
+    return default_engine_root(engine)
 
 
 class CustodyNotOwnerOnly(UnsafePathError):
@@ -95,7 +95,7 @@ def _custody_preflight(root):
 def _plain(value):
     if is_dataclass(value):
         return {field.name: _plain(getattr(value, field.name)) for field in fields(value)
-                if field.name != 'managed_offer_sha256' or getattr(value, field.name) is not None}
+                if field.name != 'admission' and (field.name != 'managed_offer_sha256' or getattr(value, field.name) is not None)}
     if isinstance(value, Mapping):
         return {key: _plain(item) for key, item in value.items()}
     if isinstance(value, (tuple, list)):
@@ -341,7 +341,7 @@ def main(argv=None, *, backend_factory=None):
                 raise RecipeValidationError('engine selection differs from preview')
         else:
             recipe = load_recipe(args.engine, args.platform)
-        plan = plan_install(recipe, root=_root(args), placement=args.placement,
+        plan = plan_install(recipe, root=_root(args, recipe.engine), placement=args.placement,
                             models_root=getattr(args, 'models_root', None))
         if args.command == 'install':
             # Plan 32 T5h: an install is model-free, so no model bytes are required. Sources and
@@ -373,7 +373,7 @@ def main(argv=None, *, backend_factory=None):
                         and offer.get('completed_offer_sha256') == args.apply):
                     print(json.dumps({'status': 'already_installed', 'location': plan.root,
                                       'basis': 'install_receipt', 'live_verified': False,
-                                      'next_argv': ['astrid', 'engines', 'status', plan.engine,
+                                      'next_argv': ['astrid', 'engines', 'status', args.engine,
                                                     '--platform', plan.platform, '--placement', 'local',
                                                     '--root', plan.root]}, sort_keys=True))
                     return 0
@@ -407,7 +407,7 @@ def main(argv=None, *, backend_factory=None):
             if args.placement == 'local' and args.root is not None and result.status == 'installed':
                 # Run-path resolution (action run, the pack host) finds this install without an env var.
                 from .generation.engine_local_endpoint import record_engine_root
-                record_engine_root(args.engine, plan.root)
+                record_engine_root(plan.engine, plan.root)
         else:
             result = engine_status(args.engine, platform=args.platform, placement=args.placement,
                                    root=plan.root, context=context, deadline=deadline)

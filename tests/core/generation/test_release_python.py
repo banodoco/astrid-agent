@@ -25,11 +25,12 @@ import pytest
 from astrid.core.generation import _engine_python_bootstrap as shared
 from astrid.core.generation import engine_release as release
 from astrid.core.generation.engine_platforms import platform_adapter
-from astrid.core.generation.engine_recipe import load_recipe
+from astrid.core.generation.engine_recipe import load_recipe, pin_set_refs
 
 REPO = Path(__file__).resolve().parents[3]
 GENERATION = REPO / 'astrid/core/generation'
 RECIPE = REPO / 'astrid/packs/runpod/recipe.linux-cu130.json'
+PACKS = REPO / 'astrid/packs'
 KEY = 'linux-x86_64-cu130'
 CURRENT = os.path.realpath(sys.executable)
 CURRENT_VERSION = list(sys.version_info[:3])
@@ -90,11 +91,49 @@ def _recipe_bytes(python_version=None, uv_version=None):
     return text.encode()
 
 
+def _comfyui_resources():
+    """Retained bytes of every resource the real ``comfyui`` declaration pins.
+
+    The declaration is ``site/astrid/packs/vibecomfy/extensions/generation.engine/comfyui.yaml``;
+    the handoff selection hash binds the recipe, its transitive pins, the models
+    and packaged locks, the source-patch replacements and every participating
+    pack manifest. Read from the bundled pack so the digest is the real one.
+    """
+    recipe = load_recipe('comfyui', KEY)
+    paths = ['packs/vibecomfy/pack.yaml', 'packs/runpod/pack.yaml', recipe.pins.path, recipe.models_lock.path,
+             *(ref.path for ref in pin_set_refs(recipe.pins)),
+             *(env.requirements.packaged_lock.path for env in recipe.environments
+               if env.requirements.packaged_lock is not None),
+             *(patch.replacement for patch in recipe.source_patches)]
+    return {f'site/astrid/{path}': (REPO / 'astrid' / path).read_bytes() for path in dict.fromkeys(paths)}
+
+
 def make_release(work, *, python, recipe=None, complete=True, index_sha=None):
-    """Synthetic bootstrap-process fixture archive; see module docstring."""
+    """Synthetic bootstrap-process fixture archive; see module docstring.
+
+    Declares BOTH bundled engines on ``KEY``: the real ``comfyui`` contribution
+    (its recipe plus every resource it transitively pins, so the handoff
+    selection digest is the real one) and a lean ``wan2gp`` Linux row, since the
+    bundled Wan2GP pack ships only a Windows row.
+    """
     recipe = _recipe_bytes() if recipe is None else recipe
     declaration = (f"recipes:\n  - platform: {KEY}\n    path: packs/runpod/recipe.linux-cu130.json\n"
                    f"    sha256: \"{index_sha or hashlib.sha256(recipe).hexdigest()}\"\n")
+    wan_pins = release.canonical({'schema': 'astrid.engine-pins.v1', 'sources': {}})
+    wan_models = release.canonical({'schema': 'astrid.models-lock.v1', 'models': []})
+    wan_recipe = release.canonical({
+        'schema': 'astrid.engine-recipe.v1', 'engine': 'wan2gp', 'platform': KEY,
+        'pins': {'path': 'packs/wan2gp/pins.json', 'sha256': hashlib.sha256(wan_pins).hexdigest()},
+        'environments': [{'name': 'wan2gp', 'relative_path': 'runtime/venv',
+                          'python_version': '.'.join(map(str, python['version'])), 'uv_version': '0.11.32',
+                          'requirements': {'mode': 'resolve-once', 'packaged_lock': None, 'input_paths': [],
+                                           'constraints': [], 'exclude_newer': None}}],
+        'primary_environment': 'wan2gp',
+        'models_lock': {'path': 'packs/wan2gp/models.lock.json',
+                        'sha256': hashlib.sha256(wan_models).hexdigest()},
+    })
+    wan_declaration = (f"recipes:\n  - platform: {KEY}\n    path: packs/wan2gp/recipe.linux-cu130.json\n"
+                       f"    sha256: \"{hashlib.sha256(wan_recipe).hexdigest()}\"\n")
     data = {
         'run.py': (GENERATION / '_engine_release_entry.py').read_bytes(),
         'site/astrid/core/generation/engine_release.py': (GENERATION / 'engine_release.py').read_bytes(),
@@ -105,6 +144,12 @@ def make_release(work, *, python, recipe=None, complete=True, index_sha=None):
         'site/astrid/console.py': CONSOLE,
         'site/astrid/packs/runpod/recipe.linux-cu130.json': recipe,
         'site/astrid/packs/vibecomfy/extensions/generation.engine/comfyui.yaml': declaration.encode(),
+        'site/astrid/packs/wan2gp/extensions/generation.engine/wan2gp.yaml': wan_declaration.encode(),
+        'site/astrid/packs/wan2gp/recipe.linux-cu130.json': wan_recipe,
+        'site/astrid/packs/wan2gp/pins.json': wan_pins,
+        'site/astrid/packs/wan2gp/models.lock.json': wan_models,
+        'site/astrid/packs/wan2gp/pack.yaml': (PACKS / 'wan2gp/pack.yaml').read_bytes(),
+        **_comfyui_resources(),
         'site/astrid-0.0.0.dist-info/METADATA': b'Metadata-Version: 2.1\nName: astrid\nVersion: 0.0.0\n',
         'site/astrid-0.0.0.dist-info/entry_points.txt': b'[console_scripts]\nastrid = astrid.console:main\n',
     }
@@ -188,10 +233,12 @@ def tools(tmp_path):
     return Tools(tmp_path)
 
 
-def _loader(python, operation, archive, sha, retain, root, *extra, env, seconds=60):
+def _loader(python, operation, archive, sha, retain, root, *extra, env, engine='comfyui', seconds=60):
+    # ``--engine`` is a required selector for the handoff operations (R227.3);
+    # every call below hands off the one engine this fixture's real recipe declares.
     return subprocess.run([python, '-I', '-S', '-c', LOADER, operation, '--archive', str(archive),
                            '--sha256', sha, '--retain', str(retain), '--root', str(root),
-                           '--seconds', str(seconds), *extra],
+                           '--seconds', str(seconds), '--engine', engine, *extra],
                           env=env, capture_output=True, text=True, timeout=120)
 
 

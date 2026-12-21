@@ -572,6 +572,44 @@ def test_only_successful_explicit_local_installs_change_registration(monkeypatch
     assert rc == 0 and seen[-1] == other and recorded_engine_root(engine) is None
 
 
+def test_qualified_selection_records_the_bare_engine_run_path_resolves(monkeypatch, tmp_path, capsys):
+    """A ``<owner>.<engine>`` selection records the bare engine run-path resolution looks up.
+
+    The declaring owner is selection provenance; the local install and endpoint identity is the
+    bare engine ``InstallPlan.engine`` carries. A record keyed by the dotted name would be
+    invisible to the callers that look the root up by the bare engine, so it collapses to the stem.
+    """
+    from astrid.core.generation.engine_contracts import UnsafePathError
+    from astrid.core.generation.engine_local_endpoint import default_engine_root, record_engine_root
+
+    monkeypatch.delenv('ASTRID_ENGINE_ROOT', raising=False)
+    engines = tmp_path / 'engines'
+    monkeypatch.setattr('astrid.core.generation.engine_local_endpoint._engines_dir', lambda: engines)
+    root = str(tmp_path / 'engine')
+
+    context = _runner_fixture().FakeContext()
+    context.root = root
+    def backend(**kwargs):
+        context.deadline = kwargs['deadline']
+        return context, context.adapter
+    rc, out, err = invoke(['install', 'vibecomfy.comfyui', '--root', root], capsys, backend_factory=backend)
+    assert rc == 0, err
+    assert json.loads(out)['status'] == 'installed'
+    # Run-path resolution and the pack host look the root up by the bare engine.
+    assert recorded_engine_root('comfyui') == root
+    assert recorded_engine_root('vibecomfy.comfyui') == root
+    assert (engines / 'comfyui.root.json').is_file()
+    assert not (engines / 'vibecomfy.comfyui.root.json').exists()
+
+    # Without a record the fallback root is the bare engine directory, never the dotted name.
+    (engines / 'comfyui.root.json').unlink()
+    assert default_engine_root('vibecomfy.comfyui') == str(engines / 'comfyui')
+
+    # A malformed id is still refused, never canonicalised into a record.
+    for malformed in ('a.b.c', '.comfyui', 'comfyui.', 'ComfyUI'):
+        with pytest.raises(UnsafePathError):
+            record_engine_root(malformed, root)
+        assert recorded_engine_root(malformed) is None
 
 
 def test_failed_engine_command_prints_fixed_reason_without_command_output(capsys):

@@ -25,6 +25,7 @@ from typing import Mapping
 from . import engine_recipe as recipes
 from ._engine_python_bootstrap import engine_process_env
 from .engine_contracts import (
+    AdmittedInstallPlan,
     CommandFailed,
     CommandRequest,
     CustodyUnresolved,
@@ -92,7 +93,7 @@ _A2_PATHS = ("core/generation/engine_execution.py", "core/generation/engine_plat
 def _plain(value):
     if is_dataclass(value):
         return {f.name: _plain(getattr(value, f.name)) for f in fields(value)
-                if f.name != 'managed_offer_sha256' or getattr(value, f.name) is not None}
+                if f.name != 'admission' and (f.name != 'managed_offer_sha256' or getattr(value, f.name) is not None)}
     if isinstance(value, Mapping):
         return {k: _plain(v) for k, v in value.items()}
     if isinstance(value, (tuple, list)):
@@ -232,7 +233,7 @@ def plan_install(recipe: EngineRecipe, *, root: TargetPath, placement: Placement
             raise UnsupportedPlacement("unknown engine placement")
         if is_runpod_placement(placement) and not recipe.platform.startswith("linux-"):
             raise UnsupportedPlatform("RunPod requires a Linux target")
-    verified = recipes.load_recipe(_qualified(recipe.owner, recipe.engine), recipe.platform)
+    verified = recipes._reload(_qualified(recipe.owner, recipe.engine), recipe.platform, recipe.admission)
     if recipes.recipe_digest(recipe) != recipes.recipe_digest(verified):
         raise IntegrityError("recipe differs from the verified packaged recipe")
     root = _root(root, verified.platform)
@@ -257,9 +258,12 @@ def plan_install(recipe: EngineRecipe, *, root: TargetPath, placement: Placement
     prerequisites = tuple(s.id for s in steps if s.kind == "environment")
     steps.extend((InstallStep("start", "start", prerequisites, "Start or reuse the owned loopback engine"),
                   InstallStep("health", "health", ("start",), "Validate owned health and required nodes")))
-    return InstallPlan("astrid.engine-plan.v1", verified.engine, verified.platform, placement,
-                       root, recipes.recipe_digest(verified), verified.models_lock.sha256, tuple(steps),
-                       models_root=models_root, owner=verified.owner)
+    args = ("astrid.engine-plan.v1", verified.engine, verified.platform, placement,
+            root, recipes.recipe_digest(verified), verified.models_lock.sha256, tuple(steps),
+            models_root, verified.owner)
+    if verified.admission is not None:
+        return AdmittedInstallPlan(*args, admission=verified.admission)
+    return InstallPlan(*args)
 
 
 def plan_from_receipt(recipe: EngineRecipe, receipt: InstallReceipt, *, root: TargetPath,
@@ -312,17 +316,20 @@ def helper_manifest(recipe: EngineRecipe) -> Mapping[str, str]:
         path = root / relative
         if path.is_file():
             result[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
-    for relative in recipes.declaration_paths():
-        result[relative] = hashlib.sha256((recipes._ROOT / relative).read_bytes()).hexdigest()
-    entry = next(e for e in recipes.load_recipe_index().entries
-                 if (e.engine, e.platform) == (recipe.engine, recipe.platform))
-    refs = [entry.recipe, *recipes.pin_set_refs(recipe.pins), recipe.models_lock]
-    refs += [e.requirements.packaged_lock for e in recipe.environments
-             if e.requirements.packaged_lock is not None]
-    refs += [DataRef(p.replacement, p.sha256_after) for p in recipe.source_patches]
+    admission = recipe.admission
+    if admission is not None:
+        admission.verify()
+        result.update({f"packs/{owner}/pack.yaml": digest for owner, digest in admission.manifests.items()})
+    _, entry, pins = recipes._select_recipe(_qualified(recipe.owner, recipe.engine), recipe.platform, admission)
+    result[f"packs/{entry['owner']}/{recipes._ENGINE_POINT}/{entry['engine']}.yaml"] = entry["declaration_sha256"]
+    result[entry["recipe"]["path"]] = entry["recipe"]["sha256"]
+    result.update({ref.path: ref.sha256 for ref in pins})
+    refs = [recipe.models_lock, *(e.requirements.packaged_lock for e in recipe.environments
+                                 if e.requirements.packaged_lock is not None)]
+    refs.extend(DataRef(p.replacement, p.sha256_after) for p in recipe.source_patches)
     for ref in refs:
-        _, payload = recipes._read_ref(ref)
-        result[ref.path] = hashlib.sha256(payload).hexdigest()
+        recipes._read_ref(ref, allowed=admission)
+        result[ref.path] = ref.sha256
     return dict(sorted(result.items()))
 
 
@@ -336,7 +343,8 @@ class _Runner:
         _deadline(deadline)
         if not isinstance(plan, InstallPlan):
             raise RecipeValidationError("install_engine requires an InstallPlan")
-        self.recipe = recipes.load_recipe(_qualified(plan.owner, plan.engine), plan.platform)
+        admission = plan.admission if isinstance(plan, AdmittedInstallPlan) else None
+        self.recipe = recipes._reload(_qualified(plan.owner, plan.engine), plan.platform, admission)
         expected = plan_install(self.recipe, root=plan.root, placement=plan.placement,
                                 models_root=plan.models_root)
         if plan != expected:
@@ -464,9 +472,7 @@ class _Runner:
                                 step_id="sanity")
 
     def payload(self, **extra):
-        """The shared runner/target/service identity: the bare `plan.engine` every
-        consumer resolves, and the exact recipe identity. The declared owner is not
-        part of it, because the service identity is keyed on the bare name."""
+        """The service uses the installed stem; helper selection also binds the declaring owner."""
         return {"schema": _HELPER_SCHEMA, "engine": self.plan.engine,
                 "platform": self.plan.platform, "root": self.plan.root,
                 "recipe_sha256": self.plan.recipe_sha256,
@@ -477,6 +483,8 @@ class _Runner:
         # re-selects exactly this contribution instead of re-discovering the engine
         # by bare stem.
         request = {**self.payload(**extra), "owner": self.plan.owner}
+        if self.recipe.admission is not None:
+            request["admission"] = self.recipe.admission.transport()
         result = self.run(("python3", "-I", "-m", "astrid.core.generation.engine_runner_target",
                            operation, _json(request)))
         value = self.response(result, _HELPER_SCHEMA, operation)
@@ -1127,7 +1135,7 @@ def refresh_installed_launch(runner, raw, *, start_action, start_facts, health_a
 
 def engine_status(engine: EngineId, *, platform: PlatformKey, placement: Placement, root: TargetPath,
                   context: ExecutionContext, deadline: Deadline) -> InstallReceipt | None:
-    recipe = recipes.load_recipe(engine, platform)
+    recipe = recipes._reload(engine, platform, getattr(context, "admission", None))
     plan = plan_install(recipe, root=root, placement=placement)
     # No platform implementation import is needed for a read-only Linux status.
     # The same target path/launch spelling is supplied by the context's adapter
