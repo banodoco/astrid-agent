@@ -687,7 +687,7 @@ def test_cli_recovers_completed_stop_with_fresh_controller(tmp_path, monkeypatch
 
         lifecycle = SimpleNamespace(validate=lambda *_: None, stop=fresh.stop, start=foreground_start)
         monkeypatch.setattr(app_update, "PinokioLifecycle", lambda *_: lifecycle)
-        fresh.persist_identity = lambda version: None
+        fresh.persist_identity = lambda version, **_kwargs: None
         arguments = ["--update-app", "--managed-by", "pinokio"]
     else:
         arguments = ["--update"]
