@@ -1,0 +1,43 @@
+sockets: [model]
+nodes:
+  - repository: https://example.invalid/steerable-motion-probe.git
+    commit: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    classes: [SteerableMotionProbeModelIdentity]
+ports:
+  model_in: MODEL
+  result: MODEL
+parameters_schema:
+  type: object
+  additionalProperties: false
+  properties: {}
+clocks: {}
+footprint:
+  writes:
+    - {surface: 'wrapper:diffusion_model/sm_probe_attention', mode: chain, scope: global}
+  requirements: []
+  refuses: []
+  cost: 0
+  runtime_hooks: []
+  self_clocking: false
+  node_classes: [SteerableMotionProbeModelIdentity]
+dependencies: []
+capabilities: {}
+actions: []
+lowerings:
+  - id: apply
+    socket: model
+    anchor: before_sample
+    node:
+      repository: https://example.invalid/steerable-motion-probe.git
+      commit: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      class: SteerableMotionProbeModelIdentity
+    inputs:
+      model_in: {source: model}
+    outputs: [result]
+    output: result
+intent:
+  line: Emit one pinned MODEL identity node.
+  choose_when: Prove node delivery and the attention surface on an isolated CPU worker.
+  gives_up: Makes no live quality, provider or GPU claim.
+templates: [probe.identity]
+skill_section: docs/probe.md#identity
