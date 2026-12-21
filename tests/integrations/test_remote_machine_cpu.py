@@ -825,6 +825,23 @@ def _released(provider, record):
     assert not provider.pods
 
 
+def _await_lease_job_finished(record, *, timeout=60):
+    """Bounded wait until the lease's async ``job`` pointer has settled ``exited``.
+
+    The lease ``job`` advances on its own when the pod's job ends (M5a
+    ``8f2a12303``), independently of anything a caller does. Settling it before a
+    snapshot lets the test keep the whole-record comparison instead of dropping
+    the very field that would show a refused release wrongly ending a running job.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        job = (record().get("lease") or {}).get("job") or {}
+        if job.get("state") == "exited":
+            return
+        assert time.monotonic() < deadline, f"lease job never finished: state={job.get('state')}"
+        time.sleep(0.05)
+
+
 def _machines_json(capsys):
     from astrid.core.machines_cli import main as machines
 
@@ -1304,6 +1321,10 @@ def test_machine_cli_release_binds_requested_id_through_runtime_to_owner(journey
     j.claim()
     result = j.image()
     assert result.ok, result.to_dict()
+    # The lease job pointer advances asynchronously as the pod's job ends (M5a
+    # 8f2a12303); settle it before the snapshot so the whole-record comparison
+    # below cannot race that advance on the same tree.
+    _await_lease_job_finished(j.record)
     current = j.record()
     if cold_owner:
         bindings = state["host"]._target_bindings
@@ -1319,6 +1340,8 @@ def test_machine_cli_release_binds_requested_id_through_runtime_to_owner(journey
     monkeypatch.setattr(machines_cli, "_leases", lambda: [lease_row({**current, "pod_id": "prior-pod"})])
     assert machines_cli.main(["release", "prior-pod", "--json"]) == 1
     assert json.loads(capsys.readouterr().out.splitlines()[-1])["ok"] is False
+    # A refused release must leave the retained owner untouched, compared as the
+    # whole record (the lease job pointer has already settled, above).
     assert j.record() == current
     assert state["provider"].deploys == 1 and state["provider"].pods
 
