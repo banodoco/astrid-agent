@@ -799,11 +799,12 @@ def _verify_spatial_mask_complement(
     if _video_dimensions(candidate_probe, role="candidate") != (width, height):
         raise CompositionError("regional preservation candidate dimensions do not match the source")
     try:
+        import numpy as np
         from PIL import Image
 
         resampling = getattr(Image, "Resampling", Image).NEAREST
     except ImportError as exc:
-        raise CompositionError("Pillow is required to verify regional video preservation") from exc
+        raise CompositionError("Pillow and numpy are required to verify regional video preservation") from exc
 
     results: list[dict[str, Any]] = []
     duration = max(float(mask["during"][1]) for mask in masks)
@@ -840,6 +841,8 @@ def _verify_spatial_mask_complement(
         ]
         mask_evidence = _mask_segment_evidence(mask)
         frame_bytes = width * height * 3
+        # Pixel indices as an array so the per-frame comparison stays in numpy.
+        protected_index = np.asarray(protected_pixels, dtype=np.intp)
 
         def start_decoder(path: Path, decode_start: float):
             video_filter = (
@@ -872,6 +875,7 @@ def _verify_spatial_mask_complement(
                         and all(frame[pixel * 3] == 0 for frame in mask_frames)
                     ]
                     per_frame_counts.append(len(protected_pixels))
+                    protected_index = np.asarray(protected_pixels, dtype=np.intp)
                 frames: list[bytes] = []
                 for decoder in decoders:
                     assert decoder.stdout is not None
@@ -881,17 +885,22 @@ def _verify_spatial_mask_complement(
                     frames.append(frame)
                 source_frame, candidate_frame = frames
                 observed_frames += 1
-                for pixel_index in protected_pixels:
-                    offset = pixel_index * 3
-                    difference = max(
-                        abs(source_frame[offset + channel] - candidate_frame[offset + channel])
-                        for channel in range(3)
-                    )
-                    max_difference = max(max_difference, difference)
-                    if difference > tolerance:
+                if protected_pixels:
+                    source_pixels = np.frombuffer(source_frame, dtype=np.uint8).reshape(-1, 3)
+                    candidate_pixels = np.frombuffer(candidate_frame, dtype=np.uint8).reshape(-1, 3)
+                    deltas = np.abs(
+                        source_pixels[protected_index].astype(np.int16)
+                        - candidate_pixels[protected_index].astype(np.int16)
+                    ).max(axis=1)
+                    max_difference = max(max_difference, int(deltas.max()))
+                    failing = np.flatnonzero(deltas > tolerance)
+                    if failing.size:
+                        first = int(failing[0])
+                        pixel_index = int(protected_index[first])
+                        difference = int(deltas[first])
                         x, y = pixel_index % width, pixel_index // width
-                        source_rgb = list(source_frame[offset:offset + 3])
-                        candidate_rgb = list(candidate_frame[offset:offset + 3])
+                        source_rgb = [int(value) for value in source_pixels[pixel_index]]
+                        candidate_rgb = [int(value) for value in candidate_pixels[pixel_index]]
                         raise CompositionError(
                             "candidate changes source pixels outside the declared regional video mask "
                             f"at frame {frame_index}, pixel ({x}, {y}): "
