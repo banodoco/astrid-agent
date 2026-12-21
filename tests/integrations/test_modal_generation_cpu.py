@@ -56,9 +56,9 @@ H3_REQUEST_BYTES = b'{"version":2,"prompt":"A steady blue field with a soft tone
 H3_REQUEST_SHA256 = "c975062e4a4af5c1d4c19ad7c5850a471e2f5d0ff9cd742924f8c5738c01faa9"
 #: The ordinary H3 build of that request, pinned for Plan 34. Checked
 #: separately from the request digest and from the generated-media digest.
-H3_BUILD_COMPILATION_SHA256 = "c71043d6d8fa2da5eb7e38d501a47d860fe528fe79c023a2e965a79a0f16e26e"
-H3_BUILD_JOB_SHA256 = "sha256:b8364ac39e2c192f1ee9b31d6119ffdbfa2b7f5019ccefb2ec698c41a111c961"
-H3_BUILD_REQUEST_DIGEST = "5b2a71f403f5ac585f3b0a65a439e089210fbac1e86a1f8029cbd90434efc6ad"
+H3_BUILD_COMPILATION_SHA256 = "1449824d16581fe92012d43a010163fb4017b2fdd4af9472f944a31ca684d8ac"
+H3_BUILD_JOB_SHA256 = "sha256:50fa9dd98a1bed8fd2debb110994befeadef74b4f51181e06ab15bcefc360075"
+H3_BUILD_REQUEST_DIGEST = "7cdebbfb0e2479c06681f677cc643f5e494dcfcb36ef718174e57b45d42a446a"
 CLOSURE = REPO / "tests/fixtures/h3_cpu/object_info_h3_runpod_graph_closure.json"
 CLOSURE_SHA256 = "dcb0bc876df8d9e9ee173497bc1cbb3a148353de52cab54070da576ec6537623"
 CLOSURE_PROVENANCE = REPO / "tests/fixtures/h3_cpu/object_info_h3_runpod_graph_closure.provenance.json"
