@@ -15,6 +15,8 @@ import runpy
 import socket
 import stat
 import sys
+import threading
+import uuid
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from types import ModuleType
@@ -313,6 +315,105 @@ def run(payload_path: str | Path, *, captured=None) -> int:
     return 0 if bool(getattr(result, "ok", False)) else 1
 
 
+def _run_wan_session_child() -> int:
+    """Serve the ``--wan-session`` JSONL control protocol for one managed Wan child.
+
+    ``_ManagedWanChildAdapter`` owns admission, custody and release; this loop binds one
+    ``PersistentWan2GPSession`` to the pinned ``shared.api.init`` checkout named in the
+    opening frame and relays that session's terminal evidence.  Cancellation arrives as a
+    control frame while the native job runs, so each job runs on its own thread and the
+    reading loop stays responsive.
+    """
+    from astrid.packs.wan2gp.local_job import Wan2GPJobError, native_session_factory
+    from astrid.packs.wan2gp.src.driver import snapshot_native_outputs
+    from astrid.packs.wan2gp.src.persistent import PersistentWan2GPSession
+
+    source = getattr(sys.stdin, "buffer", sys.stdin)
+    sink = getattr(sys.stdout, "buffer", sys.stdout)
+    write_lock = threading.Lock()
+
+    def emit(frame: Mapping[str, Any]) -> None:
+        data = json.dumps(frame, sort_keys=True).encode("utf-8") + b"\n"
+        with write_lock:
+            sink.write(data)
+            sink.flush()
+
+    def read_frame() -> dict[str, Any] | None:
+        line = source.readline()
+        if not line:
+            return None
+        frame = json.loads(line)
+        if not isinstance(frame, dict):
+            raise ValueError("Wan control frame must be an object")
+        return frame
+
+    opening = read_frame()
+    if opening is None:
+        raise ValueError("Wan child received no opening frame")
+    birth = opening.get("birth")
+    init = opening.get("init")
+    root = opening.get("root")
+    if (not isinstance(birth, str) or not birth
+            or not isinstance(root, str) or not isinstance(init, Mapping)):
+        raise ValueError("Wan child opening frame lacks birth, root or init")
+    spool = Path(str(init.get("output_dir") or "")).expanduser()
+    if not spool.is_absolute():
+        raise ValueError("Wan child requires an absolute native spool")
+    try:
+        factory = native_session_factory({"wan2gp_path": root}, output_dir=spool)
+    except Wan2GPJobError as exc:
+        # No pinned checkout resolves: refuse before any admission, never guess.
+        raise ValueError(str(exc)) from exc
+    owner = PersistentWan2GPSession(factory)
+    cancel = threading.Event()
+
+    def run_job(identity: dict[str, Any], settings: dict[str, Any]) -> None:
+        native_job_id = uuid.uuid4().hex
+        emit({"kind": "job_started", "birth": birth, "identity": identity,
+              "native_job_id": native_job_id})
+        try:
+            result = owner.run(settings, attempt_root=spool, cancel=cancel.is_set)
+            if result.status != "succeeded":
+                raise RuntimeError("; ".join(result.errors) or "native Wan job did not succeed")
+            generated = list(result.generated_files)
+            snapshots = snapshot_native_outputs(generated, spool)
+        except Exception as exc:
+            emit({"kind": "error", "birth": birth, "identity": identity,
+                  "native_job_id": native_job_id, "error": f"{type(exc).__name__}: {exc}"})
+        else:
+            emit({"kind": "result", "birth": birth, "identity": identity,
+                  "native_job_id": native_job_id,
+                  "result": {"success": True, "generated_files": generated, "errors": []},
+                  "output_snapshots": snapshots})
+
+    try:
+        emit({"kind": "ready", "birth": birth, "pid": os.getpid()})
+        while True:
+            frame = read_frame()
+            if frame is None:
+                return 0
+            if frame.get("birth") != birth:
+                raise ValueError("Wan control frame has a stale birth identity")
+            op = frame.get("op")
+            if op == "close":
+                return 0
+            if op == "cancel":
+                cancel.set()
+                continue
+            identity = frame.get("identity")
+            settings = frame.get("settings")
+            if op != "run" or not isinstance(identity, Mapping) or not isinstance(settings, Mapping):
+                raise ValueError("Wan child received an invalid control frame")
+            cancel.clear()
+            threading.Thread(target=run_job, args=(dict(identity), dict(settings)),
+                             daemon=True).start()
+    finally:
+        try:
+            owner.close()
+        except Exception:
+            pass
+
+
 if __name__ == "__main__":
     try:
         captured = None
@@ -328,6 +429,8 @@ if __name__ == "__main__":
             raise SystemExit(_run_child_command(None, sys.argv[2]))
         if len(sys.argv) == 4 and sys.argv[1] in {"--child-command", "--renderer-command"}:
             raise SystemExit(_run_child_command(sys.argv[2], sys.argv[3], renderer=sys.argv[1] == "--renderer-command", captured=captured))
+        if len(sys.argv) == 2 and sys.argv[1] == "--wan-session":
+            raise SystemExit(_run_wan_session_child())
         bridge = None
         if len(sys.argv) == 4 and sys.argv[2] == "--child-bridge":
             bridge = _install_inherited_bridge(sys.argv[3])
