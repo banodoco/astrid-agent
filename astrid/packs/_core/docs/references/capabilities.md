@@ -140,9 +140,6 @@ Attached readiness means the selected target advertises every exact catalog mode
 | gpt-image-1.5 | image | t2i | openai | available | — |
 | gpt-image-2 | image | edit | openai | available | — |
 | gpt-image-2 | image | t2i | openai | available | — |
-| h3 | video | i2v | local | available | — |
-| h3 | video | v2v | local | available | — |
-| h3 | video | video-edit | local | available | — |
 | hunyuan-foley-local | audio | sfx | local | available | — |
 | hunyuan-video-foley | audio | sfx | cloud | available | — |
 | ideogram-v4 | image | t2i | cloud | available | — |

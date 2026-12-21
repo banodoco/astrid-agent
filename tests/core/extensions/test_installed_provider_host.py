@@ -20,14 +20,8 @@ from astrid.core.extensions.registry import ExtensionRegistry
 from astrid.core.pack.identity import pack_digest, read_pin
 from astrid.core.pack.transaction import read_group
 from tests.core.pack.test_transaction import Repository, accepted_refresh, install
+from tests.helpers.steerable_motion import host_dependency
 
-
-def _host_dependency(collection):
-    """The fixture depends on the Steerable Motion host, which is a selected root, not installed here."""
-    from importlib.metadata import version
-
-    names = ("vibecomfy", "pillow", "jsonschema", "referencing", "pyyaml")
-    return {"selected_roots": (collection,), "python_packages": {name: version(name) for name in names}}
 
 
 @pytest.fixture
@@ -49,7 +43,7 @@ def installed_provider(tmp_path, monkeypatch, steerable_motion_host):
         repository, collection, packs={"fixture": "packs/fixture"},
         expected_digests={"fixture": digest},
         consent=lambda preview: consent.append(preview) or True,
-        refresh=accepted_refresh, **_host_dependency(steerable_motion_host),
+        refresh=accepted_refresh, **host_dependency(steerable_motion_host),
     )
     assert consent, "the group must pass through ordinary consent"
     assert set(result.paths) == {"fixture"}
@@ -262,7 +256,7 @@ def installed_metadata_statuses(tmp_path, monkeypatch, steerable_motion_host):
     collection = Path.home() / "Astrid/packs"
     options = dict(packs={"fixture": "packs/fixture"},
                    expected_digests={"fixture": digest}, refresh=accepted_refresh,
-                   **_host_dependency(steerable_motion_host))
+                   **host_dependency(steerable_motion_host))
     consent = []
     with pytest.raises(PackInstallError) as refused:
         install(repository, collection, **options,

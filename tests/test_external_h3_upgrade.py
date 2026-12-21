@@ -28,7 +28,6 @@ import subprocess
 import sys
 import textwrap
 import tomllib
-from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -38,23 +37,18 @@ from astrid.core.pack.identity import pack_digest, read_pin
 from astrid.core.pack.install import PackInstallError
 from astrid.core.pack.release_manifest import install_release_manifest, verify_release_default
 from astrid.core.pack.transaction import install_group, read_group, rollback_group
-from tests.helpers.steerable_motion import FIXTURE, HOST
+from tests.helpers.steerable_motion import FIXTURE, HOST, host_packages
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE_ROOT = ROOT / "astrid" / "packs"
 RETIRED = "h3_av"
 RETIRED_CHILD = "h3_nkd_steering"
 CHILD = "nkd"
-_HOST_REQUIREMENTS = ("vibecomfy", "pillow", "jsonschema", "referencing", "pyyaml")
 
 
 def _git(root: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(root), *args], check=True, text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.strip()
-
-
-def _python_packages() -> dict[str, str]:
-    return {name: metadata.version(name) for name in _HOST_REQUIREMENTS}
 
 
 def _synthetic(root: Path, pack_id: str, payload: str, *, needs_host: bool = False) -> None:
@@ -112,7 +106,7 @@ def venue(tmp_path):
 
     def install(manifest, **options):
         return install_release_manifest(
-            manifest=manifest, packs_root=root, python_packages=_python_packages(),
+            manifest=manifest, packs_root=root, python_packages=host_packages(),
             core_root=CORE_ROOT, **options)
 
     return SimpleNamespace(source=source, root=root, install=install, tmp=tmp_path)
@@ -264,7 +258,7 @@ def _kill_at(venue, manifest: dict, phase: str) -> None:
     """), encoding="utf-8")
     child = subprocess.run(
         [sys.executable, str(script), json.dumps(manifest), str(venue.root), phase,
-         json.dumps(_python_packages()), str(CORE_ROOT)],
+         json.dumps(host_packages()), str(CORE_ROOT)],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=240)
     assert child.returncode == -signal.SIGKILL, child.stderr.decode("utf-8", "replace")
 
@@ -321,7 +315,7 @@ def test_restore_returns_the_previous_pair_and_uninstall_removes_the_host_once(v
     manifest = _stock(venue)
     venue.install(manifest)
 
-    rollback_group(packs_root=venue.root, python_packages=_python_packages(), core_root=CORE_ROOT)
+    rollback_group(packs_root=venue.root, python_packages=host_packages(), core_root=CORE_ROOT)
 
     restored = read_group(venue.root)
     assert set(restored.paths) == set(old_state.paths)
@@ -334,9 +328,9 @@ def test_restore_returns_the_previous_pair_and_uninstall_removes_the_host_once(v
     # removal is recorded once, so a later defaults run does not bring it back.
     venue.install(manifest)
     with pytest.raises(PackInstallError):
-        install_group(source="", packs={}, packs_root=venue.root, python_packages=_python_packages(),
+        install_group(source="", packs={}, packs_root=venue.root, python_packages=host_packages(),
                       core_root=CORE_ROOT, remove=(HOST,))
-    install_group(source="", packs={}, packs_root=venue.root, python_packages=_python_packages(),
+    install_group(source="", packs={}, packs_root=venue.root, python_packages=host_packages(),
                   core_root=CORE_ROOT, remove=(CHILD, HOST))
     removed = read_group(venue.root)
     assert set(removed.paths) == {"user_owned"} and removed.removals == (CHILD, HOST)

@@ -1,5 +1,6 @@
 """CS-14 option A2: real CS-17 library custody, synthetic host source facts.
 
+The stock generator is the ``steerable_motion`` snapshot host (``steerable_motion_host``).
 The test graph and direct CPU loader import do NOT provision either Dials
 node source, execute MAIDialRack, or constitute a CC-14 footprint receipt.
 """
@@ -18,15 +19,10 @@ from astrid.core.extensions.registry import ExtensionRegistry
 from astrid.core.generation import entries
 from astrid.core.generation.engine_facts import comfyui_facts
 from astrid.core.pack.identity import pack_digest
-from astrid.packs.h3_av.shared.compile import compile_job
-from astrid.packs.h3_av.shared.contributions import host_provider_inputs, thaw
-from astrid.packs.h3_av.shared.errors import CompilationError
-from astrid.packs.h3_av.shared.prepare import prepare_request
 from astrid.packs.vibecomfy.actions.run.run import _stage_managed_asset_manifest
 from astrid.packs.vibecomfy.asset_manifest import require_asset_placement
 from tests.core.pack.test_transaction import Repository, accepted_refresh, install
-from tests.packs.h3_av.test_library_job_bindings import _audio_job
-from tests.packs.h3_av.test_socket_assembly import _api
+from tests.helpers.steerable_motion import HOST, host_dependency, import_module
 from tests.packs.dials.test_dial_loader import loader
 
 pytestmark = pytest.mark.engine_deps
@@ -73,28 +69,56 @@ def _write_json(path, value):
     path.write_text(json.dumps(value), encoding="utf-8")
 
 
+def _audio_job(root, request_module):
+    """A two-second mono ramp and its request, as the removed donor ``test_library_job_bindings`` built them."""
+    path = root / "sound.wav"
+    with wave.open(str(path), "wb") as stream:
+        stream.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+        stream.writeframes(b"".join(frame.to_bytes(2, "little") * 2000 for frame in range(72)))
+    document = {"version": 2, "duration": 2, "prompt": "A sound.",
+        "output": {"size": [64, 64]}, "settings": {"seed": 19, "turbo": {"enabled": False}},
+        "media": [{"id": "sound", "asset": "track", "modality": "audio", "role": "reference",
+                   "range": [0.5, 2.5]}]}
+    (root / "request.json").write_text(json.dumps(document))
+    return request_module.normalize_request(document), {"track": str(path)}
+
+
+def _api(result):
+    """The compiled graph in API form, as the removed donor ``test_socket_assembly`` read it."""
+    from vibecomfy.cli_loader import load_workflow_any
+    return load_workflow_any(result['workflow']['workflow.py']['path']).compile(
+        'api', run_inputs=result['workflow_inputs'])
+
+
 @pytest.fixture
-def library_and_provider(tmp_path, monkeypatch):
+def library_and_provider(tmp_path, steerable_motion_host):
     import torch
     from safetensors.torch import save
 
-    monkeypatch.delenv("ASTRID_PACKS_PATH", raising=False)
+    host = SimpleNamespace(
+        compile=import_module(steerable_motion_host, "generation.compile"),
+        contributions=import_module(steerable_motion_host, "providers.contributions"),
+        engine_facts=import_module(steerable_motion_host, "h3.engine_facts"),
+        errors=import_module(steerable_motion_host, "generation.errors"),
+        prepare=import_module(steerable_motion_host, "generation.prepare"),
+        request=import_module(steerable_motion_host, "generation.request"),
+    )
     repo = Repository(tmp_path / "source")
-    repo.write_pack("dials", "test consumer", dependencies=("h3_av",))
+    repo.write_pack("dials", "test consumer", dependencies=(HOST,))
     consumer = repo.work / "packs/dials"
-    sidecar = consumer / "extensions/h3_av.provider/rack.yaml"
+    sidecar = consumer / f"extensions/{HOST}.provider/rack.yaml"
     sidecar.parent.mkdir(parents=True)
     shutil.copyfile(FIXTURE / "rack.yaml", sidecar)
     (consumer / "docs/templates").mkdir(parents=True)
     (consumer / "docs/SKILL.md").write_text("# Dial Rack\nFixture only.\n")
     (consumer / "docs/templates/steer-a-shot-with-a-dial.md").write_text("Fixture only.\n")
     manifest = yaml.safe_load((consumer / "pack.yaml").read_text())
-    manifest["resources"] = [{"kind": "extension", "path": "extensions/h3_av.provider/rack.yaml"},
+    manifest["resources"] = [{"kind": "extension", "path": f"extensions/{HOST}.provider/rack.yaml"},
                              {"kind": "documentation", "path": "docs/SKILL.md"},
                              {"kind": "documentation", "path": "docs/templates/steer-a-shot-with-a-dial.md"}]
     _write_json(consumer / "pack.yaml", manifest)
 
-    repo.write_pack("dial_library", "synthetic content only", dependencies=("h3_av",))
+    repo.write_pack("dial_library", "synthetic content only", dependencies=(HOST,))
     library = repo.work / "packs/dial_library"
     data = save({"diffusion_model.token_refiner.dials_shift": torch.tensor([0.25, -0.5], dtype=torch.bfloat16)},
                 metadata={"model_family": "MiniMax H3", "name": "synthetic", "dial_info": json.dumps(DIAL_INFO)})
@@ -106,21 +130,22 @@ def library_and_provider(tmp_path, monkeypatch):
         "skill_section": "docs/SKILL.md#library", "templates": ["docs/template.md"],
         "entries": {"synthetic": {"asset": "synthetic.safetensors", "sha256": hashlib.sha256(data).hexdigest(),
                                    "license": "CC0-1.0", "metadata": {"asset_type": "DIAL", "dial_info": DIAL_INFO}}}}
-    _write_json(library / "extensions/h3_av.library/sample.yaml", declaration)
+    _write_json(library / f"extensions/{HOST}.library/sample.yaml", declaration)
     (library / "docs").mkdir()
     (library / "docs/SKILL.md").write_text("# Library\nSynthetic fixture.\n")
     (library / "docs/template.md").write_text("Choose synthetic.\n")
     manifest = yaml.safe_load((library / "pack.yaml").read_text())
     manifest["resources"] = [{"kind": "asset", "path": "synthetic.safetensors"},
-                             {"kind": "extension", "path": "extensions/h3_av.library/sample.yaml"},
+                             {"kind": "extension", "path": f"extensions/{HOST}.library/sample.yaml"},
                              {"kind": "documentation", "path": "docs/SKILL.md"},
                              {"kind": "documentation", "path": "docs/template.md"}]
     _write_json(library / "pack.yaml", manifest)
 
-    # Real external provider fixture bytes, not substituted provider metadata.
+    # Real external provider fixture bytes, not substituted provider metadata: the pinned NKD
+    # companion. The retired experiments provider targets the retired point and is not installed.
     fixture_root = Path(__file__).resolve().parents[2] / "fixtures"
     preserved = {}
-    for folder, name in (("h3_nkd_package", "h3_nkd_steering"), ("h3_experiments_successor", "h3_experiments")):
+    for folder, name in (("nkd_package", "nkd"),):
         source_root = fixture_root / folder
         source_receipt = json.loads((source_root / "source.json").read_text())
         pack = repo.work / "packs" / name
@@ -138,70 +163,75 @@ def library_and_provider(tmp_path, monkeypatch):
     def install_selected(packs, **kwargs):
         return install(repo, collection, packs=packs,
             expected_digests={key: pack_digest(repo.work / rel) for key, rel in packs.items()},
-            consent=lambda _preview: True, refresh=accepted_refresh, **kwargs)
+            consent=lambda _preview: True, refresh=accepted_refresh,
+            **{**host_dependency(steerable_motion_host), **kwargs})
     install_selected(preserved)
     baseline = entries.describe_entry("h3", intent=True)
     normal = entries.describe_entry("h3")
     result = install_selected(roots)
-    host = host_provider_inputs(comfyui_facts(ExtensionRegistry().load()))
-    assert "dials.rack" in {p.id for p in host.contributions}
-    assert len(host.libraries) == 1
-    selected = replace(host, selected=("dials.rack",), parameters={"dials.rack": {
+    host_inputs = host.contributions.host_provider_inputs(comfyui_facts(ExtensionRegistry().load()))
+    assert "dials.rack" in {p.id for p in host_inputs.contributions}
+    assert len(host_inputs.libraries) == 1
+    selected = replace(host_inputs, selected=("dials.rack",), parameters={"dials.rack": {
         "dial_asset": REFERENCE, "curve": {"occurrence": "sound"}}})
     return SimpleNamespace(repo=repo, collection=collection, roots=roots, preserved=preserved,
         baseline=baseline, normal=normal, inputs=selected, data=data, library=result.paths["dial_library"],
-        declaration=declaration, install_selected=install_selected)
+        declaration=declaration, install_selected=install_selected, host=host)
 
 
-def _prepare(tmp_path, inputs):
-    request, assets = _audio_job(tmp_path)
-    return prepare_request(request, asset_map=assets, out_dir=tmp_path / "prepare", provider_inputs=inputs)
+def _prepare(tmp_path, inputs, host):
+    request, assets = _audio_job(tmp_path, host.request)
+    return host.prepare.prepare_request(request, asset_map=assets, out_dir=tmp_path / "prepare", provider_inputs=inputs)
 
 
+# The fixture and each body run several discovery passes; each one import-scans the external host.
+@pytest.mark.timeout(600)
 def test_dials_library_intent_removal_and_unprovisioned_typed_refusal(tmp_path, library_and_provider):
     fixture = library_and_provider
+    host = fixture.host
     description = entries.describe_entry("h3", intent=True)
     items = {row["id"]: row for group in description["intent_index"] for row in group["contributions"]}
     assert items["dial_library.sample"]["library"] == fixture.declaration["entries"]
     assert items["dials.rack"]["capabilities"] == [{"kind": "dials.rack", "status": "unavailable"}]
     assert items["dial_library.sample"]["library"]["synthetic"]["metadata"]["dial_info"] == DIAL_INFO
 
-    prepared = _prepare(tmp_path, fixture.inputs)
+    prepared = _prepare(tmp_path, fixture.inputs, host)
     document = prepared["job"]["contribution_snapshot"]["document"]
     receipt, = [v for v in document["asset_bindings"].values() if v["binding_type"] == "DIAL"]
     assert receipt["sha256"] == hashlib.sha256(fixture.data).hexdigest()
     assert receipt["size"] == len(fixture.data)
     assert (receipt["contribution"], receipt["entry"]) == (REFERENCE["contribution"], REFERENCE["entry"])
     assert "path" not in receipt
-    from astrid.packs.h3_av.shared.engine_facts import facts
-    assert not any(pin.repository in (LOADER_REPO, RACK_REPO) for pin in facts().custom_node_sources().values())
+    assert not any(pin.repository in (LOADER_REPO, RACK_REPO) for pin in host.engine_facts.facts().custom_node_sources().values())
     output = tmp_path / "refused"
-    with pytest.raises(CompilationError, match="H3 admitted custom node sources drift") as error:
-        compile_job(prepared["job"], prepared, output)
+    with pytest.raises(host.errors.CompilationError, match="H3 admitted custom node sources drift") as error:
+        host.compile.compile_job(prepared["job"], prepared, output)
     assert LOADER_REPO in str(error.value) and LOADER_PIN in str(error.value)
     assert not output.exists()
 
-    # Removal reverts real installed NKD/Experiments/native intent and capability views.
+    # Removal reverts the real installed NKD and native intent and capability views.
     fixture.install_selected(fixture.preserved, remove=("dials", "dial_library"))
     assert entries.describe_entry("h3", intent=True) == fixture.baseline
     assert entries.describe_entry("h3") == fixture.normal
 
 
+@pytest.mark.timeout(600)
 def test_dials_cpu_binding_graph_and_loader_import_not_provisioning(tmp_path, monkeypatch, library_and_provider, loader):
     import folder_paths
     import torch
-    from astrid.packs.h3_av.shared import engine_facts
     from astrid.core.generation.engine_contracts import UnsupportedPlacement
 
     fixture = library_and_provider
+    host = fixture.host
+    engine_facts = host.engine_facts
     native = engine_facts.facts()
     sources = {**native.custom_node_sources(),
         "Astrid-Dials-Loader": SimpleNamespace(repository=LOADER_REPO, revision=LOADER_PIN),
         "ComfyUI-Dials": SimpleNamespace(repository=RACK_REPO, revision=RACK_PIN)}
     # Deliberately injected test-only facts, as in CS-17. This is NOT a host install receipt.
     monkeypatch.setattr(engine_facts, "_FACTS", replace(native, custom_node_sources=lambda: sources))
-    prepared = _prepare(tmp_path, fixture.inputs)
-    compiled = compile_job(prepared["job"], prepared, tmp_path / "compiled")
+    prepared = _prepare(tmp_path, fixture.inputs, host)
+    compiled = host.compile.compile_job(prepared["job"], prepared, tmp_path / "compiled")
     graph = _api(compiled)
     rack = next(row for row in graph.values() if row["class_type"] == "MAIDialRack")
     loader_id, port = rack["inputs"]["dials.dial_0"]
@@ -239,10 +269,11 @@ def test_dials_cpu_binding_graph_and_loader_import_not_provisioning(tmp_path, mo
 
 def test_invalid_library_selection_refuses_before_compile(tmp_path, library_and_provider):
     fixture = library_and_provider
+    host = fixture.host
     for selection in ("synthetic.safetensors", {**REFERENCE, "path": "/tmp/dial"}, {**REFERENCE, "entry": "absent"}):
         inputs = replace(fixture.inputs, parameters={"dials.rack": {"dial_asset": selection}})
         with pytest.raises(ValueError, match="job parameters|absent or has the wrong"):
-            _prepare(tmp_path, inputs)
+            _prepare(tmp_path, inputs, host)
     (fixture.library / "synthetic.safetensors").write_bytes(b"tampered")
     with pytest.raises(ValueError, match="admission changed|unavailable"):
-        _prepare(tmp_path, fixture.inputs)
+        _prepare(tmp_path, fixture.inputs, host)

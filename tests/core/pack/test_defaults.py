@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
-from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -13,6 +12,7 @@ from astrid.core.pack.defaults import install_defaults, load_release_manifest
 from astrid.core.pack.identity import pack_digest, read_pin
 from astrid.core.pack.install import PackInstallError
 from astrid.core.pack.transaction import read_group
+from tests.helpers.steerable_motion import host_packages
 
 
 def git(root: Path, *args: str) -> str:
@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[3]
 #: installable through the group transaction.
 HOST_SNAPSHOT = ROOT / "tests/fixtures/steerable_motion/steerable_motion"
 NKD_FIXTURE = ROOT / "tests/fixtures/nkd_package/nkd"
-HOST_PACKAGES = {name: version(name) for name in ("vibecomfy", "pillow", "jsonschema", "referencing", "pyyaml")}
+HOST_PACKAGES = host_packages()
 #: Named by the host's ``default_addons``; only ``nkd`` has an approved pin here.
 UNPINNED_ADDONS = ("context_smashing", "dials", "ramp")
 

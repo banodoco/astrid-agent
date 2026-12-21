@@ -18,6 +18,7 @@ import shutil
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -27,6 +28,25 @@ SNAPSHOT = {"repository": "banodoco/Steerable-Motion", "branch": "release/18/mai
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "steerable_motion"
 HOST = "steerable_motion"
 CHILDREN = ("nkd", "dials")
+#: Distributions the stock host declares; a group install checks them against this interpreter.
+HOST_REQUIREMENTS = ("vibecomfy", "pillow", "jsonschema", "referencing", "pyyaml")
+
+
+def host_packages() -> dict[str, str]:
+    """The installed versions of the host's declared distributions."""
+    from importlib.metadata import version
+
+    return {name: version(name) for name in HOST_REQUIREMENTS}
+
+
+def host_dependency(collection: Path) -> dict[str, Any]:
+    """Group-install options for a pack that depends on the host snapshot.
+
+    The host is a selected root there, not an installed pack: the candidate is
+    admitted beside the collection the test made discoverable, and its declared
+    requirements are checked against this interpreter's distributions.
+    """
+    return {"selected_roots": (collection,), "python_packages": host_packages()}
 
 
 def host_root(collection: Path) -> Path:
