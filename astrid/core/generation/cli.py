@@ -304,7 +304,7 @@ def _parser(
         command.add_argument("--execution", action=_Once, help="Catalog execution backend, when explicitly selected.")
         command.add_argument(
             "--placement", action=_Once, default='auto', metavar="PLACEMENT",
-            help="auto (default), managed, a loopback ComfyUI URL, or runpod.",
+            help="auto (default), managed, a loopback ComfyUI URL, runpod or modal.",
         )
         command.add_argument("--approval-ref", action=_Once, metavar="DIGEST",
                              help="Host-issued approval digest for one paid per-call machine call; "

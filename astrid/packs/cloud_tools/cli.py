@@ -27,7 +27,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from astrid.packs.cloud_tools import modal_worker
+from astrid.core.contracts.errors import AstridError
+from astrid.core.util.secrets import load_local_api_key_with_source
 from astrid.packs.cloud_tools.overlay import (
     OverlayRefusal,
     load_overlay,
@@ -37,17 +38,48 @@ from astrid.packs.cloud_tools.overlay import (
 )
 from astrid.packs.cloud_tools.transport import SKILL, provider_account_ref
 
+#: The pinned worker module imports the pinned Modal SDK at module scope, so a machine without the
+#: ``dev`` extra cannot import it. The CLI must still parse its arguments and refuse in words, so
+#: this import is optional and every name below falls back to the literal the worker declares.
+try:
+    from astrid.packs.cloud_tools import modal_worker
+except ModuleNotFoundError as exc:  # pragma: no cover - needs the interpreter to lack the SDK
+    if exc.name != "modal":
+        raise
+    modal_worker = None  # type: ignore[assignment]
+
+#: The literals ``modal_worker`` declares for the names the CLI derives from it. A test keeps this
+#: table equal to the worker module, so a machine without the SDK still refuses in the worker's own
+#: words and the SDK-free CLI never drifts from the code that ships.
+WORKER_FALLBACK: dict[str, str] = {
+    "APP_NAME": "astrid-cloud-tools",
+    "JOB_FUNCTION": "run_job",
+    "CHECK_FUNCTION": "check_job",
+    "SYNC_FUNCTION": "sync_models",
+    "VOLUME": "astrid-r18-h3av-weights",
+    "OVERLAY_ENV": "ASTRID_MODAL_OVERLAY",
+}
+
+
+def _worker_name(attribute: str) -> str:
+    """One worker constant, read from ``modal_worker`` when it imported, else its literal."""
+    if modal_worker is not None:
+        return getattr(modal_worker, attribute)
+    return WORKER_FALLBACK[attribute]
+
+
 #: The pinned app and environment, read from the worker module so the CLI cannot drift from it.
-DEFAULT_APP = modal_worker.APP_NAME
+DEFAULT_APP = _worker_name("APP_NAME")
 DEFAULT_ENVIRONMENT = "main"
-JOB_FUNCTION = modal_worker.JOB_FUNCTION
-CHECK_FUNCTION = modal_worker.CHECK_FUNCTION
-SYNC_FUNCTION = modal_worker.SYNC_FUNCTION
-CACHE_VOLUME = modal_worker.VOLUME
+JOB_FUNCTION = _worker_name("JOB_FUNCTION")
+CHECK_FUNCTION = _worker_name("CHECK_FUNCTION")
+SYNC_FUNCTION = _worker_name("SYNC_FUNCTION")
+CACHE_VOLUME = _worker_name("VOLUME")
 #: The variable the worker's image reads to decide which overlay it bakes, at ``modal deploy`` time.
-OVERLAY_ENV = modal_worker.OVERLAY_ENV
+OVERLAY_ENV = _worker_name("OVERLAY_ENV")
 #: The one file ``modal deploy`` is pointed at.
-WORKER = Path(modal_worker.__file__).resolve()
+WORKER = (Path(modal_worker.__file__).resolve() if modal_worker is not None
+          else Path(__file__).resolve().parent / "modal_worker.py")
 
 #: The pack's own ``generation.machine`` entry, loaded by path exactly as the registry loads it,
 #: so ``status`` reports the pricing of the same shipped pin every submission is validated against.
@@ -137,9 +169,23 @@ def _modal():
     return modal
 
 
+def _credential(name: str) -> str:
+    """One Modal token from the shared ``astrid.env``, then the process environment.
+
+    This is the same precedence the machine transport resolves through
+    (``secrets.load_local_api_key_with_source``); the value is only ever handed to the SDK
+    client, so it is never echoed anywhere.
+    """
+    try:
+        value, _source = load_local_api_key_with_source(name)
+    except AstridError:
+        return ""
+    return value.strip()
+
+
 def _credentials() -> tuple[str, str]:
     """The Modal token pair, read only to open the SDK client and never echoed anywhere."""
-    values = tuple(os.environ.get(name, "").strip() for name in (TOKEN_ID_ENV, TOKEN_SECRET_ENV))
+    values = tuple(_credential(name) for name in (TOKEN_ID_ENV, TOKEN_SECRET_ENV))
     if not all(values):
         raise CliRefusal(
             f"set {TOKEN_ID_ENV} and {TOKEN_SECRET_ENV} in the shared astrid.env or the environment"
@@ -159,10 +205,10 @@ def _provider_binding() -> dict[str, Any]:
     ``provider_account_ref`` is the digest an approval names, so it is safe to report; the token id
     and the token secret are not, and only their presence is ever stated.
     """
-    token_id = os.environ.get(TOKEN_ID_ENV, "").strip()
+    token_id = _credential(TOKEN_ID_ENV)
     return {
         "token_id": "present" if token_id else "missing",
-        "token_secret": "present" if os.environ.get(TOKEN_SECRET_ENV, "").strip() else "missing",
+        "token_secret": "present" if _credential(TOKEN_SECRET_ENV) else "missing",
         "provider_account_ref": provider_account_ref(token_id) if token_id else None,
     }
 

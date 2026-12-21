@@ -386,12 +386,15 @@ def test_reserialised_numbers_are_not_a_change():
     validate_final_candidate(value, baseline=baseline)
 
 
-def test_shrinking_the_occurrence_so_an_untouched_clip_overruns_is_refused():
+def test_shrinking_the_occurrence_so_an_untouched_clip_overruns_is_accepted():
+    # Superseded rule: SWN-3 (astrid-agent 0860179b) treats a pure occurrence-window cut
+    # over a clip retained exactly (start included) as accepted, not refused -- both
+    # projections trim or drop the retained clip at the new bound. Retired by
+    # astrid-dev#4449 R248.3(3); was test_..._is_refused.
     baseline = candidate()
     value = copy.deepcopy(baseline)
     value["placements"][0]["duration_ms"] = 1500  # clip-a (1..3) and clip-b (5..7) no longer fit
-    with pytest.raises(AuthoringBundleError, match="half-open bounds"):
-        validate_final_candidate(value, baseline=baseline)
+    validate_final_candidate(value, baseline=baseline)
 
 
 def _unbound_word_head():
