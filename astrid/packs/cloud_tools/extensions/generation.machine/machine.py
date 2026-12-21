@@ -375,11 +375,17 @@ def check_graph(transport: ModalTransport, deployment: Any, payload: bytes) -> N
     except Exception as exc:  # noqa: BLE001 - an unreachable check never reaches the GPU
         raise MachineRunError(f"the CPU check of the job's graph could not start: {exc}") from exc
     report = wait_for_check(call)
-    problems = report.get("problems") if isinstance(report, dict) and report.get("checked") is True else None
-    if not isinstance(problems, list):
+    if not isinstance(report, dict) or report.get("checked") is not True or not isinstance(report.get("problems"), list):
         raise MachineRunError("the CPU check returned no graph report")
-    if problems:
-        raise GraphRefused("the job's graph names what the deployment does not have: " + "; ".join(map(str, problems)))
+    refusals = report.get("refusals")
+    if refusals:
+        raise GraphRefused("the job's graph needs a node the deployment failed to import on the CPU: "
+                           + "; ".join(f"{refusal.get('node')} -> {refusal['fixes'][0]['then_argv']}"
+                                       for refusal in refusals
+                                       if isinstance(refusal, dict) and refusal.get("fixes")))
+    if report["problems"]:
+        raise GraphRefused("the job's graph names what the deployment does not have: "
+                           + "; ".join(map(str, report["problems"])))
 
 
 def wait_for_check(call: Any) -> Any:

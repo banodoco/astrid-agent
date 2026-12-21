@@ -21,6 +21,15 @@ from astrid.core._shared.result_manifest import build_manifest, write_manifest
 from astrid.core.execution.machine_attempts import _verified_files
 from astrid.core.execution.machine_run import MachineJob, MachineRunError
 from astrid.packs.cloud_tools import modal_worker
+from astrid.core.generation.baked_preparation import (
+    BakedManifestError,
+    MANIFEST_NAME,
+    OBJECT_INFO_NAME,
+    canonical_bytes,
+    normalize_object_info,
+    object_info_sha256,
+    write_baked_manifest,
+)
 from astrid.packs.cloud_tools.transfer import DEFAULT_LIMITS, LimitError
 from tests.packs.cloud_tools.test_submit import (  # noqa: E402
     PRICE_KEYS,
@@ -250,7 +259,7 @@ def test_check_report_reads_the_shipped_graph_without_starting_comfyui(setup, tm
     assert modal_worker.envelope_graphs(modal_worker.ship_job(plain, tmp_path / "staging-plain")) == {}
     assert modal_worker.check_report(modal_worker.ship_job(plain, tmp_path / "staging-plain"),
                                      object_info=OBJECT_INFO) == {
-        "schema": modal_worker.CHECK_SCHEMA, "checked": False, "problems": []}
+        "schema": modal_worker.CHECK_SCHEMA, "checked": False, "problems": [], "refusals": []}
 
 
 def test_a_failed_cpu_check_is_reported_not_spawned(setup, stub):  # noqa: F811 - fixture imported above
@@ -260,6 +269,70 @@ def test_a_failed_cpu_check_is_reported_not_spawned(setup, stub):  # noqa: F811 
     with pytest.raises(MachineRunError, match="CPU check"):
         s.host.submit(s.job, cancelled=lambda: False)
     assert "fu-job" not in stub.maps
+
+
+def _baked_dir(path: Path, object_info: dict) -> Path:
+    """A ``/astrid-baked`` directory as the image build leaves it: projected and sealed."""
+    path.mkdir(parents=True, exist_ok=True)
+    sealed, provenance = normalize_object_info(object_info)
+    (path / OBJECT_INFO_NAME).write_bytes(canonical_bytes(sealed) + b"\n")
+    write_baked_manifest(path / MANIFEST_NAME, object_info_sha256=object_info_sha256(sealed),
+                         provenance=provenance, required_nodes=sorted(sealed))
+    return path
+
+
+def _check_payload(setup, tmp_path, graph):
+    setup.job = graph_job(setup.job, setup.job.scratch / "graph.json", graph)
+    return modal_worker.ship_job(setup.job, tmp_path / "staging")
+
+
+def test_check_report_reads_the_sealed_projection_and_never_boots_comfyui(setup, tmp_path, monkeypatch):  # noqa: F811
+    payload = _check_payload(setup, tmp_path,
+                             {"1": {"class_type": "CheckpointLoaderSimple",
+                                    "inputs": {"ckpt_name": "checkpoints/model-a.safetensors"}}})
+
+    def refuse_to_boot(*_args, **_kwargs):
+        raise AssertionError("the preflight must not boot ComfyUI")
+
+    monkeypatch.setattr(modal_worker, "comfy_object_info", refuse_to_boot)
+    baked = _baked_dir(tmp_path / "baked", OBJECT_INFO)
+    report = modal_worker.check_report(payload, baked_dir=baked,
+                                       inventory={"checkpoints/model-a.safetensors"})
+    assert report == {"schema": modal_worker.CHECK_SCHEMA, "checked": True, "problems": [], "refusals": []}
+    missing = modal_worker.check_report(payload, baked_dir=baked, inventory=set())
+    assert any("checkpoints/model-a.safetensors" in problem for problem in missing["problems"])
+
+
+def test_check_report_refuses_a_missing_or_tampered_projection(setup, tmp_path):  # noqa: F811
+    payload = _check_payload(setup, tmp_path, {"1": {"class_type": "KSampler"}})
+    with pytest.raises(BakedManifestError):
+        modal_worker.check_report(payload, baked_dir=tmp_path / "absent")
+    baked = _baked_dir(tmp_path / "baked", OBJECT_INFO)
+    (baked / OBJECT_INFO_NAME).write_bytes(b'{"tampered": true}')
+    with pytest.raises(BakedManifestError):
+        modal_worker.check_report(payload, baked_dir=baked)
+
+
+def test_check_report_defines_parity_as_live_equals_sealed_plus_inventory(setup, tmp_path):  # noqa: F811
+    payload = _check_payload(setup, tmp_path, {"1": {"class_type": "KSampler"}})
+    sealed, _ = normalize_object_info(OBJECT_INFO)
+    live = {"CheckpointLoaderSimple": {"input": {"required": {
+                "ckpt_name": [["checkpoints/model-a.safetensors"]]}}},
+            "KSampler": {"input": {"required": {"steps": ("INT",)}}}}
+    held = {"checkpoints/model-a.safetensors"}
+    assert modal_worker.check_report(payload, object_info=sealed, inventory=held, live=live)["problems"] == []
+    broken = modal_worker.check_report(payload, object_info=sealed,
+                                       inventory={"checkpoints/other.safetensors"}, live=live)
+    assert any("sealed projection plus the volume inventory" in problem for problem in broken["problems"])
+
+
+def test_a_node_absent_from_the_sealed_projection_is_a_structured_cpu_import_refusal(setup, tmp_path):  # noqa: F811
+    payload = _check_payload(setup, tmp_path, {"1": {"class_type": "NopeLoader"}})
+    report = modal_worker.check_report(payload, object_info=OBJECT_INFO)
+    assert report["refusals"] == [{
+        "reason": "cpu_import_failed", "node": "NopeLoader", "pack": modal_worker.APP_NAME,
+        "error_class": "ImportError",
+        "fixes": [{"kind": "human", "then_argv": ["astrid", "packs", "install", "NopeLoader"]}]}]
 
 
 # -- the pin and the deployed GPU ------------------------------------------------------------------------
