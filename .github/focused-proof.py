@@ -18,6 +18,7 @@ OFFLINE_CPU_INTEGRATION_FILES = frozenset({
     'tests/integrations/test_machine_provider_contract_cpu.py',
     'tests/integrations/test_remote_machine_cpu.py',
     'tests/integrations/test_modal_generation_cpu.py',
+    'tests/integrations/test_modal_generation_facade_cpu.py',
     'tests/integrations/test_workflow_file_placements_cpu.py',
 })
 
