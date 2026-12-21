@@ -622,7 +622,7 @@ def test_the_worker_image_ships_the_project_metadata_and_every_pack_resource(mon
         assert (root / name).read_bytes() == (REPO_ROOT / name).read_bytes()
     pack = root / "astrid" / "packs" / "cloud_tools"
     assert sorted(path.name for path in pack.iterdir() if path.suffix != ".py") == [
-        "docs", "extensions", "pack.yaml", "worker-manifest.json"]
+        "docs", "extensions", "pack.yaml", "profiles", "worker-manifest.json"]
 
 
 # The container has no installed ``astrid`` distribution: only the mounted sources. ``version.py``
