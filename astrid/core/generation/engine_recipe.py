@@ -54,6 +54,14 @@ _QUALIFIED_ENGINE = re.compile(r"^([a-z][a-z0-9_]*)\.([a-z][a-z0-9-]*)$")
 _PACKS_REF = re.compile(r"^packs/([a-z][a-z0-9_]*)/.+$")
 _PLACEHOLDERS = {"install_root", "python", "comfy_root", "models_root", "host", "port"}
 
+# The platform a planning surface selects when the caller names none; ``engine_cli``'s
+# ``--platform`` default and the bootstrap's sealed selection both read it here.
+DEFAULT_PLATFORM = "linux-x86_64-cu130"
+# R260.1: the bootstrap ZIP seals one selection receipt beside this module, so the packaged
+# CLI binds the same selection identity without carrying pack.yaml or lock bytes.
+_SELECTION_RECEIPT = Path(__file__).resolve().with_name("_bootstrap_selection.json")
+_SELECTION_RECEIPT_SCHEMA = "astrid.engine-selection-receipt.v1"
+
 
 def valid_engine_id(engine: object) -> bool:
     return isinstance(engine, str) and bool(_ENGINE.fullmatch(engine) or _QUALIFIED_ENGINE.fullmatch(engine))
@@ -595,20 +603,12 @@ def _select_recipe(engine: str, platform: str, allowed: _Admission | None
     return recipe, entry, pins
 
 
-def load_recipe_selection(engine: str, platform: str, *, registry: BundledCatalog | None = None) -> tuple[EngineRecipe, str]:
-    """Bind preview to exact declaration bytes and every participating pack manifest.
-
-    The declaration transitively pins the raw recipe and its resource graph.
-    This digest is separate from the canonical recipe/receipt content digest.
-    """
-    allowed = _selected_resources(registry)
+def _selection_inputs(engine: str, platform: str, allowed: _Admission | None
+                      ) -> tuple[EngineRecipe, dict[str, Any], tuple[str, ...], list[DataRef]]:
+    """One selected recipe with the lock refs and the owners that participate in its identity."""
     recipe, entry, pins = _select_recipe(engine, platform, allowed)
-    # The loader already verified the recipe, transitive pins and patches. Locks
-    # are normally deferred until execution; a release preview requires them now.
     locks = [recipe.models_lock]
     locks.extend(env.requirements.packaged_lock for env in recipe.environments if env.requirements.packaged_lock)
-    for ref in locks:
-        _read_ref(ref, allowed=allowed)
     paths = [entry["recipe"]["path"], *(ref.path for ref in pins), *(ref.path for ref in locks),
              *(patch.replacement for patch in recipe.source_patches)]
     owners = {recipe.owner}
@@ -617,14 +617,95 @@ def load_recipe_selection(engine: str, platform: str, *, registry: BundledCatalo
         if owner is None:
             raise RecipeValidationError("selection resource has no pack owner")
         owners.add(owner)
+    return recipe, entry, tuple(sorted(owners)), locks
+
+
+def _owner_manifests(owners: tuple[str, ...], registry: BundledCatalog | None) -> dict[str, str]:
+    """The pack manifest digest of every participating owner, from the registry or the installed tree."""
     if registry is not None:
-        manifests = {e.id: e.manifest.sha256 for e in registry.ordered_entries if e.id in owners}
+        return {e.id: e.manifest.sha256 for e in registry.ordered_entries if e.id in owners}
+    manifests = {}
+    for owner in owners:
+        root = _ROOT / "packs" / owner
+        path = _owner_file(root / "pack.yaml", root, "pack.yaml")
+        manifests[owner] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return manifests
+
+
+def _sealed_selection() -> dict[str, Any] | None:
+    """The bootstrap-sealed selection receipt, when this tree is a packaged CLI tempdir.
+
+    A normal install carries none, and still reads pack.yaml and lock bytes directly.
+    """
+    try:
+        raw = _SELECTION_RECEIPT.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise IntegrityError("bootstrap selection receipt is unreadable", reason='bootstrap selection receipt is unreadable') from exc
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise IntegrityError("bootstrap selection receipt is unreadable", reason='bootstrap selection receipt is unreadable') from exc
+    receipt = _object(parsed, {"schema", "pack_manifests", "verified_locks"}, where="bootstrap selection receipt")
+    if receipt["schema"] != _SELECTION_RECEIPT_SCHEMA:
+        raise IntegrityError("unknown bootstrap selection receipt schema", reason='unknown bootstrap selection receipt schema')
+    for field in ("pack_manifests", "verified_locks"):
+        table = receipt[field]
+        if not isinstance(table, dict) or not table:
+            raise IntegrityError(f"bootstrap selection receipt has no {field}", reason='bootstrap selection receipt is incomplete')
+        for key, value in table.items():
+            _string(key, f"bootstrap selection receipt.{field} key")
+            _digest(value, f"bootstrap selection receipt.{field}.{key}")
+    return receipt
+
+
+def selection_receipt_paths(engine: str, platform: str) -> tuple[str, ...]:
+    """Package-relative pack.yaml and lock paths the sealed selection receipt covers."""
+    _, _, owners, locks = _selection_inputs(engine, platform, None)
+    return tuple(f"packs/{owner}/pack.yaml" for owner in owners) + tuple(ref.path for ref in locks)
+
+
+def build_selection_receipt(engine: str, platform: str) -> dict[str, Any]:
+    """The sealed selection receipt for one bootstrapped planning surface (R260.1).
+
+    Verifies every lock ref and participating pack manifest against the installed tree, so the
+    packaged CLI binds the identical selection identity without carrying their bytes.
+    """
+    _, _, owners, locks = _selection_inputs(engine, platform, None)
+    for ref in locks:
+        _read_ref(ref)
+    return {"schema": _SELECTION_RECEIPT_SCHEMA,
+            "pack_manifests": _owner_manifests(owners, None),
+            "verified_locks": {ref.path: ref.sha256 for ref in locks}}
+
+
+def load_recipe_selection(engine: str, platform: str, *, registry: BundledCatalog | None = None) -> tuple[EngineRecipe, str]:
+    """Bind preview to exact declaration bytes and every participating pack manifest.
+
+    The declaration transitively pins the raw recipe and its resource graph.
+    This digest is separate from the canonical recipe/receipt content digest.
+    """
+    allowed = _selected_resources(registry)
+    recipe, entry, owners, locks = _selection_inputs(engine, platform, allowed)
+    sealed = _sealed_selection()
+    # The loader already verified the recipe, transitive pins and patches. Locks
+    # are normally deferred until execution; a release preview requires them now.
+    # A packaged CLI has no lock bytes to read, so it checks the sealed digests.
+    for ref in locks:
+        if sealed is None:
+            _read_ref(ref, allowed=allowed)
+        elif sealed["verified_locks"].get(ref.path) != ref.sha256:
+            raise IntegrityError(f"bootstrapped selection lock is unverified: {ref.path}", reason='packaged data digest mismatch')
+    if sealed is None:
+        manifests = _owner_manifests(owners, registry)
     else:
         manifests = {}
         for owner in owners:
-            root = _ROOT / "packs" / owner
-            path = _owner_file(root / "pack.yaml", root, "pack.yaml")
-            manifests[owner] = hashlib.sha256(path.read_bytes()).hexdigest()
+            digest = sealed["pack_manifests"].get(owner)
+            if digest is None:
+                raise IntegrityError(f"bootstrapped selection manifest is unverified: {owner}", reason='packaged data is unavailable')
+            manifests[owner] = digest
     identity = [f"{recipe.owner}.{recipe.engine}", platform, entry["declaration_sha256"], manifests]
     return recipe, hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -737,4 +818,5 @@ def engine_health_required_nodes(recipe: EngineRecipe) -> tuple[str, ...]:
 
 __all__ = ["load_recipe_index", "load_recipe", "load_model_lock", "load_recipe_model_lock", "load_pin_set", "pin_set_refs",
            "engine_source_revision", "serialize_recipe", "serialize_model_lock", "recipe_digest",
-           "engine_health_required_nodes"]
+           "engine_health_required_nodes", "build_selection_receipt", "selection_receipt_paths",
+           "DEFAULT_PLATFORM"]

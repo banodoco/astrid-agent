@@ -53,6 +53,37 @@ def _data_files() -> tuple[str, ...]:
     return tuple('astrid/' + path for path in sorted(paths))
 
 
+# R260.1: the packaged CLI binds its engine selection to one sealed receipt rather than
+# pack.yaml and lock bytes, which cannot fit the bootstrap transport budgets.
+_SELECTION_RECEIPT_NAME = 'astrid/core/generation/_bootstrap_selection.json'
+_HELP_ARGV = (('engines', '--help'), ('engines', '-h'),
+              ('engines', 'install', '--help'), ('engines', 'status', '--help'))
+
+
+def _selection_target(argv: tuple[str, ...]) -> tuple[str, str] | None:
+    """The engine and platform this argv selects, or None on a help-only surface."""
+    if argv in _HELP_ARGV:
+        return None
+    platform = engine_recipe.DEFAULT_PLATFORM
+    i = 3
+    while i < len(argv):
+        if argv[i] == '--platform':
+            platform = argv[i + 1]
+            break
+        i += 1 if argv[i] == '--dry-run' else 2
+    return argv[2], platform
+
+
+
+def _selection_receipt(argv: tuple[str, ...]) -> bytes | None:
+    """The sealed selection receipt this argv selects, or None on a help-only surface."""
+    target = _selection_target(argv)
+    if target is None:
+        return None
+    receipt = engine_recipe.build_selection_receipt(*target)
+    return json.dumps(receipt, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+
+
 @dataclass(frozen=True)
 class CliBootstrap:
     schema: Literal['astrid.engine-cli-bootstrap.v1']
@@ -97,6 +128,9 @@ def _validate_argv(argv):
 def build_cli_bootstrap(argv: tuple[str, ...]) -> CliBootstrap:
     _validate_argv(argv)
     root = Path(__file__).resolve().parents[3]
+    if (root / _SELECTION_RECEIPT_NAME).exists():
+        raise IntegrityError('bootstrap closure already carries a selection receipt')
+    receipt = _selection_receipt(argv)
     try:
         data = {}
         for name in (*_FILES, *_data_files()):
@@ -144,6 +178,8 @@ def build_cli_bootstrap(argv: tuple[str, ...]) -> CliBootstrap:
             raise IntegrityError('installed console entry point mismatch')
         for name, content in metadata.items():
             data[f'astrid-{version}.dist-info/{name}'] = content
+        if receipt is not None:
+            data[_SELECTION_RECEIPT_NAME] = receipt
     except (OSError, importlib.metadata.PackageNotFoundError) as exc:
         raise IntegrityError('missing bootstrap closure') from exc
     files = {name: hashlib.sha256(content).hexdigest() for name, content in sorted(data.items())}

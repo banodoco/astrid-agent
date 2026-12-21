@@ -21,7 +21,7 @@ from astrid.core.generation.engine_contracts import (
     EngineError, RecipeValidationError, UnsafePathError, UnsupportedPlacement, UnsupportedPlatform,
     custody_diagnostics, custody_message, engine_reason,
 )
-from astrid.core.generation.engine_recipe import load_recipe, load_recipe_selection
+from astrid.core.generation.engine_recipe import DEFAULT_PLATFORM, load_recipe, load_recipe_selection
 from astrid.core.generation.engine_runner import (
     _disk_anchor, engine_status, install_engine, plan_install,
 )
@@ -39,8 +39,8 @@ def _parser():
     for name in ('install', 'status'):
         command = commands.add_parser(name)
         command.add_argument('engine', help='Engine ID, for example comfyui')
-        command.add_argument('--platform', default='linux-x86_64-cu130',
-                             help='Target platform (default: linux-x86_64-cu130)')
+        command.add_argument('--platform', default=DEFAULT_PLATFORM,
+                             help=f'Target platform (default: {DEFAULT_PLATFORM})')
         command.add_argument('--selection-sha256', help='Require the exact contribution from a verified preview')
         command.add_argument('--placement', choices=('local', 'runpod'), default='local',
                              help='Target placement (default: local)')

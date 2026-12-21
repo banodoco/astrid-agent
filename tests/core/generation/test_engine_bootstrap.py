@@ -46,7 +46,9 @@ def unzip(bundle):
 
 def copy_closure(monkeypatch, tmp_path, *, metadata=True):
     root = Path(bootstrap.__file__).resolve().parents[3]
-    for name in (*bootstrap._FILES, *bootstrap._data_files()):
+    receipt_files = ['astrid/' + name for name in
+                     bootstrap.engine_recipe.selection_receipt_paths(*bootstrap._selection_target(ARGV))]
+    for name in (*bootstrap._FILES, *bootstrap._data_files(), *receipt_files):
         target = tmp_path / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / name, target)
@@ -378,3 +380,46 @@ def test_implicit_local_root_planning_in_bootstrap(tmp_path):
     result = run(bundle, env={**bundle.env, 'HOME': str(Path.home())})
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)['plan']['root'] == root
+
+
+def test_sealed_selection_receipt_matches_direct_selection(monkeypatch, tmp_path):
+    recipes = bootstrap.engine_recipe
+    engine, platform = 'comfyui', recipes.DEFAULT_PLATFORM
+    direct = recipes.load_recipe_selection(engine, platform)[1]
+    receipt = recipes.build_selection_receipt(engine, platform)
+    path = tmp_path / '_bootstrap_selection.json'
+    path.write_text(json.dumps(receipt), encoding='utf-8')
+    monkeypatch.setattr(recipes, '_SELECTION_RECEIPT', path)
+    assert recipes.load_recipe_selection(engine, platform)[1] == direct
+
+    lock = sorted(receipt['verified_locks'])[0]
+    tampered = {**receipt, 'verified_locks': {**receipt['verified_locks'], lock: '0' * 64}}
+    path.write_text(json.dumps(tampered), encoding='utf-8')
+    with pytest.raises(IntegrityError):
+        recipes.load_recipe_selection(engine, platform)
+
+    owner = sorted(receipt['pack_manifests'])[0]
+    unverified = {**receipt, 'pack_manifests': {k: v for k, v in receipt['pack_manifests'].items() if k != owner}}
+    path.write_text(json.dumps(unverified), encoding='utf-8')
+    with pytest.raises(IntegrityError):
+        recipes.load_recipe_selection(engine, platform)
+
+
+def test_bootstrap_seals_the_installed_selection_identity(tmp_path):
+    from astrid.core.generation.engine_local_endpoint import record_engine_root
+
+    record_engine_root('comfyui', str(tmp_path / 'registered'))
+    bundle = bootstrap.build_cli_bootstrap(ARGV)
+    with zipfile.ZipFile(io.BytesIO(unzip(bundle))) as bundle_zip:
+        sealed = json.loads(bundle_zip.read('astrid/core/generation/_bootstrap_selection.json'))
+    assert sealed == bootstrap.engine_recipe.build_selection_receipt('comfyui', bootstrap.engine_recipe.DEFAULT_PLATFORM)
+    assert sealed['pack_manifests'] and sealed['verified_locks']
+    result = run(bundle, env={**bundle.env, 'HOME': str(Path.home())})
+    assert result.returncode == 0, result.stderr
+
+
+def test_bootstrap_refuses_a_planted_selection_receipt(monkeypatch, tmp_path):
+    copy_closure(monkeypatch, tmp_path)
+    (tmp_path / 'astrid/core/generation/_bootstrap_selection.json').write_text('{}', encoding='utf-8')
+    with pytest.raises(IntegrityError):
+        bootstrap.build_cli_bootstrap(ARGV)
