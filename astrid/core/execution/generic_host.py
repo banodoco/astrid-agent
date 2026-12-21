@@ -11059,18 +11059,9 @@ class GenericPackHost:
         execution_deadline: float,
         cancelled: Callable[[], bool],
     ) -> Any:
-        from astrid.packs.wan2gp.local_job import DEFAULT_PLATFORM, model_artifact_digest
-        from astrid.packs.wan2gp.src.driver import compile_host_settings, materialize_host_result
+        from astrid.packs.wan2gp.local_job import materialize_host_result, residency_settings
 
-        settings = compile_host_settings(inputs)
-        # Residency admission rejects a model identified by name alone; the host
-        # completes the compiled request with the engine's own content digest, as
-        # the local binder does for the direct route (Plan 12 W3a).
-        settings.setdefault(
-            "model_artifact_digest",
-            inputs.get("model_artifact_digest")
-            or model_artifact_digest(inputs.get("platform") or DEFAULT_PLATFORM),
-        )
+        settings = residency_settings(inputs)
         evidence = self.invoke_wan_session(
             managed_token,
             settings,

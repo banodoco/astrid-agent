@@ -377,7 +377,7 @@ def _run_wan_session_child() -> int:
                 raise RuntimeError("; ".join(result.errors) or "native Wan job did not succeed")
             generated = list(result.generated_files)
             snapshots = snapshot_native_outputs(generated, spool)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - any native job failure must be reported
             emit({"kind": "error", "birth": birth, "identity": identity,
                   "native_job_id": native_job_id, "error": f"{type(exc).__name__}: {exc}"})
         else:
@@ -410,7 +410,7 @@ def _run_wan_session_child() -> int:
     finally:
         try:
             owner.close()
-        except Exception:
+        except Exception:  # noqa: BLE001 - best-effort session close, the relay is ending
             pass
 
 

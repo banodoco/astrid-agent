@@ -62,6 +62,22 @@ def model_artifact_digest(platform: str = DEFAULT_PLATFORM) -> str:
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def residency_settings(inputs: Mapping[str, Any]) -> dict[str, Any]:
+    """The compiled host settings with the residency model-content digest completed.
+
+    Residency admission refuses a session whose model bytes are named alone, so both the
+    host route and the local binder complete the compiled request with the engine's own
+    content digest before admission (Plan 12 W3a).
+    """
+    settings = compile_host_settings(inputs)
+    settings.setdefault(
+        "model_artifact_digest",
+        inputs.get("model_artifact_digest")
+        or model_artifact_digest(inputs.get("platform") or DEFAULT_PLATFORM),
+    )
+    return settings
+
+
 def _load_native_api(root: Path) -> Any:
     module_path = root / "shared" / "api.py"
     spec = importlib.util.spec_from_file_location("wan2gp_shared_api", module_path)
@@ -107,11 +123,7 @@ def run_dispatched_job(
     """
     inputs = dict(job["inputs"])
     out = Path(job["out"])
-    platform = inputs.get("platform") or DEFAULT_PLATFORM
-    settings = compile_host_settings(inputs)
-    settings["model_artifact_digest"] = (
-        inputs.get("model_artifact_digest") or model_artifact_digest(platform)
-    )
+    settings = residency_settings(inputs)
     out.parent.mkdir(parents=True, exist_ok=True)
     spool = Path(tempfile.mkdtemp(prefix=f"{out.name}.native-", dir=str(out.parent)))
     try:

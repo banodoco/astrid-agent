@@ -98,7 +98,7 @@ POLICY_OPENINGS = {
         "astrid/core/generation/engine_runner_target.py",
         "dispatch",
         "urllib.request.urlopen",
-    ): (1, "fbf36b9ccd73bb59e32f73d476c0a448bff30ade658921839fc146a36f642a4e"),
+    ): (1, "4afe2adc096d389b072bbd76117cc7354dbd8b9bd86a01f11c3caa97e70ba256"),
     ("astrid/core/hivemind/executors/_common.py", "_http_get", "urllib.request.urlopen"): (
         1,
         "65f27fb7de20ddfdfc5e1cc4afed97ecf5ba7afee2632d9f8c0c687ae006ad73",
@@ -184,7 +184,7 @@ POLICY_OPENINGS = {
         "astrid/packs/vibecomfy/extensions/generation.engine/comfyui_engine.py",
         "ComfyUIEngine.probe",
         "urllib.request.urlopen",
-    ): (1, "08f96ea93cf1116368963ef89032da4a905ef138f727f043442fe57bba06fcd1"),
+    ): (1, "5cebf3c13db540de239e0f50cb245e1d16ddaef587ee7e523386a5261b429580"),
 }
 LOOPBACK_HTTP_OPENINGS = {
     ("astrid/core/dev/journey.py", "runtime_request", "urllib.request.urlopen"): (
