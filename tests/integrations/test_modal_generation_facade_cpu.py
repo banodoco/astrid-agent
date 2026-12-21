@@ -35,6 +35,9 @@ from tests.integrations.test_modal_generation_cpu import (
     _probe,
     _sha256,
 )
+from astrid.core.execution import machine_run
+from tests.core.generation.test_placement_refused import OfflineApprover
+from tests.packs.cloud_tools.test_submit import pin  # noqa: F401  (pin fixture: the modal price card)
 
 pytestmark = pytest.mark.integration
 
@@ -88,16 +91,34 @@ def modal_journey(tmp_path, monkeypatch, real_runtime):
         daemon.stop()
 
 
-def test_ordinary_h3_path_runs_through_the_host_and_imports_once(modal_journey, tmp_path):
+def test_ordinary_h3_path_runs_through_the_host_and_imports_once(  # noqa: F811 - the pin fixture
+        modal_journey, tmp_path, monkeypatch, pin):
     """facade.video(entry='h3', placement='modal') builds the graph, the host admits it, media imports once."""
     s = modal_journey
     request = tmp_path / "request.json"
     request.write_bytes(H3_REQUEST_BYTES)
     assert len(H3_REQUEST_BYTES) == 128 and _sha256(request.read_bytes()) == H3_REQUEST_SHA256
 
-    result = GenerationFacade().video(
-        entry="h3", request=str(request), placement="modal",
-        client=s.client, project=s.project, wait=True)
+    # The modal machine is a paid per-call placement: only the host's approval of this exact
+    # call authorises spending, so the creator quotes it first (the one dry run that ends in a
+    # real request digest). The quote names the admitted machine binding and the request digest
+    # the host rechecks; a rolled seed is part of that digest, so the quote's own binding is
+    # replayed into the paid call.
+    selected = machine_run.resolve_machine("modal")
+    owner = selected.binding(
+        pack_roots=(), holds={}, environ={},
+        credentials=lambda name: {"MODAL_TOKEN_ID": "id", "MODAL_TOKEN_SECRET": "secret"}.get(name))
+    approver = OfflineApprover(tmp_path, monkeypatch, account_id=owner.provider_account_ref)
+    facade = GenerationFacade()
+    options = dict(entry="h3", request=str(request), client=s.client, project=s.project)
+    quote = facade.video(placement="modal", wait=False, dry_run=True, **options)["target"]
+    assert quote["paid"] is True and quote["lifecycle"] == "per_call"
+    if "seed" in quote["bound_inputs"]:
+        options["seed"] = quote["bound_inputs"]["seed"]
+    reference = approver.issue(project_id=s.project, provider_binding=quote["provider_binding"],
+                               request_sha256=quote["request_sha256"])
+
+    result = facade.video(placement={"kind": "modal", "approval_ref": reference}, wait=True, **options)
 
     assert result.ok, json.dumps(result.to_dict(), default=str)[:2000]
     # One intercepted spawn per function: the CPU preflight, then the GPU job.
