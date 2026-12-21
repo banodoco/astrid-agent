@@ -287,6 +287,33 @@ def test_runpod_engines_derive_from_engine_declarations():
     assert entries.runpod_engines() == ("comfyui", "wan2gp")
 
 
+
+def test_wan2gp_generate_video_is_a_declared_t2v_entry_unqualified_until_plan_34():
+    """12/W4: the admitted wan2gp engine exposes its Generate action as a t2v entry,
+    and the route stays explicitly unqualified until Plan 34 qualifies it."""
+    from astrid.core.generation.preflight import GenerationReadinessError
+    from astrid.sdk.generation import GenerationFacade
+
+    rows = [row for row in entries.action_entries() if row['id'] == 'wan2gp.generate_video']
+    assert len(rows) == 1
+    (row,) = rows
+    assert row['kind'] == 'video' and row['modes'] == ['t2v']
+    assert row['action'] == 'wan2gp.generate_video'
+    assert [port['name'] for port in row['inputs']] == [
+        'prompt', 'model', 'negative_prompt', 'resolution', 'frames', 'fps',
+        'seed', 'guidance_scale', 'steps', 'loras']
+
+    description = entries.describe_entry('wan2gp.generate_video')
+    assert description['mode'] == 't2v'
+    assert description['availability'] == 'unavailable'
+    assert description['reason'] and description['fix']
+
+    with pytest.raises(GenerationReadinessError) as refusal:
+        GenerationFacade().video(entry='wan2gp.generate_video', prompt='a boat',
+                                 seed=7, frames=16, placement='auto')
+    assert refusal.value.to_envelope()['issues'][0]['code'] == 'generation_route_unqualified'
+
+
 def test_file_map_input_ships_in_the_managed_assets_archive(tmp_path):
     """Plan 32 T6: a {id: path} input is a declared type, and rides the existing managed-assets archive."""
     from astrid.packs.vibecomfy import asset_manifest
