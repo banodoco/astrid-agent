@@ -382,7 +382,8 @@ def _decode_at(rate: str, *, frames: int = 47, samples: int = 62650):
     return decode
 
 
-def _declared_source_loaded(*, class_type: str, source_inputs: dict, extra_classes: tuple = ()):
+def _declared_source_loaded(*, class_type: str, source_inputs: dict, extra_classes: tuple = (),
+                            extra_nodes: tuple = ()):
     """A loaded workflow whose declared source input targets ``class_type``."""
 
     class Workflow:
@@ -404,6 +405,10 @@ def _declared_source_loaded(*, class_type: str, source_inputs: dict, extra_class
                 str(90 + index): {"class_type": name, "inputs": {}}
                 for index, name in enumerate(extra_classes)
             })
+            api.update({
+                str(80 + index): {"class_type": name, "inputs": dict(node_inputs)}
+                for index, (name, node_inputs) in enumerate(extra_nodes)
+            })
             return api
 
     return SimpleNamespace(
@@ -417,7 +422,8 @@ def _declared_source_loaded(*, class_type: str, source_inputs: dict, extra_class
     )
 
 
-def _declared_source_receipt(monkeypatch, tmp_path, *, class_type, source_inputs, extra_classes=()):
+def _declared_source_receipt(monkeypatch, tmp_path, *, class_type, source_inputs, extra_classes=(),
+                             extra_nodes=()):
     workflow = tmp_path / "workflow.py"
     workflow.write_text("workflow = 'fixture'", encoding="utf-8")
     source = tmp_path / "clip.mp4"
@@ -426,6 +432,7 @@ def _declared_source_receipt(monkeypatch, tmp_path, *, class_type, source_inputs
         "astrid.packs.vibecomfy.production_engine.load_workflow_path",
         lambda *_args, **_kwargs: _declared_source_loaded(
             class_type=class_type, source_inputs=source_inputs, extra_classes=extra_classes,
+            extra_nodes=extra_nodes,
         ),
     )
     monkeypatch.setattr(preflight, "_run_checked", _decode_at("24/1"))
@@ -506,3 +513,14 @@ def test_declared_source_bindings_include_video_semantics_inputs():
     })
 
     assert preflight._declared_source_bindings(workflow) == frozenset({"source_video", "clip"})
+
+
+def test_timing_requirement_reads_the_declared_source_node_not_another_rate(monkeypatch, tmp_path):
+    """The requirement is the rate the declared source node carries, not any rate in the graph."""
+
+    receipt = _declared_source_receipt(
+        monkeypatch, tmp_path, class_type="LoadVideoFFmpeg", source_inputs={"force_rate": 24},
+        extra_nodes=(("BasicScheduler", {"force_rate": 30}),),
+    )
+
+    assert receipt["source_av"]["fps"] == 24
