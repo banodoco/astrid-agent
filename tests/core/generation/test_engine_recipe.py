@@ -342,6 +342,7 @@ def test_whisper_is_workflow_scoped_not_shared_engine_health(platform):
 
     assert "Apply Whisper" not in required
     assert facts["healthy"] is True
+    assert facts["required_nodes_present"] is True
 
 
 # Declared engine identity and admitted snapshots (Plan 12 W1). A contribution is
