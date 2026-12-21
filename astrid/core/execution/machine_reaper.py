@@ -14,7 +14,6 @@ from __future__ import annotations
 import logging
 import os
 import re
-import sqlite3
 import sys
 import threading
 import time
@@ -24,7 +23,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 
-from astrid.core.execution.machine_attempts import journal_directory
 
 #: How often the host reaps while it serves.
 REAP_INTERVAL_S = 600.0
@@ -69,8 +67,14 @@ def read_call_records() -> list[CallRecord]:
     before and after. No journal, or one written before calls carried a
     lifetime, holds no records.
     """
+    import sqlite3
+
     from astrid.core.execution.generic_host import GenericPackHost
-    from astrid.core.execution.machine_attempts import MachineRunError, SQLiteMachineAttemptJournal
+    from astrid.core.execution.machine_attempts import (
+        MachineRunError,
+        SQLiteMachineAttemptJournal,
+        journal_directory,
+    )
     from astrid.core.foundation.paths import REPO_ROOT
 
     directory = journal_directory()
