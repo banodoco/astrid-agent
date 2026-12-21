@@ -19,6 +19,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from astrid.core.generation.baked_object_info import (
     BAKED_DIR,
@@ -36,18 +37,36 @@ PORT = 8189
 WAIT_S = 600.0
 
 
+def _loopback_object_info_url(port: int) -> str:
+    """Return the owned loopback ``/object_info`` URL, or refuse any other target.
+
+    The build layer talks only to the ComfyUI server this module started on this
+    machine's ``127.0.0.1``. A literal loopback host, an explicit port and a bare
+    ``/object_info`` path are the whole caller contract sealed by
+    ``tests/test_721_http_policy_guard.py``.
+    """
+    url = f"http://127.0.0.1:{port}/object_info"
+    parsed = urlsplit(url)
+    if (parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or parsed.port is None
+            or parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment):
+        raise ValueError("bake capture requires the owned loopback ComfyUI endpoint")
+    return url
+
+
 def capture_object_info(*, port: int = PORT, models_root: str = MODELS_MOUNT,
                         wait_s: float = WAIT_S) -> dict[str, Any]:
     """Start ComfyUI on the CPU at ``/comfy``, read its ``/object_info`` once, and stop it."""
     command = [sys.executable, "main.py", "--cpu", "--listen", "127.0.0.1", "--port", str(port),
                "--disable-comfy-compiler", "--models-directory", models_root]
+    url = _loopback_object_info_url(port)
     with subprocess.Popen(command, cwd=COMFY_ROOT, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL) as server:
         try:
             deadline = time.monotonic() + wait_s
             while True:
                 try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/object_info", timeout=5) as response:
+                    with urllib.request.urlopen(url, timeout=5) as response:
                         return json.load(response)
                 except (urllib.error.URLError, OSError, ValueError):
                     if time.monotonic() > deadline:
