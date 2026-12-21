@@ -26,6 +26,7 @@ from astrid.core.generation.baked_object_info import (
     parity_holds,
     read_baked_manifest,
     read_sealed_object_info,
+    sealed_object_info_sha256,
     write_baked_manifest,
 )
 
@@ -164,3 +165,31 @@ def test_binding_the_seal_changes_the_commitment_digest():
     assert bind_object_info(proposal, object_info_sha256=SEAL)["digest"] == bound_a["digest"]
     with pytest.raises(BakedManifestError):
         bind_object_info(proposal, object_info_sha256="nope")
+
+
+def test_binding_the_seal_survives_the_frozen_authority_and_moves_the_digest():
+    """R1.1: the production freeze/validate path keeps the seal, so a rebuilt image cannot reuse approval."""
+    from astrid.core.execution.build_commitment import (
+        freeze_proposal_authority,
+        retain_context,
+        validate_proposal,
+    )
+
+    proposal = {"version": 1, "namespace": "h3_av.build.v1", "digest": "sha256:" + "11" * 32,
+                "output_roles": ["vibecomfy_run:0"]}
+    other = "sha256:" + "cd" * 32
+    auth_a = freeze_proposal_authority(None, bind_object_info(proposal, object_info_sha256=SEAL))
+    auth_b = freeze_proposal_authority(None, bind_object_info(proposal, object_info_sha256=other))
+
+    assert auth_a["build_commitment"]["object_info_sha256"] == SEAL
+    assert validate_proposal(auth_a["build_commitment"])["object_info_sha256"] == SEAL
+    ctx_a = retain_context(auth_a, task_id="t", attempt_id="a")
+    ctx_b = retain_context(auth_b, task_id="t", attempt_id="a")
+    assert ctx_a is not None and ctx_b is not None
+    assert ctx_a.digest != ctx_b.digest
+
+
+def test_the_sealed_digest_is_read_from_the_baked_dir(tmp_path):
+    write_baked_manifest(tmp_path / MANIFEST_NAME, object_info_sha256=SEAL)
+    assert sealed_object_info_sha256(tmp_path) == SEAL
+    assert sealed_object_info_sha256(tmp_path / "absent") is None
