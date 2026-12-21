@@ -46,10 +46,9 @@ def _data_files() -> tuple[str, ...]:
     paths = set(engine_recipe.declaration_paths())
     for entry in engine_recipe.load_recipe_index().entries:
         recipe = engine_recipe.load_recipe(entry.engine, entry.platform)
-        paths.add(entry.recipe.path)
-        paths.update(ref.path for ref in engine_recipe.pin_set_refs(recipe.pins))
-        paths.add(recipe.models_lock.path)
-        paths.update(patch.replacement for patch in recipe.source_patches)
+        files, owners = engine_recipe.selection_files(recipe, entry.recipe.path)
+        paths.update(files)
+        paths.update(f'packs/{owner}/pack.yaml' for owner in owners)
     return tuple('astrid/' + path for path in sorted(paths))
 
 

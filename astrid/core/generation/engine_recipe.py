@@ -595,6 +595,25 @@ def _select_recipe(engine: str, platform: str, allowed: _Admission | None
     return recipe, entry, pins
 
 
+def selection_files(recipe: EngineRecipe, recipe_path: str) -> tuple[tuple[str, ...], frozenset[str]]:
+    """The package-relative files and pack owners a release preview reads for one recipe.
+
+    Shared with the finite bootstrap closure so the packaged dry-run CLI opens
+    exactly the paths ``load_recipe_selection`` later reads.
+    """
+    locks = [recipe.models_lock, *(env.requirements.packaged_lock for env in recipe.environments
+                                   if env.requirements.packaged_lock is not None)]
+    paths = [recipe_path, *(ref.path for ref in pin_set_refs(recipe.pins)), *(ref.path for ref in locks),
+             *(patch.replacement for patch in recipe.source_patches)]
+    owners = {recipe.owner}
+    for path in paths:
+        owner = _packs_owner(path)
+        if owner is None:
+            raise RecipeValidationError("selection resource has no pack owner")
+        owners.add(owner)
+    return tuple(paths), frozenset(owners)
+
+
 def load_recipe_selection(engine: str, platform: str, *, registry: BundledCatalog | None = None) -> tuple[EngineRecipe, str]:
     """Bind preview to exact declaration bytes and every participating pack manifest.
 
@@ -609,14 +628,7 @@ def load_recipe_selection(engine: str, platform: str, *, registry: BundledCatalo
     locks.extend(env.requirements.packaged_lock for env in recipe.environments if env.requirements.packaged_lock)
     for ref in locks:
         _read_ref(ref, allowed=allowed)
-    paths = [entry["recipe"]["path"], *(ref.path for ref in pins), *(ref.path for ref in locks),
-             *(patch.replacement for patch in recipe.source_patches)]
-    owners = {recipe.owner}
-    for path in paths:
-        owner = _packs_owner(path)
-        if owner is None:
-            raise RecipeValidationError("selection resource has no pack owner")
-        owners.add(owner)
+    _, owners = selection_files(recipe, entry["recipe"]["path"])
     if registry is not None:
         manifests = {e.id: e.manifest.sha256 for e in registry.ordered_entries if e.id in owners}
     else:
