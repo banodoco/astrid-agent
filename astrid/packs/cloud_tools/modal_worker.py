@@ -383,8 +383,7 @@ def worker_image(recipe: Mapping[str, Any] | None = None,
         image.add_local_python_source("astrid", ignore=[], copy=True)
         .add_local_file(str(checkout / "pyproject.toml"), f"{AGENT_MOUNT}/pyproject.toml", copy=True)
         .add_local_file(str(checkout / "runtime.lock.json"), f"{AGENT_MOUNT}/runtime.lock.json", copy=True)
-        .run_commands(baked_manifest_command(recipe))
-        .run_commands(bake_command())
+        .run_commands(baked_manifest_command(recipe), bake_command())
     )
     return image if overlay is None else image.run_commands(overlay_marker_command(overlay))
 
