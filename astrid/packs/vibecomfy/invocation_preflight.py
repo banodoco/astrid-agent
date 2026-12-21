@@ -386,12 +386,16 @@ def _assert_reachable_prompt(
             )
 
 
+def _public_inputs(workflow: Any) -> Mapping[str, Any]:
+    """The public input contract the admitted workflow declares."""
+    return getattr(workflow, "inputs", None) or {}
+
+
 def _declared_source_bindings(workflow: Any) -> frozenset[str]:
     """Public input names the admitted workflow declares for its source media."""
-    public_inputs = getattr(workflow, "inputs", None) or {}
     return frozenset(
         str(name)
-        for name, spec in public_inputs.items()
+        for name, spec in _public_inputs(workflow).items()
         if str(name) in _MEDIA_INPUT_NAMES
         or str(getattr(spec, "media_semantics", "") or "").lower() == "video"
     )
@@ -405,7 +409,7 @@ def _declared_source_timing(workflow: Any, api: Mapping[str, Any]) -> int | None
     declares no positive rate has no timing requirement, so its source is left
     unmeasured. No generator is named.
     """
-    public_inputs = getattr(workflow, "inputs", None) or {}
+    public_inputs = _public_inputs(workflow)
     for name in sorted(_MEDIA_INPUT_NAMES):
         spec = public_inputs.get(name)
         node = api.get(str(getattr(spec, "node_id", "")))

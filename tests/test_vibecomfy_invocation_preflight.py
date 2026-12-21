@@ -483,3 +483,26 @@ def test_source_av_rejects_silent_video(monkeypatch, tmp_path):
 
     with pytest.raises(preflight.InvocationPreflightError, match="H3_SOURCE_AV_MISSING_AUDIO"):
         preflight.measure_source_av(source)
+
+
+@pytest.mark.parametrize("field", ["fps", "frame_rate"])
+def test_declared_timing_reads_every_declared_rate_widget(monkeypatch, tmp_path, field):
+    """Any of the declared rate widgets is an admitted timing requirement."""
+
+    receipt = _declared_source_receipt(
+        monkeypatch, tmp_path, class_type="LoadVideoFFmpeg", source_inputs={field: 24},
+    )
+
+    assert receipt["source_av"]["fps"] == 24
+
+
+def test_declared_source_bindings_include_video_semantics_inputs():
+    """A source declared by media semantics is a source binding, not only the canonical name."""
+    workflow = SimpleNamespace(inputs={
+        "source_video": SimpleNamespace(media_semantics="video"),
+        "clip": SimpleNamespace(media_semantics="video"),
+        "image": SimpleNamespace(media_semantics="image"),
+        "prompt": SimpleNamespace(media_semantics=""),
+    })
+
+    assert preflight._declared_source_bindings(workflow) == frozenset({"source_video", "clip"})
