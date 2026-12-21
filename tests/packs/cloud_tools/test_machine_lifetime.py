@@ -238,9 +238,9 @@ def test_reap_stops_unowned_and_overdue_tagged_machines_only():
 
 def test_tag_round_trips_and_refuses_every_other_value():
     tag = machine_tag("task:attempt", 900)
+    assert tag == "v1:900:task:attempt"
     assert parse_machine_tag(tag) == ("task:attempt", 900.0)
-    for foreign in (None, 7, "", "astrid.generation.machine/v2:job:10", "astrid.generation.machine/v1:job:0",
-                    "astrid.generation.machine/v1::10", "astrid.generation.machine/v1:job:x", "other:job:10"):
+    for foreign in (None, 7, "", "v2:900:job", "v1:0:job", "v1::10", "v1:job:x", "v1:900:", "other:job:10"):
         assert parse_machine_tag(foreign) is None
     with pytest.raises(MachineLifetimeUndeclared):
         machine_tag("task", 0)
@@ -421,7 +421,7 @@ def test_runpod_reaper_reports_a_pod_that_remains_after_termination(monkeypatch)
     from runpod_lifecycle.errors import CleanupPendingError
 
     def still_listed(pod_id):  # the provider accepted the stop but still lists the pod
-        raise CleanupPendingError(pod_id)
+        raise CleanupPendingError(pod_id, "pod still listed by the provider after terminate")
 
     _lifecycle(monkeypatch, pods=pods, on_terminate=still_listed)
     assert reap(rp.RunPodReaper("key", clock=lambda: 5_000.0), live=[], now=5_000.0) == [
@@ -429,16 +429,10 @@ def test_runpod_reaper_reports_a_pod_that_remains_after_termination(monkeypatch)
     assert [pod["id"] for pod in pods] == ["lingering"]  # still there, so not confirmed stopped
 
 
-#: The pinned runpod-lifecycle (f96b87b) source, read by path: the shared test
-#: environment still installs the previous pin, which has no ``machine_tag``.
-REFERENCE_LIFECYCLE = Path("/tmp/claude-0/s/692633198509/scratchpad/lifecycle/rl/src/runpod_lifecycle")
-
-
 def test_runpod_reaper_calls_the_pinned_lifecycle_with_its_real_signatures(monkeypatch):
-    source = REFERENCE_LIFECYCLE
-    if not (source / "machine_tag.py").is_file():
-        pytest.skip(f"the pinned runpod-lifecycle source is not checked out at {source}")
-    # Load the real modules by path under a private package name; nothing is installed.
+    # The pinned runpod-lifecycle (pyproject's git pin) is what this interpreter installs: load it
+    # by path under a private package name, so the reaper's own import resolves to the real modules.
+    source = Path(importlib.import_module("runpod_lifecycle").__file__).resolve().parent
     package = importlib.machinery.ModuleSpec("_pinned_runpod_lifecycle", loader=None, is_package=True)
     package.submodule_search_locations = [str(source)]
     monkeypatch.setitem(sys.modules, package.name, importlib.util.module_from_spec(package))
@@ -455,7 +449,8 @@ def test_runpod_reaper_calls_the_pinned_lifecycle_with_its_real_signatures(monke
         {"id": "foreign", "desiredStatus": "RUNNING", "env": ["ASTRID_MACHINE_TAG=other-tool:job:10"]},
         {"id": "malformed", "desiredStatus": "RUNNING", "env": ["ASTRID_MACHINE_TAG=v1:99999999:j"]},
         {"id": "exited", "desiredStatus": "EXITED", "env": ["ASTRID_MACHINE_TAG=" + machine_tag("t:8", 30)]},
-        {"id": "tagged", "desiredStatus": "RUNNING", "env": ["ASTRID_MACHINE_TAG=" + machine_tag("t:9", 30)]},
+        {"id": "tagged", "desiredStatus": "RUNNING", "env": ["ASTRID_MACHINE_TAG=" + machine_tag("t:9", 30)],
+         "runtime": {"uptimeInSeconds": 0}},
     ]
     monkeypatch.setattr(real_api, "list_pods", lambda api_key: [dict(pod) for pod in account] if api_key == "key" else [])
     real_terminate = inspect.signature(real_api.terminate_pod)
