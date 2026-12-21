@@ -2264,7 +2264,12 @@ def test_two_jobs_retain_verified_managed_launch_refresh(machine_case, monkeypat
         payload = {'task_id': job['task_identity'], 'attempt_id': job['attempt_identity'],
                    'evidence': {'producer': {'attempt': {'record': {'managed_engine_preparation': report}}}}}
         path = root + '/out/manifest.json'
-        c.pod.files[path] = json.dumps({'managed_generation_result': payload}).encode()
+        c.pod.files[path] = json.dumps({
+            'outputs': [{'path': 'artifacts/cpu.png', 'name': 'take', 'role': 'result',
+                         'is_primary': True,
+                         'content_hash': 'sha256:' + hashlib.sha256(b'png-bytes').hexdigest(),
+                         'bytes': len(b'png-bytes')}],
+            'managed_generation_result': payload}).encode()
         manifest_path = root + '/out/' + rm.MANIFEST_NAME
         manifest = json.loads(c.pod.files[manifest_path])
         manifest['files']['manifest.json'] = {'sha256': hashlib.sha256(c.pod.files[path]).hexdigest(),

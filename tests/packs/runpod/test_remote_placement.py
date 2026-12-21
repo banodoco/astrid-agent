@@ -256,7 +256,12 @@ def _fake_generate(pod: "FakePod", command: str) -> str:
     root = argv[argv.index("--job") + 1].rsplit("/", 1)[0]
     out = f"{root}/out"
     pod.files[f"{root}/progress.json"] = b'{"phase": "fetch"}'
-    tree = {f"{out}/artifacts/cpu.png": b"png-bytes", f"{out}/manifest.json": b'{"outputs": []}'}
+    receipt = {"outputs": [{"path": "artifacts/cpu.png", "name": "take", "role": "result",
+                            "is_primary": True,
+                            "content_hash": "sha256:" + _sha(b"png-bytes"),
+                            "bytes": len(b"png-bytes")}]}
+    tree = {f"{out}/artifacts/cpu.png": b"png-bytes",
+            f"{out}/manifest.json": json.dumps(receipt).encode()}
     pod.files.update(tree)
     files = {path[len(out) + 1:]: {"sha256": _sha(data), "size": len(data)} for path, data in tree.items()}
     body = json.dumps({"schema_version": 1, "files": files}, sort_keys=True, indent=2) + "\n"
