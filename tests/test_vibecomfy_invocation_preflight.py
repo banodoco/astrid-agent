@@ -363,3 +363,123 @@ def test_invocation_preflight_rejects_unsafe_and_disconnected_prompt_bindings(
         preflight.preflight_invocation(
             workflow, run_inputs={"source_video": "clip.mp4"}
         )
+
+
+def _decode_at(rate: str, *, frames: int = 47, samples: int = 62650):
+    """A decoder that reports ``rate`` and returns ``frames``/``samples`` of payload."""
+
+    def decode(argv: list[str], *, label: str) -> bytes:
+        if argv[0] == "ffprobe":
+            return (
+                '{"streams":[{"r_frame_rate":"%s","avg_frame_rate":"%s"}]}' % (rate, rate)
+            ).encode()
+        if "rawvideo" in argv:
+            return b"\0" * (frames * 4)
+        if "f32le" in argv:
+            return b"\0" * (samples * 4 * 2)
+        raise AssertionError((label, argv))
+
+    return decode
+
+
+def _declared_source_loaded(*, class_type: str, source_inputs: dict, extra_classes: tuple = ()):
+    """A loaded workflow whose declared source input targets ``class_type``."""
+
+    class Workflow:
+        inputs = {
+            "source_video": SimpleNamespace(node_id="7", field="video", media_semantics="video"),
+        }
+        outputs = [SimpleNamespace(node_id="3")]
+        edges = [SimpleNamespace(from_node="7", to_node="3")]
+
+        def compile(self, _kind, *, run_inputs):
+            api = {
+                "7": {
+                    "class_type": class_type,
+                    "inputs": {**source_inputs, "video": run_inputs["source_video"]},
+                },
+                "3": {"class_type": "Output", "inputs": {}},
+            }
+            api.update({
+                str(90 + index): {"class_type": name, "inputs": {}}
+                for index, name in enumerate(extra_classes)
+            })
+            return api
+
+    return SimpleNamespace(
+        resolved=SimpleNamespace(
+            workflow=Workflow(),
+            workflow_identity="fixture",
+            revision_id="rev-1",
+            semantic_digest="sha256:" + "1" * 64,
+        ),
+        workflow_content_digest="sha256:" + "2" * 64,
+    )
+
+
+def _declared_source_receipt(monkeypatch, tmp_path, *, class_type, source_inputs, extra_classes=()):
+    workflow = tmp_path / "workflow.py"
+    workflow.write_text("workflow = 'fixture'", encoding="utf-8")
+    source = tmp_path / "clip.mp4"
+    source.write_bytes(b"source")
+    monkeypatch.setattr(
+        "astrid.packs.vibecomfy.production_engine.load_workflow_path",
+        lambda *_args, **_kwargs: _declared_source_loaded(
+            class_type=class_type, source_inputs=source_inputs, extra_classes=extra_classes,
+        ),
+    )
+    monkeypatch.setattr(preflight, "_run_checked", _decode_at("24/1"))
+    return preflight.preflight_invocation(
+        workflow, run_inputs={"source_video": "clip.mp4"}, source_video_path=source,
+    )
+
+
+def test_source_timing_requirement_comes_from_the_admitted_graph(monkeypatch, tmp_path):
+    """A graph is measured from the rate it declares, not from a class name."""
+
+    receipt = _declared_source_receipt(
+        monkeypatch, tmp_path, class_type="LoadVideoFFmpeg", source_inputs={"force_rate": 24},
+    )
+
+    assert receipt["source_av"]["fps"] == 24
+    assert receipt["source_av"]["video_frames"] == 47
+
+
+def test_unrelated_h3_like_class_declares_no_source_timing(monkeypatch, tmp_path):
+    """A class whose name merely resembles a generator's is not a timing requirement."""
+
+    receipt = _declared_source_receipt(
+        monkeypatch, tmp_path, class_type="LoadVideo", source_inputs={},
+        extra_classes=("ExampleH3Notation",),
+    )
+
+    assert "source_av" not in receipt
+
+
+def test_raw_workflow_without_a_declared_source_rate_is_unmeasured(monkeypatch, tmp_path):
+    """A graph that declares no rate keeps its source unmeasured."""
+
+    receipt = _declared_source_receipt(
+        monkeypatch, tmp_path, class_type="VHS_LoadVideo", source_inputs={"force_rate": 0},
+    )
+
+    assert "source_av" not in receipt
+
+
+def test_source_av_rejects_silent_video(monkeypatch, tmp_path):
+    source = tmp_path / "silent.mp4"
+    source.write_bytes(b"source")
+
+    def decode(argv: list[str], *, label: str) -> bytes:
+        if argv[0] == "ffprobe":
+            return b'{"streams":[{"r_frame_rate":"24/1","avg_frame_rate":"24/1"}]}'
+        if "rawvideo" in argv:
+            return b"\0" * (47 * 4)
+        raise preflight.InvocationPreflightError(
+            f"{label}: Stream map '0:a:0' matches no streams."
+        )
+
+    monkeypatch.setattr(preflight, "_run_checked", decode)
+
+    with pytest.raises(preflight.InvocationPreflightError, match="H3_SOURCE_AV_MISSING_AUDIO"):
+        preflight.measure_source_av(source)

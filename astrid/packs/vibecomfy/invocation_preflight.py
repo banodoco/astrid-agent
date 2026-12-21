@@ -58,7 +58,11 @@ _MEDIA_FIELDS = frozenset({
     "audio", "image", "mask", "video", "videopreview", "filename",
 })
 _MEDIA_INPUT_NAMES = frozenset({"source_video"})
-_VIDEO_CLASS_MARKERS = ("VHS_LoadVideo", "LoadVideo")
+# Frame-rate widgets a graph may declare on the node its source input targets.
+_SOURCE_TIMING_FIELDS = ("force_rate", "fps", "frame_rate")
+# The lineage kind an archive records for an asset that is its own raw bytes
+# rather than a preparation of them.
+_RAW_SOURCE_LINEAGE = "source_bytes"
 _UNRESOLVED_PLACEHOLDER = re.compile(
     r"(?:\{\{[^{}]+\}\}|\$\{[^{}]+\}|<(?:(?:PROMPT|SOURCE|TODO)[^>]*)>|__[A-Z][A-Z0-9_]+__)",
     re.IGNORECASE,
@@ -382,14 +386,45 @@ def _assert_reachable_prompt(
             )
 
 
-def _is_h3_workflow(api: Mapping[str, Any]) -> bool:
-    classes = {
-        str(node.get("class_type") or "")
-        for node in api.values()
-        if isinstance(node, Mapping)
-    }
-    return any("H3" in value for value in classes) and any(
-        any(marker in value for marker in _VIDEO_CLASS_MARKERS) for value in classes
+def _declared_source_bindings(workflow: Any) -> frozenset[str]:
+    """Public input names the admitted workflow declares for its source media."""
+    public_inputs = getattr(workflow, "inputs", None) or {}
+    return frozenset(
+        str(name)
+        for name, spec in public_inputs.items()
+        if str(name) in _MEDIA_INPUT_NAMES
+        or str(getattr(spec, "media_semantics", "") or "").lower() == "video"
+    )
+
+
+def _declared_source_timing(workflow: Any, api: Mapping[str, Any]) -> int | None:
+    """The frame rate the admitted graph requires of its declared source input.
+
+    The requirement is read from the workflow's own contract: the public input
+    the host stages a source for and the node that input targets. A graph that
+    declares no positive rate has no timing requirement, so its source is left
+    unmeasured. No generator is named.
+    """
+    public_inputs = getattr(workflow, "inputs", None) or {}
+    for name in sorted(_MEDIA_INPUT_NAMES):
+        spec = public_inputs.get(name)
+        node = api.get(str(getattr(spec, "node_id", "")))
+        inputs = node.get("inputs") if isinstance(node, Mapping) else None
+        if not isinstance(inputs, Mapping):
+            continue
+        for field in _SOURCE_TIMING_FIELDS:
+            value = inputs.get(field)
+            if type(value) is int and value > 0:
+                return value
+    return None
+
+
+def _is_prepared_source(record: Mapping[str, Any]) -> bool:
+    """True when the archive declares this asset a prepared copy, not raw source bytes."""
+    lineage = record.get("lineage")
+    return isinstance(lineage, Mapping) and str(lineage.get("kind") or "") not in (
+        "",
+        _RAW_SOURCE_LINEAGE,
     )
 
 
@@ -505,8 +540,10 @@ def preflight_invocation(
     }
     if expected_prompt is not None:
         receipt["expected_prompt"] = expected_prompt
-    if source_video_path is not None and _is_h3_workflow(api):
-        receipt["source_av"] = measure_source_av(source_video_path).to_dict()
+    if source_video_path is not None:
+        source_fps = _declared_source_timing(workflow, api)
+        if source_fps is not None:
+            receipt["source_av"] = measure_source_av(source_video_path, fps=source_fps).to_dict()
     return receipt
 
 
@@ -639,14 +676,17 @@ def verify_admitted_invocation_receipt(
                 # without writing engine files or contacting a target.
                 archive = read_archive(inputs["managed_assets"])
                 bindings = resolve_inputs(archive.manifest, bindings)
-                # Only an H3 prepared source is both the worker's source_video and the
-                # archive's source asset; any other pairing is still a duplicate.
+                # A prepared copy of a source input the admitted workflow declares is
+                # both the worker's source_video and the archive's source asset; the
+                # staged file must be exactly its bytes. Any other pairing is still a
+                # duplicate.
+                declared_sources = _declared_source_bindings(loaded.resolved.workflow)
                 archive_source_digests = [
                     str(record.get("sha256"))
                     for record in archive.manifest.get("assets", ())
-                    if isinstance(record, Mapping) and record.get("binding") == "source_video"
-                    and isinstance(record.get("lineage"), Mapping)
-                    and record["lineage"].get("kind") == "h3_source_conform"
+                    if isinstance(record, Mapping)
+                    and str(record.get("binding")) in declared_sources
+                    and _is_prepared_source(record)
                 ]
             if inputs.get("source_video"):
                 if supplied_source_video:
@@ -654,8 +694,8 @@ def verify_admitted_invocation_receipt(
                         "bytes_unrecomputable", admitted="<duplicate source_video>", receipt="<provided>",
                     )
                 if archive_source_digests:
-                    # A prepared (H3) source is the worker's source_video and also the
-                    # archive's source_video graph asset. The graph is bound to the
+                    # A prepared source is the worker's source_video and also the
+                    # archive's declared source asset. The graph is bound to the
                     # asset's own member name (the host's own preflight does the same),
                     # so the staged file must be exactly that asset's bytes.
                     import hashlib
