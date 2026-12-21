@@ -213,6 +213,37 @@ def test_third_party_contribution_to_the_retired_point_is_isolated():
     assert quarantined["reason"] == "stale_third_party_point"
 
 
+def test_unrelated_third_party_contribution_is_preserved():
+    """Only a contribution to the retired point is isolated; an unrelated one survives."""
+    state = _state(
+        points={"h3_av.provider": {"owner": HOST_RETIRED}, "vendor.point": {"owner": "vendor"}},
+        origins={"vendor": "external"},
+        contributions=[
+            {"id": "vendor.stale", "pack": "vendor", "point": "h3_av.provider"},
+            {"id": "vendor.keep", "pack": "vendor", "point": "vendor.point"},
+        ],
+    )
+    plan = plan_migration(state)
+    assert plan.status == "migrated"
+    assert plan.state["contributions"] == [
+        {"id": "vendor.keep", "pack": "vendor", "point": "vendor.point"}]
+    assert [row["id"] for row in plan.state["quarantined"]] == ["vendor.stale"]
+
+
+def test_unrelated_packs_and_points_are_left_alone():
+    """The map moves only the identities it names; everything else keeps its id and origin."""
+    state = _legacy_host_state()
+    state["packs"]["ramp"] = {"id": "ramp"}
+    state["origins"]["ramp"] = "default"
+    state["points"]["ramp.strength"] = {"owner": "ramp"}
+    state["contributions"].append({"id": "ramp.strength", "pack": "ramp", "point": "ramp.strength"})
+    plan = plan_migration(state)
+    assert plan.state["packs"]["ramp"] == {"id": "ramp"}
+    assert plan.state["origins"]["ramp"] == "default"
+    assert plan.state["points"]["ramp.strength"] == {"owner": "ramp"}
+    assert {"id": "ramp.strength", "pack": "ramp", "point": "ramp.strength"} in plan.state["contributions"]
+
+
 # ---------------------------------------------------------------------------
 # Immutable evidence, the approved take and rollback
 # ---------------------------------------------------------------------------
@@ -231,6 +262,16 @@ def test_legacy_approved_take_without_a_clip_is_carried_unchanged():
     assert plan.state["takes"] == state["takes"]
     assert "clip" not in plan.state["takes"][0]
     assert any(action.kind == "preserve_take" for action in plan.actions)
+
+
+def test_legacy_take_with_a_clip_is_carried_through_without_conversion():
+    """Shot conversion stays with the SDK owner: a take that already carries a clip is untouched."""
+    state = _legacy_host_state()
+    state["takes"] = [*state["takes"], {"id": "shot-2", "status": "approved", "clip": {"id": "clip-1"}}]
+    plan = plan_migration(state)
+    assert plan.state["takes"] == state["takes"]
+    assert plan.state["takes"][1]["clip"] == {"id": "clip-1"}
+    assert [action.subject for action in plan.actions if action.kind == "preserve_take"] == ["shot-1"]
 
 
 def test_interrupted_rollback_restores_the_complete_prior_set():
