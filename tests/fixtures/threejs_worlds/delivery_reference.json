@@ -1,0 +1,38 @@
+{
+  "mixed": {
+    "camera": {"start_frame": 180, "end_frame": 210, "fps": 30},
+    "canvas": [320, 180, 30],
+    "clips": [
+      {"id": "world_180_210", "at": 0.0, "from": 63.0, "to": 65.0, "hold": null, "speed": 2},
+      {"id": "title_180_210", "at": 0.0, "from": null, "to": null, "hold": 1.0, "speed": 1},
+      {"id": "pulse_180_210", "at": 0.2, "from": 1.0, "to": 2.2, "hold": null, "speed": 2}
+    ],
+    "frame_times": {
+      "source_window_start_seconds": 6.0,
+      "source_window_end_seconds": 7.0,
+      "duration_seconds": 1.0
+    }
+  },
+  "flat_2d": {
+    "camera": {"start_frame": 180, "end_frame": 210, "fps": 30},
+    "canvas": [320, 180, 30],
+    "clips": [
+      {"id": "title_180_210", "at": 0.0, "from": null, "to": null, "hold": 1.0, "speed": 1},
+      {"id": "pulse_180_210", "at": 0.2, "from": 1.0, "to": 2.2, "hold": null, "speed": 2}
+    ],
+    "frame_times": {
+      "source_window_start_seconds": 6.0,
+      "source_window_end_seconds": 7.0,
+      "duration_seconds": 1.0
+    }
+  },
+  "python_overlay_inputs": {
+    "id": "square",
+    "track": "overlay",
+    "clipType": "hello-square",
+    "at": 6,
+    "hold": 1,
+    "params": {"color": "#f0d214"}
+  },
+  "lifecycle_cases": ["install", "restart", "edit-title", "upgrade", "restore", "interrupt-update"]
+}
