@@ -168,7 +168,7 @@ def capture_render_packs(host, record, task_data: Mapping[str, Any], _terminal: 
     execution_source_digest = None
     run_source_digest = None
     selected_generation = _selected_pack_generation(record)
-    clip_selected = (selected_pack_map(host, record, task_data=task_data)
+    clip_selected = (host._selected_pack_map(record, task_data=task_data)
                      if record.id in _FROZEN_RENDER_TARGETS else None)
     if host._pack_capture is _portable_pack_capture and selected_generation is not None:
         from astrid.core.pack.identity import pack_digest
@@ -176,7 +176,7 @@ def capture_render_packs(host, record, task_data: Mapping[str, Any], _terminal: 
         source = selected_generation[2]
         source_roots = _admitted_source_roots(record.source_root, record.definition)
         run_source_digest = _run_source_digest(record)
-        selected = clip_selected if clip_selected is not None else selected_pack_map(host, record)
+        selected = clip_selected if clip_selected is not None else host._selected_pack_map(record)
         pack_id = selected_generation[0]
         expected = selected.get(pack_id, {}).get("source_digest") or pack_digest(source)
         selected_generation = _terminal["pack_captures"].enter_context(
