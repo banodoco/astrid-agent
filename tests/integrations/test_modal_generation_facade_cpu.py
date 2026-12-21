@@ -22,6 +22,7 @@ from types import SimpleNamespace
 import pytest
 
 from astrid.core.execution.generic_host import GenericPackHost, RuntimeProtocolClient
+from astrid.core.generation.delivery import deliver_generation
 from astrid.sdk import AstridClient
 from astrid.sdk.generation import GenerationFacade
 from astrid.sdk.remote import RemoteAstridClient
@@ -129,10 +130,16 @@ def test_ordinary_h3_path_runs_through_the_host_and_imports_once(  # noqa: F811 
     assert s.stub.check_reports[0]["problems"] == []
 
     # The generated clip is imported once, by digest and probe, from the manifest the worker published.
-    imported = Path(result.files[OUTPUT_NAME]).read_bytes()
+    # A managed (machine) result keeps durable Runtime references, never caller-local paths, so the
+    # ``deliver_generation`` boundary materialises the one verified copy — the same accessor the
+    # Plan 32 F3 contract test uses.
+    delivered = deliver_generation(result, client=s.client, out=tmp_path / "delivered", project=s.project)
+    assert [Path(p).name for p in delivered["image_paths"]] == [Path(OUTPUT_NAME).name]
+    imported_path = Path(delivered["image_paths"][0])
+    imported = imported_path.read_bytes()
     assert imported == s.generated["bytes"]
     assert _sha256(imported) == s.generated["sha256"]
-    probed = _probe(Path(result.files[OUTPUT_NAME]))
+    probed = _probe(imported_path)
     assert (probed["video"], probed["audio"]) == ("h264", "aac")
     assert (probed["width"], probed["height"], probed["fps"]) == (608, 352, 24)
     # Producer staging was deleted before the host fetched: only manifest-listed bytes could import.

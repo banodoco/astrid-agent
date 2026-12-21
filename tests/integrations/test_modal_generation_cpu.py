@@ -241,12 +241,33 @@ class H3WorkerStub(GpuStub):
         (out / "artifacts" / "undeclared.bin").write_bytes(b"never fetched")
         from astrid.core._shared.result_manifest import build_manifest, write_manifest
 
+        # The manifest carries the admitted attempt's identities, exactly as the real worker
+        # writes them: ``local_job`` reads the job document's ``task_identity``/``attempt_identity``
+        # and the vibecomfy backend stamps them into the run manifest. Hard-coding them would pass
+        # this file's direct test (whose own admitted attempt is intentionally ``t``/``a``) while
+        # diverging from a real host's admission, which admits the attempt under Runtime's ids.
+        job = staged["job"]
+        # A host that admitted a build commitment (every H3 job does) injects its per-role
+        # context into the job's execution inputs. The real worker recomputes the commitment and
+        # the run manifest carries it as the output's ``provenance.build_commitment``; the host
+        # refuses to publish an output whose commitment disagrees with the admitted task, attempt
+        # or role. The stand-in echoes the admitted identity it was handed.
+        build_context = (job.get("execution") or {}).get("build_execution_context")
+        output_row: dict = {"path": OUTPUT_NAME, "name": "vibecomfy_run", "ordinal": 0,
+                            "role": "result", "is_primary": True, "media_type": "video/mp4"}
+        if isinstance(build_context, dict):
+            output_row["provenance"] = {"build_commitment": {
+                "version": build_context["version"],
+                "namespace": build_context["namespace"],
+                "computed_digest": build_context["expected_digest"],
+                "task_id": build_context["task_id"],
+                "attempt_id": build_context["attempt_id"],
+                "output_role": build_context["output_role"],
+            }}
         self.manifest = write_manifest(out / "manifest.json", build_manifest(
-            kind="vibecomfy.run", inputs={},
-            outputs=[{"path": OUTPUT_NAME, "name": "vibecomfy_run", "ordinal": 0, "role": "result",
-                      "is_primary": True, "media_type": "video/mp4"}],
+            kind="vibecomfy.run", inputs={}, outputs=[output_row],
             created="2026-12-13T00:00:00Z", schema_version=2, warnings=[],
-            task_id="t", attempt_id="a"))
+            task_id=job["task_identity"], attempt_id=job["attempt_identity"]))
         document = modal_worker.result_document(out, process_id=4242, returncode=0)
         # The producer staging is gone before the host fetches: only the
         # returned manifest-listed bytes can be imported now.
