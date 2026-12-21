@@ -701,25 +701,26 @@ def _clip_identity(binding: Mapping[str, Any], clip_id: str, prepared: Any) -> s
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def declare_clip_copy(*, identity: str, authority: Mapping[str, Any], clip_id: str,
-                      copy_digest: str, task_id: str, attempt_id: Any) -> dict[str, Any]:
+def declare_clip_copy(*, identity: Any, authority: Any, clip_id: Any,
+                      copy_digest: Any, task_id: str, attempt_id: Any) -> dict[str, Any]:
     """One managed copy plus the copy binding that makes it an approved copy.
 
     ``identity`` is the ``astrid.clip-copy.v1`` identity the copy was rendered
     and verified under and ``copy_digest`` the verified content digest of its
-    ``clip_copy`` output.  The entry is registry-ready: ``media_id`` and
-    ``managedCopy`` follow the declared managed-copy archive shape, and
-    ``copyBinding`` names the saved revision, the clip and the exact bytes, so
-    a later reader can show the copy current, stale or reopened without the
-    producer (``clip_copy_status``).  A receipt naming no saved revision, clip,
-    verified bytes or render identity is refused, never declared.
+    ``clip_copy`` output; ``authority`` is the settled task's own saved-revision
+    authority.  The entry is registry-ready: ``media_id`` and ``managedCopy``
+    follow the declared managed-copy archive shape, and ``copyBinding`` names
+    the saved revision, the clip and the exact bytes, so a later reader can
+    show the copy current, stale or reopened without the producer
+    (``clip_copy_status``).  A receipt naming no saved revision, clip, verified
+    bytes or render identity is refused, never declared.
     """
-    timeline = authority.get("timeline_id")
-    revision = authority.get("parent_revision_id")
-    if not (isinstance(timeline, str) and timeline and isinstance(revision, str) and revision
-            and isinstance(clip_id, str) and clip_id):
+    saved = authority if isinstance(authority, Mapping) else {}
+    timeline, revision = saved.get("timeline_id"), saved.get("parent_revision_id")
+    if not all(isinstance(value, str) and value for value in (timeline, revision, clip_id)):
         raise RenderExportRefused("Clip copy receipt names no saved timeline revision and clip to bind")
-    if not (_SHA256_DIGEST.fullmatch(copy_digest) and _CLIP_IDENTITY.fullmatch(identity)):
+    if not all(isinstance(value, str) and pattern.fullmatch(value)
+               for value, pattern in ((copy_digest, _SHA256_DIGEST), (identity, _CLIP_IDENTITY))):
         raise RenderExportRefused("Clip copy receipt has no verified copy digest and render identity")
     managed = {"digest": copy_digest, "entry": "media/" + copy_digest.removeprefix("sha256:")}
     return {
@@ -772,12 +773,15 @@ def clip_copy_status(managed_copy: Mapping[str, Any], *, timeline_id: str, revis
 
     ``render_identity`` is the identity the saved revision ``(timeline_id,
     revision_id)`` derives to on this machine, or ``None`` when no executable
-    producer derived one here.  With an identity the copy is ``current`` only
-    when it equals the bound identity and ``stale`` otherwise, so a copy that
-    finished late under another revision, parameters, inputs or profile never
-    stands in for the current render.  Without one, the copy of another saved
-    revision of this timeline is still ``stale``; any other is ``reopened``: the
-    last approved render, shown for comparison and never claimed current.
+    producer derived one here.  A copy bound to another timeline is never
+    this timeline's render, whatever identity it names: ``reopened``.  For a
+    clip of this timeline the copy is ``current`` only when the checked
+    identity equals the bound identity and ``stale`` when it does not, so a
+    copy that finished late under another revision, parameters, inputs or
+    profile never stands in for the current render.  Without a checked
+    identity nothing is claimed current: the copy of another saved revision
+    of this timeline is still ``stale``; any other is ``reopened``: the last
+    approved render, shown for comparison.
     """
     problem = copy_binding_problem(managed_copy)
     if problem is not None:
@@ -785,13 +789,13 @@ def clip_copy_status(managed_copy: Mapping[str, Any], *, timeline_id: str, revis
     binding = managed_copy["copyBinding"]
     if binding["clip"] != clip_id:
         raise RenderExportRefused("copy binding is declared for another clip")
+    if binding["timeline"] != timeline_id:
+        return "reopened"
     if render_identity is not None:
         if not isinstance(render_identity, str) or not _CLIP_IDENTITY.fullmatch(render_identity):
             raise RenderExportRefused("checked clip render identity is malformed")
         return "current" if render_identity == binding["identity"] else "stale"
-    if binding["timeline"] == timeline_id and binding["revision"] != revision_id:
-        return "stale"
-    return "reopened"
+    return "stale" if binding["revision"] != revision_id else "reopened"
 
 
 def _clip_ffmpeg(prepared: Any, workspace: Path, *args: str) -> None:

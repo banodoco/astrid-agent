@@ -60,6 +60,8 @@ from astrid.packs.rendering.actions.render.task_adapter import (
     copy_binding_problem,
     declare_clip_copy,
 )
+from astrid.sdk.exceptions import CapabilityInvocationError
+from astrid.sdk.task_spec import task_executable_spec
 
 # The ``py_fixture`` pack (its PACK_YAML/ENTRY and element manifests) is the
 # adapter test's own, and the settled-output rows are the provider test's own;
@@ -315,14 +317,29 @@ def test_declared_copy_is_current_stale_or_reopened_by_the_derived_identity(clip
 
 @pytest.mark.parametrize("damage, message", [
     (lambda entry: entry.pop("copyBinding"), "without a declared copy binding"),
+    (lambda entry: entry.update(copyBinding=None), "without a declared copy binding"),
+    # A binding that is not astrid.clip-copy.v1.
     (lambda entry: entry["copyBinding"].update(contract="astrid.clip-copy.v2"), "not astrid.clip-copy.v1"),
+    (lambda entry: entry["copyBinding"].pop("contract"), "not astrid.clip-copy.v1"),
+    (lambda entry: entry["copyBinding"].update(contract=None), "not astrid.clip-copy.v1"),
+    # A missing, absent or malformed identity.
     (lambda entry: entry["copyBinding"].update(identity=None), "declares no clip render identity"),
+    (lambda entry: entry["copyBinding"].pop("identity"), "declares no clip render identity"),
+    (lambda entry: entry["copyBinding"].update(identity="a" * 63), "declares no clip render identity"),
+    (lambda entry: entry["copyBinding"].update(identity=["a" * 64]), "declares no clip render identity"),
+    # A copy bound to other bytes.
     (lambda entry: entry["copyBinding"].update(copy="sha256:" + "c" * 64), "other copy bytes"),
+    (lambda entry: entry["copyBinding"].pop("copy"), "other copy bytes"),
     (lambda entry: entry["copyBinding"].update(timeline=""), "names no saved timeline revision"),
     (lambda entry: entry["copyBinding"].update(revision=""), "names no saved timeline revision"),
+    (lambda entry: entry["copyBinding"].pop("clip"), "names no saved timeline revision"),
+    # A digest that disagrees with the archive member or media_id it names.
     (lambda entry: entry["managedCopy"].update(entry="media/other"), "differs from its declared digest"),
+    (lambda entry: entry["managedCopy"].update(digest="sha256:" + "d" * 64), "differs from its declared digest"),
     (lambda entry: entry.update(media_id="sha256:" + "c" * 64), "differs from its declared digest"),
+    (lambda entry: entry.pop("media_id"), "differs from its declared digest"),
     (lambda entry: entry.pop("managedCopy"), "does not declare a content digest"),
+    (lambda entry: entry["managedCopy"].update(digest=COPY_DIGEST[7:]), "does not declare a content digest"),
 ])
 def test_copy_without_an_intact_binding_has_no_status(damage, message):
     entry = _declared()
@@ -342,17 +359,85 @@ def test_copy_status_refuses_another_clip_and_a_malformed_derived_identity():
         _status(entry, render_identity="")
 
 
+def test_copy_from_another_timeline_is_reopened_whatever_identity_it_names():
+    """Another timeline's copy of the same clip id is never this timeline's render:
+    reopened, never current or stale, even when the checked identity equals the bound one."""
+    foreign = declare_clip_copy(identity="a" * 64, authority={**AUTHORITY, "timeline_id": "timeline-2"},
+                                clip_id="clip-1", copy_digest=COPY_DIGEST, task_id="task-1",
+                                attempt_id="attempt-1")
+    assert copy_binding_problem(foreign) is None  # an intact declaration for its own timeline
+    here = dict(timeline_id="timeline-1", revision_id=SAVED_REVISION, clip_id="clip-1")
+    assert _status(foreign, **here, render_identity="a" * 64) == "reopened"
+    assert _status(foreign, **here, render_identity="c" * 64) == "reopened"
+    assert _status(foreign, **here, render_identity=None) == "reopened"
+    there = dict(timeline_id="timeline-2", revision_id="revision-B", clip_id="clip-1")
+    assert _status(foreign, **there, render_identity="a" * 64) == "current"
+    assert _status(foreign, **{**there, "revision_id": "revision-C"}, render_identity=None) == "stale"
+
+
 @pytest.mark.parametrize("authority, copy_digest, identity, clip_id, message", [
     ({"timeline_id": "timeline-1"}, COPY_DIGEST, "a" * 64, "clip-1", "no saved timeline revision"),
     ({"parent_revision_id": "revision-B"}, COPY_DIGEST, "a" * 64, "clip-1", "no saved timeline revision"),
+    (None, COPY_DIGEST, "a" * 64, "clip-1", "no saved timeline revision"),
     (AUTHORITY, COPY_DIGEST, "a" * 64, "", "no saved timeline revision and clip"),
+    (AUTHORITY, COPY_DIGEST, "a" * 64, None, "no saved timeline revision and clip"),
     (AUTHORITY, "sha256:" + "z" * 64, "a" * 64, "clip-1", "no verified copy digest"),
+    (AUTHORITY, None, "a" * 64, "clip-1", "no verified copy digest"),
+    (AUTHORITY, COPY_DIGEST[7:], "a" * 64, "clip-1", "no verified copy digest"),
     (AUTHORITY, COPY_DIGEST, "a" * 63, "clip-1", "no verified copy digest"),
+    (AUTHORITY, COPY_DIGEST, None, "clip-1", "no verified copy digest"),
 ])
 def test_producer_refuses_a_receipt_it_cannot_bind(authority, copy_digest, identity, clip_id, message):
     with pytest.raises(RenderExportRefused, match=message):
         declare_clip_copy(identity=identity, authority=authority, clip_id=clip_id,
                           copy_digest=copy_digest, task_id="task-1", attempt_id="attempt-1")
+
+
+def _unbound_copy_receipt(case, damage):
+    """Settle a clip_copy task admitted outside the SDK's checked copy stage, from the
+    check's own frozen inputs, after damaging what its receipt names."""
+    check = _settle_without_producer(case, CLIP_CHECK_CAPABILITY, "a" * 64)
+    settled = case.service._task_resource(case.service.task(check["task_id"]))
+    inputs = copy.deepcopy(dict(task_executable_spec(settled)["inputs"]))
+    inputs["expected_identity"] = "a" * 64
+    damage(inputs)
+    stray = case.submit(CLIP_COPY_CAPABILITY, inputs, "unbound-copy")
+    _settle_without_producer(case, CLIP_COPY_CAPABILITY)
+    return stray
+
+
+@pytest.mark.parametrize("damage", [
+    lambda inputs: inputs.pop("expected_identity"),
+    lambda inputs: inputs.update(expected_identity="a" * 63),
+])
+def test_settled_copy_naming_no_render_identity_is_never_an_approved_copy(clip_case, damage):
+    """A settled ``clip_copy`` receipt with no render identity has nothing to bind: lookup
+    declares no copy from it and admits nothing; only the copy rendered for the checked
+    identity is then declared current."""
+    identity = "a" * 64
+    assert clip_case.request("approve", lookup=True)["phase"] == "check"
+    stray = _unbound_copy_receipt(clip_case, damage)
+    found = clip_case.request("approve", lookup=True)
+    assert found["phase"] == "complete" and found["copy"] is None
+    assert _task_count(clip_case) == 2
+
+    assert clip_case.request("approve")["phase"] == "copy"
+    rendered = _settle_without_producer(clip_case, CLIP_COPY_CAPABILITY)
+    approved = clip_case.request("approve")["copy"]
+    binding = approved["managed_copy"]["copyBinding"]
+    assert approved["task_id"] == binding["task_id"] == rendered["task_id"] != stray["task_id"]
+    assert approved["copy_status"] == "current" and binding["identity"] == identity
+    assert binding["revision"] == SAVED_REVISION
+    assert _task_count(clip_case) == 3
+
+
+def test_settled_copy_naming_no_saved_revision_is_refused_never_declared(clip_case):
+    """A settled receipt whose authority names no saved revision cannot be bound: refused."""
+    assert clip_case.request("approve", lookup=True)["phase"] == "check"
+    _unbound_copy_receipt(clip_case, lambda inputs: inputs["timeline_authority"].pop("parent_revision_id"))
+    with pytest.raises(CapabilityInvocationError, match="no saved timeline revision"):
+        clip_case.request("approve", lookup=True)
+    assert _task_count(clip_case) == 2
 
 
 def test_clip_identity_hashes_the_contract_and_fields_the_binding_names():

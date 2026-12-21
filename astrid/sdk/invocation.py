@@ -1361,7 +1361,11 @@ def _verified_clip_outputs(client: Any, task: Mapping[str, Any], ports: set[str]
 
 def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: str,
                      render_identity: str) -> dict[str, Any] | None:
-    """Select the newest admitted usable copy; a late completion cannot replace it."""
+    """Select the newest admitted usable copy; a late completion cannot replace it.
+
+    A receipt naming no render identity can never be an approved copy, so it is
+    never selected: nothing could bind or declare it.
+    """
     from astrid.packs.rendering.actions.render.task_adapter import CLIP_COPY_CAPABILITY
     from astrid.sdk.pagination import paged_rows
 
@@ -1384,6 +1388,8 @@ def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: st
     ), reverse=True)
     for index, (row, values, _) in enumerate(candidates):
         identity = values.get("expected_identity")
+        if not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity):
+            continue
         # A newer admission of a different identity fences out an old result
         # that had not yet settled; an already settled earlier copy survives failure.
         if any(other_values.get("expected_identity") != identity
