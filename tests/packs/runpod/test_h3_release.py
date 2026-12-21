@@ -235,8 +235,8 @@ def test_attachment_and_price_fail_closed_and_release(tmp_path):
     provider = Provider()
     create = provider.create
 
-    def wrong(*args):
-        pod = create(*args)
+    def wrong(*args, **kwargs):
+        pod = create(*args, **kwargs)
         pod["networkVolumeId"] = "other-volume"
         return pod
 
