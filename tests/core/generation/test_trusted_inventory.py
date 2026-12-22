@@ -22,7 +22,10 @@ def _fixture():
         'TestOutput': {'input': {'required': {'model': ['MODEL'], 'count': ['INT'], 'style': [['normal']]}},
                        'output': [], 'output_node': True},
     }
-    client = SimpleNamespace(object_info=lambda: info, http_origin='http://127.0.0.1:8188',
+    # Stand-in for ComfyTargetClient: this test owns trust overlays, not the
+    # scoped read the client's own tests cover, so both reads answer alike.
+    client = SimpleNamespace(object_info=lambda: info, object_info_for=lambda classes: info,
+                             http_origin='http://127.0.0.1:8188',
                              target=SimpleNamespace(kind='attached', facts={}))
     entry = {'id': 'test', 'kind': 'image', 'needs': [{'class_type': 'CheckpointLoaderSimple',
              'field': 'ckpt_name', 'value': 'declared.safetensors', 'role': 'checkpoint'}]}

@@ -72,7 +72,16 @@ def _uploaded_media_targets(bundle: Any, run_inputs: Mapping[str, Any] | None) -
 
 def _live_preflight(bundle: Any, run_inputs: Mapping[str, Any] | None, url: str, destination: Path, *,
                     client: Any = None, target_custody: Any = None, prepared_models: Any = None) -> Any:
-    """Read the live schema, without preparing or installing dependencies."""
+    """Read the live schema for this workflow, without preparing or installing dependencies.
+
+    This is the workflow-scoped check: the server is asked only for this
+    workflow's node classes, whose picker choices ComfyUI regenerates from the
+    folders they load, so an added or removed model is seen without listing the
+    installation. The answer is reused for the job's own reconciliation; a first
+    job, a job after Astrid installed or downloaded, and any later job ask the
+    engine again. Dry run, readiness, listings and download planning keep the
+    full `/object_info` check.
+    """
     from vibecomfy.node_packs import missing_packs_for_workflow, resolve_node_packs
     from vibecomfy.schema.validate import (
         _choice_scope,
@@ -80,7 +89,7 @@ def _live_preflight(bundle: Any, run_inputs: Mapping[str, Any] | None, url: str,
         validate_api_link_shapes,
     )
 
-    from astrid.core.generation.backends.comfy_schema import TargetSchemaProvider
+    from astrid.core.generation.backends.comfy_schema import TargetSchemaProvider, WorkflowSchemaCapture
     from astrid.core.generation.backends.comfy_target import ComfyTarget, ComfyTargetClient
 
     client = client if client is not None else ComfyTargetClient(ComfyTarget(url, "attached"))
@@ -97,8 +106,10 @@ def _live_preflight(bundle: Any, run_inputs: Mapping[str, Any] | None, url: str,
                 inputs[field] = dataclasses.replace(inputs[field], choices=None, unresolved_choices=True)
             return dataclasses.replace(schema, inputs=inputs)
 
+    scoped_read = WorkflowSchemaCapture(client, bundle.workflow)
+
     def read_object_info():
-        observed = client.object_info()
+        observed = scoped_read()
         if not isinstance(observed, Mapping):
             raise ProductionEngineError('ComfyUI object_info is not an object')
         for node in bundle.workflow.runtime_nodes().values():

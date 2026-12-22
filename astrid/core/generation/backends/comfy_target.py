@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
@@ -39,6 +39,32 @@ MAX_ENGINE_BODY_BYTES = 1024 * 1024 * 1024
 HTTP_TRANSFER_SECONDS = 15
 LOCAL_HTTP_SECONDS = 30
 _CHUNK_BYTES = 1024 * 1024
+# One node class per scoped read: ComfyUI addresses a class in its object-info
+# path, and an engine's own pod agent already allows exactly this segment shape.
+SCOPED_CLASS_SEGMENT = re.compile(r"[A-Za-z0-9_-]+\Z")
+
+
+def scoped_object_info_classes(classes: Iterable[str]) -> list[str] | None:
+    """The classes a workflow-scoped read can ask for, or None for the full index.
+
+    A class whose name is not one plain path segment (an authored label with a
+    space, say) has no scoped address, and answering from a partial index would
+    report it missing, so such a workflow keeps the full index read.
+    """
+    names = sorted(set(classes))
+    if not all(isinstance(name, str) and SCOPED_CLASS_SEGMENT.fullmatch(name) for name in names):
+        return None
+    return names
+
+
+def scoped_object_info_key(engine_identity: str, classes: Iterable[str]) -> tuple[str, str]:
+    """Which engine answered, and which requirement the answer answers."""
+    requirement = hashlib.sha256(
+        json.dumps(sorted(set(classes)), separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return engine_identity, requirement
+
+
 # Managed upload kinds: whether the caller must pin the file's SHA-256, and the
 # refusal for a file whose media type does not match the kind (default text
 # when absent).
@@ -152,6 +178,9 @@ class ComfyTargetClient:
         self._witnessed_prompts: set[str] = set()
         self._folder_paths_read = False
         self._folder_paths: Any = None
+        # Workflow-scoped schema answers for this engine, keyed by the engine
+        # and the requirement answered. One attempt reuses its own answer.
+        self._scoped_object_info: dict[tuple[str, str], dict[str, Any]] = {}
 
     @property
     def http_origin(self) -> str:
@@ -224,8 +253,11 @@ class ComfyTargetClient:
             raise ValueError("unsafe Comfy request path")
         if payload is not None and path in {"/prompt", "/api/prompt"}:
             raise ValueError("use submit_prompt to preserve prompt acceptance")
+        scoped_object_info = (path.startswith("/object_info/")
+                              and SCOPED_CLASS_SEGMENT.fullmatch(path.removeprefix("/object_info/")) is not None)
         if payload is None:
-            allowed = path in {"/queue", "/history", "/system_stats", "/object_info", "/internal/folder_paths"}
+            allowed = (path in {"/queue", "/history", "/system_stats", "/object_info", "/internal/folder_paths"}
+                       or scoped_object_info)
             if path.startswith("/history/"):
                 self._prompt_id(path.removeprefix("/history/"))
                 allowed = True
@@ -233,7 +265,7 @@ class ComfyTargetClient:
             allowed = path in {"/queue", "/interrupt", "/api/free"}
         if not allowed:
             raise ValueError("unsupported Comfy HTTP operation")
-        if timeout > HTTP_TRANSFER_SECONDS and path != "/object_info":
+        if timeout > HTTP_TRANSFER_SECONDS and path != "/object_info" and not scoped_object_info:
             raise ValueError("Comfy request timeout must be at most 15 seconds")
         if self.target.kind == "attached" and payload is not None:
             scoped_delete = (path == "/queue" and isinstance(payload, dict)
@@ -264,11 +296,57 @@ class ComfyTargetClient:
         return self._folder_paths
 
     def object_info(self) -> dict[str, Any]:
-        """Capture schema through this target's existing attested transport."""
+        """The whole index, through this target's existing attested transport.
+
+        Dry run, readiness, listings and download planning ask for the index:
+        they have no workflow that bounds the question. A job's own check reads
+        `object_info_for` instead.
+        """
         if self.endpoint_transport is not None:
             payload = self.endpoint_transport.object_info(deadline=time.monotonic() + HTTP_TRANSFER_SECONDS)
         else:
             payload = self.request_json("/object_info", timeout=LOCAL_HTTP_SECONDS, response_limit=MAX_JSON_BYTES)
+        return self._observed(payload)
+
+    def object_info_for(self, classes: Iterable[str]) -> dict[str, Any]:
+        """Ask only for this workflow's node classes.
+
+        ComfyUI answers one class per read and regenerates that class's picker
+        choices from the model folders that class loads, so this sees a model
+        added to or removed from one of those folders without listing any other
+        folder in the installation. The answer is reused, keyed by this engine
+        and the requirement it answers, so a job's capture and its final
+        reconciliation refresh cost one scoped read; a first job, and every job
+        after Astrid installs, downloads or is refused, asks the server again.
+        A target that refuses the scoped read, or answers with nothing this
+        workflow runs, still gets the job: the whole index answers instead.
+        """
+        names = scoped_object_info_classes(classes)
+        if names is None:
+            raise ValueError("a workflow node class has no scoped Comfy object_info address")
+        key = scoped_object_info_key(self.http_origin, names)
+        cached = self._scoped_object_info.get(key)
+        if cached is not None:
+            return cached
+        payload: dict[str, Any] | None = {}
+        try:
+            for name in names:
+                row = self.request_json(f"/object_info/{name}", timeout=LOCAL_HTTP_SECONDS,
+                                        response_limit=MAX_JSON_BYTES)
+                if not isinstance(row, Mapping):
+                    raise ValueError(f"Comfy object_info response for {name} is not an object")
+                if name in row:
+                    payload[name] = row[name]
+        except (OSError, TimeoutError, TransportError, ValueError):
+            payload = None
+        if not payload:
+            return self.object_info()
+        observed = self._observed(payload)
+        self._scoped_object_info[key] = observed
+        return observed
+
+    def _observed(self, payload: Any) -> dict[str, Any]:
+        """Retain one object-info body as this attempt's observation of the target."""
         if not isinstance(payload, dict):
             raise ValueError("Comfy object_info response is not an object")
         from astrid.core.generation.engine_readiness import current_comfy_provenance
