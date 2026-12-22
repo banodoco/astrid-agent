@@ -5224,7 +5224,7 @@ def test_host_execution_failure_keeps_coded_fields_and_recovery(tmp_path, monkey
 
     _write_manifest(tmp_path / "echo")
     runtime = FakeRuntime()
-    host = GenericPackHost(pack_roots=[tmp_path], client=runtime)
+    host = GenericPackHost(pack_roots=[tmp_path], client=runtime, attempt_base=tmp_path / "attempts")
     host.discover()
     task = {"task": {
         "id": "task-coded", "capability": "test.echo", "project_id": "demo",
@@ -5302,7 +5302,7 @@ def test_host_without_explicit_roots_discovers_the_personal_collection(tmp_path,
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.delenv("ASTRID_PACKS_PATH", raising=False)
 
-    host = GenericPackHost(pack_roots=[])
+    host = GenericPackHost(pack_roots=[], personal_collection=True)
     assert host.pack_roots == (personal.resolve(),)
     host.discover()
 
