@@ -11,6 +11,7 @@ The caller fixture is PK-1's ``SHARED_CALLER_FIXTURE``/``SHARED_CALLER_SCHEMA``
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -507,3 +508,252 @@ def test_query_and_selection_parsing_refuse_unknown_fields():
         parse_query(_query(version=0))
     with pytest.raises(ValueError, match="needs a host pack id"):
         parse_query({**_query(), "host": ""})
+
+
+# --- RS1.1: the shared caller replay, translated onto the declared occurrence -----------------
+#
+# Steerable-Motion's SM-2 contract (``providers/reference_contract.py``, merged at
+# ``6448b39b``) joins PK-5 as follows: the operation and version identify the call, a provider's
+# contribution digest identifies the implementation, and the selection revision binds the whole
+# query, every offered ``(provider, api, digest)`` and the installed group's revision. The
+# replay below drives the same cases (two providers, one provider, unavailable and stale
+# selection) through the public capability surface and compares *actual* identities: the
+# digests the admitted registry reports and a revision restated here from the PK-5 formula,
+# not a shape or a value read back from the answer under test.
+
+GROUP_REVISION = 3
+SHOT_REVISION = "r12"
+
+
+def _shared_query(**overrides) -> dict:
+    """The eight-field caller query the replay fixes: PK-1's call, narrowed to one shot input."""
+    base = {"host": SHARED_CALLER_FIXTURE.host, "entry": SHARED_CALLER_FIXTURE.entry,
+            "operation": SHARED_CALLER_FIXTURE.operation, "version": SHARED_CALLER_FIXTURE.version,
+            "shot_occurrence": "shot-7", "input_id": "street", "component": "image",
+            "expected_revision": SHOT_REVISION}
+    base.update(overrides)
+    return base
+
+
+def _admitted_identities(world: SimpleNamespace) -> dict[str, dict]:
+    """Each admitted provider's identity, read from the registry rather than from an answer."""
+    return {row.id: {"provider": row.id, "api": row.api, "digest": row.digest}
+            for row in world.registry.contributions("steerable_motion.provider",
+                                                    include_experimental=True)
+            if row.id in {"ramp.ramp", "alternate.alternate"}}
+
+
+def _pk5_revision(query: dict, identities: list[dict], group_revision: int) -> str:
+    """PK-5's revision hash, restated so the two sides cannot drift apart unseen."""
+    payload = {"contract_version": 1, "query": query,
+               "choices": [{"provider": row["provider"], "api": row["api"], "digest": row["digest"]}
+                           for row in sorted(identities, key=lambda row: row["provider"])],
+               "revision": group_revision}
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:12]
+
+
+def _replay_ask(world: SimpleNamespace, group_revision: int = GROUP_REVISION, shot=None,
+                **overrides) -> dict:
+    group = GroupSnapshot(transaction_id="a" * 32, revision=group_revision, paths=world.group.paths,
+                          removals=(), admissions=world.group.admissions, refresh_pending=False,
+                          pins={})
+    return preflight(_shared_query(**overrides), registry=world.registry, index=world.index,
+                     entries=world.entries, group=group, shot=shot or world.shot)
+
+
+def _replay_recheck(world: SimpleNamespace, selection: dict, group_revision: int = GROUP_REVISION,
+                    shot=None) -> dict:
+    group = GroupSnapshot(transaction_id="a" * 32, revision=group_revision, paths=world.group.paths,
+                          removals=(), admissions=world.group.admissions, refresh_pending=False,
+                          pins={})
+    return recheck_selection(selection, registry=world.registry, index=world.index,
+                             entries=world.entries, group=group, shot=shot or world.shot)
+
+
+def _select(answer: dict, provider: str, **overrides) -> dict:
+    digest = next(row["digest"] for row in answer["choices"] if row["provider"] == provider)
+    return {**_shared_query(), "provider": provider, "digest": digest,
+            "selection_revision": answer["selection_revision"], **overrides}
+
+
+def _intent(provider: str, digest: str) -> dict:
+    return {"operation": "reference.strength", "version": 1, "provider": provider, "digest": digest}
+
+
+def test_replay_two_providers_are_offered_with_their_actual_identities(world):
+    identities = _admitted_identities(world)
+    assert set(identities) == {"ramp.ramp", "alternate.alternate"}
+    assert len({row["digest"] for row in identities.values()}) == 2
+    answer = _replay_ask(world)
+    assert answer["status"] == CHOOSE
+    assert [(row["provider"], row["api"], row["digest"]) for row in answer["choices"]] == [
+        (name, identities[name]["api"], identities[name]["digest"])
+        for name in ("alternate.alternate", "ramp.ramp")]
+    assert answer["remedies"] == []
+    assert answer["schema"] == SHARED_CALLER_SCHEMA
+    assert answer["selection_revision"] == _pk5_revision(
+        _shared_query(), list(identities.values()), GROUP_REVISION)
+    # An unchanged request answers with an unchanged identity, and runs no provider code.
+    assert _replay_ask(world)["selection_revision"] == answer["selection_revision"]
+    assert [log.name for log in world.logs.iterdir()] == ["steerable_motion.log"]
+
+
+def test_replay_one_provider_is_a_single_ok_choice_with_its_own_revision(world, monkeypatch):
+    two = _replay_ask(world)
+    ramp = _admitted_identities(world)["ramp.ramp"]
+    monkeypatch.setattr(reg, "disabled_ids", lambda: frozenset({"alternate.alternate"}))
+    world.registry.load()
+    one = _replay_ask(world)
+    assert one["status"] == OK
+    assert [(row["provider"], row["digest"]) for row in one["choices"]] == [
+        ("ramp.ramp", ramp["digest"])]
+    assert one["selection_revision"] == _pk5_revision(_shared_query(), [ramp], GROUP_REVISION)
+    assert one["selection_revision"] != two["selection_revision"]
+    # The surviving provider's digest does not depend on its sibling being present.
+    assert one["choices"][0]["digest"] == next(
+        row["digest"] for row in two["choices"] if row["provider"] == "ramp.ramp")
+
+
+def test_replay_revision_is_bound_to_the_query_the_group_and_the_choices(world):
+    identities = list(_admitted_identities(world).values())
+    base = _replay_ask(world)["selection_revision"]
+    moved_group = _replay_ask(world, group_revision=GROUP_REVISION + 1)["selection_revision"]
+    assert moved_group == _pk5_revision(_shared_query(), identities, GROUP_REVISION + 1)
+    other_input = _replay_ask(world, input_id="motion", component="video")["selection_revision"]
+    assert other_input == _pk5_revision(
+        _shared_query(input_id="motion", component="video"), identities, GROUP_REVISION)
+    # The same input asked without a component is another query, hence another preview.
+    other_component = _replay_ask(world, component="")["selection_revision"]
+    assert other_component == _pk5_revision(_shared_query(component=""), identities,
+                                            GROUP_REVISION)
+    assert len({base, moved_group, other_input, other_component}) == 4
+
+
+def test_replay_a_replaced_implementation_changes_the_revision_and_only_its_digest(world):
+    before = _replay_ask(world)
+    selection = _select(before, "alternate.alternate")
+    _write(world.packs / "alternate/extensions/steerable_motion.provider/alternate.yaml",
+           _contribution("alternate alternate, replaced.",
+                         operations=[{"operation": "reference.strength", "version": 1}]))
+    world.registry.load()
+    after = _replay_ask(world)
+    digest = lambda answer, name: next(  # noqa: E731
+        row["digest"] for row in answer["choices"] if row["provider"] == name)
+    assert digest(after, "ramp.ramp") == digest(before, "ramp.ramp")
+    assert digest(after, "alternate.alternate") != digest(before, "alternate.alternate")
+    assert after["selection_revision"] != before["selection_revision"]
+    assert after["selection_revision"] == _pk5_revision(
+        _shared_query(), list(_admitted_identities(world).values()), GROUP_REVISION)
+    rechecked = _replay_recheck(world, selection)
+    assert rechecked["status"] == CONFLICT
+    assert rechecked["revision"] == after["selection_revision"]
+    assert rechecked["intent"] == _intent("alternate.alternate", selection["digest"])
+    assert "binding" not in rechecked
+
+
+def test_replay_recheck_pins_the_selected_identity_and_never_re_decides(world):
+    answer = _replay_ask(world)
+    ramp = _admitted_identities(world)["ramp.ramp"]
+    rechecked = _replay_recheck(world, _select(answer, "ramp.ramp"))
+    assert rechecked["status"] == OK
+    assert rechecked["binding"] == {"operation": "reference.strength", "version": 1,
+                                    "provider": "ramp.ramp", "digest": ramp["digest"]}
+    assert rechecked["revision"] == answer["selection_revision"]
+    assert [row["provider"] for row in rechecked["choices"]] == [
+        "alternate.alternate", "ramp.ramp"]
+    # A selection that names no digest is still pinned to the provider it selected.
+    undigested = _replay_recheck(world, _select(answer, "alternate.alternate", digest=""))
+    assert undigested["status"] == OK
+    assert undigested["binding"]["provider"] == "alternate.alternate"
+    assert undigested["binding"]["digest"] == _admitted_identities(world)["alternate.alternate"]["digest"]
+
+
+def test_replay_a_selection_recorded_against_another_revision_is_not_current(world):
+    answer = _replay_ask(world)
+    ramp = _admitted_identities(world)["ramp.ramp"]
+    # A choice-set identity that omits the query and group is not a submit-time preview.
+    narrower = _pk5_revision({"operation": "reference.strength", "version": 1},
+                             list(_admitted_identities(world).values()), 0)
+    rechecked = _replay_recheck(world, _select(answer, "ramp.ramp", selection_revision=narrower))
+    assert rechecked["status"] == CONFLICT
+    assert rechecked["revision"] == answer["selection_revision"]
+    assert rechecked["intent"] == _intent("ramp.ramp", ramp["digest"])
+    assert "binding" not in rechecked
+    assert "preview the operation again" in rechecked["remedies"][0]["fix"]
+
+
+def test_replay_a_stale_selection_is_refused_when_the_group_the_query_or_the_digest_moved(world):
+    answer = _replay_ask(world)
+    ramp = _admitted_identities(world)["ramp.ramp"]
+    selection = _select(answer, "ramp.ramp")
+    moved = _replay_recheck(world, selection, group_revision=GROUP_REVISION + 1)
+    assert moved["status"] == CONFLICT
+    assert moved["revision"] == _pk5_revision(
+        _shared_query(), list(_admitted_identities(world).values()), GROUP_REVISION + 1)
+    assert moved["intent"] == _intent("ramp.ramp", ramp["digest"])
+    assert "preview the operation again" in moved["remedies"][0]["fix"]
+    assert "binding" not in moved
+    reselected = _replay_recheck(world, dict(selection, input_id="motion", component="video"))
+    assert reselected["status"] == CONFLICT and "binding" not in reselected
+    assert reselected["revision"] != answer["selection_revision"]
+    forged = _replay_recheck(world, _select(answer, "ramp.ramp", digest="0" * 12))
+    assert forged["status"] == CONFLICT and "binding" not in forged
+    assert "changed since the preview" in forged["remedies"][0]["reason"]
+    assert forged["intent"]["digest"] == "0" * 12
+    assert forged["revision"] == answer["selection_revision"]
+
+
+def test_replay_a_moved_shot_refuses_the_preview_and_never_pins_the_selection(world):
+    answer = _replay_ask(world)
+    ramp = _admitted_identities(world)["ramp.ramp"]
+    selection = _select(answer, "ramp.ramp")
+    later = dict(world.shot, revision="r13")
+    moved = _replay_ask(world, shot=later)
+    assert moved["status"] == CONFLICT and moved["choices"] == []
+    assert moved["selection_revision"] == ""
+    assert "r13" in moved["remedies"][0]["reason"] and SHOT_REVISION in moved["remedies"][0]["reason"]
+    rechecked = _replay_recheck(world, selection, shot=later)
+    assert rechecked["status"] != OK
+    assert "binding" not in rechecked
+    assert rechecked["intent"] == _intent("ramp.ramp", ramp["digest"])
+
+
+def test_replay_a_withdrawn_provider_keeps_its_intent_and_is_never_replaced(world, monkeypatch):
+    answer = _replay_ask(world)
+    identities = _admitted_identities(world)
+    selection = _select(answer, "ramp.ramp")
+    assert _replay_recheck(world, selection)["status"] == OK
+    monkeypatch.setattr(reg, "disabled_ids", lambda: frozenset({"ramp.ramp"}))
+    world.registry.load()
+    rechecked = _replay_recheck(world, selection)
+    assert rechecked["status"] == UNAVAILABLE
+    assert rechecked["intent"] == _intent("ramp.ramp", identities["ramp.ramp"]["digest"])
+    assert "binding" not in rechecked
+    assert "restore the pinned provider" in rechecked["remedies"][0]["fix"]
+    # The survivor is offered under its own identity and revision, never silently chosen.
+    survivor = _replay_ask(world)
+    assert survivor["status"] == OK
+    assert [(row["provider"], row["digest"]) for row in survivor["choices"]] == [
+        ("alternate.alternate", identities["alternate.alternate"]["digest"])]
+    assert rechecked["revision"] == survivor["selection_revision"] == _pk5_revision(
+        _shared_query(), [identities["alternate.alternate"]], GROUP_REVISION)
+
+
+def test_replay_an_unavailable_operation_host_or_entry_has_no_identity_to_pin(world):
+    for overrides in ({"operation": "reference.sharpness"}, {"host": "other_host"},
+                      {"entry": "other_entry"}):
+        answer = _replay_ask(world, **overrides)
+        assert answer["status"] == UNAVAILABLE, overrides
+        assert (answer["choices"], answer["selection_revision"]) == ([], "")
+        assert answer["applicability"]["applicable"] is False
+        assert answer["remedies"][0]["fix"]
+        stranded = _replay_recheck(world, {**_shared_query(**overrides), "provider": "ramp.ramp",
+                                           "digest": "0" * 12, "selection_revision": "x"})
+        assert stranded["status"] == UNAVAILABLE and "binding" not in stranded
+    incompatible = _replay_ask(world, version=2)
+    assert incompatible["status"] == INCOMPATIBLE and incompatible["choices"] == []
+    assert incompatible["selection_revision"] == ""
+    assert "v1" in incompatible["remedies"][0]["fix"]
+    # Nothing above ran the host's hook beyond the entries it was legitimately asked about.
+    assert [log.name for log in world.logs.iterdir()] == []
