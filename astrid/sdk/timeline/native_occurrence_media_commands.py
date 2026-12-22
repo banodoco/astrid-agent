@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import re
 
 from ._command_state import ABSENT, CommandError, equal
@@ -216,8 +217,15 @@ def _clip(ctx, owner, row, limit, kind, verified, *, raw_window=False, bound_tra
             left = number(0 if left is None else left, 'clip.from')
             right = left + hold if right is None else right
         left, right = number(left, 'clip.from'), number(right, 'clip.to')
-        if left < 0 or right <= left or not equal(right - left, hold) or any(
-                right > value['duration_seconds'] for value in verified):
+        # An exact-in-integer-frames 24 fps window (from=200/24,
+        # to=(200+170)/24 against a 370/24 s source) sums to a value ~2e-15
+        # above both its own source-window length and the source duration in
+        # IEEE-754, so a strict equality or bound refuses a valid window.
+        # Compare with the SDK's existing timing tolerance (capture.py,
+        # _split_commands.py, _clip_scalar_commands.py) so that float noise is
+        # accepted while a genuine mismatch or overlong window still refuses.
+        if left < 0 or right <= left or not math.isclose(right - left, hold, abs_tol=1e-9) or any(
+                right > value['duration_seconds'] + 1e-9 for value in verified):
             raise CommandError('source window differs from hold or exceeds media', kind='unsupported_timing')
     track = owner + '/track:' + str(row.get('track'))
     ctx.select('collection.tracks', owner)
