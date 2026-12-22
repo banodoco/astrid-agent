@@ -92,6 +92,7 @@ from astrid.core.execution.platform_helpers import (
     owned_by_current_user,
     process_control_support,
 )
+from astrid.core.execution import retained_scratch
 from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
 from astrid.core.execution.worker_admission import (
     _capability_digest,
@@ -13532,7 +13533,8 @@ class GenericPackHost(MachineReapMixin):
                 "scratch_disposition": scratch_disposition,
                 "cleanup_path": str(root),
                 "retained_owner": retained_owner,
-                "retained_bytes": 0,
+                "retained_bytes": retained_scratch.published_retained_bytes(
+                    self, root, immutable_input_baseline, scratch_disposition),
                 "storage_envelope": storage_receipt,
             }
             payload["process_evidence"] = _completed_process_evidence(
@@ -13649,6 +13651,8 @@ class GenericPackHost(MachineReapMixin):
                     recovery=getattr(original_error or exc, "recovery_command", ""),
                 )
             evidence_outputs, evidence_result = collect_terminal_evidence("failed", original_error)
+            evidence_result = retained_scratch.report_failed_retention(
+                self, evidence_result, root, immutable_input_baseline, keep_attempt, command_cleanup_error, _terminal)
             completion_call(self.client.fail,
                 task_id,
                 lease_token,
@@ -13829,15 +13833,11 @@ class GenericPackHost(MachineReapMixin):
                     cleanup_errors.append(f"retained attempt disappeared: {root}")
                 else:
                     try:
-                        retained_bytes = self.execution_policy.evidence_bytes(
-                            root,
-                            immutable_inputs=immutable_input_baseline,
-                        )
                         cleanup_receipt.update(
                             {
                                 "status": "retained",
                                 "observed_exists": True,
-                                "bytes": retained_bytes,
+                                "bytes": retained_scratch.retained_bytes(self, root, immutable_input_baseline),
                             }
                         )
                     except Exception as exc:
