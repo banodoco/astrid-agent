@@ -569,7 +569,7 @@ def _configure_edit(subparser: argparse.ArgumentParser) -> None:
 def _configure_elements(subparser: argparse.ArgumentParser) -> None:
     _add_project_arg(subparser)
     subparser.add_argument('ref',help='Exact target timeline ID or slug.')
-    subparser.add_argument('--realm',help='Canonical realm; defaults to configured launcher discovery.')
+    subparser.add_argument('--realm',help='Canonical realm; defaults to the connected Runtime realm.')
     _add_json_flag(subparser)
     subparser.set_defaults(handler=_cmd_elements)
 
@@ -1067,62 +1067,73 @@ def _verify_add_visualize_labels_flag(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--labels", action="store_true", default=False, help=_verify_VISUALIZE_LABELS_HELP)
 
 
-def _visualize_add_visualize_flags(subparser: argparse.ArgumentParser) -> None:
-    """The flags ``visualize`` had before the combined port (working copy, compare, plan, layers, review)."""
-    subparser.add_argument("--published", action="store_true", default=False,
-                           help="Read published current explicitly (the default).")
-    subparser.add_argument("--draft", default=None, metavar="NAME",
-                           help="Read this named working copy explicitly; output identifies it and its base revision.")
-    subparser.add_argument("--every-cut", dest="all_cuts", action="store_true", default=False,
-                           help="With a working copy and no cut/range selection: every cut, not only the cuts you changed.")
-    subparser.add_argument("--compare", dest="compare_with", choices=("published",), default=None,
-                           help="With a working copy: the published version and the working copy for the same cuts, labelled.")
-    subparser.add_argument("--highlight", default=None, metavar="ADDRESS",
-                           help="Outline one layer over the frames (c41.tool-16; implies --layer bounds); "
-                                "with no window, the frames are taken inside it.")
-    subparser.add_argument("--size", default=None, metavar="WIDTHxHEIGHT",
-                           help="Frame size for the window presets, e.g. 960x540.")
-    subparser.add_argument("--plan", action="store_true",
-                           help="Resolve the view, window, frame count and page layout without capturing (about a second).")
-    subparser.add_argument("--list-layers", dest="list_layers", action="store_true",
-                           help="List the registered visualize layers (built-in and pack-contributed) and exit.")
-    subparser.add_argument("--shot-plans", dest="shot_plans", action="store_true", default=False,
-                           help="Label each shot with its plan (metadata.plan): method codes, status, takes and "
-                                "line, under the picture's summary (see timelines shots plan).")
-    subparser.add_argument("--region", default=None, metavar="X,Y,W,H",
-                           help="Draw this canvas-px rectangle at source resolution (e.g. the lenses, a mouth): "
-                                "with --at one frame; with --cut/--range/--shot the region at moments across the "
-                                "span and how far it drifts. Names: mask (the mask's area), top, bottom, left, "
-                                "right, centre, top-left, top-right, bottom-left, bottom-right.")
-    subparser.add_argument("--zoom", default=None, metavar="LAYER",
-                           help="Like --region, around this layer's box at that moment (c08.app).")
-    subparser.add_argument("--mask", default=None, metavar="MEDIA",
-                           help="An image mask (white = edited; a media id, short id or ref:name): its edge over "
-                                "the pictures and how much of the span's motion falls inside it, so a fixed "
-                                "mask's fit is plain. With --shot, the shot plan's inputs.masks is used when "
-                                "--mask is not given.")
-    subparser.add_argument("--compare-media", dest="compare_media", default=None, metavar="MEDIA",
-                           help="A take (any media item, on the timeline or not) beside its source at the same "
-                                "moments, with where they differ; cropped by --region, judged against --mask. "
-                                "'take' = the --shot plan's latest take.")
-    subparser.add_argument("--against", default=None, metavar="cut|MEDIA",
-                           help="With --compare-media: what to compare the take with: the composed cut "
-                                "(default) or a source media id (the cut's own picture media is read at the "
-                                "clip's source time).")
-    subparser.add_argument("--no-rules", dest="no_rules", action="store_true",
-                           help="motion view: ignore astrid-lint.toml.")
-    subparser.add_argument("--render-every", dest="render_every", type=float, default=None,
-                           help="Render review: sample the rendered file every N seconds "
-                                "(default 5). The review also prints the render's loudness (LUFS, LRA, true peak) and "
-                                "its silences (render-review.json).")
-    subparser.add_argument("--edited", default=None, metavar="N[,M]",
-                           help="diff view: the cuts you meant to edit; a change anywhere else is a SCOPE warning.")
-    subparser.add_argument("--no-capture", dest="no_capture", action="store_true",
-                           help="diff view: compare the documents only (no before/after tiles).")
-    subparser.add_argument("--from", dest="from_revision", default=None,
-                           help="diff/compare: the revision before the edit (alias of --before-revision-id).")
-    subparser.add_argument("--to", dest="to_revision", default=None,
-                           help="diff/compare: the revision after (default: head; alias of --after-revision-id).")
+def _visualize_add_visualize_flags(subparser: argparse.ArgumentParser, groups: dict | None = None) -> None:
+    """The flags ``visualize`` had before the combined port (working copy, compare, plan, layers, review).
+
+    ``groups`` optionally maps outcome names (timeline, strips, sampling, compare, output) to the
+    argument groups of ``_configure_visualize`` so the help page is grouped around outcomes;
+    without it every flag lands on ``subparser`` itself, as before.
+    """
+    groups = groups or {}
+    timeline = groups.get("timeline", subparser)
+    strips = groups.get("strips", subparser)
+    sampling = groups.get("sampling", subparser)
+    compare = groups.get("compare", subparser)
+    output = groups.get("output", subparser)
+    timeline.add_argument("--published", action="store_true", default=False,
+                          help="Read published current explicitly (the default).")
+    timeline.add_argument("--draft", default=None, metavar="NAME",
+                          help="Read this named working copy explicitly; output identifies it and its base revision.")
+    compare.add_argument("--every-cut", dest="all_cuts", action="store_true", default=False,
+                         help="With a working copy and no cut/range selection: every cut, not only the cuts you changed.")
+    compare.add_argument("--compare", dest="compare_with", choices=("published",), default=None,
+                         help="With a working copy: the published version and the working copy for the same cuts, labelled.")
+    strips.add_argument("--highlight", default=None, metavar="ADDRESS",
+                        help="Outline one layer over the frames (c41.tool-16; implies --layer bounds); "
+                             "with no window, the frames are taken inside it.")
+    sampling.add_argument("--size", default=None, metavar="WIDTHxHEIGHT",
+                          help="Frame size for the window presets, e.g. 960x540.")
+    output.add_argument("--plan", action="store_true",
+                        help="Resolve the view, window, frame count and page layout without capturing (about a second).")
+    strips.add_argument("--list-layers", dest="list_layers", action="store_true",
+                        help="List the registered visualize layers (built-in and pack-contributed) and exit.")
+    strips.add_argument("--shot-plans", dest="shot_plans", action="store_true", default=False,
+                        help="Label each shot with its plan (metadata.plan): method codes, status, takes and "
+                             "line, under the picture's summary (see timelines shots plan).")
+    strips.add_argument("--region", default=None, metavar="X,Y,W,H",
+                        help="Draw this canvas-px rectangle at source resolution (e.g. the lenses, a mouth): "
+                             "with --at one frame; with --cut/--range/--shot the region at moments across the "
+                             "span and how far it drifts. Names: mask (the mask's area), top, bottom, left, "
+                             "right, centre, top-left, top-right, bottom-left, bottom-right.")
+    strips.add_argument("--zoom", default=None, metavar="LAYER",
+                        help="Like --region, around this layer's box at that moment (c08.app).")
+    strips.add_argument("--mask", default=None, metavar="MEDIA",
+                        help="An image mask (white = edited; a media id, short id or ref:name): its edge over "
+                             "the pictures and how much of the span's motion falls inside it, so a fixed "
+                             "mask's fit is plain. With --shot, the shot plan's inputs.masks is used when "
+                             "--mask is not given.")
+    compare.add_argument("--compare-media", dest="compare_media", default=None, metavar="MEDIA",
+                         help="A take (any media item, on the timeline or not) beside its source at the same "
+                              "moments, with where they differ; cropped by --region, judged against --mask. "
+                              "'take' = the --shot plan's latest take.")
+    compare.add_argument("--against", default=None, metavar="cut|MEDIA",
+                         help="With --compare-media: what to compare the take with: the composed cut "
+                              "(default) or a source media id (the cut's own picture media is read at the "
+                              "clip's source time).")
+    sampling.add_argument("--no-rules", dest="no_rules", action="store_true",
+                          help="motion view: ignore astrid-lint.toml.")
+    output.add_argument("--render-every", dest="render_every", type=float, default=None,
+                        help="Render review: sample the rendered file every N seconds "
+                             "(default 5). The review also prints the render's loudness (LUFS, LRA, true peak) and "
+                             "its silences (render-review.json).")
+    compare.add_argument("--edited", default=None, metavar="N[,M]",
+                         help="diff view: the cuts you meant to edit; a change anywhere else is a SCOPE warning.")
+    compare.add_argument("--no-capture", dest="no_capture", action="store_true",
+                         help="diff view: compare the documents only (no before/after tiles).")
+    compare.add_argument("--from", dest="from_revision", default=None,
+                         help="diff/compare: the revision before the edit (alias of --before-revision-id).")
+    compare.add_argument("--to", dest="to_revision", default=None,
+                         help="diff/compare: the revision after (default: head; alias of --after-revision-id).")
 
 
 PRESET_CHOICES = ("overview", "scan", "motion", "beat", "frame", "cut", "compare", "diff")
@@ -1160,57 +1171,95 @@ def _visualize_format_argument(value: str) -> str:
     return ",".join(values)
 
 
+class _VisualizeHelpFormatter(argparse.RawDescriptionHelpFormatter):
+    """Keep the hand-laid example block in the description; still wrap single-paragraph text."""
+
+    def _fill_text(self, text: str, width: int, indent: str) -> str:
+        if "\n" in text:
+            return "".join(indent + line for line in text.splitlines(keepends=True))
+        return super(argparse.RawDescriptionHelpFormatter, self)._fill_text(text, width, indent)
+
+
 def _configure_visualize(subparser: argparse.ArgumentParser) -> None:
+    subparser.formatter_class = _VisualizeHelpFormatter
+    subparser.description = (
+        "Look at a timeline as pictures, with no render. Common cases first:\n\n"
+        "  One clean frame: timelines visualize T --project P --at 6.5 --out DIR.\n"
+        "    The decorated page lands in DIR; the undecorated composed frame is\n"
+        "    DIR/frames/<frame>.png. --hide only removes strips; it cannot give you\n"
+        "    the clean frame.\n"
+        "  Review page: timelines visualize T --project P --range 10..14.\n"
+        "    Or one shot: timelines visualize T --project P --shot NAME.\n"
+        "  Render-free look: timelines visualize T --project P --plan.\n"
+        "    --plan resolves the view, window and frame count without capturing a picture.\n"
+        "  Before/after: timelines visualize T --project P --preset compare --from REV.\n"
+        "\n"
+        "The flags below are grouped by outcome: what to look at, the page preset,\n"
+        "strips and layers, sampling, comparison, and output."
+    )
     subparser.epilog = (
         "Next: use `timelines show` for authored rows and timing. For edits, use the "
         "timeline_editing guide. Literal numeric moves/trims use `timelines edit`. "
         "Use this help page for component, sampling, frame, and resolution controls."
     )
-    _add_project_arg(subparser, required=False)
+    timeline = subparser.add_argument_group("Timeline and revision")
+    look = subparser.add_argument_group("What to look at")
+    page = subparser.add_argument_group("Page (preset)")
+    strips = subparser.add_argument_group("Strips, layers and overlays")
+    sampling = subparser.add_argument_group("Sampling and size")
+    compare = subparser.add_argument_group("Compare and diff")
+    output = subparser.add_argument_group("Output")
+    visualize_groups = {
+        "timeline": timeline, "strips": strips, "sampling": sampling,
+        "compare": compare, "output": output,
+    }
+    _add_project_arg(timeline, required=False)
     subparser.add_argument(
         "timeline_ref", nargs="?", default=None,
         help="Optional positional timeline slug, UUID, or ULID (prefer --timeline-slug).",
     )
-    subparser.add_argument(
+    timeline.add_argument(
         "--timeline-slug",
         default=None,
         help="Timeline slug, UUID, or ULID; omit to use the project default.",
     )
-    subparser.add_argument(
+    timeline.add_argument("--revision-id", default=None, help="Capture/inspect an exact immutable timeline revision.")
+    look.add_argument(
         "--shot", default=None,
         help=(
             "Focus an authored shot id or exact name; use 'first' or a positive "
             "one-based authored-order ordinal (for example 1) for friendly shot selection."
         ),
     )
-    subparser.add_argument("--range", dest="range", default=None, help="Zoom to a closed-open START..END seconds window.")
-    subparser.add_argument("--at", default=None,
-                           help="Any address: seconds (7.2), a word ('\"Building\" in v27', viral), a cut (c30), a layer "
-                                "(c41.mink). Ambiguous words list their scoped forms. Alone: one frame; with --preset "
-                                "motion: 1 s around it, every frame.")
-    subparser.add_argument("--frame", type=int, default=None, help="Capture one exact rendered frame number.")
-    subparser.add_argument("--revision-id", default=None, help="Capture/inspect an exact immutable timeline revision.")
-    subparser.add_argument("--clip", default=None, help="Focus an authored clip id.")
-    subparser.add_argument("--occurrence", default=None, help="Focus an exact authored shot occurrence id.")
-    subparser.add_argument("--asset", default=None, help="Focus a canonical asset key.")
-    subparser.add_argument(
+    look.add_argument("--range", dest="range", default=None, help="Zoom to a closed-open START..END seconds window.")
+    look.add_argument("--at", default=None,
+                      help="Any address: seconds (7.2), a word ('\"Building\" in v27', viral), a cut (c30), a layer "
+                           "(c41.mink). Ambiguous words list their scoped forms. Alone: one frame; with --preset "
+                           "motion: 1 s around it, every frame.")
+    look.add_argument("--frame", type=int, default=None, help="Capture one exact rendered frame number.")
+    look.add_argument("--clip", default=None, help="Focus an authored clip id.")
+    look.add_argument("--occurrence", default=None, help="Focus an exact authored shot occurrence id.")
+    look.add_argument("--asset", default=None, help="Focus a canonical asset key.")
+    look.add_argument("--cut", default=None, help="Motion cut number, picture clip id, or @seconds.")
+    strips.add_argument(
         "--show", action="append", default=None, metavar="COMPONENT[,COMPONENT...]",
         help=(
             "Add time-aligned information strips: audio, words, or tracks "
             "(the page shows frames only by default)."
         ),
     )
-    subparser.add_argument(
+    strips.add_argument(
         "--hide", action="append", default=None, metavar="COMPONENT[,COMPONENT...]",
-        help="Hide information strips: audio, words, or tracks.",
+        help="Hide information strips: audio, words, or tracks, unless --layer/--highlight are used. "
+             "This removes only the strips; "
+             "the page chrome stays. For one clean composed frame, export with --out and take "
+             "frames/<frame>.png from the export instead.",
     )
-    subparser.add_argument(
-        "--format", dest="formats", action="append", default=None,
-        metavar="FORMAT[,FORMAT...]",
-        type=_visualize_format_argument,
-        help="Repeatable/comma-separated png or md (default: png,md).",
+    strips.add_argument(
+        "--layer", dest="layers", action="append", default=None,
+        help="Motion/contact layer name; repeat or comma-separate registered layers.",
     )
-    subparser.add_argument(
+    page.add_argument(
         "--preset", choices=PRESET_CHOICES, default=None,
         help=(
             "What you want to see, one page each: overview (whole film, one tile per cut); scan (a --range at "
@@ -1222,46 +1271,47 @@ def _configure_visualize(subparser: argparse.ArgumentParser) -> None:
             "--cut -> cut."
         ),
     )
-    subparser.add_argument(
+    compare.add_argument(
         "--before-revision-id", default=None,
         help="Required with --preset diff: exact immutable before revision; no current-head fallback.",
     )
-    subparser.add_argument(
+    compare.add_argument(
         "--after-revision-id", default=None,
         help="Required with --preset diff: exact immutable after revision; no current-head fallback.",
     )
-    subparser.add_argument("--cut", default=None, help="Motion cut number, picture clip id, or @seconds.")
-    subparser.add_argument(
-        "--layer", dest="layers", action="append", default=None,
-        help="Motion/contact layer name; repeat or comma-separate registered layers.",
-    )
 
-    _verify_add_visualize_labels_flag(subparser)
-    subparser.add_argument(
+    _verify_add_visualize_labels_flag(strips)
+    sampling.add_argument(
         "--beats", type=_json_object_or_path, default=None, metavar="BEATS_JSON",
         help="A cue's beats.json file (or the JSON object itself) with beats/downbeats/hits in cue seconds; "
              "overrides the beats the music clips carry (app.beats).",
     )
-    subparser.add_argument("--frame-budget", dest="frame_budget", type=int, default=None,
-                           help="Motion frame budget (1–120; default 60).")
-    subparser.add_argument("--window", dest="window_s", type=float, default=None,
-                           help="Motion window width in seconds around --at.")
-    subparser.add_argument(
+    sampling.add_argument("--frame-budget", dest="frame_budget", type=int, default=None,
+                          help="Motion frame budget (1–120; default 60).")
+    sampling.add_argument("--window", dest="window_s", type=float, default=None,
+                          help="Motion window width in seconds around --at.")
+    sampling.add_argument(
         "--rules", type=_json_object_or_path, default=None, metavar="FILE",
         help="motion view: project rules TOML (default: the nearest astrid-lint.toml), or the rules JSON object "
              "(params, severity, disable, path).",
     )
-    subparser.add_argument("--cuts", default=None, help="Contact-only positive cut numbers, comma-separated (max 120).")
-    subparser.add_argument("--preview", action="store_true", default=None,
-                           help="Motion-only GIF from the already captured frames.")
-    sampling = subparser.add_mutually_exclusive_group()
-    sampling.add_argument("--every", type=float, default=None,
+    sampling.add_argument("--preview", action="store_true", default=None,
+                          help="Motion-only GIF from the already captured frames.")
+    interval = sampling.add_mutually_exclusive_group()
+    interval.add_argument("--every", type=float, default=None,
                           help="Filmstrip interval in seconds (default: 0.5); rerun with --range START..END to zoom.")
-    sampling.add_argument("--every-frames", type=int, default=None,
+    interval.add_argument("--every-frames", type=int, default=None,
                           help="Filmstrip interval in exact rendered frames; replaces --every (rerun for finer samples).")
-    subparser.add_argument("--columns", type=int, default=None,
-                           help="Frames per row of a contact sheet.")
-    subparser.add_argument(
+    sampling.add_argument("--columns", type=int, default=None,
+                          help="Frames per row of a contact sheet.")
+    look.add_argument("--cuts", default=None, help="Contact-only positive cut numbers, comma-separated (max 120).")
+    output.add_argument(
+        "--format", dest="formats", action="append", default=None,
+        metavar="FORMAT[,FORMAT...]",
+        type=_visualize_format_argument,
+        help="Repeatable/comma-separated png or md (default: png,md).",
+    )
+    output.add_argument(
         "--out", default=None, metavar="DIR",
         help=(
             "Also copy the view's page(s), Markdown, and raw frames (frames/, frame-index.json) to DIR "
@@ -1269,10 +1319,9 @@ def _configure_visualize(subparser: argparse.ArgumentParser) -> None:
         ),
     )
 
-
-    _visualize_add_visualize_flags(subparser)
+    _visualize_add_visualize_flags(subparser, visualize_groups)
     # Human summary by default (page path, counts, timing, next commands), like show/diff; --json opts into the SDK envelope.
-    _add_json_flag(subparser, default=False)
+    _add_json_flag(output, default=False)
     subparser.set_defaults(handler=_cmd_visualize)
 
 

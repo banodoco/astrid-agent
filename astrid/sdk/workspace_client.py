@@ -10,8 +10,11 @@ from __future__ import annotations
 import errno
 import ipaddress
 import json
+import math
 import os
 import stat
+import sys
+import time
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Mapping
@@ -41,6 +44,13 @@ RECONFIGURE_ACTION = "run the Astrid install line again"
 # finish server-side after that, and the lost acknowledgement surfaces as a timeout.
 WORKSPACE_REQUEST_TIMEOUT_SECONDS = 300.0
 
+# After a Runtime restart, every write is refused with realm_admission_failed
+# while deferred history verification runs. Idempotency-keyed writes can be
+# resent safely, so wait out that one refusal (honouring its
+# retry_after_seconds) instead of failing the CLI command.
+_VERIFICATION_MAX_WAIT_SECONDS = 600.0
+_VERIFICATION_DEFAULT_RETRY_SECONDS = 3.0
+
 
 # Generated operations that only read Runtime state.  A timed-out read changed
 # nothing; a timed-out write may still land, so it is reported as unknown.
@@ -60,6 +70,98 @@ def _timeout_report(operation: str, timeout: Any, details: Any) -> tuple[str, di
     if seconds is not None:
         report["timeout_seconds"] = seconds
     return f"runtime request timed out: the Runtime did not answer {operation}{after}; {outcome}", report
+
+
+def _verification_count(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value >= 0 and value.is_integer():
+        return int(value)
+    return None
+
+
+def _verification_seconds(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0:
+        return float(value)
+    return None
+
+
+def _pending_verification_progress(
+    code: str, details: Any
+) -> tuple[int | None, int | None, float | None] | None:
+    """Progress of Runtime's pending-verification refusal, or None if not pending.
+
+    Only ``realm_admission_failed`` whose nested verification status is
+    still pending counts: a failed verification (or any other refusal,
+    including one whose message merely mentions progress) is never waited
+    out. Counts and the retry delay are read only from the structured
+    fields the Runtime sends flat and under ``verification``
+    (``history_rows_checked``, ``history_rows_total``,
+    ``retry_after_seconds``); the message text is never parsed.
+    """
+    if code != "realm_admission_failed":
+        return None
+    report = dict(details) if isinstance(details, Mapping) else {}
+    verification = report.get("verification")
+    if not isinstance(verification, Mapping):
+        return None
+    if verification.get("state") != "pending":
+        return None
+
+    def pick_count(key: str) -> int | None:
+        for source in (verification, report):
+            count = _verification_count(source.get(key))
+            if count is not None:
+                return count
+        return None
+
+    retry_after = None
+    for source in (verification, report):
+        retry_after = _verification_seconds(source.get("retry_after_seconds"))
+        if retry_after is not None:
+            break
+    return (
+        pick_count("history_rows_checked"),
+        pick_count("history_rows_total"),
+        retry_after,
+    )
+
+
+def _capture_streams(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> tuple[list[tuple[Any, int]], bool]:
+    """Record seekable stream positions; flag streams that cannot be resent."""
+    streams: list[tuple[Any, int]] = []
+    unseekable = False
+    for value in (*args, *kwargs.values()):
+        if value is None or isinstance(value, (bytes, str, Mapping)):
+            continue
+        if not callable(getattr(value, "read", None)):
+            continue
+        if callable(getattr(value, "seek", None)) and callable(getattr(value, "tell", None)):
+            try:
+                position = value.tell()
+            except Exception:
+                unseekable = True
+                continue
+            if isinstance(position, int) and not isinstance(position, bool):
+                streams.append((value, position))
+            else:
+                unseekable = True
+        else:
+            unseekable = True
+    return streams, unseekable
+
+
+def _rewind_streams(streams: list[tuple[Any, int]]) -> bool:
+    try:
+        for stream, position in streams:
+            stream.seek(position)
+    except Exception:
+        return False
+    return True
 
 
 def _reconfigure(field: str, message: str) -> "WorkspaceClientError":
@@ -326,7 +428,57 @@ class WorkspaceClient:
                 ) from exc
             if not callable(generated):
                 raise AttributeError(f"generated workspace operation is not callable: {operation!r}")
-            value = generated(*args, **kwargs)
+            # Only an idempotency-keyed write may be resent while Runtime
+            # verifies history; a stream body must be rewindable to resend.
+            key = kwargs.get("idempotency_key")
+            resendable = isinstance(key, str) and bool(key.strip())
+            streams, unseekable_stream = _capture_streams(args, kwargs)
+            # The bound is wall-clock from the first attempt, so request
+            # time counts towards it, not only time spent sleeping.
+            started = time.monotonic()
+            deadline = started + _VERIFICATION_MAX_WAIT_SECONDS
+            while True:
+                try:
+                    value = generated(*args, **kwargs)
+                    break
+                except WorkspaceClientError:
+                    raise
+                except Exception as exc:  # generated ApiError has stable fields
+                    code = str(getattr(exc, "code", "transport_error"))
+                    message = str(getattr(exc, "message", exc))
+                    details = getattr(exc, "details", {})
+                    if code == "transport_timeout":
+                        message, details = _timeout_report(operation, getattr(self._generated, "timeout", None), details)
+                    converted = WorkspaceClientError(
+                        int(getattr(exc, "status", 0)),
+                        code,
+                        message,
+                        details,
+                        request_id=str(getattr(exc, "request_id", "")),
+                    )
+                    progress = (
+                        _pending_verification_progress(code, details)
+                        if resendable and not unseekable_stream else None
+                    )
+                    if progress is None:
+                        raise converted from exc
+                    checked, total, retry_after = progress
+                    wait = retry_after if retry_after else _VERIFICATION_DEFAULT_RETRY_SECONDS
+                    now = time.monotonic()
+                    if now + wait > deadline:
+                        # Give up with the original refusal, marked
+                        # structurally so callers can tell the wait ran out.
+                        converted.details["verification_wait_exhausted"] = True
+                        converted.details["verification_wait_seconds"] = now - started
+                        raise converted from exc
+                    if not _rewind_streams(streams):
+                        raise converted from exc
+                    if checked is not None and total is not None:
+                        progress_line = f"verifying history {checked}/{total}, retrying in {wait:g}s"
+                    else:
+                        progress_line = f"verifying history, retrying in {wait:g}s"
+                    print(progress_line, file=sys.stderr, flush=True)
+                    time.sleep(wait)
         except WorkspaceClientError:
             raise
         except Exception as exc:  # generated ApiError has stable fields
@@ -860,6 +1012,13 @@ class WorkspaceClient:
         idempotency_key: str,
         filename: str | None = None,
     ) -> Any:
+        """Ingest bytes as a project object.
+
+        Returns the ``{data, receipt}`` envelope: the ingested object
+        descriptor is under ``result["data"]`` and the committed receipt
+        is under ``result["receipt"]``. For a prepared-scene upload, the
+        prepared-scene envelope is under ``result["data"]``.
+        """
         return self._call_generated(
             "ingest_project_object",
             project_id,

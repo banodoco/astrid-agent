@@ -206,7 +206,11 @@ def _clip(ctx, owner, row, limit, kind, verified, *, raw_window=False, bound_tra
         hold = number(row.get('to'), 'clip.to') - number(row.get('from'), 'clip.from')
     hold = number(hold, 'clip.hold', positive=True)
     speed = number(1 if row.get('speed') is None else row['speed'], 'clip.speed', positive=True)
-    if at < 0 or at + hold / speed > limit:
+    # Occurrence length is stored in whole milliseconds, so compare the
+    # millisecond-rounded end against the stored length: an exact-second
+    # range equal to the shot length fits, over a millisecond does not.
+    if at < 0 or (limit != float('inf')
+                  and round((at + hold / speed) * 1000) > round(limit * 1000)):
         raise CommandError('child interval exceeds occurrence', kind='occurrence_boundary')
     if kind == 'image':
         if speed != 1 or any(row.get(key) is not None for key in ('from', 'to')):

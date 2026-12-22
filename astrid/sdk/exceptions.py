@@ -99,6 +99,12 @@ class CapabilityPreconditionError(AstridSDKError):
 
     category = "precondition"
 
+    def __init__(
+        self, message: str, *, details: Mapping[str, Any] | None = None
+    ) -> None:
+        super().__init__(message)
+        self.details = dict(details or {})
+
 
 class CapabilityRuntimeError(AstridSDKError):
     """Raised when capability execution fails at process/runtime time."""

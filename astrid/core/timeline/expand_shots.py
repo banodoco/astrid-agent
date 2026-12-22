@@ -57,7 +57,7 @@ def expand_shot_clips(
     - A ``shot`` clip nested inside a sub-document fails closed (no recursion).
     - Unknown/missing timeline_document_id fails closed via the loader error.
     """
-    from astrid.sdk.timeline._appearance import canonicalize_rect_aliases, canvas, normalize_for_read, package_query
+    from astrid.sdk.timeline._appearance import canonicalize_rect_aliases, canvas, normalize_for_read, package_query, partial_authored_canvas_fact
 
     # The legacy expander cannot carry child track groups. Normalize the
     # source copy first, then refuse children whose context would be lost.
@@ -174,7 +174,11 @@ def expand_shot_clips(
         sub_config = deepcopy(dict(sub_config))
         sub_config, _ = canonicalize_rect_aliases(sub_config)
         child_tracks = sub_config.get('tracks', [])
-        normalized = package_query({'operation': 'normalize', 'config': sub_config})
+        request = {'operation': 'normalize', 'config': sub_config}
+        fact = partial_authored_canvas_fact(sub_config)
+        if fact is not None:
+            request['options'] = {'legacyCanvas': fact}
+        normalized = package_query(request)
         findings = normalized['findings']
         if findings:
             _LOGGER.warning('Shot %s placement migrations: %s', clip.get('id', '?'), findings)

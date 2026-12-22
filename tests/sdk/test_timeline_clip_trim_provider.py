@@ -112,6 +112,36 @@ def test_original_trim_dependency_change_and_forged_capture_are_atomic():
     assert (realm.head, realm.entries, realm.documents) == before
 
 
+def test_still_trim_names_hold_as_the_way_to_time_a_still():
+    document = media_document()
+    payload = document['parent_revision']['payload']
+    payload['registry']['assets']['picture']['type'] = 'image'
+    del payload['registry']['assets']['picture']['duration']
+    document['parent_revision']['content_digest'] = _digest(payload)
+    realm = DetachedRealm(document)
+    before = copy.deepcopy((realm.head, realm.entries, realm.documents))
+    command = {'schema_version': 1, 'op': 'clip.trim', 'version': '1', 'select': REF,
+               'args': {'in_s': 0, 'out_s': 2}}
+    with pytest.raises(CommitRejected) as error:
+        realm.call([command])
+    assert 'hold=' in str(error.value)
+    assert (realm.head, realm.entries, realm.documents) == before
+
+
+def test_video_unreadable_duration_keeps_duration_error_without_hold_hint():
+    document = media_document()
+    payload = document['parent_revision']['payload']
+    del payload['registry']['assets']['picture']['duration']
+    document['parent_revision']['content_digest'] = _digest(payload)
+    realm = DetachedRealm(document)
+    command = {'schema_version': 1, 'op': 'clip.trim', 'version': '1', 'select': REF,
+               'args': {'in_s': 0, 'out_s': 2}}
+    with pytest.raises(CommitRejected) as error:
+        realm.call([command])
+    assert 'registry source duration' in str(error.value)
+    assert 'hold=' not in str(error.value)
+
+
 def test_missing_duration_refuses_without_fetch_or_partial_acceptance():
     document = media_document()
     payload = document['parent_revision']['payload']
