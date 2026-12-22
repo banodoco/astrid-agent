@@ -412,12 +412,19 @@ def catalog_manifests(entry_id: str | None = None) -> list[dict[str, Any]]:
                 from vibecomfy.node_recipes import recipe_sha256
 
                 from .node_approvals import (
+                    EntryRevisionInvalidError,
                     approval_matches,
                     entry_approval_directory,
                     read_entry_approvals,
                 )
 
-                directory = entry_approval_directory(entry)
+                try:
+                    directory = entry_approval_directory(entry)
+                except EntryRevisionInvalidError as exc:
+                    from .preflight import generation_error
+
+                    raise generation_error(
+                        exc, entry={'id': exc.entry_id or entry_id}) from exc
                 approvals = read_entry_approvals(directory) if directory is not None else []
 
                 # User entries carry their own identities. Never replace a

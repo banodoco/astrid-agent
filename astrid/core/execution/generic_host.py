@@ -57,7 +57,6 @@ from urllib.parse import quote, urlsplit
 from runtime_protocol import platform
 from runtime_protocol.dirfd import filesystem as filesystem
 from runtime_protocol.errors import ConflictError
-from runtime_protocol.storage import free_disk_floor_bytes
 
 from astrid.core.execution import execution_contract_helpers as _contract_helpers
 from astrid.core.execution import machine_host_custody as _machine_host_custody
@@ -92,7 +91,13 @@ from astrid.core.execution.platform_helpers import (
     owned_by_current_user,
     process_control_support,
 )
+from astrid.core.execution import attempt_reclaim, retained_scratch
 from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
+from astrid.core.execution.storage_envelope import (
+    StorageEnvelopeError,
+    assert_free_disk_floor,
+    task_executed_remotely,
+)
 from astrid.core.execution.worker_admission import (
     _capability_digest,
     _source_digest_for_roots,
@@ -644,14 +649,6 @@ def _generation_selector_declarations(
     return _naming_generation_selector_declarations(
         record, intent, output_port_resolver=_generation_output_port
     )
-
-
-class StorageEnvelopeError(HostError):
-    """A live attempt exceeded its admitted scratch/output envelope."""
-
-    def __init__(self, message: str, *, diagnostic: Mapping[str, Any]) -> None:
-        super().__init__(message)
-        self.diagnostic = dict(diagnostic)
 
 
 def _cleanup_ephemeral_attempt(root: Path) -> None:
@@ -4290,27 +4287,13 @@ def _assert_live_storage_envelope(
     output_root: Path,
     *,
     storage_floor_exempt: bool = False,
+    remote_placement: bool = False,
 ) -> None:
     """Guard volume space without preventing machine observation or cleanup."""
     if storage_floor_exempt:
         return
-    floor = free_disk_floor_bytes()
-    for volume_path in dict.fromkeys((root, output_root)):
-        if not volume_path.exists():
-            volume_path = root
-        available = int(shutil.disk_usage(volume_path).free)
-        if available < floor:
-            raise StorageEnvelopeError(
-                f"task storage exhausted: {available / 1e9:.2f} GB free, "
-                f"below the {floor / 1e9:.2f} GB free-space reserve. Free disk space and try again.",
-                diagnostic={
-                    "guard": "free_disk_space",
-                    "category": "insufficient_storage",
-                    "available_bytes": available,
-                    "floor_bytes": floor,
-                    **_storage_envelope_measurement(root, output_root),
-                },
-            )
+    if not remote_placement:
+        assert_free_disk_floor(root, output_root, measure=_storage_envelope_measurement)
     if estimate is None:
         return
     log_roots = _collected_log_roots(output_root, root)
@@ -4358,7 +4341,10 @@ def _task_storage_envelope(
     """Measure usage before CAS upload and enforce bounded non-render packs."""
     if storage_floor_exempt:
         return None
-    _assert_live_storage_envelope(None, root, root / "outputs")
+    _assert_live_storage_envelope(
+        None, root, root / "outputs",
+        remote_placement=task_executed_remotely(task_data, admitted_task_spec=_admitted_task_spec),
+    )
     estimate = _task_storage_estimate(task_data)
     if estimate is None:
         return None
@@ -6403,7 +6389,7 @@ def _align_admission(task: Mapping[str, Any]) -> dict[str, str]:
     return admitted
 
 
-class GenericPackHost(MachineReapMixin):
+class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
     """Discover, register, preflight, and execute pack capabilities."""
 
     def __init__(
@@ -11040,9 +11026,9 @@ class GenericPackHost(MachineReapMixin):
         execution_deadline: float,
         cancelled: Callable[[], bool],
     ) -> Any:
-        from astrid.packs.wan2gp.src.driver import compile_host_settings, materialize_host_result
+        from astrid.packs.wan2gp.local_job import materialize_host_result, residency_settings
 
-        settings = compile_host_settings(inputs)
+        settings = residency_settings(inputs)
         evidence = self.invoke_wan_session(
             managed_token,
             settings,
@@ -11312,6 +11298,7 @@ class GenericPackHost(MachineReapMixin):
         terminal: dict[str, Any] = {
             "task": dict(data), "attempt_id": exact_attempt, "lifetime": lifetime,
             "pump_stop": stop, "cancel_signal": abort, "stage": "admission",
+            "keep_attempt": keep_attempt,
             "completion_lock": completion_lock,
             "lease_diagnostic": {
                 "schema_version": 1,
@@ -11918,6 +11905,9 @@ class GenericPackHost(MachineReapMixin):
             """Retain exact publication replay until a Runtime verdict or explicit cancellation."""
             delay = _TERMINAL_RECONCILE_POLL_SECONDS
             announced_rejection = False
+            # True once Runtime itself records this attempt's terminal verdict:
+            # only then is the host-owned spool no longer needed for recovery.
+            runtime_verdict = False
             while not terminal.get("recorded"):
                 try:
                     snapshot = task_snapshot()
@@ -11934,6 +11924,12 @@ class GenericPackHost(MachineReapMixin):
                                         settled=succeeded, settlement={"task": current}, retain_spool=not succeeded)
                         if owner_changed:
                             terminal["error"] = HostLeaseLost("Runtime publication attempt, fence or epoch changed")
+                        else:
+                            # Runtime -- not this host's own terminal mutation -- holds
+                            # the verdict, so its scratch is reclaimable once recorded.
+                            # A stopping host keeps the spool instead: it is the next
+                            # owner's recovery evidence (R11/H12/H15).
+                            runtime_verdict = not self._shutdown.is_set()
                         break
                     if state == "cancel_requested":
                         terminal["reconcile_cancel"] = True
@@ -12008,24 +12004,9 @@ class GenericPackHost(MachineReapMixin):
                 if not terminal.get("recorded"):
                     time.sleep(delay)
                     delay = min(delay * 2, 5.0)
-            print(f"generic host: terminal publication recorded for {data['id']}", file=sys.stderr, flush=True)
-            terminal.pop("evidence_pending", None)
-            terminal.pop("publication_pending", None)
-            if terminal.get("status") == "succeeded":
-                for key in ("error", "forced", "minimal", "receipt_final"):
-                    terminal.pop(key, None)
-            terminal["write_attempted"] = False
-            self._write_task_result(terminal)
-            if terminal.get("reconciliation_warning") and terminal.get("receipt_final"):
-                # The forced receipt is final; add only the reconciliation outcome,
-                # atomically, without reopening artifact harvesting or other writers.
-                with completion_lock:
-                    receipt_path = terminal["root"] / "result.json"
-                    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-                    warnings = receipt.setdefault("warnings", [])
-                    if terminal["reconciliation_warning"] not in warnings:
-                        warnings.append(terminal["reconciliation_warning"])
-                    write_json_atomic(receipt_path, receipt)
+            self._finish_reconciled_publication(
+                terminal, task_id=data["id"], completion_lock=completion_lock,
+                runtime_verdict=runtime_verdict)
 
         def reject_publication(error):
             record_lease_diagnostic("publication_rejected", error=error, verdict="publication_rejected")
@@ -13532,7 +13513,8 @@ class GenericPackHost(MachineReapMixin):
                 "scratch_disposition": scratch_disposition,
                 "cleanup_path": str(root),
                 "retained_owner": retained_owner,
-                "retained_bytes": 0,
+                "retained_bytes": retained_scratch.published_retained_bytes(
+                    self, root, immutable_input_baseline, scratch_disposition),
                 "storage_envelope": storage_receipt,
             }
             payload["process_evidence"] = _completed_process_evidence(
@@ -13649,6 +13631,8 @@ class GenericPackHost(MachineReapMixin):
                     recovery=getattr(original_error or exc, "recovery_command", ""),
                 )
             evidence_outputs, evidence_result = collect_terminal_evidence("failed", original_error)
+            evidence_result = retained_scratch.report_failed_retention(
+                self, evidence_result, root, immutable_input_baseline, keep_attempt, command_cleanup_error, _terminal)
             completion_call(self.client.fail,
                 task_id,
                 lease_token,
@@ -13829,15 +13813,11 @@ class GenericPackHost(MachineReapMixin):
                     cleanup_errors.append(f"retained attempt disappeared: {root}")
                 else:
                     try:
-                        retained_bytes = self.execution_policy.evidence_bytes(
-                            root,
-                            immutable_inputs=immutable_input_baseline,
-                        )
                         cleanup_receipt.update(
                             {
                                 "status": "retained",
                                 "observed_exists": True,
-                                "bytes": retained_bytes,
+                                "bytes": retained_scratch.retained_bytes(self, root, immutable_input_baseline),
                             }
                         )
                     except Exception as exc:

@@ -19,12 +19,14 @@ _HELPER_PREFIX = ("python3", "-I", "-m", "astrid.core.generation.engine_runner_t
 class LocalLinuxExecutionContext:
     placement = "local"
 
-    def __init__(self, *, engine, platform, root, adapter, service_client):
+    def __init__(self, *, engine, platform, root, adapter, service_client, owner="", admission=None):
         if adapter.key != platform or not platform.startswith("linux-"):
             raise UnsupportedPlatform("context and adapter platform must match Linux")
         if adapter.validate_root(root) != root:
             raise UnsafePathError("adapter changed the install root")
         self.engine, self.platform, self.root = engine, platform, root
+        self.selection = f"{owner}.{engine}" if owner else engine
+        self.admission = admission
         self.adapter, self.service_client = adapter, service_client
         self._files = _TargetFiles(root)
 
@@ -50,9 +52,9 @@ class LocalLinuxExecutionContext:
             payload = json.loads(argv[6])
         except (ValueError, TypeError):
             raise RecipeValidationError("invalid service helper payload") from None
-        from .engine_recipe import load_recipe, recipe_digest
+        from .engine_recipe import _reload, recipe_digest
         from .engine_runner import _sha, helper_manifest
-        recipe = load_recipe(self.engine, self.platform)
+        recipe = _reload(self.selection, self.platform, self.admission)
         expected = {"schema": _SERVICE_SCHEMA, "engine": self.engine, "platform": self.platform,
                     "root": self.root, "recipe_sha256": recipe_digest(recipe),
                     "helper_sha256": _sha(helper_manifest(recipe))}
@@ -95,7 +97,7 @@ class LocalLinuxExecutionContext:
                                                kind=kind)
 
 
-def create_local_backend(*, engine, platform, placement, root, deadline):
+def create_local_backend(*, engine, platform, placement, root, deadline, registry=None):
     if placement != "local":
         raise UnsupportedPlacement("This machine manages only its own engine; a remote machine prepares its engine when its job starts.")
     _check(deadline)
@@ -104,15 +106,17 @@ def create_local_backend(*, engine, platform, placement, root, deadline):
     from .engine_runner import _sha, helper_manifest
     adapter = platform_adapter(platform)
     adapter.validate_root(root)
-    recipe = load_recipe(engine, platform)
+    recipe = load_recipe(engine, platform, registry=registry)
     try:
         from .engine_custody import LinuxEngineServiceClient
     except ModuleNotFoundError as exc:
         if exc.name != __package__ + ".engine_custody":
             raise
         raise UnsupportedPlatform("local engine supervisor is not installed") from exc
-    client = LinuxEngineServiceClient(root=root, engine=engine, platform=platform,
+    client = LinuxEngineServiceClient(root=root, engine=recipe.engine, platform=platform,
+                                      owner=recipe.owner, admission=recipe.admission,
                                       recipe_sha256=recipe_digest(recipe),
                                       helper_sha256=_sha(helper_manifest(recipe)))
-    return LocalLinuxExecutionContext(engine=engine, platform=platform, root=root,
+    return LocalLinuxExecutionContext(engine=recipe.engine, platform=platform, root=root,
+                                      owner=recipe.owner, admission=recipe.admission,
                                       adapter=adapter, service_client=client), adapter

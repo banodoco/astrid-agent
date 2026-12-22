@@ -589,7 +589,7 @@ def _visualization_summary(outputs: Mapping[str, Any], *, parsed: argparse.Names
                              base + ["--preset", "motion", "--range", f"{max(0.0, t - 1.5):.2f}..{t + 1.5:.2f}"]))
     else:
         nexts = [
-            ("motion of one cut", base + ["--view", "motion", "--cut", "N"] + beats),
+            ("motion of one cut", base + ["--cut", "N"] + beats),
             ("lint composition + timing", lint + beats),
             ("cut table (numbers, words)", show),
         ]

@@ -181,6 +181,27 @@ def test_silence_is_flagged_only_where_a_line_is_placed(tmp_path):
     assert not any("dead air" in line for line in lines)
 
 
+def test_audio_panel_flags_dead_air_only_where_a_line_is_expected(tmp_path):
+    # the motion audio panel: the intended 0..3 s opening must not be flagged, the silent
+    # stretch inside the placed VO clip (4..5.5 s) still is
+    import re
+
+    from astrid.packs.rendering.actions.timeline_visualize.layers.base import LayerContext
+    from astrid.packs.rendering.actions.timeline_visualize.layers.builtin import _draw_audio_panel
+
+    vo = _wav(tmp_path / "vo.wav", 3.0, loud=[(0.0, 1.0), (2.5, 3.0)])
+    elements = [_element("v", "vo", 3.0, 6.0, "vo")]
+    env = audio.envelope(elements, {"vo": vo}, 0.0, 6.0, bins=300)
+    ctx = LayerContext(cut={"start": 0.0, "end": 6.0}, cuts=[{"start": 0.0, "end": 6.0}],
+                       window=(0.0, 6.0), fps=24.0, elements=elements, all_elements=elements,
+                       words=[], shared={"audio": env})
+    findings = _draw_audio_panel(ctx).findings
+    dead = [line for line in findings if "dead air" in line]
+    starts = [float(re.search(r"([+-]?\d+\.\d+)s…", line).group(1)) for line in dead]
+    assert starts and all(3.9 <= start <= 4.1 for start in starts)
+    assert not any("intended silence" in line for line in findings)
+
+
 def test_audio_legend_lists_only_the_kinds_in_the_lane(tmp_path, monkeypatch):
     (tmp_path / "frames").mkdir()
     Image.new("RGB", (480, 270), (20, 60, 90)).save(tmp_path / "frames/f0.png")

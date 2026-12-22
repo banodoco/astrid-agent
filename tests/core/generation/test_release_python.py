@@ -25,11 +25,12 @@ import pytest
 from astrid.core.generation import _engine_python_bootstrap as shared
 from astrid.core.generation import engine_release as release
 from astrid.core.generation.engine_platforms import platform_adapter
-from astrid.core.generation.engine_recipe import load_recipe
+from astrid.core.generation.engine_recipe import load_recipe, pin_set_refs
 
 REPO = Path(__file__).resolve().parents[3]
 GENERATION = REPO / 'astrid/core/generation'
 RECIPE = REPO / 'astrid/packs/runpod/recipe.linux-cu130.json'
+PACKS = REPO / 'astrid/packs'
 KEY = 'linux-x86_64-cu130'
 CURRENT = os.path.realpath(sys.executable)
 CURRENT_VERSION = list(sys.version_info[:3])
@@ -90,11 +91,49 @@ def _recipe_bytes(python_version=None, uv_version=None):
     return text.encode()
 
 
+def _comfyui_resources():
+    """Retained bytes of every resource the real ``comfyui`` declaration pins.
+
+    The declaration is ``site/astrid/packs/vibecomfy/extensions/generation.engine/comfyui.yaml``;
+    the handoff selection hash binds the recipe, its transitive pins, the models
+    and packaged locks, the source-patch replacements and every participating
+    pack manifest. Read from the bundled pack so the digest is the real one.
+    """
+    recipe = load_recipe('comfyui', KEY)
+    paths = ['packs/vibecomfy/pack.yaml', 'packs/runpod/pack.yaml', recipe.pins.path, recipe.models_lock.path,
+             *(ref.path for ref in pin_set_refs(recipe.pins)),
+             *(env.requirements.packaged_lock.path for env in recipe.environments
+               if env.requirements.packaged_lock is not None),
+             *(patch.replacement for patch in recipe.source_patches)]
+    return {f'site/astrid/{path}': (REPO / 'astrid' / path).read_bytes() for path in dict.fromkeys(paths)}
+
+
 def make_release(work, *, python, recipe=None, complete=True, index_sha=None):
-    """Synthetic bootstrap-process fixture archive; see module docstring."""
+    """Synthetic bootstrap-process fixture archive; see module docstring.
+
+    Declares BOTH bundled engines on ``KEY``: the real ``comfyui`` contribution
+    (its recipe plus every resource it transitively pins, so the handoff
+    selection digest is the real one) and a lean ``wan2gp`` Linux row, since the
+    bundled Wan2GP pack ships only a Windows row.
+    """
     recipe = _recipe_bytes() if recipe is None else recipe
     declaration = (f"recipes:\n  - platform: {KEY}\n    path: packs/runpod/recipe.linux-cu130.json\n"
                    f"    sha256: \"{index_sha or hashlib.sha256(recipe).hexdigest()}\"\n")
+    wan_pins = release.canonical({'schema': 'astrid.engine-pins.v1', 'sources': {}})
+    wan_models = release.canonical({'schema': 'astrid.models-lock.v1', 'models': []})
+    wan_recipe = release.canonical({
+        'schema': 'astrid.engine-recipe.v1', 'engine': 'wan2gp', 'platform': KEY,
+        'pins': {'path': 'packs/wan2gp/pins.json', 'sha256': hashlib.sha256(wan_pins).hexdigest()},
+        'environments': [{'name': 'wan2gp', 'relative_path': 'runtime/venv',
+                          'python_version': '.'.join(map(str, python['version'])), 'uv_version': '0.11.32',
+                          'requirements': {'mode': 'resolve-once', 'packaged_lock': None, 'input_paths': [],
+                                           'constraints': [], 'exclude_newer': None}}],
+        'primary_environment': 'wan2gp',
+        'models_lock': {'path': 'packs/wan2gp/models.lock.json',
+                        'sha256': hashlib.sha256(wan_models).hexdigest()},
+    })
+    wan_declaration = (f"recipes:\n  - platform: {KEY}\n    path: packs/wan2gp/recipe.linux-cu130.json\n"
+                       f"    sha256: \"{hashlib.sha256(wan_recipe).hexdigest()}\"\n")
     data = {
         'run.py': (GENERATION / '_engine_release_entry.py').read_bytes(),
         'site/astrid/core/generation/engine_release.py': (GENERATION / 'engine_release.py').read_bytes(),
@@ -105,6 +144,12 @@ def make_release(work, *, python, recipe=None, complete=True, index_sha=None):
         'site/astrid/console.py': CONSOLE,
         'site/astrid/packs/runpod/recipe.linux-cu130.json': recipe,
         'site/astrid/packs/vibecomfy/extensions/generation.engine/comfyui.yaml': declaration.encode(),
+        'site/astrid/packs/wan2gp/extensions/generation.engine/wan2gp.yaml': wan_declaration.encode(),
+        'site/astrid/packs/wan2gp/recipe.linux-cu130.json': wan_recipe,
+        'site/astrid/packs/wan2gp/pins.json': wan_pins,
+        'site/astrid/packs/wan2gp/models.lock.json': wan_models,
+        'site/astrid/packs/wan2gp/pack.yaml': (PACKS / 'wan2gp/pack.yaml').read_bytes(),
+        **_comfyui_resources(),
         'site/astrid-0.0.0.dist-info/METADATA': b'Metadata-Version: 2.1\nName: astrid\nVersion: 0.0.0\n',
         'site/astrid-0.0.0.dist-info/entry_points.txt': b'[console_scripts]\nastrid = astrid.console:main\n',
     }
@@ -188,15 +233,27 @@ def tools(tmp_path):
     return Tools(tmp_path)
 
 
-def _loader(python, operation, archive, sha, retain, root, *extra, env, seconds=60):
+def _loader(python, operation, archive, sha, retain, root, *extra, env, engine='comfyui', seconds=60):
+    # ``--engine`` is a required selector for the handoff operations (R227.3);
+    # every call below hands off the one engine this fixture's real recipe declares.
     return subprocess.run([python, '-I', '-S', '-c', LOADER, operation, '--archive', str(archive),
                            '--sha256', sha, '--retain', str(retain), '--root', str(root),
-                           '--seconds', str(seconds), *extra],
+                           '--seconds', str(seconds), '--engine', engine, *extra],
                           env=env, capture_output=True, text=True, timeout=120)
 
 
 REFUSED = 'release verification/build failed'
 CLI = ('engines', 'install', 'comfyui', '--placement', 'local', '--platform', KEY, '--dry-run')
+
+
+def _refusal(stderr):
+    """``REFUSED`` alone, or ``REFUSED: <non-empty reason>`` on its own line (R230.4.1)."""
+    lines = stderr.strip().splitlines()
+    if len(lines) != 1:
+        return False
+    line = lines[0]
+    return line == REFUSED or (
+        line.startswith(REFUSED + ': ') and bool(line[len(REFUSED) + 2:].strip()))
 
 
 # ---- shared argv: one construction, byte-equivalent to the adapter -------------
@@ -248,10 +305,16 @@ def test_matching_interpreter_execs_retained_cli_directly(tmp_path, tools):
     located = _loader(CURRENT, 'prepare-python', archive, sha, tmp_path / 'keep', root, env=env)
     assert located.returncode == 0, located.stderr
     locator = json.loads(located.stdout)
+    retained = tmp_path / 'keep' / ('sha256-' + sha)
+    # The locator carries the exact qualified contribution and the verified
+    # selection digest, resolved independently from the retained tree.
+    _, qualified, selection = release._resolve_handoff(retained, 'comfyui',
+                                                       release.verify_tree(retained)['files'], None)
+    assert qualified == 'vibecomfy.comfyui'
     assert locator == {'schema': 'astrid.release-python.v1', 'python': CURRENT, 'bootstrapped': False,
-                       'release': str(tmp_path / 'keep' / ('sha256-' + sha)),
-                       'run': str(tmp_path / 'keep' / ('sha256-' + sha) / 'run.py'),
-                       'identity': _identity(CURRENT_VERSION)}
+                       'release': str(retained), 'run': str(retained / 'run.py'),
+                       'identity': _identity(CURRENT_VERSION),
+                       'engine': 'vibecomfy.comfyui', 'selection_sha256': selection}
     result = _loader(CURRENT, 'cli', archive, sha, tmp_path / 'keep', root, '--',
                      *CLI, '--root', str(root), env=env)
     assert result.returncode == 0, result.stderr
@@ -259,6 +322,29 @@ def test_matching_interpreter_execs_retained_cli_directly(tmp_path, tools):
     assert out['argv'] == [*CLI, '--root', str(root)] and out['version'] == CURRENT_VERSION
     assert entries() == [] and not root.exists()
     assert imports() == [CURRENT_VERSION]
+
+
+# ---- `--engine` is a positive selector for every declared contribution --------
+
+@pytest.mark.parametrize('engine, declared', [('comfyui', 'vibecomfy.comfyui'),
+                                              ('wan2gp', 'wan2gp.wan2gp')])
+def test_prepare_python_accepts_each_declared_engine(tmp_path, tools, engine, declared):
+    """Each declared contribution hands off its own recipe under its qualified identity."""
+    env = tools.env
+    pin = '.'.join(map(str, CURRENT_VERSION))
+    archive, sha = make_release(tmp_path / 'r', python=_identity(CURRENT_VERSION), recipe=_recipe_bytes(pin))
+    root = tmp_path / 'engine'
+    located = _loader(CURRENT, 'prepare-python', archive, sha, tmp_path / 'keep', root, env=env, engine=engine)
+    assert located.returncode == 0, located.stderr
+    locator = json.loads(located.stdout)
+    assert locator['engine'] == declared
+    assert isinstance(locator['selection_sha256'], str) and len(locator['selection_sha256']) == 64
+    assert locator['identity'] == _identity(CURRENT_VERSION)
+    # The two contributions select different recipe content, so their digests differ.
+    other = 'wan2gp' if engine == 'comfyui' else 'comfyui'
+    twin = json.loads(_loader(CURRENT, 'prepare-python', archive, sha, tmp_path / 'keep2', root,
+                              env=env, engine=other).stdout)
+    assert twin['engine'] != declared and twin['selection_sha256'] != locator['selection_sha256']
 
 
 # ---- mismatched system interpreter: bootstrap, verify, exec --------------------
@@ -296,7 +382,7 @@ def test_mismatched_system_python_bootstraps_then_execs_same_release(tmp_path, t
     (root / 'runtime/venv/bin/python').symlink_to(OTHER)
     refused = _loader(OTHER, 'cli', archive, sha, tmp_path / 'keep', root, '--',
                       *CLI, '--root', str(root), env=env)
-    assert refused.returncode == 1 and refused.stderr.strip() == REFUSED
+    assert refused.returncode == 1 and _refusal(refused.stderr)
     assert imports() == [CURRENT_VERSION]
 
 
@@ -317,7 +403,7 @@ def test_release_cli_argv_is_the_single_job_seam(tmp_path, tools):
             release.release_cli_argv(archive=str(archive), sha256=sha, retain=str(tmp_path / 'keep'),
                                      root=root, cli_args=bad)
     refused = _loader(OTHER, 'cli', archive, sha, tmp_path / 'keep', root, '--', *CLI, env=env)
-    assert refused.returncode == 1 and refused.stderr.strip() == REFUSED
+    assert refused.returncode == 1 and _refusal(refused.stderr)
 
 
 @needs_other
@@ -397,7 +483,7 @@ def test_managed_interpreter_must_be_the_recipe_version(tmp_path, tools):
     root = tmp_path / 'engine'
     result = _loader(OTHER, 'cli', archive, sha, tmp_path / 'keep', root, '--',
                      *CLI, '--root', str(root), env=env)
-    assert result.returncode == 1 and result.stderr.strip() == REFUSED
+    assert result.returncode == 1 and _refusal(result.stderr)
     assert [e['argv'][-1] for e in entries()][-1] == str(root / 'runtime/venv')
     assert imports() == []
 
@@ -436,7 +522,7 @@ def test_refusal_before_bootstrap_or_product_import(tmp_path, tools, case):
     for operation in ('prepare-python', 'cli'):
         extra = ('--', *CLI, '--root', str(root)) if operation == 'cli' else ()
         result = _loader(python_bin, operation, archive, sha, tmp_path / 'keep', root, *extra, env=env)
-        assert result.returncode == 1 and result.stderr.strip() == REFUSED, case
+        assert result.returncode == 1 and _refusal(result.stderr), case
     assert entries() == [] and imports() == []
     assert not Path(str(root)).exists() and not (tmp_path / 'engine').exists()
 

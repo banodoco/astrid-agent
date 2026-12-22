@@ -386,8 +386,10 @@ def _generation_controls(*, engine, consent):
             selected = canonical_engine(engine)
         except ValueError as exc:
             raise GenerationInputError(str(exc)) from exc
-        if selected != 'comfyui':
-            raise GenerationInputError('Phase 1 target generation supports only comfyui')
+        # Plan 12 E1: an engine is valid when an admitted generation.engine implements it.
+        from astrid.core.generation.entries import engine_table
+        if not callable(getattr(engine_table().get(selected), 'execute', None)):
+            raise GenerationInputError(f'no admitted generation.engine contribution implements {selected!r}')
     from astrid.core.generation.consent import consent_scope
     if not isinstance(consent, (tuple, list)):
         raise GenerationInputError('consent must be a sequence of user_env or code=<token> choices; rent with `astrid machines claim`')
@@ -399,6 +401,22 @@ def _generation_controls(*, engine, consent):
     return {name: value for name, value in
             (('engine', engine), ('consent', tuple(consent)))
             if value is not None and value != ()}
+def _refuse_unbindable_engine(engine, *, site):
+    """Refuse an engine override a ComfyUI-only path cannot bind (Plan 12 E1).
+
+    ``launch``, ``describe`` and a workflow with no explicit target address the
+    local or RunPod ComfyUI owner directly, so an admitted engine other than
+    ``comfyui`` must fail here, before any work, rather than be silently dropped
+    and run on ComfyUI. ``engine`` is already canonical and admitted by
+    ``_generation_controls``.
+    """
+    if engine is None:
+        return
+    from astrid.core.generation.targets import canonical_engine
+    selected = canonical_engine(engine)
+    if selected != 'comfyui':
+        raise GenerationInputError(
+            f"{site} implements only 'comfyui'; the {selected!r} engine cannot be bound here")
 
 
 def _runpod_preferences(client):
@@ -1109,6 +1127,26 @@ def _resolve_execution(
     )
 
 
+CODEX_EXECUTION = "codex"
+
+
+def _codex_catalog_free_entry(mode: str) -> Any:
+    """The catalog-free entry for ``execution='codex'``.
+
+    Codex drives its own ``image_generation`` tool, so no catalog ``(model, mode)``
+    cell selects anything and a catalog model is not a Codex model. The entry
+    therefore carries no catalog id, and receipts built from it record no catalog
+    model. It exists only to declare the Codex backend for ``mode`` so execution
+    resolution and admission run without a model.
+    """
+    from astrid.core.model_catalog.schema import BackendSpec, ModelEntry, ModeSpec
+
+    mode_spec = ModeSpec(
+        backends={CODEX_EXECUTION: BackendSpec(endpoint="codex/gpt-image")},
+    )
+    return ModelEntry(id="", modality="image", modes={mode: mode_spec})
+
+
 def _resolve_invoke_destination(
     *,
     out: Path | str | None,
@@ -1613,6 +1651,7 @@ class GenerationFacade:
         from astrid.core.generation.target_launch import launch_target
 
         _generation_controls(engine=engine, consent=consent)
+        _refuse_unbindable_engine(engine, site='launch')
         from astrid.core.generation.placement import is_runpod_placement
         if is_runpod_placement(placement):
             raise GenerationInputError('launch requires a selected local human ComfyUI')
@@ -1765,6 +1804,7 @@ class GenerationFacade:
         from astrid.core.generation.entries import describe_entry, describe_workflow
         if placement is not None:
             _generation_controls(engine=engine, consent=())
+            _refuse_unbindable_engine(engine, site='a RunPod target describe')
             from astrid.core.generation import placement as placements
             resolved = placements.validate_placement(placements.resolve_placement(
                 placements.request_from_selector(placement), client=client))
@@ -1990,6 +2030,7 @@ class GenerationFacade:
                     timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
                     check_binaries=check_binaries, python_exec=python_exec,
                     verbose=verbose, argv=argv, **controls)
+        _refuse_unbindable_engine(engine, site='a workflow with no explicit target')
         if inputs is not None:
             raise GenerationInputError('workflow inputs require an explicit target')
         if placement_policy is not None:
@@ -2113,6 +2154,12 @@ class GenerationFacade:
 
         requested_align = controls.pop('align', None)  # None: not asked for; RunPod then aligns, local checks
         align = _align_mode(requested_align or 'check')
+        requested_engine = controls.pop('engine', None)  # canonical and admitted by _generation_controls
+        if requested_engine is not None:
+            from astrid.core.generation.targets import canonical_engine
+            requested_engine = canonical_engine(requested_engine)
+            if _preview is not None and _preview["target"]["engine"] != requested_engine:
+                raise GenerationInputError("the selected generation engine changed after preview")
 
         if execution not in {None, "local"}:
             raise CapabilityValidationError(
@@ -2209,6 +2256,16 @@ class GenerationFacade:
                 + '; '.join(f'{identifier}: {exc}' for identifier, exc in filtered),
                 code='generation_route_unqualified', recovery_command=filtered[0][1].fix)
         candidates = qualified
+        if requested_engine is not None and candidates:
+            # Only entries the chosen engine implements remain; refuse before any provisioning.
+            compatible = [(source, candidate) for source, candidate in candidates
+                          if ((candidate.get('engine') if source == 'workflow' else None) or 'comfyui')
+                          == requested_engine]
+            if not compatible:
+                identifier = candidates[0][1].id if candidates[0][0] == 'catalog' else candidates[0][1]['id']
+                raise GenerationInputError(
+                    f"entry {identifier!r} has no {requested_engine!r} implementation; nothing was provisioned")
+            candidates = compatible
         if candidates and candidates[0][0] == 'workflow':
             discovery.complete_ready(candidates[0][1])
         default_id = (candidates[0][1].id if candidates[0][0] == 'catalog'
@@ -2350,9 +2407,16 @@ class GenerationFacade:
                             candidate = workflow_entries.attach_hooks(candidate, candidate_inputs, _job_dirs[-1])
                         if _preview is not None:
                             remote_engine = _preview["target"]["engine"]
+                        elif requested_engine is not None:
+                            remote_engine = requested_engine
                         elif admitted.runpod:
-                            remote_engine = workflow_entries.runpod_engine(candidate if source == "workflow" else
-                                discovery.find_entry(template) if template else None)
+                            # A local workflow declaration runs on the local engine; the auto-selected
+                            # discovery row carries no ``engine`` key, so default it here rather than
+                            # refuse once a second RunPod recipe exists.
+                            runpod_entry = ({**candidate, 'engine': candidate.get('engine') or workflow_entries.WORKFLOW_ENGINE}
+                                            if source == "workflow" else
+                                            (discovery.find_entry(template) if template else None))
+                            remote_engine = workflow_entries.runpod_engine(runpod_entry)
                         else:
                             # This facade currently prepares only ComfyUI workflows.
                             remote_engine = "comfyui"
@@ -3022,6 +3086,14 @@ class GenerationFacade:
             elif placement is None:
                 # Omitted placement and ``auto`` enter the same resolver below.
                 placement = "auto"
+        # A catalog-free Codex image request names no catalog entry, so nothing
+        # above resolves its execution from a placement. Codex drives its own
+        # image tool and never selects a local ComfyUI workflow, so a placement
+        # selector is not meaningful: clear it before the placement branch, as a
+        # non-local catalog entry does above.
+        catalog_free_codex = modality == "image" and model is None and execution == CODEX_EXECUTION
+        if catalog_free_codex:
+            placement = None
         if placement is not None:
             kind.check_target_mode(mode=resolved_mode)
             return self._generate_on_target(
@@ -3045,10 +3117,19 @@ class GenerationFacade:
                 include_missing_roots=include_missing_roots, brief=brief, dry_run=dry_run,
                 check_binaries=check_binaries, python_exec=python_exec, verbose=verbose, argv=argv,
             )
-        if model is None:
+        # Codex needs no catalog model: a catalog model is not a Codex model, so
+        # the entry is synthesized and nothing catalog-bound is selected.
+        if catalog_free_codex and inputs.get("shot_generation_recipe") is not None:
+            raise CapabilityValidationError(
+                "a shot_generation_recipe binds a catalog model; pass "
+                "model=<the recipe's generator.model> with execution='codex'"
+            )
+        if model is None and not catalog_free_codex:
             raise CapabilityValidationError("model is required when target is omitted")
         model_entry = declared_entry
-        if model_entry is None:
+        if catalog_free_codex:
+            model_entry = _codex_catalog_free_entry(resolved_mode)
+        elif model_entry is None:
             try:
                 model_entry = registry.get(model)
             except KeyError as exc:
@@ -3138,7 +3219,7 @@ class GenerationFacade:
             out=invoke_out,
             project=invoke_project,
             inputs={
-                "model": model,
+                **({"model": model} if model is not None else {}),
                 "mode": resolved_mode,
                 "execution": resolved_execution,
                 **inputs,

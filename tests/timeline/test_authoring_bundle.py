@@ -1241,6 +1241,7 @@ def test_validate_diff_preview_and_media_inventory_are_read_only_and_frozen():
     assert preview["publication"]["parent_composition"]["occurrences"][0]["duration_ms"] == 1234
 
 
+@pytest.mark.remotion
 def test_frozen_candidate_projects_to_labelled_managed_render_without_publication():
     parent, shots, timelines = _closure(shared=False)
     candidate = open_authoring_bundle(
