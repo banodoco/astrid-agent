@@ -9,6 +9,7 @@ registry validation and entry discovery run here as in production.
 from __future__ import annotations
 
 import json
+import shutil
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -442,3 +443,95 @@ def test_two_owners_of_one_short_id_are_both_kept(pack: Path) -> None:
     with pytest.raises(ValueError, match='ambiguous'):
         entries.find_entry('shared')
     assert entries.entry_owner(entries.find_entry('shared', owner='pack_b')) == 'pack_b'
+
+
+# --- Plan 17 PG17-3: an independent author's portable pack, discovered as an installed pack -----------
+#
+# The pack under ``tests/fixtures/portable_generation/short_video`` was authored by a separate author
+# (``timeline-format-17-PG17-3-1``) from the frozen guide ``docs/packs/workflows-point.md`` at commit
+# 28e226f75fcb32897ea7b2c02f66ee4c738fc4b0 (PG17-2). It has no undeclared prerequisites: it uses only
+# the public ``vibecomfy.workflows``, ``generation.grouped_entries`` and ``generation.defaults`` points
+# and Plan 12 W4's public ``wan2gp.generate_video`` entry. See its ``PROVENANCE.md``.
+#
+# These tests copy the authored pack into a clean root outside the checkout and load it through ordinary
+# discovery, exactly as an installed pack. Each copy resolves both bindings and, once removed, restores
+# the original defaults.
+
+FIXTURE_PACK = Path(__file__).resolve().parents[2] / 'fixtures' / 'portable_generation' / 'short_video'
+
+
+@pytest.fixture
+def external_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """A clean pack root outside the checkout; the authored pack is copied in as an installed pack."""
+    monkeypatch.setattr(registry_module, 'disabled_ids', lambda: frozenset())
+    root = tmp_path / 'packs'
+    root.mkdir()
+    monkeypatch.setenv('ASTRID_PACKS_PATH', str(root))
+    from astrid.core.pack.discovery import pack_discovery_scope
+    with pack_discovery_scope():
+        yield root
+
+
+def _install_authored_pack(root: Path, name: str) -> Path:
+    """Copy the authored pack into ``root`` as ``name``, renaming its declared id to match the folder."""
+    pack = root / name
+    shutil.copytree(FIXTURE_PACK, pack)
+    manifest = pack / 'pack.yaml'
+    manifest.write_text(manifest.read_text(encoding='utf-8').replace(
+        'id: short_video_pack', f'id: {name}'), encoding='utf-8')
+    return pack
+
+
+def _both_bindings_resolve(registry: ExtensionRegistry, pack_id: str) -> None:
+    """The tool resolves one owner and two implementations, each with its declared input bindings."""
+    resolved = entries.resolve_grouped_entry('short_video', registry=registry)
+    assert (resolved['id'], resolved['pack'], resolved['kind'], resolved['modes']) == (
+        'short_video', pack_id, 'video', ['t2v'])
+    by_id = {item['id']: item for item in resolved['implementations']}
+    assert set(by_id) == {'comfyui', 'wan2gp'}
+    assert (by_id['comfyui']['entry'], by_id['comfyui']['engine']) == ('short_video_comfy', 'comfyui')
+    assert by_id['comfyui']['bindings'] == {'prompt': 'prompt', 'seed': 'seed', 'frames': 'frames'}
+    assert (by_id['wan2gp']['entry'], by_id['wan2gp']['engine']) == ('wan2gp.generate_video', 'wan2gp')
+    assert by_id['wan2gp']['bindings'] == {'prompt': 'prompt', 'seed': 'seed', 'frames': 'frames'}
+
+
+def _discover_resolve_and_remove(root: Path, name: str, pack_id: str) -> None:
+    """Install the authored pack, discover and resolve it, then remove it and check the defaults."""
+    from astrid.core.generation import defaults
+    original = {(c.pack, c.entry, c.kind, c.mode, c.priority) for c in defaults.pack_candidates()}
+    assert entries.grouped_entries() == []  # the clean root offers no grouped tool before the copy
+
+    pack = _install_authored_pack(root, name)
+    registry = ExtensionRegistry().load()
+    assert registry.problems() == []
+    assert [(row['id'], row['pack']) for row in entries.grouped_entries(registry=registry)] == [
+        ('short_video', pack_id)]
+    _both_bindings_resolve(registry, pack_id)
+
+    # While installed, the pack offers the tool as the video.t2v default; the guide's selection order
+    # (explicit entry, then user pin, then pack default) resolves it with no pin.
+    offered = {(c.pack, c.entry, c.kind, c.mode, c.priority) for c in defaults.pack_candidates(registry)}
+    assert (pack_id, 'short_video', 'video', 't2v', 50) in offered
+    chosen = defaults.resolve('video', 't2v', pins={}, candidates=defaults.pack_candidates(registry),
+                              entries=defaults.known_entries(registry))
+    assert (chosen.entry, chosen.pack, chosen.source) == ('short_video', pack_id, 'pack default')
+
+    # Removing the pack restores the original defaults: no tool, no candidate, no default.
+    shutil.rmtree(pack)
+    registry = ExtensionRegistry().load()
+    assert entries.grouped_entries(registry=registry) == []
+    assert {(c.pack, c.entry, c.kind, c.mode, c.priority)
+            for c in defaults.pack_candidates(registry)} == original
+    restored = defaults.resolve('video', 't2v', pins={}, candidates=defaults.pack_candidates(registry),
+                                entries=defaults.known_entries(registry))
+    assert restored.entry is None
+
+
+def test_external_pack_from_guide(external_root: Path) -> None:
+    """The authored pack, copied to a clean root, is discovered and resolves both bindings."""
+    _discover_resolve_and_remove(external_root, 'short_video_pack', 'short_video_pack')
+
+
+def test_renamed_copy_discovered(external_root: Path) -> None:
+    """A renamed copy is discovered the same way: the pack is portable, not tied to its folder name."""
+    _discover_resolve_and_remove(external_root, 'portable_short_video', 'portable_short_video')
