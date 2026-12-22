@@ -1378,6 +1378,7 @@ class RunPodMachine:
         ``logs_unavailable`` keeps optional log failures separate, and only
         verified bytes are installed in the destination.
         """
+        scratch.mkdir(parents=True, exist_ok=True)
         manifest_local = scratch / MANIFEST_NAME
         ops.get(f"{remote_dir}/{MANIFEST_NAME}", manifest_local)
         if sha256_file(manifest_local) != manifest_digest:
@@ -1412,11 +1413,17 @@ class RunPodMachine:
                     or ".." in parts or relative != Path(relative).as_posix()):
                 raise DigestMismatch(f"pod manifest names an unsafe path: {relative!r}")
             local = root / relative
-            local.parent.mkdir(parents=True, exist_ok=True)
-            ops.get(f"{remote_dir}/{relative}", local)
-            if sha256_file(local) != entry.get("sha256") or local.stat().st_size != entry.get("size"):
-                local.unlink(missing_ok=True)
-                raise DigestMismatch(f"downloaded {relative} does not match the pod manifest")
+            # Stage the transfer beside the destination: ``ops.get`` can write
+            # part of a file before it fails, and unverified bytes must never
+            # reach the destination the callers keep.
+            with TemporaryDirectory(dir=scratch) as staging:
+                staged = Path(staging) / relative
+                staged.parent.mkdir(parents=True, exist_ok=True)
+                ops.get(f"{remote_dir}/{relative}", staged)
+                if sha256_file(staged) != entry.get("sha256") or staged.stat().st_size != entry.get("size"):
+                    raise DigestMismatch(f"downloaded {relative} does not match the pod manifest")
+                local.parent.mkdir(parents=True, exist_ok=True)
+                staged.replace(local)
             return local
 
         files: dict[str, str] = {}
@@ -1484,12 +1491,7 @@ class RunPodMachine:
             if logs_unavailable is not None and relative.split("/", 1)[0] == "logs":
                 try:
                     # A partial or corrupt log must never appear among delivered outputs.
-                    with TemporaryDirectory(dir=scratch) as staging:
-                        verified = fetch_file(relative, Path(staging))
-                        local = destination / relative
-                        local.parent.mkdir(parents=True, exist_ok=True)
-                        verified.replace(local)
-                    files[relative] = str(local)
+                    files[relative] = str(fetch_file(relative, destination))
                 except Exception as exc:  # noqa: BLE001 - optional logs cannot change a completed result
                     logs_unavailable[relative] = type(exc).__name__
             else:

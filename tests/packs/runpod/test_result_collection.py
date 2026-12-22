@@ -37,8 +37,22 @@ class _Ops:
         local.write_bytes(self.files[remote])
 
 
+class FailingOps(_Ops):
+    """A transport that writes the requested bytes and then dies mid-file."""
+
+    def __init__(self, files: dict[str, bytes], failing: str):
+        super().__init__(files)
+        self.failing = failing
+
+    def get(self, remote: str, local: str | Path) -> None:
+        super().get(remote, local)
+        if remote == self.failing:
+            raise OSError("connection reset mid-file")
+
+
 def _collection(tmp_path: Path, declared: dict[str, bytes], extras: dict[str, bytes] | None = None, *,
-                outputs: object = None, logs_unavailable: dict[str, str] | None = None):
+                outputs: object = None, logs_unavailable: dict[str, str] | None = None,
+                failing: str | None = None):
     extras = extras or {}
     out = "/root/run/out"
     tree = {f"{out}/{name}": data for name, data in {**declared, **extras}.items()}
@@ -50,7 +64,7 @@ def _collection(tmp_path: Path, declared: dict[str, bytes], extras: dict[str, by
     inventory = {name[len(out) + 1:]: _entry(data) for name, data in tree.items()}
     body = json.dumps({"schema_version": 1, "files": inventory}, sort_keys=True, indent=2) + "\n"
     tree[f"{out}/{rm.MANIFEST_NAME}"] = body.encode()
-    ops = _Ops(tree)
+    ops = _Ops(tree) if failing is None else FailingOps(tree, f"{out}/{failing}")
     destination = tmp_path / "outputs"
     not_fetched: list[dict] = []
     files = rm.RunPodMachine._fetch_verified(
@@ -130,3 +144,20 @@ def test_a_missing_result_manifest_is_refused(tmp_path):
         rm.RunPodMachine._fetch_verified(_Ops(tree), out, tmp_path / "outputs", tmp_path / "scratch",
                                          hashlib.sha256(body.encode()).hexdigest(), not_fetched=[])
     assert _installed(tmp_path / "outputs") == set()
+
+
+@pytest.mark.parametrize("failing", [RESULT_MANIFEST_NAME, "artifacts/take-0.bin"])
+def test_a_mid_file_download_failure_installs_nothing(tmp_path, failing):
+    """R19-R finding 1: ``ops.get`` can write bytes and then raise; those bytes must not land."""
+    declared = {"artifacts/take-0.bin": b"take-0-bytes", "artifacts/take-1.bin": b"take-1-bytes"}
+    with pytest.raises(OSError, match="connection reset mid-file"):
+        _collection(tmp_path, declared, failing=failing)
+    assert _installed(tmp_path / "outputs") == set()
+
+
+def test_a_clean_download_installs_every_declared_entry(tmp_path):
+    declared = {"artifacts/take-0.bin": b"take-0-bytes", "artifacts/take-1.bin": b"take-1-bytes"}
+    files, not_fetched, destination, _ops, _out = _collection(tmp_path, declared)
+    assert set(files) == {RESULT_MANIFEST_NAME, *declared}
+    assert _installed(destination) == set(files)
+    assert not_fetched == []
