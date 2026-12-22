@@ -153,7 +153,7 @@ POLICY_OPENINGS = {
     ),
     ("astrid/omp_agent.py", "_run_key_command", "urllib.request.urlopen"): (
         1,
-        "c0b3d784edee10ad51db635941807a4ad0f4bafe45a31c01a3066604feb91083",
+        "a9ed7463cbefecb881980cc3c953673c8e4686a913d21e911c79469bebc7cb9f",
     ),
     (
         "astrid/packs/rendering/actions/sprite_sheet/upscale.py",
