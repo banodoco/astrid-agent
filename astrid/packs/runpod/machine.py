@@ -1176,17 +1176,14 @@ class RunPodMachine:
             raise MachineError("remote result is not JSON") from None
         placement._check_deadline("fetch")
         logs_unavailable: dict[str, str] = {}
-        not_fetched: list[dict[str, Any]] = []
         files = self._fetch_verified(ops, f"{run.remote_root}/out", destination, run.scratch,
                                      manifest_line[len(MANIFEST_MARK):].strip(),
-                                     logs_unavailable=logs_unavailable,
-                                     result_not_fetched=not_fetched)
+                                     logs_unavailable=logs_unavailable)
         self._checkpoint_installed(run, files)
         state.note("fetch", "done", files=len(files))
         _stamp(timing, "collection_ended_at")
         pid = str(record.get("pid") or "").strip()
         return {"files": files, "result": result if isinstance(result, Mapping) else {},
-                **({"not_fetched": not_fetched} if not_fetched else {}),
                 **({"logs_unavailable": logs_unavailable} if logs_unavailable else {}),
                 **({"policy_notice": run.lease.policy_notice} if run.lease.policy_notice is not None else {}),
                 "manifest_sha256": manifest_line[len(MANIFEST_MARK):].strip(),
@@ -1274,8 +1271,7 @@ class RunPodMachine:
     @staticmethod
     def _fetch_verified(ops: Any, remote_dir: str, destination: Path, scratch: Path,
                         manifest_digest: str, *,
-                        logs_unavailable: dict[str, str] | None = None,
-                        result_not_fetched: list[dict[str, Any]] | None = None) -> dict[str, str]:
+                        logs_unavailable: dict[str, str] | None = None) -> dict[str, str]:
         """Copy one pod folder back, every file against its digest manifest.
 
         The manifest is downloaded and checked against the digest the pod
@@ -1285,15 +1281,6 @@ class RunPodMachine:
         later folder fetch (the failure folder). On success, passing
         ``logs_unavailable`` verifies all non-log outputs first, then attempts
         each log once; only verified log bytes are installed in the destination.
-
-        SP-36: passing ``result_not_fetched`` (the completed output fetch) narrows
-        the download to what the job result manifest ``{out}/manifest.json`` lists,
-        plus the declared logs and the manifest itself; every other wrapper-manifest
-        entry (staging spool, a duplicate copy) is recorded in the list as
-        ``{"path", "sha256"}`` rather than downloaded. Custody is unchanged: the
-        pod-printed wrapper digest still equals the fetched wrapper manifest, and each
-        downloaded file is still checked against it. A manifest that lists no entries
-        falls back to the whole folder.
         """
         manifest_local = scratch / MANIFEST_NAME
         ops.get(f"{remote_dir}/{MANIFEST_NAME}", manifest_local)
@@ -1315,70 +1302,18 @@ class RunPodMachine:
                 raise DigestMismatch(f"pod manifest names an unsafe path: {relative!r}")
             local = root / relative
             local.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                ops.get(f"{remote_dir}/{relative}", local)
-                count_ops(ops, "hash_passes")
-                if sha256_file(local) != entry.get("sha256") or local.stat().st_size != entry.get("size"):
-                    raise DigestMismatch(f"downloaded {relative} does not match the pod manifest")
-            except Exception:  # noqa: BLE001 - a failed or partial fetch must leave nothing at the destination
+            ops.get(f"{remote_dir}/{relative}", local)
+            count_ops(ops, "hash_passes")
+            if sha256_file(local) != entry.get("sha256") or local.stat().st_size != entry.get("size"):
                 local.unlink(missing_ok=True)
-                raise
+                raise DigestMismatch(f"downloaded {relative} does not match the pod manifest")
             return local
-
-        def selection_paths(payload: Any) -> set[str] | None:
-            """Concrete output paths a result manifest lists, or None when it lists none."""
-            outputs = payload.get("outputs") if isinstance(payload, Mapping) else None
-            if not isinstance(outputs, list) or not outputs:
-                return None
-            paths: set[str] = set()
-            for entry in outputs:
-                if not isinstance(entry, Mapping):
-                    return None
-                parent = entry.get("path")
-                if not isinstance(parent, str) or not parent.strip():
-                    return None
-                children = entry.get("entries")
-                if children is None:
-                    paths.add(Path(parent).as_posix())
-                    continue
-                if not isinstance(children, list):
-                    return None
-                for child in children:
-                    raw = child.get("path") if isinstance(child, Mapping) else None
-                    if not isinstance(raw, str) or not raw.strip():
-                        return None
-                    paths.add((Path(parent) / raw).as_posix())
-            return paths or None
-
-        # SP-36: read the result manifest first and let it select the download.
-        selected: set[str] | None = None
-        from astrid.core._shared.result_manifest import RESULT_MANIFEST_NAME
-        if result_not_fetched is not None and isinstance(recorded.get(RESULT_MANIFEST_NAME), Mapping):
-            entry = recorded[RESULT_MANIFEST_NAME]
-            probe = scratch / f"result-{RESULT_MANIFEST_NAME}"
-            try:
-                ops.get(f"{remote_dir}/{RESULT_MANIFEST_NAME}", probe)
-                count_ops(ops, "hash_passes")
-                if (sha256_file(probe) == entry.get("sha256")
-                        and probe.stat().st_size == entry.get("size")):
-                    selected = selection_paths(json.loads(probe.read_text(encoding="utf-8")))
-            except Exception:  # noqa: BLE001 - an unreadable manifest falls back to fetching everything
-                _logger.debug("result manifest could not narrow collect", exc_info=True)
-                selected = None
-            finally:
-                probe.unlink(missing_ok=True)
-            if selected is not None:
-                selected = selected | {RESULT_MANIFEST_NAME} | {
-                    relative for relative in recorded
-                    if relative.split("/", 1)[0] == "logs"}
 
         files: dict[str, str] = {}
         ordered = sorted(recorded)
         if logs_unavailable is not None:
             ordered.sort(key=lambda relative: relative.split("/", 1)[0] == "logs")
         for relative in ordered:
-            if selected is not None and relative not in selected:
-                continue
             if logs_unavailable is not None and relative.split("/", 1)[0] == "logs":
                 try:
                     # A partial or corrupt log must never appear among delivered outputs.
@@ -1392,15 +1327,6 @@ class RunPodMachine:
                     logs_unavailable[relative] = type(exc).__name__
             else:
                 files[relative] = str(fetch_file(relative, destination))
-        if result_not_fetched is not None and selected is not None:
-            for relative in sorted(recorded):
-                if relative in selected:
-                    continue
-                skipped = recorded[relative]
-                result_not_fetched.append({
-                    "path": relative,
-                    "sha256": skipped.get("sha256") if isinstance(skipped, Mapping) else None,
-                })
         return files
 
     @staticmethod
