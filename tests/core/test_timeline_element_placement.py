@@ -1649,8 +1649,14 @@ def test_failed_shot_add_element_on_staged_session_leaves_nothing_behind(
         monkeypatch.setattr(timeline, '_set_clip_element', real)
     _shot_add(timeline, ref, id='good')
     # The staged working bundle and the staged command list carry only the good clip, so a
-    # later commit cannot land the failed one. (The mock owner here cannot execute a staged
-    # shot commit, so the assertion is on what would be sent.)
+    # later commit cannot land the failed one. Compare clip identities structurally: the
+    # serialized commands embed content digests that can contain the literal substring "bad"
+    # (e.g. …58badeac…), so a substring test is not a proof. (The mock owner here cannot
+    # execute a staged shot commit, so the assertion is on what would be sent.)
     assert shot_ids() == [*before, 'good']
-    assert 'bad' not in str(timeline._commands)
-    assert 'good' in str(timeline._commands)
+    staged_clip_ids = [ref.rsplit('/clip:', 1)[-1]
+                       for command in timeline._commands
+                       for ref in [command.get('select'), *(command.get('resolved') or [])]
+                       if isinstance(ref, str) and '/clip:' in ref]
+    assert 'bad' not in staged_clip_ids
+    assert 'good' in staged_clip_ids
