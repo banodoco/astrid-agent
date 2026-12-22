@@ -3,6 +3,7 @@ found and edited by the same lookup, with the same matching and ambiguity rules,
 from __future__ import annotations
 
 import copy
+from pathlib import Path
 
 import pytest
 
@@ -13,6 +14,27 @@ from tests.packs.timeline.test_cli_edit_flags import FPS
 from tests.packs.timeline.test_cli_edit_flags import bundle as shot_bundle
 
 CANVAS = {"theme_overrides": {"visual": {"canvas": {"fps": FPS, "width": 1920, "height": 1080}}}}
+
+
+_FIXTURE_PACKS = Path(__file__).resolve().parents[2] / "fixtures" / "packs"
+
+
+@pytest.fixture
+def motion_fixture_packs(monkeypatch):
+    """Discover the real motion fixture pack so an ``am-*`` clip's params resolve.
+
+    ``mixed()`` reuses ``test_cli_edit_flags.bundle``'s ``am-sprite`` clip. The
+    ``astrid_motion`` pack that owns ``am-sprite`` moved to ``poms_packs``, so the
+    CLI refuses a param write with ``element_pack_not_installed`` unless the pack is
+    discovered. ``tests/conftest.py``'s ``_editing_motion_pack`` autouse fixture
+    selects this same collection for its named editing files only; register it here.
+    """
+    from astrid.core.element.registry import clear_default_registry_cache
+
+    monkeypatch.setenv("ASTRID_PACKS_PATH", str(_FIXTURE_PACKS))
+    clear_default_registry_cache()
+    yield
+    clear_default_registry_cache()
 
 
 def _clips():
@@ -218,7 +240,7 @@ def test_edit_remove_takes_the_parent_clip_off_the_parent(tmp_path):
     assert [c["id"] for c in _reload(path).bundle["parent"]["clips"]] == ["clip-1", "clip-2"]
 
 
-def test_edit_on_a_mixed_timeline_edits_whichever_matched(tmp_path):
+def test_edit_on_a_mixed_timeline_edits_whichever_matched(tmp_path, motion_fixture_packs):
     path = _file(tmp_path, mixed())
     assert _run("edit", "--file", str(path), "--clip", "p-title", "--set", 'text="New"') == 0
     assert _run("edit", "--file", str(path), "--clip", "a-rocket", "--set", "x=4") == 0

@@ -237,14 +237,17 @@ def test_discard_reports_pending_records_kept(monkeypatch, capsys):
 def test_editing_docs_explain_retry_and_rederive_contract():
     from pathlib import Path
 
+    # 9bd0978b1 ("docs: route timeline editing to timeline skill") moved the editing
+    # contract out of the rendering pack: its SKILL.md is now a pointer and its
+    # references/editing.md a one-line redirect. The reference and the guide are where
+    # the retry/re-derive contract lives now.
     root = Path(__file__).resolve().parents[3]
-    skill = (root / "astrid/packs/rendering/docs/SKILL.md").read_text()
-    reference = (root / "astrid/packs/rendering/docs/references/editing.md").read_text()
+    reference = (root / "astrid/packs/timeline/docs/references/editing.md").read_text()
     guide = (root / "docs/timeline-editing-guide.md").read_text()
-    for document in (skill, reference, guide):
+    for document in (reference, guide):
         assert "err.pending_id" in document
         assert "re_derive" in document
         assert "idempotency_key=" in document
         assert "timelines rebase" not in document.lower()
-    assert "Commit only a `preview`" in guide
-    assert "retry_error" in skill and "retry_error" in guide
+    assert "Commit only a `preview`" in reference and "Commit only a `preview`" in guide
+    assert "retry_error" in guide

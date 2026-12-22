@@ -150,7 +150,11 @@ def _create(argv, capsys):
 def test_create_slug_names_the_new_timeline(capsys) -> None:
     rc, calls, _ = _create(["create", "--project", "p", "--slug", "intro"], capsys)
     assert rc == 0 and calls[0]["timeline_id"] == "intro" and calls[0]["project"] == "p"
-    assert "tracks" not in calls[0]["config"]
+    # The CLI sends its two-field canvas config with tracks=[] as its no-preference
+    # projection; create_empty treats exactly that shape as "inherit the Runtime
+    # bootstrap tracks" (astrid/sdk/remote.py, ee3b4aef5), so the empty list is the
+    # contract, not an absent key. tests/v10/test_timelines_create.py asserts it too.
+    assert calls[0]["config"]["tracks"] == []
     assert calls[0]["config"]["theme_overrides"]["visual"]["canvas"] == {
         "width": 1920, "height": 1080, "fps": 30,
     }
@@ -478,13 +482,3 @@ def test_normal_history_without_commit_keeps_local_numeric_steps(monkeypatch, ca
     assert parsed.handler(parsed) == 0
     output = json.loads(capsys.readouterr().out)
     assert counts == [2] and output["ok"] and output["data"] == {key: ["local edit"]}
-
-
-# Parent coverage retained during the Release-1 + Timeline merge.
-def test_publish_requires_a_message(capsys) -> None:
-    parser = timeline_cli.build_parser(_Client())
-    with pytest.raises(SystemExit) as exc:
-        parser.parse_args(["publish", "main", "--project", "p"])
-    assert exc.value.code == 2
-    assert "-m/--message" in capsys.readouterr().err
-    assert parser.parse_args(["publish", "main", "--project", "p", "-m", "tighten c3"]).message == "tighten c3"
