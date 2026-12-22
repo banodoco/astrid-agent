@@ -573,3 +573,45 @@ def test_h3_nkd_frozen_release_pin_group(tmp_path):
     assert set(opt_out.paths) == {"astrid_motion", "steerable_motion"}
     assert ("steerable_motion", "nkd", "removed") in opt_out.default_addons.skipped
     assert read_group(soft_root).removals == ("nkd",)
+
+
+def test_stock_group_is_repinned_to_one_commit_as_a_whole(tmp_path: Path) -> None:
+    """Host, nkd and dials move together or not at all; a split-commit manifest is refused untouched."""
+    from tests.helpers.steerable_motion import host_packages
+    from tests.packs.h3_av import stock_bundle as sb
+
+    source = sb.StockSource(tmp_path / "source")
+    source.write("user_owned", "unrelated\n")
+    source.stage_stock()
+    first = source.publish()
+    root = tmp_path / "Astrid" / "packs"
+    manifest = sb.pinned_manifest(source, sb.CONSUMERS[0])
+    assert {pin["commit"] for pin in manifest["packs"].values()} == {first}
+    sb.install(manifest, root)
+    install_group(source=source.bare.as_uri(), revision=first, packs={"user_owned": "user_owned"},
+                  packs_root=root, python_packages=host_packages(), core_root=sb.CORE_ROOT, origin="user")
+    before = read_group(root)
+    user = pack_digest(root / "user_owned")
+
+    for pack_id in ("steerable_motion", "nkd"):
+        readme = source.work / pack_id / "README.md"
+        readme.write_text(readme.read_text(encoding="utf-8") + "\nrepinned\n", encoding="utf-8")
+    second = source.publish()
+    repinned = sb.pinned_manifest(source, sb.CONSUMERS[0])
+    for pack_id in ("steerable_motion", "nkd"):
+        repinned["packs"][pack_id]["digest"] = pack_digest(source.work / pack_id)
+
+    split = {**repinned, "packs": {**repinned["packs"], "dials": {**repinned["packs"]["dials"], "commit": first}}}
+    with pytest.raises(PackInstallError) as refusal:
+        sb.install(split, root)
+    assert refusal.value.code == "invalid_release_manifest"
+    assert read_group(root).revision == before.revision
+
+    sb.install(repinned, root)
+    after = read_group(root)
+    assert after.revision == before.revision + 1
+    assert {read_pin(root / pack_id / "PIN")["commit"] for pack_id in sb.STOCK} == {second}
+    assert pack_digest(root / "dials") == sb.baseline()["packs"]["dials"]["digest"]
+    assert pack_digest(root / "steerable_motion") != sb.baseline()["packs"]["steerable_motion"]["digest"]
+    assert pack_digest(root / "user_owned") == user
+    assert read_pin(root / "user_owned" / "PIN")["origin"] == "user"
