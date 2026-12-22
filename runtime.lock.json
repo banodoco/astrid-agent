@@ -14,11 +14,11 @@
     },
     "astrid_runtime_client/contract_metadata.py": {
       "from": "packages/python/astrid_runtime_client/contract_metadata.py",
-      "sha256": "sha256:08a0b879bc9cabbc9fbb286378419a468de9706f149e944ca728b8ceb0649058"
+      "sha256": "sha256:9b9597098d6154b01033b4c8b7f7f37c72a18067a1a9dc42cb8a2b32256f961d"
     },
     "astrid_runtime_client/generated.py": {
       "from": "packages/python/astrid_runtime_client/generated.py",
-      "sha256": "sha256:f6de96ea744132188bf21f42b408afc90cef983d68d9bb7316800145280bed25"
+      "sha256": "sha256:aa9eb7a4db7d4d84608103b32cb960d85de1a0672ea01f53d1b95abf71d89ddb"
     },
     "astrid_runtime_client/timeline_commit_types.py": {
       "from": "packages/python/astrid_runtime_client/timeline_commit_types.py",
@@ -71,6 +71,6 @@
   },
   "manifest": "contract/artifacts.json",
   "producer": "astrid-runtime",
-  "producer_version": "sha256:aca26a0665057dc5ce1791355a6bec2103b696bb4a45210dca2bb65acdaafe5d",
-  "source_commit": "62fba7e2d9393419fa10809d7f3b499f9b4b3684"
+  "producer_version": "sha256:8bcffb694883aec630213a65e599388b745dc16e21d97641eaa7a794e5e59786",
+  "source_commit": "16433e60c27d8e3a91c007d5603ff3430a7adb0c"
 }
