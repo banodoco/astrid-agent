@@ -48,6 +48,7 @@ from tests.core.generation.test_cli_gold_075b import (
     DEFAULT_ENTRY_IDS,
     EDGE_TTS,
     GPU_GUIDANCE,
+    H3_INPUTS,
     SLOTS,
     SLOT_IDS,
     StandInComfy,
@@ -347,10 +348,25 @@ def test_installed_inventory_lists_the_six_defaults(installed, tmp_path):
     assert DEFAULT_ENTRY_IDS <= ids, f"missing from the installed inventory: {sorted(DEFAULT_ENTRY_IDS - ids)}"
 
 
+def _current_inputs(tmp_path: Path) -> dict[str, str]:
+    """``_inputs`` with the h3 request brought up to the current schema.
+
+    The shared fixture still carries the retired top-level ``continuation`` flag, which a current dry run
+    refuses (astrid/packs/h3_av/docs/reference.md:40-41); the single timeline prefix selects continuation.
+    """
+    files = _inputs(tmp_path)
+    handoff = json.loads(Path(files[H3_INPUTS]).read_text(encoding="utf-8"))
+    request_path = Path(handoff["request"])
+    request = json.loads(request_path.read_text(encoding="utf-8"))
+    request.pop("continuation", None)
+    request_path.write_text(json.dumps(request), encoding="utf-8")
+    return files
+
+
 @pytest.mark.parametrize("slot", SLOTS, ids=SLOT_IDS)
 def test_installed_runpod_dry_run_per_default(slot, installed, tmp_path):
     stage = f"dry run {slot.name} runpod"
-    result = installed.generate(*slot_argv(slot, _inputs(tmp_path), placement="runpod"),
+    result = installed.generate(*slot_argv(slot, _current_inputs(tmp_path), placement="runpod"),
                                 root=tmp_path, stage=stage)
     _expect(result, stage, ok=True)
     payload = _payload(result)
