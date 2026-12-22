@@ -9,8 +9,11 @@
   ``astrid.cloud_tools.result/v1`` document the host imports. Nothing here places a paid call.
 * ``check_job``: the CPU-only preflight the host runs before any GPU call. It starts ComfyUI without
   a GPU, reads its ``/object_info`` and the models Volume listing, and reports a graph that names a
-  node or a model file the deployment does not have. Its own decoration bounds it: the container is
-  given ``CHECK_DEADLINE_SECONDS`` to answer, and the host stops the call and its container then.
+  node or a model file the deployment does not have. Every report also carries the sealed
+  projection digest the deployment's own image manifest sealed, so the host binds an H3 build
+  commitment to the deployment it is about to pay for and refuses one that reports none. Its own
+  decoration bounds it: the container is given ``CHECK_DEADLINE_SECONDS`` to answer, and the host
+  stops the call and its container then.
 * ``sync_models``: the CPU-only sync of one declared overlay (``overlay.py``). It fetches every
   model the overlay names into the models Volume, verifies each file against its approved digest and
   publishes it with one atomic rename; a model already there is left alone. No GPU, no paid call.
@@ -44,7 +47,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 import modal
 
@@ -57,6 +60,21 @@ from astrid.core.generation.progress import PROGRESS_PATH_ENV
 from astrid.packs.cloud_tools.transfer import DEFAULT_LIMITS, LimitError, safe_join
 from astrid.packs.cloud_tools.worker import build_worker_bundle, load_worker_manifest
 from astrid.packs.runpod.machine import SELECTION_NAME, build_selection, selection_env
+from astrid.core.generation.baked_object_info import (
+    BAKED_DIR,
+    MANIFEST_NAME as BAKED_MANIFEST_NAME,
+    OBJECT_INFO_NAME,
+    PLACEHOLDER,
+    canonical_bytes,
+    cpu_import_failed,
+    is_seal,
+    normalize_object_info,
+    object_info_sha256,
+    parity_holds,
+    read_baked_manifest,
+    read_sealed_object_info,
+    write_baked_manifest,
+)
 
 APP_NAME = "astrid-cloud-tools"
 APP_TAG = {"astrid": "cloud-tools"}
@@ -77,6 +95,9 @@ SCALEDOWN_WINDOW_S = 2
 CPU = 8.0
 MEMORY_MIB = 65536
 CHECK_TIMEOUT_S = 180
+#: The host's own deadline for the CPU preflight. The deployed function stops at ``CHECK_TIMEOUT_S``,
+#: but a crash-looping function never answers, so the client must not wait forever (MS3, 13 Dec 2026).
+CHECK_DEADLINE_S = 600
 CHECK_PORT = 8189
 #: The CPU-only model sync: two CPUs, no GPU, and one call long enough for a multi-gigabyte file.
 SYNC_CPU = 2.0
@@ -95,6 +116,19 @@ JOB_NAME = "job.json"
 COMFY_ROOT = "/comfy"
 VIBECOMFY_ROOT = "/vibecomfy"
 RUNTIME_ROOT = "/astrid-runtime"
+#: Where the image puts the mounted package and the checkout-root files the container imports with it.
+SITE_ROOT = "/root"
+PROJECT_METADATA = "pyproject.toml"
+#: Checkout-root files the deployed module reads while it is imported: ``astrid/version.py`` reads
+#: the project metadata from ``parents[1]`` when the container has no installed ``astrid``
+#: distribution, and ``astrid_commands`` reads the Runtime pin.
+REPO_INPUTS = (PROJECT_METADATA, "runtime.lock.json")
+
+
+
+def bake_command() -> str:
+    """The image-build step that writes ``/astrid-baked`` inside the built image."""
+    return f"{sys.executable} -m astrid.packs.cloud_tools.bake"
 
 #: The one platform this pack builds and runs: ``recipe.linux-cu130.json`` owns the engine image.
 PLATFORM = "linux-x86_64-cu130"
@@ -354,7 +388,7 @@ def worker_image(recipe: Mapping[str, Any] | None = None,
         image.add_local_python_source("astrid", ignore=[], copy=True)
         .add_local_file(str(checkout / "pyproject.toml"), f"{AGENT_MOUNT}/pyproject.toml", copy=True)
         .add_local_file(str(checkout / "runtime.lock.json"), f"{AGENT_MOUNT}/runtime.lock.json", copy=True)
-        .run_commands(baked_manifest_command(recipe))
+        .run_commands(baked_manifest_command(recipe), bake_command())
     )
     return image if overlay is None else image.run_commands(overlay_marker_command(overlay))
 
@@ -593,14 +627,48 @@ def run_job(payload: bytes) -> bytes:
     return json.dumps(document).encode("utf-8")
 
 
+# -- build-time projection ------------------------------------------------------------------------
+
+
+def bake_object_info(*, destination: str | Path = BAKED_DIR, models_root: str | Path = MODELS_MOUNT,
+                     port: int = CHECK_PORT, wait_s: float = 120.0) -> dict[str, Any]:
+    """Capture ``/object_info`` once, project it and seal ``/astrid-baked`` (133/M9, image build).
+
+    The model Volume is not mounted during image build, so every model-filename dropdown is
+    collapsed to :data:`~astrid.core.generation.baked_object_info.PLACEHOLDER`; live Volume
+    filenames are validated separately at preflight against the ``sync_models`` inventory.
+    """
+    live = comfy_object_info(port, models_root=Path(models_root), wait_s=wait_s)
+    normalized, provenance = normalize_object_info(live)
+    root = Path(destination)
+    root.mkdir(parents=True, exist_ok=True)
+    (root / OBJECT_INFO_NAME).write_bytes(canonical_bytes(normalized) + b"\n")
+    required = [name for name, spec in normalized.items()
+                if isinstance(spec, Mapping) and isinstance(spec.get("input"), Mapping)]
+    return write_baked_manifest(root / BAKED_MANIFEST_NAME,
+                                object_info_sha256=object_info_sha256(normalized),
+                                provenance=provenance, required_nodes=required)
+
+
 # -- CPU preflight -------------------------------------------------------------------------------
+
+
+class GraphDecodeError(ValueError):
+    """A declared graph input's bytes cannot be read back and decoded.
+
+    :func:`envelope_graphs` returns ``{}`` for a payload that ships no graph input; a declared
+    ``source``/``companion`` input whose bytes are missing or undecodable raises this instead, so
+    the CPU preflight refuses the job rather than silently shipping no graph (Plan 133 R1.5).
+    """
 
 
 def envelope_graphs(payload: bytes) -> dict[str, Any]:
     """The ComfyUI graphs a payload ships, by input name: JSON ``source`` or ``companion`` inputs.
 
     A file input ships as its worker path in ``execution``; an entry archive's public input ships as
-    ``inputs``, either as that path or as an object carrying it.
+    ``inputs``, either as that path or as an object carrying it. A payload that ships no graph input
+    yields ``{}``; a declared graph input whose bytes cannot be read back raises
+    :class:`GraphDecodeError`, so the preflight refuses it rather than skipping the graph silently.
     """
     try:
         envelope = json.loads(payload.decode("utf-8"))
@@ -617,12 +685,15 @@ def envelope_graphs(payload: bytes) -> dict[str, Any]:
             if isinstance(mapping, Mapping) and name in mapping:
                 value = mapping[name]
         path = value.get("path") if isinstance(value, Mapping) else value
-        if not isinstance(path, str) or not path.endswith(".json") or not isinstance(files, dict):
+        if not isinstance(path, str) or not path.endswith(".json"):
             continue
+        if not isinstance(files, dict) or path not in files:
+            raise GraphDecodeError(f"the {name} graph input {path!r} is not among the shipped files")
         try:
             graphs[name] = json.loads(base64.b64decode(files[path], validate=True).decode("utf-8"))
-        except (KeyError, ValueError):
-            continue
+        except ValueError as exc:
+            raise GraphDecodeError(
+                f"the {name} graph input {path!r} could not be decoded: {exc}") from exc
     return graphs
 
 
@@ -661,7 +732,8 @@ def _is_model_input(kind: str, spec: Any) -> bool:
     if meta and any(meta.get(key) for key in _UPLOAD_META_KEYS):
         return False
     options = spec[0]
-    return isinstance(options, list) and bool(options) and any("." in str(option) for option in options)
+    return isinstance(options, list) and bool(options) and any(
+        option == PLACEHOLDER or "." in str(option) for option in options)
 
 
 def graph_problems(graph: Any, object_info: Mapping[str, Any], files: set[str]) -> list[str]:
@@ -732,21 +804,85 @@ def comfy_object_info(port: int = CHECK_PORT, *, models_root: Path | None = None
                 server.kill()
 
 
-def check_report(payload: bytes, *, object_info: Mapping[str, Any] | None = None,
-                  models_root: Path | None = None) -> dict[str, Any]:
-    """Check the job's shipped graphs against the deployment's nodes and model files, without a GPU."""
-    graphs = envelope_graphs(payload)
+def import_refusals(graph: Any, sealed: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """A node absent from the sealed projection failed CPU import at build: refuse, never spend."""
+    seen, refusals = set(), []
+    for node in graph_nodes(graph):
+        kind = node.get("class_type")
+        if isinstance(kind, str) and kind and kind not in sealed and kind not in seen:
+            seen.add(kind)
+            refusals.append(cpu_import_failed(node=kind, pack=APP_NAME, error_class="ImportError",
+                                              then_argv=["astrid", "packs", "install", kind]))
+    return refusals
+
+
+def sealed_projection(*, baked_dir: str | Path | None = None,
+                      object_info: Mapping[str, Any] | None = None) -> str:
+    """The deployment's own sealed projection digest: what its image manifest sealed at build.
+
+    Inside the image this reads ``/astrid-baked``; the offline proof injects the
+    projection a stand-in deployment serves, whose digest then stands in for its seal.
+    """
+    if object_info is not None:
+        return object_info_sha256(object_info)
+    return read_baked_manifest(Path(BAKED_DIR if baked_dir is None else baked_dir) / BAKED_MANIFEST_NAME)[
+        "object_info_sha256"]
+
+
+def report_seal(report: Any) -> str | None:
+    """The sealed projection digest a check report carries, or ``None`` when the deployment reported none."""
+    seal = report.get("object_info_sha256") if isinstance(report, Mapping) else None
+    return seal if is_seal(seal) else None
+
+
+def ships_build_commitment(payload: bytes) -> bool:
+    """Whether the job a payload ships carries an admitted H3 build commitment (its execution context)."""
+    try:
+        envelope = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    job = envelope.get("job") if isinstance(envelope, dict) else None
+    execution = job.get("execution") if isinstance(job, dict) else None
+    return isinstance(execution, Mapping) and isinstance(execution.get("build_execution_context"), Mapping)
+
+
+def check_report(payload: bytes, *, baked_dir: str | Path = BAKED_DIR,
+                 inventory: Iterable[str] | None = None, models_root: Path | None = None,
+                 object_info: Mapping[str, Any] | None = None,
+                 live: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The CPU preflight, from the sealed build-time projection: never boots ComfyUI.
+
+    ``object_info`` and ``live`` are injection seams for the offline proof; the deployed
+    ``check_job`` leaves them unset and reads ``/astrid-baked`` written at image build. Model
+    filenames are validated against ``inventory`` (the CPU ``sync_models`` Volume), and a live
+    projection, when supplied, must equal ``sealed + inventory``.
+
+    Every report carries ``object_info_sha256``, the seal of the deployment that ran it, read from
+    its own image manifest: it is what the host binds an H3 build commitment to.
+    """
+    seal = sealed_projection(baked_dir=baked_dir, object_info=object_info)
+    try:
+        graphs = envelope_graphs(payload)
+    except GraphDecodeError as exc:
+        return {"schema": CHECK_SCHEMA, "checked": True, "problems": [str(exc)], "refusals": [],
+                "object_info_sha256": seal}
     if not graphs:
-        return {"schema": CHECK_SCHEMA, "checked": False, "problems": []}
-    info = object_info if object_info is not None else comfy_object_info()
-    files = list_models(Path(models_root or MODELS_MOUNT))
-    problems = [f"{name}: {problem}" for name, graph in sorted(graphs.items())
-                for problem in graph_problems(graph, info, files)]
-    return {"schema": CHECK_SCHEMA, "checked": True, "problems": problems}
+        return {"schema": CHECK_SCHEMA, "checked": False, "problems": [], "refusals": [],
+                "object_info_sha256": seal}
+    sealed = object_info if object_info is not None else read_sealed_object_info(baked_dir)[1]
+    files = set(inventory) if inventory is not None else list_models(Path(models_root or MODELS_MOUNT))
+    problems, refusals = [], []
+    if live is not None and not parity_holds(live=live, sealed=sealed, inventory=files):
+        problems.append("the live object_info is not the sealed projection plus the volume inventory")
+    for name, graph in sorted(graphs.items()):
+        problems.extend(f"{name}: {problem}" for problem in graph_problems(graph, sealed, files))
+        refusals.extend(import_refusals(graph, sealed))
+    return {"schema": CHECK_SCHEMA, "checked": True, "problems": problems, "refusals": refusals,
+            "object_info_sha256": seal}
 
 
 def check_job(payload: bytes) -> bytes:
-    """The CPU-only preflight: the host refuses the job on any reported problem."""
+    """The CPU-only preflight: read the sealed projection and report its seal; never boot ComfyUI or reach a GPU."""
     return json.dumps(check_report(payload)).encode("utf-8")
 
 

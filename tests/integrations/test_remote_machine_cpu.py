@@ -825,12 +825,63 @@ def _released(provider, record):
     assert not provider.pods
 
 
+def _await_lease_job_finished(record, *, timeout=60):
+    """Bounded wait until the lease's async ``job`` pointer has settled ``exited``.
+
+    The lease ``job`` advances on its own when the pod's job ends (M5a
+    ``8f2a12303``), independently of anything a caller does. Settling it before a
+    snapshot lets the test keep the whole-record comparison instead of dropping
+    the very field that would show a refused release wrongly ending a running job.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        job = (record().get("lease") or {}).get("job") or {}
+        if job.get("state") == "exited":
+            return
+        assert time.monotonic() < deadline, f"lease job never finished: state={job.get('state')}"
+        time.sleep(0.05)
+
+
 def _machines_json(capsys):
     from astrid.core.machines_cli import main as machines
 
     capsys.readouterr()
     assert machines(["--json"]) == 0
     return json.loads(capsys.readouterr().out)
+
+
+def _await_lease_idle_after_reset(provider, record, *, pod_id, operation_id, resets_before):
+    """Bounded wait for the deferred reset to settle this exact lease idle.
+
+    Terminal publication returns before cleanup: the reset job runs first,
+    then settlement writes the successful last job and the idle state. So a
+    stale idle left by the claim, a failed reset, or a reset still blocked
+    must not pass: require a job reset recorded after ``resets_before``, a
+    ready pod with no active job, and the same pod and operation settled
+    idle. A lease released instead (a failed reset) or the deadline fails
+    here rather than downstream, so a production fault stays visible.
+    """
+    deadline = time.monotonic() + 60
+    while True:
+        current = record()
+        lease = current.get("lease") or {}
+        reset_ran = any(entry["dirs"] for entry in provider.resets[resets_before:])
+        if (current.get("pod_id") == pod_id and current.get("operation_id") == operation_id
+                and lease.get("state") == "idle"
+                and (lease.get("job") or {}).get("state") == "exited"
+                and (lease.get("last_job") or {}).get("outcome") == "success"
+                and reset_ran and provider.pod_state == "ready" and provider.active_job is None):
+            return current
+        assert current.get("state") != "cleanup_complete", (
+            f"lease {pod_id} ({operation_id}) ended before idle after reset: "
+            f"{lease.get('ended') or lease.get('release_reason')}")
+        assert time.monotonic() < deadline, (
+            f"deferred reset never settled lease {pod_id} ({operation_id}) idle: "
+            f"state={current.get('state')} lease_state={lease.get('state')} "
+            f"job={(lease.get('job') or {}).get('state')} "
+            f"resets={len(provider.resets) - resets_before} "
+            f"pod_state={provider.pod_state} active_job={provider.active_job}")
+        time.sleep(0.05)
 
 
 @pytest.mark.timeout(300)  # measured 80.32 s local, 0fe6d1f3
@@ -1050,31 +1101,50 @@ def test_a_bad_mount_mapping_fails_before_install_and_releases(journey):
     _released(provider, j.record())
 
 
-# Slow on purpose: measured about 102 s on hosted Lanes; the suite default is 120 s.
-@pytest.mark.timeout(300)
+# Slow on purpose: two offline journeys plus the kill/replace and the deferred-reset
+# settles. Measured 288-293 s local (19 Dec 2026); the local HTTP double's ~392 MiB
+# pod transfer dominates, versus about 102 s hosted. 600 keeps ~2x local headroom.
+@pytest.mark.timeout(600)
 def test_a_killed_pod_ends_its_lease_and_the_next_default_job_claims_fresh(journey, capsys):
     """T5d: liveness before reuse; provider_terminated; a pinned job is refused; astrid machines lists both."""
     j = journey
     s = j.start()
     j.claim()
     provider = s["provider"]
+    first_operation = j.record()["operation_id"]
+    first_resets = len(provider.resets)
     first = j.image()
     assert first.ok, first.to_dict()
-    assert j.record()["lease"]["state"] == "idle" and provider.deploys == 1
+    settled_first = _await_lease_idle_after_reset(provider, j.record, pod_id=POD,
+        operation_id=first_operation, resets_before=first_resets)
+    assert settled_first["lease"]["state"] == "idle" and provider.deploys == 1
     assert [row["id"] for row in _machines_json(capsys) if row["live"]] == [POD]
     provider.kill_pod()
     # The daemon observes termination before a new explicit claim can replace
     # the ended lease. Exercise that real liveness pass without a job renting.
     s["host"]._target_bindings.observe()
     j.claim()
+    replacement = j.record()
+    assert replacement["pod_id"] == f"{POD}2"
+    replacement_operation = replacement["operation_id"]
+    replacement_resets = len(provider.resets)
     second = j.image()
     assert second.ok, second.to_dict()
     assert provider.deploys == 2, "the dead machine was not replaced"
     assert len(provider.kinds("pod_bootstrap.sh")) == 2, "the fresh machine skipped bootstrap"
     machine = s["client"].tasks.show(second.task_id).data["result"]["machine"]
     assert machine["id"] == f"{POD}2" and machine["warm"] is False
+    # Deferred reset: the replacement pod's job reset and settlement run
+    # after publication. Verify that same pod and operation through reset
+    # completion first; the pinned warm run below is reuse and must not
+    # start while the reset is blocked, and a failed or stuck reset fails
+    # in the wait instead of reaching it.
+    settled = _await_lease_idle_after_reset(provider, j.record, pod_id=f"{POD}2",
+        operation_id=replacement_operation, resets_before=replacement_resets)
+    assert settled["lease"]["state"] == "idle" and settled["pod_id"] == f"{POD}2"
     rows = {row["id"]: row for row in _machines_json(capsys)}
     assert rows[f"{POD}2"]["live"] and rows[f"{POD}2"]["state"] == "idle"
+    assert rows[f"{POD}2"]["lease"] == replacement_operation
     assert rows[POD]["live"] is False and rows[POD]["ended"] == "provider_terminated"
     # A job pinned to the dead machine is refused with the reason and the live leases.
     with pytest.raises(Exception, match=rf"no live runpod lease for machine '{POD}' \(ended: provider_terminated\); live leases: {POD}2"):
@@ -1251,6 +1321,10 @@ def test_machine_cli_release_binds_requested_id_through_runtime_to_owner(journey
     j.claim()
     result = j.image()
     assert result.ok, result.to_dict()
+    # The lease job pointer advances asynchronously as the pod's job ends (M5a
+    # 8f2a12303); settle it before the snapshot so the whole-record comparison
+    # below cannot race that advance on the same tree.
+    _await_lease_job_finished(j.record)
     current = j.record()
     if cold_owner:
         bindings = state["host"]._target_bindings
@@ -1266,6 +1340,8 @@ def test_machine_cli_release_binds_requested_id_through_runtime_to_owner(journey
     monkeypatch.setattr(machines_cli, "_leases", lambda: [lease_row({**current, "pod_id": "prior-pod"})])
     assert machines_cli.main(["release", "prior-pod", "--json"]) == 1
     assert json.loads(capsys.readouterr().out.splitlines()[-1])["ok"] is False
+    # A refused release must leave the retained owner untouched, compared as the
+    # whole record (the lease job pointer has already settled, above).
     assert j.record() == current
     assert state["provider"].deploys == 1 and state["provider"].pods
 
