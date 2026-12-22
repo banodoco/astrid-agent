@@ -2,19 +2,21 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import shlex
 import threading
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from astrid.core.execution.machine_run import MachineJob
+from astrid.core.execution.machine_run import MachineAttempt, MachineJob
 from astrid.core.generation import entries
 from astrid.core.generation.backends.vibecomfy import VibeComfyBackend
 from astrid.core.generation.job_inputs import write_archive
-from astrid.core.generation.local_job import run_job
+from astrid.core.generation.local_job import JobInputError, run_job
 from astrid.core.model_catalog.registry import ModelRegistry
 from astrid.packs.runpod import machine
 from astrid.sdk.generation import _prepare_catalog_target_workflow
@@ -62,14 +64,36 @@ def _owned_cpu_engine(provider, installed, monkeypatch):
     """Use the same pinned native install and owned HTTP peer as the matrix."""
     from tests.integrations._pinned_source import owned_cpu_peer, read_peer_events
 
-    with owned_cpu_peer(provider, installed, monkeypatch) as records:
+    with owned_cpu_peer(provider, installed, monkeypatch, record_producer_digests=True) as records:
         try:
-            yield
+            yield records
         finally:
             read_peer_events(provider, records)
 
 
-def test_controller_shipped_default_job_runs_on_the_real_local_path(tmp_path, monkeypatch, pinned_managed_install):  # noqa: F811
+def _export_progress(command, monkeypatch):
+    """Apply the controller launch's own ASTRID_PROGRESS_PATH export, as the pod shell would."""
+    line = next(line for line in command.splitlines() if "ASTRID_PROGRESS_PATH=" in line)
+    export, assignment = shlex.split(line)
+    key, path = assignment.split("=", 1)
+    assert export == "export"
+    monkeypatch.setenv(key, path)
+    return Path(path)
+
+
+def _observe_engine(name, monkeypatch):
+    """Count the selected engine's execute calls with the job identity the runner attached."""
+    engine = entries.engine_table()[name]
+    seen = []
+    real = engine.execute
+    monkeypatch.setattr(engine, "execute", lambda job: seen.append(
+        (job["engine"], job["entry"], job["task_identity"], job["attempt_identity"])) or real(job))
+    return seen
+
+
+@pytest.mark.parametrize("admitted", [False, True], ids=["legacy", "admitted"])
+def test_controller_shipped_default_job_runs_on_the_real_local_path(
+        tmp_path, monkeypatch, pinned_managed_install, admitted):  # noqa: F811
     """Real shared preparation -> machine.start's uploads -> unmodified run_job.
 
     Claim/source-bootstrap/Runtime journeys have their own provider tests. This
@@ -111,6 +135,13 @@ def test_controller_shipped_default_job_runs_on_the_real_local_path(tmp_path, mo
                 'entry_inputs': str(archive)},
         invocation_id='task:attempt', task_id='task', attempt_id='attempt',
         scratch=folder, progress_path=folder / 'progress.json', align='trust')
+    if admitted:
+        job = replace(job, policy={"kind": "runpod", "engine": "comfyui"},
+                      requirements=entries.requirements(described, public_values),
+                      input_identity={key: hashlib.sha256(Path(path).read_bytes()).hexdigest()
+                                      for key, path in job.inputs.items() if key in job.files},
+                      attempt=MachineAttempt("account", "project", "runpod-binding", "task", "attempt",
+                                             "a" * 64, 3))
     remote = machine.RunPodMachine(adapter).start(lease, job)
     job_path = Path(remote.remote_root) / 'job.json'
     # Read the uploaded bytes without reconstructing or rewriting their file paths.
@@ -123,12 +154,133 @@ def test_controller_shipped_default_job_runs_on_the_real_local_path(tmp_path, mo
     assert '--job ' + str(job_path) in started[0]
     assert owner.record['lease']['job']['state'] == 'running'
 
+    # Use the independent controller command, never a digest recomputed from job.json.
+    export, assignment = shlex.split(started[0].splitlines()[0])
+    key, digest = assignment.split("=", 1)
+    assert export == "export" and key == MachineJob.WORKER_DIGEST_ENV
+    monkeypatch.setenv(key, digest)
+    if admitted:
+        admission = shipped["admission"]
+        assert admission["placement_class"] == "runpod"
+        assert admission["engine_ref"] == "comfyui"
+        assert admission["input_identity"] == job.input_identity
+        assert admission["requirements"] == job.requirements
+        assert admission["fence"] == job.attempt.fence
+        assert shipped["idempotency_key"] == job.attempt.idempotency_key
+        member = Path(shipped["execution"]["python"])
+        member.write_bytes(b"changed")
+        with pytest.raises(JobInputError, match="input differs"):
+            run_job(identifier, job_path, Path(remote.remote_root) / 'out', mode=mode)
+        member.write_bytes(transport.uploads[str(member)])
+    else:
+        assert "admission" not in shipped and shipped["idempotency_key"] == "remote:task:attempt"
+    job_path.write_text(json.dumps({**shipped, "attempt_identity": "another"}))
+    with pytest.raises(JobInputError, match="admitted request"):
+        run_job(identifier, job_path, Path(remote.remote_root) / 'out', mode=mode)
+    job_path.write_bytes(transport.uploads[str(job_path)])
+
     provider = SlotPod(tmp_path / 'claim.json', tmp_path / 'attempts', _slot_classes(slot))
-    with _owned_cpu_engine(provider, pinned_managed_install, monkeypatch):
+    progress = _export_progress(started[0], monkeypatch)
+    executed = _observe_engine("comfyui", monkeypatch)
+    # The fetch runs in this process (run_job -> engine.execute -> local_server
+    # retrieval), so this client-side patch fires; only the peer is a subprocess,
+    # which is why its digests arrive through the records file instead.
+    from astrid.core.generation.backends.comfy_target import ComfyTargetClient
+    original_download = ComfyTargetClient.download_output
+    fetched = []
+
+    def observe_download(self, descriptor, destination, **kwargs):
+        result = original_download(self, descriptor, destination, **kwargs)
+        fetched.append((descriptor['filename'], hashlib.sha256(Path(result).read_bytes()).hexdigest()))
+        return result
+
+    monkeypatch.setattr(ComfyTargetClient, 'download_output', observe_download)
+    with _owned_cpu_engine(provider, pinned_managed_install, monkeypatch) as records:
         manifest = run_job(identifier, job_path, Path(remote.remote_root) / 'out', mode=mode)
+        producer_path = records / 'producer-digests'
+        assert producer_path.is_file(), 'peer recorded no producer digests'
+        producer = [json.loads(line) for line in producer_path.read_text().splitlines()]
+    assert fetched, ('client-side download_output never fired in this process; '
+                     'first-fetch comparison would be vacuous')
+    assert producer, 'peer recorded no producer digests'
+    producer_by_name = {row['name']: row['sha256'] for row in producer}
+    assert fetched[0][0] in producer_by_name, 'first fetched output was not produced by the peer'
+    assert fetched[0][1] == producer_by_name[fetched[0][0]]
+    # Plan 12 E1: the shipped job ran through ComfyUI's own execute, once, under its attached identity.
+    assert executed == [("comfyui", identifier, "task", "attempt")]
+    assert json.loads(progress.read_text())["phase"]
+    result_file = Path(remote.remote_root) / 'out' / manifest['managed_generation_result_path']
+    assert len(hashlib.sha256(result_file.read_bytes()).hexdigest()) == 64
     assert (Path(remote.remote_root) / 'out' / manifest['managed_generation_result_path']).is_file()
     assert provider.comfy.prompts and not provider.comfy.rejections
     assert provider.comfy.views, 'the real runner never retrieved an engine output'
     seeds = [node['inputs']['noise_seed'] for node in provider.comfy.prompts[-1]['prompt'].values()
              if node['class_type'] == 'RandomNoise']
     assert seeds == [shipped['bindings']['seed']]
+
+
+STUB_PACKS = Path(__file__).resolve().parents[1] / "fixtures" / "engines"
+
+
+def test_controller_shipped_stub_engine_job_runs_on_the_real_local_path(tmp_path, monkeypatch):
+    """Plan 12 E1: a second engine with no ComfyUI imports takes the same shipped path unedited.
+
+    machine.start's real uploads and launch command -> unmodified run_job -> the stub's execute.
+    """
+    import sys
+
+    from astrid.core.pack.discovery import ASTRID_PACKS_PATH_ENV
+
+    monkeypatch.setenv(ASTRID_PACKS_PATH_ENV, str(STUB_PACKS))
+    entries.engine_table.cache_clear()
+    try:
+        stub = entries.engine_table()["stub"]
+        calls = sys.modules[type(stub).__module__].CALLS
+        calls.clear()
+        comfy = _observe_engine("comfyui", monkeypatch)
+        folder = tmp_path / 'controller'
+        folder.mkdir()
+        (folder / 'workflow.py').write_text("# stub engine job; no ComfyUI graph\n")
+        transport, owner = FileTransport(), LeaseOwner()
+        started = []
+
+        def job_start(command, *, job_id):
+            started.append(command)
+            return {'id': job_id, 'dir': str(tmp_path / 'pod-agent' / job_id)}
+        adapter = SimpleNamespace(placement=transport, lease_owner=owner)
+        state = SimpleNamespace(note=lambda *args, **kwargs: None)
+        lease = machine.MachineLease(SimpleNamespace(claim=owner.record),
+            SimpleNamespace(ops=SimpleNamespace(job_start=job_start)), state, {}, False)
+        monkeypatch.setattr(machine, 'RUNS_ROOT', str(tmp_path / 'pod' / 'runs'))
+        inputs = {'python': str(folder / 'workflow.py'), 'workflow_inputs': json.dumps({'prompt': 'p'})}
+        job = MachineJob(entry=None, mode=None, policy={"kind": "runpod", "engine": "stub"}, inputs=inputs,
+            invocation_id='task:attempt', task_id='task', attempt_id='attempt',
+            scratch=folder, progress_path=folder / 'progress.json', align='trust',
+            requirements=stub.requirements(None, None),
+            input_identity={'python': hashlib.sha256((folder / 'workflow.py').read_bytes()).hexdigest()},
+            attempt=MachineAttempt("account", "project", "runpod-binding", "task", "attempt", "a" * 64, 3))
+        remote = machine.RunPodMachine(adapter).start(lease, job)
+        job_path = Path(remote.remote_root) / 'job.json'
+        assert job_path.read_bytes() == transport.uploads[str(job_path)]
+        shipped = json.loads(job_path.read_bytes())
+        assert shipped["admission"]["engine_ref"] == "stub"
+        export, assignment = shlex.split(started[0].splitlines()[0])
+        key, digest = assignment.split("=", 1)
+        assert export == "export" and key == MachineJob.WORKER_DIGEST_ENV
+        monkeypatch.setenv(key, digest)
+        progress = _export_progress(started[0], monkeypatch)
+
+        out = Path(remote.remote_root) / 'out'
+        result = run_job("workflow", job_path, out)
+        assert calls == [{"entry": "workflow", "task": "task", "attempt": "attempt"}]
+        assert comfy == []  # the common runner never chose ComfyUI for the stub's job
+        assert json.loads(progress.read_text())["phase"] == "prepare"
+        assert result["sha256"] == hashlib.sha256((out / "stub.json").read_bytes()).hexdigest()
+
+        # The admitted engine binds the worker: a job naming another engine is refused before execution.
+        job_path.write_text(json.dumps({**shipped, "engine": "comfyui"}))
+        with pytest.raises(JobInputError, match="admitted request"):
+            run_job("workflow", job_path, out)
+        assert len(calls) == 1
+    finally:
+        entries.engine_table.cache_clear()

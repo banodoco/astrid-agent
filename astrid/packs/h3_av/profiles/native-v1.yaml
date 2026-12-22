@@ -2,7 +2,6 @@
 # Public single-pass v1 requests are retired. Plan 107 removes this profile
 # with the ordered path after adding v2 pass ordering.
 profile: h3_av.native.v1
-workflow: workflows/native_h3_continuation
 operations: [edit, continue, generate]
 source_free_generation:
   adapter: shared/generation.py

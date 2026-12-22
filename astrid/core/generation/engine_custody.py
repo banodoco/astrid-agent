@@ -53,6 +53,7 @@ _OUTPUT_LIMIT = 1024 * 1024
 _CLEANUP_SECONDS = 8.0
 _RELEASE_POLL_SECONDS = 0.25
 _RELEASE_POLL_LIMIT_SECONDS = 3.0
+_PROVENANCE_KEYS = ("owner", "admission")
 _CAUSE_LIMIT = 600
 _CLEANUP_STAGES = {"terminate", "verify", "stdout_drain", "stderr_drain",
                    "stdout_close", "stderr_close", "drain"}
@@ -213,7 +214,7 @@ def _supervisor_argv(identity, lock_fd, token):
 class LinuxEngineServiceClient:
     """Agreed v2 API. Construction performs no filesystem/process/network I/O."""
 
-    def __init__(self, *, root, engine, platform, recipe_sha256, helper_sha256):
+    def __init__(self, *, root, engine, platform, recipe_sha256, helper_sha256, owner="", admission=None):
         if not sys.platform.startswith("linux") or not platform.startswith("linux-"):
             raise UnsupportedPlatform("engine custody requires Linux")
         self.identity = dict(root=_root(root, platform), engine=engine, platform=platform,
@@ -222,6 +223,7 @@ class LinuxEngineServiceClient:
                 or any(not isinstance(v, str) or not re.fullmatch(r"[0-9a-f]{64}", v)
                        for v in (recipe_sha256, helper_sha256))):
             raise RecipeValidationError("invalid installation identity")
+        self.owner, self.admission = owner, admission
         self.control = root + "/.astrid-engine/session"
         self._spawned = None
         # Set only by a successful preparation/service response, never by a
@@ -233,6 +235,7 @@ class LinuxEngineServiceClient:
     def for_recipe(cls, *, root, recipe, platform):
         """Build the installation identity for an existing recipe's supervisor."""
         return cls(root=root, engine=recipe.engine, platform=platform,
+                   owner=recipe.owner, admission=recipe.admission,
                    recipe_sha256=recipes.recipe_digest(recipe),
                    helper_sha256=_sha(helper_manifest(recipe)))
 
@@ -450,8 +453,13 @@ class LinuxEngineServiceClient:
                 token = uuid.uuid4().hex
                 # The child inherits the locked open description. Closing the parent
                 # copy (without LOCK_UN) leaves ownership with that live supervisor.
+                # Selection provenance is needed only at launch. The session marker
+                # and service protocol retain their installed (bare) engine identity.
+                launch = dict(self.identity, owner=self.owner)
+                if self.admission is not None:
+                    launch["admission"] = self.admission.transport()
                 self._spawned = subprocess.Popen(
-                    _supervisor_argv(self.identity, lock, token), pass_fds=(lock,),
+                    _supervisor_argv(launch, lock, token), pass_fds=(lock,),
                     cwd=self.identity["root"], stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                     env=engine_process_env(dict(os.environ), self.identity["root"]),
@@ -1596,6 +1604,10 @@ class _Supervisor:
 
 
 def _serve(identity, recipe, lock_fd, token):
+    # An identity may arrive carrying its launch provenance (owner/admission) from
+    # the launcher. The serving side and the session marker bind the installed
+    # (bare) identity only, so both publications describe one incarnation.
+    identity = {key: value for key, value in identity.items() if key not in _PROVENANCE_KEYS}
     owner = _Supervisor(identity, recipe, token)
     signalled = threading.Event()
     def stopping(*_args):
@@ -1672,12 +1684,14 @@ def main():
     args = parser.parse_args()
     if args.operation == "stop":
         recipe = recipes.load_recipe(args.engine, args.platform)
-        LinuxEngineServiceClient(root=args.value, engine=args.engine, platform=args.platform,
-            recipe_sha256=recipes.recipe_digest(recipe), helper_sha256=_sha(helper_manifest(recipe))).stop_owned(
-                deadline=time.monotonic() + args.timeout)
+        LinuxEngineServiceClient.for_recipe(root=args.value, recipe=recipe, platform=args.platform).stop_owned(
+            deadline=time.monotonic() + args.timeout)
         return
     identity = _decode(args.value)
-    recipe = recipes.load_recipe(identity["engine"], identity["platform"])
+    owner = identity.pop("owner", "")
+    admission = recipes._target_admission(identity.pop("admission")) if "admission" in identity else None
+    engine = identity["engine"]
+    recipe = recipes._reload(f"{owner}.{engine}" if owner else engine, identity["platform"], admission)
     if (identity["recipe_sha256"] != recipes.recipe_digest(recipe)
             or identity["helper_sha256"] != _sha(helper_manifest(recipe))):
         raise IntegrityError("installed supervisor code/recipe differs from caller")

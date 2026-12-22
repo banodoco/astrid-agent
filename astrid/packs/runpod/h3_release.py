@@ -228,7 +228,7 @@ def build_release(provider, transport_factory, *, volume_id, handle_path, pod_ty
                 while True:
                     try:
                         pod = provider.create(volume, inputs["recipe"]["image"], pod_type,
-                                              handle["request_name"])
+                                              handle["request_name"], max_lifetime_s=max_seconds)
                         break
                     except CapacityUnavailable as exc:
                         detail = str(exc)
@@ -381,13 +381,20 @@ class RunPodProvider:
         except RuntimeError as exc:
             raise BuildError(str(exc)) from None
 
-    def create(self, volume, image, pod_type, name):
+    def create(self, volume, image, pod_type, name, *, max_lifetime_s):
+        """Create the build pod tagged as this build's machine, bounded to ``max_lifetime_s``.
+
+        The tag lets Astrid's reaper find the pod again without this client, and
+        the pinned lifecycle derives the provider's own ``terminateAfter`` for a
+        GPU pod from it. The CPU pod keeps its boot-armed ``runpodctl`` backup.
+        """
         from runpod_lifecycle import api
         from runpod_lifecycle.errors import ProviderCapacityUnavailable, ProviderRequestRejected
         cpu = pod_type == "cpu"
         try:
             return api.create_pod(
                 self._api_key, None if cpu else pod_type, image, name=name,
+                machine_tag={"job_id": name, "max_lifetime_s": math.ceil(max_lifetime_s)},
                 network_volume_id=volume["id"], volume_mount_path=volume["mount"],
                 container_disk_in_gb=20, disk_in_gb=0,
                 public_key_string=os.environ.get("RUNPOD_SSH_PUBLIC_KEY") if self.transport == "ssh" else None,

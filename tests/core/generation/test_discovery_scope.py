@@ -283,7 +283,7 @@ def test_find_entry_loads_only_the_requested_ready_workflow(monkeypatch):
     monkeypatch.setattr(entries, "action_entries", lambda: [])
     monkeypatch.setattr(entries, "ready_entries", lambda: pytest.fail("built unrelated workflows"))
     monkeypatch.setattr(entries, "_ready_entries_for", lambda entry_id: calls.append(entry_id) or [{"id": entry_id}])
-    assert entries.find_entry("image/example") == {"id": "image/example"}
+    assert entries.find_entry("image/example") == {"id": "image/example", "engine": entries.WORKFLOW_ENGINE}
     assert calls == ["image/example"]
 
 

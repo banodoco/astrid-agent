@@ -19,6 +19,10 @@ logger = logging.getLogger(__name__)
 _KINDS = frozenset({'image', 'video', 'audio'})
 # Mode tried first when an entry declares modes but the caller names none, per kind.
 _DEFAULT_MODE_CANDIDATES = {'image': ('t2i',), 'video': ('t2v',), 'audio': ('music',)}
+# The engine every local workflow declaration runs on. ``describe_entry`` states the same
+# default; ``find_entry`` carries it so a resolved entry declares its engine to callers
+# such as ``runpod_engine`` without re-deriving it from the source.
+WORKFLOW_ENGINE = 'comfyui'
 
 
 class MissingRequiredEntryInputsError(ValueError):
@@ -155,9 +159,12 @@ def _ready_entry_rows(entry_id: str | None = None, *, registry: Any = None,
         # Output declarations are stronger than a directory or broad capability.
         for out in item.get('public_outputs', []):
             value = str(out.get('output_type', '')).lower()
-            if 'video' in value or 'vhs_' in value: kinds.add('video')
-            elif 'audio' in value: kinds.add('audio')
-            elif 'image' in value: kinds.add('image')
+            if 'video' in value or 'vhs_' in value:
+                kinds.add('video')
+            elif 'audio' in value:
+                kinds.add('audio')
+            elif 'image' in value:
+                kinds.add('image')
         kind = next(iter(kinds)) if len(kinds) == 1 else None
         ambiguity = None if kind and modes else 'kind or mode requires review'
         registry_ids = {catalog_by_template[(item['id'], mode)] for mode in modes
@@ -306,8 +313,11 @@ def find_entry(entry_id: str, *, _discovery: _EntryDiscovery | None = None) -> d
     if len(matches) > 1:
         raise ValueError(f'ambiguous workflow entry {entry_id!r}')
     if matches:
-        return {**matches[0], 'source': 'user-entry'}
-    return next(iter(ready_rows()), None)
+        return {**matches[0], 'source': 'user-entry', 'engine': WORKFLOW_ENGINE}
+    row = next(iter(ready_rows()), None)
+    # A resolved local workflow entry declares its engine, so callers never re-derive it
+    # from a source that is not present on a real row (``describe_entry`` states the same).
+    return None if row is None else {**row, 'engine': WORKFLOW_ENGINE}
 
 
 def _input_type(value: Any) -> str:
@@ -377,6 +387,47 @@ def _ready_ids() -> set[str]:
     """Read identities without building unrelated workflows."""
     from vibecomfy import resources
     return {item['id'] for item in resources.template_index()['templates']}
+
+
+def declared_source_member(workflow: Any) -> str | None:
+    """The bundle member the workflow metadata declares as its source, if any.
+
+    Mirrors the snapshot reader in ``astrid.sdk.generation``: a declared
+    member is required evidence, not an optional adjacent convenience file.
+    """
+    metadata = getattr(workflow, 'metadata', None)
+    if not isinstance(metadata, Mapping):
+        return None
+    declared = (metadata.get('source_workflow_path') or metadata.get('source_path')
+                or metadata.get('source_workflow'))
+    return str(declared) if declared else None
+
+
+def require_declared_source_member(workflow: Any, bundle_dir: Path) -> None:
+    """Refuse a staged bundle that lacks the source member it declares.
+
+    VibeComfy's entry writer emits only ``workflow.py``/``workflow.vibe.json``
+    for a Python source bundle, dropping a sibling ``source.json`` that the
+    emitted metadata still declares. Loading alone does not notice; the
+    generation snapshot reader requires the declared member and fails.
+    Publication must fail with that reason instead of installing a revision
+    no later read can use.
+    """
+    declared = declared_source_member(workflow)
+    if declared is None:
+        return
+    archive = Path(declared)
+    if not archive.is_absolute():
+        if archive.parts and archive.parts[0] == 'ready_templates':
+            from vibecomfy.registry.ready import repo_ready_template_root
+            archive = repo_ready_template_root().parent / archive
+        else:
+            archive = Path(bundle_dir) / archive
+    if not archive.is_file():
+        raise ValueError(
+            f"workflow bundle declares source member {declared!r} but it is "
+            f"missing from the staged bundle at {archive}; refusing to "
+            "publish an entry revision that cannot be read")
 
 
 def _load_entry_workflow(entry: dict[str, Any]) -> Any:
@@ -617,7 +668,7 @@ def describe_entry(entry_id: str, mode: str | None = None, *, registry: Any = No
         modes = entry['modes']
         if not modes or entry.get('kind') not in _KINDS:
             raise ValueError(f'entry {entry_id!r} kind or mode requires review')
-        base = {'id': entry_id, 'kind': entry['kind'], 'source': 'workflow', 'engine': 'comfyui',
+        base = {'id': entry_id, 'kind': entry['kind'], 'source': 'workflow', 'engine': WORKFLOW_ENGINE,
                 **({'default_mode': entry['default_mode']} if entry.get('default_mode') in modes else {}),
                 **({'license_notice': entry['license_notice']} if entry.get('license_notice') else {})}
         if entry.get('inputs') and entry.get('contribution'):
@@ -630,7 +681,7 @@ def describe_entry(entry_id: str, mode: str | None = None, *, registry: Any = No
     else:
         modes = list(catalog.modes)
         base = {'id': entry_id, 'kind': catalog.modality, 'source': 'catalog',
-                'engine': 'comfyui' if any('local' in spec.backends for spec in catalog.modes.values()) else None}
+                'engine': WORKFLOW_ENGINE if any('local' in spec.backends for spec in catalog.modes.values()) else None}
         schemas = {name: _catalog_inputs(catalog.modality, spec, name) for name, spec in catalog.modes.items()}
     if mode is not None and mode not in modes:
         raise ValueError(f'entry {entry_id!r} does not support mode {mode!r}')
@@ -1180,9 +1231,12 @@ RUNPOD_PLATFORM = "linux-x86_64-cu130"
 
 @lru_cache(maxsize=1)
 def runpod_engines() -> tuple[str, ...]:
-    """RunPod engines, from the generation.engine recipe rows for the RunPod platform."""
-    from astrid.core.generation.engine_recipe import _index_rows
-    return tuple(row["engine"] for row in _index_rows() if row["platform"] == RUNPOD_PLATFORM)
+    """RunPod engines: one name per generation.engine contribution with a RunPod recipe row.
+
+    Read from the recipe index, which refuses a name that more than one contribution declares.
+    """
+    from astrid.core.generation.engine_recipe import load_recipe_index
+    return tuple(entry.engine for entry in load_recipe_index().entries if entry.platform == RUNPOD_PLATFORM)
 
 
 @lru_cache(maxsize=1)
@@ -1193,7 +1247,10 @@ def engine_table() -> dict[str, Any]:
     table = {}
     for contribution in registry.contributions("generation.engine"):
         engine = registry.entry(contribution)
-        table[getattr(engine, "name", contribution.id.rsplit(".", 1)[-1])] = engine
+        name = getattr(engine, "name", contribution.id.rsplit(".", 1)[-1])
+        if name in table:  # Plan 12 E1: one admitted owner per engine name, never the last loaded
+            raise ValueError(f"two generation.engine contributions claim engine {name!r}")
+        table[name] = engine
     return table
 
 
@@ -1203,24 +1260,35 @@ def requirements(entry: Mapping[str, Any], inputs: Any = None) -> dict[str, Any]
     The entry's engine builds it and validates its own ``extra``.
     """
     carried = entry.get("requirements")
+    name = entry.get("engine")
     if isinstance(carried, Mapping) and {"engine", "base", "models", "extra"} <= set(carried):
+        if name and carried["engine"] != name:
+            raise ValueError(f"entry engine {name!r} differs from its carried {carried['engine']!r} manifest")
         return dict(carried)  # a described entry already carries its manifest
-    engine = engine_table().get(entry.get("engine") or "comfyui")
+    engine = engine_table().get(name or "comfyui")
     if engine is None:
         raise ValueError(f"no generation.engine contribution for {entry.get('engine')!r}")
     return engine.requirements(entry, inputs)
 
 
 def runpod_engine(entry: Mapping[str, Any] | None) -> str:
-    """Choose the preferred RunPod recipe; the machine aligns the job manifest."""
+    """Resolve one admitted RunPod recipe for the entry's declared engine.
+
+    The entry's declared identity wins; a single admitted recipe is
+    unambiguous without one. Never fall back to recipe order, so two
+    engines on one platform resolve by identity and an undecidable
+    request is refused instead of silently picking the first row.
+    """
     from astrid.core.contracts.errors import AstridError
     engines = runpod_engines()
-    if entry is not None and engines:
-        return engines[0]
+    declared = (entry or {}).get("engine")
+    chosen = declared if declared in engines else (engines[0] if declared is None and len(engines) == 1 else None)
+    if entry is not None and chosen is not None:
+        return chosen
     identifier = (entry or {}).get("id")
     raise AstridError(f"No RunPod engine is available for {identifier!r}; nothing was created.",
                       code="runpod_engine_unavailable", field="target",
-                      state_snapshot={"entry": identifier, "engines": list(engines)})
+                      state_snapshot={"entry": identifier, "engine": declared, "engines": list(engines)})
 
 
 def _workflow_description(entry: Mapping[str, Any]) -> dict[str, Any]:
@@ -1261,6 +1329,25 @@ def _shipped_node_provider_available(*, pending_target: Mapping[str, Any] | None
     return any(link.is_dir() and link.resolve() == source.resolve()
                for link in (comfy / 'custom_nodes' / 'vibecomfy_custom_nodes',
                             comfy / 'custom_nodes' / 'vibecomfy'))
+
+
+def _json_workflow_source(entry: Mapping[str, Any]) -> str | None:
+    """The entry's own ``.json`` workflow source, when it declares one.
+
+    Only a person's source file is useful here: the recheck command has to name
+    a path they can run it against.
+    """
+    for key in ('consent_source_path', 'bundle'):
+        value = entry.get(key)
+        if isinstance(value, str) and value.lower().endswith('.json'):
+            return value
+    return None
+
+
+def _deferred_machine_kind(target: Mapping[str, Any] | None) -> str | None:
+    """The machine kind a deferred target names; None for a local or attached target."""
+    placement = (target or {}).get('placement')
+    return placement if placement not in (None, 'local', 'attached') else None
 
 
 def _deferred_missing_node_classes(workflow: Any, *, pending_target: Mapping[str, Any] | None = None,
@@ -1392,9 +1479,35 @@ def target_schema(entry: dict[str, Any], workflow: Any, client: Any, *, engine: 
         if client is None:
             target = pending_target or {'engine': engine or 'comfyui', 'placement': 'local',
                                         'state': 'pending_host_readiness'}
-            fixes = [{'argv': ['vibecomfy', 'nodes', 'lookup', '--', name], 'scope': 'read_only',
-                      'details': {'action': 'Identify the providing pack before declaring its pinned source.'}}
-                     for name in missing_classes]
+            fixes = []
+            source = _json_workflow_source(entry)
+            machine = _deferred_machine_kind(target)
+            if missing_classes and source is not None and machine is not None:
+                # Read-only, and the only place that names this placement's whole
+                # requirement set; it installs nothing and approves nothing.
+                fixes.append({'argv': ['astrid', 'generate', 'requirements', source,
+                                       '--placement', machine, '--json'],
+                              'scope': 'read_only',
+                              'details': {'action': ('Preview this workflow\'s requirements for the '
+                                                     'selected machine before declaring a pinned source.')}})
+            fixes += [{'argv': ['vibecomfy', 'nodes', 'lookup', '--', name], 'scope': 'read_only',
+                       'details': {'action': 'Identify the providing pack before declaring its pinned source.'}}
+                      for name in missing_classes]
+            if missing_classes and source is not None and machine is not None:
+                # A class the offline index cannot resolve is declared by
+                # pinning its repository at an exact commit; `nodes lookup`
+                # names the pack, never the commit a target install pins.
+                declared = ','.join(missing_classes)
+                fixes.append({'scope': 'read_only',
+                              'details': {'who': 'agent',
+                                          'classes': missing_classes,
+                                          'action': (f'Declare the unregistered class(es) with a pinned import: '
+                                                     f'astrid generate import {source} --add '
+                                                     f'<repo>@<40-hex-commit>:{declared} — then recheck with '
+                                                     f'astrid generate requirements {source} '
+                                                     f'--placement {machine} --json.'),
+                                          'then_argv': ['astrid', 'generate', 'import', source, '--add',
+                                                        f'<repo>@<40-hex-commit>:{declared}']}})
         else:
             from .asset_gaps import align_argv
             target = getattr(client, 'generation_target', None)
@@ -1604,6 +1717,13 @@ def attach_hooks(entry: Mapping[str, Any], inputs: Mapping[str, Any], job_dir: A
         return dict(entry)
     job = entry_job(entry, inputs, job_dir, hooks=hooks)
     return {**entry, 'hooks': hooks, 'files': job['files'], 'job_dir': job_dir, 'job_inputs': job['inputs']}
+
+
+def _current_build_registry() -> Any:
+    """The registry scoped to the current synchronous engine preparation call."""
+    from astrid.core.generation.engine_facts import _BUILD_REGISTRY
+
+    return _BUILD_REGISTRY.get()
 
 
 def build_entry(entry: Mapping[str, Any], inputs: Mapping[str, Any], job_dir: Any, *, registry: Any = None,

@@ -1,4 +1,5 @@
 """Lossless workflow facade and prepared-client delegation."""
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -7,7 +8,8 @@ import pytest
 from astrid.packs.runpod.prepared_task import PreparedRunPodTaskClient
 from astrid.sdk.generation import GenerationFacade, GenerationInputError
 from astrid.sdk.results import InvocationResult
-
+from tests.core.generation.test_placement_refused import OfflineApprover
+from tests.core.generation.test_runpod_engine_selection import NoPodClient, burst_pack  # noqa: F401
 
 RUNPOD = {
     "target": {"kind": "runpod", "pod_id": "original-pod", "provider_account_ref": "account",
@@ -70,6 +72,79 @@ def test_omitted_domain_fields_add_no_creative_defaults():
     assert args["wait"] is True
     assert args["read_managed_outputs"] is True
     assert args["timeout_seconds"] == 3600.0
+
+
+def test_paid_preview_binds_exact_files_and_checks_account_before_import(burst_pack, tmp_path, monkeypatch):  # noqa: F811
+    from astrid.sdk.exceptions import CapabilityValidationError
+
+    manifest = burst_pack / "extensions/generation.machine/burst.yaml"
+    manifest.write_text(manifest.read_text().replace("paid: false", "paid: true"))
+    host = OfflineApprover(tmp_path, monkeypatch)
+    imports = Mock(wraps=NoPodClient().media.import_file)
+    client = SimpleNamespace(media=SimpleNamespace(import_file=imports),
+                             invoke_result=Mock(return_value=result()))
+    facade = GenerationFacade()
+    options = dict(entry="z-image", prompt="a boat", seed=41, project="project", client=client, wait=False)
+    target = facade.image(placement="burst", **options, dry_run=True)["target"]
+    assert target["paid"] and target["lifecycle"] == "per_call"
+    binding = target["provider_binding"]
+
+    def issue(**changes):
+        return host.issue(provider_binding=binding, request_sha256=target["request_sha256"], **changes)
+
+    reference = issue()
+    placement = {"kind": "burst", "approval_ref": reference}
+    for bad in (None, "0" * 64, issue(max_usd_micros=99), issue(expires_at=host.now)):
+        with pytest.raises(GenerationInputError):
+            facade.image(placement={**placement, "approval_ref": bad}, **options)
+    host.write(f"{binding}.account.json", {"account_id": "another-account"})
+    with pytest.raises(GenerationInputError, match="provider account"):
+        facade.image(placement=placement, **options)
+    host.write(f"{binding}.account.json", {"account_id": "account"})
+    with pytest.raises(CapabilityValidationError, match="approved project"):
+        facade.image(placement=placement, **{**options, "project": "another"})
+    with pytest.raises(CapabilityValidationError, match="build or inputs"):
+        facade.image(placement=placement, **{**options, "seed": 42})
+
+    def change_account(ref):
+        host.write(f"{binding}.account.json", {"account_id": "changed-during-preparation"})
+        return SimpleNamespace(ok=True, data={"project_id": "project"})
+
+    client.projects = SimpleNamespace(show=change_account)
+    with pytest.raises(CapabilityValidationError, match="provider account"):
+        facade.image(placement=placement, **options)
+    host.write(f"{binding}.account.json", {"account_id": "account"})
+    client.projects.show = lambda ref: SimpleNamespace(ok=True, data=SimpleNamespace(project_id="project"))
+    original = manifest.read_text()
+    manifest.write_text(original.replace("Run one call", "Different source"))
+    with pytest.raises(GenerationInputError, match="machine or pack pin"):
+        facade.image(placement=placement, **options)
+    imports.assert_not_called()
+    client.invoke_result.assert_not_called()
+
+    manifest.write_text(original)
+    facade.image(placement=placement, **{**options, "project": "project-slug"})
+    assert imports.call_count == 4
+    client.invoke_result.assert_called_once()
+    call = client.invoke_result.call_args
+    assert call.args == ("vibecomfy.run",)
+    assert call.kwargs["project"] == "project"
+    assert call.kwargs["idempotency_key"] == f"machine-call-{reference}"
+    policy = json.loads(call.kwargs["inputs"]["placement_policy"])
+    assert policy["approval_ref"] == reference and policy["pack_digest"] == target["pack_digest"]
+    assert "account_id" not in policy and "max_usd_micros" not in policy
+
+
+def test_paid_prepared_workflow_cannot_supply_its_own_authority(tmp_path, monkeypatch):
+    from astrid.sdk.exceptions import CapabilityValidationError
+
+    OfflineApprover(tmp_path, monkeypatch)
+    client = SimpleNamespace(invoke_result=Mock())
+    forged = {"kind": "burst", "lifecycle": "per_call", "paid": True, "approval_ref": "a" * 64}
+    with pytest.raises(CapabilityValidationError, match="approved paid execution"):
+        GenerationFacade().workflow(client=client, project="project", placement_policy=forged,
+                                    idempotency_context={"approval": {"max_usd_micros": 100}})
+    client.invoke_result.assert_not_called()
 
 
 def test_without_client_uses_public_invoke_result(monkeypatch):
@@ -195,3 +270,55 @@ def test_claimed_machine_policy_has_no_paid_controls_or_preferences(monkeypatch)
     assert generation._runpod_placement_policy(engine='comfyui', machine='pod-a') == {
         'kind': 'runpod', 'engine': 'comfyui', 'machine': 'pod-a',
     }
+
+
+PER_CALL = {"kind": "burst", "lifecycle": "per_call", "paid": False}
+TARGET = {"target": {"kind": "default"}}
+KEEP_WARM = {**TARGET, "lifecycle": {"mode": "keep_warm", "idle_timeout_seconds": 60}}
+
+
+@pytest.mark.parametrize("lifecycle", [
+    {"mode": "keep_warm"}, {"mode": "keep_warm", "idle_timeout_seconds": 60},
+    {"mode": "leave_running"}, {"mode": "reuse_or_start_owned"},
+])
+def test_prepared_workflow_refuses_a_lease_for_a_per_call_machine_before_invocation(lifecycle):
+    from astrid.sdk.exceptions import CapabilityValidationError
+
+    client = SimpleNamespace(invoke_result=Mock())
+    with pytest.raises(CapabilityValidationError, match="per-call machines refuse"):
+        GenerationFacade().workflow(client=client, project="project", placement_policy=PER_CALL,
+                                    execution_request={**TARGET, "lifecycle": lifecycle})
+    client.invoke_result.assert_not_called()
+
+
+@pytest.mark.parametrize("policy", [
+    None,
+    {"kind": "local", "device": None, "idle_timeout_s": 30},
+    {"kind": "runpod", "engine": "comfyui"},
+    {"kind": "rented", "lifecycle": "retained", "paid": False},
+    PER_CALL,
+])
+def test_prepared_workflow_keeps_valid_lease_and_lifecycle_controls(policy):
+    client = SimpleNamespace(invoke_result=Mock(return_value=result()))
+    request = KEEP_WARM if policy is not PER_CALL else {**TARGET, "lifecycle": {"mode": "terminate"}}
+    GenerationFacade().workflow(client=client, project="project", placement_policy=policy,
+                                execution_request=request)
+    kwargs = client.invoke_result.call_args.kwargs
+    assert kwargs["execution_request"] is request
+    assert kwargs["inputs"].get("placement_policy") == (
+        json.dumps(policy, sort_keys=True, separators=(',', ':')) if policy is not None else None)
+
+
+def test_kernel_invoke_refuses_a_per_call_lease_before_task_admission():
+    from astrid.sdk import invocation
+    from astrid.sdk.exceptions import CapabilityValidationError
+
+    capability = SimpleNamespace(id="vibecomfy.run", capability_type="executor", native_kind="built_in", inputs=())
+    create = Mock(side_effect=AssertionError("a refused lease reached task admission"))
+    client = SimpleNamespace(tasks=SimpleNamespace(create=create))
+    with pytest.raises(CapabilityValidationError, match="per-call machines refuse"):
+        invocation._kernel_invoke(
+            capability, kind="executor", project="project",
+            inputs={"placement_policy": json.dumps(PER_CALL)}, outputs={},
+            execution_request=KEEP_WARM, _client=client)
+    create.assert_not_called()

@@ -129,3 +129,18 @@ def test_gateway_auth_lifecycle_routes_do_not_provision_and_propagate_exit_code(
 
     assert resolution_requests == [False] * len(routes)
     assert subprocess_calls == [expected for _, expected in routes]
+
+
+def test_source_checkout_auth_guidance_never_names_a_missing_launcher(monkeypatch, tmp_path):
+    """F4: with no installed launcher, the guidance is the source form, not a phantom path."""
+    monkeypatch.delenv("ASTRID_INSTALL_PROGRAM_ROOT", raising=False)
+    monkeypatch.setattr(auth.sys, "platform", "linux")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "empty-home"))
+    monkeypatch.setattr(auth, "_auth_cli_candidates", lambda: [])
+
+    with pytest.raises(auth.AuthCommandError) as error:
+        auth._resolve_auth_cli(provision_if_missing=False)
+
+    message = str(error.value)
+    assert "run-astrid" not in message
+    assert "python -m astrid auth login" in message
