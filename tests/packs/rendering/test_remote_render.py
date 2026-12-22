@@ -290,3 +290,46 @@ def test_preview_remote_render_is_json_safe() -> None:
     preview = preview_remote_render(snapshot, destination="rented", selector="rendering.ffmpeg")
     assert json.loads(json.dumps(preview)) == preview
     assert preview["plan_digest"].startswith("sha256:")
+
+
+# --- the canonical task is unchanged by the destination ---------------------
+
+
+def test_destination_keeps_the_canonical_task_identical() -> None:
+    """Placement only: the admitted task is otherwise byte-identical."""
+    runtime = _media_runtime()
+    local, _ = _admit(runtime, {"selector": "rendering.ffmpeg", "destination": "local"})
+    rented, _ = _admit(runtime, {"selector": "rendering.ffmpeg", "destination": "rented"})
+
+    def task_only(values: dict) -> dict:
+        return {
+            key: value
+            for key, value in values.items()
+            if key not in ("destination", "render_destination")
+        }
+
+    assert task_only(local) == task_only(rented)
+    # Only the placement plan differs, and only in its destination and image.
+    assert local["render_destination"]["plan_digest"] != rented["render_destination"]["plan_digest"]
+    assert local["render_destination"]["assets"] == rented["render_destination"]["assets"]
+
+
+def test_admission_payload_carries_no_local_paths_or_project_database() -> None:
+    """The whole admitted payload stays free of device-local locators."""
+    runtime = _media_runtime()
+    values, _ = _admit(runtime, {"destination": "rented"})
+    serialized = json.dumps(values, default=str)
+    for forbidden in (".astrid", ".sqlite", "project.db", "project_root", "/home", "/tmp"):
+        assert forbidden not in serialized
+
+
+def test_file_mode_preview_keeps_the_local_destination_and_refuses_rented() -> None:
+    """The public preview mirrors file-mode admission: local only."""
+    runtime = _media_runtime()
+    file_inputs = {"timeline": {"digest": "sha256:" + "b" * 64, "object_id": "sha256:" + "b" * 64}}
+    preview = preview_managed_render(file_inputs, project="demo", client=runtime)
+    assert preview["destination"] == "local"
+    assert preview["image"] is None
+    assert preview["assets"] == []
+    with pytest.raises(CapabilityValidationError, match="requires a frozen canonical timeline snapshot"):
+        preview_managed_render({**file_inputs, "destination": "rented"}, project="demo", client=runtime)
