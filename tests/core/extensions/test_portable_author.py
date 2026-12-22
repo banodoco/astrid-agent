@@ -29,6 +29,7 @@ import pytest
 
 from astrid.core.execution.machine_run import MachineJob, MachineRunError, resolve_machine, run_on_machine
 from astrid.core.extensions.registry import ExtensionRegistry
+from astrid.core.extensions.scopes import Root
 from astrid.core.generation import engine_recipe as recipes
 from astrid.core.generation.engine_contracts import UnknownEngine, UnsupportedPlatform
 from astrid.core.generation.engine_runner_target import dispatch as engine_helper_dispatch
@@ -37,7 +38,7 @@ from astrid.core.pack.identity import pack_digest
 from astrid.core.pack.transaction import install_group, read_group
 from tests.core.pack.test_transaction import accepted_refresh
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 
 PLATFORM = "linux-x86_64-cu130"
 ENGINE_PACK = "portable_engine"
@@ -180,28 +181,28 @@ class _PerCallDriver:
             call_id = f"portable-call-{len(_CALLS) + 1}"
             _CALLS[key] = call_id
             _JOBS[call_id] = job
-        EVENTS.append(("submit", call_id))
+        EVENTS.append(("burst", "submit", call_id))
         try:
             envelope = job.worker_digest(job.worker_document())
         except Exception:
             envelope = None
-        EVENTS.append(("envelope_sha256", envelope))
+        EVENTS.append(("burst", "envelope_sha256", envelope))
         return call_id
 
     def recover(self, attempt):
-        EVENTS.append(("recover", attempt.key))
+        EVENTS.append(("burst", "recover", attempt.key))
         return _CALLS.get(attempt.key)
 
     def poll(self, call_id):
-        EVENTS.append(("poll", call_id))
+        EVENTS.append(("burst", "poll", call_id))
         return {"id": call_id, "state": "exited", "exit_code": 0}
 
     def cancel(self, call_id):
-        EVENTS.append(("cancel", call_id))
+        EVENTS.append(("burst", "cancel", call_id))
         return call_id in _JOBS
 
     def fetch(self, call_id, destination):
-        EVENTS.append(("fetch", call_id))
+        EVENTS.append(("burst", "fetch", call_id))
         return _result(destination, _JOBS[call_id])
 
 
@@ -209,7 +210,7 @@ class _PerCall:
     """The ``burst`` entry. The host binds it per admitted attempt; it has no lease."""
 
     def binding(self, *, pack_roots, holds, credentials, environ):
-        EVENTS.append(("binding", None))
+        EVENTS.append(("burst", "binding", None))
         return _Owner(credentials)
 
     def validate_policy(self, policy):
@@ -219,6 +220,27 @@ class _PerCall:
 
     def for_host(self, adapter):
         return _PerCallDriver(adapter)
+
+    def _driver(self):
+        return _PerCallDriver(self)
+
+    def describe(self, call_id):
+        return self._driver().describe(call_id)
+
+    def submit(self, job, *, cancelled, before_paid_call=None):
+        return self._driver().submit(job, cancelled=cancelled, before_paid_call=before_paid_call)
+
+    def recover(self, attempt):
+        return self._driver().recover(attempt)
+
+    def poll(self, call_id):
+        return self._driver().poll(call_id)
+
+    def cancel(self, call_id):
+        return self._driver().cancel(call_id)
+
+    def fetch(self, call_id, destination):
+        return self._driver().fetch(call_id, destination)
 
 
 MACHINE = _PerCall()
@@ -494,10 +516,14 @@ def test_installed_engine_resolves_by_qualified_identity_with_its_owned_recipe(i
     assert recipes.load_recipe(ENGINE_KEY, PLATFORM, registry=catalog).engine == ENGINE_KEY
     assert recipes.load_recipe(NEIGHBOUR_REF, PLATFORM, registry=catalog).engine == "wan2gp"
 
-    # A catalog that does not admit the fixture owner refuses its qualified name.
+    # A catalog that does not admit the fixture owner refuses its qualified name,
+    # and a catalog that drops a bundled owner refuses that engine's qualified name.
     only_neighbour = _catalog((NEIGHBOUR_PACK, neighbour))
-    with pytest.raises(UnknownEngine, match="not admitted"):
+    with pytest.raises(UnknownEngine, match="not registered in the selected catalog"):
         recipes.load_recipe(ENGINE_REF, PLATFORM, registry=only_neighbour)
+    only_fixture = _catalog((ENGINE_PACK, installed.engine_root))
+    with pytest.raises(UnknownEngine, match="does not admit"):
+        recipes.load_recipe(NEIGHBOUR_REF, PLATFORM, registry=only_fixture)
     with pytest.raises(UnsupportedPlatform):
         recipes.load_recipe(ENGINE_REF, "windows-x86_64-cu128", registry=catalog)
 
@@ -510,7 +536,7 @@ def test_engine_worker_reresolves_the_qualified_identity_from_the_admission_tran
     admission = recipes._selected_resources(catalog)
 
     def payload(**overrides):
-        base = {"schema": "astrid.engine-helper.v1", "engine": ENGINE_KEY, "platform": PLATFORM,
+        base = {"schema": "astrid.engine-runner-helper.v1", "engine": ENGINE_KEY, "platform": PLATFORM,
                 "root": str(installed.root), "recipe_sha256": recipes.recipe_digest(recipe),
                 "helper_sha256": _sha256_bytes(recipes.serialize_recipe(recipe).encode()),
                 "owner": ENGINE_PACK, "admission": admission.transport()}
@@ -568,11 +594,18 @@ def test_unsupported_combinations_refuse_before_any_provider_call(installed):
     driver = _installed_module(installed.provider_root / "extensions/generation.machine/driver.py")
     driver.EVENTS.clear()
 
-    # A policy for another kind, and a policy for an engine this provider refuses.
+    # A policy for another kind is refused by the machine adapter itself.
     with pytest.raises(MachineRunError, match="differs from the selected contribution"):
         provider.validate_policy({"kind": "rented"})
-    with pytest.raises(MachineRunError, match="differs from the selected contribution"):
-        provider.validate_policy({"kind": "burst", "engine": "comfyui"})
+
+    # An engine this provider does not implement is refused by its own owner,
+    # before any provider call.
+    owner = provider.binding(pack_roots=(), holds=None,
+                             credentials=lambda name: "fake" if name == "BURST_KEY" else None,
+                             environ={})
+    with pytest.raises(ValueError, match="does not support engine"):
+        owner.get(kind="burst", engine="comfyui", preferences=None, job=None)
+    driver.EVENTS.clear()
 
     # Lease, keep-warm and idle options are refused at every level of a per-call policy.
     for policy in ({"kind": "burst", "machine": "claimed"},
