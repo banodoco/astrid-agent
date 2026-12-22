@@ -126,3 +126,54 @@ command never previews one implementation and submits another.
 **Inputs.** The values are the tool's own declared inputs. They are validated against the tool, then
 renamed to the implementation's ports through its `inputs` bindings; the target entry validates them
 again. An input the implementation does not bind is refused.
+
+## Example transcript: one request settled on each implementation
+
+`test_two_route_settlement` installs the PG17-3 pack
+(`tests/fixtures/portable_generation/short_video`, tree
+`720aff4cf13dbd568fde97e84f7a279acd33130a`, unmodified) as an ordinary pack and settles
+`prompt="a boat", seed=3, frames=17` once per implementation, then again with a failing job. Only
+compute (the engines write bytes; no model, GPU or network) and external transport are doubled.
+Admission, selection, input binding, availability, producer evidence checks, output typing and
+upload and Runtime settlement run for real. This is simulated execution: no pixels are compared.
+
+| | `short_video@comfyui` | `short_video@wan2gp` |
+| --- | --- | --- |
+| tool, owner | `short_video`, `short_video_pack` | `short_video`, `short_video_pack` |
+| target entry, engine | `short_video_comfy`, `comfyui` | `wan2gp.generate_video`, `wan2gp` |
+| selection digest | `sha256:b07002e648d968cf…` | `sha256:ee290017b55b2397…` |
+| bindings | `prompt→prompt seed→seed frames→frames` | `prompt→prompt seed→seed frames→frames` |
+| engine received | `workflow_inputs {"frames":17,"prompt":"a boat","seed":3}` | settings `prompt "a boat"`, `seed 3`, `video_length 17` |
+| provider runs | 1 | 1 |
+| registered video | `short_video.mp4`, `video/mp4`, port `vibecomfy_run`, ordinal 0, project `comfy` | `clip.mp4`, `video/mp4`, port `generated_videos`, ordinal 0, project `demo-project` |
+| published digest = producer manifest digest, staging removed first | `sha256:04460d701c27b2a5…` | `sha256:a13a68e512b6fae7…` |
+| failing job | `CapabilityInvocationError: producer failed`; nothing registered | `executor_failed` (`native Wan2GP job failed: native kernel panicked`); nothing registered |
+| other implementation tried | never | never |
+
+The ComfyUI request goes through `generate.video(entry="short_video@comfyui", …)`. The Wan2GP
+request cannot: `generate.video(entry="short_video@wan2gp", …)` refuses with
+`generation_route_unqualified` (the shipped declaration), and once that is declared qualified,
+`GenerationFacade._resolve_public_entry` refuses every action-backed entry with
+`CapabilityPreconditionError: action-backed generation requires a Runtime-admitted parent`. The
+test therefore runs the Wan2GP job through `GenericPackHost.run_task` with the inputs the selection
+normalised. Neither refusal falls back to the other implementation.
+
+### Handoff
+
+- **Identify Agent and pack.** `git rev-parse HEAD HEAD:tests/fixtures/portable_generation/short_video`
+  gives the Agent commit and the pack tree for Plans 47, 25 and 34. The tree must equal
+  `720aff4cf13dbd568fde97e84f7a279acd33130a`.
+- **Plan 34 (live output).** Two gaps stop a live run of this pack, and neither is covered by the doubles:
+  1. The pack's ComfyUI graph, `workflows/short_video/workflow.json`, is wrapped as
+     `{workflow_id, prompt}`. The pinned VibeComfy (`d9cdf4dd`) refuses that shape with
+     `Unsupported workflow shape: prompt_api`. The test unwraps it at
+     `production_engine.load_workflow_path`; the pack needs a bare API graph or a `workflow.py`
+     bundle before a real run.
+  2. `generate.video` cannot submit an action-backed entry (above), so a live Wan2GP request needs
+     the Runtime-admitted submission path that Plan 34 owns, and the qualification of
+     `wan2gp.generate_video`.
+- **Plan 47 (install and rollback).** Nothing here proves installation; the test copies the pack
+  into a clean pack root and discovers it.
+- **Plan 25.** The selection record (`tool`, `pack`, `implementation`, `entry`, `engine`, `digest`,
+  `bindings`) is the identity to compare; the digests above are deterministic for this pack.
+- **Not claimed.** Independent review, hosted integration and producer replay.

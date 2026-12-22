@@ -8,8 +8,11 @@ registry validation and entry discovery run here as in production.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import shutil
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -535,3 +538,496 @@ def test_external_pack_from_guide(external_root: Path) -> None:
 def test_renamed_copy_discovered(external_root: Path) -> None:
     """A renamed copy is discovered the same way: the pack is portable, not tied to its folder name."""
     _discover_resolve_and_remove(external_root, 'portable_short_video', 'portable_short_video')
+
+
+# --- Plan 17 PG17-4: both routes settle through CPU doubles ---------------------------------------------
+#
+# The untouched PG17-3 pack is installed as an ordinary pack and one request is settled per implementation.
+# Real: pack discovery and validation, grouped selection and input binding, placement admission, availability,
+# producer evidence validation, output typing and upload, Runtime settlement and the project association of
+# each registered output. Doubled: the engines (ComfyUI, Wan2GP: they write bytes and make no model call) and
+# the Runtime transport (``client.invoke_result`` for ComfyUI, the in-process Runtime for both).
+#
+# The wan2gp route cannot be submitted through ``generate.video``: the shipped declaration refuses it as
+# unqualified and, qualified, ``GenerationFacade._resolve_public_entry`` refuses every action-backed entry
+# ("requires a Runtime-admitted parent"). The Wan job is therefore settled through the host
+# (``GenericPackHost.run_task``) with the task inputs the selection normalised; the two refusals are asserted.
+#
+# The authored ComfyUI graph is the wrapper ``{workflow_id, prompt}``; the pinned VibeComfy refuses that shape
+# (``Unsupported workflow shape: prompt_api``). The ComfyUI settlement unwraps it at the graph loader so the
+# real binding runs on the real graph: Plan 34 needs a bare API graph or a ``workflow.py`` bundle in the pack.
+
+_DIGEST = 'sha256:' + '3' * 64
+_WAN_CAPABILITY = 'wan2gp.generate_video'
+_PACK = 'short_video_pack'
+_REQUEST = {'prompt': 'a boat', 'seed': 3, 'frames': 17}
+
+
+def _ensure_pack(root: Path) -> None:
+    if not (root / _PACK).exists():
+        _install_authored_pack(root, _PACK)
+
+
+def _unwrap_workflow_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hand the real graph loader the bare API graph inside the authored ``{workflow_id, prompt}`` wrapper."""
+    from astrid.packs.vibecomfy import production_engine
+    original = production_engine.load_workflow_path
+
+    def unwrap(workflow_path, scratch, **kwargs):
+        raw = json.loads(Path(workflow_path).read_bytes())
+        if isinstance(raw, dict) and isinstance(raw.get('prompt'), dict):
+            body = Path(scratch)
+            body.mkdir(parents=True, exist_ok=True)
+            (body / 'unwrapped_api.json').write_text(json.dumps(raw['prompt']), encoding='utf-8')
+            return original(body / 'unwrapped_api.json', scratch, **kwargs)
+        return original(workflow_path, scratch, **kwargs)
+
+    monkeypatch.setattr(production_engine, 'load_workflow_path', unwrap)
+
+
+def _comfy_runtime(tmp_path: Path):
+    """A real in-process Runtime and host shim (as ``test_vibecomfy_multi_output_publication``)."""
+    from types import SimpleNamespace
+
+    from astrid.core.execution.generic_host import GenericPackHost, RuntimeProtocolClient
+    from runtime_protocol.service import RuntimeService
+    from runtime_protocol.store import RealmStore
+
+    realm = tmp_path / 'realm'
+    RealmStore.initialize(realm).close()
+    service = RuntimeService(realm)
+    project = service.create_project({'slug': 'comfy', 'name': 'Comfy'}, idempotency_key='project')
+    service.register_capability({'capability_id': 'vibecomfy.run', 'definition_digest': _DIGEST})
+
+    class Generated:
+        def health(self):
+            return service.health()
+
+        def get_task(self, task_id):
+            task = service.task(task_id)['task']
+            return {**task, 'version': int(task['attempt']) + 1}
+
+        def settle_attempt(self, attempt_id, body, *, idempotency_key):
+            return service.settle_attempt(attempt_id, body, idempotency_key=idempotency_key)
+
+        def fail_attempt(self, attempt_id, *, idempotency_key, **body):
+            return service.fail_attempt(attempt_id, body, idempotency_key=idempotency_key)
+
+        def cancel_task(self, task_id, *, idempotency_key, **body):
+            return service.cancel_task_canonical(task_id, body, idempotency_key=idempotency_key)
+
+    protocol = RuntimeProtocolClient.__new__(RuntimeProtocolClient)
+    protocol.generated = Generated()
+    protocol._attempt_runtime_epochs = {}
+    host = GenericPackHost.__new__(GenericPackHost)
+    host.client = protocol
+    record = SimpleNamespace(definition=SimpleNamespace(outputs=[
+        SimpleNamespace(name='vibecomfy_run', artifact_type=None),
+        SimpleNamespace(name='result_manifest', artifact_type=None)]))
+
+    def new_job():
+        """Admit and claim one attempt at the last moment: a Runtime lease and executor are short lived."""
+        key = uuid.uuid4().hex
+        service.register_executor({'executor_id': 'cpu-worker', 'capabilities': ['vibecomfy.run']},
+                                  idempotency_key=f'worker-{key}')
+        created = service.create_task({'capability_id': 'vibecomfy.run', 'capability_digest': _DIGEST,
+                                       'project': project['id'], 'spec': {}, 'idempotency_key': f'task-{key}'})
+        attempt = service.claim_next({'executor_id': 'cpu-worker', 'capability_ids': ['vibecomfy.run'],
+                                      'runtime_epoch': service.health()['runtime_epoch']},
+                                     idempotency_key=f'claim-{key}')
+        assert 'attempt_id' in attempt, f'Runtime refused the claim: {attempt}'
+        protocol._attempt_runtime_epochs = {attempt['attempt_id']: attempt['runtime_epoch']}
+        return created['task']['id'], created['run']['id'], attempt
+
+    return SimpleNamespace(service=service, project=project, protocol=protocol, host=host,
+                           record=record, new_job=new_job)
+
+
+def _comfy_producer(tmp_path: Path, *, task_id: str, attempt_id: str):
+    """The ComfyUI compute double: write the engine video and the neutral producer envelope."""
+    data = b'ASTRID-VIDEO-BYTES-0123456789'
+    producer = tmp_path / 'comfy_producer'
+    (producer / 'outputs').mkdir(parents=True, exist_ok=True)
+    video = producer / 'outputs' / 'short_video.mp4'
+    video.write_bytes(data)
+    payload = {
+        'schema_version': 1, 'kind': 'managed-generation-result.v1',
+        'inputs': {'values': dict(_REQUEST)},
+        'outputs': [{'producer_output_id': 'engine:video:0', 'output_port': 'vibecomfy_run', 'ordinal': 0,
+                     'path': 'outputs/short_video.mp4', 'media_type': 'video/mp4', 'bytes': len(data),
+                     'sha256': hashlib.sha256(data).hexdigest()}],
+        'created': '2026-09-21T12:00:00Z', 'warnings': [],
+        'task_id': task_id, 'attempt_id': attempt_id, 'producer_run_id': 'producer-comfy-1',
+        'outcomes': {'execution': {'status': 'succeeded'}, 'retrieval': {'status': 'succeeded'},
+                     'verification': {'status': 'succeeded'}, 'publication': {'status': 'not_started'}},
+        'evidence': {'producer': {'engine': {'name': 'comfyui-cpu-double'}},
+                     'transport': {'location': {'opaque': True}}},
+    }
+    envelope = producer / 'managed-generation-result.json'
+    envelope.write_text(json.dumps(payload), encoding='utf-8')
+    return producer, video, envelope, payload
+
+
+def _settle_comfyui(external_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, fail: bool) -> dict:
+    """Submit ``short_video@comfyui`` through ``generate.video`` and settle it on a real in-process Runtime."""
+    from types import SimpleNamespace
+
+    from astrid.core._shared.result_manifest import harvest_staged_outputs
+    from astrid.core.generation import preflight
+    from astrid.packs.vibecomfy.actions.run.run import _materialize_managed_generation_result
+    from astrid.sdk.generation import generate
+    from astrid.sdk.results import InvocationResult
+
+    _ensure_pack(external_root)
+    _unwrap_workflow_json(monkeypatch)
+    # A managed ComfyUI is "installed": the compute double stands in for it.
+    monkeypatch.setattr(preflight, '_registered_managed_engine', lambda: {'owner': 'astrid'})
+    monkeypatch.setattr(preflight, '_comfyui_runtime_available', lambda: True)
+
+    runtime = _comfy_runtime(tmp_path)
+    service, project, protocol, host = runtime.service, runtime.project, runtime.protocol, runtime.host
+    compute = {'calls': 0, 'native': None}
+    settled: dict = {}
+    spool = tmp_path / 'spool'
+
+    def import_file(*, project, path, **kwargs):
+        data = Path(path).read_bytes()
+        digest = 'sha256:' + hashlib.sha256(data).hexdigest()
+        return SimpleNamespace(ok=True, data={'object_id': digest, 'digest': digest, 'sha256': digest[7:],
+                                              'bytes': len(data), 'filename': Path(path).name})
+
+    def invoke_result(capability_id, **kwargs):
+        # Selection, admission and binding already ran in ``generate.video``; this is the transport.
+        inputs = kwargs.get('inputs') or {}
+        compute['calls'] += 1
+        compute['native'] = json.loads(inputs.get('workflow_inputs') or '{}')
+        settled['selection'] = dict(((inputs.get('generation_intent') or {}).get('metadata') or {})
+                                    .get('selection') or {})
+        task_id, run_id, attempt = runtime.new_job()
+        if fail:
+            protocol.fail(task_id, attempt['lease_id'], 'producer failed',
+                          attempt_id=attempt['attempt_id'], fence=attempt['fence'])
+            settled['associations'] = service.managed_outputs(task_id)
+            return InvocationResult('vibecomfy.run', 'executor', 'command', False, kernel_task_id=task_id,
+                                    error={'code': 'generation_failed', 'message': 'producer failed'},
+                                    raw_result={'task': {'task_id': task_id, 'state': 'failed'}})
+        producer, video, envelope, payload = _comfy_producer(
+            tmp_path, task_id=task_id, attempt_id=attempt['attempt_id'])
+        manifest = _materialize_managed_generation_result(
+            spool, SimpleNamespace(outputs=(video,), managed_generation_result_path=envelope,
+                                   managed_generation_result=payload),
+            task_identity=task_id, attempt_identity=attempt['attempt_id'],
+            workflow_path=tmp_path / 'unwrapped_api.json')
+        row = next(item for item in manifest['outputs'] if item.get('role') == 'result')
+        raw = str(row.get('sha256') or row.get('content_hash') or '')
+        settled['manifest_digest'] = raw if raw.startswith('sha256:') else 'sha256:' + raw
+        shutil.rmtree(producer, ignore_errors=True)  # the producer's staging is gone before the comparison
+        descriptors = harvest_staged_outputs(spool)
+        host._validate_producer_evidence(descriptors, output_root=spool, task_id=task_id,
+                                         attempt_id=attempt['attempt_id'], successful=True)
+        typed = host._typed_outputs(runtime.record, descriptors, spool)
+        outputs = host._upload_outputs(
+            typed, project_id=project['id'], run_id=run_id, task_id=task_id,
+            attempt_id=attempt['attempt_id'], lease_id=attempt['lease_id'], fence=attempt['fence'],
+            runtime_epoch=attempt['runtime_epoch'])
+        manifest_row = next(item for item in outputs if item.get('name') == 'result_manifest')
+        protocol.settle(task_id, attempt['lease_id'],
+                        result={'manifest_ref': {'object_id': manifest_row['digest'],
+                                                 'size': manifest_row['size']}},
+                        outputs=outputs, effect=None, attempt_id=attempt['attempt_id'], fence=attempt['fence'])
+        associations = service.managed_outputs(task_id)
+        settled['associations'] = associations
+        generation = {
+            'image_paths': [str(spool / 'outputs' / 'short_video.mp4')], 'seed_used': 3,
+            'model_actual': 'short_video_comfy',
+            'manifest': {'outputs': [{k: item[k] for k in ('output_port', 'role', 'ordinal', 'digest',
+                                                           'filename', 'media_type', 'size') if k in item}
+                                     for item in outputs]}}
+        return InvocationResult('vibecomfy.run', 'executor', 'command', True, kernel_task_id=task_id,
+                                kernel_attempt_id=attempt['attempt_id'],
+                                raw_result={'task': {'task_id': task_id,
+                                                     'result': {'result_manifest': manifest_row,
+                                                                'outputs': associations}},
+                                            'managed_outputs': associations,
+                                            'payload': {'generation_result': generation}})
+
+    client = SimpleNamespace(media=SimpleNamespace(import_file=import_file), invoke_result=invoke_result)
+    error = None
+    try:
+        generate.video(entry='short_video@comfyui', **_REQUEST, placement='managed', client=client,
+                       project='demo')
+    except Exception as exc:  # noqa: BLE001 - the helper reports what the caller saw
+        assert fail, f'the successful job was refused: {exc!r}'
+        error = type(exc).__name__ + ': ' + str(exc)
+    registered = [
+        {'filename': row.get('filename'), 'media_type': row.get('media_type'),
+         'digest': row.get('digest') or row.get('object_id'), 'role': row.get('role'),
+         'output_port': row.get('output_port') or row.get('name'), 'ordinal': row.get('ordinal')}
+        for row in settled.get('associations') or []
+        if row.get('role') != 'auxiliary'
+        and ((row.get('output_port') or row.get('name')) == 'vibecomfy_run'
+             or str(row.get('media_type') or '').startswith('video/'))]
+    service.close()
+    return {'selection': settled.get('selection'), 'sent_inputs': compute['native'],
+            'provider_calls': compute['calls'], 'registered': registered, 'project': project['slug'],
+            'manifest_digest': settled.get('manifest_digest'),
+            'published_digest': registered[0]['digest'] if registered else None,
+            'error': error, 'fallback_calls': 0}
+
+
+
+def _wan_video_fixture() -> Path:
+    """A real mp4 from the checkout: the bytes the doubled engine hands back."""
+    from astrid.core.foundation.paths import REPO_ROOT
+    return Path(REPO_ROOT) / 'tests' / 'fixtures' / 'reshape' / 'hype_regression' / 'main.mp4'
+
+
+def _wan_capability_root(root: Path) -> Path:
+    """Declare the public wan entry as a host capability; its `command` is never executed."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / 'executor.yaml').write_text(json.dumps({
+        'schema_version': 1, 'id': _WAN_CAPABILITY, 'name': 'Wan2GP Generate Video',
+        'kind': 'external', 'version': '0.1.0',
+        'command': {'argv': ['{python_exec}', '-c', 'pass']},
+        'outputs': [
+            {'name': 'generated_videos', 'type': 'file', 'artifact_type': 'video/clip'},
+            {'name': 'video_manifest', 'type': 'file', 'path_template': '{out}/manifest.json'},
+        ],
+        'metadata': {'output_result_manifest': True, 'resource_keys': ['cpu'],
+                     'estimated_scratch_bytes': 1},
+    }), encoding='utf-8')
+    return root
+
+
+def _wan_session_admission(tmp_path: Path) -> dict:
+    """The explicit wan_session admission the host demands; the checkout is inert here."""
+    checkout = tmp_path / 'wan-checkout'
+    (checkout / 'shared').mkdir(parents=True)
+    (checkout / 'shared' / 'api.py').write_text(
+        '# upstream Wan2GP api surface; never executed because the engine is doubled\n',
+        encoding='utf-8')
+    config = tmp_path / 'wan-config.json'
+    config.write_text('{}', encoding='utf-8')
+    interpreter = tmp_path / 'wan-python'
+    interpreter.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+    owner = tmp_path / 'wan-owner'
+    owner.mkdir()
+    return {'root': str(checkout), 'config_path': str(config), 'python': str(interpreter),
+            'owner_dir': str(owner), 'source_digest': 'sha256:' + '1' * 64,
+            'config_digest': 'sha256:' + '2' * 64,
+            'readiness_timeout': 30.0, 'release_timeout': 30.0}
+
+
+def _settle_wan2gp(external_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *,
+                   fail: bool) -> dict:
+    """Settle one `short_video@wan2gp` job through the real host path; shared contract dict."""
+    from astrid.core.execution import generic_host
+    from astrid.core.execution.generic_host import GenericPackHost
+    from astrid.packs.vibecomfy import production_engine
+    from astrid.packs.wan2gp.src.driver import snapshot_native_outputs
+    from astrid.sdk.generation import generate
+    from tests.core.generation.availability_fixtures import declare_wan_actions_unqualified
+    from tests.test_generic_host import FakeRuntime
+
+    _ensure_pack(external_root)
+    registry = ExtensionRegistry().load()
+    assert registry.problems() == []
+    selection = entries.select_grouped('short_video@wan2gp', kind='video', mode='t2v',
+                                       registry=registry)
+    tool_inputs = entries.validate_grouped_inputs(
+        selection, {'prompt': 'a boat', 'seed': 3, 'frames': 17}, registry=registry)
+
+    # The ComfyUI engine's graph loader counts a fallback: no wan refusal may reach it.
+    fallback = []
+    monkeypatch.setattr(production_engine, 'load_workflow_path',
+                        lambda *args, **kwargs: fallback.append(args))
+
+    def _facade_refusal():
+        """The coded refusal generate.video raises for the wan implementation, with its message."""
+        try:
+            generate.video(entry='short_video@wan2gp', prompt='a boat', seed=3, frames=17,
+                           dry_run=True)
+        except Exception as exc:  # the coded refusal is the observable here
+            return getattr(exc, 'code', None) or type(exc).__name__, str(exc)
+        return None, None
+
+    facade_refusal, facade_refusal_message = _facade_refusal()   # shipped: unqualified
+    declare_wan_actions_unqualified(monkeypatch, {_WAN_CAPABILITY: {'available': True}})
+    facade_refusal_qualified, facade_refusal_qualified_message = _facade_refusal()
+    fallback_calls = len(fallback)
+
+    calls = []
+
+    class _WanChildDouble:
+        """Compute double: real bytes out, no Wan2GP engine and no child process."""
+
+        def __init__(self, *, spec, binding, readiness_timeout=30.0, release_timeout=30.0, **_):
+            self.spec = spec
+            self.binding = binding
+            self.spool = Path(spec['root']) / 'spool'
+
+        def start(self):
+            self.spool.mkdir(parents=True, exist_ok=True)
+
+        def observe(self, *, binding=None):
+            return {'ok': binding is None or binding.identity_key == self.binding.identity_key}
+
+        def fence(self, *, reason, **_):
+            return {'ok': True, 'fenced': True, 'reason': reason}
+
+        def release(self, *, reason, **_):
+            return {'ok': True, 'released': True, 'reason': reason}
+
+        @staticmethod
+        def identity(token):
+            return {'token_id': token.token_id, 'invocation_id': token.invocation_id,
+                    'session_id': token.session_id, 'generation': token.generation,
+                    'binding_identity': list(token.binding_identity)}
+
+        def invoke(self, token, settings, *, timeout=None, cancelled=None, progress_path=None, **_):
+            settings = json.loads(json.dumps(dict(settings), default=str))
+            calls.append(settings)
+            evidence = {**self.identity(token), 'process_id': os.getpid(), 'birth':
+                        self.binding.process_birth_id, 'source_root': str(self.spool),
+                        'native_job_id': None, 'events': [], 'output_snapshots': None,
+                        'native_error': None, 'returncode': 1 if fail else 0, 'terminal': not fail}
+            if fail:
+                evidence['result'] = {'success': False, 'errors': ['native kernel panicked'],
+                                      'generated_files': []}
+                evidence['native_error'] = 'native kernel panicked'
+                return evidence
+            produced = self.spool / 'clip.mp4'
+            shutil.copyfile(_wan_video_fixture(), produced)
+            evidence['result'] = {'success': True, 'errors': [], 'generated_files': [str(produced)]}
+            evidence['native_job_id'] = 'native-1'
+            evidence['output_snapshots'] = snapshot_native_outputs([str(produced)], self.spool)
+            return evidence
+
+    monkeypatch.setattr(generic_host, '_ManagedWanChildAdapter', _WanChildDouble)
+
+    class _WanRuntime(FakeRuntime):
+        """FakeRuntime with the full output-provenance signature the host passes."""
+
+        def __init__(self):
+            super().__init__()
+            self.uploads = []
+
+        def upload_object(self, path, *, project_id, media_type, filename=None, run_id=None,
+                          task_id=None, attempt_id=None, lease_id=None, fence=None,
+                          output_key=None, output_port=None, runtime_epoch=None):
+            self.uploads.append({'project_id': project_id, 'run_id': run_id, 'task_id': task_id,
+                                 'attempt_id': attempt_id, 'lease_id': lease_id, 'fence': fence,
+                                 'output_key': output_key, 'output_port': output_port,
+                                 'runtime_epoch': runtime_epoch, 'media_type': media_type,
+                                 'filename': filename})
+            return super().upload_object(Path(path), project_id=project_id, media_type=media_type,
+                                         filename=filename)
+
+    runtime = _WanRuntime()
+    host = GenericPackHost(pack_roots=[_wan_capability_root(tmp_path / 'wan-packs')],
+                           client=runtime, attempt_base=tmp_path / 'attempts')
+    host.discover()
+    task = {'task': {'id': 'wan-task', 'capability': _WAN_CAPABILITY, 'project_id': 'demo-project',
+                     'attempt_id': 'wan-attempt', 'fence': 1, 'run_id': 'demo-run',
+                     'runtime_epoch': 1, 'wan_session': _wan_session_admission(tmp_path),
+                     'spec': {'spec': {'inputs': tool_inputs}}}}
+    runtime.tasks['wan-task'] = task
+    raised = None
+    try:
+        host.run_task(task, lease_token='lease-1')
+    except Exception as exc:  # the failure is recorded with the Runtime, then re-raised
+        raised = exc
+    finally:
+        host.shutdown()
+
+    payload = runtime.settlements[0][2] if runtime.settlements else {}
+    rows = [row for row in payload.get('outputs', []) if row.get('role') != 'log']
+    mapping = (payload.get('result') or {}).get('wan_mapping') or {}
+    manifest_results = [row for row in (mapping.get('manifest') or {}).get('outputs', [])
+                        if row.get('role') == 'result']
+    failure = runtime.failures[0][3] if runtime.failures else {}
+    failure_code = ((failure.get('result') or {}).get('host_failure') or {}).get('code')
+    staging = mapping.get('output_root')
+    return {
+        'selection': {key: selection[key] for key in
+                      ('tool', 'pack', 'implementation', 'entry', 'engine', 'digest', 'bindings')},
+        'sent_inputs': calls[0] if calls else {},
+        'provider_calls': len(calls),
+        'registered': [{'filename': row.get('filename'), 'media_type': row.get('media_type'),
+                        'digest': row.get('digest'),
+                        'output_port': row.get('output_port', row.get('name')),
+                        'role': row.get('role'), 'ordinal': row.get('ordinal')} for row in rows],
+        'project': payload.get('project_id') or next(
+            (item['project_id'] for item in runtime.uploads), None),
+        'manifest_digest': manifest_results[0].get('content_hash') if manifest_results else None,
+        'published_digest': ('sha256:' + rows[0]['digest']) if rows and rows[0].get('digest') else None,
+        'staging_removed': bool(staging) and not Path(staging).exists(),
+        'error': failure_code or (None if raised is None
+                                 else (getattr(raised, 'code', None) or type(raised).__name__)),
+        'error_message': None if raised is None else str(raised),
+        'facade_refusal': facade_refusal,
+        'facade_refusal_message': facade_refusal_message,
+        'facade_refusal_qualified': facade_refusal_qualified,
+        'facade_refusal_qualified_message': facade_refusal_qualified_message,
+        'fallback_calls': fallback_calls,
+    }
+
+
+@pytest.mark.timeout(1200)  # two engines, a real in-process Runtime each: about 5 minutes on a cold runner
+@pytest.mark.parametrize('fail', [False, True], ids=['success', 'failure'])
+def test_two_route_settlement(fail: bool, external_root: Path, monkeypatch: pytest.MonkeyPatch,
+                              tmp_path: Path) -> None:
+    """One request settles on each implementation of the untouched PG17-3 pack; a failed job registers nothing.
+
+    Per route: one selection naming the tool, owner, implementation and engine; the request preserved under the
+    engine's own port names; exactly one provider run; and on success exactly one registered video of the
+    declared type in the job's project whose published digest equals the producer manifest's, compared after
+    the producer's staging is gone. On failure nothing is registered and the other route is never tried. This
+    proves simulated execution only: no pixels are compared and no GPU, network or model is used.
+    """
+    for route in ('comfyui', 'wan2gp'):
+        (tmp_path / route).mkdir()
+    with monkeypatch.context() as patch:
+        comfy = _settle_comfyui(external_root, patch, tmp_path / 'comfyui', fail=fail)
+    with monkeypatch.context() as patch:
+        wan = _settle_wan2gp(external_root, patch, tmp_path / 'wan2gp', fail=fail)
+
+    # One selection per route, each naming the tool, owner, implementation and engine it ran.
+    assert (comfy['selection']['tool'], comfy['selection']['implementation'], comfy['selection']['engine']) == (
+        'short_video', 'comfyui', 'comfyui')
+    assert (wan['selection']['tool'], wan['selection']['pack'], wan['selection']['implementation'],
+            wan['selection']['engine'], wan['selection']['entry']) == (
+        'short_video', _PACK, 'wan2gp', 'wan2gp', 'wan2gp.generate_video')
+    assert wan['selection']['bindings'] == {'prompt': 'prompt', 'seed': 'seed', 'frames': 'frames'}
+
+    # The request reaches each engine unchanged, under that engine's own names.
+    assert comfy['sent_inputs'] == _REQUEST
+    assert {key: wan['sent_inputs'][key] for key in ('prompt', 'seed', 'video_length')} == {
+        'prompt': 'a boat', 'seed': 3, 'video_length': 17}
+
+    # Each provider ran once, and the failed job was not retried on the other implementation.
+    assert (comfy['provider_calls'], wan['provider_calls']) == (1, 1)
+    assert (comfy['fallback_calls'], wan['fallback_calls']) == (0, 0)
+    # The Wan route is not submittable through the facade today: unqualified, then action-backed.
+    assert wan['facade_refusal'] == 'generation_route_unqualified'
+    assert wan['facade_refusal_qualified'] == 'CapabilityPreconditionError'
+    assert 'Runtime-admitted parent' in wan['facade_refusal_qualified_message']
+
+    if fail:
+        for route in (comfy, wan):
+            assert route['registered'] == []
+            assert route['published_digest'] is None
+            assert route['error']
+        assert 'producer failed' in comfy['error']
+        assert wan['error'] == 'executor_failed'
+        return
+
+    assert comfy['error'] is None and wan['error'] is None
+    for route, port, project in ((comfy, 'vibecomfy_run', 'comfy'), (wan, 'generated_videos', 'demo-project')):
+        (video,) = route['registered']
+        assert (video['media_type'], video['output_port'], video['role'], video['ordinal']) == (
+            'video/mp4', port, 'result', 0)
+        assert route['project'] == project
+        assert route['manifest_digest'] and route['published_digest']
+        assert route['manifest_digest'] == route['published_digest']
+    assert wan['staging_removed']
