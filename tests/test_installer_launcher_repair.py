@@ -405,7 +405,9 @@ class ProcessBackend:
     def __init__(self, root, data, *, failed_service):
         self.root, self.data, self.failed_service = root, data, failed_service
         self.runtime = self._child()
-        self.service = self._child()
+        # ``service_process`` is the supervised child; ``backend.service`` is the
+        # installer's service manager, which this double does not model.
+        self.service_process = self._child()
         self.old_processes = ()
         self.verify_count = 0
 
@@ -425,14 +427,14 @@ class ProcessBackend:
         return False
 
     def stop(self, *_):
-        self.old_processes = (self.runtime, self.service)
+        self.old_processes = (self.runtime, self.service_process)
         for child in self.old_processes:
             child.terminate()
             child.wait(timeout=5)
 
     def register(self, *_):
         self.runtime = self._child()
-        self.service = self._child()
+        self.service_process = self._child()
 
     def start(self, *_):
         pass
@@ -441,7 +443,7 @@ class ProcessBackend:
         pass
 
     def close(self):
-        for child in (self.runtime, self.service):
+        for child in (self.runtime, self.service_process):
             if child.poll() is None:
                 child.terminate()
                 child.wait(timeout=5)
@@ -452,22 +454,22 @@ def test_repair_restart_decision_preserves_or_replaces_real_processes(tmp_path, 
     root, data = tmp_path / "program", tmp_path / "workspace"
     version_root = root / "versions" / "v1"
     version_root.mkdir(parents=True)
-    version = Version(version_root, Path(sys.executable), version_root / "profile.json", {})
+    version = Version(version_root, Path(sys.executable), version_root / "profile.json", {}, release=1)
     write_json(version_root / "version.json", version.document())
     (root / "current").write_text("v1\n", encoding="utf-8")
     backend = ProcessBackend(root, data, failed_service=failed_service)
-    old_pids = (backend.runtime.pid, backend.service.pid)
+    old_pids = (backend.runtime.pid, backend.service_process.pid)
     try:
-        Installer(root, data, backend).run("install", {})
+        Installer(root, data, backend).run("install", {"release": 1})
         if failed_service:
             assert backend.verify_count == 2
             assert backend.runtime.pid != old_pids[0]
-            assert backend.service.pid != old_pids[1]
+            assert backend.service_process.pid != old_pids[1]
             assert all(child.poll() is not None for child in backend.old_processes)
         else:
             assert backend.verify_count == 1
-            assert (backend.runtime.pid, backend.service.pid) == old_pids
+            assert (backend.runtime.pid, backend.service_process.pid) == old_pids
             assert backend.runtime.poll() is None
-            assert backend.service.poll() is None
+            assert backend.service_process.poll() is None
     finally:
         backend.close()

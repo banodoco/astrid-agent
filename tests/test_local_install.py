@@ -109,6 +109,12 @@ class FakeBackend:
     def unregister(self):
         self.step('unregister')
 
+    def remove_skills(self, version):
+        # The uninstall path cleans up owned skill targets before unregistering.
+        # The double answers the current interface; the asserted call order above
+        # is the disable/unregister-before-removal boundary, which this does not touch.
+        return {'ok': True, 'removed': [], 'conflicts': []}
+
     def preflight_remove(self, root, data, *, delete_data):
         self.step('preflight')
 
