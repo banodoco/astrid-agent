@@ -122,11 +122,12 @@ def test_host_records_successful_job_logs_unavailable(tmp_path, monkeypatch):
 
     unavailable = {"logs/engine.log": "TimeoutError"}
     machine = SimpleNamespace()
-    monkeypatch.setattr(machine_run, "resolve_machine", lambda _: SimpleNamespace(for_host=lambda *a, **k: machine))
     monkeypatch.setattr(machine_run, "run_on_machine", lambda *a, **k: {
         "files": {"artifacts/cpu.png": "verified.png"}, "returncode": 0,
         "logs_unavailable": unavailable})
-    context = SimpleNamespace(get=lambda **k: None, begin=lambda *a: None, done=lambda *a: None)
+    owner = SimpleNamespace(get=lambda **k: None, begin=lambda *a: None, done=lambda *a: None)
+    selected = SimpleNamespace(lifecycle=None, paid=False, for_host=lambda *a, **k: machine)
+    context = (owner, selected)
     terminal = {}
     result = generic_host.GenericPackHost._run_machine_job_in_scope(
         object(), SimpleNamespace(id="vibecomfy.run"), {}, {"kind": "runpod"}, context, {},

@@ -29,7 +29,7 @@ def _configure_command(monkeypatch, registry=None, *, patch_preferences=True, pa
     monkeypatch.setattr(availability, "require_entry_available", lambda *args, **kwargs: None)
     monkeypatch.setattr(preflight, "select_generation_target", lambda *args, **kwargs: None)
     monkeypatch.setattr(preflight, "require_generation_target_readiness", lambda *args, **kwargs: None)
-    local = SimpleNamespace(kind="local", machine=None, device="cpu",
+    local = SimpleNamespace(kind="local", machine=None, endpoint=None, device="cpu",
                             policy=SimpleNamespace(requested_idle_timeout_s=None, gpu_types=()))
     monkeypatch.setattr(placement, "request_from_selector", lambda value: value)
     monkeypatch.setattr(placement, "resolve_placement", lambda *args, **kwargs: local)
