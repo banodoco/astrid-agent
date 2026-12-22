@@ -92,6 +92,7 @@ from astrid.core.execution.platform_helpers import (
     owned_by_current_user,
     process_control_support,
 )
+from astrid.core.execution import attempt_reclaim, retained_scratch
 from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
 from astrid.core.execution.worker_admission import (
     _capability_digest,
@@ -6403,7 +6404,7 @@ def _align_admission(task: Mapping[str, Any]) -> dict[str, str]:
     return admitted
 
 
-class GenericPackHost(MachineReapMixin):
+class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
     """Discover, register, preflight, and execute pack capabilities."""
 
     def __init__(
@@ -11312,6 +11313,7 @@ class GenericPackHost(MachineReapMixin):
         terminal: dict[str, Any] = {
             "task": dict(data), "attempt_id": exact_attempt, "lifetime": lifetime,
             "pump_stop": stop, "cancel_signal": abort, "stage": "admission",
+            "keep_attempt": keep_attempt,
             "completion_lock": completion_lock,
             "lease_diagnostic": {
                 "schema_version": 1,
@@ -11918,6 +11920,9 @@ class GenericPackHost(MachineReapMixin):
             """Retain exact publication replay until a Runtime verdict or explicit cancellation."""
             delay = _TERMINAL_RECONCILE_POLL_SECONDS
             announced_rejection = False
+            # True once Runtime itself records this attempt's terminal verdict:
+            # only then is the host-owned spool no longer needed for recovery.
+            runtime_verdict = False
             while not terminal.get("recorded"):
                 try:
                     snapshot = task_snapshot()
@@ -11934,6 +11939,12 @@ class GenericPackHost(MachineReapMixin):
                                         settled=succeeded, settlement={"task": current}, retain_spool=not succeeded)
                         if owner_changed:
                             terminal["error"] = HostLeaseLost("Runtime publication attempt, fence or epoch changed")
+                        else:
+                            # Runtime -- not this host's own terminal mutation -- holds
+                            # the verdict, so its scratch is reclaimable once recorded.
+                            # A stopping host keeps the spool instead: it is the next
+                            # owner's recovery evidence (R11/H12/H15).
+                            runtime_verdict = not self._shutdown.is_set()
                         break
                     if state == "cancel_requested":
                         terminal["reconcile_cancel"] = True
@@ -12008,24 +12019,9 @@ class GenericPackHost(MachineReapMixin):
                 if not terminal.get("recorded"):
                     time.sleep(delay)
                     delay = min(delay * 2, 5.0)
-            print(f"generic host: terminal publication recorded for {data['id']}", file=sys.stderr, flush=True)
-            terminal.pop("evidence_pending", None)
-            terminal.pop("publication_pending", None)
-            if terminal.get("status") == "succeeded":
-                for key in ("error", "forced", "minimal", "receipt_final"):
-                    terminal.pop(key, None)
-            terminal["write_attempted"] = False
-            self._write_task_result(terminal)
-            if terminal.get("reconciliation_warning") and terminal.get("receipt_final"):
-                # The forced receipt is final; add only the reconciliation outcome,
-                # atomically, without reopening artifact harvesting or other writers.
-                with completion_lock:
-                    receipt_path = terminal["root"] / "result.json"
-                    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-                    warnings = receipt.setdefault("warnings", [])
-                    if terminal["reconciliation_warning"] not in warnings:
-                        warnings.append(terminal["reconciliation_warning"])
-                    write_json_atomic(receipt_path, receipt)
+            self._finish_reconciled_publication(
+                terminal, task_id=data["id"], completion_lock=completion_lock,
+                runtime_verdict=runtime_verdict)
 
         def reject_publication(error):
             record_lease_diagnostic("publication_rejected", error=error, verdict="publication_rejected")
@@ -13532,7 +13528,8 @@ class GenericPackHost(MachineReapMixin):
                 "scratch_disposition": scratch_disposition,
                 "cleanup_path": str(root),
                 "retained_owner": retained_owner,
-                "retained_bytes": 0,
+                "retained_bytes": retained_scratch.published_retained_bytes(
+                    self, root, immutable_input_baseline, scratch_disposition),
                 "storage_envelope": storage_receipt,
             }
             payload["process_evidence"] = _completed_process_evidence(
@@ -13649,6 +13646,8 @@ class GenericPackHost(MachineReapMixin):
                     recovery=getattr(original_error or exc, "recovery_command", ""),
                 )
             evidence_outputs, evidence_result = collect_terminal_evidence("failed", original_error)
+            evidence_result = retained_scratch.report_failed_retention(
+                self, evidence_result, root, immutable_input_baseline, keep_attempt, command_cleanup_error, _terminal)
             completion_call(self.client.fail,
                 task_id,
                 lease_token,
@@ -13829,15 +13828,11 @@ class GenericPackHost(MachineReapMixin):
                     cleanup_errors.append(f"retained attempt disappeared: {root}")
                 else:
                     try:
-                        retained_bytes = self.execution_policy.evidence_bytes(
-                            root,
-                            immutable_inputs=immutable_input_baseline,
-                        )
                         cleanup_receipt.update(
                             {
                                 "status": "retained",
                                 "observed_exists": True,
-                                "bytes": retained_bytes,
+                                "bytes": retained_scratch.retained_bytes(self, root, immutable_input_baseline),
                             }
                         )
                     except Exception as exc:
