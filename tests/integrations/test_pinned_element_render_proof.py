@@ -26,7 +26,7 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image, ImageChops, ImageStat
 
-pytest_plugins = ("tests.core.test_project_packs",)
+from tests.core.test_project_packs import configured  # noqa: F401
 pytestmark = pytest.mark.integration
 
 from astrid.core.element import project_packs  # noqa: E402

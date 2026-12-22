@@ -72,7 +72,9 @@ def test_h3_digest_handle_is_admitted_with_prepared_source_receipt(
     request_path.write_text(json.dumps(request))
     classes = set(json.loads((Path(__file__).resolve().parents[1]
                               / "fixtures/h3_cpu/object_info_h3_runpod_graph_closure.json").read_text()))
-    classes |= _h3_built_classes(request_path, {source_digest: str(source)}, tmp_path)
+    registry_cache = tmp_path / "vibecomfy-registry-cache"
+    monkeypatch.setenv("VIBECOMFY_REGISTRY_CACHE", str(registry_cache))
+    classes |= _h3_built_classes(request_path, {source_digest: str(source)}, tmp_path, registry_cache)
 
     # The simulated provider removes the run directory during reset. Preserve
     # that run's uploaded file bytes immediately before the existing cleanup.

@@ -44,10 +44,10 @@ def _write_pack(root: Path) -> Path:
     (root / "pack.yaml").write_text(
         "\n".join(
             (
-                "schema_version: 1",
+                "schema_version: 2",
                 "id: publication_contract_pack",
                 "name: Publication Contract Pack",
-                "version: 1.0",
+                "version: 1.0.0",
                 "capabilities:",
                 "  - render",
                 "content:",
