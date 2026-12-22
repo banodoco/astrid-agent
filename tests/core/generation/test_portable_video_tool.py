@@ -8,6 +8,8 @@ registry validation and entry discovery run here as in production.
 """
 from __future__ import annotations
 
+import json
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -103,10 +105,13 @@ def _write_pack(root: Path, *, grouped: str) -> Path:
 
 
 @pytest.fixture
-def pack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def pack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     monkeypatch.setattr(registry_module, 'disabled_ids', lambda: frozenset())
     monkeypatch.setenv('ASTRID_PACKS_PATH', str(tmp_path / 'packs'))
-    return tmp_path / 'packs'
+    # One discovery scope per test: the pack projections are read once, and again only when a pack changes.
+    from astrid.core.pack.discovery import pack_discovery_scope
+    with pack_discovery_scope():
+        yield tmp_path / 'packs'
 
 
 def test_two_explicit_bindings(pack: Path) -> None:
@@ -151,3 +156,283 @@ def test_invalid_binding_refused(pack: Path, grouped: str, match: str) -> None:
     registry = ExtensionRegistry().load()
     with pytest.raises(ValueError, match=match):
         entries.resolve_grouped_entry('short_video', registry=registry)
+
+
+# --- Plan 17 PG17-2: one selection in list, describe, dry run and submission -------------------------
+
+PORTS = """    inputs:
+      - {name: prompt, type: string, required: true}
+      - {name: seed, type: integer, required: false}
+      - {name: frames, type: integer, required: false}
+"""
+
+
+def _pack_manifest(pack_id: str) -> str:
+    return PACK_MANIFEST.replace('id: short_video_pack', f'id: {pack_id}').replace(
+        'name: Short Video Pack', f'name: {pack_id}')
+
+
+def _workflows(*ids: str) -> str:
+    head = WORKFLOW_CONTRIBUTION.split('entries:')[0]
+    rows = ''.join(f"  - id: {name}\n    kind: video\n    modes: [t2v]\n    bundle: {name}\n    needs: []\n{PORTS}"
+                   "    binds: {}\n    defaults: {}\n" for name in ids)
+    return head + 'entries:\n' + rows
+
+
+def _tool(tool: str, *implementations: tuple[str, str]) -> str:
+    rows = ''.join(f"      - id: {name}\n        entry: {target}\n"
+                   "        inputs: {prompt: prompt, seed: seed, frames: frames}\n"
+                   for name, target in implementations)
+    return ("api: 1\nsummary: A portable tool.\nexample: astrid generate describe --entry " + tool + "\n"
+            f"effects: none\nentries:\n  - id: {tool}\n    kind: video\n    modes: [t2v]\n{PORTS}"
+            "    implementations:\n" + rows)
+
+
+def _defaults(tool: str, priority: int) -> str:
+    return ("api: 1\nsummary: Offers a default.\nexample: astrid generate defaults\neffects: none\n"
+            f"defaults:\n  - {{kind: video, mode: t2v, entry: {tool}, priority: {priority}}}\n")
+
+
+def _write_extension(pack: Path, point: str, name: str, text: str) -> Path:
+    folder = pack / 'extensions' / point
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f'{name}.yaml').write_text(text, encoding='utf-8')
+    return folder / f'{name}.yaml'
+
+
+def _write_owner(root: Path, pack_id: str, *, workflow: str, tool: str = 'portable_video',
+                 second: tuple[str, str] | None = None, default: int | None = None) -> Path:
+    """One enabled pack: a ComfyUI workflow, a tool that binds it beside Wan2GP, and maybe a default."""
+    pack = root / pack_id
+    (pack / 'docs').mkdir(parents=True, exist_ok=True)
+    (pack / 'docs' / 'SKILL.md').write_text(f'# {pack_id}\n', encoding='utf-8')
+    (pack / 'pack.yaml').write_text(_pack_manifest(pack_id), encoding='utf-8')
+    workflows = [workflow] + ([second[1]] if second else [])
+    _write_extension(pack, 'vibecomfy.workflows', 'workflows', _workflows(*workflows))
+    implementations = [('comfyui', workflow), second or ('wan2gp', 'wan2gp.generate_video')]
+    _write_extension(pack, 'generation.grouped_entries', 'tools', _tool(tool, *implementations))
+    if default is not None:
+        _write_extension(pack, 'generation.defaults', 'defaults', _defaults(tool, default))
+    return pack
+
+
+class Provider:
+    """Counts every way a request could reach a provider; a dry run and a refusal must leave it at zero."""
+
+    def __init__(self) -> None:
+        self.targets: list[dict] = []
+        self.invocations = 0
+
+    @property
+    def live(self) -> int:
+        return sum(1 for call in self.targets if not call['dry_run']) + self.invocations
+
+
+@pytest.fixture
+def provider(monkeypatch: pytest.MonkeyPatch) -> Provider:
+    from astrid.sdk.generation import GenerationFacade
+    spy = Provider()
+
+    def target(self, **kwargs):
+        spy.targets.append(kwargs)
+        selection = kwargs.get('_selection')
+        return {'dry_run': kwargs['dry_run'], 'entry': {'model': kwargs['model'], 'mode': kwargs['mode'],
+                                                       **({'selection': dict(selection)} if selection else {})},
+                'inputs': dict(kwargs['inputs'])}
+
+    def invoked(*args, **kwargs):
+        spy.invocations += 1
+        raise AssertionError('a provider was invoked')
+
+    monkeypatch.setattr(GenerationFacade, '_generate_on_target', target)
+    monkeypatch.setattr(GenerationFacade, 'workflow', invoked)
+    monkeypatch.setattr(GenerationFacade, '_invoke', invoked)
+    return spy
+
+
+def _sdk_dry_run(**options):
+    from astrid.sdk.generation import generate
+    return generate.video(prompt='a boat', seed=3, frames=17, dry_run=True, **options)
+
+
+def _cli_dry_run(capsys, *argv: str):
+    from astrid.core.generation import cli
+    capsys.readouterr()
+    assert cli.main(['video', *argv, '--prompt', 'a boat', '--seed', '3', '--input', 'frames=17',
+                     '--dry-run', '--json']) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def _code(exc: pytest.ExceptionInfo) -> str:
+    return exc.value.to_envelope()['issues'][0]['code']
+
+
+def _list_row(monkeypatch: pytest.MonkeyPatch, pack_id: str, tool: str = 'portable_video') -> dict:
+    from astrid.core.generation import listing
+    monkeypatch.setattr(listing, '_targets', lambda: [])
+    return next(row for row in listing.generation_rows('video')
+                if row['source'] == 'grouped-entry' and row['id'] == tool and row['pack'] == pack_id)
+
+
+def _describe_cli(capsys, *argv: str) -> dict:
+    from astrid.core.generation import cli
+    capsys.readouterr()
+    assert cli.main(['describe', *argv, '--json']) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def _submit(**options):
+    from astrid.sdk.generation import generate
+    return generate.video(prompt='a boat', seed=3, frames=17, placement='auto', **options)
+
+
+@pytest.mark.parametrize('case', ['explicit', 'named', 'pin', 'default'])
+def test_public_selection_agrees(case: str, pack: Path, provider: Provider, monkeypatch, capsys) -> None:
+    """List, describe, the dry run and the submission name one tool, owner and implementation.
+
+    The CLI and the SDK are compared for an explicit choice, a user pin and a pack default. The owner
+    a pin names survives the submission when a second enabled pack offers the same short id.
+    """
+    from astrid.core.generation import defaults
+    _write_owner(pack, 'pack_a', workflow='comfy_a', default=99 if case == 'default' else None)
+    owner, request = 'pack_a', {'entry': 'portable_video'}
+    if case == 'named':
+        request = {'entry': 'portable_video@comfyui'}
+    elif case == 'pin':
+        _write_owner(pack, 'pack_b', workflow='comfy_b')
+        defaults.set_default('video', 't2v', 'portable_video', pack='pack_b')
+        owner, request = 'pack_b', {}
+    elif case == 'default':
+        request = {}
+    argv = ['--entry', request['entry']] if request else []
+    entry_target = {'pack_a': 'comfy_a', 'pack_b': 'comfy_b'}[owner]
+
+    row = _list_row(monkeypatch, owner)
+    described = _describe_cli(capsys, '--entry', 'portable_video')
+    assert described == generate_describe('portable_video')
+    sdk = _sdk_dry_run(**request)
+    cli_result = _cli_dry_run(capsys, *argv)
+    expected = row['selection']
+    for seen in (described['selection'], sdk['entry']['selection'], cli_result['entry']['selection']):
+        assert seen['digest'] == expected['digest']
+        assert (seen['pack'], seen['implementation'], seen['entry'], seen['engine']) == (
+            owner, 'comfyui', entry_target, 'comfyui')
+    assert sdk['entry']['selection'] == cli_result['entry']['selection']
+    assert sdk['entry']['selection']['source'] == {
+        'explicit': 'explicit', 'named': 'explicit', 'pin': 'user pin', 'default': 'pack default'}[case]
+    assert [item['id'] for item in described['implementations'] if item['selected']] == ['comfyui']
+    # The dry run bound the request to the implementation's own entry and ports, and spent nothing.
+    assert sdk['entry']['model'] == entry_target
+    assert sdk['inputs'] == {'prompt': 'a boat', 'seed': 3, 'frames': 17}
+    assert provider.live == 0
+
+    # Submission lands on the same implementation, and refuses once what it previewed has changed.
+    submitted = _submit(expect_selection=expected['digest'], **request)
+    assert submitted['entry']['selection'] == sdk['entry']['selection']
+    assert provider.live == 1 and provider.targets[-1]['model'] == entry_target
+
+
+def generate_describe(entry: str) -> dict:
+    from astrid.sdk.generation import generate
+    return generate.describe(entry)
+
+
+def test_refusal_before_spend(pack: Path, provider: Provider, capsys) -> None:
+    """Every invalid or stale request refuses before a provider is contacted; a dry run never contacts one."""
+    from astrid.core.contracts.errors import AstridError
+    from astrid.core.generation import cli, defaults
+    _write_owner(pack, 'pack_a', workflow='comfy_a')
+    second = _write_owner(pack, 'pack_b', workflow='comfy_b')
+
+    # Two enabled owners offer one short id and nothing pins either: ambiguous, never the first.
+    with pytest.raises(Exception) as ambiguous:
+        _sdk_dry_run(entry='portable_video')
+    assert _code(ambiguous) == 'generation_selection_ambiguous'
+    assert 'pack_a' in str(ambiguous.value) and 'pack_b' in str(ambiguous.value)
+    capsys.readouterr()
+    assert cli.main(['video', '--entry', 'portable_video', '--prompt', 'p', '--dry-run', '--json']) != 0
+    assert provider.targets == [] and provider.live == 0
+
+    # The pin keeps its qualified owner through the submission.
+    defaults.set_default('video', 't2v', 'portable_video', pack='pack_b')
+    preview = _sdk_dry_run(entry='portable_video')
+    digest = preview['entry']['selection']['digest']
+    assert preview['entry']['selection']['pack'] == 'pack_b'
+    assert provider.live == 0
+    assert _submit(entry='portable_video', expect_selection=digest)['entry']['selection']['pack'] == 'pack_b'
+    provider.targets.clear()
+
+    # A mutation after the preview invalidates it before any provider: the pin moves to the other owner.
+    defaults.set_default('video', 't2v', 'portable_video', pack='pack_a')
+    with pytest.raises(Exception) as stale:
+        _submit(entry='portable_video', expect_selection=digest)
+    assert _code(stale) == 'generation_selection_stale'
+    # So does a changed binding in the owner's own manifest, which changes the manifest digest.
+    defaults.set_default('video', 't2v', 'portable_video', pack='pack_b')
+    pinned = _sdk_dry_run(entry='portable_video')['entry']['selection']['digest']
+    path = second / 'extensions' / 'generation.grouped_entries' / 'tools.yaml'
+    path.write_text(path.read_text(encoding='utf-8').replace('{prompt: prompt, seed: seed, frames: frames}',
+                                                              '{prompt: prompt, frames: frames}', 1),
+                    encoding='utf-8')
+    with pytest.raises(Exception) as changed:
+        _submit(entry='portable_video', expect_selection=pinned)
+    assert _code(changed) == 'generation_selection_stale'
+    assert provider.targets == [] and provider.live == 0
+
+    # A named implementation must resolve exactly, and an engine never switches it.
+    with pytest.raises(Exception) as unknown:
+        _sdk_dry_run(entry='portable_video@nope')
+    assert _code(unknown) == 'generation_selection_unknown'
+    with pytest.raises(Exception) as conflict:
+        _sdk_dry_run(entry='portable_video@comfyui', engine='wan2gp')
+    assert _code(conflict) == 'generation_selection_conflict'
+    # Wan2GP is unqualified until Plan 34: the existing submission path refuses it, unchanged.
+    with pytest.raises(Exception) as unqualified:
+        _sdk_dry_run(entry='portable_video@wan2gp')
+    assert _code(unqualified) == 'generation_route_unqualified'
+    # An undeclared input and a mistyped one are refused against the tool's own interface.
+    for bad in ({'colour': 'red'}, {'frames': 'many'}):
+        with pytest.raises(Exception) as invalid:
+            from astrid.sdk.generation import generate
+            generate.video(entry='portable_video', prompt='p', dry_run=True, **bad)
+        assert _code(invalid) == 'input_rejected'
+    assert provider.targets == [] and provider.live == 0
+
+    # Remove the pinned owner: nothing falls back to the other pack or to a default.
+    import shutil
+    shutil.rmtree(second)
+    for request in ({'entry': 'portable_video'}, {}):
+        with pytest.raises(Exception) as removed:
+            _sdk_dry_run(**request)
+        assert _code(removed) in {'generation_selection_stale', 'generation_settings_invalid'}
+    assert provider.targets == [] and provider.live == 0
+    assert isinstance(AstridError('x'), Exception)
+
+
+def test_several_qualifying_implementations_are_returned_before_charging(pack: Path, provider: Provider, capsys) -> None:
+    _write_owner(pack, 'pack_a', workflow='comfy_a', second=('hq', 'comfy_hq'))
+    with pytest.raises(Exception) as several:
+        _sdk_dry_run(entry='portable_video')
+    assert _code(several) == 'generation_selection_ambiguous'
+    assert 'portable_video@comfyui' in str(several.value) and 'portable_video@hq' in str(several.value)
+    described = _describe_cli(capsys, '--entry', 'portable_video')
+    assert described['selection'] is None
+    assert described['selection_error']['choices'] == ['portable_video@comfyui', 'portable_video@hq']
+    assert provider.targets == [] and provider.live == 0
+    # Naming one resolves it; both are then explicit and exact.
+    for name, target in (('comfyui', 'comfy_a'), ('hq', 'comfy_hq')):
+        chosen = _sdk_dry_run(entry=f'portable_video@{name}')
+        assert chosen['entry']['model'] == target and chosen['entry']['selection']['implementation'] == name
+    assert provider.live == 0
+
+
+def test_two_owners_of_one_short_id_are_both_kept(pack: Path) -> None:
+    """A second pack's entry with the same id is not dropped: the id is ambiguous until an owner is named."""
+    from astrid.core.generation import entries
+    _write_owner(pack, 'pack_a', workflow='shared')
+    _write_owner(pack, 'pack_b', workflow='shared', tool='other_tool')
+    rows = [row for row in entries.user_entries() if row['id'] == 'shared']
+    assert sorted(entries.entry_owner(row) for row in rows) == ['pack_a', 'pack_b']
+    with pytest.raises(ValueError, match='ambiguous'):
+        entries.find_entry('shared')
+    assert entries.entry_owner(entries.find_entry('shared', owner='pack_b')) == 'pack_b'

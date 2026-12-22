@@ -1812,6 +1812,14 @@ class GenerationFacade:
             return description
         if bool(entry) == bool(workflow):
             raise GenerationInputError('describe requires an entry or a workflow')
+        if entry:
+            from astrid.core.generation.entries import describe_grouped
+            try:
+                grouped = describe_grouped(entry, mode, client=client)
+            except ValueError as exc:
+                raise GenerationInputError(str(exc)) from exc
+            if grouped is not None:
+                return grouped
         return describe_entry(entry, mode=mode) if entry else describe_workflow(Path(workflow), mode=mode)
 
     @_generation_boundary
@@ -2108,6 +2116,7 @@ class GenerationFacade:
         _admitted: Any = None,
         _preview: Mapping[str, Any] | None = None,
         _discovery: Any = None,
+        _selection: Mapping[str, Any] | None = None,
         **controls: Any,
     ) -> Any:
         """Bind a catalog template and admit it through the workflow facade.
@@ -2169,12 +2178,29 @@ class GenerationFacade:
             discovery = workflow_entries._EntryDiscovery(load_registry=None if scoped else lambda: registry)
         settings_snapshot = generation_settings.read(controls.get('client'))
         automatic = model is None and workflow_entry is None
-        pinned, preferred = generation_defaults.dispatch_ids(
+        pinned_owner, preferred = generation_defaults.dispatch_ids(
             modality, mode, settings_snapshot, discovery=discovery, automatic=automatic,
         )
+        pinned = pinned_owner[1] if pinned_owner is not None else None
+        preferred_ids = tuple(entry for _, entry in preferred)
+
+        def owned(candidate: Any, pack: str | None) -> bool:
+            """Whether the candidate is the one the qualified owner ``pack`` names.
+
+            A catalog, saved or ready entry has no contributing pack, and ``vibecomfy`` is the
+            label a pin gives any workflow row; both match. A contributed row matches only its pack,
+            so a second pack that offers the same short id is never taken for the pinned owner.
+            """
+            if pack is None or candidate[0] == "catalog":
+                return True
+            owner = workflow_entries.entry_owner(candidate[1])
+            return owner is None or owner == pack or pack == 'vibecomfy'
+
         def rank(candidate: Any) -> tuple[int, str]:
             identifier = candidate[1].id if candidate[0] == "catalog" else candidate[1]["id"]
-            return (preferred.index(identifier) if identifier in preferred else len(preferred), identifier)
+            position = next((index for index, (pack, entry) in enumerate(preferred)
+                             if entry == identifier and owned(candidate, pack)), len(preferred))
+            return (position, identifier)
 
         candidates: builtins.list[tuple[str, Any]]
         if workflow_entry is not None:
@@ -2190,17 +2216,22 @@ class GenerationFacade:
                     raise CapabilityValidationError(str(exc)) from exc
         else:
             candidates = [("catalog", entry) for entry in registry.list_by_modality(modality)
-                          if (entry.id not in _EXPLICIT_ONLY_ENTRIES or entry.id in preferred)
+                          if (entry.id not in _EXPLICIT_ONLY_ENTRIES or entry.id in preferred_ids)
                           and mode in entry.modes and _local_template(entry, mode)]
             candidates += [("workflow", entry) for entry in
                            [*({**entry, 'source': 'user-entry'} for entry in timed_call("pack discovery", discovery.users)),
                             *timed_call("entry discovery", discovery.ready_candidates)]
                            if entry["kind"] == modality and mode in entry["modes"]
-                           and (entry["id"] not in _EXPLICIT_ONLY_ENTRIES or entry["id"] in preferred)
-                           and (not entry.get("registry_id") or entry["id"] in preferred)]
+                           and (entry["id"] not in _EXPLICIT_ONLY_ENTRIES or entry["id"] in preferred_ids)
+                           and (not entry.get("registry_id") or entry["id"] in preferred_ids)]
             if pinned is not None and not any(
-                    (c[1].id if c[0] == "catalog" else c[1]["id"]) == pinned for c in candidates):
-                found = timed_call("entry lookup", discovery.find_entry, pinned)
+                    (c[1].id if c[0] == "catalog" else c[1]["id"]) == pinned and owned(c, pinned_owner[0])
+                    for c in candidates):
+                qualify = () if pinned_owner[0] is None else (pinned_owner[0],)
+                found = timed_call("entry lookup", discovery.find_entry, pinned, *qualify)
+                if found is None and qualify:
+                    # A pin's pack that labels no contribution (a saved or ready entry) is found by id.
+                    found = timed_call("entry lookup", discovery.find_entry, pinned)
                 if found is not None:
                     candidates.append(("workflow", found))
             candidates.sort(key=rank)
@@ -2549,7 +2580,7 @@ class GenerationFacade:
                         bundle.require_canonical_authority("generate on target")
                         approval = timed_call("approval compile", bundle.compile, schema_provider=schema) if schema is not None and not assets else None
                 except (AstridError, ValueError, KeyError, OSError, CapabilityValidationError, ProductionEngineError) as exc:
-                    if (model is not None or workflow_entry is not None or identifier in preferred
+                    if (model is not None or workflow_entry is not None or identifier in preferred_ids
                             or getattr(exc, "code", None) in {"COMFY_TARGET_NOT_READY", "engine_not_found"}):
                         # A preferred default owns its failure. Never silently
                         # replace it with another model after preparation fails.
@@ -2679,6 +2710,9 @@ class GenerationFacade:
                 lineage=transport.lineage, source_video=transport.preflight_source_video,
                 approved_files=approved_files)
             readiness['entry'].update(preview)
+            if _selection is not None:
+                # The tool, owner and implementation this dry run resolved; submission carries the same record.
+                readiness['entry']['selection'] = dict(_selection)
             if align == 'trust':
                 readiness['alignment'] = {'mode': 'trust', 'verified': False}
             if is_remote_target:
@@ -2776,7 +2810,8 @@ class GenerationFacade:
                      "source": source_ref, **asset_arguments}
             bindings = json.dumps(sent_inputs, sort_keys=True, allow_nan=False)
             metadata = {"model": entry_id, "mode": mode, "code_approvals": code_approvals,
-                        **({"align": requested_align} if requested_align is not None else {})}
+                        **({"align": requested_align} if requested_align is not None else {}),
+                        **({"selection": dict(_selection)} if _selection is not None else {})}
             if pending is not None:
                 from .invocation import _paid_machine_key, _paid_machine_request
 
@@ -2825,6 +2860,45 @@ class GenerationFacade:
         return generated
 
     @staticmethod
+    def _select_grouped_tool(modality: str, *, selector: str | None, mode: str | None, engine: str | None,
+                             inputs: dict[str, Any], client: Any, expect: str | None):
+        """Resolve a grouped tool once: ``(selection, inputs for its implementation)``, or ``(None, inputs)``.
+
+        An explicit selector (``TOOL`` or ``TOOL@IMPLEMENTATION``), else the slot's pin or pack default,
+        decides the tool by the same order as everywhere else. Nothing here touches a provider: an
+        ambiguous, conflicting or stale selection refuses before any is contacted.
+        """
+        from astrid.core.extensions.registry import ExtensionRegistry
+        from astrid.core.generation import entries as workflow_entries
+        from astrid.core.generation import settings as generation_settings
+
+        registry = ExtensionRegistry().load()
+        tools = workflow_entries.grouped_entries(registry=registry)
+        if selector is not None:
+            if not workflow_entries.grouped_rows_for(selector, registry=registry):
+                return None, inputs
+        elif not any(row['kind'] == modality for row in tools):
+            return None, inputs
+        pins = generation_settings.read_snapshot(client).content.get('defaults', {})
+        if selector is not None:
+            selection = workflow_entries.select_grouped(
+                selector, kind=modality, mode=mode, engine=engine, pins=pins, registry=registry, expect=expect)
+        else:
+            selection = None
+            for slot_mode in workflow_entries.grouped_slot_modes(modality, inputs, mode):
+                selection = workflow_entries.select_grouped(
+                    None, kind=modality, mode=slot_mode, engine=engine, pins=pins, registry=registry, expect=expect)
+                if selection is not None:
+                    break
+            if selection is None:
+                return None, inputs
+        try:
+            return selection, workflow_entries.validate_grouped_inputs(selection, inputs, registry=registry)
+        except ValueError as exc:
+            raise GenerationInputError(str(exc), entry=workflow_entries.describe_grouped(
+                selection['tool'], selection['mode'], registry=registry, pins=pins, _native=True)) from exc
+
+    @staticmethod
     def _resolve_public_entry(*, entry: str, model: str | None,
                               mode: str | None, modality: str,
                               inputs: Mapping[str, Any], registry: Any, discovery: Any):
@@ -2868,10 +2942,15 @@ class GenerationFacade:
         load_registry = partial(sdk_module._load_model_registry,
                                 project_root=project_root, extra_pack_roots=extra_pack_roots)
         discovery = _EntryDiscovery(load_registry=None if scoped else load_registry)
+        from astrid.core.generation.entries import grouped_rows_for
         try:
             registry = load_registry() if scoped else discovery.registry
-            description = discovery.describe_entry(entry, mode=options.get('mode'), registry=registry, _native=True)
-            kind = description["kind"]
+            tool_rows = grouped_rows_for(entry)
+            if tool_rows:
+                kind = tool_rows[0]["kind"]
+            else:
+                description = discovery.describe_entry(entry, mode=options.get('mode'), registry=registry, _native=True)
+                kind = description["kind"]
         except (KeyError, ValueError) as exc:
             raise CapabilityValidationError(str(exc)) from exc
         method = self._typed_command(kind, discovery, registry=registry)
@@ -2973,6 +3052,8 @@ class GenerationFacade:
         **inputs: Any,
     ) -> Any:
         kind = _MEDIA_KINDS[modality]
+        # The digest a dry run returned for a grouped tool; a different selection now refuses before any provider.
+        expect_selection = inputs.pop('expect_selection', None)
         if kind.retire_inputs_first:
             _reject_retired_generation_inputs(inputs)
         _reject_claim_controls(inputs)
@@ -2983,6 +3064,15 @@ class GenerationFacade:
             _reject_retired_generation_inputs(inputs)
         inputs.update({name: value for name, value in
                        (("request", request), ("asset_map", asset_map)) if value is not None})
+        selector = entry if entry is not None else model
+        selection, inputs = self._select_grouped_tool(
+            modality, selector=selector, mode=mode, engine=engine,
+            inputs=inputs, client=client, expect=expect_selection)
+        if selection is not None:
+            # The qualified tool, owner and implementation are fixed here. From this point the
+            # request is the ordinary one for the implementation's own entry.
+            model = None if model == selector else model
+            entry, mode = selection['entry'], selection['mode']
         kind.check_prompt(model=model, entry=entry, inputs=inputs)
         sdk_module = importlib.import_module(self.sdk_module_name)
         from astrid.core.generation.entries import _EntryDiscovery
@@ -3079,6 +3169,7 @@ class GenerationFacade:
                 **controls, **({'wait': False} if not wait else {}),
                 **({'recovery_path': recovery_path} if recovery_path is not None else {}),
                 **({'resume': True} if resume else {}),
+                **({'_selection': selection} if selection is not None else {}),
             )
         kind.check_explicit_target(recovery_path=recovery_path, resume=resume, wait=wait)
         if kind.speech_mode is not None and resolved_mode == kind.speech_mode:

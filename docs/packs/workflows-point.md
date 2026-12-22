@@ -79,3 +79,50 @@ target bound twice, a target that does not resolve, and a binding whose target
 port type differs from the declared type. `entries.grouped_entries()` reads the
 registry's validated data fields only: nothing is imported and no workflow graph
 is loaded.
+
+## One selection: list, describe, dry run and submission
+
+A grouped entry is a tool. A request for it resolves to one tool, one owner and one
+implementation, once, and that record travels with the request. `generate list`, `generate
+describe`, the dry run and the submission all show the same record, and none of them looks the
+tool up again by its short id.
+
+**Naming a tool.** `--entry TOOL` (SDK: `entry="TOOL"`) selects the tool; `--entry
+TOOL@IMPLEMENTATION` names one implementation and it must exist exactly. With no entry, the
+slot's user pin selects the tool, then the highest-priority pack default (a `generation.defaults`
+row naming the tool). That is the slot resolution every other entry uses, unchanged: an explicit
+entry, then the user's pin, then the pack default. A tool id must not also name an ordinary
+entry; the request refuses rather than guess which was meant.
+
+**Owners.** The owner is the pack that declares the tool. Two enabled packs may offer one short
+id. A slot pin names its owner (`astrid generate defaults set video t2v TOOL --pack PACK`) and the
+owner is kept to the submission. With two owners and no pin the request is ambiguous and refuses,
+listing `PACK/TOOL`. If the pinned owner is removed, the request refuses as stale: the other pack is
+never substituted, and no default applies in its place. The same holds for ordinary entries
+that two packs contribute under one id: both are kept, and an unqualified request for the id is
+ambiguous.
+
+**Choosing an implementation.** Only an implementation whose target entry is available
+qualifies. With one, that is the selection. `--engine` narrows the choice to the implementations
+on that engine, and conflicts with a named implementation that runs elsewhere. With several, and
+no name or engine, the refusal lists them as `TOOL@IMPLEMENTATION` before anything is charged. A
+named implementation that is not available is submitted as its own entry, so it is refused by the
+same path as a direct request (for example `wan2gp.generate_video`, unqualified until Plan 34).
+
+**The record.** `selection` carries `tool`, `pack`, `contribution`, `ref` (the manifest's
+version and digest), `kind`, `implementation`, `entry`, `engine`, `mode`, `bindings`, `source`
+(`explicit`, `user pin` or `pack default`), `chosen_by` and `digest`. The digest covers the
+tool, owner, manifest revision, implementation, target entry, engine, mode and bindings, not
+the source: the same outcome has the same digest however it was reached. `generate list` shows
+it on each `grouped-entry` row, `describe` shows it with every implementation, a dry run
+returns it under `entry.selection`, and the run keeps it in its generation intent metadata.
+
+**Mutation after preview.** The dry run's digest can be handed back as the SDK control
+`expect_selection`. A request whose selection now differs (a pin moved, a pack removed or a
+manifest edited) refuses as `generation_selection_stale` before any provider is contacted.
+`astrid generate video` passes the digest it resolved to the submission it makes, so one
+command never previews one implementation and submits another.
+
+**Inputs.** The values are the tool's own declared inputs. They are validated against the tool, then
+renamed to the implementation's ports through its `inputs` bindings; the target entry validates them
+again. An input the implementation does not bind is refused.

@@ -68,7 +68,11 @@ def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
         # Contributions are optional; preserve the prior empty projection if discovery fails.
         logger.debug('Could not discover workflow contribution roots', exc_info=True)
         return []
-    rows, seen = [], set(exclude)
+    # A saved entry shadows a contribution of the same id. Two contributions that share an id
+    # but belong to different packs are both kept: each is a distinct, qualified owner, and
+    # picking one silently would lose the other. The same pack seen again in a later root
+    # is that pack's own override, so it still yields to the first.
+    rows, excluded, owned = [], set(exclude), set()
     for root in roots:
         path = Path(root.path)
         if not path.is_dir():
@@ -93,7 +97,8 @@ def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
                 if not ready.is_relative_to(pack.resolve()):
                     continue
                 for raw in listed:
-                    if not isinstance(raw, Mapping) or raw.get("id") in seen:
+                    if (not isinstance(raw, Mapping) or raw.get("id") in excluded
+                            or (pack.name, raw.get("id")) in owned):
                         continue
                     bundle = Path(str(raw.get("bundle", "")))
                     declared = [name for name in ("build", "after_outputs") if data.get(name)]
@@ -106,8 +111,23 @@ def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
                                  "bundle": str(bundle if bundle.is_absolute() else (ready / bundle).resolve()),
                                  "contribution": f"{pack.name}.{manifest.stem}", "contribution_scope": root.scope,
                                  "pack_root": str(pack.resolve())})
-                    seen.add(raw.get("id"))
+                    owned.add((pack.name, raw.get("id")))
     return rows
+
+
+def entry_owner(row: Mapping[str, Any]) -> str | None:
+    """The pack that contributed ``row``; ``None`` for a saved, ready or catalog row."""
+    contribution = row.get('contribution')
+    return str(contribution).split('.', 1)[0] if contribution else None
+
+
+def owned_by(row: Mapping[str, Any], owner: str) -> bool:
+    """Whether ``row`` is offered by the pack ``owner`` of a qualified pin.
+
+    ``vibecomfy`` is the label a pin carries for a saved or ready entry, and ``known_entries``
+    also gives it to every contributed row, so it matches any workflow row.
+    """
+    return owner == 'vibecomfy' or (entry_owner(row) or 'vibecomfy') == owner
 
 
 def _ready_entry_rows(entry_id: str | None = None, *, registry: Any = None,
@@ -286,10 +306,17 @@ def bundle_path(entry: dict[str, Any]) -> Path:
     return path / 'workflow.py' if path.is_dir() else path
 
 
-def find_entry(entry_id: str, *, _discovery: _EntryDiscovery | None = None) -> dict[str, Any] | None:
+def find_entry(entry_id: str, *, owner: str | None = None,
+               _discovery: _EntryDiscovery | None = None) -> dict[str, Any] | None:
+    """The one entry ``entry_id`` names; ``owner`` is the pack a qualified pin names, if any.
+
+    Two packs may contribute one short id. Without ``owner`` that is ambiguous and refused;
+    with it, only that pack's row matches, so the pin's owner is never swapped for another.
+    """
     users = _discovery.users() if _discovery is not None else user_entries()
     declared = _discovery.actions() if _discovery is not None else action_entries()
-    matches = [entry for entry in users if entry['id'] == entry_id]
+    matches = [entry for entry in users if entry['id'] == entry_id
+               and (owner is None or owned_by(entry, owner))]
     actions = [entry for entry in declared if entry['id'] == entry_id]
 
     def ready_rows():
@@ -744,7 +771,8 @@ def grouped_entries(*, registry: Any = None) -> list[dict[str, Any]]:
     rows = []
     for contribution in _extension_registry(registry).contributions(GROUPED_ENTRIES_POINT):
         for raw in contribution.fields.get('entries') or ():
-            rows.append({**raw, 'contribution': contribution.id, 'pack': contribution.pack})
+            rows.append({**raw, 'contribution': contribution.id, 'pack': contribution.pack,
+                         'ref': contribution.ref})
     return rows
 
 
@@ -777,15 +805,23 @@ def _declared_ports(description: Mapping[str, Any]) -> dict[str, str]:
     return ports
 
 
-def resolve_grouped_entry(entry_id: str, *, registry: Any = None, mode: str | None = None) -> dict[str, Any]:
+def resolve_grouped_entry(entry_id: str, *, registry: Any = None, mode: str | None = None,
+                          pack: str | None = None, _discovery: _EntryDiscovery | None = None) -> dict[str, Any]:
     """One grouped entry with each implementation resolved to its qualified native entry.
 
-    ``registry`` is the extension registry the declarations are read from. Refuses a
-    duplicate implementation id, an implementation whose ``entry`` does not resolve,
+    ``registry`` is the extension registry the declarations are read from. ``pack`` names the
+    owner when several packs declare ``entry_id``; without it that is refused as ambiguous.
+    Refuses a duplicate implementation id, an implementation whose ``entry`` does not resolve,
     and an input binding whose target port type differs from the declared type.
     """
     registry = _extension_registry(registry)
-    matches = [row for row in grouped_entries(registry=registry) if row['id'] == entry_id]
+    # One discovery serves every target, so the action and workflow inventories are read once.
+    discovery = _discovery or _EntryDiscovery()
+    matches = [row for row in grouped_entries(registry=registry)
+               if row['id'] == entry_id and (pack is None or row['pack'] == pack)]
+    if len(matches) > 1:
+        raise ValueError(f'ambiguous grouped entry {entry_id!r}: offered by '
+                         + ', '.join(sorted(row['pack'] for row in matches)))
     if len(matches) != 1:
         raise ValueError(f'unknown grouped entry {entry_id!r}')
     row = matches[0]
@@ -803,7 +839,7 @@ def resolve_grouped_entry(entry_id: str, *, registry: Any = None, mode: str | No
         seen_ids.add(name)
         seen_targets.add(target)
         try:
-            description = describe_entry(target, mode=mode, _native=True)
+            description = describe_entry(target, mode=mode, _native=True, _discovery=discovery)
         except (ValueError, KeyError) as exc:
             raise ValueError(f'grouped entry {entry_id!r} implementation {name!r} '
                              f'cannot resolve target {target!r}: {exc}') from exc
@@ -823,9 +859,315 @@ def resolve_grouped_entry(entry_id: str, *, registry: Any = None, mode: str | No
             bindings[port_name] = target_port
         implementations.append({'id': name, 'entry': target,
                                 'engine': _implementation_engine(description, engines=engines),
-                                'mode': description.get('mode'), 'bindings': bindings})
-    return {'id': entry_id, 'kind': row['kind'], 'modes': list(row['modes']),
+                                'mode': description.get('mode'), 'bindings': bindings,
+                                'availability': description.get('availability'),
+                                'reason': description.get('reason'), 'fix': description.get('fix')})
+    return {'id': entry_id, 'pack': row['pack'], 'contribution': row['contribution'], 'ref': row['ref'],
+            'kind': row['kind'], 'modes': list(row['modes']),
             'inputs': list(row.get('inputs') or ()), 'implementations': implementations}
+
+
+# One selection serves ``generate list``, ``describe``, a dry run and the submission that follows
+# (Plan 17 PG17-2). It is resolved here once and carried as data, so no later step re-derives it
+# from a short id and lands on another owner.
+GROUPED_SEPARATOR = '@'
+
+
+def _selection_refusal(code: str, message: str, *, options: Sequence[str] = (), fix: str | None = None):
+    from astrid.core.contracts.errors import AstridError
+    return AstridError(message, code=code, valid_options=list(options), fix=fix)
+
+
+def _selection_digest(selection: Mapping[str, Any]) -> str:
+    """The digest of what was selected: owner, manifest revision, implementation, target and bindings."""
+    import hashlib
+    body = {key: selection[key] for key in ('tool', 'pack', 'ref', 'implementation', 'entry', 'engine',
+                                            'mode', 'bindings')}
+    return 'sha256:' + hashlib.sha256(
+        json.dumps(body, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def split_grouped_selector(selector: str) -> tuple[str, str | None]:
+    """``TOOL`` or ``TOOL@IMPLEMENTATION`` as ``(tool, implementation or None)``."""
+    tool, _, named = selector.partition(GROUPED_SEPARATOR)
+    return tool, named or None
+
+
+def grouped_rows_for(selector: str, *, registry: Any = None, pack: str | None = None) -> list[dict[str, Any]]:
+    """Every grouped declaration the selector's tool names, one per owning pack."""
+    tool, _ = split_grouped_selector(selector)
+    return [row for row in grouped_entries(registry=registry)
+            if row['id'] == tool and (pack is None or row['pack'] == pack)]
+
+
+def _slot_modes(row: Mapping[str, Any], mode: str | None) -> list[str]:
+    return [mode] if mode is not None else list(row['modes'])
+
+
+def _pinned_owners(row: Mapping[str, Any], mode: str | None, pins: Mapping[str, Any]) -> set[str]:
+    """The packs a slot pin names for this tool's id, in any slot of the tool's kind and modes."""
+    owners = set()
+    for name in _slot_modes(row, mode):
+        pin = pins.get(f"{row['kind']}.{name}")
+        if isinstance(pin, Mapping) and pin.get('entry') == row['id'] and pin.get('pack'):
+            owners.add(str(pin['pack']))
+    return owners
+
+
+def _own_tool(selector: str, *, kind: str, mode: str | None, registry: Any,
+              pins: Mapping[str, Any], pack: str | None, discovery: _EntryDiscovery) -> dict[str, Any]:
+    """The one declaration an explicit selector names.
+
+    A pin that names an owner for the tool's own slot is kept exactly: another pack's tool with
+    the same short id is never substituted for it, and a pin whose owner no longer offers the
+    tool refuses rather than falling back.
+    """
+    tool, _ = split_grouped_selector(selector)
+    rows = grouped_rows_for(selector, registry=registry)
+    if not rows:
+        raise _selection_refusal('generation_selection_unknown', f'unknown grouped entry {tool!r}')
+    if any(row['id'] == tool for row in (*discovery.users(), *discovery.actions())):
+        raise _selection_refusal(
+            'generation_selection_ambiguous',
+            f'entry {tool!r} names both a grouped tool and an ordinary entry; nothing was chosen',
+            options=[f'{row["pack"]}/{tool}' for row in rows],
+            fix='rename the grouped tool or the ordinary entry so one id names one thing')
+    mismatched = [row for row in rows if row['kind'] != kind]
+    if mismatched and len(mismatched) == len(rows):
+        raise _selection_refusal('generation_selection_conflict',
+                                 f'entry {tool!r} is a {rows[0]["kind"]} tool, not {kind}',
+                                 fix=f'astrid generate {rows[0]["kind"]} --entry {tool}')
+    rows = [row for row in rows if row['kind'] == kind]
+    pinned = set().union(*(_pinned_owners(row, mode, pins) for row in rows))
+    offered = {row['pack'] for row in rows}
+    if pack is not None:
+        owners = {pack}
+    elif pinned:
+        owners = pinned
+    else:
+        owners = offered
+    if pinned and not pinned & offered:
+        raise _selection_refusal(
+            'generation_selection_stale',
+            f'the pinned owner of {tool!r} ({", ".join(sorted(pinned))}) no longer offers it; '
+            'nothing else was substituted',
+            options=sorted(f'{owner}/{tool}' for owner in offered),
+            fix=f'astrid generate defaults unset {kind} {mode or rows[0]["modes"][0]}')
+    chosen = [row for row in rows if row['pack'] in owners]
+    if len(chosen) > 1 or not chosen:
+        raise _selection_refusal(
+            'generation_selection_ambiguous',
+            f'entry {tool!r} is offered by several packs: {", ".join(sorted(offered))}; none is pinned',
+            options=sorted(f'{owner}/{tool}' for owner in offered),
+            fix=f'astrid generate defaults set {kind} {mode or rows[0]["modes"][0]} {tool} --pack PACK')
+    return chosen[0]
+
+
+def _choose_implementation(resolved: Mapping[str, Any], *, named: str | None,
+                           engine: str | None) -> tuple[dict[str, Any], str]:
+    tool = resolved['id']
+    implementations = resolved['implementations']
+    choices = [f'{tool}{GROUPED_SEPARATOR}{item["id"]}' for item in implementations]
+    if named is not None:
+        chosen = next((item for item in implementations if item['id'] == named), None)
+        if chosen is None:
+            raise _selection_refusal('generation_selection_unknown',
+                                     f'tool {tool!r} has no implementation {named!r}', options=choices,
+                                     fix=f'astrid generate describe --entry {tool}')
+        if engine is not None and chosen['engine'] != engine:
+            raise _selection_refusal(
+                'generation_selection_conflict',
+                f'implementation {named!r} of {tool!r} runs on {chosen["engine"]!r}, not {engine!r}',
+                options=choices, fix=f'drop --engine, or name an implementation that runs on {engine}')
+        return chosen, 'named'
+    pool = [item for item in implementations if item['availability'] == 'available'
+            and (engine is None or item['engine'] == engine)]
+    if not pool:
+        reasons = '; '.join(f'{item["id"]}: {item["reason"] or "not available"}' for item in implementations
+                            if engine is None or item['engine'] == engine)
+        raise _selection_refusal(
+            'generation_route_unqualified',
+            f'no implementation of {tool!r} qualifies' + (f' on engine {engine!r}' if engine else '')
+            + (f' ({reasons})' if reasons else ''), options=choices,
+            fix=f'astrid generate describe --entry {tool}')
+    if len(pool) > 1:
+        raise _selection_refusal(
+            'generation_selection_ambiguous',
+            f'{len(pool)} implementations of {tool!r} qualify and none is chosen: ' + ', '.join(choices),
+            options=[f'{tool}{GROUPED_SEPARATOR}{item["id"]}' for item in pool],
+            fix=f'name one, for example --entry {tool}{GROUPED_SEPARATOR}{pool[0]["id"]}')
+    return pool[0], ('engine' if engine else 'only qualifying')
+
+
+def _selection_mode(row: Mapping[str, Any], kind: str, mode: str | None) -> str | None:
+    if mode is not None:
+        if mode not in row['modes']:
+            raise _selection_refusal('generation_selection_conflict',
+                                     f'entry {row["id"]!r} does not support mode {mode!r}',
+                                     options=row['modes'])
+        return mode
+    if len(row['modes']) == 1:
+        return row['modes'][0]
+    return next((name for name in _DEFAULT_MODE_CANDIDATES[kind] if name in row['modes']), None)
+
+
+def build_selection(row: Mapping[str, Any], *, named: str | None = None, engine: str | None = None,
+                    mode: str | None = None, registry: Any = None, source: str = 'explicit',
+                    _discovery: _EntryDiscovery | None = None,
+                    _resolved: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The selection one grouped declaration yields: the tool, its owner, one implementation and why."""
+    mode = _selection_mode(row, row['kind'], mode)
+    try:
+        resolved = _resolved or resolve_grouped_entry(row['id'], registry=registry, mode=mode, pack=row['pack'],
+                                                      _discovery=_discovery)
+    except ValueError as exc:
+        raise _selection_refusal('generation_selection_conflict', str(exc)) from exc
+    chosen, how = _choose_implementation(resolved, named=named, engine=engine)
+    selection = {'tool': resolved['id'], 'pack': resolved['pack'], 'contribution': resolved['contribution'],
+                 'ref': resolved['ref'], 'kind': resolved['kind'], 'implementation': chosen['id'],
+                 'entry': chosen['entry'], 'engine': chosen['engine'], 'mode': chosen['mode'] or mode,
+                 'bindings': dict(chosen['bindings']), 'source': source, 'chosen_by': how}
+    selection['digest'] = _selection_digest(selection)
+    return selection
+
+
+def select_grouped(selector: str | None, *, kind: str, mode: str | None = None, engine: str | None = None,
+                   pins: Mapping[str, Any] | None = None, registry: Any = None,
+                   expect: str | None = None, _discovery: _EntryDiscovery | None = None) -> dict[str, Any] | None:
+    """Resolve the tool and implementation a request means; ``None`` when it names no grouped tool.
+
+    Order, as everywhere else: an explicit entry, then the user's slot pin, then the
+    highest-priority pack default. Slot resolution is :func:`defaults.resolve`, unchanged. A named
+    implementation (``TOOL@ID``) must exist exactly; ``engine`` narrows or conflicts, never
+    switches. When several implementations qualify and nothing declares a choice the refusal lists
+    them. ``expect`` is the digest an earlier preview returned: a different outcome refuses.
+    """
+    registry = _extension_registry(registry)
+    pins = pins or {}
+    discovery = _discovery or _EntryDiscovery()
+    if selector is None:
+        if mode is None or not any(row['kind'] == kind for row in grouped_entries(registry=registry)):
+            return None
+        from astrid.core.generation import defaults
+        slot = defaults.resolve(kind, mode, pins=pins, candidates=defaults.pack_candidates(registry),
+                                entries=defaults.known_entries(registry))
+        if slot.entry is None:
+            return None
+        rows = grouped_rows_for(slot.entry, registry=registry, pack=slot.pack)
+        if not rows:
+            return None
+        row, named, source = rows[0], None, slot.source
+    else:
+        if not grouped_rows_for(selector, registry=registry):
+            return None
+        named = split_grouped_selector(selector)[1]
+        row, source = _own_tool(selector, kind=kind, mode=mode, registry=registry, pins=pins, pack=None,
+                                discovery=discovery), 'explicit'
+    selection = build_selection(row, named=named, engine=engine, mode=mode, registry=registry, source=source,
+                                _discovery=discovery)
+    if expect is not None and expect != selection['digest']:
+        raise _selection_refusal(
+            'generation_selection_stale',
+            f'the selection changed after preview: previewed {expect}, now {selection["digest"]} '
+            f'({selection["tool"]} from {selection["pack"]}, implementation {selection["implementation"]})',
+            fix='run the dry run again and submit its selection')
+    return selection
+
+
+def selection_inputs(selection: Mapping[str, Any], values: Mapping[str, Any]) -> dict[str, Any]:
+    """The tool's input values renamed to the selected target's ports, by the declared bindings."""
+    bindings = selection['bindings']
+    unbound = sorted(name for name in values if name not in bindings)
+    if unbound:
+        raise ValueError(f"implementation {selection['implementation']!r} of {selection['tool']!r} "
+                         f"does not bind: {', '.join(unbound)}")
+    return {bindings[name]: value for name, value in values.items()}
+
+
+def grouped_slot_modes(kind: str, inputs: Mapping[str, Any], mode: str | None = None) -> tuple[str, ...]:
+    """The slot modes a request without an entry can mean, in the order ``resolve_entry_inputs`` tries them."""
+    if mode is not None:
+        return (mode,)
+    if inputs.get('image_ref') and inputs.get('image_end_ref'):
+        return ('flf',)
+    if inputs.get('video_ref'):
+        return ('v2v',)
+    if inputs.get('image_ref'):
+        return ('i2v',) if kind == 'video' else ('i2i', 'edit')
+    return _DEFAULT_MODE_CANDIDATES[kind]
+
+
+def validate_grouped_inputs(selection: Mapping[str, Any], values: Mapping[str, Any], *,
+                            registry: Any = None) -> dict[str, Any]:
+    """Check ``values`` against the tool's own declared inputs, then rename them to the target's ports."""
+    row = next(row for row in grouped_entries(registry=registry)
+               if row['id'] == selection['tool'] and row['pack'] == selection['pack'])
+    description = {'id': row['id'], 'source': 'grouped',
+                   'inputs': _declared_inputs({'inputs': list(row.get('inputs') or ())})}
+    return selection_inputs(selection, validate_inputs(description, values))
+
+
+def describe_grouped(selector: str, mode: str | None = None, *, registry: Any = None,
+                     pins: Mapping[str, Any] | None = None, engine: str | None = None,
+                     client: Any = None, _native: bool = False) -> dict[str, Any] | None:
+    """The author entry as ``describe`` shows it: its own inputs, every implementation and the selection.
+
+    ``None`` when the selector names no grouped tool. A selection that cannot be made (several
+    owners, several qualifying implementations) is reported as ``selection_error`` with its
+    choices rather than raised, so ``describe`` is the place those choices are read.
+    """
+    from astrid.core.contracts.errors import AstridError
+    registry = _extension_registry(registry)
+    discovery = _EntryDiscovery()
+    rows = grouped_rows_for(selector, registry=registry)
+    if not rows:
+        return None
+    if pins is None:
+        from astrid.core.generation import settings
+        pins = settings.read_snapshot(client).content.get('defaults', {})
+    tool, named = split_grouped_selector(selector)
+    kind = rows[0]['kind']
+    ports = _declared_inputs({'inputs': [{**port} for port in rows[0].get('inputs') or ()]})
+    modes = list(rows[0]['modes'])
+    selected_mode = mode if mode is not None else (modes[0] if len(modes) == 1 else None)
+    if selected_mode is not None and selected_mode not in modes:
+        raise ValueError(f'entry {tool!r} does not support mode {selected_mode!r}')
+    description: dict[str, Any] = {
+        'id': tool, 'kind': kind, 'source': 'grouped', 'engine': None, 'modes': modes, 'mode': selected_mode,
+        'pack': rows[0]['pack'], 'inputs': ports,
+        'mode_descriptions': {name: {'mode': name, 'inputs': ports} for name in modes}}
+    selection = None
+    try:
+        selection = select_grouped(selector, kind=kind, mode=selected_mode, engine=engine,
+                                   pins=pins, registry=registry, _discovery=discovery)
+    except AstridError as exc:
+        description['selection_error'] = {'code': exc.code, 'message': exc.cause,
+                                          'choices': list(exc.valid_options), 'fix': exc.fix}
+    owners = {row['pack'] for row in rows}
+    shown = [row for row in rows if selection is None or row['pack'] == selection['pack']]
+    description['implementations'] = []
+    for row in shown:
+        try:
+            resolved = resolve_grouped_entry(tool, registry=registry, mode=selected_mode, pack=row['pack'],
+                                             _discovery=discovery)
+        except ValueError as exc:
+            description.setdefault('selection_error', {'code': 'generation_selection_conflict',
+                                                       'message': str(exc), 'choices': [], 'fix': None})
+            continue
+        description['implementations'] += [
+            {key: item[key] for key in ('id', 'entry', 'engine', 'mode', 'bindings', 'availability', 'reason', 'fix')}
+            | {'pack': row['pack'], 'selected': bool(selection and selection['implementation'] == item['id']
+                                                     and selection['pack'] == row['pack'])}
+            for item in resolved['implementations']]
+    description['owners'] = sorted(owners)
+    description['selection'] = selection
+    chosen = next((item for item in description['implementations'] if item['selected']), None)
+    first = chosen or next(iter(description['implementations']), None)
+    unavailable = first is None or first['availability'] != 'available'
+    description.update(availability='unavailable' if unavailable and not chosen else 'available',
+                       reason=(first or {}).get('reason') if unavailable and not chosen else None,
+                       fix=(first or {}).get('fix') if unavailable and not chosen else None)
+    return description if _native else public_description(description)
 
 
 def describe_workflow(path: Path, mode: str | None = None, *, _native=False, comfy_url: str = '') -> dict[str, Any]:
@@ -1147,11 +1489,14 @@ class _EntryDiscovery:
             self._pending_ready.remove(identity)
         return row
 
-    def find_entry(self, entry_id: str) -> dict[str, Any] | None:
-        if entry_id not in self._found:
+    def find_entry(self, entry_id: str, owner: str | None = None) -> dict[str, Any] | None:
+        key = entry_id if owner is None else f'{owner}/{entry_id}'
+        if key not in self._found:
             options = {'_discovery': self} if find_entry is _DEFAULT_FIND_ENTRY else {}
-            self._found[entry_id] = find_entry(entry_id, **options)
-        return self._found[entry_id]
+            if owner is not None:
+                options['owner'] = owner
+            self._found[key] = find_entry(entry_id, **options)
+        return self._found[key]
 
     def describe_entry(self, entry_id: str, *, mode: str | None = None, registry: Any = None,
                        _native: bool = False) -> dict[str, Any]:
