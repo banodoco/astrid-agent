@@ -232,6 +232,25 @@ class SQLiteMachineAttemptJournal:
             db.execute("INSERT INTO machine_calls(identity,kind,max_lifetime_s,reserved_at) VALUES(?,?,?,?) "
                        "ON CONFLICT DO NOTHING",
                        (self._attempt.idempotency_key, job.policy.get("kind"), lifetime, now))
+    def bind_remote_step(self, attempt: MachineAttempt) -> None:
+        """Bind one host-issued remote step approval to one attempt, request and fence.
+
+        Plan 25 C25-03. A second approval, a changed record or a later fence
+        cannot fund the same attempt, even across task retries and restarts.
+        """
+        reference = attempt.approval_sha256
+        with self._transaction(attempt) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS remote_steps (
+                reference TEXT PRIMARY KEY, identity TEXT UNIQUE NOT NULL,
+                approval TEXT NOT NULL, fence INTEGER NOT NULL
+            )""")
+            binding = (attempt.idempotency_key, attempt.approval_sha256, attempt.fence)
+            db.execute("INSERT INTO remote_steps VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
+                       (reference, *binding))
+            row = db.execute("SELECT identity,approval,fence FROM remote_steps WHERE reference=?",
+                             (reference,)).fetchone()
+            if row is None or tuple(row) != binding:
+                raise MachineRunError("remote step approval is already bound to another attempt, request or fence")
 
     def reserve_cancel(self, attempt: MachineAttempt, call_id: str) -> None:
         with self._transaction(attempt) as db:
@@ -246,6 +265,28 @@ class SQLiteMachineAttemptJournal:
             if self._row(db, attempt, call_id)["cancellation"] != "pending":
                 raise MachineRunError("machine cancellation was not reserved")
             db.execute("UPDATE attempts SET cancellation='confirmed' WHERE identity=?", (attempt.idempotency_key,))
+
+    def accept_reply(self, attempt: MachineAttempt, call_id: str, reply_sha256: str) -> bool:
+        """Accept the one terminal reply of the admitted call. True only on first acceptance.
+
+        A reply after a stop was requested or confirmed, or a different reply
+        for the same call, is fenced. Only digests enter the store.
+        """
+        with self._transaction(attempt) as db:
+            row = self._row(db, attempt, call_id)
+            self._check_cancel(row)
+            db.execute("""CREATE TABLE IF NOT EXISTS remote_replies (
+                identity TEXT PRIMARY KEY, call_id TEXT NOT NULL, reply TEXT NOT NULL
+            )""")
+            stored = db.execute("SELECT call_id,reply FROM remote_replies WHERE identity=?",
+                                (attempt.idempotency_key,)).fetchone()
+            if stored is not None:
+                if (stored["call_id"], stored["reply"]) != (call_id, validate_digest(reply_sha256)):
+                    raise MachineRunError("remote reply differs from the accepted reply")
+                return False
+            db.execute("INSERT INTO remote_replies VALUES(?,?,?)",
+                       (attempt.idempotency_key, call_id, validate_digest(reply_sha256)))
+            return True
 
     @staticmethod
     def _check_cancel(row):
