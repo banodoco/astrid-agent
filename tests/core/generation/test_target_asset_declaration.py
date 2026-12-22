@@ -316,8 +316,15 @@ def _provisionable_managed_entry(tmp_path, monkeypatch):
     observed = _target_capture(workflow)
     def http(self, path, **kwargs):
         events.append(('http', path))
-        assert path == '/object_info', path  # /prompt must never be reached.
-        return copy.deepcopy(observed)
+        if path == '/object_info':
+            return copy.deepcopy(observed)
+        # SP-9: a job reads only its own node classes, one scoped address each;
+        # /prompt must never be reached.
+        prefix = '/object_info/'
+        assert path.startswith(prefix), path
+        name = path[len(prefix):]
+        assert name in observed, path
+        return {name: copy.deepcopy(observed[name])}
     monkeypatch.setattr(ComfyTargetClient, 'request_json', http)
     downloads = []
     class Response:
@@ -401,6 +408,11 @@ def test_declared_entry_alignment_reaches_real_managed_custody_and_approval(tmp_
     assert fixture.receipt.read_bytes() == original_receipt
 
 
+def _job_scoped_object_info_routes(workflow):
+    """One scoped address per node class the job's own workflow runs (SP-9)."""
+    return {f'/object_info/{node.class_type}' for node in workflow.runtime_nodes().values()}
+
+
 def _receipt_attested_managed_workflow(tmp_path, monkeypatch):
     """Use the real ready declarations with receipt-owned CPU fixture bytes.
 
@@ -457,8 +469,14 @@ def _receipt_attested_managed_workflow(tmp_path, monkeypatch):
     requests = []
     def http(self, path, **kwargs):
         requests.append(path)
-        assert path == '/object_info', path
-        return copy.deepcopy(observed)
+        if path == '/object_info':
+            return copy.deepcopy(observed)
+        # SP-9: a job reads only its own node classes, one scoped address each.
+        prefix = '/object_info/'
+        assert path.startswith(prefix), path
+        name = path[len(prefix):]
+        assert name in observed, path
+        return {name: copy.deepcopy(observed[name])}
     monkeypatch.setattr(ComfyTargetClient, 'request_json', http)
     return SimpleNamespace(workflow=workflow, original_assets=original_assets, root=root,
         models_root=models_root, receipt=receipt, receipt_path=receipt_path, requests=requests)
@@ -521,7 +539,12 @@ def test_explicit_ready_template_selection_uses_receipt_custody(tmp_path, monkey
     assert fixture.receipt_path.read_bytes() == before_receipt
     if change not in {'match', 'declaration_backed'}:
         assert set(fixture.models_root.rglob('*.json')) == before_sidecars
-    assert set(fixture.requests) == {'/object_info'}
+    # The selected target's inventory check reads the whole index; a job that
+    # reaches approval additionally reads exactly its own classes, scoped.
+    expected_routes = {'/object_info'}
+    if change in {'match', 'declaration_backed'}:
+        expected_routes |= _job_scoped_object_info_routes(fixture.workflow)
+    assert set(fixture.requests) == expected_routes
 
 
 def test_incomplete_declaration_cannot_replace_receipt_custody(tmp_path, monkeypatch):
@@ -613,7 +636,12 @@ def test_user_authored_managed_selection_uses_receipt_custody(tmp_path, monkeypa
     assert fixture.receipt_path.read_bytes() == before_receipt
     if change != 'match':
         assert set(fixture.models_root.rglob('*.json')) == before_sidecars
-    assert set(fixture.requests) == {'/object_info'}
+    # The selected target's inventory check reads the whole index; a job that
+    # reaches approval additionally reads exactly its own classes, scoped.
+    expected_routes = {'/object_info'}
+    if change == 'match':
+        expected_routes |= _job_scoped_object_info_routes(workflow)
+    assert set(fixture.requests) == expected_routes
 
 
 # --- target custody rows (declared rows for --align trust) ---------------------------------------
@@ -629,7 +657,8 @@ def _runpod_like_target(tmp_path, monkeypatch):
     """An attached stand-in pod: ordinary object_info, no model files on this disk."""
     client, workflow, path = _selected_managed_target(tmp_path, monkeypatch)
     pod = SimpleNamespace(target=ComfyTarget(client.target.url, 'attached'),
-                          object_info=client.object_info, http_origin=client.http_origin)
+                          object_info=client.object_info, object_info_for=lambda classes: client.object_info(),
+                          http_origin=client.http_origin)
     workflow.metadata.pop('models_root', None)
     path.unlink()  # absent locally: only the pod could hold it
     bundle = emit_bundle(workflow, tmp_path / 'workflow.py', {'operation': 'authored'})
