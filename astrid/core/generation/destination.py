@@ -1,9 +1,10 @@
 """Typed generation destination — where a result lands, said in the request.
 
-Plan 37 (G2). One optional ``destination`` block on the generate request carries
-lineage (``variant_of``), promotion (``primary``) and timeline placement in a
-single call. This module owns that value, its JSON schema, and their resolution
-against the Runtime.
+Plan 37 (G2, G3). One optional ``destination`` block on the generate request
+carries lineage (``variant_of``), promotion (``primary``) and timeline placement
+in a single call. This module owns that value, its JSON schema, and their
+resolution against the Runtime: :func:`resolve_variant` for the lineage (G2) and
+the read-only :func:`preflight_timeline` for the timeline part (G3).
 
 The SDK/CLI wiring lands later (G4); the older top-level ``variant_of`` /
 ``primary`` prompt controls stay in :mod:`astrid.sdk.invocation` until G4
@@ -12,6 +13,7 @@ deletes them, so nothing here is imported by the live path yet.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from typing import Any, Mapping
@@ -24,13 +26,21 @@ __all__ = [
     "SCHEMA_VERSION",
     "SCHEMA",
     "Destination",
+    "TimelinePreflight",
     "parse",
     "resolve_variant",
+    "preflight_timeline",
     "INVALID_DESTINATION",
     "PROMOTE_NEEDS_VARIANT_OF",
     "UNKNOWN_GENERATION",
     "UNKNOWN_VARIANT",
     "OTHER_PROJECT",
+    "UNKNOWN_TIMELINE",
+    "UNKNOWN_TRACK",
+    "TRACK_KIND_MISMATCH",
+    "INACTIVE_TRACK",
+    "TIME_OUT_OF_RANGE",
+    "SINGLE_OUTPUT_REQUIRED",
 ]
 
 SCHEMA_VERSION = 1
@@ -42,6 +52,15 @@ PROMOTE_NEEDS_VARIANT_OF = "promote_needs_variant_of"
 UNKNOWN_GENERATION = "unknown_generation"
 UNKNOWN_VARIANT = "unknown_variant"
 OTHER_PROJECT = "other_project"
+
+# Timeline refusals (G3). Same stable codes and the same exception family as the
+# lineage refusals above; G6 sets their final wording.
+UNKNOWN_TIMELINE = "unknown_timeline"
+UNKNOWN_TRACK = "unknown_track"
+TRACK_KIND_MISMATCH = "track_kind_mismatch"
+INACTIVE_TRACK = "inactive_track"
+TIME_OUT_OF_RANGE = "time_out_of_range"
+SINGLE_OUTPUT_REQUIRED = "single_output_required"
 
 _OBJECT_ID = re.compile(r"sha256:[0-9a-f]{64}")
 
@@ -296,3 +315,135 @@ def resolve_variant(
         "source_object_id": source_object_id,
         "primary_policy": destination.primary,
     }
+
+
+@dataclass(frozen=True)
+class TimelinePreflight:
+    """What :func:`preflight_timeline` resolved, before anything was admitted.
+
+    ``at`` is the start in timeline seconds, with ``"end"`` already resolved to
+    the named track's end. ``length`` is the hold in seconds, or ``None`` for
+    video and audio, whose hold is the settled output's own duration.
+    """
+
+    at: float
+    length: float | None
+
+
+def _clip_end_seconds(clip: Any) -> float | None:
+    """A clip's end in timeline seconds, or ``None`` when its timing is unusable."""
+    from astrid.core.timeline.duration import clip_timeline_duration
+
+    if not isinstance(clip, Mapping):
+        return None
+    try:
+        return float(clip.get("at", 0)) + clip_timeline_duration(clip)
+    except (TypeError, ValueError):
+        return None
+
+
+def _extent_seconds(clips: Any, track: str | None = None) -> float:
+    """The latest end among ``clips`` (all tracks, or just ``track``), floored at 0."""
+    ends = []
+    for clip in clips if isinstance(clips, (list, tuple)) else ():
+        if track is not None and (not isinstance(clip, Mapping) or clip.get("track") != track):
+            continue
+        end = _clip_end_seconds(clip)
+        if end is not None:
+            ends.append(end)
+    return max(ends, default=0.0)
+
+
+def preflight_timeline(
+    client: Any | None,
+    project: str | None,
+    destination: Destination | None,
+    *,
+    modality: str,
+    output_count: int,
+) -> TimelinePreflight | None:
+    """Check a ``destination``'s timeline part against the current head, read-only.
+
+    Plan 37 (G3). Opens the named timeline once, projects its current bundle
+    through the same :class:`~astrid.sdk.timeline._command_state.State` view
+    ``media_add.add_media`` uses, and refuses with a stable code before any task
+    exists: nothing is admitted, no outbox row is written and nothing is
+    committed. Returns ``None`` when the destination names no timeline, and
+    otherwise the resolved start and the hold's default length.
+    """
+    if destination is None or destination.timeline is None:
+        return None
+    if output_count != 1:
+        raise CapabilityPreconditionError(
+            f"a timeline destination places exactly one output; this request has {output_count}",
+            details={"code": SINGLE_OUTPUT_REQUIRED},
+        )
+    if client is None:
+        raise CapabilityPreconditionError(
+            "timeline destinations require a connected Runtime client"
+        )
+    timeline = destination.timeline["timeline"]
+    track = destination.timeline["track"]
+    at = destination.timeline["at"]
+    hold = destination.timeline.get("for")
+
+    from astrid.sdk.timeline._command_state import State
+    from astrid.sdk.timeline._common import TimelineEditError
+    from astrid.sdk.timeline._recording import active
+    from astrid.sdk.timeline.native_auto_placement import COMPLETION_SECONDS
+    from astrid.sdk.timeline.sync import TimelineSession
+
+    try:
+        session = TimelineSession.open(project, timeline, client=client)
+    except TimelineEditError as error:
+        raise CapabilityPreconditionError(
+            f"timeline {timeline!r} was not found in project {project!r}",
+            details={"code": UNKNOWN_TIMELINE},
+        ) from error
+    with session.outbox.locked():
+        state = session._state()
+    view = State(session._bundle(state))
+
+    lane = view.entity("parent/track:" + track, optional=True)
+    if lane is None:
+        known = ", ".join(row["id"] for row in view.collection("parent", "track")
+                          if isinstance(row, Mapping) and isinstance(row.get("id"), str))
+        raise CapabilityPreconditionError(
+            f"track {track!r} does not exist on timeline {timeline!r}; "
+            f"its tracks are {known or 'none'}",
+            details={"code": UNKNOWN_TRACK},
+        )
+    kind = str(modality).split("/", 1)[0]
+    expected = "audio" if kind == "audio" else "visual"
+    if lane.get("kind") != expected or lane.get("role", "output") != "output":
+        raise CapabilityPreconditionError(
+            f"track {track!r} is not an {expected} output track on timeline {timeline!r}",
+            details={"code": TRACK_KIND_MISMATCH},
+        )
+    if not active(lane):
+        raise CapabilityPreconditionError(
+            f"track {track!r} on timeline {timeline!r} is not active",
+            details={"code": INACTIVE_TRACK},
+        )
+
+    clips = view.collection("parent", "clip")
+    end = _extent_seconds(clips)
+    if at == "end":
+        resolved = _extent_seconds(clips, track)
+    elif isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at):
+        resolved = None
+    else:
+        resolved = float(at)
+    if resolved is None or resolved < 0 or resolved > end:
+        raise CapabilityPreconditionError(
+            f"start {at!r} is outside timeline {timeline!r}, which ends at {end:g} s; "
+            f"use 0 to {end:g} s, or 'end' for the end of track {track!r}",
+            details={"code": TIME_OUT_OF_RANGE},
+        )
+    if hold is not None:
+        length: float | None = float(hold)
+    elif kind == "image":
+        length = float(COMPLETION_SECONDS)
+    else:
+        length = None
+    return TimelinePreflight(at=resolved, length=length)
