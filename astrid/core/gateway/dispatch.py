@@ -647,10 +647,34 @@ def _dispatch_backup(args: list[str]) -> int:
 
 
 def _dispatch_pack(pack: str, args: list[str]) -> int:
-    """Run a declared external-pack command through the Astrid runtime."""
-    from .hivemind import dispatch
+    """Run one installed pack's command: its own CLI first, else the runtime-mapped commands.
 
+    A pack that ships a CLI claims its own route: ``astrid/packs/<pack>/cli.py`` exposing
+    ``build_parser()`` and ``main(argv)`` owns ``astrid <pack> ...``, so its help and its exit codes
+    are the pack's own. Packs without one keep the runtime-mapped commands (``PACK_COMMANDS``), and
+    an installed pack that declares neither is reported as such rather than silently accepted.
+    """
+    from .hivemind import PACK_COMMANDS, dispatch
+
+    cli = _pack_cli_main(pack)
+    if cli is not None and not any(spec.pack == pack for spec in PACK_COMMANDS):
+        return int(cli(args))
     return dispatch(pack, args)
+
+
+def _pack_cli_main(pack: str):
+    """The pack-owned CLI entrypoint for *pack*, or ``None`` when it ships no CLI of its own."""
+    import importlib
+
+    name = f"astrid.packs.{pack}.cli"
+    try:
+        module = importlib.import_module(name)
+    except ModuleNotFoundError as exc:
+        if name == exc.name or name.startswith(f"{exc.name}."):
+            return None
+        raise
+    main = getattr(module, "main", None)
+    return main if callable(main) and hasattr(module, "build_parser") else None
 
 
 def _dispatch_product(args: list[str]) -> int:

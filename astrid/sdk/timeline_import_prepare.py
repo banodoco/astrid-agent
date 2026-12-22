@@ -54,8 +54,14 @@ def _installed_elements(elements: Any) -> list[dict[str, Any]]:
     return [dict(row) for row in rows if isinstance(row, Mapping)]
 
 
-def check_import_manifest(manifest: Mapping[str, Any], *, elements: Any = None) -> dict[str, list[dict[str, Any]]]:
-    """Check a manifest against this installation before any archive bytes are uploaded."""
+def check_import_manifest(manifest: Mapping[str, Any], *, elements: Any = None,
+                          dependencies: list[Mapping[str, Any]] | None = None) -> dict[str, list[dict[str, Any]]]:
+    """Check a manifest against this installation before any archive bytes are uploaded.
+
+    With ``dependencies`` every declared row is still validated, but only those
+    rows are checked against the installation and reported (a legacy manifest's
+    opaque-derived rows are not dependencies; see ``import_differences``).
+    """
     if not isinstance(manifest, Mapping):
         _fail("timeline archive manifest must be a JSON object")
     if manifest.get("format") != FORMAT:
@@ -68,7 +74,8 @@ def check_import_manifest(manifest: Mapping[str, Any], *, elements: Any = None) 
     missing: list[dict[str, Any]] = []
     different: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
-    for index, raw in enumerate(declared):
+
+    def validate(index: int, raw: Any) -> dict[str, Any]:
         if not isinstance(raw, Mapping):
             _fail(f"timeline manifest element {index} must be an object")
         item = dict(raw)
@@ -87,6 +94,10 @@ def check_import_manifest(manifest: Mapping[str, Any], *, elements: Any = None) 
         if key in seen:
             _fail(f"timeline manifest repeats element {key[2]!r}")
         seen.add(key)
+        return item
+
+    def check(item: dict[str, Any]) -> None:
+        key = _descriptor_key(item)
         current = installed_by_key.get(key)
         source = str((current or {}).get("source") or "").lower()
         if key[0].startswith("project_") or "project-pack" in source or source.startswith("project:"):
@@ -99,7 +110,7 @@ def check_import_manifest(manifest: Mapping[str, Any], *, elements: Any = None) 
             if key == ("", "effect", LIVE_SCENE) and not item.get("revision"):
                 continue
             missing.append(item)
-            continue
+            return
         wanted_revision = item.get("revision")
         current_revision = current.get("revision")
         if item.get("pinned"):
@@ -109,6 +120,15 @@ def check_import_manifest(manifest: Mapping[str, Any], *, elements: Any = None) 
                 _fail(f"This timeline pins {key[2]} at a different revision; update Astrid before importing it.")
         elif wanted_revision and current_revision and wanted_revision != current_revision:
             different.append(item)
+
+    if dependencies is None:
+        for index, raw in enumerate(declared):
+            check(validate(index, raw))
+    else:
+        for index, raw in enumerate(declared):
+            validate(index, raw)
+        for row in dependencies:
+            check(dict(row))
     return {"missing_effects": missing, "different_effects": different}
 
 
@@ -140,22 +160,82 @@ def _crosscheck_inventory(bundle: Mapping[str, Any], manifest: Mapping[str, Any]
                            "revision": str(row.get("revision") or "") if pinned else "", "pinned": pinned})
         return result
 
+    def matches(actual_rows: list[dict[str, Any]], declared_rows: list[dict[str, Any]]) -> bool:
+        unmatched = list(declared_rows)
+        if len(actual_rows) != len(declared_rows):
+            return False
+        for actual_row in actual_rows:
+            match = next((row for row in unmatched
+                          if row["kind"] == actual_row["kind"] and row["id"] == actual_row["id"]
+                          and row["pinned"] == actual_row["pinned"]
+                          and (not actual_row["packId"] or row["packId"] == actual_row["packId"])
+                          and (not actual_row["pinned"] or row["revision"] == actual_row["revision"])), None)
+            if match is None:
+                return False
+            unmatched.remove(match)
+        return not unmatched
+
     actual_rows, declared_rows = normalized(actual), normalized(declared)
-    unmatched = list(declared_rows)
-    valid = len(actual_rows) == len(declared_rows)
-    for actual_row in actual_rows:
-        match = next((row for row in unmatched
-                      if row["kind"] == actual_row["kind"] and row["id"] == actual_row["id"]
-                      and row["pinned"] == actual_row["pinned"]
-                      and (not actual_row["packId"] or row["packId"] == actual_row["packId"])
-                      and (not actual_row["pinned"] or row["revision"] == actual_row["revision"])), None)
-        if match is None:
-            valid = False
-            break
-        unmatched.remove(match)
-    if not valid or unmatched:
+    if matches(actual_rows, declared_rows):
+        return actual
+    # Legacy archives counted elements from opaque extension data
+    # (``extension_fields`` / URI-named ``extensions``) before export stopped:
+    # accept only an exact recount of that legacy inventory, and still
+    # return the strict inventory above as the dependency list.
+    from astrid.sdk.timeline_export import inventory_elements
+
+    try:
+        legacy_rows = normalized(inventory_elements(bundle, elements=elements, include_opaque=True))
+    except (TypeError, ValueError, TimelineEditError):
+        legacy_rows = None
+    if legacy_rows is None or not matches(legacy_rows, declared_rows):
         _fail("timeline manifest element inventory does not match timeline.json; refusing a potentially hidden or stale pin")
     return actual
+
+
+def _strict_dependencies(declared: list[Any], actual: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """Return the declared rows the strict inventory also finds, or None when that is every row.
+
+    A legacy manifest also declares rows counted from opaque extension data;
+    those are not dependencies (no phantom missing effects, pins or packs). A
+    strict row without an exact declared twin (an opaque pin of the same
+    element) is checked as the strict walk found it.
+    """
+    used: set[int] = set()
+    result: list[dict[str, Any]] = []
+    for strict in actual:
+        key, pinned = _descriptor_key(strict), bool(strict.get("pinned"))
+        revision = str(strict.get("revision") or "") if pinned else ""
+        match = next((index for index, row in enumerate(declared)
+                      if index not in used and isinstance(row, Mapping)
+                      and _descriptor_key(row)[1:] == key[1:] and (not key[0] or _descriptor_key(row)[0] == key[0])
+                      and bool(row.get("pinned")) == pinned
+                      and (not pinned or str(row.get("revision") or "") == revision)), None)
+        if match is None:
+            result.append(dict(strict))
+        else:
+            used.add(match)
+            result.append(dict(declared[match]))
+    return None if len(used) == len(declared) else result
+
+
+def import_differences(bundle: Mapping[str, Any], manifest: Mapping[str, Any], *,
+                       elements: Any = None) -> dict[str, list[dict[str, Any]]]:
+    """Check the manifest against timeline.json and this installation; report differences.
+
+    Only rows of the strict inventory are dependencies: a legacy manifest's
+    opaque-derived rows are accepted by the cross-check but never reported as
+    missing or different, and never refuse the import.
+    """
+    try:
+        actual = _crosscheck_inventory(bundle, manifest, elements=elements)
+    except (TimelineEditError, ValueError):
+        # The installation's own refusals (format, custom effect, pins) keep
+        # precedence over an inventory mismatch, as before.
+        check_import_manifest(manifest, elements=elements)
+        raise
+    declared = manifest.get("elements", [])
+    return check_import_manifest(manifest, elements=elements, dependencies=_strict_dependencies(declared, actual))
 
 
 def _transcript_documents(transcripts: Any, source_project: str) -> dict[str, dict[str, Any]]:
@@ -194,31 +274,36 @@ def _transcript_documents(transcripts: Any, source_project: str) -> dict[str, di
 
 def _rewrite_transcript_references(value: Any, source_docs: Mapping[str, Mapping[str, Any]], target_project: str,
                                    target_docs: dict[str, dict[str, Any]], seen_refs: set[str]) -> None:
-    if isinstance(value, dict):
-        references = value.get("transcriptReferences")
-        if isinstance(references, dict):
-            if references.get("schema") != TRANSCRIPT_REFERENCES_SCHEMA:
-                _fail("timeline contains unsupported transcriptReferences schema")
-            associations = references.get("associations")
-            if not isinstance(associations, list):
-                _fail("timeline transcriptReferences.associations must be an array")
-            for association in associations:
-                if not isinstance(association, dict) or not isinstance(association.get("documentId"), str):
-                    _fail("timeline contains a malformed transcript association")
-                source_id = association["documentId"]
-                document = source_docs.get(source_id)
-                if document is None:
-                    _fail(f"timeline transcript reference {source_id!r} has no carried transcript")
-                content = document["content"]
-                new_id = _document_id(target_project, str(content["media_id"]), str(content["source_id"]))
-                association["documentId"] = new_id
-                seen_refs.add(source_id)
-                target_docs[new_id] = {"document_id": new_id, "kind": "media.transcript", "content": copy.deepcopy(content)}
-        for child in value.values():
-            _rewrite_transcript_references(child, source_docs, target_project, target_docs, seen_refs)
-    elif isinstance(value, list):
-        for child in value:
-            _rewrite_transcript_references(child, source_docs, target_project, target_docs, seen_refs)
+    """Remap only the declared associations at /parent/config/bundle/transcriptReferences.
+
+    Same-name transcriptReferences data anywhere else is opaque authored
+    data: preserve it verbatim, and neither validate nor rewrite it here.
+    Unsupported shapes at the declared slot still fail closed; export is
+    expected to have refused them already.
+    """
+    parent = value.get("parent") if isinstance(value, dict) else None
+    config = parent.get("config") if isinstance(parent, dict) else None
+    bundle = config.get("bundle") if isinstance(config, dict) else None
+    if not isinstance(bundle, dict) or "transcriptReferences" not in bundle:
+        return
+    references = bundle["transcriptReferences"]
+    if not isinstance(references, dict) or references.get("schema") != TRANSCRIPT_REFERENCES_SCHEMA:
+        _fail("timeline contains unsupported transcriptReferences schema")
+    associations = references.get("associations")
+    if not isinstance(associations, list):
+        _fail("timeline transcriptReferences.associations must be an array")
+    for association in associations:
+        if not isinstance(association, dict) or not isinstance(association.get("documentId"), str):
+            _fail("timeline contains a malformed transcript association")
+        source_id = association["documentId"]
+        document = source_docs.get(source_id)
+        if document is None:
+            _fail(f"timeline transcript reference {source_id!r} has no carried transcript")
+        content = document["content"]
+        new_id = _document_id(target_project, str(content["media_id"]), str(content["source_id"]))
+        association["documentId"] = new_id
+        seen_refs.add(source_id)
+        target_docs[new_id] = {"document_id": new_id, "kind": "media.transcript", "content": copy.deepcopy(content)}
 
 
 def _retarget_text_bindings(source: Mapping[str, Any], copied: dict[str, Any], target_project: str,
@@ -362,8 +447,7 @@ def prepare_import(timeline: Mapping[str, Any] | str | Path, manifest: Mapping[s
         _fail("timeline archive manifest must be a JSON object")
     # Refuse bad/missing effects before building a candidate. Verify that the
     # manifest's list is derived from the actual bundle so pins cannot be hidden.
-    differences = check_import_manifest(manifest, elements=elements)
-    _crosscheck_inventory(source_bundle, manifest, elements=elements)
+    differences = import_differences(source_bundle, manifest, elements=elements)
     _normalize_legacy_internal_assets(source)
     _retarget_owned_descriptor_scopes(source, project)
     target_id = timeline_id or uuid.uuid4().hex
@@ -415,4 +499,4 @@ def prepare_import(timeline: Mapping[str, Any] | str | Path, manifest: Mapping[s
     }
 
 
-__all__ = ["check_import_manifest", "prepare_import"]
+__all__ = ["check_import_manifest", "import_differences", "prepare_import"]

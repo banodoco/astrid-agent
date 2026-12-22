@@ -28,7 +28,7 @@ def _continue(*, output_duration: float = 7, prompt: str = "Continue the shot.",
     if overrides and "guidance" in overrides:
         settings["turbo"] = {"strength": overrides["guidance"]}
     return normalize_request({
-        "version": 2, "prompt": prompt, "duration": output_duration, "continuation": True,
+        "version": 2, "prompt": prompt, "duration": output_duration,
         "media": [{"asset": "source.mp4", "role": "timeline", "modality": "video",
                    "at": {"frame": 0}, "range": [0, 4]}],
         "settings": settings,
@@ -207,7 +207,7 @@ def test_repeated_identical_v2_planning_preserves_workflow_bytes_and_compilation
 
 def _v2_continue(*, settings=None, prompt="Continue the shot."):
     return normalize_request({
-        "version": 2, "prompt": prompt, "duration": 4, "continuation": True,
+        "version": 2, "prompt": prompt, "duration": 4,
         "media": [{"id": "source", "asset": "source.mp4", "role": "timeline", "modality": "video",
                    "at": {"frame": 0}, "range": [0, 2]}],
         "settings": settings or {},
@@ -224,18 +224,23 @@ def test_plan_continuation_edit_refusal_has_no_internal_route(
     from tests.packs.h3_av.test_native_v2_contract import _continuation_refusal_document
 
     raw, _ = _continuation_refusal_document(control, value)
-    # The public planner rejects modifying edits while deriving its spec,
-    # before the sealed-job compiler can report the authored-control refusal.
+    # The first authored operation begins at the end of the source.
+    # Its window is invalid before the sealed-job compiler sees the controls.
     with pytest.raises(H3RequestError) as caught:
         plan_request(
             normalize_request(raw), asset_map={"source": str(valid_h3_av_source)}, out_dir=tmp_path / "plan",
         )
-    assert str(caught.value) == "Extension cannot contain source regeneration"
-    assert caught.value.code == "h3.spec.unsupported_op"
-    assert caught.value.field == "media.edit"
-    assert caught.value.fix == "Use standalone extension"
+    assert str(caught.value) == "Region resolution beyond the source is unsupported"
+    assert caught.value.code == "h3.spec.window"
+    assert caught.value.field == "ops[0]"
+    assert caught.value.fix == "Keep source edits and preservation inside the source window"
+    envelope = caught.value.to_envelope()
+    assert envelope["message"] == str(caught.value)
+    for key in ("code", "field", "fix"):
+        assert envelope[key] == getattr(caught.value, key)
     assert not (tmp_path / "plan" / "plan.json").exists()
-    assert all(name not in str(caught.value).lower() for name in ("native-v2", "lanpaint", "spec-min"))
+    assert not any((tmp_path / "plan").glob("*"))
+    assert all(name not in json.dumps(envelope).lower() for name in ("native-v2", "lanpaint", "spec-min"))
 
 
 @pytest.mark.ffmpeg

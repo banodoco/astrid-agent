@@ -22,7 +22,7 @@ from astrid.packs.vibecomfy.local import pack_images, scan
 
 class _ComfyHandler(BaseHTTPRequestHandler):
     base_dir: Path
-    requested: list[str]
+    requested: list[str] = []
 
     def do_GET(self) -> None:
         self.requested.append(self.path)

@@ -37,3 +37,20 @@ def test_setup_optional_volume_round_trip_retains_the_same_owner(tmp_path, monke
     finally:
         bindings.close()
         holds.close()
+
+
+def test_foreign_kind_cannot_reuse_retained_custody_even_for_cleanup():
+    from types import SimpleNamespace
+
+    import pytest
+
+    bindings = TargetProviderBindings(pack_roots=(), holds=None, credentials=None, environ={})
+    calls = []
+    bindings.provider = SimpleNamespace(operate=lambda *a, **k: calls.append(a))
+    foreign = {"kind": "other", "engine": "comfyui", "preferences": {}}
+    for operation in ("ls", "release", "status"):
+        with pytest.raises(ValueError, match="admitted pack"):
+            bindings.operate(foreign, operation)
+    with pytest.raises(ValueError, match="admitted pack"):
+        bindings.get(**foreign, job=True)
+    assert calls == []

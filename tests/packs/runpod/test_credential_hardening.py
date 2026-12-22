@@ -82,3 +82,22 @@ def test_missing_credential_message_names_reference_and_restart_recovery():
         assert "env:RUNPOD_API_KEY" in message
         assert "RUNPOD_API_KEY" in message
         assert "astrid-runtime restart" in message
+
+def test_retained_host_binding_limits_credentials_and_is_terminal_on_close(monkeypatch):
+    from astrid.core.execution.generic_host import GenericPackHost
+
+    root = Path(__file__).resolve().parents[3] / "astrid/packs/runpod"
+    monkeypatch.setenv("OTHER_KEY", "not-for-runpod")
+    host = GenericPackHost(pack_roots=[root], credential_source={"RUNPOD_API_KEY": SECRET})
+    try:
+        owner = host._host_target_bindings("runpod")
+        assert owner is host._host_target_bindings("runpod")
+        assert owner.pack_roots == (root,)
+        assert "OTHER_KEY" not in owner.environ
+        with pytest.raises(ValueError, match="credential"):
+            owner.credentials("OTHER_KEY")
+        assert owner.credentials("RUNPOD_API_KEY") == SECRET
+    finally:
+        host.shutdown()
+    with pytest.raises(ValueError, match="closed"):
+        owner.get(kind="runpod", engine="comfyui")

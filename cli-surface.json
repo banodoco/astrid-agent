@@ -2909,6 +2909,9 @@
             "--backend": {
               "required": false
             },
+            "--clip": {
+              "required": false
+            },
             "--delivery-audio": {
               "required": false
             },
