@@ -21,6 +21,7 @@ import binascii
 import hashlib
 import io
 import json
+import importlib
 import math
 import multiprocessing
 import os
@@ -33,15 +34,11 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from astrid.core.contracts.errors import AstridError
-from astrid.packs.generation.extensions.points.machine_protocol import (
-    TaggedMachine,
-    parse_machine_tag,
-)
+from astrid.packs.generation.extensions.points.machine_protocol import TaggedMachine
 
 from .failure_reason import Reason, attach_reason, installation_reason
 from .failure_receipt import checkpoint_refusal
@@ -1351,66 +1348,45 @@ def self_termination_command(seconds: float) -> str:
         + "; exec runpodctl remove pod \"$RUNPOD_POD_ID\"' </dev/null >/dev/null 2>&1 &")
 
 
-def _pod_tags(pod: Mapping[str, Any]) -> list[str]:
-    tags = pod.get("tags", ())
-    if isinstance(tags, Mapping):
-        tags = [*tags.keys(), *tags.values()]
-    elif not isinstance(tags, (list, tuple)):
-        tags = (tags,)
-    return [tag for tag in tags if isinstance(tag, str)]
-
-
-def _pod_started_at(pod: Mapping[str, Any], now: float) -> float:
-    """The pod's start as epoch seconds, from its uptime (SDK shape) or creation time (REST shape)."""
-    runtime = pod.get("runtime") if isinstance(pod.get("runtime"), Mapping) else {}
-    uptime = pod.get("uptimeSeconds", runtime.get("uptimeInSeconds"))
-    if type(uptime) is int and uptime >= 0:
-        return now - uptime
-    created = pod.get("createdAt")
-    if isinstance(created, str):
-        return datetime.fromisoformat(created).timestamp()
-    raise RemotePlacementError(f"RunPod pod {pod.get('id')!r} reports neither uptime nor creation time")
-
-
 class RunPodReaper:
     """The ``MachineReaper`` over one RunPod account's pods.
 
-    ``list_pods(api_key)`` returns the account's pod records and
-    ``terminate_pod(api_key, pod_id)`` removes one, returning only after the
-    provider confirms it is gone: runpod-lifecycle's public ``api`` functions
-    by default. A pod is Astrid's only when one of its tags is an Astrid
-    machine tag; every other pod on the account is never listed, so never stopped.
+    ``runpod_lifecycle.machine_tag.list_tagged_pods(api_key)`` returns the
+    account's pods that carry a valid Astrid machine tag, each with its
+    ``machine_tag`` and ``age_seconds``; every other pod is never listed, so
+    never stopped. ``runpod_lifecycle.api.terminate_pod(pod_id=...,
+    api_key=...)`` removes one and returns only once the provider confirms it
+    is gone. A tagged pod whose age the provider does not report is refused
+    rather than judged young or old.
     """
 
-    def __init__(self, api_key: str, *, list_pods: Callable[[str], Sequence[Mapping]] | None = None,
-                 terminate_pod: Callable[[str, str], None] | None = None,
-                 clock: Callable[[], float] = time.time) -> None:
-        if list_pods is None or terminate_pod is None:
-            from runpod_lifecycle import api
-
-            list_pods = list_pods or api.list_pods
-            terminate_pod = terminate_pod or api.terminate_pod
+    def __init__(self, api_key: str, *, clock: Callable[[], float] = time.time) -> None:
         self._api_key = api_key
-        self._list_pods = list_pods
-        self._terminate_pod = terminate_pod
         self._clock = clock
 
     def list_tagged(self) -> list[TaggedMachine]:
+        machine_tag = importlib.import_module("runpod_lifecycle.machine_tag")
+
         now = self._clock()
         machines = []
-        for pod in self._list_pods(self._api_key):
+        for pod in machine_tag.list_tagged_pods(self._api_key):
             if pod.get("desiredStatus") not in ACTIVE_POD_STATUSES:
                 continue
-            parsed = next((parsed for parsed in map(parse_machine_tag, _pod_tags(pod)) if parsed), None)
-            if parsed is None:
-                continue
-            job_id, max_lifetime_s = parsed
-            machines.append(TaggedMachine(str(pod.get("id") or ""), job_id, max_lifetime_s,
-                                          _pod_started_at(pod, now)))
+            age = pod.get("age_seconds")
+            if age is None:
+                raise RemotePlacementError(f"RunPod pod {pod.get('id')!r} reports neither uptime nor creation time")
+            tag = pod["machine_tag"]
+            machines.append(TaggedMachine(str(pod.get("id") or ""), tag["job_id"], tag["max_lifetime_s"], now - age))
         return machines
 
     def stop(self, machine: TaggedMachine) -> bool:
-        self._terminate_pod(self._api_key, machine.id)
+        api = importlib.import_module("runpod_lifecycle.api")
+        CleanupPendingError = importlib.import_module("runpod_lifecycle.errors").CleanupPendingError
+
+        try:
+            api.terminate_pod(pod_id=machine.id, api_key=self._api_key)
+        except CleanupPendingError:
+            return False
         return True
 
 

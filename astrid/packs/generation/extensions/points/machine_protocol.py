@@ -438,7 +438,9 @@ class _PerCall(Machine):
 
 #: Seconds a tagged machine may outlive its declared lifetime before ``reap`` stops it.
 DEFAULT_REAP_GRACE_S = 60.0
-_TAG_PREFIX = "astrid.generation.machine/v1:"
+#: Every machine a job starts carries ``v1:<max_lifetime_s>:<job_id>`` — the exact format
+#: ``runpod_lifecycle.machine_tag`` writes and parses, so a reaper reads back what we wrote.
+_TAG_PREFIX = "v1:"
 
 
 def declared_lifetime(policy: Mapping[str, Any]) -> float:
@@ -461,7 +463,7 @@ def machine_tag(job_id: str, max_lifetime_s: float) -> str:
     lifetime = declared_lifetime({MAX_LIFETIME_S: max_lifetime_s})
     if not isinstance(job_id, str) or not job_id.strip():
         raise ValueError("machine tag needs the job identity")
-    return f"{_TAG_PREFIX}{job_id}:{lifetime:g}"
+    return f"{_TAG_PREFIX}{int(lifetime)}:{job_id}"
 
 
 def parse_machine_tag(tag: object) -> tuple[str, float] | None:
@@ -472,12 +474,12 @@ def parse_machine_tag(tag: object) -> tuple[str, float] | None:
     """
     if not isinstance(tag, str) or not tag.startswith(_TAG_PREFIX):
         return None
-    job_id, _, lifetime = tag[len(_TAG_PREFIX):].rpartition(":")
+    lifetime, sep, job_id = tag[len(_TAG_PREFIX):].partition(":")
+    if not sep or not lifetime.isdigit() or lifetime[0] == "0" or not job_id.strip():
+        return None
     try:
         seconds = declared_lifetime({MAX_LIFETIME_S: float(lifetime)})
     except (MachineLifetimeUndeclared, ValueError):
-        return None
-    if not job_id.strip():
         return None
     return job_id, seconds
 

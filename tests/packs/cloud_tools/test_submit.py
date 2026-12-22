@@ -57,6 +57,8 @@ LOOKUPS = ["FunctionGet", "FunctionGetById", "VolumeGetOrCreate"]
 LIMIT_READS = ["FunctionGetById", "FunctionGetSchedulingParams"]
 #: The host's paid-call boundary: the driver crosses it once, immediately before the provider.
 PAID_BOUNDARY = lambda: None  # noqa: E731
+#: The widest argument the deployed stand-in accepts inline (1 GiB); see ``Stub._handle_metadata``.
+MAX_INLINE_OBJECT_BYTES = 1 << 30
 
 
 class Stub:
@@ -103,9 +105,24 @@ class Stub:
         scaler = pb.AutoscalerSettings(min_containers=self.min_containers, max_containers=self.max_containers,
                                        scaledown_window=self.scaledown_window)
         return pb.FunctionGetResponse(
-            function_id="fu-1", handle_metadata=pb.FunctionHandleMetadata(app_id="ap-1"),
+            function_id="fu-1", handle_metadata=self._handle_metadata(),
             function=pb.FunctionData(ranked_functions=[pb.FunctionData.RankedFunction(function=self._function())],
                                      timeout_secs=self.timeout_secs, autoscaler_settings=scaler))
+
+    def _handle_metadata(self):
+        """The deployment's own handle metadata, as a real control plane states it.
+
+        ``MAX_INLINE_OBJECT_BYTES`` is the one limit an offline stand-in must state for itself:
+        the SDK uploads an argument over ``max_object_size_bytes`` — or, for the async ``spawn``
+        this deployment's CPU check uses, over the far narrower ``max_async_object_size_bytes``
+        (8 KiB) — to a blob and then PUTs it to a provider URL, which no stand-in can serve. A
+        deployment that declares a limit wider than every job this suite ships keeps every spawn
+        on the inline path, where the payload arrives with ``FunctionPutInputs`` exactly as the
+        worker's envelope.
+        """
+        return pb.FunctionHandleMetadata(
+            app_id="ap-1", max_object_size_bytes=MAX_INLINE_OBJECT_BYTES,
+            max_async_object_size_bytes=MAX_INLINE_OBJECT_BYTES)
 
     def _function(self):
         """The deployed function: its image, its one GPU request and the retries it would repeat."""
