@@ -1290,6 +1290,251 @@ def test_nodes_restore_links_recipe_checkout_on_worker(tmp_path):
     assert calls[1][1] == ('nodes', 'restore')
 
 
+_RECEIPT = 'astrid.managed-nodes-receipt.v1'
+
+
+def _node_lock(packs):
+    """The managed node lock this workflow's approval pins produce."""
+    lines = []
+    for name, commit in packs.items():
+        lines += [f'[nodepacks."{name}"]', f'url = "https://example.test/{name}.git"',
+                  f'commit = "{commit}"']
+    return '\n'.join(lines) + '\n'
+
+
+def _install_node_checkout(custom_nodes, name, commit, *, detached=False, packed=False):
+    """The Git files a finished restore leaves for one pack, without running Git."""
+    import shutil
+    shutil.rmtree(custom_nodes / name, ignore_errors=True)
+    git = custom_nodes / name / '.git'
+    (git / 'refs/heads').mkdir(parents=True)
+    if detached:
+        (git / 'HEAD').write_text(commit + '\n')
+    else:
+        (git / 'HEAD').write_text('ref: refs/heads/main\n')
+        if packed:
+            (git / 'packed-refs').write_text(f'# pack-refs with: peeled fully-peeled sorted\n{commit} refs/heads/main\n')
+        else:
+            (git / 'refs/heads/main').write_text(commit + '\n')
+
+
+class _NodeLease:
+    """One managed engine root with its locked node packs, lock and node receipt."""
+
+    def __init__(self, tmp_path, packs):
+        self.root = tmp_path / 'engine'
+        self.custom_nodes = self.root / 'runtime/ComfyUI/custom_nodes'
+        self.custom_nodes.mkdir(parents=True)
+        self.packs = dict(packs)
+        for name, commit in self.packs.items():
+            _install_node_checkout(self.custom_nodes, name, commit)
+        self.lock = tmp_path / 'scratch/managed-custom-nodes.lock'
+        self.lock.parent.mkdir(parents=True, exist_ok=True)
+        self.lock.write_text(_node_lock(self.packs))
+        self.lock_sha256 = hashlib.sha256(self.lock.read_bytes()).hexdigest()
+        self.native = []
+        self.prep = self._preparation()
+        self.install_native()
+
+    def _preparation(self):
+        from astrid.core.generation._engine_target_files import _TargetFiles
+
+        files = _TargetFiles(str(self.root))
+        prep = ManagedEnginePreparation.__new__(ManagedEnginePreparation)
+        prep.root = str(self.root)
+        prep.mode = 'align'
+        prep.deadline = time.monotonic() + 60
+        prep.cancelled = lambda: False
+        prep.recipe = SimpleNamespace(
+            sources=[SimpleNamespace(name='vibecomfy', relative_path='runtime/vibecomfy'),
+                     SimpleNamespace(name='comfyui', relative_path='runtime/ComfyUI')],
+            environments=[SimpleNamespace(name='primary', relative_path='runtime/venv')],
+            primary_environment='primary')
+        prep.adapter = SimpleNamespace(join=lambda *parts: str(Path(*parts)),
+                                       venv_python=lambda path: str(Path(path) / 'bin/python'))
+        prep.context = SimpleNamespace(
+            read_json=lambda path, *, deadline: files.read_json(path, deadline=deadline),
+            write_json_atomic=lambda path, value, *, deadline: files.write_json_atomic(path, value, deadline=deadline),
+            ensure_dir=lambda path, *, deadline: files.ensure_dir(path, deadline=deadline))
+        prep._managed_node_packs = tuple(self.packs)
+        prep._managed_nodes_lock_sha256 = self.lock_sha256
+        prep._has_declared_nodes = bool(self.packs)
+        return prep
+
+    def relock(self, packs):
+        """One job's _prepare: write the locked declaration and capture its digest."""
+        self.packs = dict(packs)
+        self.lock.write_text(_node_lock(self.packs))
+        self.lock_sha256 = hashlib.sha256(self.lock.read_bytes()).hexdigest()
+        self.prep._managed_node_packs = tuple(self.packs)
+        self.prep._managed_nodes_lock_sha256 = self.lock_sha256
+
+    def install_native(self, hook=None):
+        def native(program, *args, step):
+            self.native.append(step)
+            if hook is not None:
+                return hook(program, *args, step=step)
+            return SimpleNamespace(stdout='{}' if step == 'pip_bootstrap' else '', stderr='')
+        self.prep._native = native
+
+    def job(self, lockfile=None):
+        """Run one job's node command against this lease and record what it ran."""
+        self.native = []
+        self.prep._command(['nodes', '--non-interactive', 'restore',
+                            '--lockfile', lockfile or str(self.lock)])
+        return list(self.native)
+
+    def receipt(self):
+        return json.loads((self.root / '.astrid-engine/nodes.json').read_text())
+
+
+def _forbid_processes(monkeypatch):
+    import subprocess
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('the node receipt must not spawn a process')
+
+    monkeypatch.setattr(subprocess, 'run', forbidden)
+    monkeypatch.setattr(subprocess, 'Popen', forbidden)
+
+
+def test_nodes_restore_records_receipt_then_a_second_job_runs_no_git_or_pip(tmp_path, monkeypatch):
+    """A restore records the lock digest, pack commits and a clean marker; a warm job runs nothing."""
+    lease = _NodeLease(tmp_path, {'ComfyUI-KJNodes': '1' * 40, 'rgthree-comfy': '2' * 40})
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+    assert lease.receipt() == {'schema': _RECEIPT, 'dirty': False,
+                               'lock_sha256': lease.lock_sha256, 'packs': dict(lease.packs)}
+    # Restore rewrites the lock it was given; the recorded declaration still decides the skip.
+    lease.lock.write_text('# Generated by vibecomfy nodes lock.\n'
+                          + ''.join(f'{name} {commit} https://example.test/{name}.git\n'
+                                    for name, commit in lease.packs.items()))
+    _forbid_processes(monkeypatch)
+    assert lease.job() == []
+
+
+def test_nodes_restore_repeats_for_a_moved_commit(tmp_path):
+    """A pack whose checkout moved off its recorded commit is restored and re-recorded."""
+    name = 'rgthree-comfy'
+    lease = _NodeLease(tmp_path, {name: '2' * 40})
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+    _install_node_checkout(lease.custom_nodes, name, '3' * 40)
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+    assert lease.receipt()['packs'] == {name: '3' * 40}
+
+
+def test_nodes_restore_marker_survives_an_interrupted_restore(tmp_path):
+    """A restore that stops mid-flight flips the dirty marker, so the same lease restores again."""
+    name = 'rgthree-comfy'
+    lease = _NodeLease(tmp_path, {name: '2' * 40})
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+    first_lock = lease.lock_sha256
+    # A later job locks one more pack; its restore is interrupted after the marker is written.
+    _install_node_checkout(lease.custom_nodes, 'ComfyUI-KJNodes', '1' * 40)
+    lease.relock({name: '2' * 40, 'ComfyUI-KJNodes': '1' * 40})
+
+    def interrupted(program, *args, step):
+        if len(lease.native) == 3:
+            raise IntegrityError('restore interrupted')
+        return SimpleNamespace(stdout='{}' if step == 'pip_bootstrap' else '', stderr='')
+
+    lease.install_native(hook=interrupted)
+    with pytest.raises(IntegrityError, match='restore interrupted'):
+        lease.job()
+    assert lease.receipt() == {'schema': _RECEIPT, 'dirty': True, 'packs': {name: '2' * 40},
+                               'lock_sha256': first_lock}
+    # Back on the first lock every recorded fact matches, so the marker alone restores.
+    lease.relock({name: '2' * 40})
+    lease.install_native()
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+    assert lease.receipt() == {'schema': _RECEIPT, 'dirty': False, 'packs': {name: '2' * 40},
+                               'lock_sha256': first_lock}
+
+
+def test_nodes_restore_repeats_for_a_pack_missing_from_the_receipt(tmp_path):
+    """A pack the receipt does not cover restores, even when the lock digest is unchanged."""
+    lease = _NodeLease(tmp_path, {'rgthree-comfy': '2' * 40})
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+    _install_node_checkout(lease.custom_nodes, 'ComfyUI-KJNodes', '1' * 40)
+    lease.prep._managed_node_packs = ('rgthree-comfy', 'ComfyUI-KJNodes')
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+    assert set(lease.receipt()['packs']) == {'rgthree-comfy', 'ComfyUI-KJNodes'}
+
+
+def test_nodes_restore_repeats_when_the_lock_digest_changed(tmp_path):
+    """A job that locks another pack restores, then records the wider lock."""
+    lease = _NodeLease(tmp_path, {'rgthree-comfy': '2' * 40})
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+    _install_node_checkout(lease.custom_nodes, 'ComfyUI-KJNodes', '1' * 40)
+    lease.relock({'rgthree-comfy': '2' * 40, 'ComfyUI-KJNodes': '1' * 40})
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+    assert lease.receipt()['lock_sha256'] == lease.lock_sha256
+
+
+@pytest.mark.parametrize('damage', ['deleted', 'malformed', 'other-lock', 'unreadable-pack', 'symlinked-git'])
+def test_nodes_restore_fails_closed_on_an_unusable_receipt(tmp_path, damage):
+    """Every missing, malformed, mismatched or unattestable fact restores instead of skipping."""
+    import shutil
+
+    name = 'rgthree-comfy'
+    lease = _NodeLease(tmp_path, {name: '2' * 40})
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+    receipt = lease.root / '.astrid-engine/nodes.json'
+    pack = lease.custom_nodes / name
+    if damage == 'deleted':
+        receipt.unlink()
+    elif damage == 'malformed':
+        receipt.write_text('{')
+    elif damage == 'other-lock':
+        receipt.write_text(json.dumps({**lease.receipt(), 'lock_sha256': '0' * 64}))
+    elif damage == 'unreadable-pack':
+        shutil.rmtree(pack / '.git')
+    else:
+        (pack / '.git').rename(pack / 'git-real')
+        (pack / '.git').symlink_to(pack / 'git-real', target_is_directory=True)
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+
+
+@pytest.mark.parametrize('layout', ['ref', 'detached', 'packed-ref', 'gitdir-pointer'])
+def test_checkout_commit_reads_git_files_without_spawning_git(tmp_path, monkeypatch, layout):
+    """Every checkout shape a restore can leave resolves from Git's own files."""
+    from astrid.core.generation.managed_preparation import _checkout_commit
+
+    _forbid_processes(monkeypatch)
+    commit, pack = 'abc123' + '0' * 34, tmp_path / 'pack'
+    _install_node_checkout(tmp_path, 'pack', commit, detached=layout == 'detached', packed=layout == 'packed-ref')
+    if layout == 'gitdir-pointer':
+        (pack / '.git').rename(pack / 'real-git')
+        (pack / '.git').write_text('gitdir: real-git\n')
+    assert _checkout_commit(pack) == commit
+
+
+@pytest.mark.parametrize('state', ['no-git', 'empty-head', 'unknown-ref', 'short-commit', 'symlinked-git',
+                                   'escaped-ref', 'oversized-head'])
+def test_checkout_commit_refuses_unreadable_or_unsafe_git_state(tmp_path, monkeypatch, state):
+    """An unreadable or unsafe checkout is unknown, never a commit the receipt can trust."""
+    from astrid.core.generation.managed_preparation import _checkout_commit
+
+    _forbid_processes(monkeypatch)
+    pack = tmp_path / 'pack'
+    pack.mkdir()
+    if state != 'no-git':
+        (pack / '.git/refs/heads').mkdir(parents=True)
+    if state == 'empty-head':
+        (pack / '.git/HEAD').write_text('')
+    elif state == 'unknown-ref':
+        (pack / '.git/HEAD').write_text('ref: refs/heads/other\n')
+    elif state == 'short-commit':
+        (pack / '.git/HEAD').write_text('abc123\n')
+    elif state == 'symlinked-git':
+        (pack / '.git').rename(pack / 'real-git')
+        (pack / '.git').symlink_to(pack / 'real-git', target_is_directory=True)
+    elif state == 'escaped-ref':
+        (pack / '.git/HEAD').write_text('ref: refs/../../outside\n')
+    elif state == 'oversized-head':
+        (pack / '.git/HEAD').write_text('ref: refs/heads/' + 'x' * 8192 + '\n')
+    assert _checkout_commit(pack) is None
+
+
 @pytest.mark.parametrize('mode', ['align', 'check', 'trust'])
 def test_preparation_probes_compiled_classes_in_every_mode(fetch_volume, mode):
     c = fetch_volume

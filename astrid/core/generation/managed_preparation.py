@@ -28,6 +28,9 @@ from .node_approvals import NodeApproval as NodeApproval
 
 SCHEMA = "astrid.managed-engine-preparation.v1"
 _ENGINE_STOP_TIMEOUT_SECONDS = 30.0
+_NODES_RECEIPT_SCHEMA = "astrid.managed-nodes-receipt.v1"
+_NODES_RECEIPT = ".astrid-engine/nodes.json"
+_COMMIT = re.compile(r"[0-9a-f]{40}")
 _PREPARATION_CONTEXT = ContextVar("astrid_managed_engine_preparation", default=None)
 _NATIVE_STEPS = frozenset({"runtime_inspect", "nodes_restore", "pip_bootstrap", "fetch", "prepare", "doctor", "node_probe"})
 # A preparation can outlive its Python call when a POST may still be accepted
@@ -77,15 +80,79 @@ def _recipe_node_patches(recipe: EngineRecipe) -> dict[str, list[SourcePatch]]:
     return patches_by_pack
 
 
-def _write_managed_nodes_lock(path: Path, nodes: list[dict[str, Any]], recipe: EngineRecipe) -> None:
-    """Write the selected node pins and their recipe-owned source patches."""
+def _read_pointer(path: Path, limit: int = 4096) -> str | None:
+    """Read one small Git pointer file; an oversized or unreadable one is unknown."""
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(limit + 1)
+    except OSError:
+        return None
+    if len(data) > limit:
+        return None
+    try:
+        return data.decode("utf-8").strip()
+    except UnicodeError:
+        return None
+
+
+def _checkout_commit(pack: Path) -> str | None:
+    """Read the commit a pack's checkout is at, straight from its Git files.
+
+    A node receipt must be comparable on an unchanged warm lease without running
+    the process that restore exists to avoid, so Git is never spawned here. Any
+    missing, malformed or unsafe fact is unknown, and the caller restores.
+    """
+    try:
+        marker = pack / ".git"
+        if marker.is_symlink():
+            return None
+        if marker.is_dir():
+            gitdir = marker
+        elif marker.is_file():
+            pointer = _read_pointer(marker)
+            if pointer is None or not pointer.startswith("gitdir: "):
+                return None
+            gitdir = pack / pointer[len("gitdir: "):]
+        else:
+            return None
+        head = _read_pointer(gitdir / "HEAD")
+        if head is None:
+            return None
+        if _COMMIT.fullmatch(head):
+            return head
+        if not head.startswith("ref: "):
+            return None
+        ref = head[len("ref: "):]
+        if not ref.startswith("refs/") or ".." in ref.split("/"):
+            return None
+        loose = gitdir / ref
+        if loose.is_file() and not loose.is_symlink():
+            value = _read_pointer(loose)
+            return value if value is not None and _COMMIT.fullmatch(value) else None
+        packed = _read_pointer(gitdir / "packed-refs", 65536)
+        for line in (packed or "").splitlines():
+            fields = line.split()
+            if len(fields) == 2 and fields[1] == ref and _COMMIT.fullmatch(fields[0]):
+                return fields[0]
+        return None
+    except OSError:
+        return None
+
+
+def _write_managed_nodes_lock(path: Path, nodes: list[dict[str, Any]], recipe: EngineRecipe) -> list[str]:
+    """Write the selected node pins and their recipe-owned source patches.
+
+    Return every pack's directory name in lock order, so the caller records and
+    re-checks exactly the packs this lock selects.
+    """
     patches_by_pack = _recipe_node_patches(recipe)
     sources = {source.name: source for source in recipe.sources}
-    lines = []
+    lines, names = [], []
     for node in nodes:
         name = Path(urlsplit(node["repo"]).path).name.removesuffix(".git")
         if not name or any(c.isspace() or c in "/\\" for c in name):
             raise IntegrityError("managed node name is invalid")
+        names.append(name)
         lines += [f"[nodepacks.{json.dumps(name)}]", f"url = {json.dumps(node['repo'])}",
                   f"commit = {json.dumps(node['commit'])}"]
         from vibecomfy.node_recipes import RECIPE_FIELDS, canonical_recipe
@@ -105,6 +172,7 @@ def _write_managed_nodes_lock(path: Path, nodes: list[dict[str, Any]], recipe: E
                                for patch in patches)
             lines.append(f"patches = [{values}]")
     path.write_text("\n".join(lines) + "\n")
+    return names
 
 
 def _doctor_error_payload(stdout: str) -> dict[str, Any]:
@@ -553,7 +621,12 @@ class ManagedEnginePreparation:
         commands_type = type(engine).requirements.__globals__["VibeComfyCommands"]
         self.scratch.mkdir(parents=True, exist_ok=True)
         lockfile = self.scratch / "managed-custom-nodes.lock"
-        _write_managed_nodes_lock(lockfile, (manifest.get("extra") or {}).get("nodes", []), self.recipe)
+        self._managed_node_packs = tuple(_write_managed_nodes_lock(
+            lockfile, (manifest.get("extra") or {}).get("nodes", []), self.recipe))
+        # Restore rewrites this lock with its own verification facts, so the node
+        # receipt records the digest of the declaration written here, never of
+        # whatever the restore left behind.
+        self._managed_nodes_lock_sha256 = hashlib.sha256(lockfile.read_bytes()).hexdigest()
         approval_file = self.scratch / "managed-code-approvals.json"
         approval_file.write_text(json.dumps(approved_nodes, sort_keys=True), encoding="utf-8")
         # Restore enriches its target lock with verification facts. Its mutable
@@ -992,12 +1065,97 @@ print(json.dumps(compare_runtime(requirements,target=actual)))
         except Exception:  # noqa: BLE001 - keeping logs must never change the step's failure
             return False
 
+    def _nodes_receipt_path(self) -> str:
+        return str(Path(self.root) / _NODES_RECEIPT)
+
+    def _custom_nodes_root(self) -> Path:
+        """The directory a node restore installs the locked packs into."""
+        comfyui = next(source.relative_path for source in self.recipe.sources if source.name == "comfyui")
+        return Path(self.adapter.join(self.root, comfyui, "custom_nodes"))
+
+    def _read_nodes_receipt(self) -> Any:
+        """Read the recorded node state; a missing, unsafe or malformed one is unknown."""
+        from .engine_contracts import DeadlineExceeded
+
+        try:
+            return self.context.read_json(self._nodes_receipt_path(), deadline=self.deadline)
+        except DeadlineExceeded:
+            raise
+        except Exception:  # noqa: BLE001 - anything unreadable falls back to a real restore
+            return None
+
+    def _nodes_restore_needed(self) -> bool:
+        """Whether this job must restore the locked node packs.
+
+        False only for a clean receipt that attests this exact lock and every
+        locked pack at its recorded commit, read without spawning Git. Every
+        other outcome restores: a missing, unsafe or malformed receipt, an
+        unknown pack, a moved commit, a changed lock digest, or a dirty marker
+        left by a restore that did not complete.
+        """
+        packs = getattr(self, "_managed_node_packs", None)
+        lock_sha256 = getattr(self, "_managed_nodes_lock_sha256", None)
+        if packs is None or lock_sha256 is None:
+            return True
+        receipt = self._read_nodes_receipt()
+        if (receipt is None or receipt.get("schema") != _NODES_RECEIPT_SCHEMA
+                or receipt.get("dirty") is not False or receipt.get("lock_sha256") != lock_sha256):
+            return True
+        recorded = receipt.get("packs")
+        if not isinstance(recorded, dict):
+            return True
+        return any(not isinstance(recorded.get(name), str) or not _COMMIT.fullmatch(recorded[name])
+                   or _checkout_commit(self._custom_nodes_root() / name) != recorded[name] for name in packs)
+
+    def _mark_nodes_receipt_dirty(self) -> None:
+        """Flip the dirty marker before a mutation, so an interrupted restore repeats.
+
+        The previous record's facts are kept, so the marker alone repeats the
+        restore rather than the loss of everything the receipt once attested.
+        """
+        if getattr(self, "_managed_nodes_lock_sha256", None) is None:
+            return
+        try:
+            marker = dict(self._read_nodes_receipt() or {})
+            marker.update({"schema": _NODES_RECEIPT_SCHEMA, "dirty": True})
+            self.context.ensure_dir(str(Path(self.root) / ".astrid-engine"), deadline=self.deadline)
+            self.context.write_json_atomic(self._nodes_receipt_path(), marker, deadline=self.deadline)
+        except Exception as error:  # noqa: BLE001 - unrecorded, the next job could skip a broken tree
+            raise IntegrityError("managed node receipt could not be invalidated before restore") from error
+
+    def _record_nodes_receipt(self) -> None:
+        """Record the lock digest, every restored pack's commit and a clean marker."""
+        packs = getattr(self, "_managed_node_packs", None)
+        lock_sha256 = getattr(self, "_managed_nodes_lock_sha256", None)
+        if packs is None or lock_sha256 is None:
+            return
+        commits = {}
+        for name in packs:
+            commit = _checkout_commit(self._custom_nodes_root() / name)
+            if commit is None:
+                # An unattestable pack keeps the dirty marker, so the next job restores.
+                return
+            commits[name] = commit
+        try:
+            self.context.write_json_atomic(self._nodes_receipt_path(),
+                {"schema": _NODES_RECEIPT_SCHEMA, "lock_sha256": lock_sha256, "dirty": False, "packs": commits},
+                deadline=self.deadline)
+        except Exception:  # noqa: BLE001 - the dirty marker stays, so the next job restores
+            import logging
+            logging.getLogger(__name__).debug("managed node receipt was not recorded", exc_info=True)
+
     def _command(self, argv):
         """Run the pinned CLI in its verified installation, through host custody."""
         from .engine_contracts import IntegrityError
         if any(path.is_symlink() or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected
                for path, expected in getattr(self, "_canonical_members", {}).items()):
             raise IntegrityError("managed CLI canonical capsule changed before command")
+        if argv[0] == "nodes":
+            if not self._nodes_restore_needed():
+                # A recorded node receipt already attests this lock and every
+                # pack's commit: an unchanged warm lease runs no git and no pip.
+                return
+            self._mark_nodes_receipt_dirty()
         if argv[0] in {"nodes", "prepare"}:
             from astrid.packs.runpod import attestation
             stamp = attestation._path(self.root, attestation.STAMP)
@@ -1053,6 +1211,8 @@ print(json.dumps(compare_runtime(requirements,target=actual)))
                     if self._declare_storage_inventory():
                         error.add_note(f"see `astrid tasks logs {self.task}` (storage.inventory).")
                 raise
+            if argv[0] == "nodes":
+                self._record_nodes_receipt()
 
     def _doctor(self, argv):
         from astrid.packs.vibecomfy.native_preparation import native_doctor_program
