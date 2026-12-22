@@ -58,6 +58,7 @@ from .remote_placement import (
     RemotePlacementError,
     RemoteRun,
     count_ops,
+    input_cache_command,
     manifest_command,
     sha256_file,
 )
@@ -496,6 +497,11 @@ def generation_command(entry: str | None, remote_root: str, *, mode: str | None,
     active = json.dumps({**dict(active_job or {"run_id": remote_root.rsplit("/", 1)[-1]}), "run_dir": remote_root},
                         sort_keys=True)
     check_entry = entry if entry is not None and entry != WORKFLOW_FILE_ENTRY else ""
+    from .attestation import JOB_ENV
+
+    attestation = f"{POD_VENV}/bin/python -m astrid.packs.runpod.attestation"
+    job_file = shlex.quote(f"{remote_root}/{JOB_NAME}")
+    selection_file = shlex.quote(f"{remote_root}/selection/{SELECTION_MANIFEST}")
     finish = finish_command(remote_root)
     return (
         "set -u\n"
@@ -513,10 +519,14 @@ def generation_command(entry: str | None, remote_root: str, *, mode: str | None,
         f"export ASTRID_PROGRESS_PATH={shlex.quote(f'{remote_root}/{PROGRESS_NAME}')}\n"
         f"export {selection_env(remote_root)}\n"
         f"{extract_selection_command(remote_root)} || {{ finish_logs; exit 3; }}\n"
+        f"export {JOB_ENV}={job_file}\n"
+        f"if ! {attestation} entry {job_file} {selection_file}; then\n"
         f"{POD_VENV}/bin/astrid generate list --json > {listing} || {{ finish_logs; exit 3; }}\n"
         f"{POD_VENV}/bin/python -c {shlex.quote(_ENTRY_CHECK)} {listing} {shlex.quote(check_entry)} {shlex.quote(mode or '')} || {{ finish_logs; exit 3; }}\n"
+        "fi\n"
         f"{line} > {result}\n"
         "rc=$?\n"
+        f"{attestation} timing {job_file}\n"
         "finish_logs\n"
         f"if [ $rc -ne 0 ]; then {POD_VENV}/bin/python -c "
         f"{shlex.quote(Path(__file__).with_name('failure_diagnostics.py').read_text(encoding='utf-8'))} "
@@ -530,18 +540,34 @@ def finish_command(remote_root: str, *, python: str = f"{POD_VENV}/bin/python") 
     """Best-effort declaration, collection and transfer manifest for pod job logs."""
     from astrid.core._shared import run_logs
 
-    source = shlex.quote(Path(run_logs.__file__).read_text(encoding="utf-8"))
+    from .remote_placement import _MANIFEST_SCRIPT
+
+    source = Path(run_logs.__file__).read_text(encoding="utf-8")
     interpreter = shlex.quote(python)
     out = f"{remote_root}/out"
     jobdir = '"$(dirname "$0")"'
-    commands = [
-        f"{interpreter} -c {source} declare {shlex.quote(out)} --name job.stdout --role stdout --path {jobdir}/stdout",
-        f"{interpreter} -c {source} declare {shlex.quote(out)} --name job.stderr --role stderr --path {jobdir}/stderr",
-        f"{interpreter} -c {source} declare {shlex.quote(out)} --name generation.stdout --role stdout --path {shlex.quote(f'{remote_root}/result.json')}",
-        f"{interpreter} -c {source} collect {shlex.quote(out)}",
-        f"{manifest_command(f'{out}/logs', interpreter)} | sed 's/^{MANIFEST_MARK}/LOGS_MANIFEST_SHA256=/'",
-    ]
-    return "( " + "; ".join(commands) + " ) 2>/dev/null || true"
+    program = (
+        "import sys, types\n"
+        "logs = types.ModuleType('_astrid_run_logs')\n"
+        "sys.modules[logs.__name__] = logs\n"
+        f"exec({source!r}, logs.__dict__)\n"
+        "out, jobdir, result = sys.argv[1:]\n"
+        "commands = [\n"
+        "    ['declare', out, '--name', 'job.stdout', '--role', 'stdout', '--path', jobdir + '/stdout'],\n"
+        "    ['declare', out, '--name', 'job.stderr', '--role', 'stderr', '--path', jobdir + '/stderr'],\n"
+        "    ['declare', out, '--name', 'generation.stdout', '--role', 'stdout', '--path', result],\n"
+        "    ['collect', out],\n"
+        "]\n"
+        "for command in commands:\n"
+        "    try:\n"
+        "        logs.main(command)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "sys.argv = [sys.argv[0], out + '/logs']\n"
+        f"exec({_MANIFEST_SCRIPT.replace(MANIFEST_MARK, LOGS_MANIFEST_MARK)!r}, {{}})\n"
+    )
+    return (f"( {interpreter} -c {shlex.quote(program)} {shlex.quote(out)} {jobdir} "
+            f"{shlex.quote(f'{remote_root}/result.json')} ) 2>/dev/null || true")
 
 
 LOGS_MANIFEST_MARK = "LOGS_MANIFEST_SHA256="
@@ -555,6 +581,16 @@ def _last_marked(text: str, mark: str) -> str | None:
 def _stamp(timing: Any, name: str, **kw: Any) -> None:
     from astrid.core.execution.phase_timing import stamp
     stamp(timing, name, **kw)
+
+
+def _attestation_timing(timing: Any, decision: str, reason: str) -> None:
+    from .attestation import REASONS
+
+    if timing is not None and decision in {"check", "full"} and reason in REASONS:
+        try:
+            timing.pod_phase(f"attestation:{decision}:{reason}")
+        except Exception:  # noqa: BLE001 - optional telemetry cannot change the job outcome
+            pass
 
 
 # ----------------------------------------------------------------------------
@@ -850,6 +886,9 @@ class RunPodMachine:
                     **({"cancelled": cancelled} if cancelled is not None else {}),
                 )
                 _stamp(timing, "preparation_ended_at")
+                for step in prepared.state.steps:
+                    if step.get("step") == "attestation":
+                        _attestation_timing(timing, step["status"], step.get("reason", "unavailable"))
                 if timing is not None:
                     try:
                         timing.paid_started_at = float(prepared.lease.claim["lease"]["started_at"])
@@ -962,22 +1001,39 @@ class RunPodMachine:
         placement, state, ops = adapter.placement, lease.state, lease.claim.ops
         run_id = uuid.uuid4().hex
         remote_root = f"{RUNS_ROOT}/{run_id}"
-        placement._exec_ok(state, f"mkdir -p {shlex.quote(remote_root + '/in')} {shlex.quote(remote_root + '/out')}",
-                           "job directory")
         check_cancelled()
         staging = Path(job.scratch) / "machine"
         staging.mkdir(parents=True, exist_ok=True)
 
+        # One handoff archive replaces the per-file uploads: its directory entries
+        # replace the job-directory exec (Plan 132 CT-11a, re-derived from R17 CT-4).
+        members: list[tuple[str, Path]] = []
+
+        # Keep each job's existing input paths. Only immutable content identities cross jobs,
+        # scoped to this paid claim and verified on the pod before a member is skipped from the
+        # archive (Plan 132 CT-10 on R19).
+        def _remote_input(name: str, local: Path) -> str:
+            return f"in/{name}{''.join(local.suffixes)[-16:]}"
+
+        input_rows = [{"path": _remote_input(name, local), "sha256": sha256_file(local),
+                       "size": local.stat().st_size}
+                      for name, local in sorted(files.items()) if name != "entry_inputs"]
+        cache_root = f"{RUNS_ROOT}/.inputs/{lease.lease.operation_id}"
+        ready = any(step.get("step") == "pod_ready" and step.get("status") == "ready"
+                    for step in state.steps)
+        reused = (placement.reuse_inputs(state, remote_root, cache_root, input_rows)
+                  if input_rows and lease.warm and ready else set())
+        store_rows = [row for row in input_rows if row["path"] not in reused]
         for name, local in sorted(files.items()):
             check_cancelled()
             if name == "entry_inputs":
                 continue  # this controller-side envelope becomes the job's public inputs below
-            remote = f"{remote_root}/in/{name}{''.join(local.suffixes)[-16:]}"
+            remote = f"{remote_root}/{_remote_input(name, local)}"
             if admission:
                 admission["file_sha256"][remote] = admission["input_identity"][name]
-            placement._put_checked(state, local, remote)
-            check_cancelled()
             body["execution"][name] = remote
+            if _remote_input(name, local) not in reused:
+                members.append((_remote_input(name, local), local))
         if job.entry and "entry_inputs" in files:
             from astrid.core.generation.job_inputs import read_archive
             def ship(local):
@@ -985,8 +1041,7 @@ class RunPodMachine:
                 remote = f"{remote_root}/in/entry-{local.name}"
                 if admission:
                     admission["file_sha256"][remote] = sha256_file(local)
-                placement._put_checked(state, local, remote)
-                check_cancelled()
+                members.append((f"in/entry-{local.name}", local))
                 return remote
             archive = files["entry_inputs"]
             body["inputs"] = read_archive(archive, staging / "entry-inputs", map_file=ship)
@@ -1007,20 +1062,52 @@ class RunPodMachine:
         local_job.write_text(json.dumps(body, sort_keys=True, indent=2) + "\n", encoding="utf-8")
         from .failure_diagnostics import graph_facts
         lease.node_ids, lease.node_names = graph_facts(job.inputs.get("source"))
-        check_cancelled()
-        placement._put_checked(state, local_job, f"{remote_root}/{JOB_NAME}")
+        members.append((JOB_NAME, local_job))
         check_cancelled()
         # The active pack selection and the user entry ship with the job; the
         # pod-side run resolves its entry from them only.
         archive, selection = build_selection(job.entry, staging)
-        check_cancelled()
-        placement._put_checked(state, archive, f"{remote_root}/{SELECTION_NAME}")
-        check_cancelled()
-        archive.unlink(missing_ok=True)
+        members.append((SELECTION_NAME, archive))
+        import tarfile
+
+        handoff = staging / "job-inputs.tar"
+        remote_handoff = f"{remote_root}/{handoff.name}"
+        try:
+            # Media is already compressed. Stream one archive with the same member
+            # paths and job envelope, then let the pod upload verify its digest.
+            with tarfile.open(handoff, "w", dereference=True) as payload:
+                for directory in ("in", "out"):
+                    info = tarfile.TarInfo(directory)
+                    info.type, info.mode = tarfile.DIRTYPE, 0o755
+                    payload.addfile(info)
+                for name, local in members:
+                    check_cancelled()
+                    if Path(name).is_absolute() or ".." in Path(name).parts:
+                        raise MachineError(f"unsafe job input path {name!r}")
+                    if local.is_symlink() or not local.is_file():
+                        raise MachineError(f"job input {name!r} is not a regular file")
+                    with local.open("rb") as stream:
+                        info = payload.gettarinfo(fileobj=stream, arcname=name)
+                        info.uid = info.gid = 0
+                        info.uname = info.gname = "root"
+                        info.mode = 0o600
+                        payload.addfile(info, stream)
+            check_cancelled()
+            # put creates its parent directory and waits for pod-side digest verification.
+            placement._put_checked(state, handoff, remote_handoff)
+            check_cancelled()
+        finally:
+            handoff.unlink(missing_ok=True)
+            archive.unlink(missing_ok=True)
         lease.state.note("selection", "shipped", packs=[row["pack_id"] for row in selection["packs"]],
                          entries=[row["id"] for row in selection["entries"]])
-        # The entry check runs inside the job's one command, on the prepared connection.
-        command = generation_command(job.entry, remote_root, mode=job.mode, active_job={
+        # Extract inside the existing detached start: before the cache store and
+        # before the entry check, on the prepared connection.
+        command = (f"tar -xf {shlex.quote(remote_handoff)} -C {shlex.quote(remote_root)} || exit 3\n"
+                   f"rm -f {shlex.quote(remote_handoff)} || exit 3\n")
+        if store_rows:
+            command += input_cache_command("store", remote_root, cache_root, store_rows) + " || exit 3\n"
+        command += generation_command(job.entry, remote_root, mode=job.mode, active_job={
             "run_id": run_id, "task": job.task_id, "attempt": job.attempt_id})
         command = f"export {job.WORKER_DIGEST_ENV}={expected_digest}\n{command}"
         lease.run_dir = remote_root
@@ -1166,6 +1253,14 @@ class RunPodMachine:
             raise MachineError(f"remote generation failed (exit {safe_exit}; "
                                f"category={diagnostic['category']}; code={diagnostic['code']})")
         lines = stdout.splitlines()
+        from .attestation import MARK
+        for line in lines:
+            if line.startswith(MARK) and len(line) <= 512:
+                try:
+                    observed = json.loads(line[len(MARK):])
+                    _attestation_timing(timing, observed["decision"], observed["reason"])
+                except (ValueError, KeyError, TypeError):
+                    pass
         result_line = next((line for line in lines if line.startswith(RESULT_MARK)), None)
         manifest_line = next((line for line in lines if line.startswith(MANIFEST_MARK)), None)
         if result_line is None or manifest_line is None:
@@ -1176,14 +1271,16 @@ class RunPodMachine:
             raise MachineError("remote result is not JSON") from None
         placement._check_deadline("fetch")
         logs_unavailable: dict[str, str] = {}
+        not_fetched: list[dict[str, Any]] = []
         files = self._fetch_verified(ops, f"{run.remote_root}/out", destination, run.scratch,
                                      manifest_line[len(MANIFEST_MARK):].strip(),
-                                     logs_unavailable=logs_unavailable)
+                                     logs_unavailable=logs_unavailable, not_fetched=not_fetched)
         self._checkpoint_installed(run, files)
         state.note("fetch", "done", files=len(files))
         _stamp(timing, "collection_ended_at")
         pid = str(record.get("pid") or "").strip()
         return {"files": files, "result": result if isinstance(result, Mapping) else {},
+                "not_fetched": not_fetched,
                 **({"logs_unavailable": logs_unavailable} if logs_unavailable else {}),
                 **({"policy_notice": run.lease.policy_notice} if run.lease.policy_notice is not None else {}),
                 "manifest_sha256": manifest_line[len(MANIFEST_MARK):].strip(),
@@ -1271,17 +1368,26 @@ class RunPodMachine:
     @staticmethod
     def _fetch_verified(ops: Any, remote_dir: str, destination: Path, scratch: Path,
                         manifest_digest: str, *,
-                        logs_unavailable: dict[str, str] | None = None) -> dict[str, str]:
+                        logs_unavailable: dict[str, str] | None = None,
+                        not_fetched: list[dict[str, Any]] | None = None) -> dict[str, str]:
         """Copy one pod folder back, every file against its digest manifest.
 
         The manifest is downloaded and checked against the digest the pod
         printed, then each file is downloaded over the same pod-agent transport,
         rejecting unsafe paths and any digest or size mismatch. Returns
         ``{relative path: local path}``. Shared by the output fetch and any
-        later folder fetch (the failure folder). On success, passing
-        ``logs_unavailable`` verifies all non-log outputs first, then attempts
-        each log once; only verified log bytes are installed in the destination.
+        later folder fetch (the failure folder).
+
+        A completed result supplies ``not_fetched``: the authenticated pod
+        inventory is the signed list of everything the pod kept, the result
+        manifest (``manifest.json``) is fetched first, and only the entries it
+        declares are collected. Every inventory row the job leaves behind is
+        reported as ``not_fetched`` with its digest. Optional logs follow the
+        result on their existing bounded per-file path; passing
+        ``logs_unavailable`` keeps optional log failures separate, and only
+        verified bytes are installed in the destination.
         """
+        scratch.mkdir(parents=True, exist_ok=True)
         manifest_local = scratch / MANIFEST_NAME
         ops.get(f"{remote_dir}/{MANIFEST_NAME}", manifest_local)
         count_ops(ops, "hash_passes")
@@ -1294,6 +1400,22 @@ class RunPodMachine:
         destination = Path(destination)
         destination.mkdir(parents=True, exist_ok=True)
 
+        def discard(path: Path) -> None:
+            try:
+                relative = path.relative_to(destination)
+            except ValueError:
+                return
+            if ".." in relative.parts:  # an unsafe manifest path never wrote here
+                return
+            path.unlink(missing_ok=True)
+            parent = path.parent
+            while parent != destination:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+
         def fetch_file(relative: str, root: Path) -> Path:
             entry = recorded[relative]
             parts = Path(relative).parts
@@ -1301,32 +1423,101 @@ class RunPodMachine:
                     or ".." in parts or relative != Path(relative).as_posix()):
                 raise DigestMismatch(f"pod manifest names an unsafe path: {relative!r}")
             local = root / relative
-            local.parent.mkdir(parents=True, exist_ok=True)
-            ops.get(f"{remote_dir}/{relative}", local)
-            count_ops(ops, "hash_passes")
-            if sha256_file(local) != entry.get("sha256") or local.stat().st_size != entry.get("size"):
-                local.unlink(missing_ok=True)
-                raise DigestMismatch(f"downloaded {relative} does not match the pod manifest")
+            # Stage the transfer beside the destination: ``ops.get`` can write
+            # part of a file before it fails, and unverified bytes must never
+            # reach the destination the callers keep.
+            with TemporaryDirectory(dir=scratch) as staging:
+                staged = Path(staging) / relative
+                staged.parent.mkdir(parents=True, exist_ok=True)
+                ops.get(f"{remote_dir}/{relative}", staged)
+                count_ops(ops, "hash_passes")
+                if sha256_file(staged) != entry.get("sha256") or staged.stat().st_size != entry.get("size"):
+                    raise DigestMismatch(f"downloaded {relative} does not match the pod manifest")
+                local.parent.mkdir(parents=True, exist_ok=True)
+                staged.replace(local)
             return local
 
         files: dict[str, str] = {}
+        if not_fetched is not None:
+            from astrid.core._shared.result_manifest import RESULT_MANIFEST_NAME
+
+            def relative_path(value: Any) -> str:
+                if (not isinstance(value, str) or not Path(value).parts
+                        or Path(value).is_absolute() or ".." in Path(value).parts
+                        or value != Path(value).as_posix()):
+                    raise DigestMismatch(f"pod manifest names an unsafe path: {value!r}")
+                return value
+
+            # Validate the whole signed inventory, including rows not downloaded.
+            for name, entry in recorded.items():
+                relative_path(name)
+                if (not isinstance(entry, Mapping)
+                        or not isinstance(entry.get("sha256"), str)
+                        or re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]) is None
+                        or type(entry.get("size")) is not int or entry["size"] < 0):
+                    raise DigestMismatch(f"pod manifest has invalid metadata: {name!r}")
+            if RESULT_MANIFEST_NAME not in recorded:
+                raise MachineError("remote job reported no result manifest")
+            try:
+                # Authenticate the result manifest first, then collect only its entries.
+                files[RESULT_MANIFEST_NAME] = str(fetch_file(RESULT_MANIFEST_NAME, destination))
+                payload = json.loads((destination / RESULT_MANIFEST_NAME).read_text(encoding="utf-8"))
+                outputs = payload.get("outputs") if isinstance(payload, Mapping) else None
+                if not isinstance(outputs, list):
+                    raise MachineError("result manifest outputs must be a list")
+                selected: set[str] = set()
+                for output in outputs:
+                    if not isinstance(output, Mapping):
+                        raise MachineError("result manifest output must be an object")
+                    parent = relative_path(output.get("path"))
+                    children = output.get("entries")
+                    if children is None:
+                        names = [parent]
+                    else:
+                        if not isinstance(children, list):
+                            raise MachineError("result manifest directory entries must be a list")
+                        names = []
+                        for child in children:
+                            if not isinstance(child, Mapping):
+                                raise MachineError("result manifest directory entry must be an object")
+                            names.append(parent + "/" + relative_path(child.get("path")))
+                    for name in names:
+                        if name not in recorded:
+                            raise DigestMismatch(f"result manifest names an unrecorded file: {name!r}")
+                        selected.add(name)
+                for name in sorted(selected):
+                    files[name] = str(fetch_file(name, destination))
+            except BaseException:
+                # A failed or refused collection leaves nothing at the destination.
+                for installed in list(files.values()):
+                    discard(Path(installed))
+                raise
         ordered = sorted(recorded)
+        if not_fetched is not None:
+            # Only optional logs remain after the manifest-selected result.
+            ordered = [name for name in ordered if name not in files and name.split("/", 1)[0] == "logs"]
         if logs_unavailable is not None:
             ordered.sort(key=lambda relative: relative.split("/", 1)[0] == "logs")
         for relative in ordered:
             if logs_unavailable is not None and relative.split("/", 1)[0] == "logs":
                 try:
                     # A partial or corrupt log must never appear among delivered outputs.
-                    with TemporaryDirectory(dir=scratch) as staging:
-                        verified = fetch_file(relative, Path(staging))
-                        local = destination / relative
-                        local.parent.mkdir(parents=True, exist_ok=True)
-                        verified.replace(local)
-                    files[relative] = str(local)
+                    files[relative] = str(fetch_file(relative, destination))
                 except Exception as exc:  # noqa: BLE001 - optional logs cannot change a completed result
                     logs_unavailable[relative] = type(exc).__name__
             else:
-                files[relative] = str(fetch_file(relative, destination))
+                try:
+                    files[relative] = str(fetch_file(relative, destination))
+                except BaseException:
+                    # A failed output fetch leaves nothing at the destination.
+                    for installed in list(files.values()):
+                        discard(Path(installed))
+                    discard(destination / relative)
+                    raise
+        if not_fetched is not None:
+            not_fetched.extend({"path": name, "status": "not_fetched",
+                                "sha256": recorded[name]["sha256"], "size": recorded[name]["size"]}
+                               for name in sorted(set(recorded) - set(files)))
         return files
 
     @staticmethod
@@ -1398,8 +1589,14 @@ class RunPodMachine:
                 deadline = min(deadline, transport_deadline)
             run.lease.claim.ops = bounded(deadline, abort_event=abort_event)
             try:
-                verified = placement._canonical_installed(
-                    state, verification_seconds=max(0, deadline - time.monotonic()))
+                comparison_start = len(state.steps)
+                verified = (placement._attested_installed(
+                    state, previous, verification_seconds=max(0, deadline - time.monotonic()))
+                    or placement._canonical_installed(
+                        state, verification_seconds=max(0, deadline - time.monotonic())))
+                for step in state.steps[comparison_start:]:
+                    if step.get("step") == "attestation":
+                        _attestation_timing(run.lease.timing, step["status"], step.get("reason", "unavailable"))
                 # Release verifies again; keep this observation on this attempt
                 # before that later read can replace install_unverified.
                 run.lease.failure_verification = verification_observation(
