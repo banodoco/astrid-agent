@@ -57,7 +57,6 @@ from urllib.parse import quote, urlsplit
 from runtime_protocol import platform
 from runtime_protocol.dirfd import filesystem as filesystem
 from runtime_protocol.errors import ConflictError
-from runtime_protocol.storage import free_disk_floor_bytes
 
 from astrid.core.execution import execution_contract_helpers as _contract_helpers
 from astrid.core.execution import machine_host_custody as _machine_host_custody
@@ -93,6 +92,11 @@ from astrid.core.execution.platform_helpers import (
     process_control_support,
 )
 from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
+from astrid.core.execution.storage_envelope import (
+    StorageEnvelopeError,
+    assert_free_disk_floor,
+    task_executed_remotely,
+)
 from astrid.core.execution.worker_admission import (
     _capability_digest,
     _source_digest_for_roots,
@@ -644,14 +648,6 @@ def _generation_selector_declarations(
     return _naming_generation_selector_declarations(
         record, intent, output_port_resolver=_generation_output_port
     )
-
-
-class StorageEnvelopeError(HostError):
-    """A live attempt exceeded its admitted scratch/output envelope."""
-
-    def __init__(self, message: str, *, diagnostic: Mapping[str, Any]) -> None:
-        super().__init__(message)
-        self.diagnostic = dict(diagnostic)
 
 
 def _cleanup_ephemeral_attempt(root: Path) -> None:
@@ -4284,34 +4280,6 @@ def _collected_log_roots(output_root: Path, attempt: Path) -> tuple[Path, ...]:
     return tuple(sorted(excluded, key=str))
 
 
-def _task_executed_remotely(task_data: Mapping[str, Any]) -> bool:
-    """Whether the admitted spec placed execution on a rented machine.
-
-    Settlement re-derives placement from the immutable task spec (the same
-    ``placement_policy`` run_task dispatches on), so a finished remote job is
-    not re-judged against this host's free-space reserve. Only the
-    materialized ``spec["inputs"]["placement_policy"]`` counts; unreadable
-    or absent placement stays local and keeps the guard.
-    """
-    try:
-        spec = _admitted_task_spec(task_data)
-    except Exception:  # noqa: BLE001 - guard must fail closed to local
-        return False
-    inputs = spec.get("inputs") if isinstance(spec, Mapping) else None
-    if not isinstance(inputs, Mapping):
-        return False
-    policy = inputs.get("placement_policy")
-    if isinstance(policy, str):
-        try:
-            policy = json.loads(policy)
-        except ValueError:
-            return False
-    if not isinstance(policy, Mapping):
-        return False
-    kind = policy.get("kind")
-    return isinstance(kind, str) and kind not in {"", "local", "attached"}
-
-
 def _assert_live_storage_envelope(
     estimate: Mapping[str, int] | None,
     root: Path,
@@ -4324,23 +4292,7 @@ def _assert_live_storage_envelope(
     if storage_floor_exempt:
         return
     if not remote_placement:
-        floor = free_disk_floor_bytes()
-        for volume_path in dict.fromkeys((root, output_root)):
-            if not volume_path.exists():
-                volume_path = root
-            available = int(shutil.disk_usage(volume_path).free)
-            if available < floor:
-                raise StorageEnvelopeError(
-                    f"task storage exhausted: {available / 1e9:.2f} GB free, "
-                    f"below the {floor / 1e9:.2f} GB free-space reserve. Free disk space and try again.",
-                    diagnostic={
-                        "guard": "free_disk_space",
-                        "category": "insufficient_storage",
-                        "available_bytes": available,
-                        "floor_bytes": floor,
-                        **_storage_envelope_measurement(root, output_root),
-                    },
-                )
+        assert_free_disk_floor(root, output_root, measure=_storage_envelope_measurement)
     if estimate is None:
         return
     log_roots = _collected_log_roots(output_root, root)
@@ -4390,7 +4342,7 @@ def _task_storage_envelope(
         return None
     _assert_live_storage_envelope(
         None, root, root / "outputs",
-        remote_placement=_task_executed_remotely(task_data),
+        remote_placement=task_executed_remotely(task_data, admitted_task_spec=_admitted_task_spec),
     )
     estimate = _task_storage_estimate(task_data)
     if estimate is None:

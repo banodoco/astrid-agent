@@ -170,6 +170,46 @@ def _transient_capture_failure(error, capture, observations) -> bool:
     return False
 
 
+def _run_capture_retry_attempts(custody, *, pid, birth, fresh, root_pid, root_handle, actor,
+                                previously_admitted, census_round, new_absences, row, transaction,
+                                decision) -> None:
+    """Bounded synchronous capture retries under the same LIVE/ancestry fences.
+
+    Up to three attempts, sleeping a short backoff between them, and only while
+    the failure stays transient and the next backoff fits the transaction
+    deadline. Records each failed attempt on the retry decision.
+    """
+    for attempt in range(1, 4):
+        if attempt > 1:
+            time.sleep(0.05 * (attempt - 1))
+        prior_failures = len(getattr(custody, "_capture_failure_observations", []))
+        try:
+            custody._register_census_candidate(pid, birth, census=fresh,
+                root_pid=root_pid, root_handle=root_handle, actor=actor,
+                previously_admitted=previously_admitted, census_round=census_round,
+                new_absences=new_absences, _capture_retry=True, _retry_expected=row,
+                _transaction=transaction)
+        except CustodyError as retry_capture_error:
+            next_cause = retry_capture_error.__cause__
+            next_capture = getattr(next_cause, "capture_failure", None)
+            next_observations = getattr(next_cause, "candidate_observations", None)
+            attempt_failures = getattr(custody, "_capture_failure_observations", [])[prior_failures:]
+            inner = attempt_failures[-1] if attempt_failures else None
+            inner_commands = inner.get("failure_command_observations") if isinstance(inner, Mapping) else None
+            decision["attempts"].append({
+                "attempt": attempt, "outcome": "CAPTURE_FAILED",
+                "capture_failure": dict(next_capture) if isinstance(next_capture, Mapping) else None,
+                "descendant_identity": _descendant_identity_evidence(pid, birth, next_observations, inner_commands),
+            })
+            if attempt < 3 and _transient_capture_failure(retry_capture_error, next_capture, next_observations):
+                # Skip remaining attempts when the next backoff would pass the
+                # transaction deadline.
+                if transaction is None or transaction.deadline - time.monotonic() >= 0.05 * attempt:
+                    continue
+            raise
+        break
+
+
 class _PostTokenCandidateTerminal(CustodyError):
     """Successful capture followed by terminal observation; no designation."""
 
@@ -3889,35 +3929,12 @@ class ProcessCustody:
                                     or not fence('retry-pre.identity', retry_pre.get('identity') == pre.get('identity'))):
                                 raise
                             decision.update(stage='retry-registration', retry_registration_started=True)
-                            for attempt in range(1, 4):
-                                if attempt > 1:
-                                    time.sleep(0.05 * (attempt - 1))
-                                prior_failures = len(getattr(self, "_capture_failure_observations", []))
-                                try:
-                                    self._register_census_candidate(pid, birth, census=fresh,
-                                        root_pid=root_pid, root_handle=root_handle, actor=actor,
-                                        previously_admitted=previously_admitted, census_round=census_round,
-                                        new_absences=new_absences, _capture_retry=True, _retry_expected=row,
-                                        _transaction=_transaction)
-                                except CustodyError as retry_capture_error:
-                                    next_cause = retry_capture_error.__cause__
-                                    next_capture = getattr(next_cause, "capture_failure", None)
-                                    next_observations = getattr(next_cause, "candidate_observations", None)
-                                    attempt_failures = getattr(self, "_capture_failure_observations", [])[prior_failures:]
-                                    inner = attempt_failures[-1] if attempt_failures else None
-                                    inner_commands = inner.get("failure_command_observations") if isinstance(inner, Mapping) else None
-                                    decision["attempts"].append({
-                                        "attempt": attempt, "outcome": "CAPTURE_FAILED",
-                                        "capture_failure": dict(next_capture) if isinstance(next_capture, Mapping) else None,
-                                        "descendant_identity": _descendant_identity_evidence(pid, birth, next_observations, inner_commands),
-                                    })
-                                    if attempt < 3 and _transient_capture_failure(retry_capture_error, next_capture, next_observations):
-                                        # Skip remaining attempts when the next
-                                        # backoff would pass the transaction deadline.
-                                        if _transaction is None or _transaction.deadline - time.monotonic() >= 0.05 * attempt:
-                                            continue
-                                    raise
-                                break
+                            _run_capture_retry_attempts(
+                                self, pid=pid, birth=birth, fresh=fresh, root_pid=root_pid,
+                                root_handle=root_handle, actor=actor,
+                                previously_admitted=previously_admitted, census_round=census_round,
+                                new_absences=new_absences, row=row, transaction=_transaction,
+                                decision=decision)
                             decision['stage'] = 'post-retry-owner'
                             if (not fence('post-retry.actor', self.actor.verify() == actor)
                                     or not fence('post-retry.root-handle', self._handles.get(root_pid) == root_handle)):
