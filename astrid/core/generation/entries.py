@@ -721,6 +721,113 @@ def describe_entry(entry_id: str, mode: str | None = None, *, registry: Any = No
     return description if _native else public_description(description)
 
 
+# The data-only point that lets one author entry bind two or more explicit native
+# implementations by qualified entry reference (Plan 17 PG17-1).
+GROUPED_ENTRIES_POINT = 'generation.grouped_entries'
+
+
+def _extension_registry(registry: Any) -> Any:
+    """The extension registry a grouped-entry read uses; the process default when none is given."""
+    if registry is not None:
+        return registry
+    from astrid.core.extensions.registry import ExtensionRegistry
+    return ExtensionRegistry().load()
+
+
+def grouped_entries(*, registry: Any = None) -> list[dict[str, Any]]:
+    """Every ``generation.grouped_entries`` declaration, in contribution order.
+
+    Reads the registry's validated data fields only: no contribution code is imported
+    and no workflow graph is loaded. ``contribution`` and ``pack`` name the manifest
+    the row came from.
+    """
+    rows = []
+    for contribution in _extension_registry(registry).contributions(GROUPED_ENTRIES_POINT):
+        for raw in contribution.fields.get('entries') or ():
+            rows.append({**raw, 'contribution': contribution.id, 'pack': contribution.pack})
+    return rows
+
+
+def _pack_engines(registry: Any) -> dict[str, str]:
+    """The one engine each pack owns, named by its admitted ``generation.engine`` contribution."""
+    engines: dict[str, str] = {}
+    for contribution in registry.contributions('generation.engine'):
+        engines.setdefault(contribution.pack, contribution.id.rsplit('.', 1)[-1])
+    return engines
+
+
+def _implementation_engine(description: Mapping[str, Any], *, engines: Mapping[str, str]) -> str | None:
+    """An implementation's engine, derived from its resolved target entry.
+
+    A workflow entry declares its own engine. An action-backed entry names the pack
+    that owns the action, which is the pack that declares the engine contribution.
+    """
+    declared = description.get('engine')
+    if declared:
+        return str(declared)
+    action = description.get('action')
+    return engines.get(str(action).split('.', 1)[0]) if action else None
+
+def _declared_ports(description: Mapping[str, Any]) -> dict[str, str]:
+    """Every port the target entry declares, across its modes, as name -> normalized type."""
+    ports: dict[str, str] = {}
+    for row in description['mode_descriptions'].values():
+        for port in row['inputs']:
+            ports.setdefault(port['name'], _input_type(port.get('type')))
+    return ports
+
+
+def resolve_grouped_entry(entry_id: str, *, registry: Any = None, mode: str | None = None) -> dict[str, Any]:
+    """One grouped entry with each implementation resolved to its qualified native entry.
+
+    ``registry`` is the extension registry the declarations are read from. Refuses a
+    duplicate implementation id, an implementation whose ``entry`` does not resolve,
+    and an input binding whose target port type differs from the declared type.
+    """
+    registry = _extension_registry(registry)
+    matches = [row for row in grouped_entries(registry=registry) if row['id'] == entry_id]
+    if len(matches) != 1:
+        raise ValueError(f'unknown grouped entry {entry_id!r}')
+    row = matches[0]
+    declared = {port['name']: _input_type(port.get('type')) for port in row.get('inputs') or ()}
+    engines = _pack_engines(registry)
+    seen_ids: set[str] = set()
+    seen_targets: set[str] = set()
+    implementations = []
+    for raw in row['implementations']:
+        name, target = raw['id'], raw['entry']
+        if name in seen_ids:
+            raise ValueError(f'grouped entry {entry_id!r} repeats implementation {name!r}')
+        if target in seen_targets:
+            raise ValueError(f'grouped entry {entry_id!r} binds target {target!r} twice')
+        seen_ids.add(name)
+        seen_targets.add(target)
+        try:
+            description = describe_entry(target, mode=mode, _native=True)
+        except (ValueError, KeyError) as exc:
+            raise ValueError(f'grouped entry {entry_id!r} implementation {name!r} '
+                             f'cannot resolve target {target!r}: {exc}') from exc
+        ports = _declared_ports(description)
+        bindings = {}
+        for port_name, target_port in raw['inputs'].items():
+            if port_name not in declared:
+                raise ValueError(f'grouped entry {entry_id!r} implementation {name!r} binds '
+                                 f'undeclared input {port_name!r}')
+            if target_port not in ports:
+                raise ValueError(f'grouped entry {entry_id!r} implementation {name!r} binds '
+                                 f'{port_name!r} to undeclared target input {target_port!r}')
+            if ports[target_port] != declared[port_name]:
+                raise ValueError(f'grouped entry {entry_id!r} implementation {name!r} binds '
+                                 f'{port_name!r} ({declared[port_name]}) to {target_port!r} '
+                                 f'({ports[target_port]})')
+            bindings[port_name] = target_port
+        implementations.append({'id': name, 'entry': target,
+                                'engine': _implementation_engine(description, engines=engines),
+                                'mode': description.get('mode'), 'bindings': bindings})
+    return {'id': entry_id, 'kind': row['kind'], 'modes': list(row['modes']),
+            'inputs': list(row.get('inputs') or ()), 'implementations': implementations}
+
+
 def describe_workflow(path: Path, mode: str | None = None, *, _native=False, comfy_url: str = '') -> dict[str, Any]:
     """Describe raw/canonical Comfy work; ``comfy_url`` (an attached server) converts UI JSON against its schema."""
     from vibecomfy.entries import draft_entry
