@@ -38,6 +38,7 @@ import json
 import shutil
 import subprocess
 import textwrap
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -69,6 +70,13 @@ from astrid.sdk.task_spec import task_executable_spec
 from tests.packs.rendering.test_clip_render import _digest, _output
 from tests.packs.rendering.test_clip_render_host import clip_case
 from tests.packs.rendering.test_python_element_adapter import pack
+
+# The PG-1 provider-receipt cases run against the same Runtime ledger fixture
+# and helpers as the CR-3 copy-lookup tests, imported so the two files cannot
+# drift apart.
+from runtime_protocol.errors import LeaseError
+
+from tests.packs.rendering.test_clip_render import _lease, _outputs, _settle, ledger
 
 FPS = 10
 W, H = 160, 90
@@ -467,17 +475,25 @@ def test_clip_identity_hashes_the_contract_and_fields_the_binding_names():
     assert identity(binding["ref"], "clip-1", [("source-v2", "1")]) != current
 
 
-# The window-cache tests need a render of the same element that fails after a
-# prior success at another size.  The adapter's pack renders any size, so its
-# entry is extended here with a size-99 rejection for the ``py-square`` element.
+# The window-cache cancellation tests need a render of the same element that
+# fails after a prior success at another size and after a frame was delivered,
+## as a cancelled render does.  The adapter's pack renders any size, so its
+# entry is extended here: a size-99 rejection that delivers one frame before
+# raising, and a size-98 render that delivers one frame and then hangs past the
+# adapter's time limit.
 _REJECT_SIZE_99 = textwrap.dedent('''
 
     _render = render
 
 
     def render(params, *, width, height, fps, frames, assets, media):
-        if int(params.get("size", 20)) == 99:
+        size = int(params.get("size", 20))
+        if size == 99:
+            yield bytes(width * height * 4)
             raise RuntimeError("boom from the fixture element: rejected size")
+        if size == 98:
+            yield bytes(width * height * 4)
+            time.sleep(60)
         yield from _render(params, width=width, height=height, fps=fps, frames=frames, assets=assets, media=media)
 ''')
 
@@ -485,7 +501,7 @@ _REJECT_SIZE_99 = textwrap.dedent('''
 @pytest.fixture
 def py_pack(pack):
     entry = pack / "rendering/python/square.py"
-    entry.write_text(entry.read_text() + _REJECT_SIZE_99)
+    entry.write_text("import time\n" + entry.read_text() + _REJECT_SIZE_99)
     return pack
 
 
@@ -743,6 +759,29 @@ def test_failed_render_of_the_same_element_keeps_the_last_approved_copy(py_pack,
     assert _window_file(again) == last_file and _sha(last_file) == before[last_file]
 
 
+@needs_ffmpeg
+def test_timed_out_render_after_a_frame_leaves_the_last_approved_copy(py_pack, workspace, monkeypatch):
+    """py-square approved at size 20, then 24; a size-98 render that delivers one
+    frame and then hangs is cancelled at its limit and keeps 24's copy."""
+    _resolve(workspace, _timeline(_clip("a", size=20)))
+    resolved, last = _resolve(workspace, _timeline(_clip("a", size=24)))
+    last_file = _window_file(resolved)
+    before = {path: _sha(path) for path in (workspace.parent / "cache").glob("*.mov")}
+    assert len(before) == 2
+
+    with monkeypatch.context() as patched:
+        patched.setenv(python_adapter.TIMEOUT_ENV, "5")
+        with pytest.raises(python_adapter.PythonAdapterError, match="timed out after 5s"):
+            _resolve(workspace, _timeline(_clip("a", size=98)))
+
+    # The cancelled render publishes nothing: no partial copy, no staging file.
+    after = {path: _sha(path) for path in (workspace.parent / "cache").glob("*.mov")}
+    assert after == before
+    again, hit = _resolve(workspace, _timeline(_clip("a", size=24)))
+    assert hit[0]["cache_hit"] is True and hit[0]["cache_key"] == last[0]["cache_key"]
+    assert _window_file(again) == last_file and _sha(last_file) == before[last_file]
+
+
 # -- PG-1 provider-receipt interfaces: landed; pinned to their owning module ---
 #
 # The Plan 128/125 join landed on this lineage (Agent ``release/18/plan-138``
@@ -782,3 +821,45 @@ class ProviderReceiptInterfacesLanded:
             f"{PG1_RUNTIME_RECEIPT_INTERFACE} is missing. The Runtime side of the Plan 128/125 "
             "provider join (EA-2f/g/h) owns this provider receipt"
         )
+
+    def test_fenced_copy_lookup_is_stale_or_missing(self, ledger):
+        """Before a settle, under a stale fence and with an output missing, the
+        lookup presents no current copy; another identity's copy is not current."""
+        service, admit, lookup = ledger
+        task, attempt = admit("first", "a" * 64, 1)
+        assert lookup("a" * 64) is None
+        with pytest.raises(LeaseError):
+            service.settle_attempt(attempt["attempt_id"],
+                                   {**_lease(attempt), "fence": attempt["fence"] + 1,
+                                    "outputs": _outputs("first")}, idempotency_key="wrong-fence")
+        assert lookup("a" * 64) is None
+        _settle(service, attempt, "first")
+        found = lookup("a" * 64)
+        assert found["current"] is True
+        assert found["task"]["task_id"] == task
+        assert set(found["outputs"]) == {"clip_copy", "contact_sheet"}
+        assert lookup("b" * 64)["current"] is False
+        service.cas.path_for(hashlib.sha256(b"first-sheet").hexdigest()).unlink()
+        assert lookup("a" * 64) is None
+
+    def test_newer_identity_fences_a_late_result_and_keeps_the_prior_copy(self, ledger):
+        """A late result for an older identity is fenced; a newer identity that
+        failed keeps the last approved copy until a current one settles."""
+        service, admit, lookup = ledger
+        first, a = admit("first", "a" * 64, 1)
+        _settle(service, a, "first")
+        time.sleep(0.02)
+        _, late = admit("late", "b" * 64, 2)
+        time.sleep(0.02)
+        _, failed = admit("failed", "c" * 64, 3, worker="b")
+        service.fail_attempt(failed["attempt_id"],
+                            {**_lease(failed), "error": {"code": "executor_failed", "message": "fixture failure"}},
+                            idempotency_key="failed-settle")
+        time.sleep(0.02)
+        _settle(service, late, "late")
+        found = lookup("c" * 64)
+        assert found["task"]["task_id"] == first and found["current"] is False
+        newest, attempt = admit("newest", "c" * 64, 3, worker="b")
+        _settle(service, attempt, "newest")
+        assert lookup("c" * 64)["task"]["task_id"] == newest
+        assert lookup("c" * 64)["current"] is True
