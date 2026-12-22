@@ -84,10 +84,12 @@ class FakeContext:
     platform = PLATFORM
     placement = "local"
 
-    def __init__(self, root=ROOT):
+    def __init__(self, root=None):
         self.recipe = recipes.load_recipe("comfyui", PLATFORM)
         self.adapter = FakeAdapter()
-        self.root = root
+        # Resolve the module global at call time: a test may retarget the root by
+        # monkeypatching ``ROOT`` before constructing (test_generation_preparation.py does).
+        self.root = ROOT if root is None else root
         self.models_root = None
         self.events = []
         self.files = {}
@@ -108,7 +110,7 @@ class FakeContext:
         for environment in self.recipe.environments:
             ref = environment.node_lock
             source = next(s for s in self.recipe.sources if s.name == ref.source)
-            self.files[self.adapter.join(root, source.relative_path, ref.path)] = FileFact(True, True, False, 200, ref.sha256)
+            self.files[self.adapter.join(self.root, source.relative_path, ref.path)] = FileFact(True, True, False, 200, ref.sha256)
 
     def record(self, operation, path=None, *, deadline, mutation=False):
         assert deadline <= self.deadline and deadline > time.monotonic()
