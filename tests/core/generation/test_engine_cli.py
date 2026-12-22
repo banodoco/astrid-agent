@@ -687,6 +687,11 @@ def test_unmeasured_managed_preview_does_not_offer_floor_as_peak(tmp_path, monke
 
 def test_managed_volume_peak_and_digest_are_separate_from_free_space(measured_managed_offer, capsys):
     case = measured_managed_offer
+    # R279.2 Option A: only a qualified `<owner>.<engine>` run (or an explicit
+    # `--selection-sha256`) binds the previewed contribution; a bare-engine dry-run
+    # resolves the recipe alone. Exercise the qualified path here so the offer's
+    # `--selection-sha256` binding stays covered.
+    case.args = ['install', 'vibecomfy.comfyui', '--root', str(case.root)]
     offer = managed_preview(case, capsys)
     assert offer['available'] and offer['cost_usd'] == 0 and offer['models_included'] is False
     assert offer['location'] == str(case.root) and offer['estimated_seconds'] == 60

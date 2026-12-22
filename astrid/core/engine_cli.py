@@ -335,12 +335,18 @@ def main(argv=None, *, backend_factory=None):
         args = _parser().parse_args(argv)
         if not math.isfinite(args.deadline) or args.deadline <= 0 or args.deadline > 604800:
             raise RecipeValidationError('deadline must be greater than zero and at most 604800 seconds')
-        if args.selection_sha256 is not None or getattr(args, 'dry_run', False):
+        # R279.2 Option A: a bare-engine run (no `.` in the engine id) with no explicit
+        # --selection-sha256 resolves the recipe alone, as main did; the qualified
+        # `<owner>.<engine>` form and any pinned selection still bind the previewed
+        # contribution. `load_recipe_selection` byte-reads every requirements.packaged_lock,
+        # which the bootstrap bundle cannot carry.
+        if args.selection_sha256 is not None or '.' in args.engine:
             recipe, selection = load_recipe_selection(args.engine, args.platform)
             if args.selection_sha256 is not None and args.selection_sha256 != selection:
                 raise RecipeValidationError('engine selection differs from preview')
         else:
             recipe = load_recipe(args.engine, args.platform)
+            selection = None
         plan = plan_install(recipe, root=_root(args, recipe.engine), placement=args.placement,
                             models_root=getattr(args, 'models_root', None))
         if args.command == 'install':
@@ -360,9 +366,11 @@ def main(argv=None, *, backend_factory=None):
                     disk.update(free_bytes=free, status='ok' if free >= required else 'blocked')
             if args.dry_run:
                 offer = _managed_preview(plan, recipe, args.deadline, selection=selection)
-                print(json.dumps({'plan': _plain(plan), 'recipe': _plain(recipe), 'disk_check': disk,
-                                  'selection_sha256': selection,
-                                  'managed_offer': offer}, sort_keys=True, ensure_ascii=False))
+                payload = {'plan': _plain(plan), 'recipe': _plain(recipe), 'disk_check': disk,
+                           'managed_offer': offer}
+                if selection is not None:
+                    payload['selection_sha256'] = selection
+                print(json.dumps(payload, sort_keys=True, ensure_ascii=False))
                 return 0
             if args.apply is not None:
                 if args.root is None:
