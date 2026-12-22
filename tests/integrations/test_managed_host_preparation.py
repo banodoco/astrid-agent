@@ -89,6 +89,11 @@ def managed_install(session, monkeypatch, request, tmp_path):
                                    'include_h3_model_inventory': getattr(request, 'include_h3_model_inventory', False)})()
     generator = cpu_h3_install.__wrapped__(session, monkeypatch, profile)
     fixture = next(generator)
+    # Real ComfyUI ships ``/custom_nodes/`` in its .gitignore; the tiny witness
+    # must match, or the shipped-node link managed preparation creates there
+    # reads as an uncommitted source change.
+    with (root / 'runtime/ComfyUI/.git/info/exclude').open('a') as excluded:
+        excluded.write('\n/custom_nodes/\n')
     installed_python = root / "runtime/venv/bin/python"
     import vibecomfy
     expected_module = hashlib.sha256(Path(vibecomfy.__file__).read_bytes()).hexdigest()
