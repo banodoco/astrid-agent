@@ -185,6 +185,30 @@ render admission. Remotion renders the tail explicitly, while storage
 estimation, filmstrip snapshots, and visualization extents use the rendered
 clock and retain authored clip intervals for provenance.
 
+### Render destination
+
+`rendering.render` takes an optional `destination` that says *where* the render
+runs, independently of the `selector` that says *how* frames are produced. The
+two are separate choices: the destination never picks the renderer, and the
+renderer never implies a destination. Omitting `destination` keeps today's
+local behaviour, so existing callers are unchanged.
+
+| Destination | Runs on | Approved image |
+|-------------|---------|----------------|
+| `local` (default) | The installed renderer on this machine | none |
+| `rented` | The approved render worker | the digest-pinned base image the retained worker was validated on |
+
+Any other value is refused with the supported list before any transfer or
+spend. A destination is admitted only when it supports every feature the frozen
+timeline needs; a timeline that needs a feature outside its destination's set
+(for example an alpha-stamped ProRes 4444 layer, which the rented image cannot
+publish) is refused with the repair named. The host owns the transport: the
+admission path captures the explicit destination, the approved worker image and
+the closed, digest-pinned asset list from the frozen snapshot, and stages one
+attempt-local render plan. Nothing here contacts a provider, opens a project
+database, or reads a caller path. Preview the resolved plan through the public
+SDK (`astrid.sdk.invocation.preview_managed_render`) before admitting.
+
 ## Inputs
 
 | Name            | Type   | Required | Description |
@@ -195,6 +219,7 @@ clock and retain authored clip intervals for provenance.
 | assets_registry | file   | no       | Optional Hype media asset registry JSON. Pass as the `assets_registry` input when the timeline references media assets. If omitted, the runner supplies an empty registry. |
 | theme           | file   | no       | Optional theme configuration. |
 | selector        | string | no       | Qualified renderer id: `rendering.remotion`, `rendering.ffmpeg`, or `rendering.threejs`. Omit to select `rendering.remotion`. |
+| destination     | string | no       | Optional render destination, independent of `selector`: `local` (default) runs the installed renderer here; `rented` stages the same canonical task on the approved render worker. Any other value is refused with the supported list before any transfer or spend. |
 | backend_config  | JSON   | no       | Object keyed by qualified implementation id. The service forwards only the selected implementation's namespace. |
 | output_name     | string | no       | Plain basename; defaults to `hype.mp4`. `.mov` is admitted only when the timeline has the exact `metadata.astrid_layer.alpha: true` stamp, and an explicit profile must declare MOV/ProRes/`yuva444p12le` plus PCM S16LE/48 kHz/stereo. The video and sidecar outputs use this value. |
 | review | boolean | no | Render-only registered shot names/time at top right plus bottom captions from pinned authored `voiceover_script` bindings. Remotion's default review path uses backend `--scale` to fit the authored canvas inside 640x360 with preserved aspect ratio; the timeline props and authored positions remain canonical, and the actual output profile is probed. These exports show the exact `Low Res Render` marker at top left. Explicit profiles and clean renders retain existing resolution behavior. Caption timing uses the shot interval and is not word-aligned unless explicit admitted speech timing is present. Supported by Remotion and Three.js; FFmpeg rejects it. Gaps display `No shot`, overlaps display all active names. Saved timelines are unchanged. |

@@ -29,7 +29,7 @@ from astrid.packs.rendering.actions.render.remote_render import (
 )
 from astrid.sdk.exceptions import CapabilityValidationError
 from astrid.sdk.invocation import _prepare_managed_render_inputs, preview_managed_render
-from tests.packs.rendering.test_managed_timeline_render import _Runtime, _snapshot
+from tests.packs.rendering.test_managed_timeline_render import _Runtime, _profile, _snapshot
 
 _MEDIA_DIGEST = "a" * 64
 _ALPHA_CONFIG = {
@@ -56,6 +56,20 @@ def _admit(runtime: _Runtime, inputs: dict) -> tuple[dict, dict | None]:
     return _prepare_managed_render_inputs(
         {"timeline_ref": "main", **inputs}, project="demo", _client=runtime
     )
+
+
+def _plan(preview: dict) -> dict:
+    """The staged plan inside a public preview (drops the executor envelope)."""
+    return {key: value for key, value in preview.items() if key not in ("kind", "authority")}
+
+
+def _alpha_profile() -> dict:
+    """The explicit MOV/ProRes/yuva444p12le profile an alpha-stamped layer needs."""
+    profile = _profile()
+    profile.update(
+        container="mov", video_codec="prores", pixel_format="yuva444p12le", audio_codec="pcm_s16le"
+    )
+    return profile
 
 
 # --- destination resolution -------------------------------------------------
@@ -93,12 +107,12 @@ def test_preview_and_admission_admit_each_supported_destination(
     runtime = _media_runtime()
     inputs = {} if destination is None else {"destination": destination}
 
-    preview = preview_managed_render(inputs, project="demo", client=runtime)
+    preview = preview_managed_render({"timeline_ref": "main", **inputs}, project="demo", client=runtime)
     values, authority = _admit(runtime, inputs)
 
     assert preview["destination"] == expected
     assert values["destination"] == expected
-    assert values["render_destination"] == preview
+    assert values["render_destination"] == _plan(preview)
     assert authority is not None
     # The canonical task is unchanged: one capability, one renderer choice.
     assert preview["capability_id"] == "rendering.render"
@@ -118,7 +132,7 @@ def test_preview_matches_admission_and_creates_no_task() -> None:
     runtime = _media_runtime()
     preview = preview_managed_render({"timeline_ref": "main"}, project="demo", client=runtime)
     values, authority = _admit(runtime, {})
-    assert preview == values["render_destination"]
+    assert _plan(preview) == values["render_destination"]
     assert preview["pins"]["parent_revision_id"] == "parent-default"
     assert preview["pins"]["parent_content_digest"] == "sha256:" + "e" * 64
     assert preview["authority"] if "authority" in preview else True
@@ -221,13 +235,17 @@ def test_stale_snapshot_is_refused() -> None:
 def test_unsupported_feature_is_refused_for_its_destination() -> None:
     runtime = _media_runtime()
     runtime.timeline["config"] = _ALPHA_CONFIG
+    # An alpha-stamped layer is admitted locally as MOV/ProRes/PCM; the rented
+    # destination publishes opaque MP4, so it refuses before any transfer.
+    alpha = {"output_name": "alpha.mov", "profile": _alpha_profile()}
 
     with pytest.raises(CapabilityValidationError, match="unsupported feature\\(s\\): alpha"):
-        _admit(runtime, {"destination": "rented"})
+        _admit(runtime, {"destination": "rented", **alpha})
 
     # The same timeline still renders locally, and the refusal names the repair.
-    values, _ = _admit(runtime, {"destination": "local"})
+    values, _ = _admit(runtime, {"destination": "local", **alpha})
     assert values["render_destination"]["destination"] == "local"
+    assert "alpha" in values["render_destination"]["features"]
     snapshot = _snapshot(runtime)
     with pytest.raises(RenderDestinationRefused) as error:
         prepare_remote_render(snapshot, destination="rented")
