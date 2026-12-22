@@ -1881,6 +1881,87 @@ class RemoteMedia(_RemoteFamily):
             payload["thumbnail_diagnostics"] = [{"code": "thumbnail_extraction_failed", "message": thumbnail_error[:240]}]
         return DomainResult.success(payload, receipt=result.receipt, idempotency_key=result.idempotency_key)
 
+    def import_media_file(self, *, project: str, path: Path, realm="managed_local", idempotency_key=None):
+        """One placeable media import for a single file.
+
+        A file the Runtime can decode as image, video or audio goes through the
+        Runtime's ``media-imports`` route (streamed, catalog-published) with the
+        width, height and duration the Agent probes, and the result names the
+        ``generation_id`` and ``variant_id`` it may be placed by.  Any other
+        file keeps today's objects import and says it is not placeable.  The
+        default idempotency key is derived from the content digest, so importing
+        the same bytes again replays to the same generation.
+        """
+        realm_error = self._managed_realm_error(realm, idempotency_key=idempotency_key)
+        if realm_error is not None:
+            return realm_error
+        if project is None:
+            return DomainResult.failure(ErrorObject("validation_error", "media import requires a project", {"field": "project"}), idempotency_key=idempotency_key or "")
+        path = Path(path).expanduser()
+        if not path.is_file():
+            return DomainResult.failure(ErrorObject("not_found", "media source is unavailable", {}), idempotency_key=idempotency_key or "")
+        from astrid.core.media import MediaProbeError
+        from astrid.sdk.authoring_media import _metadata, _staged_local_media
+
+        try:
+            metadata = _metadata(path)
+        except (MediaProbeError, OSError, ValueError) as exc:
+            return self._import_non_placeable(project=project, path=path, realm=realm,
+                                              idempotency_key=idempotency_key, reason=str(exc))
+        # Content-digest default key: identical bytes replay one generation.
+        key = idempotency_key or "media-" + str(metadata["digest"]).removeprefix("sha256:")
+        try:
+            with _staged_local_media(path, metadata, ValueError(
+                "local media changed during import; retry after the file is saved"
+            )) as payload:
+                response = self._client.import_project_media(
+                    str(project), payload, size=metadata["size"],
+                    media_type=metadata["media_type"], filename=metadata["filename"],
+                    expected_digest=metadata["digest"], idempotency_key=key,
+                    **{name: metadata[name] for name in ("width", "height", "duration_seconds") if name in metadata},
+                )
+        except WorkspaceClientError as exc:
+            return DomainResult.failure(ErrorObject(exc.code, exc.message, exc.details), idempotency_key=key)
+        except ValueError as exc:
+            return DomainResult.failure(ErrorObject("validation_error", str(exc), {}), idempotency_key=key)
+        envelope = _full_mapping(response) or {}
+        nested = envelope.get("data")
+        resource = dict(nested) if isinstance(nested, Mapping) else dict(envelope)
+        digest = resource.get("asset_id") or resource.get("digest") or metadata["digest"]
+        generation_id = resource.get("generation_id")
+        variant_id = resource.get("variant_id")
+        if resource.get("status") not in (None, "completed") or not generation_id or not variant_id:
+            return DomainResult.failure(ErrorObject(
+                "protocol_error",
+                "Runtime media import did not return one completed catalog variant",
+                {"project": str(project), "status": resource.get("status")},
+            ), idempotency_key=key)
+        payload = {
+            **resource,
+            "object_id": resource.get("object_id") or digest,
+            "digest": digest,
+            "filename": resource.get("filename") or metadata["filename"],
+            "generation_id": generation_id,
+            "variant_id": variant_id,
+            "placeable": True,
+        }
+        receipt = envelope.get("receipt")
+        return DomainResult.success(
+            payload,
+            receipt=CommandReceipt.from_dict(receipt) if receipt else None,
+            idempotency_key=key,
+        )
+
+    def _import_non_placeable(self, *, project: str, path: Path, realm, idempotency_key, reason: str):
+        """Keep today's objects import for a file the Runtime cannot decode."""
+        fallback = self.import_file(project=project, path=path, realm=realm, idempotency_key=idempotency_key)
+        if not fallback.ok or not isinstance(fallback.data, Mapping):
+            return fallback
+        return DomainResult.success(
+            {**dict(fallback.data), "placeable": False, "reason": reason[:240]},
+            receipt=fallback.receipt, idempotency_key=fallback.idempotency_key,
+        )
+
     def import_stream(
         self, *, project: str, stream: Any, size: int, filename: str,
         media_type: str = "application/octet-stream", expected_digest: str | None = None,
