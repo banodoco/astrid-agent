@@ -1002,14 +1002,13 @@ def test_real_runtime_document_script_same_alias_rebind_reload_undo_retry_and_ab
     from astrid.sdk.timeline.store import fetch_bundle
     from astrid.sdk.timeline.sync import CommitConflict, TimelineSession
     from astrid.sdk.workspace_client import WorkspaceClient, WorkspaceClientError
-    from tests.helpers.runtime import use_runtime
+    from tests.helpers.runtime import use_runtime, vendored_runtime_commit
     from tests.helpers.trusted_seed import seed_trusted_parent
 
-    monkeypatch.setenv('ASTRID_RUNTIME_CHECKOUT', '/home/user/work/wt/rt-pin-8ea0766f')
     use_runtime()
     from runtime_protocol.service import RuntimeService
     from runtime_protocol.store import RealmStore
-    source_runtime = use_runtime(commit='a0dca16975dfe8f5e762703b99d9791a16cf7fd7')
+    source_runtime = use_runtime(commit=vendored_runtime_commit())
     sys.path.insert(0, str(source_runtime / 'tests'))
     from timeline_commit_film_fixture import build_film_fixture, read_object_from_realm
 
