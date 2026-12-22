@@ -52,6 +52,29 @@ def _import_key(prefix: str, relative: str, *, unique_name: bool = False) -> str
     return key if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~-]{0,255}", key) else f"import-{sha8}"
 
 
+_MEDIA_IMPORT_KINDS = frozenset({"image", "video", "audio"})
+"""The media kinds ``authoring_media._metadata`` probes and the Runtime decodes."""
+
+
+def _folder_import_skip_reason(relative: str) -> str | None:
+    """Why ``astrid media import`` skips a file inside a folder, or ``None``.
+
+    ``relative`` is the file's path inside the imported folder.  Hidden files
+    (any path component starting with ``.``) and files whose name carries no
+    media type are skipped, with a reason, and are counted *before* the first
+    import so a partial failure still reports exactly what was left out.
+    """
+    name = relative.rsplit("/", 1)[-1]
+    if any(part.startswith(".") for part in relative.split("/")):
+        return "hidden file"
+    media_type = mimetypes.guess_type(name)[0]
+    if media_type is None:
+        return "no media type"
+    if media_type.split("/", 1)[0] not in _MEDIA_IMPORT_KINDS:
+        return f"unsupported media type: {media_type}"
+    return None
+
+
 def _vibecomfy_invocation_preflight(
     client: WorkspaceClient,
     spec: Mapping[str, Any],
@@ -1990,9 +2013,18 @@ class RemoteMedia(_RemoteFamily):
         self, *, project: str, directory: Path, realm="managed_local", idempotency_key=None,
         include: Sequence[str] | None = None, recursive: bool = True, dry_run: bool = False,
     ):
+        """Walk a folder and import each media file by its path inside it.
+
+        Every file is keyed by its path inside the folder, so ``a/clip.mp4``
+        and ``b/clip.mp4`` never collide.  Hidden files and files with no media
+        type are skipped with a reason and counted *before* the first import;
+        one result is returned per file, and a failing file is recorded without
+        stopping the walk.  Media files go through :meth:`import_media_file`.
+        """
         realm_error = self._managed_realm_error(realm, idempotency_key=idempotency_key)
         if realm_error is not None:
             return realm_error
+        directory = Path(directory)
         candidates = directory.rglob("*") if recursive else directory.iterdir()
         paths = sorted(path for path in candidates if path.is_file())
         if include is not None:
@@ -2012,24 +2044,41 @@ class RemoteMedia(_RemoteFamily):
                 idempotency_key or "import", path.relative_to(directory).as_posix(),
                 unique_name=name_counts[path.name] == 1,
             )
+        # Classify the whole folder before the first import, so the skipped
+        # files are counted even when a later file fails.
+        walk = [
+            (path.relative_to(directory).as_posix(), path) for path in paths
+        ]
+        skips = {relative: _folder_import_skip_reason(relative) for relative, _ in walk}
         if dry_run:
             return DomainResult.success(
                 [
-                    {
-                        "path": path.relative_to(directory).as_posix(),
-                        "idempotency_key": key_for(path),
-                        "dry_run": True,
-                    }
-                    for path in paths
+                    {"path": relative, "skipped": True, "reason": skips[relative]}
+                    if skips[relative] is not None
+                    else {"path": relative, "idempotency_key": key_for(path), "dry_run": True}
+                    for relative, path in walk
                 ],
                 idempotency_key=idempotency_key or "",
             )
-        items = []
-        for path in paths:
-            result = self.import_file(project=project, path=path, realm=realm, idempotency_key=key_for(path))
-            if not result.ok: return result
-            items.append(result.data)
-        return DomainResult.success(items, idempotency_key=idempotency_key or "")
+        rows: list[dict[str, Any]] = []
+        for relative, path in walk:
+            reason = skips[relative]
+            if reason is not None:
+                rows.append({"path": relative, "skipped": True, "reason": reason})
+                continue
+            result = self.import_media_file(
+                project=project, path=path, realm=realm, idempotency_key=key_for(path)
+            )
+            if result.ok and isinstance(result.data, Mapping):
+                rows.append({"path": relative, **result.data})
+                continue
+            error = result.error.as_dict() if result.error is not None else {
+                "code": "protocol_error",
+                "message": "media import failed without a typed error",
+                "details": {},
+            }
+            rows.append({"path": relative, "failed": True, "error": error})
+        return DomainResult.success(rows, idempotency_key=idempotency_key or "")
     def list(self, project, *, cursor=None, limit=50, kind=None, model=None, target=None, tag=None):
         filters = {
             name: value
