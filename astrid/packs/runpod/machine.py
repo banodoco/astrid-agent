@@ -673,6 +673,12 @@ def _job_manifest_rows(entry: str | None, values: Any, *, mode: str | None = Non
     return tuple(catalog.requirements(described, values).get("models", ()))
 
 
+class _ReaperAccount(NamedTuple):
+    """The reaper's view of the bound RunPod account: only the API key it authenticates with."""
+
+    api_key: str
+
+
 class RunPodMachine:
     """``claim``/``start``/``poll``/``cancel``/``fetch``/``release`` for one host-owned adapter.
 
@@ -692,6 +698,29 @@ class RunPodMachine:
                  observe_mounts: Callable[[str, str], Mapping[str, Any]] | None = None) -> "RunPodMachine":
         return type(self)(adapter, begin=begin, done=done,
                           observe_mounts=observe_mounts or getattr(adapter, "observe_mounts", None))
+
+    def binding(self, *, pack_roots: Any = None, holds: Any = None,
+                credentials: Callable[[str], str], environ: Mapping[str, str] | None = None) -> _ReaperAccount:
+        """The reaper's owner: the account API key, resolved through this provider's namespace.
+
+        The host binds this provider itself, with no admitted task (Plan 133 M8),
+        so only the credential the host's namespace resolves is read; no policy,
+        preferences or lease is consulted.
+        """
+        api_key = credentials("RUNPOD_API_KEY")
+        if not isinstance(api_key, str) or not api_key:
+            raise MachineError("the RunPod reaper requires the RUNPOD_API_KEY credential")
+        return _ReaperAccount(api_key)
+
+    def reaper(self, owner: _ReaperAccount, records: Any) -> Any:
+        """The reaper over the bound owner's RunPod account (see ``RunPodReaper``).
+
+        RunPod tags its own pods, so the host journal's ``records`` are not the
+        feed here: ``RunPodReaper`` lists the account's tagged pods directly.
+        """
+        from .remote_placement import RunPodReaper
+
+        return RunPodReaper(owner.api_key)
 
     def defer_cleanup(self, register: Callable[[Callable[[bool], None]], None]) -> None:
         """Let the host run verified cleanup after its terminal publication.
