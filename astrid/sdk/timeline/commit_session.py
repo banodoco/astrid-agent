@@ -466,6 +466,7 @@ class Timeline(Checkout):
         self._verified_media = []
         self._retry_functions = {}
         self._added_shots = {}
+        self._commit_via = "python"
         self._adopt(bundle)
 
     def _register_asset(self, shot_id, asset, *, replace=False):
