@@ -6949,13 +6949,15 @@ class GenericPackHost(MachineReapMixin):
         """Reclaim one attempt root whose terminal verdict Runtime already holds.
 
         Only scratch this host owns is eligible. A caller-owned ``attempt_root``
-        and any attempt whose terminal publication is still unresolved keep
-        every byte: that spool is the recovery evidence for the outstanding
-        custody. A root that cannot be removed keeps its latched doubt and is
-        left for the next admission, which measures the real bytes.
+        and a caller's ``keep_attempt`` request keep every byte, as does any
+        attempt whose terminal publication is still unresolved: that spool is the
+        recovery evidence for the outstanding custody. A root that cannot be
+        removed keeps its latched doubt and is left for the next admission, which
+        measures the real bytes.
         """
         root = terminal.get("root")
         if (root is None or self.attempt_root is not None
+                or terminal.get("keep_attempt")
                 or not terminal.get("recorded")
                 or terminal.get("evidence_pending") or terminal.get("publication_pending")):
             return False
@@ -11340,6 +11342,7 @@ class GenericPackHost(MachineReapMixin):
         terminal: dict[str, Any] = {
             "task": dict(data), "attempt_id": exact_attempt, "lifetime": lifetime,
             "pump_stop": stop, "cancel_signal": abort, "stage": "admission",
+            "keep_attempt": keep_attempt,
             "completion_lock": completion_lock,
             "lease_diagnostic": {
                 "schema_version": 1,
@@ -11966,7 +11969,11 @@ class GenericPackHost(MachineReapMixin):
                         if owner_changed:
                             terminal["error"] = HostLeaseLost("Runtime publication attempt, fence or epoch changed")
                         else:
-                            runtime_verdict = True
+                            # Runtime -- not this host's own terminal mutation -- holds
+                            # the verdict, so its scratch is reclaimable once recorded.
+                            # A stopping host keeps the spool instead: it is the next
+                            # owner's recovery evidence (R11/H12/H15).
+                            runtime_verdict = not self._shutdown.is_set()
                         break
                     if state == "cancel_requested":
                         terminal["reconcile_cancel"] = True
@@ -12033,7 +12040,6 @@ class GenericPackHost(MachineReapMixin):
                                             status=terminal.get("pending_status", "succeeded"),
                                             settled=terminal.get("pending_status") == "succeeded",
                                             settlement=response)
-                            runtime_verdict = True
                 except Exception as exc:  # noqa: BLE001 - retain custody through Runtime outages
                     if _runtime_authority_refusal(exc, operation="task"):
                         record_publication_refusal(exc)
