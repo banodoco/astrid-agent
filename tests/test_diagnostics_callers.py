@@ -126,8 +126,12 @@ def test_new_failed_job_is_not_hidden_by_prior_direct_journal(tmp_path, monkeypa
     request['metadata']['bootstrap_sha256'] = hashlib.sha256(bootstrap.read_bytes()).hexdigest()
     job = update_job.accept(request)
     assert job['prior_transaction_id'] == prior['operation_id']
+    # The native launch normally records the owned platform descriptor before the
+    # worker runs; this direct call writes the same object ``launch_job`` persists.
+    job_tests._register_worker_for_test(root, job, monkeypatch)
     # Real worker, input validation, shell subprocess, log capture and terminal
-    # result writer. Only the fixture's live owner identity probe is stubbed.
+    # result writer. Only the fixture's live owner identity probe and the OS
+    # job cleanup boundary are stubbed.
     result = update_job.run_job(root, job['operation_id'])
     expected = 'Failed: Bootstrap exited with status 23 without a verified result.'
     assert result['state'] == 'failed'
