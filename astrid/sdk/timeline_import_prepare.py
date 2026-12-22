@@ -108,7 +108,7 @@ def check_import_manifest(manifest: Mapping[str, Any], *, elements: Any = None,
             # Embedded live scenes are built into Astrid and inventoried with
             # an empty pack and revision; there is no pack to install.
             if key == ("", "effect", LIVE_SCENE) and not item.get("revision"):
-                continue
+                return
             missing.append(item)
             return
         wanted_revision = item.get("revision")
