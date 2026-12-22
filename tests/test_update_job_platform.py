@@ -58,7 +58,8 @@ def test_describe_is_durable_and_does_not_register(tmp_path, monkeypatch):
 
 
 def test_linux_launch_exact_transient_argv_and_log_redirection(tmp_path, monkeypatch):
-    # UR-15: no --expand-environment=no (systemd 249 rejects it); a $ in the argv is refused instead.
+    # UR-15: no --expand-environment=no (systemd 249 rejects it); an argv without $ passes through unescaped
+    # (a $ is escaped as $$: see the escaping tests below).
     record = job(tmp_path)
     record["log_path"] = str(Path(record["program_root"]) / "logs 50% 李's" / "update.log")
     command = ["/path with spaces/%h worker", "--arg", "it's 雪 %% \"quoted\""]
