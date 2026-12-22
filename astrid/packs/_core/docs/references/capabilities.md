@@ -228,6 +228,7 @@ Attached readiness means the selected target advertises every exact catalog mode
 | wan-2.2 | video | i2v | cloud | unavailable | wan-2.2 generation is unavailable because this model has not been qualified |
 | wan-2.2 | video | t2v | cloud | unavailable | wan-2.2 generation is unavailable because this model has not been qualified |
 | wan2gp.generate_video | video | — | — | unavailable | wan2gp.generate_video is unavailable because this generation route has not been qualified |
+| wan2gp.generate_video | video | t2v | action | unavailable | wan2gp.generate_video is unavailable because this generation route has not been qualified |
 | z-image | image | i2i | cloud | available | — |
 | z-image | image | i2i | codex | available | — |
 | z-image | image | i2i | local | available | — |

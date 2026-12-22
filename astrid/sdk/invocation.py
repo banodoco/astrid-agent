@@ -1467,7 +1467,11 @@ def _verified_clip_outputs(client: Any, task: Mapping[str, Any], ports: set[str]
 
 def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: str,
                      render_identity: str) -> dict[str, Any] | None:
-    """Select the newest admitted usable copy; a late completion cannot replace it."""
+    """Select the newest admitted usable copy; a late completion cannot replace it.
+
+    A receipt naming no render identity can never be an approved copy, so it is
+    never selected: nothing could bind or declare it.
+    """
     from astrid.packs.rendering.actions.render.task_adapter import CLIP_COPY_CAPABILITY
     from astrid.sdk.pagination import paged_rows
 
@@ -1490,6 +1494,8 @@ def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: st
     ), reverse=True)
     for index, (row, values, _) in enumerate(candidates):
         identity = values.get("expected_identity")
+        if not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity):
+            continue
         # A newer admission of a different identity fences out an old result
         # that had not yet settled; an already settled earlier copy survives failure.
         if any(other_values.get("expected_identity") != identity
@@ -1503,8 +1509,36 @@ def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: st
     return None
 
 
+def _declared_clip_copy(copy: Mapping[str, Any], checked_identity: str) -> tuple[dict[str, Any], str]:
+    """Declare the settled copy and its status from the receipt that verified it."""
+    from astrid.packs.rendering.actions.render.task_adapter import (
+        RenderExportRefused,
+        clip_copy_status,
+        declare_clip_copy,
+    )
+
+    # Only the settled receipt declares an approved copy: the verified
+    # ``clip_copy`` digest is the managed copy and the task's own saved-revision
+    # authority is what its binding names.
+    task = copy["task"]
+    values = task_executable_spec(task)["inputs"]
+    authority = values["timeline_authority"]
+    row = copy["outputs"]["clip_copy"][0]
+    try:
+        declared = declare_clip_copy(
+            identity=copy["render_identity"], authority=authority, clip_id=values["clip"],
+            copy_digest=str(row.get("digest") or row["object_id"]),
+            task_id=str(task.get("task_id") or task.get("id") or ""), attempt_id=task.get("attempt_id"))
+        status = clip_copy_status(
+            declared, timeline_id=authority["timeline_id"], revision_id=authority["parent_revision_id"],
+            clip_id=values["clip"], render_identity=checked_identity)
+    except RenderExportRefused as exc:
+        raise CapabilityInvocationError(str(exc)) from exc
+    return declared, status
+
+
 def _clip_copy_result(client: Any, project: str, copy: Mapping[str, Any], *, reused: bool,
-                      materialize: bool = True) -> InvocationResult:
+                      checked_identity: str, materialize: bool = True) -> InvocationResult:
     from astrid.packs.rendering.actions.render.task_adapter import (
         CLIP_COPY_CAPABILITY,
         CLIP_OUTPUTS,
@@ -1512,7 +1546,9 @@ def _clip_copy_result(client: Any, project: str, copy: Mapping[str, Any], *, reu
     from astrid.sdk.media_handles import _view_root, save_media
 
     task = copy["task"]
-    outputs = {"current": copy["current"], "render_identity": copy["render_identity"], "reused": reused}
+    declared, status = _declared_clip_copy(copy, checked_identity)
+    outputs = {"current": copy["current"], "render_identity": copy["render_identity"], "reused": reused,
+               "managed_copy": declared, "copy_status": status}
     rows = []
     for port, (row, _) in copy["outputs"].items():
         digest = str(row.get("digest") or row["object_id"])
@@ -1572,7 +1608,8 @@ def _invoke_clip_render(client: Any, *, inputs: Mapping[str, Any], project: str 
                   clip_id=frozen["clip"], render_identity=identity)
     copy = lookup_clip_copy(client, **lookup)
     if copy is not None and (copy["current"] or _lookup_only):
-        return _clip_copy_result(client, project, copy, reused=True, materialize=_materialize)
+        return _clip_copy_result(client, project, copy, reused=True, checked_identity=identity,
+                                 materialize=_materialize)
     if _lookup_only:
         return check
     rendered = invoke_stage(
@@ -1585,7 +1622,8 @@ def _invoke_clip_render(client: Any, *, inputs: Mapping[str, Any], project: str 
     copy = lookup_clip_copy(client, **lookup)
     if copy is None or not copy["current"]:
         raise CapabilityInvocationError("clip completion is no longer current or its copy is missing")
-    return _clip_copy_result(client, project, copy, reused=False, materialize=_materialize)
+    return _clip_copy_result(client, project, copy, reused=False, checked_identity=identity,
+                             materialize=_materialize)
 
 
 def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
@@ -1597,6 +1635,9 @@ def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
     Runtime supplies the snapshot and the authenticated task-admission callback.
     No stage waits while its SQLite writer is held. Repeating the request uses
     the same durable check/copy tasks, including after a disconnect or restart.
+    A settled copy is returned as one declared managed copy (``managed_copy``,
+    carrying its copy binding) with the status that binding has for the
+    requested saved revision (``copy_status``: current or stale).
     """
     def invoke_stage(capability_id, *, inputs, idempotency_key, **_):
         task = submit(capability_id, inputs, idempotency_key)
@@ -1619,6 +1660,7 @@ def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
     outputs = result.outputs.get("managed_outputs")
     copy = ({"task_id": result.kernel_task_id, "attempt_id": result.kernel_attempt_id,
              "current": result.outputs["current"], "render_identity": result.outputs["render_identity"],
+             "managed_copy": result.outputs["managed_copy"], "copy_status": result.outputs["copy_status"],
              "outputs": {row["output_port"]: dict(row) for row in outputs}} if outputs else None)
     complete = copy is not None or (lookup_only and task["state"] in {"completed", "succeeded"})
     return {"project_id": authority["project_id"], "timeline_id": authority["timeline_id"],

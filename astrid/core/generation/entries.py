@@ -19,6 +19,10 @@ logger = logging.getLogger(__name__)
 _KINDS = frozenset({'image', 'video', 'audio'})
 # Mode tried first when an entry declares modes but the caller names none, per kind.
 _DEFAULT_MODE_CANDIDATES = {'image': ('t2i',), 'video': ('t2v',), 'audio': ('music',)}
+# The engine every local workflow declaration runs on. ``describe_entry`` states the same
+# default; ``find_entry`` carries it so a resolved entry declares its engine to callers
+# such as ``runpod_engine`` without re-deriving it from the source.
+WORKFLOW_ENGINE = 'comfyui'
 
 
 class MissingRequiredEntryInputsError(ValueError):
@@ -323,8 +327,11 @@ def _find_entry(entry_id: str, *, _discovery: _EntryDiscovery | None = None) -> 
     if len(matches) > 1:
         raise ValueError(f'ambiguous workflow entry {entry_id!r}')
     if matches:
-        return {**matches[0], 'source': 'user-entry'}
-    return next(iter(ready_rows()), None)
+        return {**matches[0], 'source': 'user-entry', 'engine': WORKFLOW_ENGINE}
+    row = next(iter(ready_rows()), None)
+    # A resolved local workflow entry declares its engine, so callers never re-derive it
+    # from a source that is not present on a real row (``describe_entry`` states the same).
+    return None if row is None else {**row, 'engine': WORKFLOW_ENGINE}
 
 
 def _input_type(value: Any) -> str:
@@ -675,7 +682,7 @@ def describe_entry(entry_id: str, mode: str | None = None, *, registry: Any = No
         modes = entry['modes']
         if not modes or entry.get('kind') not in _KINDS:
             raise ValueError(f'entry {entry_id!r} kind or mode requires review')
-        base = {'id': entry_id, 'kind': entry['kind'], 'source': 'workflow', 'engine': 'comfyui',
+        base = {'id': entry_id, 'kind': entry['kind'], 'source': 'workflow', 'engine': WORKFLOW_ENGINE,
                 **({'default_mode': entry['default_mode']} if entry.get('default_mode') in modes else {}),
                 **({'license_notice': entry['license_notice']} if entry.get('license_notice') else {})}
         if entry.get('inputs') and entry.get('contribution'):
@@ -688,7 +695,7 @@ def describe_entry(entry_id: str, mode: str | None = None, *, registry: Any = No
     else:
         modes = list(catalog.modes)
         base = {'id': entry_id, 'kind': catalog.modality, 'source': 'catalog',
-                'engine': 'comfyui' if any('local' in spec.backends for spec in catalog.modes.values()) else None}
+                'engine': WORKFLOW_ENGINE if any('local' in spec.backends for spec in catalog.modes.values()) else None}
         schemas = {name: _catalog_inputs(catalog.modality, spec, name) for name, spec in catalog.modes.items()}
     if mode is not None and mode not in modes:
         raise ValueError(f'entry {entry_id!r} does not support mode {mode!r}')
@@ -1238,9 +1245,12 @@ RUNPOD_PLATFORM = "linux-x86_64-cu130"
 
 @lru_cache(maxsize=1)
 def runpod_engines() -> tuple[str, ...]:
-    """RunPod engines, from the generation.engine recipe rows for the RunPod platform."""
-    from astrid.core.generation.engine_recipe import _index_rows
-    return tuple(row["engine"] for row in _index_rows() if row["platform"] == RUNPOD_PLATFORM)
+    """RunPod engines: one name per generation.engine contribution with a RunPod recipe row.
+
+    Read from the recipe index, which refuses a name that more than one contribution declares.
+    """
+    from astrid.core.generation.engine_recipe import load_recipe_index
+    return tuple(entry.engine for entry in load_recipe_index().entries if entry.platform == RUNPOD_PLATFORM)
 
 
 @lru_cache(maxsize=1)
@@ -1251,7 +1261,10 @@ def engine_table() -> dict[str, Any]:
     table = {}
     for contribution in registry.contributions("generation.engine"):
         engine = registry.entry(contribution)
-        table[getattr(engine, "name", contribution.id.rsplit(".", 1)[-1])] = engine
+        name = getattr(engine, "name", contribution.id.rsplit(".", 1)[-1])
+        if name in table:  # Plan 12 E1: one admitted owner per engine name, never the last loaded
+            raise ValueError(f"two generation.engine contributions claim engine {name!r}")
+        table[name] = engine
     return table
 
 
@@ -1261,24 +1274,35 @@ def requirements(entry: Mapping[str, Any], inputs: Any = None) -> dict[str, Any]
     The entry's engine builds it and validates its own ``extra``.
     """
     carried = entry.get("requirements")
+    name = entry.get("engine")
     if isinstance(carried, Mapping) and {"engine", "base", "models", "extra"} <= set(carried):
+        if name and carried["engine"] != name:
+            raise ValueError(f"entry engine {name!r} differs from its carried {carried['engine']!r} manifest")
         return dict(carried)  # a described entry already carries its manifest
-    engine = engine_table().get(entry.get("engine") or "comfyui")
+    engine = engine_table().get(name or "comfyui")
     if engine is None:
         raise ValueError(f"no generation.engine contribution for {entry.get('engine')!r}")
     return engine.requirements(entry, inputs)
 
 
 def runpod_engine(entry: Mapping[str, Any] | None) -> str:
-    """Choose the preferred RunPod recipe; the machine aligns the job manifest."""
+    """Resolve one admitted RunPod recipe for the entry's declared engine.
+
+    The entry's declared identity wins; a single admitted recipe is
+    unambiguous without one. Never fall back to recipe order, so two
+    engines on one platform resolve by identity and an undecidable
+    request is refused instead of silently picking the first row.
+    """
     from astrid.core.contracts.errors import AstridError
     engines = runpod_engines()
-    if entry is not None and engines:
-        return engines[0]
+    declared = (entry or {}).get("engine")
+    chosen = declared if declared in engines else (engines[0] if declared is None and len(engines) == 1 else None)
+    if entry is not None and chosen is not None:
+        return chosen
     identifier = (entry or {}).get("id")
     raise AstridError(f"No RunPod engine is available for {identifier!r}; nothing was created.",
                       code="runpod_engine_unavailable", field="target",
-                      state_snapshot={"entry": identifier, "engines": list(engines)})
+                      state_snapshot={"entry": identifier, "engine": declared, "engines": list(engines)})
 
 
 def _workflow_description(entry: Mapping[str, Any]) -> dict[str, Any]:

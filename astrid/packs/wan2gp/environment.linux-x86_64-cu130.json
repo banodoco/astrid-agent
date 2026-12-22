@@ -1,0 +1,17 @@
+{
+  "python": "3.12.10",
+  "exclude_newer": "2026-10-19T00:00:00Z",
+  "cuda_index": "cu130",
+  "torch": {
+    "torch": "2.10.0+cu130",
+    "torchvision": "0.25.0+cu130",
+    "torchaudio": "2.10.0+cu130"
+  },
+  "source": {
+    "pin": "wan2gp"
+  },
+  "pins": {
+    "path": "packs/wan2gp/pins.json",
+    "sha256": "3ab6d1b2fdcea48b3a84df1cd9a2ee4dc82b08384d6bf0810dd9629c80ac2c9a"
+  }
+}
