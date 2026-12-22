@@ -393,9 +393,11 @@ def _collection_roots_stamp() -> Any:
     except Exception:  # noqa: BLE001 - an unreadable stamp never matches; re-resolution reports why
         return None
 
-# A media clip (footage or audio file) is not an element: it has no element manifest, and the only
-# params it carries are its audio fades (``MEDIA_PARAMS``).
-MEDIA_CLIP_TYPE = "media"
+# A built-in media clip (footage, audio, image or hold) is not an element: it has no element
+# manifest, and the only params it carries are its audio fades (``MEDIA_PARAMS``). These are the
+# spellings the media recipes accept; keep one home here so the address layer and those recipes
+# cannot drift (#5372).
+MEDIA_CLIP_TYPES = frozenset({"media", "video", "image", "audio", "hold"})
 _MOVED_ELEMENTS = Path(__file__).resolve().parents[1] / "resources" / "moved-elements.json"
 
 
@@ -571,7 +573,7 @@ def _element_schema_once(element: str) -> dict[str, Any] | None:
         from astrid.core.element.registry import clear_default_registry_cache
 
         clear_default_registry_cache()
-    if element == MEDIA_CLIP_TYPE:
+    if element in MEDIA_CLIP_TYPES:
         return {}
     fingerprint = _installed_packs_fingerprint()
     from astrid.core.element.registry import lookup_default_registry
@@ -645,7 +647,7 @@ def element_param_names(element: str, existing: Any = None) -> set[str]:
     """The params a clip of ``element`` takes, for telling params apart from clip-level look fields.
 
     With no resolvable schema, the params the clip already carries (opaque, kept unchanged) stand in."""
-    if element == MEDIA_CLIP_TYPE:
+    if element in MEDIA_CLIP_TYPES:
         return set(MEDIA_PARAMS)
     schema = declared_element_schema(element)
     if schema is None:
@@ -692,7 +694,7 @@ MEDIA_PARAMS = frozenset({"fadeIn", "fadeOut", "fadeInCurve", "fadeOutCurve"})
 
 def declared_params(element: str) -> list[str]:
     """The param names the element takes, sorted (a media clip takes only its fade params)."""
-    if element == MEDIA_CLIP_TYPE:
+    if element in MEDIA_CLIP_TYPES:
         return sorted(MEDIA_PARAMS)
     return sorted(element_schema(element).get("properties") or {})
 

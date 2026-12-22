@@ -382,6 +382,34 @@ def test_a_media_clip_is_not_an_element_and_keeps_its_fade_params():
     assert timeline_address.declared_params("media") == sorted(timeline_address.MEDIA_PARAMS)
 
 
+def test_every_builtin_media_clip_spelling_is_not_an_element_and_keeps_its_fade_params():
+    """The media recipes accept ``media`` plus the ``audio``/``video``/``image``/``hold`` aliases
+    (#5372, F39): every built-in media clip spelling is schema-less here too and takes the fades."""
+    for clip_type in sorted(timeline_address.MEDIA_CLIP_TYPES):
+        assert element_schema(clip_type) == {}
+        assert timeline_address.declared_params(clip_type) == sorted(timeline_address.MEDIA_PARAMS)
+
+
+def test_an_audio_spelled_builtin_media_clip_writes_its_fades_like_media():
+    """A built-in media clip spelled ``audio`` is not an element either, so ``fadeOut`` writes
+    without ``element_pack_not_installed`` (#5372, distinct from #1407)."""
+    data = {
+        "project_id": "p", "timeline_id": "t",
+        "base_parent": {"revision_id": "rev-0"},
+        "parent": {"config": {"theme_overrides": {"visual": {"canvas": {"fps": 30, "width": 1920, "height": 1080}}}}, "clips": []},
+        "placements": [{"shot_id": "A", "occurrence_id": "occ-A", "placement": {"start_ms": 0}, "duration_ms": 4000}],
+        "shots": {"A": {"payload": {"name": "SHOT"}, "internal_timeline": {
+            "tracks": [{"id": "music", "kind": "audio"}],
+            "clips": [{"id": "a-music", "clipType": "audio", "track": "music", "asset": "Q",
+                       "at": 0.0, "from": 0.0, "to": 4.0, "params": {}}],
+            "registry": {"assets": {"Q": {"media_id": "m-q"}}},
+        }}},
+    }
+    clip = Checkout(data).clip("a-music")
+    clip.set(fadeOut=0.02)
+    assert clip.params["fadeOut"] == 0.02
+
+
 def test_text_alias_set_clear_create_and_unchanged_preserve_legacy_data(monkeypatch):
     from astrid.sdk.timeline.validation import FinalCandidateError, validate_final_candidate
     from astrid.sdk.timeline._clip_commands import capture_clip_add

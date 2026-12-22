@@ -5,6 +5,8 @@ import copy
 import math
 import re
 
+from astrid.sdk.timeline_address import MEDIA_CLIP_TYPES
+
 from ._command_state import ABSENT, CommandError, equal
 from ._media_inputs import _verified
 from ._recording import active
@@ -180,8 +182,11 @@ def _clip(ctx, owner, row, limit, kind, verified, *, raw_window=False, bound_tra
     clip_type = row.get('clipType')
     footage = (replacement and kind in ('image', 'video') and
                (clip_type == 'am-footage' or isinstance(row.get('elementRef'), dict)))
-    if ((not footage and clip_type not in ('media', kind) and not (kind == 'image' and clip_type == 'hold'))
-            or not isinstance(row.get('asset'), str)):
+    # The media recipes edit only the built-in media clip spellings (#5372): ``media`` is
+    # kind-agnostic, ``hold`` is an image clip with no source window, and each file kind answers to
+    # its own spelling. The spellings live in one home (``timeline_address.MEDIA_CLIP_TYPES``).
+    accepted = ({"media", kind} | ({"hold"} if kind == "image" else set())) & MEDIA_CLIP_TYPES
+    if (not footage and clip_type not in accepted) or not isinstance(row.get('asset'), str):
         raise CommandError('media edit requires one matching media clip')
     if any(key in row for key in ('asset_id', 'media_id', 'object_id', 'clip_type')):
         raise CommandError('media edit requires one asset selector')
