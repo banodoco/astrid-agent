@@ -245,14 +245,17 @@ def test_verified_lifecycle_records_shim_and_prints_final_hint(tmp_path, monkeyp
         python = old_root / "py/bin/python"
         python.parent.mkdir(parents=True)
         python.touch()
-        backend.old = Version(old_root, python, old_root / "profile.json", {})
+        # A release-1 installation: an R0 selection is refused before the
+        # update or repair runs (astrid/installer/core.py, Installer.run: "R0
+        # requires the copy-only upgrade boundary"; tests/test_installer_r0_entry.py).
+        backend.old = Version(old_root, python, old_root / "profile.json", {}, release=1)
         write_json(old_root / "version.json", backend.old.document())
         if mode == "repair":
             backend.verify = lambda *_args, **_kwargs: None
             backend.restart_required = lambda: False
         shim, _ = launcher.install_shim(backend.service)
         shim.write_text(shim.read_text() + "\n# old content\n")
-    Installer(root, data, backend, say=lines.append).run(mode, {})
+    Installer(root, data, backend, say=lines.append).run(mode, {"release": 1})
     record = read_json(root / "install.json")
     if system == "win32":
         assert launcher.owned_shim(Path(record["command_shim"]))

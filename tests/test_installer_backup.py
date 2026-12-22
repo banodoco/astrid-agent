@@ -14,6 +14,7 @@ from astrid.installer.backend import Backend
 from astrid.installer.core import (
     BackupSpaceError,
     Installer,
+    RUNTIME_READY_TIMEOUT,
     Version,
     current,
     read_json,
@@ -312,7 +313,10 @@ def test_windows_failed_update_restores_private_support_and_can_retry(
         python = folder / "py/Scripts/python.exe"
         python.parent.mkdir(parents=True)
         python.touch()
-        value = Version(folder, python, folder / "profile.json", {})
+        # Release-1 versions: an R0 selection is refused before the in-place
+        # update transaction (astrid/installer/core.py, Installer.run: "R0
+        # requires the copy-only upgrade boundary"; tests/test_installer_r0_entry.py).
+        value = Version(folder, python, folder / "profile.json", {}, release=1)
         write_json(folder / "version.json", value.document())
         return value
 
@@ -333,14 +337,11 @@ def test_windows_failed_update_restores_private_support_and_can_retry(
     # POSIX host cannot run it. Its own tests cover the script.
     backend.publish_launch_admission = Mock()
 
-    def restore_realm(argv, **_kwargs):
-        if "inspect_canonical_schema" in str(argv[5]):
-            return json.dumps({"identity": {"version": 29}, "target": 33})
-        # Only the offline realm restore subprocess is faked. Support rollback
-        # and the transaction below use the real installer implementations.
-        shutil.copytree(Path(argv[-3]), Path(argv[-2]))
-
-    backend.run = Mock(side_effect=restore_realm)
+    # backend.run stays the workspace fixture's model of the subprocess effects
+    # these placeholder interpreters cannot run: the stale schema probe that
+    # forces a backup and upgrade, the backup's Runtime bootstrap and the
+    # offline realm restore. Support rollback and the transaction below use
+    # the real installer implementations.
 
     def upgrade(candidate, _data):
         if candidate == failed:
@@ -383,8 +384,9 @@ def test_windows_failed_update_restores_private_support_and_can_retry(
     assert current(backend.root) == retry
     assert read_json(backend.root / "update-transaction.json")["step"] == "complete"
     assert backend.start.call_args_list[-1].args == (retry, data)
-    backend.verify.assert_any_call(old, data, "selected")
-    backend.verify.assert_any_call(retry, data, "selected")
+    # Every started version is verified with the readiness wait the installer defines.
+    backend.verify.assert_any_call(old, data, "selected", timeout=RUNTIME_READY_TIMEOUT)
+    backend.verify.assert_any_call(retry, data, "selected", timeout=RUNTIME_READY_TIMEOUT)
 
 
 @pytest.mark.parametrize("directory", [".", "runtime"])

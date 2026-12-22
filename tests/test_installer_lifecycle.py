@@ -2183,10 +2183,13 @@ def test_real_c1_post_stop_failure_retries_fence_before_old_activation(tmp_path,
     root = backend.root
     folder = root / "versions" / "old"
     folder.mkdir(parents=True)
-    old = Version(folder, Path(sys.executable), folder / "profile.json", {})
+    # An R1-to-R1 update, like the legacy transaction tests above: an R0
+    # selection is refused before the fence (core.Installer.run, "R0 requires
+    # the copy-only upgrade boundary"; test_installer_r0_entry).
+    old = Version(folder, Path(sys.executable), folder / "profile.json", {}, release=1)
     write_json(folder / "version.json", old.document())
     switch(root, old)
-    candidate = Version(root / "versions" / "new", Path(sys.executable), folder / "profile.json", {})
+    candidate = Version(root / "versions" / "new", Path(sys.executable), folder / "profile.json", {}, release=1)
     record = {"owner": LABEL, "program_root": str(root), "data_root": str(data)}
     write_json(backend.service.selection, record)
     backend.service.validate_stop_target = lambda *_args, **_kwargs: None
@@ -2198,9 +2201,9 @@ def test_real_c1_post_stop_failure_retries_fence_before_old_activation(tmp_path,
     bootstrap = importlib.import_module("astrid_runtime.bootstrap")
 
     @contextmanager
-    def fence(selected_realm):
+    def fence(selected_realm, **kwargs):
         admissions.append(selected_realm)
-        with interruption_fence(selected_realm) as report:
+        with interruption_fence(selected_realm, **kwargs) as report:
             yield report
 
     monkeypatch.setattr(bootstrap, "interruption_fence", fence)
@@ -2320,7 +2323,10 @@ def test_repair_skips_down_for_proven_dead_runtime_and_keeps_discovery(tmp_path,
         )
         folder = backend.root / "versions" / "installed"
         folder.mkdir(parents=True)
-        old = Version(folder, folder / "py/bin/python", folder / "profile.json", {})
+        # Repair of a release-1 installation: an R0 selection is refused before the
+        # repair runs (core.Installer.run, "R0 requires the copy-only upgrade
+        # boundary"; test_installer_r0_entry).
+        old = Version(folder, folder / "py/bin/python", folder / "profile.json", {}, release=1)
         old.python.parent.mkdir(parents=True)
         old.python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         write_json(folder / "version.json", old.document())
@@ -2338,7 +2344,7 @@ def test_repair_skips_down_for_proven_dead_runtime_and_keeps_discovery(tmp_path,
         backend.verify = verify
         backend.open = lambda: calls.append("open")
 
-        Installer(backend.root, data, backend, say=lambda _line: None).run("install", {})
+        Installer(backend.root, data, backend, say=lambda _line: None).run("install", {"release": 1})
 
         assert calls == ["verify-unhealthy", "register", "start", "verify", "open"]
         assert not discovery.exists(), "C1 removes the proven stale publication after its fenced stop"
