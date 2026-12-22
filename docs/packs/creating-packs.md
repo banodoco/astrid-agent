@@ -628,6 +628,81 @@ The credential for kind `<kind>` is read through the binding's scoped
 credentials callable as `<KIND>_KEY` (for example `BURST_KEY`); secrets never
 enter the manifest.
 
+### Generation engines
+
+A pack can supply its own execution engine by contributing to the
+`generation.engine` point. The contribution is a distinct pack ID and a
+declared `entry` (`<file>.py:<SYMBOL>`); the host resolves the admitted
+contribution, checks its source custody and then calls its bound engine. An
+engine whose routes are already qualified also declares `recipes:` rows, one
+`platform`/`path`/`sha256` per supported platform, under the pack's
+`packs/<owner>/` prefix.
+
+An action declares its entry against that engine by nesting a `generation_entry`
+block under the action's `metadata`, alongside `pack_id`, `runtime_file` and
+`runtime_module`. The declaration is the action's public id, `kind`, the
+`modes` it serves and its ordered `inputs`.
+
+Until the route is qualified, declare it unavailable through
+`extensions.astrid.generation_availability` rather than omitting it — an
+omitted route is a silent gap, not a refusal. The example below is one minimal
+engine, `example_engine`, that qualifies no route; the machine contract above
+and this engine contract share the same admission and custody rules. The
+test-only second engine in `tests/fixtures/engines/stub_engine/` replays this
+shape through the shipped local path
+(`tests/integrations/test_remote_machine_job_seam_cpu.py`).
+
+`example_engine/pack.yaml`:
+
+```yaml
+schema_version: 3
+id: example_engine
+name: Example Engine
+version: 1.0.0
+pack_api: '2.0'
+permissions: []
+documentation: {kind: none, reason: Minimal engine-contract example}
+dependencies: {packs: [generation]}
+actions:
+  generate_video:
+    name: Generate Video
+    metadata:
+      pack_id: example_engine
+      runtime_file: actions/generate_video/run.py
+      runtime_module: astrid.packs.example_engine.actions.generate_video.run
+      generation_entry:
+        id: example_engine.generate_video
+        kind: video
+        modes:
+          - t2v
+        inputs:
+          - prompt
+          - model
+          - frames
+          - fps
+          - seed
+extensions:
+  astrid:
+    generation_availability:
+      actions:
+        example_engine.generate_video:
+          available: false
+          error:
+            code: generation_route_unqualified
+            message: example_engine.generate_video is unavailable because this
+              generation route has not been qualified
+```
+
+`example_engine/extensions/generation.engine/example_engine.yaml`:
+
+```yaml
+api: 1
+summary: Run one generation job on a fictional engine with no provider imports.
+example: astrid generation engines
+effects: edit
+entry: example_engine.py:ENGINE
+```
+
 ## Other `pack.yaml` fields
 
 - **Identity**: `schema_version`, `id`, `name`, `version`, `description`.

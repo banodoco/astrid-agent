@@ -43,11 +43,15 @@ REQUIRED = (
 )
 
 
-# The default handoff stays with the audiovisual entry. Explicit plain-ComfyUI selection uses its own
-# hash-indexed recipe; expected identity always comes from the verified tree.
+# Any declared engine selects its own hash-indexed recipe; expected identity
+# always comes from the verified tree, never from a fixed engine name. An engine
+# is a bare name while one pack declares it, else ``<pack>.<engine>``.
+
 HANDOFF_ENGINE = 'comfyui'
 HANDOFF_PLATFORM = 'linux-x86_64-cu130'
 HANDOFF_SCHEMA = 'astrid.release-python.v1'
+_ENGINE = re.compile(r'^(?:[a-z][a-z0-9_]*\.)?[a-z][a-z0-9-]*$')
+
 # Bootstrap children get ONLY these inherited public variables plus the
 # recipe overlay: no agent/owner/bridge tokens, provider keys, SSH material,
 # or inherited UV_*/PYTHON* configuration.
@@ -438,26 +442,92 @@ def _recipe_rows(text):
                 raise ReleaseError('invalid packaged recipe declaration')
             if match.group(1):
                 rows.append({})
+            if match.group(2) in rows[-1]:
+                raise ReleaseError('invalid packaged recipe declaration')
             rows[-1][match.group(2)] = match.group(3)
     return rows
 
 
-def _handoff_recipe(release, *, engine=HANDOFF_ENGINE):
-    """Primary environment of the hash-indexed recipe inside a VERIFIED tree."""
-    if engine != HANDOFF_ENGINE:
+def _handoff_selection(site, files, qualified, declaration, ref, recipe):
+    """Reproduce load_recipe_selection from verified inventory, without importing product code."""
+    owners = {qualified.split('.')[0]}
+
+    def resource(row):
+        path = _relative(row['path'])
+        match = re.fullmatch(r'packs/([a-z][a-z0-9_]*)/.+', path)
+        if not match or files.get('site/astrid/' + path, {}).get('sha256') != row['sha256']:
+            raise ReleaseError('handoff resource missing or differs from declaration')
+        owners.add(match.group(1))
+        return path
+
+    resource(ref)
+    pending = [recipe['pins']]
+    seen = set()
+    while pending:
+        pin = pending.pop()
+        path = resource(pin)
+        if path in seen:
+            raise ReleaseError('duplicate handoff pin set')
+        seen.add(path)
+        payload = (site / path).read_bytes()
+        if digest(payload) != pin['sha256']:
+            raise ReleaseError('handoff pin set differs from declaration')
+        pending.extend(_json(payload).get('includes', []))
+    resource(recipe['models_lock'])
+    for env in recipe['environments']:
+        lock = env['requirements']['packaged_lock']
+        if lock is not None:
+            resource(lock)
+    for patch in recipe.get('source_patches', []):
+        resource({'path': patch['replacement'], 'sha256': patch['sha256_after']})
+    manifests = {owner: files[f'site/astrid/packs/{owner}/pack.yaml']['sha256'] for owner in owners}
+    return digest(canonical([qualified, HANDOFF_PLATFORM, digest(declaration), manifests]))
+
+
+def _handoff_recipe(release, *, engine=HANDOFF_ENGINE, selection_sha256=None):
+    files = verify_tree(release)['files'] if (Path(release) / 'release.json').is_file() else None
+    environment, _, _ = _resolve_handoff(release, engine, files, selection_sha256)
+    return environment
+
+
+def _resolve_handoff(release, engine, files, selection_sha256):
+    """Primary environment of the hash-indexed recipe inside a VERIFIED tree.
+
+    ``engine`` is a bare name or ``<pack>.<engine>``. A contribution's identity
+    is its declaring pack and manifest stem together, so a bare name that more
+    than one pack declares is refused, whatever those declarations' platforms.
+    """
+    if not isinstance(engine, str) or not _ENGINE.fullmatch(engine):
         raise ReleaseError('unsupported handoff engine')
+    owner, _, name = engine.rpartition('.')
     site = Path(release) / 'site/astrid'
     try:
-        entries = []
-        for manifest in sorted(site.glob('packs/*/extensions/generation.engine/*.yaml')):
-            if manifest.stem != engine:
-                continue
-            _regular(manifest)
-            entries += [{'engine': engine, **row} for row in _recipe_rows(manifest.read_bytes().decode())
-                        if row.get('platform') == HANDOFF_PLATFORM]
-        if len(entries) != 1 or set(entries[0]) != {'engine', 'platform', 'path', 'sha256'}:
+        if files is None:
+            # Standalone inspection of an unpacked tree. Bootstrap supplies only verified members.
+            declarations = (m.relative_to(site).as_posix() for m in
+                            (site / 'packs').glob('*/extensions/generation.engine/*.yaml'))
+        else:
+            declarations = (key[len('site/astrid/'):] for key in files if key.startswith('site/astrid/packs/'))
+        pattern = re.compile(r'packs/([a-z][a-z0-9_]*)/extensions/generation[.]engine/' + re.escape(name) + r'[.]yaml')
+        owners = sorted(match[1] for path in declarations if (match := pattern.fullmatch(path))
+                        and (not owner or match[1] == owner))
+        if len(owners) != 1:
+            raise ReleaseError('release has no unique handoff recipe' if not owners else
+                               'ambiguous handoff engine: ' + ', '.join(f'{o}.{name}' for o in owners))
+        qualified = f'{owners[0]}.{name}'
+        path = f'packs/{owners[0]}/extensions/generation.engine/{name}.yaml'
+        _regular(site / path)
+        declaration = (site / path).read_bytes()
+        if files is not None and digest(declaration) != files['site/astrid/' + path]['sha256']:
+            raise ReleaseError('handoff declaration differs from release')
+        entries = {}
+        for row in _recipe_rows(declaration.decode()):
+            if set(row) != {'platform', 'path', 'sha256'} or row['platform'] in entries:
+                raise ReleaseError('release has no unique handoff recipe')
+            entries[row['platform']] = row
+        if HANDOFF_PLATFORM not in entries:
             raise ReleaseError('release has no unique handoff recipe')
-        ref = {'path': entries[0]['path'], 'sha256': entries[0]['sha256']}
+        ref = entries[HANDOFF_PLATFORM]
         if (not isinstance(ref['path'], str) or not isinstance(ref['sha256'], str)
                 or not re.fullmatch('[0-9a-f]{64}', ref['sha256'])):
             raise ReleaseError('invalid handoff recipe reference')
@@ -468,18 +538,25 @@ def _handoff_recipe(release, *, engine=HANDOFF_ENGINE):
             raise ReleaseError('handoff recipe differs from its declared digest')
         recipe = _json(raw)
         if (not isinstance(recipe, dict) or recipe.get('schema') != 'astrid.engine-recipe.v1'
-                or recipe.get('engine') != engine or recipe.get('platform') != HANDOFF_PLATFORM):
+                or recipe.get('engine') != name or recipe.get('platform') != HANDOFF_PLATFORM):
             raise ReleaseError('handoff recipe identity differs')
+        actual = None
+        if files is not None:
+            actual = _handoff_selection(site, files, qualified, declaration, ref, recipe)
+            if selection_sha256 is not None and selection_sha256 != actual:
+                raise ReleaseError('handoff selection differs from preview')
+        elif selection_sha256 is not None:
+            raise ReleaseError('handoff selection requires a verified release')
         primary = [e for e in recipe['environments']
                    if isinstance(e, dict) and e.get('name') == recipe.get('primary_environment')]
         if len(primary) != 1:
             raise ReleaseError('handoff recipe has no unique primary environment')
         environment = {k: primary[0][k] for k in ('relative_path', 'python_version', 'uv_version')}
-    except (KeyError, TypeError, AttributeError, OSError):
+    except (KeyError, TypeError, AttributeError, OSError, UnicodeDecodeError):
         raise ReleaseError('invalid packaged handoff recipe') from None
     if not all(isinstance(v, str) for v in environment.values()):
         raise ReleaseError('invalid packaged handoff recipe')
-    return environment
+    return environment, qualified, actual
 
 
 def expected_identity(python_version, platform_key=HANDOFF_PLATFORM):
@@ -509,7 +586,8 @@ def _bounded(argv, *, env, end, capture=False):
         raise ReleaseError('python handoff step exceeded its bound') from None
 
 
-def prepare_release_python(*, archive, sha256, retain, root, seconds=1800, engine=HANDOFF_ENGINE):
+def prepare_release_python(*, archive, sha256, retain, root, seconds=1800, engine=HANDOFF_ENGINE,
+                           selection_sha256=None):
     """Verify a complete release, then return the exact interpreter for it.
 
     Order is fixed: archive digest, member set and every retained file hash;
@@ -518,7 +596,7 @@ def prepare_release_python(*, archive, sha256, retain, root, seconds=1800, engin
     interpreter differs, the recipe's exact uv/managed-Python commands (shared
     with LinuxPlatformAdapter) run and the venv interpreter's live identity is
     checked. No product import, resolver, source or model step happens here.
-    Returns a locator: {schema, python, release, run, bootstrapped, identity}.
+    Returns the locator with its qualified engine and verified selection digest.
     """
     if type(seconds) not in (int, float) or not 0 < seconds <= 604800:
         raise ReleaseError('invalid python handoff budget')
@@ -527,12 +605,12 @@ def prepare_release_python(*, archive, sha256, retain, root, seconds=1800, engin
     manifest = verify_tree(release)
     if not manifest['complete'] or manifest['fixture']:
         raise ReleaseError('incomplete release cannot hand off to a managed interpreter')
-    environment = _handoff_recipe(release, engine=engine)
+    environment, qualified, selection = _resolve_handoff(release, engine, manifest['files'], selection_sha256)
     expected = expected_identity(environment['python_version'])
     if manifest['python'] != expected:
         raise ReleaseError('release interpreter differs from the recipe managed Python')
     locator = {'schema': HANDOFF_SCHEMA, 'release': str(release), 'run': str(release / 'run.py'),
-               'identity': expected}
+               'identity': expected, 'engine': qualified, 'selection_sha256': selection}
     current = interpreter_identity()
     if current == expected:
         return dict(locator, python=sys.executable, bootstrapped=False)
@@ -586,11 +664,12 @@ def _absolute(*paths):
 
 
 def release_cli_argv(*, archive, sha256, retain, root, cli_args, seconds=1800,
-                     python='/usr/bin/python3', engine=HANDOFF_ENGINE):
+                     python='/usr/bin/python3', engine=HANDOFF_ENGINE, selection_sha256=None):
     """Pure argv: verify, hand off, then exec the retained canonical CLI.
 
     For an existing authenticated agent job (one job owns every child). The
-    CLI arguments must target the same ``--root`` as the handoff.
+    CLI arguments must target the same root, engine and platform. Supply the
+    preview's selection_sha256 to require its exact contribution in the archive.
     """
     if not re.fullmatch('[0-9a-f]{64}', sha256 or ''):
         raise ReleaseError('expected an exact archive SHA256')
@@ -598,20 +677,43 @@ def release_cli_argv(*, archive, sha256, retain, root, cli_args, seconds=1800,
     cli_args = tuple(cli_args)
     if not all(isinstance(a, str) for a in cli_args) or _cli_root(cli_args) != root:
         raise ReleaseError('canonical CLI arguments must select the handoff root')
-    _cli_engine(cli_args, engine)
+    selection_sha256 = _cli_engine(cli_args, engine, selection_sha256)
+    selection = ('--selection-sha256', selection_sha256) if selection_sha256 is not None else ()
     if type(seconds) not in (int, float) or not 0 < seconds <= 604800:
         raise ReleaseError('invalid python handoff budget')
     loader = Path(__file__).read_text(encoding='utf-8')
     return (python, '-I', '-S', '-c', loader, 'cli', '--archive', archive, '--sha256', sha256,
             '--retain', retain, '--root', root, '--seconds', str(seconds),
-            '--engine', engine, '--', *cli_args)
+            '--engine', engine, *selection, '--', *cli_args)
 
 
-def _cli_engine(cli_args, engine):
-    if (engine not in {HANDOFF_ENGINE, 'comfyui'} or len(cli_args) < 3
+def _engine_token(value):
+    if not isinstance(value, str) or not _ENGINE.fullmatch(value):
+        raise argparse.ArgumentTypeError('engine must be a lowercase name or <pack>.<engine>')
+    return value
+
+
+def _cli_engine(cli_args, engine, selection_sha256):
+    if (not isinstance(engine, str) or not _ENGINE.fullmatch(engine) or len(cli_args) < 3
             or cli_args[0] != 'engines' or cli_args[1] not in {'install', 'status'}
             or cli_args[2] != engine):
         raise ReleaseError('canonical CLI arguments must select the handoff engine')
+    for i, arg in enumerate(cli_args):
+        option, sep, value = arg.partition('=')
+        if not option.startswith('--'):
+            continue
+        if not sep:
+            value = cli_args[i + 1] if i + 1 < len(cli_args) else ''
+        if '--platform'.startswith(option) and value != HANDOFF_PLATFORM:
+            raise ReleaseError('canonical CLI arguments must select the handoff platform')
+        if '--selection-sha256'.startswith(option):
+            if selection_sha256 is not None and selection_sha256 != value:
+                raise ReleaseError('canonical CLI arguments must select the handoff contribution')
+            selection_sha256 = value
+    if selection_sha256 is not None and (
+            not isinstance(selection_sha256, str) or not re.fullmatch('[0-9a-f]{64}', selection_sha256)):
+        raise ReleaseError('expected an exact selection SHA256')
+    return selection_sha256
 
 
 def _cli_root(cli_args):
@@ -667,7 +769,8 @@ def main(argv=None):
             extract.add_argument('--root', required=True)
         if name in ('prepare-python', 'cli'):
             extract.add_argument('--seconds', type=float, default=1800)
-            extract.add_argument('--engine', choices=(HANDOFF_ENGINE, 'comfyui'), default=HANDOFF_ENGINE)
+            extract.add_argument('--engine', type=_engine_token, default=None)
+            extract.add_argument('--selection-sha256')
         if name == 'cli':
             extract.add_argument('cli_args', nargs='+')
     args = parser.parse_args(argv)
@@ -679,6 +782,8 @@ def main(argv=None):
             path = extract_release(args.archive, args.sha256, args.retain)
         else:
             started = time.monotonic()
+            if args.operation in ('prepare-python', 'cli') and args.engine is None:
+                raise ReleaseError('release bootstrap requires an explicit --engine')
             if args.operation == 'start' and any(
                     Path(args.volume) not in Path(path).parents
                     for path in (args.archive, args.retain, args.root)):
@@ -686,16 +791,21 @@ def main(argv=None):
             if args.operation == 'cli' and _cli_root(tuple(args.cli_args)) != args.root:
                 raise ReleaseError('canonical CLI arguments must select the handoff root')
             if args.operation == 'cli':
-                _cli_engine(tuple(args.cli_args), args.engine)
+                args.selection_sha256 = _cli_engine(args.cli_args, args.engine, args.selection_sha256)
             prepared = prepare_release_python(archive=args.archive, sha256=args.sha256,
                                               retain=args.retain, root=args.root,
                                               seconds=args.seconds,
-                                              engine=getattr(args, 'engine', HANDOFF_ENGINE))
+                                              engine=getattr(args, 'engine', HANDOFF_ENGINE),
+                                              selection_sha256=getattr(args, 'selection_sha256', None))
             if args.operation == 'prepare-python':
                 print(json.dumps(prepared, sort_keys=True, separators=(',', ':')))
                 return 0
             python, run = prepared['python'], prepared['run']
             if args.operation == 'cli':
+                if args.selection_sha256 is not None:
+                    args.cli_args[2] = prepared['engine']
+                    if not any(a.partition('=')[0] == '--selection-sha256' for a in args.cli_args):
+                        args.cli_args.extend(['--selection-sha256', prepared['selection_sha256']])
                 os.execv(python, [python, '-I', '-S', run, 'cli', *args.cli_args])
             # Bootstrap time is charged to the same bounded startup lifetime.
             remaining = args.seconds - (time.monotonic() - started)
@@ -707,8 +817,9 @@ def main(argv=None):
                      '--step-seconds', str(min(args.step_seconds, remaining))])
         print(path)
         return 0
-    except (ReleaseError, OSError, zipfile.BadZipFile, subprocess.TimeoutExpired):
-        print('release verification/build failed', file=sys.stderr)
+    except (ReleaseError, OSError, zipfile.BadZipFile, subprocess.TimeoutExpired) as exc:
+        detail = f': {exc}' if isinstance(exc, ReleaseError) else ''
+        print(f'release verification/build failed{detail}', file=sys.stderr)
         return 1
 
 

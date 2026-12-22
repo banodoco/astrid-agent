@@ -188,6 +188,7 @@ on:
           - direct-macos
           - direct-windows
           - direct-linux-fresh
+          - direct-linux-fresh-2204
           - direct-macos-fresh
           - direct-linux-r9-install
           - direct-macos-r9-install
@@ -410,12 +411,14 @@ jobs:
                             *journey_matrix.FIX17_REQUIRED_UPDATE_MATRIX, journey_matrix.FIX17_RELOAD_INFLIGHT_ROW)
           release13_job_ids = tuple(row["job_id"] for row in release13_rows)
           release13_only = journey_row in release13_job_ids
-          valid_rows = {"", *journey_matrix.RELEASE1_JOB_IDS, *journey_matrix.FIX17_JOB_IDS, "direct", "pinokio", *pinokio_job_ids, *release11_job_ids, *release13_job_ids}
+          # The Ubuntu 22.04 (systemd 249) fresh row is selected by name only.
+          ubuntu2204_only = journey_row == journey_matrix.UBUNTU2204_FRESH_JOB_ID
+          valid_rows = {"", *journey_matrix.RELEASE1_JOB_IDS, *journey_matrix.FIX17_JOB_IDS, "direct", "pinokio", *pinokio_job_ids, *release11_job_ids, *release13_job_ids, journey_matrix.UBUNTU2204_FRESH_JOB_ID}
           if journey_row not in valid_rows:
               raise SystemExit("row must be one of " + ", ".join(sorted(valid_rows - {""})))
           if journey_row:
               direct_only = True
-          if (release11_only or release13_only) and os.environ["DIAGNOSTIC_KEEP_GOING"].lower() == "true":
+          if (release11_only or release13_only or ubuntu2204_only) and os.environ["DIAGNOSTIC_KEEP_GOING"].lower() == "true":
               raise SystemExit("release11-then-update rows do not support non-proof keep-going diagnostics")
           diagnostic_leg = os.environ["DIAGNOSTIC_LEG"]
           if diagnostic_leg not in {"release9-then-install", "fresh-install", "both"}:
@@ -476,6 +479,8 @@ jobs:
               matrix = [dict(row) for row in journey_matrix.RELEASE11_UPDATE_MATRIX]
           elif release13_only:
               matrix = [dict(row) for row in release13_rows]
+          elif ubuntu2204_only:
+              matrix = [dict(journey_matrix.UBUNTU2204_FRESH_ROW)]
           elif journey_row == "":
               # An automatic push or schedule runs the five rows that existed before the release9 and release11 legs.
               matrix = [dict(row) for row in journey_matrix.RELEASE1_AUTOMATIC_MATRIX]
@@ -649,6 +654,7 @@ jobs:
         timeout-minutes: 3
         env:
           JOB_ID: ${{ matrix.job_id }}
+          RUNNER_LABEL: ${{ matrix.runner }}
         run: |
           # Hosted direct Linux rows only. Keep diagnostics outside the driver's fresh root.
           set -Eeuo pipefail
@@ -678,6 +684,7 @@ jobs:
             timeout 10s sudo systemctl --no-pager --full status "user@$uid.service" | head -60 || true
             timeout 10s systemctl --user show -p Version -p UnitPath -p NFailedUnits || true
             timeout 10s systemctl --user show-environment || true
+            if [[ -d "$run_root" ]]; then find "$run_root" -maxdepth 6 | head -40 || true; fi
             exit "$rc"
           }
           trap diagnose EXIT
@@ -729,8 +736,21 @@ jobs:
           # An explicit unit search path survives the fresh-root cleanup between this
           # probe and the installer. The trailing colon retains systemd's default paths.
           printf '[Service]\nEnvironment="XDG_CONFIG_HOME=%s" "XDG_DATA_HOME=%s" "SYSTEMD_UNIT_PATH=%s:"\n' "$config" "$data" "$probe_dir" | sudo tee "$dropin/90-astrid-journey.conf" >/dev/null
+          if [[ "$RUNNER_LABEL" == ubuntu-22.04 ]]; then
+            # The ubuntu-22.04 image starts a per-user Podman API service. Under the isolated drop-in it
+            # would write its CNI config and storage into the fresh root, and its pause scope can make
+            # the immediate manager restart fail (status=219/CGROUP), so it is masked for this runner.
+            sudo systemctl --global mask podman.service podman.socket
+          fi
           sudo systemctl daemon-reload
-          timeout 30s sudo systemctl restart "user@$uid.service"
+          restarted=0
+          for attempt in 1 2 3; do
+            if timeout 30s sudo systemctl restart "user@$uid.service"; then restarted=1; break; fi
+            echo "User manager restart attempt $attempt failed; retrying."
+            sudo systemctl reset-failed "user@$uid.service" || true
+            sleep 5
+          done
+          (( restarted ))
           for attempt in {1..20}; do
             if timeout 3s systemctl --user show-environment >/dev/null; then break; fi
             sleep 1
@@ -871,12 +891,12 @@ jobs:
       # The fresh Linux row updates by clicking Update now in the candidate's own hosted App build:
       # the driver serves this build at https://astrid.haus through the update leg's intercept.
       - name: Set up Node for the hosted App build
-        if: matrix.job_id == 'direct-linux-fresh' || matrix.leg == 'fresh-install-autostart-off' || (matrix.leg == 'release13-required-update' || matrix.leg == 'release13-realm-reopen' || matrix.leg == 'r13-reload-inflight') || (startsWith(matrix.job_id, 'pinokio-') && steps.candidate_files.outputs.release == '14')
+        if: matrix.job_id == 'direct-linux-fresh' || matrix.job_id == 'direct-linux-fresh-2204' || matrix.leg == 'fresh-install-autostart-off' || (matrix.leg == 'release13-required-update' || matrix.leg == 'release13-realm-reopen' || matrix.leg == 'r13-reload-inflight') || (startsWith(matrix.job_id, 'pinokio-') && steps.candidate_files.outputs.release == '14')
         uses: actions/setup-node@v4
         with:
           node-version-file: app/.nvmrc
       - name: Build the candidate's hosted App and the browser that clicks it
-        if: matrix.job_id == 'direct-linux-fresh'
+        if: matrix.job_id == 'direct-linux-fresh' || matrix.job_id == 'direct-linux-fresh-2204'
         shell: bash
         working-directory: app
         timeout-minutes: 30
@@ -966,7 +986,7 @@ jobs:
         if: ${{ !startsWith(matrix.job_id, 'pinokio-') }}
         env:
           ASTRID_CI_EXPECTED_RUNNER: ${{ matrix.runner }}
-          ASTRID_CI_HOSTED_APP_DIST: ${{ matrix.job_id == 'direct-linux-fresh' && format('{0}/app/dist', github.workspace) || '' }}
+          ASTRID_CI_HOSTED_APP_DIST: ${{ (matrix.job_id == 'direct-linux-fresh' || matrix.job_id == 'direct-linux-fresh-2204') && format('{0}/app/dist', github.workspace) || '' }}
           ASTRID_CI_WAIT_READY_TIMEOUT: ${{ needs.config.outputs.wait_timeout }}
           M4_4A_EXECUTOR_CONFIGS: ${{ needs.config.outputs.m4_4a_executor_configs }}
         run: |
@@ -1065,7 +1085,7 @@ jobs:
       - name: Make sure the hosted-update intercept left no trace on the runner
         # The update leg maps astrid.haus to a local HTTPS stand-in with a CA only this runner trusts.
         # The driver removes both in a finally block; this repeats the removal if the driver was killed.
-        if: ${{ always() && (matrix.job_id == 'direct-windows' || matrix.job_id == 'direct-linux-fresh' || matrix.job_id == 'direct-macos-fresh' || (matrix.leg == 'release13-required-update' || matrix.leg == 'release13-realm-reopen' || matrix.leg == 'r13-reload-inflight')) }}
+        if: ${{ always() && (matrix.job_id == 'direct-windows' || matrix.job_id == 'direct-linux-fresh' || matrix.job_id == 'direct-linux-fresh-2204' || matrix.job_id == 'direct-macos-fresh' || (matrix.leg == 'release13-required-update' || matrix.leg == 'release13-realm-reopen' || matrix.leg == 'r13-reload-inflight')) }}
         timeout-minutes: 5
         run: python agent/scripts/journey_hosted_update.py revert
       - name: Run the Pinokio launcher row driver
