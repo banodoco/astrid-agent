@@ -143,7 +143,7 @@ def _capture_streams(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> tuple[
         if callable(getattr(value, "seek", None)) and callable(getattr(value, "tell", None)):
             try:
                 position = value.tell()
-            except Exception:
+            except Exception:  # noqa: BLE001 - a stream that raises on tell() cannot be positioned, so it is unseekable
                 unseekable = True
                 continue
             if isinstance(position, int) and not isinstance(position, bool):
@@ -159,7 +159,7 @@ def _rewind_streams(streams: list[tuple[Any, int]]) -> bool:
     try:
         for stream, position in streams:
             stream.seek(position)
-    except Exception:
+    except Exception:  # noqa: BLE001 - a stream that raises on seek() cannot be rewound, so the write is not resent
         return False
     return True
 

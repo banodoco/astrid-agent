@@ -645,7 +645,7 @@ def _open_task_ledger() -> Iterator[Callable[[str], str | None]]:
 
         context = AstridClient.open_existing_from_launcher()
         client = context.__enter__()
-    except Exception:
+    except Exception:  # noqa: BLE001 - opening the existing Runtime client is best effort; any failure means the ledger is unknown, so every root is kept
         yield lambda task_id: None
         return
 

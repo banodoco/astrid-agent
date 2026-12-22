@@ -397,7 +397,7 @@ def reclaim_failed_attempts(attempts_root: Path, *, task_state: Callable[[str], 
         if task_id not in states:
             try:
                 answer = task_state(task_id)
-            except Exception:
+            except Exception:  # noqa: BLE001 - a ledger lookup that raises is treated as unknown; the evidence is kept
                 answer = None
             states[task_id] = answer.strip().lower() if isinstance(answer, str) and answer.strip() else None
         return states[task_id]
