@@ -47,3 +47,35 @@ reads the map back from a validated archive by input name.
 
 No hook is needed for node packs: a template's own node pins win over the lock
 (VibeComfy `custom_node_refs.py:241-247`).
+
+## Grouped entries: one author entry, two native implementations
+
+A tool can have more than one native implementation. The
+`generation.grouped_entries` point (declared in
+`astrid/packs/generation/extensions/points/grouped_entries.yaml`: version 1,
+side `agent`, cardinality many, effects `none`, protocol `data`) lets an author
+entry bind two or more explicit native implementations. It is data only: no
+second compiler and no provider branch in the pack. A pack contributes it with
+one YAML file in `<pack>/extensions/generation.grouped_entries/<key>.yaml`.
+
+| field | required | meaning |
+| --- | --- | --- |
+| `entries[].id` | yes | The author entry's public id. |
+| `entries[].kind` | yes | One of `image video audio`. |
+| `entries[].modes` | yes | The modes the author entry serves, e.g. `[t2v]`. |
+| `entries[].inputs` | no | The author entry's own interface: `[{name, type, required, description}]`, the same shape as the workflow point. |
+| `entries[].implementations` | yes | Two or more `{id, entry, inputs}` bindings. |
+
+Each implementation names a stable implementation `id`, a qualified `entry`
+reference, and `inputs`: a mapping from the author entry's declared input names
+to the target entry's declared input names. The `entry` is a workflow
+contribution's id (the ComfyUI route) or a native pack entry such as Plan 12
+W4's `wan2gp.generate_video`. The engine is derived from the resolved target,
+never declared here.
+
+`astrid.core.generation.entries.resolve_grouped_entry(entry_id)` resolves each
+implementation to its target entry and refuses a repeated implementation id, a
+target bound twice, a target that does not resolve, and a binding whose target
+port type differs from the declared type. `entries.grouped_entries()` reads the
+registry's validated data fields only: nothing is imported and no workflow graph
+is loaded.
