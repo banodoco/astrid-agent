@@ -214,12 +214,16 @@ def test_runtime_disk_floor_is_read_like_the_runtime_reads_it() -> None:
 
 
 @pytest.mark.integration  # compares with the Runtime source from a second checkout
-def test_the_default_floor_matches_the_runtime() -> None:
-    from runtime_protocol import store
+def test_the_default_floor_matches_the_runtime(monkeypatch) -> None:
+    from runtime_protocol import storage, store
 
     assert store.LEASE_SECONDS == journey.LEASE_SECONDS
-    source = Path(store.__file__).read_text()
-    assert f'"{journey.DISK_FLOOR_ENV}", str(4 * 1024**3)' in source
+    # The Runtime reads the floor in runtime_protocol/storage.py (it moved out of store.py, b24dd3de9); the
+    # journey must not start below it, so its own default has to be at least the Runtime's default.
+    monkeypatch.delenv(journey.DISK_FLOOR_ENV, raising=False)
+    source = Path(storage.__file__).read_text()
+    assert f'"{journey.DISK_FLOOR_ENV}"' in source
+    assert journey.DEFAULT_DISK_FLOOR >= storage.free_disk_floor_bytes()
 
 
 def test_expected_scratch_scales_with_the_window_and_backend() -> None:
