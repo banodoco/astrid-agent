@@ -1536,6 +1536,8 @@ def test_fast_lane_pair_keeps_real_explicit_working_snapshot_and_original_video(
             store = _seed_terminal_projection_runtime(tmp_path / "runtime-realm", "p", original_runs, request)
             self.public_service = RuntimeService.__new__(RuntimeService)
             self.public_service.store = store
+            # RuntimeService.__init__ sets support_root; __new__ skips it, and _task_resource reads it.
+            self.public_service.support_root = None
             self.projects = SimpleNamespace(show=lambda ref: result(self.get_project(ref)))
             self.timelines = SimpleNamespace(list=lambda project, **kwargs: result(self.list_timelines(project)),
                 inspect=lambda project, timeline, **kwargs: result({"representation": "canonical_head", "is_current_head": True, "revision_id": "saved-revision", "timeline_id": "tl"}))
@@ -1870,6 +1872,8 @@ def test_base_video_materializes_only_exact_managed_media_through_real_public_cl
     store = _seed_terminal_projection_runtime(tmp_path / "runtime-realm", "project", [("base-run", "base-task")], request)
     producer = RuntimeService.__new__(RuntimeService)
     producer.store = store
+    # RuntimeService.__init__ sets support_root; __new__ skips it, and _task_resource reads it.
+    producer.support_root = None
     raw = {"id": "base-task", "status": "completed", "capability": "rendering.render", "spec": {}, "result": {"outputs": [{"name": "video", "digest": digest}]},
            "created_at": "2026-10-13T18:10:25.451Z", "updated_at": "2026-10-13T18:10:25.451Z"}
     task = producer._task_resource({"task": raw, "run": {"id": "base-run", "project_id": "project"}})
