@@ -64,8 +64,9 @@ actions:
     - input: execution
       kind: requires_input
     description: 'Generate audio from text prompts using local (vibecomfy) or cloud
-      (fal) backends. v2: model→mode→backend taxonomy with required --mode. Modes:
-      music (tts/sfx reserved for future sprints).'
+      (fal) backends. v2: model→mode→backend taxonomy with required --mode. Mode:
+      music; tts is served by generation.generate_speech and sfx by astrid generate
+      audio --mode sfx.'
     graph:
       consumes:
       - prompt_or_prompts_file
@@ -73,8 +74,9 @@ actions:
       - generated_audio
       - audio_manifest
     inputs:
-    - description: 'Generation mode: music (text-to-music). tts and sfx are not wired
-        this sprint.'
+    - description: 'Generation mode: music (text-to-music). This executor refuses tts
+        (served by generation.generate_speech) and sfx (served by astrid generate audio
+        --mode sfx).'
       name: mode
       required: true
       type: string
