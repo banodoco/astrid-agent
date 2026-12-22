@@ -45,6 +45,7 @@ class EngineFacts:
         default_factory=lambda: MappingProxyType({}))
     extension_metadata: Mapping[str, Mapping[str, Any]] = field(
         default_factory=lambda: MappingProxyType({}))
+    read_extension_member: Callable[..., bytes] | None = None
 
 
 def _freeze_extension_metadata(value: Any) -> Any:
@@ -144,28 +145,101 @@ def current_extension_facts(registry: Any, *, with_metadata: bool = False) -> (
     return (facts, metadata) if with_metadata else facts
 
 
+def _admitted_group_identity(root: Path, pack_id: str) -> dict[str, Any] | None:
+    """Verify group custody under the caller's collection read lock."""
+    import hashlib
+    import re
+
+    from astrid.core.pack.identity import pack_digest, read_pin
+    from astrid.core.pack.transaction import read_group
+
+    group = read_group(root.parent)
+    path = group.paths.get(pack_id)
+    admission = group.admissions.get(pack_id)
+    if (not group.transaction_id or path is None or path.resolve() != root.resolve()
+            or not isinstance(admission, Mapping) or admission.get("packId") != pack_id):
+        return None
+    revision = admission.get("committedRevision")
+    transaction = admission.get("transactionId")
+    if (type(revision) is not int or not 1 <= revision <= group.revision
+            or not isinstance(transaction, str) or not re.fullmatch(r"[0-9a-f]{32}", transaction)
+            or (revision == group.revision and transaction != group.transaction_id)):
+        return None
+    source_digest = pack_digest(root)
+    if (source_digest != admission.get("sourceDigest")
+            or read_pin(root / "PIN")["digest"] != source_digest):
+        return None
+    definitions = root / ".build" / "definitions.json"
+    if (definitions.parent.is_symlink() or definitions.is_symlink()
+            or not definitions.is_file()):
+        return None
+    definitions_digest = hashlib.sha256(definitions.read_bytes()).hexdigest()
+    if definitions_digest != admission.get("definitionsDigest"):
+        return None
+    return {"sourceDigest": source_digest, "definitionsDigest": definitions_digest,
+            "committedRevision": revision}
+
+
+def _read_extension_member(registry: Any, point: str, identifier: str, identity: Mapping[str, Any],
+                           digest: str, declaration_keys: tuple[str, ...]) -> bytes:
+    """Read from the same registered contribution and committed group as the captured facts."""
+    import stat
+
+    from astrid.core.extensions.registry import ExtensionUnavailable, Shadowed
+    from astrid.core.pack.transaction import group_read_lock
+
+    try:
+        contribution = registry.resolve(point, identifier)
+        root = contribution.path.parents[2]
+        with group_read_lock(root.parent):
+            current = registry._require_current(contribution)
+            if any(isinstance(problem, Shadowed) and problem.id == identifier and problem.point == point
+                   for problem in registry.problems()):
+                raise ValueError(f"{identifier}: ambiguous installed contribution")
+            admitted = _admitted_group_identity(root, current.pack)
+            if (admitted is None or admitted != identity or current.digest != digest
+                    or current.scope == "built-in" or current.id != identifier):
+                raise ValueError(f"{identifier}: selected contribution admission changed")
+            member = current.fields
+            for key in declaration_keys:
+                if not isinstance(member, Mapping) or key not in member:
+                    raise ValueError(f"{identifier}: selected member declaration is absent")
+                member = member[key]
+            if (not isinstance(member, str) or not member or "\\" in member or ":" in member
+                    or "\x00" in member or any(part in ("", ".", "..") for part in member.split("/"))):
+                raise ValueError(f"{identifier}: invalid admitted member name")
+            path = root.joinpath(*member.split("/"))
+            if path.resolve(strict=True) != root.resolve(strict=True).joinpath(*member.split("/")):
+                raise ValueError(f"{identifier}: selected member is not a contained regular file")
+            before = path.lstat()
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError(f"{identifier}: selected member is not a regular file")
+            with path.open("rb") as stream:
+                if not os.path.samestat(before, os.fstat(stream.fileno())):
+                    raise ValueError(f"{identifier}: selected member changed")
+                return stream.read()
+    except (OSError, ExtensionUnavailable) as exc:
+        raise ValueError(f"{identifier}: selected contribution member is unavailable") from exc
+
+
 def _compute_extension_facts(registry: Any) -> tuple[Mapping[str, Mapping[str, Any]],
                                                     Mapping[str, Mapping[str, Any]]]:
     """Project only current registry contributions with matching committed group bytes.
 
     Listing, a sidecar digest and a PIN alone confer no admission. The existing
     group transaction is the authority for source and definition identity.
-    Nothing here imports or runs contribution code. The optional paired result
-    carries metadata from the same admission pass without changing facts rows
-    or the mapping returned to existing callers.
+    Nothing here imports or runs contribution code. Facts label active rows
+    stable and preserve experimental/deprecated status for consumer filtering.
+    The optional paired metadata comes from the same admission pass.
     """
-    import hashlib
-    import re
-
     from astrid.core.extensions.registry import ExtensionUnavailable
     from astrid.core.pack.canonical import validate_canonical_pack
-    from astrid.core.pack.identity import pack_digest, read_pin
-    from astrid.core.pack.transaction import group_read_lock, read_group
+    from astrid.core.pack.transaction import group_read_lock
 
     candidates: dict[Path, list[Any]] = {}
     registry.load()
     for point in registry.points():
-        for contribution in registry.contributions(point.id):
+        for contribution in registry.contributions(point.id, include_experimental=True):
             if contribution.scope != "built-in":
                 candidates.setdefault(contribution.path.parents[2], []).append(contribution)
 
@@ -175,17 +249,8 @@ def _compute_extension_facts(registry: Any) -> tuple[Mapping[str, Mapping[str, A
         pack_id = contributions[0].pack
         try:
             with group_read_lock(root.parent):
-                group = read_group(root.parent)
-                path = group.paths.get(pack_id)
-                admission = group.admissions.get(pack_id)
-                if (not group.transaction_id or path is None or path.resolve() != root.resolve()
-                        or not isinstance(admission, Mapping) or admission.get("packId") != pack_id):
-                    continue
-                revision = admission.get("committedRevision")
-                transaction = admission.get("transactionId")
-                if (type(revision) is not int or not 1 <= revision <= group.revision
-                        or not isinstance(transaction, str) or not re.fullmatch(r"[0-9a-f]{32}", transaction)
-                        or (revision == group.revision and transaction != group.transaction_id)):
+                identity = _admitted_group_identity(root, pack_id)
+                if identity is None:
                     continue
 
                 current = []
@@ -197,17 +262,6 @@ def _compute_extension_facts(registry: Any) -> tuple[Mapping[str, Mapping[str, A
                 if not current:
                     continue
 
-                source_digest = pack_digest(root)
-                if (source_digest != admission.get("sourceDigest")
-                        or read_pin(root / "PIN")["digest"] != source_digest):
-                    continue
-                definitions = root / ".build" / "definitions.json"
-                if (definitions.parent.is_symlink() or definitions.is_symlink()
-                        or not definitions.is_file()):
-                    continue
-                definitions_digest = hashlib.sha256(definitions.read_bytes()).hexdigest()
-                if definitions_digest != admission.get("definitionsDigest"):
-                    continue
                 pack = validate_canonical_pack(root, expected_pack_id=pack_id).definition
                 # These are the pack's own admitted action ids; interpreting a
                 # contribution's point-specific fields is its point owner's job.
@@ -223,16 +277,13 @@ def _compute_extension_facts(registry: Any) -> tuple[Mapping[str, Mapping[str, A
                     action_outputs[f"{pack_id}.{action_name}"] = names
                 row = MappingProxyType({
                     "pack_id": pack_id,
-                    "group_identity": MappingProxyType({
-                        "sourceDigest": source_digest,
-                        "definitionsDigest": definitions_digest,
-                        "committedRevision": revision,
-                    }),
+                    "group_identity": MappingProxyType(identity),
                     "action_ids": actions,
                     "action_outputs": MappingProxyType(action_outputs),
                 })
                 for contribution in current:
-                    result[contribution.id] = row
+                    status = "stable" if contribution.status == "active" else contribution.status
+                    result[contribution.id] = MappingProxyType({**row, "status": status})
                     metadata[contribution.id] = _freeze_extension_metadata({
                         "point": contribution.point,
                         "api": contribution.api,
@@ -322,6 +373,8 @@ def comfyui_facts(registry: Any = None) -> EngineFacts:
                   sample_rate=probe.audio_sample_rate, has_audio=probe.audio_codec is not None)
         return plan["bounds"]
 
+    from functools import partial
+
     from astrid.core.generation.workflows import BuildTransport, RemoteBuildTransport
     from astrid.core.media_framing import fill_filter, probe_streams
     from astrid.sdk.exceptions import CapabilityInvocationError
@@ -333,4 +386,5 @@ def comfyui_facts(registry: Any = None) -> EngineFacts:
                        probe_streams=probe_streams, fill_filter=fill_filter,
                        invocation_error=CapabilityInvocationError, build_transport=BuildTransport,
                        remote_build_transport=RemoteBuildTransport, extension_facts=extension_facts,
-                       extension_metadata=extension_metadata)
+                       extension_metadata=extension_metadata,
+                       read_extension_member=partial(_read_extension_member, registry))

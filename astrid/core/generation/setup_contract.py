@@ -32,10 +32,16 @@ def _words(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip()) and "\0" not in value
 
 
-def _argv(value: Any) -> list[str]:
+def _argv(value: Any, *, retain_dry_run: bool = False) -> list[str]:
+    """A setup command must be actionable; only a retained caller preview is exempt.
+
+    ``retain_dry_run`` is set for a human instruction that replays the caller's
+    own invocation. Dropping its ``--dry-run`` there would turn a read-only
+    preview into a live (often paid) submission, so it is kept.
+    """
     if not isinstance(value, list) or not value or not all(_words(item) for item in value):
         raise ValueError("setup fix argv must be a nonempty array of nonempty strings")
-    if any(item == "--dry-run" or item.startswith("--dry-run=") for item in value):
+    if not retain_dry_run and any(item == "--dry-run" or item.startswith("--dry-run=") for item in value):
         raise ValueError("a setup fix must not contain --dry-run")
     return value
 
@@ -72,7 +78,7 @@ def validate_setup_envelope(envelope: Mapping[str, Any]) -> None:
                     or not _words(instruction["step"])):
                 raise ValueError("setup instruction needs step and then_argv")
             texts.append(instruction["step"])
-            texts.extend(_argv(instruction["then_argv"]))
+            texts.extend(_argv(instruction["then_argv"], retain_dry_run=True))
         placeholders = fix.get("placeholders", {})
         if (not isinstance(placeholders, dict)
                 or not all(isinstance(key, str) and _NAME.fullmatch(key) and _words(value)

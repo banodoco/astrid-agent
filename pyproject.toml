@@ -75,7 +75,12 @@ dev = [
     "mutagen>=1.47",
     # The RunPod claim script is exercised by unit and Darwin CI tests. Pin
     # the lifecycle implementation because it is not published on PyPI.
-    "runpod-lifecycle @ git+https://github.com/banodoco/runpod-lifecycle.git@9f88ef7640bc664f697112d966ecefa123d44340",
+    "runpod-lifecycle @ git+https://github.com/banodoco/runpod-lifecycle.git@f96b87bf6f685acba8b2874c79c24f6f80afb066",
+    # The Modal SDK stays outside the hashed runtime lock until the release
+    # pin ruling. The cloud_tools `modal` machine imports it inside its
+    # admitted entry, refuses with setup instructions when it is absent, and
+    # is exercised against the intercepted SDK by tests/packs/cloud_tools.
+    "modal[api-proxy-support]==1.7.0",
     "mypy==1.17.0",
     "pytest==9.0.2",
     "pytest-cov==7.1.0",
@@ -99,6 +104,10 @@ dev = [
     # Offline wheel resource tests use the release build backend directly.
     "setuptools==80.9.0",
     "wheel==0.46.3",
+    # tests/core/generation/test_engine_release.py builds the pinned runpod-lifecycle wheel with
+    # --no-build-isolation, so its hatchling backend must be importable here; this is the version
+    # the RunPod engine lock pins (astrid/packs/runpod/lock-inputs/requirements.in).
+    "hatchling==1.33.0",
 ]
 
 [tool.setuptools]

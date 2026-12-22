@@ -42,7 +42,6 @@ LOCAL_ENGINE_HOST_ENV = "ASTRID_HOST_LOCAL_ENGINE"
 ENGINE_ROOT_ENV = "ASTRID_ENGINE_ROOT"
 # Per-user record of the root the last successful local install wrote to: <engines dir>/<engine>.root.json
 ENGINE_ROOT_RECORD_SCHEMA = "astrid.engine-root.v1"
-_ENGINE_ID = re.compile(r"[a-z][a-z0-9-]*")
 _RECORD_LIMIT = 4096
 
 # Only fixed local readiness reasons may cross the public action's error boundary.
@@ -98,10 +97,23 @@ def _valid_root(value: Any) -> bool:
             and "\\" not in value and ":" not in value and not any(ord(c) < 32 for c in value))
 
 
-def _record_path(engine: str) -> Path | None:
-    if not isinstance(engine, str) or _ENGINE_ID.fullmatch(engine) is None:
+def engine_stem(engine: object) -> str | None:
+    """The bare engine of a declared engine id, or ``None`` if the id is malformed.
+
+    A declared id is a plain ``<engine>`` or the qualified ``<owner>.<engine>`` of one
+    declaring contribution (``engine_recipe.valid_engine_id``). The declaring owner is
+    selection provenance, not local-install identity, so only the bare engine keys the
+    install record and the local endpoint.
+    """
+    from .engine_recipe import valid_engine_id
+    if not isinstance(engine, str) or not valid_engine_id(engine):
         return None
-    return _engines_dir() / f"{engine}.root.json"
+    return engine.rpartition(".")[2]
+
+
+def _record_path(stem: str) -> Path:
+    """The record file for the bare engine ``stem`` (already a declared engine id)."""
+    return _engines_dir() / f"{stem}.root.json"
 
 
 def record_engine_root(engine: str, root: str) -> Path:
@@ -109,15 +121,17 @@ def record_engine_root(engine: str, root: str) -> Path:
 
     Called after a successful local install.  The record is only a pointer: every read of it still
     requires a healthy install receipt at that root, so a stale or wrong record refuses rather than
-    selecting another install.
+    selecting another install.  A qualified ``<owner>.<engine>`` records under its bare engine: the
+    declaring owner is selection provenance, not local-install identity.
     """
-    path = _record_path(engine)
-    if path is None or not _valid_root(root):
-        raise UnsafePathError("engine root record needs a plain engine id and an absolute normalized root")
-    text = json.dumps({"schema": ENGINE_ROOT_RECORD_SCHEMA, "engine": engine, "root": root},
+    stem = engine_stem(engine)
+    if stem is None or not _valid_root(root):
+        raise UnsafePathError("engine root record needs a declared engine id and an absolute normalized root")
+    path = _record_path(stem)
+    text = json.dumps({"schema": ENGINE_ROOT_RECORD_SCHEMA, "engine": stem, "root": root},
                       sort_keys=True, separators=(",", ":")) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{engine}.", suffix=".root.tmp")
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{stem}.", suffix=".root.tmp")
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(text)
@@ -136,9 +150,10 @@ def recorded_engine_root(engine: str) -> str | None:
 
     A record that exists but is malformed, unreadable or names another engine is refused, never ignored.
     """
-    path = _record_path(engine)
-    if path is None:
+    stem = engine_stem(engine)
+    if stem is None:
         return None
+    path = _record_path(stem)
     try:
         info = os.lstat(path)
     except FileNotFoundError:
@@ -152,7 +167,8 @@ def recorded_engine_root(engine: str) -> str | None:
     except (OSError, ValueError) as exc:
         raise EngineNotInstalled(engine, "engine root record is unreadable") from exc
     if (not isinstance(document, dict) or set(document) != {"schema", "engine", "root"}
-            or document["schema"] != ENGINE_ROOT_RECORD_SCHEMA or document["engine"] != engine
+            or document["schema"] != ENGINE_ROOT_RECORD_SCHEMA
+            or document["engine"] != stem
             or not _valid_root(document["root"])):
         raise EngineNotInstalled(engine, "engine root record is not valid")
     return document["root"]
@@ -171,7 +187,7 @@ def default_engine_root(engine: str) -> str:
     override = os.environ.get(ENGINE_ROOT_ENV, "")
     if override:
         return override
-    return str(_engines_dir() / engine)
+    return str(_engines_dir() / (engine_stem(engine) or engine))
 
 
 def _installed_receipt(
@@ -225,6 +241,9 @@ def local_engine_endpoint(
     receipt = _installed_receipt(
         engine, platform=platform, root=root, deadline_seconds=deadline_seconds,
         context=context, status=status)
+    # The declaring owner is selection provenance: the local endpoint carries the bare engine
+    # selection already resolved (``recipe.engine``), never the caller's dotted id.
+    engine = recipe.engine
     health = receipt.health
 
     receipt_path = posixpath.join(root, RECEIPT_RELATIVE_PATH)

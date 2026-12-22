@@ -1576,6 +1576,74 @@ def test_full_stderr_pipe_diagnostic_never_blocks_cleanup_and_restores_flags(mon
         bridge.close()
 
 
+@pytest.mark.posix_native
+def test_concurrent_diagnostic_writers_each_restore_the_observed_blocking_mode(
+        monkeypatch, private_nonblocking_diagnostic_sink):
+    """The host serve thread and an SDK exchange can both fail on one fd2.
+
+    A writer that observes O_NONBLOCK set by another in-process writer must
+    not restore that borrowed mode once the other writer has restored its own.
+    """
+    import fcntl
+
+    with private_nonblocking_diagnostic_sink() as private_nonblocking_diagnostic_sink:
+        frame_a = bridge_module._bridge_io_failure_frame(
+            endpoint="host", phase="send", operation="submit", exception=OSError(32, "private"),
+            request_sequence=1, frame_bytes=10, elapsed_seconds=0.1, budget_seconds=1.0)
+        frame_b = bridge_module._bridge_io_failure_frame(
+            endpoint="sdk", phase="send", operation="submit", exception=OSError(32, "private"),
+            request_sequence=1, frame_bytes=10, elapsed_seconds=0.1, budget_seconds=1.0)
+        assert frame_a is not None and frame_b is not None and frame_a != frame_b
+        original_write = bridge_module.os.write
+        original_set_blocking, original_get_blocking = bridge_module.os.set_blocking, bridge_module.os.get_blocking
+        caller_flags = fcntl.fcntl(2, fcntl.F_GETFL)
+        first_in_window = threading.Event()
+        release_first = threading.Event()
+        first_done = threading.Event()
+        caller_mode = []
+
+        def scheduled_write(fd, frame):
+            if fd == 2 and threading.current_thread() is first:
+                first_in_window.set()
+                release_first.wait(1)
+            return original_write(fd, frame)
+
+        def scheduled_set_blocking(fd, value):
+            if fd == 2 and threading.current_thread() is threading.main_thread() and value is False:
+                # The caller has read O_NONBLOCK off the first writer's window;
+                # let the first writer restore before the caller continues.
+                caller_mode.append(original_get_blocking(fd))
+                release_first.set()
+                first_done.wait(1)
+            return original_set_blocking(fd, value)
+
+        def run_first():
+            try:
+                bridge_module._write_bridge_io_failure(frame_a)
+            finally:
+                first_done.set()
+
+        first = threading.Thread(target=run_first, name="first-diagnostic-writer")
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(bridge_module.os, "write", scheduled_write)
+                patch.setattr(bridge_module.os, "set_blocking", scheduled_set_blocking)
+                first.start()
+                assert first_in_window.wait(1)
+                bridge_module._write_bridge_io_failure(frame_b)
+            assert not first.is_alive()
+            assert fcntl.fcntl(2, fcntl.F_GETFL) == caller_flags, "a borrowed O_NONBLOCK was restored"
+            assert caller_mode[0] is True, "the caller entered a window another writer left open"
+            diagnostic = private_nonblocking_diagnostic_sink()
+            assert {json.dumps(json.loads(line), sort_keys=True) for line in diagnostic.splitlines()} == {
+                json.dumps(json.loads(frame), sort_keys=True) for frame in (frame_a, frame_b)}
+            assert len(diagnostic.splitlines()) == 2
+        finally:
+            release_first.set()
+            if first.ident is not None:
+                first.join(timeout=1)
+
+
 def test_regular_stderr_file_diagnostic_follows_close_and_never_masks_error(tmp_path, monkeypatch):
     import os
     from astrid.sdk.exceptions import CapabilityInvocationError

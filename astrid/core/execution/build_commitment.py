@@ -32,19 +32,26 @@ class BuildExecutionContext:
 def validate_proposal(value: Any) -> dict[str, Any]:
     """Validate an opt-in proposal without assigning host execution identity."""
     if (not isinstance(value, Mapping)
-            or set(value) != {"version", "namespace", "digest", "output_roles"}
+            or set(value) - {"object_info_sha256"} != {"version", "namespace", "digest", "output_roles"}
             or type(value.get("version")) is not int or value["version"] != 1
             or not isinstance(value.get("namespace"), str) or not value["namespace"].strip()
             or not isinstance(value.get("digest"), str)
             or re.fullmatch(r"sha256:[0-9a-f]{64}", value["digest"]) is None):
         raise HostError("invalid build commitment proposal")
+    seal = value.get("object_info_sha256")
+    if seal is not None and (not isinstance(seal, str)
+                             or re.fullmatch(r"sha256:[0-9a-f]{64}", seal) is None):
+        raise HostError("invalid build commitment object_info seal")
     roles = value.get("output_roles")
     if (not isinstance(roles, list) or not roles
             or any(not isinstance(role, str) or not role.strip() for role in roles)
             or len(roles) != len(set(roles))):
         raise HostError("build commitment output roles must be unique nonempty strings")
-    return {"version": 1, "namespace": value["namespace"], "digest": value["digest"],
-            "output_roles": list(roles)}
+    validated = {"version": 1, "namespace": value["namespace"], "digest": value["digest"],
+                 "output_roles": list(roles)}
+    if seal is not None:
+        validated["object_info_sha256"] = seal
+    return validated
 
 
 def freeze_proposal_authority(authority: Mapping[str, Any] | None,

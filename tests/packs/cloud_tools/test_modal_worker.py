@@ -1,0 +1,856 @@
+"""The deployable Modal worker (Plan 133 M7): payload shipping, the CPU preflight, the result
+document, the pinned decoration and the host approval issuer. Offline: the SDK's gRPC stub is
+replaced, no network is reachable, and the image is never built."""
+
+import base64
+import hashlib
+import importlib.util
+import json
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
+
+import modal
+import modal.client
+import pytest
+from modal_proto import api_pb2 as pb
+
+from astrid.core._shared.result_manifest import build_manifest, write_manifest
+from astrid.core.execution.machine_attempts import _verified_files
+from astrid.core.execution.machine_run import MachineJob, MachineRunError
+from astrid.packs.cloud_tools import modal_worker
+from astrid.core.generation import baked_object_info
+from astrid.core.generation.baked_object_info import (
+    BakedManifestError,
+    MANIFEST_NAME,
+    OBJECT_INFO_NAME,
+    canonical_bytes,
+    normalize_object_info,
+    object_info_sha256,
+    read_baked_manifest,
+    write_baked_manifest,
+)
+from astrid.packs.cloud_tools.transfer import DEFAULT_LIMITS, LimitError
+from astrid.packs.cloud_tools.worker import load_worker_manifest, verify_worker_bundle
+from tests.packs.cloud_tools.test_submit import (  # noqa: E402
+    PAID_BOUNDARY,
+    PRICE_KEYS,
+    PRICED,
+    Stub,
+    load_machine,
+    pin,  # noqa: F401, F811 - fixture
+    run,
+    setup,  # noqa: F401, F811 - fixture
+)
+
+PACK = Path(modal_worker.__file__).parent
+REPO_ROOT = PACK.resolve().parents[2]
+CLIP = b"clip-bytes"
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+class GpuStub(Stub):
+    """The shared stand-in, for the deployment the pin names: one pinned GPU and a CPU check function."""
+
+    def __init__(self, gpu="L40S"):
+        super().__init__()
+        self.gpu = gpu
+        self.maps = []  # the function of every spawn, in order
+
+    def _with_gpu(self, response):
+        for ranked in response.function.ranked_functions:
+            config = ranked.function.resources.gpu_config
+            if self.gpu:
+                config.gpu_type, config.count = self.gpu, 1
+        return response
+
+    def _FunctionGet(self, request):
+        response = self._with_gpu(super()._FunctionGet(request))
+        response.function_id = "fu-check" if request.object_tag == "check_job" else "fu-job"
+        return response
+
+    def _FunctionGetById(self, request):
+        return self._with_gpu(super()._FunctionGetById(request))
+
+    def _FunctionMap(self, request):
+        self.maps.append(request.function_id)
+        return super()._FunctionMap(request)
+
+
+@pytest.fixture
+def stub(monkeypatch):
+    stand_in = GpuStub()
+    client = modal.client._Client("https://fake.invalid", pb.CLIENT_TYPE_CLIENT, ("id", "secret"))
+    client._control_plane_stub = stand_in
+    monkeypatch.setattr(
+        modal.client.Client, "from_credentials", classmethod(lambda cls, token_id, token_secret: client))
+    return stand_in
+
+
+def graph_job(job, path: Path, graph: dict) -> MachineJob:
+    """The attempt's job, shipping one ComfyUI graph as its ``source`` file input."""
+    from dataclasses import replace
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(graph), encoding="utf-8")
+    return replace(job, inputs={"source": str(path), "workflow_inputs": "{}"}, input_identity={"source": sha256(path.read_bytes())})
+
+
+def graph_report(problems=()):
+    return {"schema": modal_worker.CHECK_SCHEMA, "checked": True, "problems": list(problems)}
+
+
+def vibecomfy_run(out: Path) -> dict:
+    """An ordinary ``vibecomfy.run`` result directory: the manifest and one primary output."""
+    (out / "artifacts").mkdir(parents=True)
+    (out / "artifacts" / "clip.mp4").write_bytes(CLIP)
+    (out / "logs").mkdir()
+    (out / "logs" / "engine.log").write_text("not a declared output")
+    return write_manifest(out / "manifest.json", build_manifest(
+        kind="vibecomfy.run", inputs={},
+        outputs=[{"path": "artifacts/clip.mp4", "name": "vibecomfy_run", "ordinal": 0, "role": "result",
+                   "is_primary": True, "media_type": "video/mp4"}],
+        created="2026-12-13T00:00:00Z", schema_version=2, warnings=[], task_id="t", attempt_id="a"))
+
+
+# -- inputs travel by digest ------------------------------------------------------------------------
+
+
+def test_inputs_travel_by_digest_and_a_changed_one_is_refused(setup, tmp_path):  # noqa: F811 - fixture imported above
+    s = setup
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"video bytes")
+    from dataclasses import replace
+
+    job = replace(s.job, inputs={"source": str(source), "workflow_inputs": "{}"},
+                  input_identity={"source": sha256(b"video bytes")})
+    payload = modal_worker.ship_job(job, tmp_path / "staging")
+    envelope = json.loads(payload)
+    remote = modal_worker.JOB_ROOT + "/in/source.bin"
+    document = envelope["job"]
+
+    assert envelope["schema"] == modal_worker.PAYLOAD_SCHEMA
+    assert envelope["worker_sha256"] == MachineJob.worker_digest(document)
+    assert base64.b64decode(envelope["files"][remote]) == b"video bytes"
+    assert document["admission"]["file_sha256"][remote] == sha256(b"video bytes")
+    assert document["admission"]["file_sha256"][modal_worker.JOB_ROOT + "/selection.tar.gz"]
+    assert document["execution"]["source"] == remote
+    assert document["generation_settings"] == {"models": {"trust_unchanged": True}}
+
+    staged = modal_worker.stage_job(payload, tmp_path / "worker")
+    assert staged["job"] == document and staged["worker_sha256"] == envelope["worker_sha256"]
+    assert (tmp_path / "worker" / "in" / "source.bin").read_bytes() == b"video bytes"
+    assert json.loads(staged["job_file"].read_bytes()) == document
+    assert staged["job_file"].read_bytes() == json.dumps(document, sort_keys=True, indent=2).encode() + b"\n"
+
+    # A byte changed in transit is refused against the admitted digest, before anything runs.
+    tampered = json.loads(payload)
+    tampered["files"][remote] = base64.b64encode(b"video byteS").decode()
+    with pytest.raises(modal_worker.WorkerRefusal, match="admitted digest"):
+        modal_worker.stage_job(json.dumps(tampered).encode(), tmp_path / "tampered")
+    incomplete = json.loads(payload)
+    incomplete["files"].pop(remote)
+    with pytest.raises(modal_worker.WorkerRefusal, match="missing an admitted file"):
+        modal_worker.stage_job(json.dumps(incomplete).encode(), tmp_path / "incomplete")
+    # A path outside the job root is refused as well.
+    escaping = json.loads(payload)
+    escaping["files"]["/etc/passwd"] = base64.b64encode(b"root").decode()
+    with pytest.raises(ValueError):
+        modal_worker.stage_job(json.dumps(escaping).encode(), tmp_path / "escaping")
+    assert not (tmp_path / "escaping" / "etc").exists()
+    # A local file that differs from its admitted digest never ships.
+    source.write_bytes(b"other bytes")
+    with pytest.raises(modal_worker.WorkerRefusal, match="admitted digest"):
+        modal_worker.ship_job(job, tmp_path / "staging-2")
+
+
+def test_the_payload_keeps_the_transfer_limits(monkeypatch):
+    local = Path(__file__)
+    files = {f"{modal_worker.JOB_ROOT}/in/{name}": local for name in ("a", "b")}
+    admitted = {"admission": {"file_sha256": {name: "0" * 64 for name in files}}}
+    monkeypatch.setattr(modal_worker, "DEFAULT_LIMITS", DEFAULT_LIMITS.__class__(max_files=1))
+    with pytest.raises(LimitError, match="transfer limits"):
+        modal_worker.pack_payload(admitted, files)
+    monkeypatch.setattr(modal_worker, "DEFAULT_LIMITS", DEFAULT_LIMITS.__class__(max_total_bytes=1))
+    with pytest.raises(LimitError, match="transfer limits"):
+        modal_worker.pack_payload(admitted, {next(iter(files)): local})
+
+
+# -- the result document round-trips through _publish and the host import ---------------------------
+
+
+def test_result_document_round_trips_through_publish_and_the_host_import(setup, stub, tmp_path):  # noqa: F811 - fixture imported above
+    s = setup
+    out = tmp_path / "out"
+    manifest = vibecomfy_run(out)
+    document = modal_worker.result_document(out, process_id=4242, returncode=0)
+    assert document["schema"] == s.pin.RESULT_SCHEMA == modal_worker.RESULT_SCHEMA
+    assert (document["process_id"], document["returncode"]) == (4242, 0)
+    assert [item["path"] for item in document["outputs"]] == ["artifacts/clip.mp4"]  # the log is not declared
+    assert base64.b64decode(document["outputs"][0]["content_b64"]) == CLIP
+
+    stub.state = "succeeded"
+    stub.result = json.dumps(document).encode("utf-8")
+    destination = s.job.scratch / "outputs"
+    result = run(s)
+    files = _verified_files(destination, result["manifest_sha256"], s.attempt)  # the host's import check
+    assert result["files"] == {name: str(destination / name) for name in files}
+    assert (destination / "artifacts" / "clip.mp4").read_bytes() == CLIP
+    written = json.loads((destination / "manifest.json").read_bytes())
+    assert written == manifest and written["outputs"][0]["content_hash"] == "sha256:" + sha256(CLIP)
+    assert stub.maps == ["fu-job"]
+
+
+# -- the CPU check refuses a graph before any GPU call ---------------------------------------------------
+
+
+OBJECT_INFO = {
+    "CheckpointLoaderSimple": {"input": {"required": {
+        "ckpt_name": [["model-a.safetensors", "model-b.safetensors"]]}}},
+    "KSampler": {"input": {"required": {"steps": ("INT",)}}},
+}
+
+
+@pytest.mark.parametrize("graph, expected", [
+    ({"1": {"class_type": "NopeLoader"}}, "unknown class_type 'NopeLoader'"),
+    ({"1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "missing.safetensors"}}},
+     "names missing ckpt_name 'missing.safetensors'"),
+    ({"nodes": [{"id": 1, "class_type": "NopeLoader"}]}, "unknown class_type"),
+    ({"custody": {"scopes": [{"nodes": [{"class_type": "NopeLoader"}]}]}}, "unknown class_type"),
+])
+def test_graph_problems_name_the_missing_node_or_model_file(tmp_path, graph, expected):
+    models = tmp_path / "models"
+    (models / "checkpoints").mkdir(parents=True)
+    (models / "checkpoints" / "model-a.safetensors").write_bytes(b"a")
+    assert modal_worker.list_models(models) == {"checkpoints/model-a.safetensors"}
+    problems = modal_worker.graph_problems(graph, OBJECT_INFO, {"checkpoints/model-a.safetensors"})
+    assert len(problems) == 1 and expected in problems[0]
+    good = {"1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "model-a.safetensors"}},
+            "2": {"class_type": "KSampler", "inputs": {"steps": 4}}}
+    assert modal_worker.graph_problems(good, OBJECT_INFO, set()) == []  # listed by ComfyUI, so not a file lookup
+    volume = {"1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "checkpoints/model-a.safetensors"}}}
+    assert modal_worker.graph_problems(volume, OBJECT_INFO, {"checkpoints/model-a.safetensors"}) == []
+
+
+def test_a_graph_naming_a_missing_node_is_refused_by_the_cpu_check_with_no_gpu_call(setup, stub):  # noqa: F811 - fixture imported above
+    s = setup
+    s.job = graph_job(s.job, s.job.scratch / "graph.json", {"1": {"class_type": "NopeLoader"}})
+    stub.state = "succeeded"
+    stub.result = json.dumps(graph_report(["source: node 0 names unknown class_type 'NopeLoader'"])).encode("utf-8")
+    with pytest.raises(s.pin.GraphRefused, match="NopeLoader"):
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
+    assert "fu-check" in stub.maps and "fu-job" not in stub.maps  # the CPU function ran; no GPU spawn
+
+    stub.result = json.dumps(graph_report()).encode("utf-8")
+    assert s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY) == "fc-1"
+    assert stub.maps[-1] == "fu-job" and set(stub.maps) == {"fu-check", "fu-job"}
+
+
+def test_check_report_reads_the_shipped_graph_without_starting_comfyui(setup, tmp_path):  # noqa: F811 - fixture imported above
+    s = setup
+    plain = s.job
+    s.job = graph_job(s.job, s.job.scratch / "graph.json",
+                      {"1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "missing.safetensors"}}})
+    payload = modal_worker.ship_job(s.job, tmp_path / "staging")
+    assert set(modal_worker.envelope_graphs(payload)) == {"source"}
+    report = modal_worker.check_report(payload, object_info=OBJECT_INFO, models_root=tmp_path / "models")
+    assert report["checked"] is True and "missing.safetensors" in report["problems"][0]
+    assert modal_worker.envelope_graphs(modal_worker.ship_job(plain, tmp_path / "staging-plain")) == {}
+    assert modal_worker.check_report(modal_worker.ship_job(plain, tmp_path / "staging-plain"),
+                                     object_info=OBJECT_INFO) == {
+        "schema": modal_worker.CHECK_SCHEMA, "checked": False, "problems": [], "refusals": [],
+        "object_info_sha256": object_info_sha256(OBJECT_INFO)}
+
+
+def test_a_graph_input_present_but_undecodable_is_refused_not_skipped(setup, tmp_path):  # noqa: F811
+    s = setup
+    s.job = graph_job(s.job, s.job.scratch / "graph.json", {"1": {"class_type": "KSampler"}})
+    payload = json.loads(modal_worker.ship_job(s.job, tmp_path / "staging").decode("utf-8"))
+    remote = payload["job"]["execution"]["source"]
+    assert remote.endswith(".json") and remote in payload["files"]
+
+    # Declared but its bytes no longer decode: a refusal, never read as "ships no graph".
+    payload["files"][remote] = base64.b64encode(b"not a comfyui graph").decode("utf-8")
+    corrupt = json.dumps(payload).encode("utf-8")
+    with pytest.raises(modal_worker.GraphDecodeError, match="could not be decoded"):
+        modal_worker.envelope_graphs(corrupt)
+    report = modal_worker.check_report(corrupt, object_info=OBJECT_INFO)
+    assert report["checked"] is True and report["refusals"] == []
+    assert any(remote in problem for problem in report["problems"])
+
+    # Declared but its bytes are not among the shipped files: also a refusal.
+    missing = json.loads(json.dumps(payload))
+    del missing["files"][remote]
+    with pytest.raises(modal_worker.GraphDecodeError, match="not among the shipped files"):
+        modal_worker.envelope_graphs(json.dumps(missing).encode("utf-8"))
+
+    # The host refuses before it ever spawns the CPU check or a GPU call.
+    machine_module = sys.modules[type(load_machine()._entry).__module__]
+    with pytest.raises(MachineRunError, match="could not be read back"):
+        machine_module.check_graph(transport=object(), deployment=object(), payload=corrupt)
+
+
+def test_a_failed_cpu_check_is_reported_not_spawned(setup, stub):  # noqa: F811 - fixture imported above
+    s = setup
+    s.job = graph_job(s.job, s.job.scratch / "graph.json", {"1": {"class_type": "KSampler"}})
+    stub.state = "failed"
+    with pytest.raises(MachineRunError, match="CPU check"):
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
+    assert "fu-job" not in stub.maps
+
+
+def _baked_dir(path: Path, object_info: dict) -> Path:
+    """A ``/astrid-baked`` directory as the image build leaves it: projected and sealed."""
+    path.mkdir(parents=True, exist_ok=True)
+    sealed, provenance = normalize_object_info(object_info)
+    (path / OBJECT_INFO_NAME).write_bytes(canonical_bytes(sealed) + b"\n")
+    write_baked_manifest(path / MANIFEST_NAME, object_info_sha256=object_info_sha256(sealed),
+                         provenance=provenance, required_nodes=sorted(sealed))
+    return path
+
+
+def _check_payload(setup, tmp_path, graph):
+    setup.job = graph_job(setup.job, setup.job.scratch / "graph.json", graph)
+    return modal_worker.ship_job(setup.job, tmp_path / "staging")
+
+
+def test_check_report_reads_the_sealed_projection_and_never_boots_comfyui(setup, tmp_path, monkeypatch):  # noqa: F811
+    payload = _check_payload(setup, tmp_path,
+                             {"1": {"class_type": "CheckpointLoaderSimple",
+                                    "inputs": {"ckpt_name": "checkpoints/model-a.safetensors"}}})
+
+    def refuse_to_boot(*_args, **_kwargs):
+        raise AssertionError("the preflight must not boot ComfyUI")
+
+    monkeypatch.setattr(modal_worker, "comfy_object_info", refuse_to_boot)
+    baked = _baked_dir(tmp_path / "baked", OBJECT_INFO)
+    seal = read_baked_manifest(baked / MANIFEST_NAME)["object_info_sha256"]
+    report = modal_worker.check_report(payload, baked_dir=baked,
+                                       inventory={"checkpoints/model-a.safetensors"})
+    # The report carries the deployment's own seal, read from the image manifest it was built with.
+    assert report == {"schema": modal_worker.CHECK_SCHEMA, "checked": True, "problems": [], "refusals": [],
+                      "object_info_sha256": seal}
+    assert modal_worker.report_seal(report) == seal
+    missing = modal_worker.check_report(payload, baked_dir=baked, inventory=set())
+    assert any("checkpoints/model-a.safetensors" in problem for problem in missing["problems"])
+
+
+def test_every_check_report_carries_the_deployment_seal_from_its_own_image_manifest(setup, tmp_path):  # noqa: F811
+    """The seal a report carries is the deployment's: read from its image manifest, reported even with no graph."""
+    plain = modal_worker.ship_job(setup.job, tmp_path / "staging-plain")
+    assert modal_worker.envelope_graphs(plain) == {}
+    baked = _baked_dir(tmp_path / "baked", OBJECT_INFO)
+    seal = read_baked_manifest(baked / MANIFEST_NAME)["object_info_sha256"]
+    # A job that ships no graph reports the deployment's seal just the same: the host binds an H3
+    # build commitment to it even when there is no graph to check.
+    assert modal_worker.check_report(plain, baked_dir=baked) == {
+        "schema": modal_worker.CHECK_SCHEMA, "checked": False, "problems": [], "refusals": [],
+        "object_info_sha256": seal}
+    assert modal_worker.sealed_projection(baked_dir=baked) == seal == object_info_sha256(OBJECT_INFO)
+    # The offline proof's injected projection stands in for the image's; its digest is the seal.
+    assert modal_worker.check_report(plain, object_info=OBJECT_INFO) == {
+        "schema": modal_worker.CHECK_SCHEMA, "checked": False, "problems": [], "refusals": [],
+        "object_info_sha256": object_info_sha256(OBJECT_INFO)}
+    # Only a seal of the agreed shape is read back; a missing or malformed one is "none".
+    assert modal_worker.report_seal({"object_info_sha256": seal}) == seal
+    assert modal_worker.report_seal(graph_report()) is None
+    assert modal_worker.report_seal({"object_info_sha256": None}) is None
+    assert modal_worker.report_seal({"object_info_sha256": "sha256:nothex"}) is None
+    assert modal_worker.report_seal({"object_info_sha256": "sha256:" + "AB" * 32}) is None
+    assert modal_worker.report_seal(b"not json") is None
+    # Only a job carrying an admitted H3 build commitment is preflighted for its seal alone.
+    assert modal_worker.ships_build_commitment(plain) is False
+    assert modal_worker.ships_build_commitment(b"not json") is False
+    committed = json.loads(plain.decode("utf-8"))
+    committed["job"]["execution"]["build_execution_context"] = {"expected_digest": "sha256:" + "11" * 32}
+    assert modal_worker.ships_build_commitment(json.dumps(committed).encode("utf-8")) is True
+
+
+def test_check_report_refuses_a_missing_or_tampered_projection(setup, tmp_path):  # noqa: F811
+    payload = _check_payload(setup, tmp_path, {"1": {"class_type": "KSampler"}})
+    with pytest.raises(BakedManifestError):
+        modal_worker.check_report(payload, baked_dir=tmp_path / "absent")
+    baked = _baked_dir(tmp_path / "baked", OBJECT_INFO)
+    (baked / OBJECT_INFO_NAME).write_bytes(b'{"tampered": true}')
+    with pytest.raises(BakedManifestError):
+        modal_worker.check_report(payload, baked_dir=baked)
+
+
+def test_an_h3_job_whose_deployment_reports_no_seal_is_refused_before_any_gpu_call(
+        setup, stub):  # noqa: F811 - fixture imported above
+    """The seal of an H3 build commitment is REQUIRED: a deployment reporting none never reaches the GPU."""
+    from dataclasses import replace
+
+    s = setup
+    stub.state = "succeeded"  # every preflight answers; only what it reports varies below
+    context = {"version": 1, "namespace": "h3_av.build.v1", "expected_digest": "sha256:" + "11" * 32,
+               "task_id": "t", "attempt_id": "a", "output_role": "vibecomfy_run:0"}
+    s.job = replace(s.job, inputs={"build_execution_context": context})
+    stub.result = json.dumps(graph_report()).encode("utf-8")  # the deployment reports no seal at all
+    with pytest.raises(s.pin.SealUnavailableError, match="reported no sealed projection digest"):
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
+    assert stub.maps == ["fu-check"]  # the CPU check ran; no GPU was spawned
+    for malformed in ({"object_info_sha256": None}, {"object_info_sha256": "sha256:nothex"},
+                      {"object_info_sha256": "sha256:" + "AB" * 32}):
+        stub.result = json.dumps({**graph_report(), **malformed}).encode("utf-8")
+        with pytest.raises(s.pin.SealUnavailableError, match="reported no sealed projection digest"):
+            s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
+    assert stub.maps == ["fu-check"] * 4  # four preflights so far; none reached the GPU
+
+    # A deployment that reports its seal is handed off across the host's paid boundary: what an
+    # H3 build commitment binds there is the deployment's seal, not this host's /astrid-baked.
+    seal = "sha256:" + "ab" * 32
+    stub.result = json.dumps({**graph_report(), "object_info_sha256": seal}).encode("utf-8")
+    seen = []
+    assert s.host.submit(s.job, cancelled=lambda: False,
+                         before_paid_call=lambda: seen.append(baked_object_info.deployment_seal())) == "fc-1"
+    assert seen == [seal] and stub.maps == ["fu-check"] * 5 + ["fu-job"]
+    assert baked_object_info.deployment_seal() is None  # the handoff never outlives the attempt
+    # A graph-less job with no build commitment is not preflighted at all, as before.
+    plain = replace(s.job, inputs={})
+    assert s.host.submit(plain, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY) == "fc-1"
+    assert stub.maps == ["fu-check"] * 5 + ["fu-job"] * 2
+
+
+def test_check_report_defines_parity_as_live_equals_sealed_plus_inventory(setup, tmp_path):  # noqa: F811
+    payload = _check_payload(setup, tmp_path, {"1": {"class_type": "KSampler"}})
+    sealed, _ = normalize_object_info(OBJECT_INFO)
+    live = {"CheckpointLoaderSimple": {"input": {"required": {
+                "ckpt_name": [["checkpoints/model-a.safetensors"]]}}},
+            "KSampler": {"input": {"required": {"steps": ("INT",)}}}}
+    held = {"checkpoints/model-a.safetensors"}
+    assert modal_worker.check_report(payload, object_info=sealed, inventory=held, live=live)["problems"] == []
+    broken = modal_worker.check_report(payload, object_info=sealed,
+                                       inventory={"checkpoints/other.safetensors"}, live=live)
+    assert any("sealed projection plus the volume inventory" in problem for problem in broken["problems"])
+
+
+def test_a_node_absent_from_the_sealed_projection_is_a_structured_cpu_import_refusal(setup, tmp_path):  # noqa: F811
+    payload = _check_payload(setup, tmp_path, {"1": {"class_type": "NopeLoader"}})
+    report = modal_worker.check_report(payload, object_info=OBJECT_INFO)
+    assert report["refusals"] == [{
+        "reason": "cpu_import_failed", "node": "NopeLoader", "pack": modal_worker.APP_NAME,
+        "error_class": "ImportError",
+        "fixes": [{"kind": "human", "then_argv": ["astrid", "packs", "install", "NopeLoader"]}]}]
+
+
+# -- the pin and the deployed GPU ------------------------------------------------------------------------
+
+
+def test_the_pin_names_the_l40s_the_h3_weights_volume_and_a_600_second_call():
+    module = sys.modules[type(load_machine()._entry).__module__]
+    assert module.DEPLOYMENT["cache_volume"] == "astrid-r18-h3av-weights" == modal_worker.VOLUME
+    assert module.DEPLOYMENT["gpu"] == "L40S" == modal_worker.GPU
+    assert module.DEPLOYMENT["max_run_seconds"] == 600 == modal_worker.TIMEOUT_S
+    assert module.DEPLOYMENT["image_id"] is None
+    assert all(module.DEPLOYMENT[key] is None for key in PRICE_KEYS)
+    assert module.gpu_refusal([("L40S", 1)], "L40S") is None
+    assert "no GPU" in module.gpu_refusal([], "L40S")
+    assert "1xH100" in module.gpu_refusal([("H100", 1)], "L40S")
+    assert "2xL40S" in module.gpu_refusal([("L40S", 2)], "L40S")
+
+
+def test_deployment_pricing_stays_unpriced_while_no_price_card_is_pinned():
+    """The shipped unpinned state: an unknown price stays unknown (``None``), never zero."""
+    module = sys.modules[type(load_machine()._entry).__module__]
+    assert all(module.DEPLOYMENT[key] is None for key in PRICE_KEYS)
+    assert module.deployment_pricing() == {
+        "priced": False, "conservative_ceiling_usd_micros": None,
+        "conservative_ceiling_usd": None, "max_run_seconds": 600}
+
+
+def test_deployment_pricing_exposes_the_one_authoritative_ceiling_when_priced():
+    """A complete price card yields the conservative ceiling exactly as ``conservative_ceiling`` does."""
+    module = sys.modules[type(load_machine()._entry).__module__]
+    deployment = {**module.DEPLOYMENT, "usd_micros_per_second": 1000, "setup_usd_micros": 20000,
+                  "storage_usd_micros": 30000, "transfer_usd_micros": 10000}
+
+    assert module.deployment_pricing(deployment) == {
+        "priced": True, "conservative_ceiling_usd_micros": 600 * 1000 + 60000,
+        "conservative_ceiling_usd": 0.66, "max_run_seconds": 600}
+
+
+def test_a_deployment_without_the_pinned_gpu_is_refused_before_any_spawn(setup, stub):  # noqa: F811 - fixture imported above
+    s = setup
+    stub.gpu = "H100"
+    with pytest.raises(s.pin.GpuMismatchError, match="1xH100"):
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
+    assert stub.maps == [] and stub.uploads == []
+    stub.gpu = None
+    with pytest.raises(s.pin.GpuMismatchError, match="no GPU"):
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
+    assert stub.maps == []
+
+
+def test_price_and_approval_bound_the_call_before_the_worker(setup, stub, monkeypatch):  # noqa: F811 - fixture imported above
+    s = setup
+    priced = {**s.pin.DEPLOYMENT, **PRICED}
+    monkeypatch.setattr(s.pin, "DEPLOYMENT", {**priced, "usd_micros_per_second": 2})
+    with pytest.raises(s.pin.CostOverageError):
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
+    monkeypatch.setattr(s.pin, "DEPLOYMENT", priced)
+    s.approver.now += 61
+    with pytest.raises(s.pin.ApprovalStaleError):
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
+    assert stub.calls == [] and stub.maps == []
+
+
+# -- the deployable app ----------------------------------------------------------------------------------
+
+
+def load_deployable(monkeypatch):
+    """Import the deployable module as ``modal deploy`` does, recording every function decoration."""
+    recorded = {}
+    monkeypatch.setattr(modal.App, "function", lambda self, **options: lambda function: recorded.setdefault(
+        function.__name__, (options, function)) and None)
+    spec = importlib.util.spec_from_file_location("astrid_modal_worker_under_test", modal_worker.__file__)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module, recorded
+
+
+def test_both_functions_carry_the_pinned_decoration(monkeypatch):
+    module, recorded = load_deployable(monkeypatch)
+    assert module.app.name == "astrid-cloud-tools" and module.app._local_state.tags == {"astrid": "cloud-tools"}
+    job = recorded["run_job"][0]
+    assert job["gpu"] == "L40S" and job["timeout"] == 600 and job["startup_timeout"] == 180
+    assert job["retries"] == 0 and job["min_containers"] == 0 and job["max_containers"] == 1
+    assert 0 < job["scaledown_window"] <= 60
+    assert job["volumes"] == {"/models": module.weights} and module.weights.name == "astrid-r18-h3av-weights"
+    check = recorded["check_job"][0]
+    assert "gpu" not in check and check["image"] is job["image"]
+    # The check is bounded by its own decoration: its startup and its call, then the host's deadline.
+    assert check["timeout"] == 180 and check["startup_timeout"] == modal_worker.CHECK_STARTUP_TIMEOUT_S
+    assert check["retries"] == 0 and check["min_containers"] == 0 and check["max_containers"] == 1
+    assert check["volumes"] == job["volumes"]
+
+
+def test_the_model_sync_is_cpu_only_and_shares_the_pinned_image_and_volume(monkeypatch):
+    module, recorded = load_deployable(monkeypatch)
+    assert sorted(recorded) == ["check_job", "run_job", "sync_models"]
+    sync = recorded["sync_models"][0]
+    assert "gpu" not in sync  # a checkpoint download never holds a GPU
+    assert sync["cpu"] == modal_worker.SYNC_CPU == 2.0
+    assert sync["memory"] == modal_worker.SYNC_MEMORY_MIB == 4096
+    assert sync["timeout"] == modal_worker.SYNC_TIMEOUT_S == 1800
+    assert sync["retries"] == 0 and sync["min_containers"] == 0 and sync["max_containers"] == 1
+    assert sync["scaledown_window"] == modal_worker.SCALEDOWN_WINDOW_S == 2
+    assert sync["image"] is recorded["run_job"][0]["image"]
+    assert sync["volumes"] == {"/models": module.weights}
+    assert modal_worker.SYNC_FUNCTION == "sync_models"
+    # Modal addresses a function by its name, so the deployed entrypoint keeps the module's own.
+    assert recorded["run_job"][1] is module.run_job_entrypoint is not module.run_job
+    assert recorded["run_job"][1].__name__ == modal_worker.JOB_FUNCTION == "run_job"
+
+
+def test_the_image_is_the_recipe_the_pods_build():
+    """One engine, one image: the ``linux-x86_64-cu130`` recipe is what the app installs."""
+    assert modal_worker.PLATFORM == "linux-x86_64-cu130"
+    recipe = modal_worker.image_recipe()
+    assert recipe["base_python"] == "3.12" and recipe["apt"] == ["git", "ffmpeg"]
+    assert recipe["torch"] == {"version": "2.10.0+cu130",
+                               "index_url": "https://download.pytorch.org/whl/cu130",
+                               "packages": ["torchvision==0.25.0+cu130", "torchaudio==2.10.0+cu130"]}
+    assert recipe["comfyui"]["revision"] == "6bfaacc67c2103481e5f0c84d75257cd0581d86a"
+    assert [node["name"] for node in recipe["custom_nodes"]] == [
+        "ComfyUI-H3-Motion-Context-MultiRef", "ComfyUI-VideoHelperSuite", "ComfyUI-HunyuanVideo_Foley",
+        "ComfyUI-QwenTTS", "ComfyUI-Whisper"]
+    assert all(len(node["revision"]) == 40 for node in recipe["custom_nodes"])
+    # The packages the engine's nodes import come from the recipe's own packaged lock, not a second pin.
+    assert recipe["comfy_packages"] == ["comfy-kitchen==0.2.35", "comfy-aimdo==0.5.5"]
+    # The engine keeps its own flags; the loopback transport and the model mount are the seal's.
+    assert recipe["start_flags"] == ["--use-ck-attention", "--disable-comfy-compiler"]
+    commands = modal_worker.engine_commands(recipe)
+    assert commands[0] == (f"git clone {recipe['comfyui']['repository']} /comfy"
+                           f" && git -C /comfy checkout {recipe['comfyui']['revision']}")
+    assert [command for command in commands if command.startswith("git clone")] == (
+        [commands[0]] + [f"git clone {node['repository']} /comfy/custom_nodes/{node['name']}"
+                         f" && git -C /comfy/custom_nodes/{node['name']} checkout {node['revision']}"
+                         for node in recipe["custom_nodes"]])
+    assert sum("requirements.txt" in command for command in commands) == 1 + len(recipe["custom_nodes"])
+
+
+def test_the_vibecomfy_checkout_is_the_pr_240_head_the_plan_names():
+    """The image's VibeComfy source is the revision that carries the multi-output node attribution."""
+    commands = modal_worker.astrid_commands()
+    assert [command for command in commands if "VibeComfy" in command] == [
+        "git clone https://github.com/banodoco/VibeComfy /vibecomfy"
+        " && git -C /vibecomfy checkout 861ce4f2593d3cfc086a72e4922dfdf99815a34c"]
+
+
+def test_the_build_seals_the_baked_engine_the_run_reads_back():
+    """The image's last build step records the engine facts every attempt reads back."""
+    recipe = modal_worker.image_recipe()
+    command = modal_worker.baked_manifest_command(recipe)
+    assert command.startswith("mkdir -p /models /astrid-baked && python -c ")
+    assert "\n" not in command
+    assert modal_worker.BAKED_MANIFEST_PATH == "/astrid-baked/baked-engine.json"
+    script = shlex.split(command)[shlex.split(command).index("-c") + 1]
+    assert "write_baked_manifest" in script and modal_worker.BAKED_MANIFEST_PATH in script
+    assert f"comfy_root=Path({modal_worker.COMFY_ROOT!r})" in script
+    assert f"models_root=Path({modal_worker.MODELS_MOUNT!r})" in script
+    assert f"platform={modal_worker.PLATFORM!r}" in script
+    assert f"argv=[sys.executable, 'main.py', *{recipe['start_flags']!r}]" in script
+    # The CPU check's own budget: its startup plus its call, then the host's stop deadline.
+    assert modal_worker.CHECK_STARTUP_TIMEOUT_S == modal_worker.STARTUP_TIMEOUT_S == 180
+    assert modal_worker.CHECK_BOUND_SECONDS == modal_worker.CHECK_STARTUP_TIMEOUT_S + modal_worker.CHECK_TIMEOUT_S
+    assert modal_worker.CHECK_DEADLINE_SECONDS == 420 > modal_worker.CHECK_BOUND_SECONDS
+
+
+def test_the_worker_bundle_is_staged_from_the_admitted_files_only(tmp_path):
+    """The image ships the pack directory; the worker stages exactly the files the manifest declares."""
+    manifest = load_worker_manifest()
+    assert modal_worker.PACK_ROOT == PACK
+    bundle = modal_worker.stage_worker_bundle(tmp_path / "bundle-src", tmp_path / "bundle")
+    assert sorted(path.name for path in (tmp_path / "bundle-src").iterdir()) == sorted(
+        entry.path for entry in manifest.files.entries)
+    assert bundle.destination == tmp_path / "bundle" and bundle.manifest == manifest
+    verify_worker_bundle(bundle.destination, manifest)  # the admitted digests, reproduced
+
+
+# -- a refusal crosses the deployed boundary as the versioned JSON envelope -------------------------
+
+
+def test_a_refusal_crosses_the_boundary_as_the_versioned_json_envelope():
+    """A class only the deployed module could rebuild would become Modal's deserialization failure."""
+
+    def entrypoint():
+        raise modal_worker.WorkerRefusal("the payload is not what the host admitted")
+
+    wrapped = modal_worker._refusals(entrypoint)
+    assert wrapped is not entrypoint and wrapped.__name__ == "entrypoint"
+    assert modal_worker.REFUSAL_SCHEMA == "astrid.cloud_tools.refusal/v1"
+    assert json.loads(wrapped()) == {"schema": modal_worker.REFUSAL_SCHEMA, "code": "worker_refusal",
+                                     "message": "the payload is not what the host admitted"}
+
+
+def test_an_unexpected_worker_failure_crosses_as_the_same_envelope():
+    def entrypoint():
+        raise KeyError("a worker bug, not a refusal")
+
+    assert json.loads(modal_worker._refusals(entrypoint)()) == {
+        "schema": modal_worker.REFUSAL_SCHEMA, "code": "worker_error",
+        "message": "'a worker bug, not a refusal'"}
+
+
+def test_only_a_versioned_envelope_is_read_as_a_refusal():
+    assert modal_worker.refusal_message({"schema": modal_worker.RESULT_SCHEMA}) is None
+    assert modal_worker.refusal_message(b"not json") is None
+    assert modal_worker.refusal_message({"schema": modal_worker.REFUSAL_SCHEMA}) == "the worker refused the job"
+    assert modal_worker.refusal_message(
+        {"schema": modal_worker.REFUSAL_SCHEMA, "code": "worker_error", "message": "boom"}) == "boom"
+
+
+def test_a_refused_call_is_published_as_the_workers_own_message_with_no_pickle_noise(setup, stub):  # noqa: F811
+    s = setup
+    stub.state = "succeeded"
+    stub.result = json.dumps({"schema": modal_worker.REFUSAL_SCHEMA, "code": "worker_refusal",
+                              "message": "generation outlived its 570s"}).encode("utf-8")
+    with pytest.raises(MachineRunError, match="generation outlived its 570s") as caught:
+        run(s)
+    assert "deserializ" not in str(caught.value) and "pickle" not in str(caught.value)
+    assert stub.maps == ["fu-job"]
+
+
+def test_a_refused_cpu_check_is_a_machine_error_before_any_gpu_call(setup, stub):  # noqa: F811
+    s = setup
+    s.job = graph_job(s.job, s.job.scratch / "graph.json", {"1": {"class_type": "NopeLoader"}})
+    stub.state = "succeeded"
+    stub.result = json.dumps({"schema": modal_worker.REFUSAL_SCHEMA, "code": "worker_error",
+                              "message": "the check cannot start ComfyUI"}).encode("utf-8")
+    with pytest.raises(MachineRunError, match="the check cannot start ComfyUI"):
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
+    assert "fu-check" in stub.maps and "fu-job" not in stub.maps
+
+
+# -- the image ships the package the container imports -----------------------------------------------
+
+
+def record_image_mounts(monkeypatch):
+    """Record the local sources ``worker_image`` mounts, without deploying or building anything."""
+    mounts = {"sources": [], "files": []}
+
+    def python_source(self, *modules, copy=False, ignore=None):
+        mounts["sources"].append((modules, ignore))
+        return self
+
+    def local_file(self, local_path, remote_path, copy=False):
+        mounts["files"].append((Path(local_path), remote_path))
+        return self
+
+    monkeypatch.setattr(modal.Image, "add_local_python_source", python_source)
+    monkeypatch.setattr(modal.Image, "add_local_file", local_file)
+    return mounts
+
+
+def staged_container_root(tmp_path, mounts):
+    """Materialise exactly the files the mounts put in the container, outside any checkout.
+
+    An empty ``ignore`` keeps every file of the package; modal's default matcher keeps only ``.py``.
+    """
+    root = tmp_path / "container-root"
+    for modules, ignore in mounts["sources"]:
+        keeps_everything = isinstance(ignore, (list, tuple)) and not ignore
+        for module in modules:
+            for path in (REPO_ROOT / module).rglob("*"):
+                relative = path.relative_to(REPO_ROOT / module)
+                if not path.is_file() or (not keeps_everything and relative.suffix != ".py"):
+                    continue
+                target = root / module / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, target)
+    for local, remote in mounts["files"]:
+        target = root / PurePosixPath(remote).relative_to("/root")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(local, target)
+    return root
+
+
+def test_the_worker_image_ships_the_project_metadata_and_every_pack_resource(monkeypatch, tmp_path):
+    mounts = record_image_mounts(monkeypatch)
+    modal_worker.worker_image()
+    assert mounts["files"] == [(REPO_ROOT / name, f"/root/{name}") for name in modal_worker.REPO_INPUTS]
+    assert len(mounts["sources"]) == 1
+    modules, ignore = mounts["sources"][0]
+    assert modules == ("astrid",) and list(ignore) == []
+    root = staged_container_root(tmp_path, mounts)
+    for name in modal_worker.REPO_INPUTS:
+        assert (root / name).read_bytes() == (REPO_ROOT / name).read_bytes()
+    pack = root / "astrid" / "packs" / "cloud_tools"
+    assert sorted(path.name for path in pack.iterdir() if path.suffix != ".py") == [
+        "docs", "extensions", "pack.yaml", "profiles", "worker-manifest.json"]
+
+
+# The container has no installed ``astrid`` distribution: only the mounted sources. ``version.py``
+# falls back to the project metadata, which is why the image mounts ``pyproject.toml``.
+STAGED_IMPORT = """
+import importlib.metadata as metadata
+import pathlib
+import sys
+
+stage = pathlib.Path(sys.argv[1]).resolve()
+metadata.version = lambda name: (_ for _ in ()).throw(metadata.PackageNotFoundError(name))
+sys.meta_path[:] = [finder for finder in sys.meta_path if "__editable__" not in type(finder).__module__]
+sys.path.insert(0, str(stage))
+import astrid
+import astrid.version
+from astrid.packs.cloud_tools import modal_worker
+
+print(pathlib.Path(astrid.__file__).resolve())
+print(astrid.version.ASTRID_VERSION)
+print(modal_worker.image_recipe()["base_python"])
+print(",".join(modal_worker.REPO_INPUTS), modal_worker.CHECK_DEADLINE_S)
+"""
+
+
+def test_a_staged_worker_imports_and_reads_its_pack_data_without_the_checkout(monkeypatch, tmp_path):
+    mounts = record_image_mounts(monkeypatch)
+    modal_worker.worker_image()
+    root = staged_container_root(tmp_path, mounts)
+    done = subprocess.run([sys.executable, "-c", STAGED_IMPORT, str(root)],
+                          capture_output=True, text=True, cwd=tmp_path, timeout=300)
+    assert done.returncode == 0, done.stderr
+    shown = done.stdout.split()
+    assert shown[0] == str(root / "astrid" / "__init__.py")
+    assert shown[1] == (REPO_ROOT / "pyproject.toml").read_text().split('version = "')[1].split('"')[0]
+    assert shown[2] == "3.12"  # the pack's worker-manifest.json was read from the staged tree
+    assert shown[3] == "pyproject.toml,runtime.lock.json" and int(shown[4]) > 0
+
+
+# -- the CPU preflight has a finite client deadline ------------------------------------------------
+
+
+class WedgedCheck:
+    """A stalled CPU-check double: the call is spawned but never reports."""
+
+    def __init__(self, error):
+        self.seen = []
+        self._error = error
+
+    def get(self, timeout=None):
+        self.seen.append(timeout)
+        raise self._error
+
+
+def test_a_stalled_cpu_check_times_out_with_a_clear_error_and_no_gpu_call():
+    """The host's own deadline ends the wait, so a wedged check never reaches a paid call."""
+    module = sys.modules[type(load_machine()._entry).__module__]
+    assert 0 < modal_worker.CHECK_DEADLINE_S < float("inf")
+    call = WedgedCheck(TimeoutError("the call did not report"))
+    with pytest.raises(MachineRunError, match="did not report within 600s"):
+        module.wait_for_check(call)
+    assert call.seen == [modal_worker.CHECK_DEADLINE_S]
+
+
+# -- the host approval issuer ----------------------------------------------------------------------------
+
+
+def approval(**changes):
+    record = dict(account_id="account", project_id="project", provider_binding="a" * 64,
+                  request_sha256="b" * 64, expires_at=10_060, max_usd_micros=660_000,
+                  compute_usd_micros=480_000, setup_usd_micros=150_000, storage_usd_micros=20_000,
+                  transfer_usd_micros=10_000)
+    record.update(changes)
+    return record
+
+
+@pytest.fixture
+def issuer(tmp_path, monkeypatch):
+    from astrid.core.generation import placement
+
+    monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(tmp_path))
+    monkeypatch.setattr(placement, "time", lambda: 10_000)
+    return modal_worker.PaidCallIssuer(tmp_path), tmp_path
+
+
+def test_the_issuers_approval_is_accepted_by_the_host(issuer):
+    paid, root = issuer
+    reference = paid.issue(approval())
+    from astrid.core.generation.placement import PaidCallApproval
+
+    accepted = PaidCallApproval.read(reference)
+    assert accepted == PaidCallApproval(**approval())
+    assert (root / "machine-attempts").stat().st_mode & 0o777 == 0o700
+    for path in (root / "machine-attempts").iterdir():
+        assert path.stat().st_mode & 0o777 == 0o600 and path.stat().st_nlink == 1
+    assert sorted(p.name for p in (root / "machine-attempts").iterdir()) == sorted(
+        [f"{'a' * 64}.account.json", f"{reference}.approval.json"])
+    assert json.loads((root / "machine-attempts" / f"{reference}.approval.json").read_text()) == approval()
+
+
+@pytest.mark.parametrize("changes, match", [
+    ({"expires_at": 10_000}, "expired"),
+    ({"max_usd_micros": 659_999}, "ceiling"),
+    ({"compute_usd_micros": -1}, "cost bound"),
+    ({"request_sha256": "short"}, "digest"),
+])
+def test_the_issuer_refuses_an_expired_or_over_ceiling_approval_before_writing(issuer, changes, match):
+    paid, root = issuer
+    with pytest.raises(ValueError, match=match):
+        paid.issue(approval(**changes))
+    assert not (root / "machine-attempts").exists() or list((root / "machine-attempts").iterdir()) == []
+
+
+def test_the_host_refuses_a_foreign_or_altered_approval(issuer):
+    paid, root = issuer
+    from astrid.core.generation.placement import PaidCallApproval
+
+    reference = paid.issue(approval())
+    directory = root / "machine-attempts"
+    # The current account moved to another binding: the approval is foreign to it.
+    path = directory / f"{'a' * 64}.account.json"
+    path.write_text(json.dumps({"account_id": "other"}))
+    with pytest.raises(ValueError, match="current provider account"):
+        PaidCallApproval.read(reference)
+    path.write_text(json.dumps({"account_id": "account"}))
+    # Bytes changed on disk: the digest the request carries no longer names the record.
+    record = directory / f"{reference}.approval.json"
+    record.write_text(json.dumps(approval(max_usd_micros=1)))
+    with pytest.raises(ValueError):
+        PaidCallApproval.read(reference)
