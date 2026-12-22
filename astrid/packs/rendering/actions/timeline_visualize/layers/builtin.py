@@ -159,19 +159,24 @@ def _draw_audio_panel(ctx: LayerContext, title: str = "audio") -> LayerResult:
               colours={"music": "#5b4a86", "vo": "#5fd4c4", "sfx": PALETTE["hit"]}, silence_colour=PALETTE["warn"])
     findings = []
     start, end = float(ctx.cut["start"]), float(ctx.cut["end"])
+    # Silence is flagged only where a line is placed or planned (``audio.expected``);
+    # intended silence elsewhere (a logo opening) is not an error. ``expected=None``
+    # means no line information, so flag everywhere, as ``missing_lines`` does.
+    expected_spans = getattr(audio, "expected", None)
+
+    def _expected(lo: float, hi: float) -> bool:
+        return expected_spans is None or any(a < hi and lo < b for a, b in expected_spans)
+
     for begin, finish in audio.silences("vo"):
         lo, hi = max(begin, start), min(finish, end)
-        if hi - lo >= 0.4:
+        if hi - lo >= 0.4 and _expected(lo, hi):
             music_level = audio.level_db("music", lo, hi)
             under = f"music under it at {music_level:.0f} dBFS" if music_level > -60 else "and no music: dead air"
             findings.append(f"AUDIO  no VO {ctx.rel(lo)}…{ctx.rel(hi)} ({hi - lo:.2f} s); {under}")
-    flagged = audio.missing_lines(minimum=0.3)
-    for begin, finish in audio.dead_air():
+    for begin, finish in audio.missing_lines(minimum=0.3):
         lo, hi = max(begin, start), min(finish, end)
         if hi - lo >= 0.3:
-            expected = any(a < hi and lo < b for a, b in flagged)
-            findings.append(f"AUDIO  dead air {ctx.rel(lo)}…{ctx.rel(hi)} ({hi - lo:.2f} s): no VO, music or sfx"
-                            + ("" if expected or getattr(audio, "expected", None) is None else " (no line placed or planned here: intended silence?)"))
+            findings.append(f"AUDIO  dead air {ctx.rel(lo)}…{ctx.rel(hi)} ({hi - lo:.2f} s): no VO, music or sfx")
     findings.extend(f"AUDIO  {note}" for note in audio.notes[:2])
     return LayerResult(image, findings[:12], title)
 

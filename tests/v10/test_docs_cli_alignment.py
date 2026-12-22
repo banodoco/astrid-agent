@@ -44,7 +44,7 @@ _LAUNCHER_ROUTES = frozenset(
 _FLAG_ONLY_ROUTES = frozenset({"install", "status", "login", "logout", "revoke", "doctor"})
 # ``dev_operator.main`` builds its parser inline, so its verb set is mirrored
 # here from that parser's subcommands.
-_DEV_COMMANDS = frozenset({"status", "promote", "cache", "reclaim", "journey"})
+_DEV_COMMANDS = frozenset({"status", "promote", "cache", "reclaim", "reclaim-attempts", "journey"})
 
 # (family, nested) -> parser module for the manifest-declared nested mounts.
 _NESTED_MOUNTS: dict[tuple[str, str], str] = {

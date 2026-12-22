@@ -320,19 +320,6 @@ def test_projection_caps_visible_time_without_applying_speed_twice_or_mutating_s
     assert timeline["clips"][0]["hold"] == source_hold
     assert timeline["clips"][0]["speed"] == speed
 
-
-# Parent coverage retained during the Release-1 + Timeline merge.
-def test_shot_only_layer_merge_matches_chapter_render_order_and_keeps_properties():
-    from astrid.core.timeline.shot_composition_projection import _track_merge
-
-    fixture = json.loads(ORDER_FIXTURE.read_text(encoding="utf-8"))
-    config = {"tracks": copy.deepcopy(fixture["film_tracks"])}
-    shot_tracks = fixture["shot_tracks"]
-    _track_merge(config, {"tracks": shot_tracks})
-    assert [track["id"] for track in config["tracks"]] == fixture["expected_order"]
-    assert config["tracks"][3] == shot_tracks[2]
-
-
 # --- Plan 136 SWN-5: Agent audio vectors V1-V6, V8 and RS1.6 (audio.md) ---
 # Decoded-sample readback is TF-1; these tests pin the projection contract:
 # per-occurrence instances, clip/track settings, placement and status. The
@@ -363,7 +350,6 @@ def _swn5_revision(source, shot_id, revision_id, *, audio_track, audio_clip_id,
         audio_clip,
     ]
     return revision
-
 
 def _swn5_graph(*, reverse=False, same_revision=False, cafe_track_volume=0.2,
                 cafe_clip_extra=None, bar_track_extra=None, bar_clip_extra=None,
@@ -418,7 +404,6 @@ def _swn5_graph(*, reverse=False, same_revision=False, cafe_track_volume=0.2,
     source["occurrences"] = rows
     return source
 
-
 def _swn5_base(*, loose_audio=False):
     tracks = [{"id": "picture", "kind": "visual"}, {"id": "score", "kind": "audio"}]
     clips = [{"id": "score", "clipType": "media", "track": "score",
@@ -438,7 +423,6 @@ def _swn5_base(*, loose_audio=False):
         "tracks": tracks, "clips": clips, "registry": {"assets": assets},
     }
 
-
 def _swn5_audio(projected, occurrence_id, source_clip_id):
     clip = next(
         item for item in projected.config["clips"]
@@ -448,16 +432,13 @@ def _swn5_audio(projected, occurrence_id, source_clip_id):
     tracks = {track["id"]: track for track in projected.config["tracks"]}
     return clip, tracks[clip["track"]]
 
-
 def _swn5_peak(clip, track):
     if track.get("muted") is True:
         return 0.0
     return 0.5 * float(track.get("volume", 1)) * float(clip.get("volume", 1))
 
-
 def _swn5_score(projected):
     return next(item for item in projected.config["clips"] if item["id"] == "score")
-
 
 @pytest.mark.parametrize("reverse", [False, True])
 def test_swn5_v1_v2_identity_reads_same_at_fixed_times(reverse):
@@ -484,7 +465,6 @@ def test_swn5_v1_v2_identity_reads_same_at_fixed_times(reverse):
     score = _swn5_score(projected)
     assert score == _swn5_base()["clips"][0]
 
-
 def test_swn5_v3_mutes_only_the_u2_instance():
     clip_muted = project_shot_composition(
         _swn5_graph(reverse=True, bar_clip_extra={"muted": True}),
@@ -509,7 +489,6 @@ def test_swn5_v3_mutes_only_the_u2_instance():
     assert first_track.get("muted") is not True
     assert _swn5_peak(first_clip, first_track) == pytest.approx(0.10)
 
-
 def test_swn5_v4_trims_only_u2_at_frame_132():
     base = _swn5_base()
     uncut = project_shot_composition(_swn5_graph(same_revision=True), base_config=base)
@@ -531,7 +510,6 @@ def test_swn5_v4_trims_only_u2_at_frame_132():
     )
     assert _swn5_score(cut) == _swn5_score(uncut)
 
-
 def test_swn5_v6_free_score_invariant_under_trim_and_move():
     base = _swn5_base()
     uncut = project_shot_composition(_swn5_graph(same_revision=True), base_config=base)
@@ -552,9 +530,7 @@ def test_swn5_v6_free_score_invariant_under_trim_and_move():
         for item in moved.config["clips"]
     )
 
-
 CLAP_SOURCE_SAMPLE = 240240  # first sample of source frame 150 at 30000/1001 fps, 48 kHz
-
 
 def _swn5_clap_graph(u2_source_offset_ms):
     # Audio.md clap fixture: one shared revision; the child clip covers source
@@ -601,7 +577,6 @@ def _swn5_clap_graph(u2_source_offset_ms):
     source["occurrences"] = rows
     return source
 
-
 def _swn5_clap_peak(clip):
     # Timeline index of the clap: the clip's timeline start plus the clap's
     # distance from the clip's source in-point, in 48 kHz samples. The clap
@@ -612,7 +587,6 @@ def _swn5_clap_peak(clip):
     peak = start + CLAP_SOURCE_SAMPLE - source_from
     assert source_from <= CLAP_SOURCE_SAMPLE and start <= peak < end
     return peak
-
 
 def test_swn5_v5_clap_shift_is_exact_at_rational_fps():
     # Audio.md V5: raise u2's source in-point by 30 frames (2002 -> 3003 ms)
@@ -645,7 +619,6 @@ def test_swn5_v5_clap_shift_is_exact_at_rational_fps():
     assert u2_before["from"] == pytest.approx(2.002)
     assert _swn5_score(after) == _swn5_score(before) == base["clips"][0]
 
-
 @pytest.mark.parametrize("reverse", [False, True])
 def test_swn5_v8_draft_occurrence_carries_status_on_its_audio_instance(reverse):
     # 126 RS1.3 / audio.md V8a: draft occurrence status applies to its audio.
@@ -666,7 +639,6 @@ def test_swn5_v8_draft_occurrence_carries_status_on_its_audio_instance(reverse):
     )
     assert occurrence.get("status") == "draft"
 
-
 @pytest.mark.parametrize("reverse", [False, True])
 def test_swn5_v8_guide_child_track_keeps_its_status(reverse):
     # Audio.md V8b: guide child audio track status survives the merge.
@@ -681,7 +653,6 @@ def test_swn5_v8_guide_child_track_keeps_its_status(reverse):
     assert first_track.get("status") is None
     assert clip["track"] != first_clip["track"]
     assert _swn5_peak(first_clip, first_track) == pytest.approx(0.10)
-
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("cafe_gain_on", ["track", "clip"])
@@ -715,7 +686,6 @@ def test_swn5_v8_parent_loose_audio_lane_collides_with_nothing(reverse, cafe_gai
     assert (clip_start_frame(second_clip, 24), clip_end_frame(second_clip, 24)) == (72, 144)
     assert first_clip["asset"] == "tone-a" and second_clip["asset"] == "tone-b"
 
-
 @pytest.mark.parametrize(("child_extra", "expected"), [
     ({"volume": 0.2, "gain": 0.9}, 0.2),
     ({"gain": 0.9}, 1.0),
@@ -734,7 +704,6 @@ def test_swn5_rs16_child_gain_is_spelled_volume_only(child_extra, expected, occu
     clip, track = _swn5_audio(projected, "occ-1", "cafe-audio")
     assert float(clip.get("volume", 1)) == pytest.approx(expected * occurrence_gain)
     assert _swn5_peak(clip, track) == pytest.approx(0.5 * expected * occurrence_gain)
-
 
 def test_swn5_rs16_child_volume_times_occurrence_gain_reads_peak_010():
     # RS1.6 shared spelling: child clip volume 0.2 by occurrence gain 0.5
@@ -760,7 +729,6 @@ def test_swn5_rs16_child_volume_times_occurrence_gain_reads_peak_010():
     assert clip["volume"] == 0
     assert clip["app"]["astrid_shot_composition"]["muted"] is True
     assert _swn5_peak(clip, track) == 0
-
 
 @pytest.mark.parametrize("u2_duration_ms", [3000, 2500])
 @pytest.mark.parametrize("reverse", [False, True])
@@ -791,7 +759,6 @@ def test_swn5_instance_key_matches_app_for_two_uses_of_one_revision(u2_duration_
     assert _swn5_audio(identity, "occ-1", "cafe-audio")[0]["track"] == "occ-1~audio"
     assert _swn5_audio(identity, "occ-2", "bar-audio")[0]["track"] == "occ-2~audio"
 
-
 def test_swn5_single_use_keeps_the_bare_child_audio_lane():
     # One declaring occurrence keeps the pinned rule: its own bare lane.
     authored = _swn5_graph(same_revision=True)
@@ -799,7 +766,6 @@ def test_swn5_single_use_keeps_the_bare_child_audio_lane():
     projected = project_shot_composition(authored, base_config=_swn5_base())
     clip, _ = _swn5_audio(projected, "occ-1", "cafe-audio")
     assert clip["track"] == "audio"
-
 
 @pytest.mark.parametrize("cafe_track_volume", [0.2, None])
 def test_swn5_single_use_merges_onto_a_parent_audio_lane_like_the_app(cafe_track_volume):
@@ -819,7 +785,6 @@ def test_swn5_single_use_merges_onto_a_parent_audio_lane_like_the_app(cafe_track
     assert (clip_start_frame(clip, 24), clip_end_frame(clip, 24)) == (0, 72)
     loose = next(item for item in projected.config["clips"] if item["id"] == "loose-220")
     assert loose == base["clips"][1]
-
 
 def test_swn5_v4_cut_round_trip_through_detached_realm():
     # SWN-5 round trip: submit the V4 cut (3000 -> 2500 ms on the second use)

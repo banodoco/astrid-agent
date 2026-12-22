@@ -436,6 +436,49 @@ def test_ripple_cannot_use_a_different_captured_transcript_version():
         validate_final_candidate(candidate, baseline=baseline)
 
 
+def test_asset_only_swap_keeps_exact_shot_word_binding():
+    baseline = _with_provable_anchor()
+    card = _shot_clips(baseline)[1]
+    card.pop("hold")
+    card.update(clipType="media", asset="still", **{"from": 0, "to": 0.5, "speed": 1})
+
+    candidate = copy.deepcopy(baseline)
+    registry = candidate["shots"]["chapter-shot"]["internal_timeline"]["registry"]["assets"]
+    registry["new-footage"] = {
+        "media_id": "sha256:" + "2" * 64, "type": "image/jpeg", "source": "new.jpg",
+    }
+    _shot_clips(candidate)[1]["asset"] = "new-footage"
+    expected = copy.deepcopy(candidate)
+
+    validate_final_candidate(candidate, baseline=baseline)
+
+    assert candidate == expected
+    assert _shot_clips(candidate)[1]["app"]["astrid"]["on"] == '"stop"'
+
+    retimed = copy.deepcopy(candidate)
+    _shot_clips(retimed)[1]["at"] += 0.5
+    with pytest.raises(AuthoringBundleError, match=re.escape(GUIDANCE)):
+        validate_final_candidate(retimed, baseline=baseline)
+
+
+@pytest.mark.parametrize("entry", [
+    pytest.param({"media_id": "sha256:" + "2" * 64, "type": "audio", "source": "new.wav"},
+                 id="different-media"),
+    pytest.param(None, id="new-entry-same-media"),
+])
+def test_asset_only_swap_of_word_source_audio_is_refused(entry):
+    baseline = _with_provable_anchor()
+    candidate = copy.deepcopy(baseline)
+    registry = candidate["shots"]["chapter-shot"]["internal_timeline"]["registry"]["assets"]
+    if entry is None:
+        entry = {**registry["picture"], "source": "new.wav"}
+    registry["new-voice"] = entry
+    _shot_clips(candidate)[0]["asset"] = "new-voice"
+
+    with pytest.raises(AuthoringBundleError, match=re.escape(GUIDANCE)):
+        validate_final_candidate(candidate, baseline=baseline)
+
+
 def test_word_ripple_preserves_shot_footage_source_and_duration():
     baseline = _with_provable_anchor()
     _, picture = _shot_clips(baseline)

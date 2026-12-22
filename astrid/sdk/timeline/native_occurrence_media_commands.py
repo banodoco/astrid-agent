@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import copy
+import math
 import re
+
+from astrid.sdk.timeline_address import MEDIA_CLIP_TYPES
 
 from ._command_state import ABSENT, CommandError, equal
 from ._media_inputs import _verified
@@ -179,8 +182,11 @@ def _clip(ctx, owner, row, limit, kind, verified, *, raw_window=False, bound_tra
     clip_type = row.get('clipType')
     footage = (replacement and kind in ('image', 'video') and
                (clip_type == 'am-footage' or isinstance(row.get('elementRef'), dict)))
-    if ((not footage and clip_type not in ('media', kind) and not (kind == 'image' and clip_type == 'hold'))
-            or not isinstance(row.get('asset'), str)):
+    # The media recipes edit only the built-in media clip spellings (#5372): ``media`` is
+    # kind-agnostic, ``hold`` is an image clip with no source window, and each file kind answers to
+    # its own spelling. The spellings live in one home (``timeline_address.MEDIA_CLIP_TYPES``).
+    accepted = ({"media", kind} | ({"hold"} if kind == "image" else set())) & MEDIA_CLIP_TYPES
+    if (not footage and clip_type not in accepted) or not isinstance(row.get('asset'), str):
         raise CommandError('media edit requires one matching media clip')
     if any(key in row for key in ('asset_id', 'media_id', 'object_id', 'clip_type')):
         raise CommandError('media edit requires one asset selector')
@@ -205,7 +211,11 @@ def _clip(ctx, owner, row, limit, kind, verified, *, raw_window=False, bound_tra
         hold = number(row.get('to'), 'clip.to') - number(row.get('from'), 'clip.from')
     hold = number(hold, 'clip.hold', positive=True)
     speed = number(1 if row.get('speed') is None else row['speed'], 'clip.speed', positive=True)
-    if at < 0 or at + hold / speed > limit:
+    # Occurrence length is stored in whole milliseconds, so compare the
+    # millisecond-rounded end against the stored length: an exact-second
+    # range equal to the shot length fits, over a millisecond does not.
+    if at < 0 or (limit != float('inf')
+                  and round((at + hold / speed) * 1000) > round(limit * 1000)):
         raise CommandError('child interval exceeds occurrence', kind='occurrence_boundary')
     if kind == 'image':
         if speed != 1 or any(row.get(key) is not None for key in ('from', 'to')):
@@ -216,8 +226,15 @@ def _clip(ctx, owner, row, limit, kind, verified, *, raw_window=False, bound_tra
             left = number(0 if left is None else left, 'clip.from')
             right = left + hold if right is None else right
         left, right = number(left, 'clip.from'), number(right, 'clip.to')
-        if left < 0 or right <= left or not equal(right - left, hold) or any(
-                right > value['duration_seconds'] for value in verified):
+        # An exact-in-integer-frames 24 fps window (from=200/24,
+        # to=(200+170)/24 against a 370/24 s source) sums to a value ~2e-15
+        # above both its own source-window length and the source duration in
+        # IEEE-754, so a strict equality or bound refuses a valid window.
+        # Compare with the SDK's existing timing tolerance (capture.py,
+        # _split_commands.py, _clip_scalar_commands.py) so that float noise is
+        # accepted while a genuine mismatch or overlong window still refuses.
+        if left < 0 or right <= left or not math.isclose(right - left, hold, abs_tol=1e-9) or any(
+                right > value['duration_seconds'] + 1e-9 for value in verified):
             raise CommandError('source window differs from hold or exceeds media', kind='unsupported_timing')
     track = owner + '/track:' + str(row.get('track'))
     ctx.select('collection.tracks', owner)

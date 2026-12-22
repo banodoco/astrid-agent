@@ -513,6 +513,40 @@ class RunPodSelectionOwner:
             raise AcquisitionUnresolvedError("RunPod custody journal must contain an object")
         return record
 
+    @staticmethod
+    def _intent_terminal(record: Mapping[str, Any], now: datetime) -> bool:
+        """The recorded invocation can no longer run: its paid bound has passed."""
+        limits = record.get("paid_limits") or {}
+        for key in ("expires_at", "deadline"):
+            value = limits.get(key)
+            if not value:
+                continue
+            try:
+                if _utc(value) <= now:
+                    return True
+            except PaidSelectionError:
+                continue
+        return False
+
+    def _stale_terminal_pod(self, record: Mapping[str, Any] | None,
+                            consent: PaidRunConsent | ClaimedJob, now: datetime) -> str | None:
+        """Pod id of a terminal stale intent that may own a live pod, else None."""
+        if record is None or isinstance(consent, ClaimedJob):
+            return None
+        limits = record.get("paid_limits") or {}
+        if limits.get("invocation_id") in (None, consent.invocation_id):
+            return None
+        if not self._intent_terminal(record, now):
+            return None
+        pod_id = record.get("pod_id")
+        return pod_id if isinstance(pod_id, str) and pod_id else None
+
+    @staticmethod
+    def _stale_terminal_refusal(pod_id: str) -> AcquisitionUnresolvedError:
+        return AcquisitionUnresolvedError(
+            f"stale RunPod capacity intent created pod {pod_id}; release it with "
+            f"`astrid machines release {pod_id}` before another claim")
+
     def _owned(self, record: Mapping[str, Any], offer: RunPodOffer) -> None:
         p = self.preferences
         operation = record.get("operation_id")
@@ -679,6 +713,9 @@ class RunPodSelectionOwner:
                 number += 1
                 offer = None
                 record = self._read()
+                stale_pod = self._stale_terminal_pod(record, consent, self.clock())
+                if stale_pod is not None:
+                    raise self._stale_terminal_refusal(stale_pod)
                 try:
                     # Retained custody and ambiguous prior POSTs are reconciled using
                     # their recorded offer, never gated on today's market stock.
@@ -868,9 +905,33 @@ class RunPodSelectionOwner:
                 if safe_capacity:
                     self._owned(record, self._recorded_offer(record))
                     if record.get("paid_limits", {}).get("invocation_id") != consent.invocation_id:
-                        raise AcquisitionUnresolvedError("stale capacity intent requires owner recovery before another invocation")
-                    record = {**record, "gpu_type": offer.gpu_type, "accepted_gpu_type_id": offer.gpu_type_id,
-                              "network_volume_datacenter_id": datacenter, "consented_offer": asdict(offer)}
+                        if not self._intent_terminal(record, now):
+                            raise AcquisitionUnresolvedError("stale capacity intent requires owner recovery before another invocation")
+                        # The prior invocation is terminal and its definite
+                        # capacity rejections prove no pod was created, so
+                        # this claim clears the intent instead of refusing.
+                        record = {key: value for key, value in record.items()
+                                  if key not in {"pod_id", "name", "capacity_rejection", "safe_to_retry",
+                                                 "last_create_started_at", "claimed_at", "lease",
+                                                 "provider_observation", "target_identity_verified"}}
+                        record.update(state="allocation_ready", create_attempts=0,
+                                      worker_activation="not_started", reconciliation_required=True,
+                                      gpu_type=offer.gpu_type, accepted_gpu_type_id=offer.gpu_type_id,
+                                      network_volume_datacenter_id=datacenter,
+                                      consented_offer=asdict(offer),
+                                      paid_limits={"invocation_id": consent.invocation_id,
+                                                   "offer_digest": offer.digest(p),
+                                                   "hourly_usd": offer.hourly_usd, "max_usd": consent.max_usd,
+                                                   "deadline": consent.deadline, "expires_at": expires.isoformat(),
+                                                   "authorized_at": now.isoformat(),
+                                                   "idle_seconds": consent.idle_seconds,
+                                                   **({"policy_digest": consent.policy_digest,
+                                                       "max_hourly_usd": consent.max_hourly_usd}
+                                                      if consent.policy_digest is not None else {})},
+                                      **({"lease": dict(lease)} if lease is not None else {}))
+                    else:
+                        record = {**record, "gpu_type": offer.gpu_type, "accepted_gpu_type_id": offer.gpu_type_id,
+                                  "network_volume_datacenter_id": datacenter, "consented_offer": asdict(offer)}
                 self._owned(record, offer)
                 if "lease" in record and lease is None:
                     raise AcquisitionUnresolvedError("retained lease requires admission through its owner")
@@ -879,6 +940,9 @@ class RunPodSelectionOwner:
                     "capacity_retry_ready", "capacity_exhausted",
                 }:
                     raise AcquisitionUnresolvedError("pending cleanup or expired custody prevents admission or renewal")
+                stale_pod = self._stale_terminal_pod(record, consent, now)
+                if stale_pod is not None:
+                    raise self._stale_terminal_refusal(stale_pod)
                 previous = record.get("paid_limits", {})
                 if previous.get("expires_at") and not safe_capacity:
                     expires = min(expires, _utc(previous["expires_at"]))

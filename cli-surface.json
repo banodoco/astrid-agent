@@ -134,6 +134,29 @@
           ],
           "verbs": {}
         },
+        "frame": {
+          "flags": {
+            "--at": {
+              "required": true
+            },
+            "--dry-run": {
+              "required": false
+            },
+            "--idempotency-key": {
+              "required": false
+            },
+            "--json": {
+              "required": false
+            },
+            "--project": {
+              "required": true
+            }
+          },
+          "positionals": [
+            "ref"
+          ],
+          "verbs": {}
+        },
         "import": {
           "flags": {
             "--dry-run": {

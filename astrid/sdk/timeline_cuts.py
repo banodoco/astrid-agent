@@ -749,6 +749,47 @@ def _clip_index(bundle: Mapping[str, Any]) -> dict[tuple[str, str], dict[str, An
     from astrid.core.timeline.astrid_ns import read_app
 
     index: dict[tuple[str, str], dict[str, Any]] = {}
+    look_roots = {
+        path.split(".", 1)[0]
+        for spec in cf.FIELDS.values()
+        for path in (spec.stored_at, spec.stored_at_audio)
+        if path
+    }
+
+    def _entry(clip: Mapping[str, Any], *, shot: str, occurrence_id: str, start: float,
+               kinds: Mapping[str, str]) -> str:
+        clip_id = str(clip.get("id") or "")
+        if not clip_id:
+            return ""
+        clip_start = start + _num(clip.get("at"))
+        audio = _is_audio(clip, kinds)
+        params = clip.get("params")
+        if audio and isinstance(params, Mapping) and any(k in AUDIO_LOOK_KEYS for k in params):
+            # Audio fades live in params for historical storage reasons,
+            # but are clip-level look fields in the editing contract.
+            params = {k: v for k, v in params.items() if k not in AUDIO_LOOK_KEYS} or None
+        index[(occurrence_id, clip_id)] = {
+            "shot": shot,
+            "occurrence_id": occurrence_id,
+            "clip_id": clip_id,
+            "track": str(clip.get("track") or ""),
+            "audio": audio,
+            "start": clip_start,
+            "end": clip_start + clip_duration(clip),
+            "asset": clip.get("asset"),
+            "params": json.dumps(params, sort_keys=True, default=str),
+            "look": json.dumps(look_of(clip, audio=audio), sort_keys=True, default=str),
+            "app": json.dumps(dict(read_app(clip)), sort_keys=True, default=str),
+            "extras": {
+                key: copy.deepcopy(value) for key, value in clip.items()
+                if key not in {
+                    "id", "track", "asset", "at", "hold", "from", "to", "params", "app",
+                    *look_roots,
+                }
+            },
+        }
+        return clip_id
+
     shots = _map(bundle.get("shots"))
     for placement in _list(bundle.get("placements")):
         placement = _map(placement)
@@ -759,43 +800,27 @@ def _clip_index(bundle: Mapping[str, Any]) -> dict[tuple[str, str], dict[str, An
         internal = _internal(shot)
         kinds = _track_kinds(internal)
         for clip in _list(internal.get("clips")):
-            clip = _map(clip)
-            clip_id = str(clip.get("id") or "")
-            if not clip_id:
-                continue
-            clip_start = start + _num(clip.get("at"))
-            audio = _is_audio(clip, kinds)
-            params = clip.get("params")
-            if audio and isinstance(params, Mapping) and any(k in AUDIO_LOOK_KEYS for k in params):
-                # Audio fades live in params for historical storage reasons,
-                # but are clip-level look fields in the editing contract.
-                params = {k: v for k, v in params.items() if k not in AUDIO_LOOK_KEYS} or None
-            look_roots = {
-                path.split(".", 1)[0]
-                for spec in cf.FIELDS.values()
-                for path in (spec.stored_at, spec.stored_at_audio)
-                if path
-            }
-            index[(occurrence_id, clip_id)] = {
-                "shot": _shot_name(shot, shot_id),
-                "occurrence_id": occurrence_id,
-                "clip_id": clip_id,
-                "track": str(clip.get("track") or ""),
-                "audio": audio,
-                "start": clip_start,
-                "end": clip_start + clip_duration(clip),
-                "asset": clip.get("asset"),
-                "params": json.dumps(params, sort_keys=True, default=str),
-                "look": json.dumps(look_of(clip, audio=audio), sort_keys=True, default=str),
-                "app": json.dumps(dict(read_app(clip)), sort_keys=True, default=str),
-                "extras": {
-                    key: copy.deepcopy(value) for key, value in clip.items()
-                    if key not in {
-                        "id", "track", "asset", "at", "hold", "from", "to", "params", "app",
-                        *look_roots,
-                    }
-                },
-            }
+            _entry(_map(clip), shot=_shot_name(shot, shot_id), occurrence_id=occurrence_id,
+                   start=start, kinds=kinds)
+    # Parent clips sit directly on the timeline, timeline-absolute, with no
+    # shot. They live under parent.clips or its parent.config.clips mirror
+    # (the same list in valid bundles); index one list under a "parent"
+    # address so a shot clip can never collide with them.
+    parent = _map(bundle.get("parent"))
+    payload = _map(parent.get("payload"))
+    scopes = (parent, _map(parent.get("config")), payload, _map(payload.get("config")))
+    for scope in scopes:
+        rows = scope.get("clips")
+        if isinstance(rows, list) and rows:
+            tracks = next(
+                (value for holder in scopes if isinstance((value := holder.get("tracks")), list)),
+                [],
+            )
+            kinds = _track_kinds({"tracks": tracks})
+            for clip in rows:
+                if isinstance(clip, Mapping):
+                    _entry(clip, shot="parent", occurrence_id="parent", start=0.0, kinds=kinds)
+            break
     return index
 
 
