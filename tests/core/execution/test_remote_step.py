@@ -60,14 +60,17 @@ class Provider:
 
 
 class Transport:
-    def __init__(self, provider, *, lose_ack=False):
-        self.provider, self.lose_ack, self.events = provider, lose_ack, []
+    """The host's transport for one approved step. It declares what it performs."""
+
+    def __init__(self, remote, *, lose_ack=False, provider="cloud", operation="flux-dev.text_to_image"):
+        self.remote, self.lose_ack, self.events = remote, lose_ack, []
+        self.provider, self.operation = provider, operation
 
     def submit(self, outbound, *, cancelled):
         if cancelled():
             raise MachineRunCancelled("cancelled before transport")
-        call_id = f"call-{len(self.provider.calls) + 1}"
-        self.provider.calls[call_id] = dict(outbound)
+        call_id = f"call-{len(self.remote.calls) + 1}"
+        self.remote.calls[call_id] = dict(outbound)
         self.events.append(("submit", call_id))
         if self.lose_ack:
             raise ConnectionError("lost acknowledgement")
@@ -75,9 +78,9 @@ class Transport:
 
     def recover(self, attempt):
         self.events.append(("recover", attempt.task_id, attempt.attempt_id))
-        if not self.provider.lookup or not self.provider.calls:
+        if not self.remote.lookup or not self.remote.calls:
             raise LookupError("no such attempt")
-        return next(iter(self.provider.calls))
+        return next(iter(self.remote.calls))
 
     def cancel(self, call_id):
         self.events.append(("cancel", call_id))
@@ -295,7 +298,7 @@ def test_approval_change_racing_durable_submission_is_refused_before_transfer(
         transport = Transport(Provider())
         submit(bound, transport, cancelled=cancelled)
     assert transport.events == []
-    assert transport.provider.calls == {}
+    assert transport.remote.calls == {}
     # Intent alone is durable. No provider call may be acknowledged or repeated.
     assert [row[4] for row in rows(bound.store, "attempts")] == [None]
 
@@ -365,3 +368,47 @@ def test_late_replies_are_fenced(bound):
         accept_reply(later, bound.journal(later), call_id, reply)
     with pytest.raises(MachineRunError, match="mismatch"):
         accept_reply(later, bound.journal(later), call_id, {"id": call_id, "status": "succeeded"})
+
+
+@pytest.mark.parametrize("declared", [
+    {"provider": "wavespeed"}, {"operation": "minimax-music-3.0.music"},
+    {"provider": None}, {"operation": None}, {"provider": "cloud", "operation": None},
+])
+def test_transport_of_another_provider_or_operation_is_refused_before_transfer(bound, declared):
+    remote = Provider()
+    transport = Transport(remote, **declared)
+    with pytest.raises(RemoteStepRefused, match="approved provider and operation"):
+        submit(bound, transport)
+    assert transport.events == [] and remote.calls == {}
+    # No approval was bound and no intent was written: nothing may be recovered later.
+    assert rows(bound.store, "attempts") == []
+
+
+def test_transport_that_declares_no_approved_step_is_refused_before_transfer(bound):
+    transport = SimpleNamespace()  # Performs nothing and declares nothing.
+    with pytest.raises(RemoteStepRefused, match="approved provider and operation"):
+        submit(bound, transport)
+    assert rows(bound.store, "attempts") == []
+
+
+def test_cancellation_by_another_transport_is_refused_before_the_durable_stop(bound):
+    call_id, _ = submit(bound, Transport(Provider()))
+    transport = Transport(Provider(), operation="minimax-music-3.0.music")
+    with pytest.raises(RemoteStepRefused, match="approved provider and operation"):
+        cancel_remote_step(bound.step, bound.journal(), transport, call_id)
+    assert transport.events == []
+    assert [row[5] for row in rows(bound.store, "attempts")] == [None]
+
+
+def test_a_reply_must_name_the_admitted_call(bound):
+    call_id, _ = submit(bound, Transport(Provider()))
+    reply = {"id": call_id, "status": "succeeded"}
+    assert accept_reply(bound.step, bound.journal(), call_id, reply) is True
+    for late in ({"status": "failed"}, {"id": ""}, {"id": "call-2"}, {"id": call_id.encode()}, {}):
+        with pytest.raises(MachineRunError, match="admitted call"):
+            accept_reply(bound.step, bound.journal(), call_id, late)
+    # A reply that names the call but is not the accepted one is still refused, and never replaces it.
+    with pytest.raises(MachineRunError, match="accepted reply"):
+        accept_reply(bound.step, bound.journal(), call_id, {"id": call_id, "status": "failed"})
+    assert rows(bound.store, "remote_replies") == [(
+        bound.step.attempt.idempotency_key, call_id, canonical_json_digest(reply))]

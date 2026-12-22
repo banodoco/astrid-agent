@@ -11,6 +11,8 @@ and a total cost ceiling. Only its digest enters the host attempt store. The
 store persists intent before transport, so a restart reattaches to the provider
 call or reports uncertainty. It never submits a second time.
 
+Only the transport that declares the approved provider and operation performs the step.
+
 No transaction spans a provider call or a publication. The local project stays
 authoritative: the step returns bytes for local verification.
 """
@@ -50,6 +52,9 @@ def _exact_json(fields: Mapping[str, Any]) -> str:
 
 class RemoteTransport(Protocol):
     """The provider transport of one remote step. It carries no approval authority."""
+
+    provider: str
+    operation: str
 
     def submit(self, outbound: Mapping[str, Any], *, cancelled) -> str:
         """Call ``cancelled`` immediately before entering the provider and return its call ID."""
@@ -222,6 +227,15 @@ def _journal_for(step: RemoteStep, journal) -> SQLiteMachineAttemptJournal:
     return journal
 
 
+def _approved_transport(step: RemoteStep, transport: RemoteTransport) -> RemoteTransport:
+    """Only the transport that declares the approved provider and operation may perform the step."""
+    approved = (step.approval.provider, step.approval.operation)
+    if (getattr(transport, "provider", None), getattr(transport, "operation", None)) != approved:
+        raise RemoteStepRefused(
+            f"remote step requires the approved provider and operation {approved[0]}/{approved[1]}")
+    return transport
+
+
 def submit_remote_step(step: RemoteStep, journal, transport: RemoteTransport, *, outbound: Mapping[str, Any],
                        input_digests: Mapping[str, str], cancelled=lambda: False, on_claim=None) -> str:
     """Persist intent, submit once or reattach, and return the provider call ID.
@@ -232,6 +246,7 @@ def submit_remote_step(step: RemoteStep, journal, transport: RemoteTransport, *,
     """
     attempt = step.attempt
     journal = _journal_for(step, journal)
+    _approved_transport(step, transport)
     step.approval.check_request(outbound, input_digests)
     step._current()
     try:
@@ -277,6 +292,7 @@ def submit_remote_step(step: RemoteStep, journal, transport: RemoteTransport, *,
 def cancel_remote_step(step: RemoteStep, journal, transport: RemoteTransport, call_id: str) -> None:
     """Reserve the stop durably, confirm it with the provider, then fence every later reply."""
     journal = _journal_for(step, journal)
+    _approved_transport(step, transport)
     journal.reserve_cancel(step.attempt, call_id)
     transport.cancel(call_id)
     journal.commit_cancel(step.attempt, call_id)
@@ -291,7 +307,8 @@ def accept_reply(step: RemoteStep, journal, call_id: str, reply: Mapping[str, An
     """
     journal = _journal_for(step, journal)
     attempt = step.attempt
-    if not isinstance(reply, Mapping) or reply.get("id", call_id) != call_id:
+    if (not isinstance(call_id, str) or not call_id.strip() or not isinstance(reply, Mapping)
+            or reply.get("id") != call_id):
         raise MachineRunError("remote reply differs from the admitted call")
     layers = [reply] + [layer for layer in (reply.get("result"),) if isinstance(layer, Mapping)]
     for layer in layers:
