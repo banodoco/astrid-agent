@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from astrid.packs.training.shared.interfaces import ArtifactPullResult, CostEstimate, ProviderCapabilities, RemoteExecResult, RunPodHandle
+import astrid.core.generation.availability as availability
 import astrid.packs.training.actions.training_run.run as training_run_module
 from astrid.packs.training.actions.training_run.config import (
     TrainingRunBudgetError,
@@ -32,6 +33,27 @@ from astrid.packs.training.actions.training_run.state import (
     record_pod_ready,
     write_last_run_state,
 )
+
+
+@pytest.fixture(autouse=True)
+def _checkpoint_review_sampler_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the run orchestration past the checkpoint-review availability gate.
+
+    ``training.checkpoint_review_sampler`` is deliberately declared unavailable in
+    ``astrid/packs/training/pack.yaml`` (``generation_action_unavailable``), and both
+    ``run._cmd_run`` and ``review.generate_review_samples`` refuse through
+    ``require_action_available`` before any orchestration runs. The declaration and its
+    refusal are asserted by ``tests/packs/builtin/test_training_run_ai_toolkit_support.py``;
+    declaring the route available here keeps these tests covering the run orchestration.
+    """
+    real_action_availability = availability.action_availability
+
+    def _available(action_id: str, **kwargs: object) -> dict[str, object]:
+        if action_id == "training.checkpoint_review_sampler":
+            return {"available": True}
+        return real_action_availability(action_id, **kwargs)
+
+    monkeypatch.setattr(availability, "action_availability", _available)
 
 
 def _clip_fixture(root: Path) -> tuple[Path, Path]:
