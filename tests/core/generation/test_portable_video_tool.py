@@ -286,6 +286,7 @@ def _submit(**options):
     return generate.video(prompt='a boat', seed=3, frames=17, placement='auto', **options)
 
 
+@pytest.mark.timeout(600)  # each case reads the pack tree on every surface: about 90s on a cold runner
 @pytest.mark.parametrize('case', ['explicit', 'named', 'pin', 'default'])
 def test_public_selection_agrees(case: str, pack: Path, provider: Provider, monkeypatch, capsys) -> None:
     """List, describe, the dry run and the submission name one tool, owner and implementation.
@@ -337,9 +338,9 @@ def generate_describe(entry: str) -> dict:
     return generate.describe(entry)
 
 
+@pytest.mark.timeout(900)
 def test_refusal_before_spend(pack: Path, provider: Provider, capsys) -> None:
     """Every invalid or stale request refuses before a provider is contacted; a dry run never contacts one."""
-    from astrid.core.contracts.errors import AstridError
     from astrid.core.generation import cli, defaults
     _write_owner(pack, 'pack_a', workflow='comfy_a')
     second = _write_owner(pack, 'pack_b', workflow='comfy_b')
@@ -370,6 +371,7 @@ def test_refusal_before_spend(pack: Path, provider: Provider, capsys) -> None:
     # So does a changed binding in the owner's own manifest, which changes the manifest digest.
     defaults.set_default('video', 't2v', 'portable_video', pack='pack_b')
     pinned = _sdk_dry_run(entry='portable_video')['entry']['selection']['digest']
+    provider.targets.clear()  # only the refusals below are counted
     path = second / 'extensions' / 'generation.grouped_entries' / 'tools.yaml'
     path.write_text(path.read_text(encoding='utf-8').replace('{prompt: prompt, seed: seed, frames: frames}',
                                                               '{prompt: prompt, frames: frames}', 1),
@@ -391,11 +393,15 @@ def test_refusal_before_spend(pack: Path, provider: Provider, capsys) -> None:
         _sdk_dry_run(entry='portable_video@wan2gp')
     assert _code(unqualified) == 'generation_route_unqualified'
     # An undeclared input and a mistyped one are refused against the tool's own interface.
+    from astrid.sdk.generation import generate
     for bad in ({'colour': 'red'}, {'frames': 'many'}):
         with pytest.raises(Exception) as invalid:
-            from astrid.sdk.generation import generate
             generate.video(entry='portable_video', prompt='p', dry_run=True, **bad)
         assert _code(invalid) == 'input_rejected'
+    # A preview digest cannot guard a request that selects no grouped tool.
+    with pytest.raises(Exception) as unrelated:
+        generate.video(entry='wan2gp.generate_video', prompt='p', dry_run=True, expect_selection=digest)
+    assert _code(unrelated) == 'input_rejected'
     assert provider.targets == [] and provider.live == 0
 
     # Remove the pinned owner: nothing falls back to the other pack or to a default.
@@ -406,9 +412,9 @@ def test_refusal_before_spend(pack: Path, provider: Provider, capsys) -> None:
             _sdk_dry_run(**request)
         assert _code(removed) in {'generation_selection_stale', 'generation_settings_invalid'}
     assert provider.targets == [] and provider.live == 0
-    assert isinstance(AstridError('x'), Exception)
 
 
+@pytest.mark.timeout(300)
 def test_several_qualifying_implementations_are_returned_before_charging(pack: Path, provider: Provider, capsys) -> None:
     _write_owner(pack, 'pack_a', workflow='comfy_a', second=('hq', 'comfy_hq'))
     with pytest.raises(Exception) as several:

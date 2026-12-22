@@ -3068,6 +3068,8 @@ class GenerationFacade:
         selection, inputs = self._select_grouped_tool(
             modality, selector=selector, mode=mode, engine=engine,
             inputs=inputs, client=client, expect=expect_selection)
+        if selection is None and expect_selection is not None:
+            raise GenerationInputError('expect_selection names a grouped tool selection, and this request selects none')
         if selection is not None:
             # The qualified tool, owner and implementation are fixed here. From this point the
             # request is the ordinary one for the implementation's own entry.

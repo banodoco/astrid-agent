@@ -1137,6 +1137,7 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
     if parsed.entry or parsed.inputs_json:
         try:
             from astrid.sdk.command_timing import timed_call
+
             from .entries import grouped_rows_for
             if parsed.entry and grouped_rows_for(selector):
                 # A grouped tool: the one selection every later step carries (describe, dry run, submission).
