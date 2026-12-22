@@ -3,7 +3,7 @@
   "sources": {
     "lifecycle": {
       "repository": "https://github.com/banodoco/runpod-lifecycle.git",
-      "revision": "9f88ef7640bc664f697112d966ecefa123d44340",
+      "revision": "f96b87bf6f685acba8b2874c79c24f6f80afb066",
       "version": "0.3.1.dev0"
     },
     "comfyui": {
