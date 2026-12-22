@@ -30,7 +30,7 @@ def published_retained_bytes(
         return 0
     try:
         return retained_bytes(host, root, immutable_input_baseline)
-    except Exception:
+    except Exception:  # noqa: BLE001 - a root that cannot be measured counts zero
         return 0
 
 

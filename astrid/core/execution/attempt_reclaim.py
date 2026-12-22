@@ -17,13 +17,23 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
 from astrid.core._shared.result_manifest import write_json_atomic
 
 
 class AttemptReclaimMixin:
     """The attempt-scratch reclaim step, mixed into the execution host."""
+
+    if TYPE_CHECKING:
+        # The execution host this mixin composes with (``GenericPackHost``)
+        # owns these; declared here so the mixin's own methods type-check.
+        attempt_root: Path | None
+
+        def _write_task_result(
+            self, terminal: dict[str, Any], *, _minimal: bool = False
+        ) -> None: ...
+        def _cleanup_ephemeral_attempt_or_latch(self, root: Path) -> None: ...
 
     def _reclaim_settled_attempt_scratch(self, terminal: Mapping[str, Any]) -> bool:
         """Reclaim one attempt root whose terminal verdict Runtime already holds.
