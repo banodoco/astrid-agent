@@ -101,8 +101,9 @@ def test_base_group_accepts_inactive_extra_without_host_marker_snapshot(repo, pa
 
 
 def install(repo: Repository, root: Path, *, packs=GROUP, revision=None, **kwargs):
+    kwargs.setdefault("python_packages", {})
     return install_group(source=repo.bare, revision=revision or repo.commit, packs=packs,
-                         packs_root=root, python_packages={}, **kwargs)
+                         packs_root=root, **kwargs)
 
 
 def group_bytes(root: Path) -> dict[str, bytes]:
@@ -432,19 +433,19 @@ def test_install_seals_retained_pack_without_extension_directory(
 
 def test_staged_admission_requires_dependency_on_bundled_noncore_owner(repo, packs_root, tmp_path):
     core = tmp_path / "core"
-    owner = core / "h3_av"
+    owner = core / "steerable_motion"
     owner.mkdir(parents=True)
-    (owner / "pack.yaml").write_text(manifest("h3_av"), encoding="utf-8")
+    (owner / "pack.yaml").write_text(manifest("steerable_motion"), encoding="utf-8")
     _provider_point(owner)
-    _provider_contribution(repo.work / "packs/alpha", "h3_av")
+    _provider_contribution(repo.work / "packs/alpha", "steerable_motion")
     repo.publish()
     owner_before = tree_snapshot(core)
     with pytest.raises(PackInstallError) as caught:
         install(repo, packs_root, core_root=core)
     assert caught.value.code == "invalid_extension"
-    assert "h3_av" in str(caught.value) and "dependencies.packs" in str(caught.value)
+    assert "steerable_motion" in str(caught.value) and "dependencies.packs" in str(caught.value)
     assert tree_snapshot(packs_root) == {}
-    repo.write_pack("alpha", "with-owner\n", dependencies=("shared", "h3_av"))
+    repo.write_pack("alpha", "with-owner\n", dependencies=("shared", "steerable_motion"))
     repo.publish()
     result = install(repo, packs_root, core_root=core)
     assert set(result.paths) == set(GROUP)

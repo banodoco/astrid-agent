@@ -186,9 +186,6 @@ astrid = [
     "packs/**/*.json",
     # Extension entry modules (generation.engine, workflows hooks) are loaded from the installed pack.
     "packs/**/extensions/**/*.py",
-    # Runtime mask resources used by the packaged LanPaint compiler.
-    "packs/h3_av/workflows/lanpaint_h3_av_generalized/mask_full_frame.png",
-    "packs/h3_av/workflows/lanpaint_h3_av_generalized/mask_preserve.png",
     # The accepted V3 local pack declares these seven ignored release assets
     # beneath its rendering root; keep the allow-list narrow and explicit.
     "packs/local/rendering/elements/effects/frame-overlay/assets/frame.png",

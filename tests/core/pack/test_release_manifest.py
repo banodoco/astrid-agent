@@ -528,17 +528,17 @@ def test_h3_nkd_frozen_release_pin_group(tmp_path):
     from tests.core.pack.test_defaults import Repository as DefaultRepository
     from tests.core.pack.test_transaction import tree_snapshot
 
-    checkout = Path(__file__).resolve().parents[3]
+    from tests.core.pack.test_defaults import HOST_PACKAGES, stage_default_group
+
     repo = DefaultRepository(tmp_path / "source")
     repo.write_pack("astrid_motion", "synthetic motion control, not the released motion pack\n")
-    shutil.copytree(checkout / "tests/fixtures/h3_nkd_package/h3_nkd_steering",
-                    repo.work / "h3_nkd_steering")
+    stage_default_group(repo)
     repo.publish()
-    data = repo.defaults_manifest(("astrid_motion", "h3_nkd_steering"))
+    data = repo.defaults_manifest(("astrid_motion", "steerable_motion", "nkd"))
     root = tmp_path / "Astrid/packs"
     previews, receipts = [], []
     result = install_release_manifest(
-        manifest=data, packs_root=root,
+        manifest=data, packs_root=root, python_packages=HOST_PACKAGES,
         consent=lambda preview: previews.append(preview) or True,
         on_prepared=receipts.append)
     assert result.revision == 1
@@ -550,26 +550,68 @@ def test_h3_nkd_frozen_release_pin_group(tmp_path):
     for pack_id, pin in data["packs"].items():
         installed = verify_release_default(root / pack_id, pin)
         assert receipts[0]["pins"][pack_id] == installed == previews[0]["packs"][pack_id]["after"]
-    assert previews[0]["packs"]["h3_nkd_steering"]["permissions"] == []
+    assert previews[0]["packs"]["nkd"]["permissions"] == []
     before = tree_snapshot(root)
-    bad = {**data, "packs": {**data["packs"], "h3_nkd_steering": {
-        **data["packs"]["h3_nkd_steering"], "digest": "0" * 64}}}
+    bad = {**data, "packs": {**data["packs"], "nkd": {
+        **data["packs"]["nkd"], "digest": "0" * 64}}}
     with pytest.raises(PackInstallError) as failure:
-        install_release_manifest(manifest=bad, packs_root=root)
+        install_release_manifest(manifest=bad, packs_root=root, python_packages=HOST_PACKAGES)
     assert failure.value.code == "pin_mismatch"
     assert tree_snapshot(root) == before
 
-    # Separate requested roots from approved candidates: H3's actual bundled
-    # declaration is the only route by which the omitted root can join.
+    # Separate requested roots from approved candidates: the Steerable Motion host's
+    # actual declaration is the only route by which the omitted root can join.
     soft_root = tmp_path / "soft/packs"
     soft = install_release_manifest(
-        manifest={**data, "requested_packs": ["astrid_motion"]}, packs_root=soft_root)
-    assert soft.default_addons.pack_ids == ("astrid_motion", "h3_nkd_steering")
+        manifest={**data, "requested_packs": ["astrid_motion", "steerable_motion"]}, packs_root=soft_root, python_packages=HOST_PACKAGES)
+    assert soft.default_addons.pack_ids == ("astrid_motion", "nkd", "steerable_motion")
     assert set(soft.paths) == set(data["packs"])
-    install_group(source="", packs={}, packs_root=soft_root, python_packages={},
-                  remove=("h3_nkd_steering",))
+    install_group(source="", packs={}, packs_root=soft_root, python_packages=HOST_PACKAGES,
+                  remove=("nkd",))
     opt_out = install_release_manifest(
-        manifest={**data, "requested_packs": ["astrid_motion"]}, packs_root=soft_root)
-    assert set(opt_out.paths) == {"astrid_motion"}
-    assert ("h3_av", "h3_nkd_steering", "removed") in opt_out.default_addons.skipped
-    assert read_group(soft_root).removals == ("h3_nkd_steering",)
+        manifest={**data, "requested_packs": ["astrid_motion", "steerable_motion"]}, packs_root=soft_root, python_packages=HOST_PACKAGES)
+    assert set(opt_out.paths) == {"astrid_motion", "steerable_motion"}
+    assert ("steerable_motion", "nkd", "removed") in opt_out.default_addons.skipped
+    assert read_group(soft_root).removals == ("nkd",)
+
+
+def test_stock_group_is_repinned_to_one_commit_as_a_whole(tmp_path: Path) -> None:
+    """Host, nkd and dials move together or not at all; a split-commit manifest is refused untouched."""
+    from tests.helpers.steerable_motion import host_packages
+    from tests.packs.h3_av import stock_bundle as sb
+
+    source = sb.StockSource(tmp_path / "source")
+    source.write("user_owned", "unrelated\n")
+    source.stage_stock()
+    first = source.publish()
+    root = tmp_path / "Astrid" / "packs"
+    manifest = sb.pinned_manifest(source, sb.CONSUMERS[0])
+    assert {pin["commit"] for pin in manifest["packs"].values()} == {first}
+    sb.install(manifest, root)
+    install_group(source=source.bare.as_uri(), revision=first, packs={"user_owned": "user_owned"},
+                  packs_root=root, python_packages=host_packages(), core_root=sb.CORE_ROOT, origin="user")
+    before = read_group(root)
+    user = pack_digest(root / "user_owned")
+
+    for pack_id in ("steerable_motion", "nkd"):
+        readme = source.work / pack_id / "README.md"
+        readme.write_text(readme.read_text(encoding="utf-8") + "\nrepinned\n", encoding="utf-8")
+    second = source.publish()
+    repinned = sb.pinned_manifest(source, sb.CONSUMERS[0])
+    for pack_id in ("steerable_motion", "nkd"):
+        repinned["packs"][pack_id]["digest"] = pack_digest(source.work / pack_id)
+
+    split = {**repinned, "packs": {**repinned["packs"], "dials": {**repinned["packs"]["dials"], "commit": first}}}
+    with pytest.raises(PackInstallError) as refusal:
+        sb.install(split, root)
+    assert refusal.value.code == "invalid_release_manifest"
+    assert read_group(root).revision == before.revision
+
+    sb.install(repinned, root)
+    after = read_group(root)
+    assert after.revision == before.revision + 1
+    assert {read_pin(root / pack_id / "PIN")["commit"] for pack_id in sb.STOCK} == {second}
+    assert pack_digest(root / "dials") == sb.baseline()["packs"]["dials"]["digest"]
+    assert pack_digest(root / "steerable_motion") != sb.baseline()["packs"]["steerable_motion"]["digest"]
+    assert pack_digest(root / "user_owned") == user
+    assert read_pin(root / "user_owned" / "PIN")["origin"] == "user"

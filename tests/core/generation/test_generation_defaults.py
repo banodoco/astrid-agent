@@ -16,6 +16,7 @@ def test_no_hard_coded_table_remains():
     assert not any(name.endswith("_DEFAULT_ENTRIES") for name in vars(generation))
 
 
+@pytest.mark.usefixtures("steerable_motion_host")
 def test_builtin_slots_resolve_as_before_and_video_is_h3():
     listing = defaults.listing()
     by_slot = {row["slot"]: row for row in listing["slots"]}
@@ -25,7 +26,7 @@ def test_builtin_slots_resolve_as_before_and_video_is_h3():
     assert by_slot["audio.tts"]["entry"] == "audio/qwen3_tts_custom_voice"
     assert by_slot["audio.music"]["entry"] == "audio/ace_step_1_5_t2a_song"
     assert by_slot["audio.sfx"]["entry"] == "audio/hunyuan_video_foley"
-    assert by_slot["video.i2v"]["entry"] == "h3" and by_slot["video.i2v"]["pack"] == "h3_av"
+    assert by_slot["video.i2v"]["entry"] == "h3" and by_slot["video.i2v"]["pack"] == "steerable_motion"
     assert by_slot["video.i2v"]["source"] == "pack default"
 
 

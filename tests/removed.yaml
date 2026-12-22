@@ -1328,3 +1328,267 @@
 - test: tests/packs/rendering/test_presenter_series_inspection.py
   reason: "Imported the removed tests.packs.rendering.test_presenter_scene_capability helper and exercised the am-presenter element through astrid_motion."
   removed_by: "plan06-agent-20261107-12 (finding B fix-forward)"
+- test: tests/packs/h3_av/test_asset_manifest.py
+  reason: "Tested the bundled H3 generator's asset manifest behaviour (3 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the provider admission route in tests/core/extensions/test_installed_provider_host.py, tests/packs/toy_library/test_library_intent.py and tests/packs/dials/test_dial_library_binding.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_automatic_conform.py
+  reason: "Tested the bundled H3 generator: Request preparation creates a bounded, verified H3 source derivative (7 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_build_custody_context.py
+  reason: "Tested the bundled H3 generator: Independent admission expectations across honest H3 build and reload paths (14 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the prepared-source and retained-evidence checks in tests/core/generation/test_h3_prepared_source_worker.py and tests/core/generation/test_local_job_h3_evidence.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_capabilities.py
+  reason: "Tested the bundled H3 generator's capabilities behaviour (53 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the admitted-hook contract in tests/test_external_h3_hooks.py and tests/test_external_h3_upgrade.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_character_swap.py
+  reason: "Tested the bundled H3 generator's character swap behaviour (35 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_character_swap_cpu_boundary.py
+  reason: "Tested the bundled H3 generator's character swap cpu boundary behaviour (30 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the CPU job route in tests/core/generation/test_h3_local_job.py, with the lifted fixture in tests/helpers/admitted_build.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_cli.py
+  reason: "Tested the bundled H3 generator: CPU-only coverage of the public H3 adapter (8 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the one generate path in tests/core/generation/test_entry_cli_contract.py and the external pack's docs."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_compile.py
+  reason: "Tested the bundled H3 generator's compile behaviour (3 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_compile_generalized.py
+  reason: "Tested the bundled H3 generator's compile generalized behaviour (47 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_conform_display_aspect.py
+  reason: "Tested the bundled H3 generator: Source conforming honors display aspect ratio when source pixels are anamorphic (2 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_conform_probe_bounds.py
+  reason: "Tested the bundled H3 generator: The coverage probe must remain bounded on every supported platform (4 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_conform_timing_repair.py
+  reason: "Tested the bundled H3 generator: Real-media boundary contract for H3 source timing and audio repair (14 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_continuation_captured_parity.py
+  reason: "Tested the bundled H3 generator: Plan 70 R1.4: compare the entire port with the archived active capture (1 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the prepared-source and retained-evidence checks in tests/core/generation/test_h3_prepared_source_worker.py and tests/core/generation/test_local_job_h3_evidence.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_continuation_minimum_source_context.py
+  reason: "Tested the bundled H3 generator: Continuation admission checks the selected source context before execution (2 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the prepared-source and retained-evidence checks in tests/core/generation/test_h3_prepared_source_worker.py and tests/core/generation/test_local_job_h3_evidence.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_continuation_timing.py
+  reason: "Tested the bundled H3 generator's continuation timing behaviour (6 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the prepared-source and retained-evidence checks in tests/core/generation/test_h3_prepared_source_worker.py and tests/core/generation/test_local_job_h3_evidence.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_cpu_rehearsal.py
+  reason: "Tested the bundled H3 generator: R1: CPU rehearsal of local placement. No GPU and no network (3 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the CPU job route in tests/core/generation/test_h3_local_job.py, with the lifted fixture in tests/helpers/admitted_build.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_custody_payload.py
+  reason: "Tested the bundled H3 generator: Serialization definition only; lifecycle authentication remains unimplemented (4 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the prepared-source and retained-evidence checks in tests/core/generation/test_h3_prepared_source_worker.py and tests/core/generation/test_local_job_h3_evidence.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_edit_binding.py
+  reason: "Tested the bundled H3 generator: CPU contracts for the shared imported/native single-operation edit binder (10 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the provider admission route in tests/core/extensions/test_installed_provider_host.py, tests/packs/toy_library/test_library_intent.py and tests/packs/dials/test_dial_library_binding.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_edit_inputs.py
+  reason: "Tested the bundled H3 generator: Masked-edit inputs: reference images, replacement audio, and their combination (28 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_edit_inputs_plan64.py
+  reason: "Tested the bundled H3 generator's edit inputs plan64 behaviour (46 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_file_map_media_handles.py
+  reason: "Tested the bundled H3 generator: Canonical H3 media handles remain safe file-map IDs through resolution and transport (5 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the provider admission route in tests/core/extensions/test_installed_provider_host.py, tests/packs/toy_library/test_library_intent.py and tests/packs/dials/test_dial_library_binding.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_generation.py
+  reason: "Tested the bundled H3 generator's generation behaviour (53 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the admitted-hook contract in tests/test_external_h3_hooks.py and tests/test_external_h3_upgrade.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_h3_av_slice.py
+  reason: "Tested the bundled H3 generator's h3 av slice behaviour (10 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the admitted-hook contract in tests/test_external_h3_hooks.py and tests/test_external_h3_upgrade.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_h3_experiments_provider.py
+  reason: "Tested the bundled H3 generator: 116-U4: exact independent source fixture; no node install or GPU execution (8 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the identity migration in tests/test_steerable_motion_migration.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_h3_experiments_successor.py
+  reason: "Tested the bundled H3 generator: CS-12: exact successor source and pre-claim refusal (not runtime capture) (8 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the identity migration in tests/test_steerable_motion_migration.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_h3_plain_inputs_controls_judge.py
+  reason: "Tested the bundled H3 generator: Automatic hook selection honors exactly the entry's declared controls (4 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the prepared-source and retained-evidence checks in tests/core/generation/test_h3_prepared_source_worker.py and tests/core/generation/test_local_job_h3_evidence.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_h3_plain_inputs_judge.py
+  reason: "Tested the bundled H3 generator: Regression proofs for H3 plain-input admission and execution preflight (4 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the prepared-source and retained-evidence checks in tests/core/generation/test_h3_prepared_source_worker.py and tests/core/generation/test_local_job_h3_evidence.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_h3_plain_inputs_video_frames_judge.py
+  reason: "Tested the bundled H3 generator: Video frame overrides cannot be accepted while using the full source (2 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the prepared-source and retained-evidence checks in tests/core/generation/test_h3_prepared_source_worker.py and tests/core/generation/test_local_job_h3_evidence.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_h3_plain_inputs_zero_frames_judge.py
+  reason: "Tested the bundled H3 generator: Explicit frame counts must survive admission, including invalid zero (3 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the prepared-source and retained-evidence checks in tests/core/generation/test_h3_prepared_source_worker.py and tests/core/generation/test_local_job_h3_evidence.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_h3dur_exact_request_times.py
+  reason: "Tested the bundled H3 generator's h3dur exact request times behaviour (5 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_h3dur_exact_time.py
+  reason: "Tested the bundled H3 generator: Exact native-clock times survive normalization, persistence and CPU compilation (4 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_handle_admission.py
+  reason: "Tested the bundled H3 generator: H3 request source and mask handles are resolved before executor admission (9 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the provider admission route in tests/core/extensions/test_installed_provider_host.py, tests/packs/toy_library/test_library_intent.py and tests/packs/dials/test_dial_library_binding.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_handle_build_compose.py
+  reason: "Tested the bundled H3 generator: A digest handle crosses H3 build and CPU composition with source lineage intact (6 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the provider admission route in tests/core/extensions/test_installed_provider_host.py, tests/packs/toy_library/test_library_intent.py and tests/packs/dials/test_dial_library_binding.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_historical_verification.py
+  reason: "Tested the bundled H3 generator: HIST-1: sealed historical verification cannot feed execution (5 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the prepared-source and retained-evidence checks in tests/core/generation/test_h3_prepared_source_worker.py and tests/core/generation/test_local_job_h3_evidence.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_hooks_source_av_reuse.py
+  reason: "Tested the bundled H3 generator: The build hook reuses digest-bound conform measurements (3 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the admitted-source timing and byte checks in tests/test_vibecomfy_invocation_preflight.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_host_provider_inputs.py
+  reason: "Tested the bundled H3 generator: 116-P1-B: adapt only paired admitted host records, without provider discovery (6 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the provider admission route in tests/core/extensions/test_installed_provider_host.py, tests/packs/toy_library/test_library_intent.py and tests/packs/dials/test_dial_library_binding.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_lead_in.py
+  reason: "Tested the bundled H3 generator: Continuation take: lead-in (drop/keep), range derivation, and output cardinality (13 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the prepared-source and retained-evidence checks in tests/core/generation/test_h3_prepared_source_worker.py and tests/core/generation/test_local_job_h3_evidence.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_library_job_bindings.py
+  reason: "Tested the bundled H3 generator: CS-17: path-free contribution admission and the CPU worker's typed input (5 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the provider admission route in tests/core/extensions/test_installed_provider_host.py, tests/packs/toy_library/test_library_intent.py and tests/packs/dials/test_dial_library_binding.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_managed_asset_staging.py
+  reason: "Tested the bundled H3 generator's managed asset staging behaviour (3 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the provider admission route in tests/core/extensions/test_installed_provider_host.py, tests/packs/toy_library/test_library_intent.py and tests/packs/dials/test_dial_library_binding.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_managed_schema_models.py
+  reason: "Tested the bundled H3 generator: The CPU target advertises its supplied model inventory without relaxing choices (1 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_mask_contract.py
+  reason: "Tested the bundled H3 generator's mask contract behaviour (6 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_mask_threshold_admission.py
+  reason: "Tested the bundled H3 generator: Thresholds are supported for still masks but never for moving masks (3 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the admitted-source timing and byte checks in tests/test_vibecomfy_invocation_preflight.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_moving_masks.py
+  reason: "Tested the bundled H3 generator's moving masks behaviour (4 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_native_masked_edit.py
+  reason: "Tested the bundled H3 generator's native masked edit behaviour (60 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_native_v2_contract.py
+  reason: "Tested the bundled H3 generator's native v2 contract behaviour (66 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_nkd_package_registration.py
+  reason: "Tested the bundled H3 generator: Offline registration of the exact reviewed-source NKD metadata candidate (6 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the NKD companion's own tests (banodoco/Steerable-Motion subpacks/nkd) and its default selection in tests/core/pack/test_defaults.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_no_astrid_imports.py
+  reason: "Tested the bundled H3 generator: h3_av's kept modules import nothing from Astrid (Plan 32 T6b-3, item 5) (2 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the pack validator's complete import scan of the external pack, with no donor exception."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_non16x9_masked_edit_cpu.py
+  reason: "Tested the bundled H3 generator: A prepared non-16:9 source keeps its fitted pixels, audio, and mask clock (3 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the admitted-source timing and byte checks in tests/test_vibecomfy_invocation_preflight.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_pack_testkit.py
+  reason: "Tested the bundled H3 generator: CC-14 runs real initialized H3 and its Comfy CPU sampler; no model downloads (69 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the CPU job route in tests/core/generation/test_h3_local_job.py, with the lifted fixture in tests/helpers/admitted_build.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_parent_receipt_readback.py
+  reason: "Tested the bundled H3 generator: The helper observes Runtime settlement truth after host scratch deletion (1 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_plain_video_ref_conform.py
+  reason: "Tested the bundled H3 generator: Plain video_ref inputs select target-frame boundaries before source conforming (1 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the prepared-source and retained-evidence checks in tests/core/generation/test_h3_prepared_source_worker.py and tests/core/generation/test_local_job_h3_evidence.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_planner.py
+  reason: "Tested the bundled H3 generator's planner behaviour (17 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_provider_conflicts.py
+  reason: "Tested the bundled H3 generator: Declared provider pairs are admission rules, rather than discovery-only text (8 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the provider admission route in tests/core/extensions/test_installed_provider_host.py, tests/packs/toy_library/test_library_intent.py and tests/packs/dials/test_dial_library_binding.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_provider_contributions.py
+  reason: "Tested the bundled H3 generator: Independent provider manifests enter the same admission authority as natives (39 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the provider admission route in tests/core/extensions/test_installed_provider_host.py, tests/packs/toy_library/test_library_intent.py and tests/packs/dials/test_dial_library_binding.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_provider_identity_drift.py
+  reason: "Tested the bundled H3 generator: Frozen admission identities are reconciled before publishing compile claims (9 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the provider admission route in tests/core/extensions/test_installed_provider_host.py, tests/packs/toy_library/test_library_intent.py and tests/packs/dials/test_dial_library_binding.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_provider_snapshot_integration.py
+  reason: "Tested the bundled H3 generator: Provider metadata follows one job through the real public workflow hooks (11 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the provider admission route in tests/core/extensions/test_installed_provider_host.py, tests/packs/toy_library/test_library_intent.py and tests/packs/dials/test_dial_library_binding.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_real_media_preflight.py
+  reason: "Tested the bundled H3 generator's real media preflight behaviour (9 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the admitted-source timing and byte checks in tests/test_vibecomfy_invocation_preflight.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_release_runtime_guard.py
+  reason: "Tested the bundled H3 generator: CPU guard proof for the release H3 runtime declarations (1 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the admitted-source timing and byte checks in tests/test_vibecomfy_invocation_preflight.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_remote_prepared_source_handoff.py
+  reason: "Tested the bundled H3 generator: Remote H3 entry inputs carry the controller's immutable prepared source (6 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the prepared-source and retained-evidence checks in tests/core/generation/test_h3_prepared_source_worker.py and tests/core/generation/test_local_job_h3_evidence.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_request_contract.py
+  reason: "Tested the bundled H3 generator's request contract behaviour (12 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_rs1_custody.py
+  reason: "Tested the bundled H3 generator: RS1b custody regressions, from honestly admitted CPU media (13 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the CPU job route in tests/core/generation/test_h3_local_job.py, with the lifted fixture in tests/helpers/admitted_build.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_runtime_contract.py
+  reason: "Tested the bundled H3 generator's runtime contract behaviour (8 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the admitted-source timing and byte checks in tests/test_vibecomfy_invocation_preflight.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_runtime_declaration_sync.py
+  reason: "Tested the bundled H3 generator's runtime declaration sync behaviour (3 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the admitted-source timing and byte checks in tests/test_vibecomfy_invocation_preflight.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_size_contract.py
+  reason: "Tested the bundled H3 generator: SIZE-1: 1024x576 is the default prefix canvas, not the supported size range (6 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the admitted-source timing and byte checks in tests/test_vibecomfy_invocation_preflight.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_skill_examples_admitted.py
+  reason: "Tested the bundled H3 generator: The marked skill requests must pass public CPU dry-run admission unchanged (19 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the one generate path in tests/core/generation/test_entry_cli_contract.py and the external pack's docs."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_socket_assembly.py
+  reason: "Tested the bundled H3 generator: CC-13b: concrete socket/branch edges through the one H3 compiler (15 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the provider admission route in tests/core/extensions/test_installed_provider_host.py, tests/packs/toy_library/test_library_intent.py and tests/packs/dials/test_dial_library_binding.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_socket_intents.py
+  reason: "Tested the bundled H3 generator: The intent view is an index into authored sections, not another admission table (5 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the provider admission route in tests/core/extensions/test_installed_provider_host.py, tests/packs/toy_library/test_library_intent.py and tests/packs/dials/test_dial_library_binding.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_socket_receipt_labels.py
+  reason: "Tested the bundled H3 generator: Data-only receipt projection; these fixtures are not executed kit proof (5 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the provider admission route in tests/core/extensions/test_installed_provider_host.py, tests/packs/toy_library/test_library_intent.py and tests/packs/dials/test_dial_library_binding.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_socket_review_repairs.py
+  reason: "Tested the bundled H3 generator: U6b review controls: stream ownership, effective masks and provider semantics (11 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the provider admission route in tests/core/extensions/test_installed_provider_host.py, tests/packs/toy_library/test_library_intent.py and tests/packs/dials/test_dial_library_binding.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_socket_timing.py
+  reason: "Tested the bundled H3 generator: Typed provider parameters keep delivered and sampled clocks distinct (8 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the provider admission route in tests/core/extensions/test_installed_provider_host.py, tests/packs/toy_library/test_library_intent.py and tests/packs/dials/test_dial_library_binding.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_source_frame_fit.py
+  reason: "Tested the bundled H3 generator: CPU regression for the H3 raw-frame rounding tail on source-backed edits (4 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the admitted-source timing and byte checks in tests/test_vibecomfy_invocation_preflight.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_source_rate_prepare.py
+  reason: "Tested the bundled H3 generator's source rate prepare behaviour (8 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the admitted-source timing and byte checks in tests/test_vibecomfy_invocation_preflight.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_spec.py
+  reason: "Tested the bundled H3 generator's spec behaviour (41 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_speedup_lora.py
+  reason: "Tested the bundled H3 generator's speedup lora behaviour (2 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_speedup_v1_public.py
+  reason: "Tested the bundled H3 generator's speedup v1 public behaviour (2 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_static_mask_preflight.py
+  reason: "Tested the bundled H3 generator: Generated H3 masks use managed file pickers without relaxing other choices (1 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the admitted-source timing and byte checks in tests/test_vibecomfy_invocation_preflight.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_static_regions.py
+  reason: "Tested the bundled H3 generator's static regions behaviour (32 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_time.py
+  reason: "Tested the bundled H3 generator's time behaviour (17 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_timed_prompt.py
+  reason: "Tested the bundled H3 generator: CS-2/CS-6: native v2 timed prompt and reference label contract (11 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_two_edit_cpu_qualification.py
+  reason: "Tested the bundled H3 generator: Two ordered H3 edits through the public local action with synthetic ComfyUI (1 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the CPU job route in tests/core/generation/test_h3_local_job.py, with the lifted fixture in tests/helpers/admitted_build.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_u3_combined_witness.py
+  reason: "Tested the bundled H3 generator's u3 combined witness behaviour (2 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_v2_output_admission.py
+  reason: "Tested the bundled H3 generator: Public v2 output intent must be admitted before any executable effects (9 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the admitted-source timing and byte checks in tests/test_vibecomfy_invocation_preflight.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_v2v_discovery.py
+  reason: "Tested the bundled H3 generator: Public unbound H3 discovery must match the default native video_ref build (5 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the admitted-source timing and byte checks in tests/test_vibecomfy_invocation_preflight.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_verify_fail_closed.py
+  reason: "Tested the bundled H3 generator's verify fail closed behaviour (15 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_video_mask_clock_preflight.py
+  reason: "Tested the bundled H3 generator: Video masks must be indexed on the same zero-based 24 fps clock as H3 (2 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the admitted-source timing and byte checks in tests/test_vibecomfy_invocation_preflight.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_workflow_model_urls.py
+  reason: "Tested the bundled H3 generator: Offline guard for model URLs embedded in portable H3 workflow bundles (4 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the admitted-source timing and byte checks in tests/test_vibecomfy_invocation_preflight.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/packs/h3_av/test_workflow_pair.py
+  reason: "Tested the bundled H3 generator: Keep the archived H3 refs declaration, its constructor and the native port in parity (3 tests). That generator left this tree as the external steerable_motion pack (Plan 141); the assertions' homes are the external pack's parity proofs (banodoco/Steerable-Motion tests/test_h3_pack_parity.py) and the seed and archive parity of a real job in tests/core/generation/test_h3_local_job.py."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"
+- test: tests/stage1/test_core_import_authority.py::test_sdk_orchestrator_dry_run_is_manifest_only
+  reason: "Proved the manifest-only orchestrator dry run through h3_av.transform, the last built-in local orchestrator; that capability left with the steerable_motion pack and no shipped pack declares an orchestrator. The executor dry run beside it keeps the admission-boundary assertions."
+  removed_by: "141/EX-4 (Plan 141 steerable-motion extraction: bundled H3 donor removal)"

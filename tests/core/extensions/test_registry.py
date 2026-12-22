@@ -656,31 +656,32 @@ def test_workflow_contribution_hooks_are_optional_and_refs_stay_in_the_pack(root
         workflows.ready_root(by_key["escape"])
 
 
-def test_h3_contribution_registers_build_and_after_outputs(roots, tmp_path):
-    """Plan 32 T6b-1: h3_av is one pack with one vibecomfy.workflows contribution."""
+def test_h3_contribution_registers_build_and_after_outputs(roots, tmp_path, steerable_motion_host):
+    """Plan 32 T6b-1: the stock host is one pack with one vibecomfy.workflows contribution."""
     import yaml
-    from astrid.core.generation import workflows
 
-    repo = Path(__file__).resolve().parents[3] / "astrid/packs"
-    h3_pack = yaml.safe_load((repo / "h3_av/pack.yaml").read_text(encoding="utf-8"))
+    from astrid.core.generation import workflows
+    from tests.helpers.steerable_motion import FIXTURE, HOST
+
+    built_in = Path(__file__).resolve().parents[3] / "astrid/packs"
+    h3_pack = yaml.safe_load((FIXTURE / HOST / "pack.yaml").read_text(encoding="utf-8"))
     assert h3_pack["dependencies"]["packs"] == ["vibecomfy"]
 
     packs = {}
-    for name in ("vibecomfy", "h3_av"):
+    for name, source in (("vibecomfy", built_in / "vibecomfy"), (HOST, FIXTURE / HOST)):
         packs[name] = _pack(roots["installed"].path, name)
-        src = repo / name / "extensions"
-        for path in src.rglob("*"):
-            if path.is_file() and "points" in path.parts or path.is_file() and name == "h3_av":
-                _write(packs[name] / path.relative_to(repo / name), path.read_text(encoding="utf-8"))
-    for trio in ("native_h3_continuation", "native_h3_continuation_refs", "lanpaint_h3_av_generalized"):
-        (packs["h3_av"] / "workflows" / trio).mkdir(parents=True)
+        for path in (source / "extensions").rglob("*"):
+            if path.is_file() and ("points" in path.parts or name == HOST):
+                _write(packs[name] / path.relative_to(source), path.read_text(encoding="utf-8"))
+    for folder in ("native_v2v_discovery", "profiles"):
+        (packs[HOST] / "workflows" / folder).mkdir(parents=True)
     reg_ = _registry(roots, tmp_path, _fake_discover(
-        _Record("vibecomfy", packs["vibecomfy"]), _Record("h3_av", packs["h3_av"]))).load()
+        _Record("vibecomfy", packs["vibecomfy"]), _Record(HOST, packs[HOST]))).load()
     assert reg_.problems() == []
 
     (contribution,) = workflows.contributions(reg_)
-    assert contribution.id == "h3_av.h3"
-    assert workflows.ready_root(contribution) == (packs["h3_av"] / "workflows").resolve()
+    assert contribution.id == f"{HOST}.h3"
+    assert workflows.ready_root(contribution) == (packs[HOST] / "workflows").resolve()
     (entry,) = workflows.workflow_entries(reg_)
     assert (entry["id"], entry["kind"]) == ("h3", "video")
     assert entry["modes"] == ["i2v", "v2v", "video-edit"]

@@ -15,10 +15,10 @@ import sys
 import sysconfig
 
 
-def prepare_outer_service(recipe, root: Path, started: Path):
+def prepare_outer_service(recipe, root: Path, started: Path, steerable_motion_collection: Path):
     from astrid.core.generation.engine_contracts import DownloadResult
     from astrid.core.generation.engine_recipe import load_model_lock
-    from astrid.packs.h3_av.shared.generation import generation_timing
+    from tests.helpers.steerable_motion import import_module
     from tests.helpers.h3_attached_engine import AttachedEngine, server_code
     from tests.helpers.h3_cpu_runtime import _object_info_from_checkout, _synthetic_model_root_binding
     import vibecomfy
@@ -35,6 +35,7 @@ def prepare_outer_service(recipe, root: Path, started: Path):
     config.write_text(json.dumps({"input_directory": str(comfy / "input"),
                                   "output_directory": str(comfy / "output")}))
     expected = fixture / "http-expected.json"
+    generation_timing = import_module(steerable_motion_collection, "h3.generation").generation_timing
     timing = generation_timing(1)
     expected.write_text(json.dumps({"generated_seconds": timing["raw_frames"] / timing["fps"]}))
     server = fixture / "http-server.py"

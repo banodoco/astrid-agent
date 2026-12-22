@@ -14,6 +14,7 @@ from astrid.core.generation.engine_facts import comfyui_facts
 from astrid.core.pack.identity import pack_digest, read_pin
 from astrid.core.pack.transaction import read_group
 from tests.core.extensions.test_installed_provider_host import (
+    _host_dependency,
     installed_metadata_statuses,  # noqa: F401 - shared fixture
 )
 from tests.core.pack.test_transaction import (
@@ -26,7 +27,7 @@ from tests.core.pack.test_transaction import (
 
 
 @pytest.fixture
-def installed_provider(tmp_path, monkeypatch):
+def installed_provider(tmp_path, monkeypatch, steerable_motion_host):
     """Publish the maintained provider fixture as an exact real Git group."""
     source = Path(__file__).resolve().parents[2] / "fixtures/h3_provider/fixture"
     repository = Repository(tmp_path / "provider-repository")
@@ -34,7 +35,7 @@ def installed_provider(tmp_path, monkeypatch):
     shutil.copytree(source, candidate)
     manifest_path = candidate / "pack.yaml"
     manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
-    manifest["dependencies"] = {"packs": ["h3_av"]}
+    manifest["dependencies"] = {"packs": ["steerable_motion"]}
     manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
     repository.publish()
     digest = pack_digest(candidate)
@@ -45,7 +46,7 @@ def installed_provider(tmp_path, monkeypatch):
         repository, collection, packs={"fixture": "packs/fixture"},
         expected_digests={"fixture": digest},
         consent=lambda preview: consent.append(preview) or True,
-        refresh=accepted_refresh,
+        refresh=accepted_refresh, **_host_dependency(steerable_motion_host),
     )
     assert consent, "the group must pass through ordinary consent"
     assert set(result.paths) == {"fixture"}
@@ -57,8 +58,8 @@ def installed_provider(tmp_path, monkeypatch):
     assert snapshot.paths["fixture"] == installed
     assert snapshot.transaction_id and snapshot.revision >= 1
     registry = ExtensionRegistry().load()
-    contribution = registry.resolve("h3_av.provider", "fixture.palette")
-    assert contribution.path == installed / "extensions/h3_av.provider/palette.yaml"
+    contribution = registry.resolve("steerable_motion.provider", "fixture.palette")
+    assert contribution.path == installed / "extensions/steerable_motion.provider/palette.yaml"
     assert contribution.pack == "fixture"
     return SimpleNamespace(
         root=installed, collection=collection, pin=pin, digest=digest,
@@ -149,9 +150,13 @@ def test_extension_metadata_and_facts_refuse_the_same_unadmitted_record(
     assert before.extension_metadata["fixture.palette"]["api"] == 1
 
 
-def test_generic_metadata_reaches_description_and_build_with_the_same_identity(tmp_path, monkeypatch):
+def test_generic_metadata_reaches_description_and_build_with_the_same_identity(
+        tmp_path, monkeypatch, steerable_motion_host):
     from astrid.core.generation import entries, workflows
 
+    # The stock generator is discovered before the ambient pack roots are removed for the install.
+    entry = entries.find_entry("h3")
+    assert entry is not None
     repository = Repository(tmp_path / "generic-provider-repository")
     _provider_point(repository.work / "packs/shared")
     _provider_contribution(repository.work / "packs/alpha")
@@ -188,8 +193,6 @@ def test_generic_metadata_reaches_description_and_build_with_the_same_identity(t
         return capabilities if name == "capabilities" else original(registry, contribution, name)
 
     monkeypatch.setattr(workflows, "hook", hook)
-    entry = entries.find_entry("h3")
-    assert entry is not None
     assert entries._entry_capabilities(entry) == {}
     with pytest.raises(Captured):
         entries.build_entry({**entry, "hooks": {"build": build}}, {}, tmp_path,

@@ -47,7 +47,7 @@ def test_h3_digest_handle_is_admitted_with_prepared_source_receipt(
     """A source handle crosses real SDK/Runtime admission and the fake CPU machine path."""
     # Reuse the independently qualified marker/pulse source so the admitted handle
     # names the exact bytes exercised by the build/compose CPU test.
-    from tests.packs.h3_av.test_handle_build_compose import (
+    from tests.helpers.h3_media import (
         _gray_markers,
         _pulse_peak,
         _source_markers_and_pulse,
@@ -206,7 +206,7 @@ def test_h3_digest_handle_is_admitted_with_prepared_source_receipt(
         assert state["request_digest"] == prepared["request_digest"]
         assert hashlib.sha256(Path(built["assets"]["source_video"]).read_bytes()).hexdigest() == prepared_sha256
 
-        from tests.packs.h3_av.test_handle_build_compose import _generated
+        from tests.helpers.h3_media import _generated
 
         generated = tmp_path / "generated-video-only.mkv"
         _generated(generated)

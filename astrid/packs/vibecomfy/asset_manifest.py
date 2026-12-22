@@ -309,23 +309,73 @@ def file_map_members(name: str, resolved: ResolvedAssetManifest) -> dict[str, by
     }
 
 
-def write_archive(bindings: Mapping[str, Path], target: str | Path, **manifest_kwargs: Any) -> dict[str, Any]:
+def _verified_members(manifest: Mapping[str, Any], bindings: Mapping[str, Any]) -> dict[str, Path]:
+    """One regular file per archive member, verified against its record.
+
+    Two bindings may name the same file: that is one payload with separate
+    lineage, written once. A member that names two different files is a
+    collision and is refused before publication.
+    """
+    members: dict[str, Path] = {}
+    for record in manifest["assets"]:
+        binding = record["binding"]
+        if binding not in bindings:
+            raise AssetManifestError(f"managed asset {binding!r} has no supplied file")
+        path = Path(bindings[binding]).expanduser().resolve(strict=True)
+        if path.is_symlink() or not path.is_file():
+            raise AssetManifestError(f"managed asset {binding!r} is not a regular file")
+        data = path.read_bytes()
+        if len(data) != record["size"] or hashlib.sha256(data).hexdigest() != record["sha256"]:
+            raise AssetManifestError(f"managed asset {binding!r} changed before publication")
+        member = str(record["member"])
+        previous = members.get(member)
+        if previous is not None and previous != path:
+            raise AssetManifestError(f"managed asset member {member!r} collides with another file")
+        members[member] = path
+    return members
+
+
+def _write_deterministic_member(archive: zipfile.ZipFile, member: str, data: bytes) -> None:
+    """One stored member with fixed metadata, so equal inputs produce equal bytes."""
+    info = zipfile.ZipInfo(member, date_time=(1980, 1, 1, 0, 0, 0))
+    info.compress_type = zipfile.ZIP_STORED
+    info.external_attr = 0o100600 << 16
+    archive.writestr(info, data)
+
+
+def write_manifest_archive(manifest: Mapping[str, Any], bindings: Mapping[str, Any],
+                           target: str | Path, *, deterministic: bool = False) -> dict[str, Any]:
+    """Write ``manifest``'s unique members once (exclusive create) and return it.
+
+    The one writer every VibeComfy boundary shares: identical payloads are
+    stored once while their separate bindings and lineage survive, and each
+    record is checked against the bytes actually published. ``deterministic``
+    fixes member metadata for callers that pin the archive digest.
+    """
+    normalized = _validate_manifest(manifest)
+    members = _verified_members(normalized, bindings)
+    manifest_bytes = json.dumps(normalized, ensure_ascii=False, sort_keys=True,
+                                separators=(",", ":")).encode("utf-8")
+    destination = Path(target)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with destination.open("xb") as stream, zipfile.ZipFile(stream, "w") as archive:
+        if deterministic:
+            _write_deterministic_member(archive, "manifest.json", manifest_bytes)
+            for member, path in members.items():
+                _write_deterministic_member(archive, member, path.read_bytes())
+        else:
+            archive.writestr("manifest.json", manifest_bytes)
+            for member, path in members.items():
+                archive.write(path, member)
+    return normalized
+
+
+def write_archive(bindings: Mapping[str, Path], target: str | Path, *,
+                  deterministic: bool = False, **manifest_kwargs: Any) -> dict[str, Any]:
     """Write the managed-assets archive for ``bindings`` (exclusive create) and return its manifest."""
 
     manifest = build_asset_manifest(bindings, **manifest_kwargs)
-    payload = io.BytesIO()
-    with zipfile.ZipFile(payload, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr(
-            "manifest.json",
-            json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
-        )
-        for record in manifest["assets"]:
-            archive.write(Path(bindings[record["binding"]]), record["member"])
-    destination = Path(target)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with destination.open("xb") as stream:
-        stream.write(payload.getvalue())
-    return manifest
+    return write_manifest_archive(manifest, bindings, target, deterministic=deterministic)
 
 
 __all__ = [
@@ -333,6 +383,7 @@ __all__ = [
     "file_map_bindings",
     "file_map_members",
     "write_archive",
+    "write_manifest_archive",
     "ResolvedAssetManifest",
     "build_asset_manifest",
     "read_archive",

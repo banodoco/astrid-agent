@@ -20,9 +20,9 @@ from astrid.core.execution.generic_host import (
 
 def _source_checkout(tmp_path: Path) -> Path:
     checkout = tmp_path / "checkout"
-    packs = checkout / "astrid" / "packs" / "h3_av"
+    packs = checkout / "astrid" / "packs" / "steerable_motion"
     packs.mkdir(parents=True)
-    (packs / "pack.yaml").write_text("id: h3_av\n", encoding="utf-8")
+    (packs / "pack.yaml").write_text("id: steerable_motion\n", encoding="utf-8")
     (checkout / "astrid" / "core" / "execution").mkdir(parents=True)
     (checkout / "astrid" / "core" / "execution" / "generic_host.py").write_text(
         "# host fixture\n", encoding="utf-8"
