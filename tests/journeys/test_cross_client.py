@@ -136,9 +136,13 @@ def test_marker_executor_registers_runs_once_and_settles_a_png(daemon, env, tmp_
         settled = cross_client(env, *host, "--run-once")
         assert (settled["task_id"], settled["state"]) == (task_id, "succeeded")
         outputs = {item["name"]: item for item in settled["outputs"]}
-        assert {name: item["media_type"] for name, item in outputs.items()} == {"marker": "image/png", "marker_clip": "video/webm"}
+        # The host publishes its declared logs (job.stdout/job.stderr) as role-log outputs beside the media
+        # (generic_host._log_outputs, 83eaa2402); the marker's own outputs are the two media files.
+        media = {name: item for name, item in outputs.items() if name in ("marker", "marker_clip")}
+        assert set(outputs) - set(media) == {"job.stdout", "job.stderr"}
+        assert {name: item["media_type"] for name, item in media.items()} == {"marker": "image/png", "marker_clip": "video/webm"}
         # A `task:T/name#n` handle counts all of a task's outputs, so the clip is #1 and the PNG stays #0 (case 1 names it).
-        assert {name: item["ordinal"] for name, item in outputs.items()} == {"marker": 0, "marker_clip": 1}
+        assert {name: item["ordinal"] for name, item in media.items()} == {"marker": 0, "marker_clip": 1}
         assert client.tasks.show(task_id).data["state"] == "succeeded"
         width, height, pixel = png_pixels(client.media.read_bytes(outputs["marker"]["object_id"]))
         assert (width, height, pixel.hex()) == (64, 48, "336699")
