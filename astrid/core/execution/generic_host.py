@@ -92,7 +92,7 @@ from astrid.core.execution.platform_helpers import (
     owned_by_current_user,
     process_control_support,
 )
-from astrid.core.execution import retained_scratch
+from astrid.core.execution import attempt_reclaim, retained_scratch
 from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
 from astrid.core.execution.worker_admission import (
     _capability_digest,
@@ -6404,7 +6404,7 @@ def _align_admission(task: Mapping[str, Any]) -> dict[str, str]:
     return admitted
 
 
-class GenericPackHost(MachineReapMixin):
+class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
     """Discover, register, preflight, and execute pack capabilities."""
 
     def __init__(
@@ -6944,35 +6944,6 @@ class GenericPackHost(MachineReapMixin):
                 "errors": [str(exc)],
             }
             raise
-
-    def _reclaim_settled_attempt_scratch(self, terminal: Mapping[str, Any]) -> bool:
-        """Reclaim one attempt root whose terminal verdict Runtime already holds.
-
-        Only scratch this host owns is eligible. A caller-owned ``attempt_root``
-        and a caller's ``keep_attempt`` request keep every byte, as does any
-        attempt whose terminal publication is still unresolved: that spool is the
-        recovery evidence for the outstanding custody. A root that cannot be
-        removed keeps its latched doubt and is left for the next admission, which
-        measures the real bytes.
-        """
-        root = terminal.get("root")
-        if (root is None or self.attempt_root is not None
-                or terminal.get("keep_attempt")
-                or not terminal.get("recorded")
-                or terminal.get("evidence_pending") or terminal.get("publication_pending")):
-            return False
-        root = Path(root)
-        try:
-            self._cleanup_ephemeral_attempt_or_latch(root)
-        except Exception:  # noqa: BLE001 - the latch and its receipt carry the doubt
-            return False
-        self._last_cleanup_receipt = {
-            "path": str(root),
-            "intended_disposition": "deleted",
-            "status": "deleted",
-            "observed_absent": True,
-        }
-        return True
 
     def _track_process(self, process: subprocess.Popen) -> None:
         with self._process_lock:
@@ -12048,29 +12019,9 @@ class GenericPackHost(MachineReapMixin):
                 if not terminal.get("recorded"):
                     time.sleep(delay)
                     delay = min(delay * 2, 5.0)
-            print(f"generic host: terminal publication recorded for {data['id']}", file=sys.stderr, flush=True)
-            terminal.pop("evidence_pending", None)
-            terminal.pop("publication_pending", None)
-            if terminal.get("status") == "succeeded":
-                for key in ("error", "forced", "minimal", "receipt_final"):
-                    terminal.pop(key, None)
-            terminal["write_attempted"] = False
-            self._write_task_result(terminal)
-            if terminal.get("reconciliation_warning") and terminal.get("receipt_final"):
-                # The forced receipt is final; add only the reconciliation outcome,
-                # atomically, without reopening artifact harvesting or other writers.
-                with completion_lock:
-                    receipt_path = terminal["root"] / "result.json"
-                    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-                    warnings = receipt.setdefault("warnings", [])
-                    if terminal["reconciliation_warning"] not in warnings:
-                        warnings.append(terminal["reconciliation_warning"])
-                    write_json_atomic(receipt_path, receipt)
-            if runtime_verdict:
-                # Runtime holds the terminal verdict, so this attempt's scratch
-                # is reclaimable now; a caller-owned root or an unresolved
-                # verdict above keeps every byte (see the helper's contract).
-                self._reclaim_settled_attempt_scratch(terminal)
+            self._finish_reconciled_publication(
+                terminal, task_id=data["id"], completion_lock=completion_lock,
+                runtime_verdict=runtime_verdict)
 
         def reject_publication(error):
             record_lease_diagnostic("publication_rejected", error=error, verdict="publication_rejected")
