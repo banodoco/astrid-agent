@@ -11040,9 +11040,9 @@ class GenericPackHost(MachineReapMixin):
         execution_deadline: float,
         cancelled: Callable[[], bool],
     ) -> Any:
-        from astrid.packs.wan2gp.src.driver import compile_host_settings, materialize_host_result
+        from astrid.packs.wan2gp.local_job import materialize_host_result, residency_settings
 
-        settings = compile_host_settings(inputs)
+        settings = residency_settings(inputs)
         evidence = self.invoke_wan_session(
             managed_token,
             settings,
