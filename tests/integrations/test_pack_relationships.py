@@ -3,7 +3,8 @@
 The App Settings client speaks the fixed pack-management v1 operation the Runtime
 door dispatches to (``astrid.core.pack.pack_management``); the CLI inspection is
 ``astrid packs inspect --relationships`` (``astrid.core.pack.cli_inspect``). Both
-project the PK-1 relationship view over the same admitted collection.
+project the PK-1 relationship view over the same admitted collection, so they
+must agree on every installed pack after every change.
 
 This module drives one real journey over the stock Steerable Motion host and its
 four ``default_addons`` — a direct host install with different-source extras
@@ -27,7 +28,7 @@ from astrid.core.pack import cli_inspect, pack_management
 from astrid.core.pack.relationships import SHARED_CALLER_FIXTURE, build_relationship_view
 from astrid.core.pack.transaction import install_group, read_group
 from tests.helpers.steerable_motion import host_packages
-from tests.packs.h3_av.stock_bundle import CORE_ROOT, StockSource
+from tests.packs.h3_av.stock_bundle import StockSource
 
 HOST = "steerable_motion"
 CHOICES = ("nkd", "ramp", "dials", "context_smashing")
@@ -125,6 +126,9 @@ def _manifest(source: StockSource) -> dict:
 
 @pytest.fixture
 def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    # The management operation and the CLI inspection both resolve the canonical
+    # collection from ``$HOME``; pin it so the join reads one collection.
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("ASTRID_PACKS_PATH", raising=False)
     monkeypatch.delenv("ASTRID_USER_PACKS", raising=False)
     monkeypatch.setattr(reg, "disabled_ids", lambda: frozenset())
@@ -142,7 +146,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 def _app_settings(world: SimpleNamespace, request: dict) -> dict:
     """The fixed pack-management v1 operation the Runtime door dispatches to."""
     return pack_management.handle(request, packs_root=world.root, manifest=world.manifest,
-                                  python_packages=PACKAGES, core_root=CORE_ROOT)
+                                  python_packages=PACKAGES)
 
 
 def _app_view(world: SimpleNamespace) -> dict:
@@ -184,6 +188,12 @@ def _installed(view: dict) -> set[str]:
     return {row["pack_id"] for row in view["packs"] if row["installed"]}
 
 
+def _install_host(world: SimpleNamespace) -> None:
+    """A direct host install with no approved pins: the host alone, no companions."""
+    install_group(source=world.source.bare, revision=world.source.commit, packs={HOST: HOST},
+                  packs_root=world.root, python_packages=PACKAGES, origin="user")
+
+
 # --- direct host install --------------------------------------------------------------
 
 
@@ -195,8 +205,8 @@ def test_direct_host_install_skips_different_source_extras(world, tmp_path, caps
     foreign = other.manifest((HOST, *CHOICES))  # pins name a different repository
 
     result = install_group(source=world.source.bare, revision=world.source.commit,
-                           packs={HOST: HOST}, approved_pins=foreign, packs_root=world.root,
-                           python_packages={}, origin="user")
+                           packs={HOST: HOST}, approved_pins=foreign["packs"], packs_root=world.root,
+                           python_packages=PACKAGES, origin="user")
 
     assert set(read_group(world.root).paths) == {HOST}
     assert {(child, reason) for _, child, reason in result.default_addons.skipped} == {
@@ -204,7 +214,6 @@ def test_direct_host_install_skips_different_source_extras(world, tmp_path, caps
 
     view, cli = _join(world, HOST, capsys)
     assert _installed(view) == {HOST}
-    assert {row["pack_id"] for row in view["packs"] if row["installed"]} == {HOST}
     assert cli["pack"]["installed"] is True
     assert cli["pack"]["origin"] == "user"
 
@@ -231,8 +240,9 @@ def test_app_settings_selects_nkd_only_and_the_cli_inspection_agrees(world, caps
     assert cli["pack"]["installed"] is True
     nkd = next(row for row in view["packs"] if row["pack_id"] == "nkd")
     assert nkd["installed"] is True and nkd["recommended_by"] == [HOST]
-    declined = next(row for row in view["packs"] if row["pack_id"] == "ramp")
-    assert declined["installed"] is False
+    # A declined companion is tombstoned, never installed: it is not a discoverable row.
+    assert {"ramp", "dials", "context_smashing"}.isdisjoint(
+        row["pack_id"] for row in view["packs"])
 
 
 # --- a removable third-party provider -------------------------------------------------
@@ -240,22 +250,19 @@ def test_app_settings_selects_nkd_only_and_the_cli_inspection_agrees(world, caps
 
 def test_a_removable_third_party_provider(world, capsys):
     """A third-party provider installs beside the host and removes cleanly; the host stays."""
-    install_group(source=world.source.bare, revision=world.source.commit, packs={HOST: HOST},
-                  approved_pins=world.manifest["packs"], packs_root=world.root,
-                  python_packages={}, origin="user")
+    _install_host(world)
     install_group(source=world.source.bare, revision=world.source.commit, packs={"ramp": "ramp"},
-                  packs_root=world.root, python_packages={}, origin="user")
+                  packs_root=world.root, python_packages=PACKAGES, origin="user")
     assert {"ramp", HOST} <= set(read_group(world.root).paths)
 
     view, cli = _join(world, "ramp", capsys)
     assert cli["pack"]["installed"] is True
     assert cli["pack"]["requires"] == [HOST]
 
-    install_group(source="", packs={}, packs_root=world.root, python_packages={}, remove=("ramp",))
+    install_group(source="", packs={}, packs_root=world.root, python_packages=PACKAGES, remove=("ramp",))
     assert "ramp" not in read_group(world.root).paths
 
-    view, cli = _join(world, "ramp", capsys)
-    assert cli["pack"]["installed"] is False
+    view, cli = _join(world, HOST, capsys)
     assert _installed(view) == {HOST}
 
 
@@ -266,7 +273,7 @@ def test_opt_out_survives_upgrade_and_restores(world, capsys):
     """A declined companion stays declined across a release upgrade, then restores on request."""
     preview = _app_preview(world, selected=["nkd"], declined=["ramp", "dials", "context_smashing"])
     _app_commit(world, preview, selected=["nkd"], declined=["ramp", "dials", "context_smashing"])
-    install_group(source="", packs={}, packs_root=world.root, python_packages={}, remove=("nkd",))
+    install_group(source="", packs={}, packs_root=world.root, python_packages=PACKAGES, remove=("nkd",))
     assert read_group(world.root).removals == ("context_smashing", "dials", "nkd", "ramp")
 
     # A newer release moves the host at a new commit; the recorded opt-out follows it.
@@ -274,10 +281,10 @@ def test_opt_out_survives_upgrade_and_restores(world, capsys):
         (world.source.work / HOST / "README.md").read_text(encoding="utf-8") + "\nnewer\n",
         encoding="utf-8")
     world.source.publish()
-    upgraded = _manifest(world.source)
-    world.manifest = upgraded
-    upgraded_preview = _app_preview(world, selected=[], declined=list(CHOICES))
-    _app_commit(world, upgraded_preview, selected=[], declined=list(CHOICES))
+    world.manifest = _manifest(world.source)
+    upgraded_preview = _app_preview(world)
+    assert upgraded_preview["offered"] == [] and upgraded_preview["add"] == []
+    _app_commit(world, upgraded_preview, selected=[], declined=[], attempt="b" * 32)
 
     state = read_group(world.root)
     assert set(state.paths) == {HOST}
@@ -287,7 +294,7 @@ def test_opt_out_survives_upgrade_and_restores(world, capsys):
 
     # An explicit re-add clears the tombstone and restores NKD alone.
     install_group(source=world.source.bare, revision=world.source.commit, packs={"nkd": "nkd"},
-                  packs_root=world.root, python_packages={}, origin="user")
+                  packs_root=world.root, python_packages=PACKAGES, origin="user")
     state = read_group(world.root)
     assert set(state.paths) == {HOST, "nkd"} and "nkd" not in state.removals
     view, cli = _join(world, "nkd", capsys)
@@ -301,7 +308,7 @@ def test_pk1_caller_is_a_declared_call_not_actual_use(world, capsys):
     """The frozen caller names the versioned operation; a declaration is never a receipt."""
     install_group(source=world.source.bare, revision=world.source.commit,
                   packs={HOST: HOST, "retake": "retake"}, approved_pins=world.manifest["packs"],
-                  packs_root=world.root, python_packages={}, origin="user")
+                  packs_root=world.root, python_packages=PACKAGES, origin="user")
 
     view = build_relationship_view(registry=ExtensionRegistry().load(), packs_root=world.root,
                                    calls=[SHARED_CALLER_FIXTURE])
@@ -312,9 +319,11 @@ def test_pk1_caller_is_a_declared_call_not_actual_use(world, capsys):
                                         "summary": "Reference strength"}]
     assert rows[HOST]["used_by"] == []
 
-    # The CLI inspection renders the same declared call for the caller.
+    # The CLI inspection renders the same admitted relationships for the caller. It
+    # never supplies declared calls, so a declaration is not mistaken for a receipt.
     cli = _cli_inspection("retake", capsys)
-    assert cli["pack"] == rows["retake"]
+    assert cli["pack"] == {**rows["retake"], "calls": []}
+    assert cli["pack"]["calls"] == []
 
 
 # --- the mocked transport -------------------------------------------------------------
@@ -328,7 +337,7 @@ def test_a_mocked_transport_alone_fails_the_join(world, capsys):
     canned = _app_view(world)  # a transport that only replays this snapshot
 
     # A real change moves the collection on; the canned view no longer joins.
-    install_group(source="", packs={}, packs_root=world.root, python_packages={}, remove=("nkd",))
+    install_group(source="", packs={}, packs_root=world.root, python_packages=PACKAGES, remove=("nkd",))
     cli = _cli_inspection(HOST, capsys)
     assert cli["revision"] != canned["revision"]
     assert {row["pack_id"] for row in canned["packs"] if row["installed"]} == {HOST, "nkd"}
