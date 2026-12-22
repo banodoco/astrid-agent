@@ -121,6 +121,32 @@ class _RecordingMedia:
             idempotency_key=key,
         )
 
+    def import_media_file(self, *, project, path, realm="managed_local", idempotency_key=None):
+        self._owner.calls.append(
+            (
+                "media.import_media_file",
+                {
+                    "project": project,
+                    "path": str(path),
+                    "realm": realm,
+                    "idempotency_key": idempotency_key,
+                },
+            )
+        )
+        key = idempotency_key or "generated-key"
+        return DomainResult.success(
+            {
+                "object_id": "M-1",
+                "digest": "sha256:" + "a" * 64,
+                "filename": str(path).replace("\\", "/").rsplit("/", 1)[-1],
+                "generation_id": "G-1",
+                "variant_id": "V-1",
+                "placeable": True,
+            },
+            receipt=_receipt("core.media.import", key),
+            idempotency_key=key,
+        )
+
     def list(self, project, **filters):
         self._owner.calls.append(("media.list", {"project": project, **filters}))
         return DomainResult.success([{"id": "M-1", "project_id": "P-1"}])
@@ -518,7 +544,7 @@ def test_media_import_file_is_one_sdk_call_with_exact_envelope(tmp_path, capsys)
     assert rc == 0
     assert client.calls == [
         (
-            "media.import_file",
+            "media.import_media_file",
             {
                 "project": "demo",
                 "path": str(path),
@@ -530,9 +556,24 @@ def test_media_import_file_is_one_sdk_call_with_exact_envelope(tmp_path, capsys)
     envelope = json.loads(capsys.readouterr().out)
     assert set(envelope) == ENVELOPE_KEYS
     assert envelope["ok"] is True
-    assert envelope["data"]["id"] == "M-1"
+    assert envelope["data"]["variant_id"] == "V-1"
     assert envelope["receipt"]["command_kind"] == "core.media.import"
     assert envelope["idempotency_key"] == "generated-key"
+
+
+def test_media_import_strips_windows_copy_path_quotes(tmp_path, capsys) -> None:
+    path = tmp_path / "shot.png"
+    path.write_bytes(b"png-bytes")
+    client = _FakeClient()
+    rc = _run(
+        "media",
+        ["import", f'"{path}"', "--project", "demo", "--json"],
+        client=client,
+    )
+    assert rc == 0
+    verb, kwargs = client.calls[0]
+    assert verb == "media.import_media_file"
+    assert kwargs["path"] == str(path)
 
 
 def test_media_import_directory_is_one_sdk_call(tmp_path, capsys) -> None:

@@ -54,14 +54,54 @@ def _with_local_dimensions(verified, source, metadata=None):
     return {**verified, 'width': width, 'height': height}
 
 
+def _pinned_selectors(transport, project, source):
+    """The ``{asset, generation_id, variant_id}`` pin for a ``variant:<id>`` handle or import result.
+
+    Plan 80 IP-1: a caller that already imported through
+    :meth:`RemoteMedia.import_media_file` may place its result directly, and a
+    ``variant:<id>`` handle names one existing catalog variant. Both resolve to
+    the same immutable pin the local-file and handle paths produce.
+    """
+    from astrid.sdk.pagination import paged_rows
+    from astrid.sdk.timeline_media_replacement import _SELECTION_KEYS
+
+    if isinstance(source, str) and source.startswith('variant:'):
+        variant_id = source[len('variant:'):]
+        generations = paged_rows(transport.list_generations, project)
+        if generations is None:
+            raise TimelineEditError('could not read the project media catalog')
+        for generation in generations:
+            variants = paged_rows(transport.list_variants, generation['generation_id'])
+            if variants is None:
+                raise TimelineEditError('could not read the project media catalog')
+            if any(variant.get('variant_id') == variant_id for variant in variants):
+                return {'asset': variant_id, 'generation_id': generation['generation_id'],
+                        'variant_id': variant_id}
+        raise TimelineEditError(f'unknown variant handle variant:{variant_id}; use an existing '
+                                'catalog variant, a timeline asset key, or a local file')
+    if isinstance(source, Mapping) and not _SELECTION_KEYS <= set(source):
+        variant_id = source.get('variant_id')
+        generation_id = source.get('generation_id')
+        if (isinstance(variant_id, str) and variant_id
+                and isinstance(generation_id, str) and generation_id):
+            return {'asset': variant_id, 'generation_id': generation_id, 'variant_id': variant_id}
+    return None
+
+
 def _selection(session, bundle, source):
     from astrid.core.media import MediaProbeError
     from astrid.sdk.authoring_media import _metadata, _staged_local_media
     from astrid.sdk.media_handles import resolve_media_handle
     from astrid.sdk.pagination import paged_rows
-    from astrid.sdk.timeline_media_replacement import _plain, _verified
+    from astrid.sdk.timeline_media_replacement import _SELECTION_KEYS, _plain, _verified
 
     transport, project = session.client._remote._transport, session.project_id
+    selectors = _pinned_selectors(transport, project, source)
+    if selectors is not None:
+        pin = _plain(transport.get_project_media_selection(project, selectors))
+        if not isinstance(pin, Mapping) or pin.get('variant_id') != selectors['variant_id']:
+            raise TimelineEditError('media selection changed its variant identity; retry the import')
+        return _verified(transport, project, pin)
     if isinstance(source, Mapping):
         return _verified(transport, project, source)
     path = Path(source).expanduser()

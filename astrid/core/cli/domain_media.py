@@ -11,12 +11,14 @@ contract.
 
 Core media verbs include:
 
-- ``import <path>`` — accepts **only files and folders**: a regular file
-  routes to ``client.media.import_file`` and a directory routes to
-  ``client.media.import_directory`` (each file commits its own receipt and
-  child key); video/audio containers are strictly probed with ``ffprobe``
-  before any media/event/receipt write, and an undecodable container is a
-  typed validation failure; any other path is a usage error before any SDK call;
+- ``import <path>`` — accepts **only files and folders**: a regular file routes
+  to ``client.media.import_media_file`` (a decodable image, video or audio file
+  imports through ``media-imports`` and returns the ``generation_id`` and
+  ``variant_id`` it is placed by; any other file keeps the objects import and is
+  reported **not placeable**) and a directory routes to
+  ``client.media.import_directory`` (each file commits its own receipt and child
+  key). A surrounding pair of quotes from a Windows "Copy as path" paste is
+  stripped; any other path is a usage error before any SDK call;
 - ``list`` — ``client.media.list`` (project-scoped, created_at then id);
 - ``show <ref>`` — ``client.media.show`` by exact project-scoped media id
   (aliases resolve through the repository; cross-project ids are
@@ -87,8 +89,16 @@ def _parse_json_object(value: str) -> dict[str, Any]:
     return parsed
 
 
+def _strip_copy_path_quotes(value: str) -> str:
+    """Drop the pair of quotes a Windows "Copy as path" paste wraps a path in."""
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        return value[1:-1]
+    return value
+
+
 def _existing_file_or_directory(value: str) -> str:
     """Accept only an existing regular file or directory (usage error else)."""
+    value = _strip_copy_path_quotes(value)
     path = Path(value)
     if path.is_file() or path.is_dir():
         return value
@@ -153,7 +163,7 @@ def _cmd_import(parsed: argparse.Namespace) -> int:
             dry_run=parsed.dry_run,
         )
     else:
-        result = parsed.client.media.import_file(
+        result = parsed.client.media.import_media_file(
             project=parsed.project,
             path=path,
             realm=parsed.realm,
@@ -345,8 +355,10 @@ def _configure_import(subparser: argparse.ArgumentParser) -> None:
         "path",
         type=_existing_file_or_directory,
         help=(
-            "Existing file or directory to import (files/folders only); "
-            "video/audio containers must be ffprobe-decodable."
+            "Existing file or directory to import (files/folders only); a decodable "
+            "image, video or audio file is placed by its returned generation_id and "
+            "variant_id, while any other file imports as a not-placeable object. "
+            "Windows 'Copy as path' quotes are stripped."
         ),
     )
     _add_realm_arg(subparser, required=False, default="managed_local")
