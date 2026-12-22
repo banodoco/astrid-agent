@@ -84,10 +84,10 @@ class FakeContext:
     platform = PLATFORM
     placement = "local"
 
-    def __init__(self):
+    def __init__(self, root=ROOT):
         self.recipe = recipes.load_recipe("comfyui", PLATFORM)
         self.adapter = FakeAdapter()
-        self.root = ROOT
+        self.root = root
         self.models_root = None
         self.events = []
         self.files = {}
@@ -108,7 +108,7 @@ class FakeContext:
         for environment in self.recipe.environments:
             ref = environment.node_lock
             source = next(s for s in self.recipe.sources if s.name == ref.source)
-            self.files[self.adapter.join(ROOT, source.relative_path, ref.path)] = FileFact(True, True, False, 200, ref.sha256)
+            self.files[self.adapter.join(root, source.relative_path, ref.path)] = FileFact(True, True, False, 200, ref.sha256)
 
     def record(self, operation, path=None, *, deadline, mutation=False):
         assert deadline <= self.deadline and deadline > time.monotonic()

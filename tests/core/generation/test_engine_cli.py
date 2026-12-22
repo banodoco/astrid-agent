@@ -587,8 +587,7 @@ def test_qualified_selection_records_the_bare_engine_run_path_resolves(monkeypat
     monkeypatch.setattr('astrid.core.generation.engine_local_endpoint._engines_dir', lambda: engines)
     root = str(tmp_path / 'engine')
 
-    context = _runner_fixture().FakeContext()
-    context.root = root
+    context = _runner_fixture().FakeContext(root)
     def backend(**kwargs):
         context.deadline = kwargs['deadline']
         return context, context.adapter
