@@ -6945,6 +6945,33 @@ class GenericPackHost(MachineReapMixin):
             }
             raise
 
+    def _reclaim_settled_attempt_scratch(self, terminal: Mapping[str, Any]) -> bool:
+        """Reclaim one attempt root whose terminal verdict Runtime already holds.
+
+        Only scratch this host owns is eligible. A caller-owned ``attempt_root``
+        and any attempt whose terminal publication is still unresolved keep
+        every byte: that spool is the recovery evidence for the outstanding
+        custody. A root that cannot be removed keeps its latched doubt and is
+        left for the next admission, which measures the real bytes.
+        """
+        root = terminal.get("root")
+        if (root is None or self.attempt_root is not None
+                or not terminal.get("recorded")
+                or terminal.get("evidence_pending") or terminal.get("publication_pending")):
+            return False
+        root = Path(root)
+        try:
+            self._cleanup_ephemeral_attempt_or_latch(root)
+        except Exception:  # noqa: BLE001 - the latch and its receipt carry the doubt
+            return False
+        self._last_cleanup_receipt = {
+            "path": str(root),
+            "intended_disposition": "deleted",
+            "status": "deleted",
+            "observed_absent": True,
+        }
+        return True
+
     def _track_process(self, process: subprocess.Popen) -> None:
         with self._process_lock:
             self._active_processes.add(process)
@@ -11919,6 +11946,9 @@ class GenericPackHost(MachineReapMixin):
             """Retain exact publication replay until a Runtime verdict or explicit cancellation."""
             delay = _TERMINAL_RECONCILE_POLL_SECONDS
             announced_rejection = False
+            # True once Runtime itself records this attempt's terminal verdict:
+            # only then is the host-owned spool no longer needed for recovery.
+            runtime_verdict = False
             while not terminal.get("recorded"):
                 try:
                     snapshot = task_snapshot()
@@ -11935,6 +11965,8 @@ class GenericPackHost(MachineReapMixin):
                                         settled=succeeded, settlement={"task": current}, retain_spool=not succeeded)
                         if owner_changed:
                             terminal["error"] = HostLeaseLost("Runtime publication attempt, fence or epoch changed")
+                        else:
+                            runtime_verdict = True
                         break
                     if state == "cancel_requested":
                         terminal["reconcile_cancel"] = True
@@ -12001,6 +12033,7 @@ class GenericPackHost(MachineReapMixin):
                                             status=terminal.get("pending_status", "succeeded"),
                                             settled=terminal.get("pending_status") == "succeeded",
                                             settlement=response)
+                            runtime_verdict = True
                 except Exception as exc:  # noqa: BLE001 - retain custody through Runtime outages
                     if _runtime_authority_refusal(exc, operation="task"):
                         record_publication_refusal(exc)
@@ -12027,6 +12060,11 @@ class GenericPackHost(MachineReapMixin):
                     if terminal["reconciliation_warning"] not in warnings:
                         warnings.append(terminal["reconciliation_warning"])
                     write_json_atomic(receipt_path, receipt)
+            if runtime_verdict:
+                # Runtime holds the terminal verdict, so this attempt's scratch
+                # is reclaimable now; a caller-owned root or an unresolved
+                # verdict above keeps every byte (see the helper's contract).
+                self._reclaim_settled_attempt_scratch(terminal)
 
         def reject_publication(error):
             record_lease_diagnostic("publication_rejected", error=error, verdict="publication_rejected")
