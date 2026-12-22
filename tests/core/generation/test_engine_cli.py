@@ -154,6 +154,21 @@ def test_dry_run_is_pure_and_includes_identity(monkeypatch, capsys):
     assert data['recipe']['start']['bind_host'] == '127.0.0.1'
 
 
+def test_cli_requires_the_previewed_contribution_before_execution(capsys):
+    args = ['install', 'vibecomfy.comfyui', '--root', ROOT]
+    code, out, _ = invoke([*args, '--dry-run'], capsys)
+    assert code == 0
+    preview = json.loads(out)
+    assert preview['recipe']['owner'] == preview['plan']['owner'] == 'vibecomfy'
+    selection = preview['selection_sha256']
+    assert len(selection) == 64 and selection != preview['plan']['recipe_sha256']
+    code, out, _ = invoke([*args, '--selection-sha256', selection, '--dry-run'], capsys)
+    assert code == 0 and json.loads(out)['selection_sha256'] == selection
+    code, _, err = invoke([*args, '--selection-sha256', '0' * 64], capsys,
+                          backend_factory=lambda **kw: pytest.fail('backend'))
+    assert code == 1 and json.loads(err)['error']['code'] == 'invalid_recipe'
+
+
 def test_comfyui_linux_dry_run_resolves_packaged_recipe_and_model_lock(capsys):
     code, out, err = invoke(
         ['install', 'comfyui', '--platform', 'linux-x86_64-cu130', '--root', '/tmp/astrid-comfyui-resolution', '--dry-run'],
@@ -557,6 +572,43 @@ def test_only_successful_explicit_local_installs_change_registration(monkeypatch
     assert rc == 0 and seen[-1] == other and recorded_engine_root(engine) is None
 
 
+def test_qualified_selection_records_the_bare_engine_run_path_resolves(monkeypatch, tmp_path, capsys):
+    """A ``<owner>.<engine>`` selection records the bare engine run-path resolution looks up.
+
+    The declaring owner is selection provenance; the local install and endpoint identity is the
+    bare engine ``InstallPlan.engine`` carries. A record keyed by the dotted name would be
+    invisible to the callers that look the root up by the bare engine, so it collapses to the stem.
+    """
+    from astrid.core.generation.engine_contracts import UnsafePathError
+    from astrid.core.generation.engine_local_endpoint import default_engine_root, record_engine_root
+
+    monkeypatch.delenv('ASTRID_ENGINE_ROOT', raising=False)
+    engines = tmp_path / 'engines'
+    monkeypatch.setattr('astrid.core.generation.engine_local_endpoint._engines_dir', lambda: engines)
+    root = str(tmp_path / 'engine')
+
+    context = _runner_fixture().FakeContext(root)
+    def backend(**kwargs):
+        context.deadline = kwargs['deadline']
+        return context, context.adapter
+    rc, out, err = invoke(['install', 'vibecomfy.comfyui', '--root', root], capsys, backend_factory=backend)
+    assert rc == 0, err
+    assert json.loads(out)['status'] == 'installed'
+    # Run-path resolution and the pack host look the root up by the bare engine.
+    assert recorded_engine_root('comfyui') == root
+    assert recorded_engine_root('vibecomfy.comfyui') == root
+    assert (engines / 'comfyui.root.json').is_file()
+    assert not (engines / 'vibecomfy.comfyui.root.json').exists()
+
+    # Without a record the fallback root is the bare engine directory, never the dotted name.
+    (engines / 'comfyui.root.json').unlink()
+    assert default_engine_root('vibecomfy.comfyui') == str(engines / 'comfyui')
+
+    # A malformed id is still refused, never canonicalised into a record.
+    for malformed in ('a.b.c', '.comfyui', 'comfyui.', 'ComfyUI'):
+        with pytest.raises(UnsafePathError):
+            record_engine_root(malformed, root)
+        assert recorded_engine_root(malformed) is None
 
 
 def test_failed_engine_command_prints_fixed_reason_without_command_output(capsys):
@@ -635,6 +687,11 @@ def test_unmeasured_managed_preview_does_not_offer_floor_as_peak(tmp_path, monke
 
 def test_managed_volume_peak_and_digest_are_separate_from_free_space(measured_managed_offer, capsys):
     case = measured_managed_offer
+    # R279.2 Option A: only a qualified `<owner>.<engine>` run (or an explicit
+    # `--selection-sha256`) binds the previewed contribution; a bare-engine dry-run
+    # resolves the recipe alone. Exercise the qualified path here so the offer's
+    # `--selection-sha256` binding stays covered.
+    case.args = ['install', 'vibecomfy.comfyui', '--root', str(case.root)]
     offer = managed_preview(case, capsys)
     assert offer['available'] and offer['cost_usd'] == 0 and offer['models_included'] is False
     assert offer['location'] == str(case.root) and offer['estimated_seconds'] == 60
@@ -643,6 +700,8 @@ def test_managed_volume_peak_and_digest_are_separate_from_free_space(measured_ma
     assert [row['required_bytes'] for row in offer['volumes']] == [70, 70]
     assert offer['retained_working_copy_sample_bytes'] == 200
     assert offer['apply_argv'][-2:] == ['--apply', offer['offer_sha256']]
+    assert offer['apply_argv'][3] == 'vibecomfy.comfyui'
+    assert offer['apply_argv'][-4] == '--selection-sha256'
     case.free['temp'] = 69
     blocked = managed_preview(case, capsys)
     assert not blocked['available'] and blocked['reason'] == 'insufficient_disk'
@@ -655,6 +714,22 @@ def test_managed_volume_peak_and_digest_are_separate_from_free_space(measured_ma
     assert len(combined['volumes']) == 1 and combined['volumes'][0]['required_bytes'] == 140
     case.free['temp'] = 139
     assert managed_preview(case, capsys)['reason'] == 'insufficient_disk'
+
+
+def test_a_pure_selection_owner_does_not_move_the_managed_offer_token(measured_managed_offer, monkeypatch, capsys):
+    """Plan 12 W1: `owner` is selection provenance, not recipe content.
+
+    It is excluded from the canonical serialization, so `recipe_sha256` already
+    determines the installed bytes; a different declaring pack is a byte-identical
+    offer and must not invalidate the outstanding `--apply` token.
+    """
+    from dataclasses import replace
+    case = measured_managed_offer
+    digest = managed_preview(case, capsys)['offer_sha256']
+    real = engine_cli.plan_install
+    monkeypatch.setattr(engine_cli, 'plan_install',
+                        lambda *args, **kwargs: replace(real(*args, **kwargs), owner='another-pack'))
+    assert managed_preview(case, capsys)['offer_sha256'] == digest
 
 
 @pytest.mark.parametrize('change', ['duration', 'budget', 'capacity', 'foreign'])

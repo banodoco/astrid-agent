@@ -482,9 +482,24 @@ def test_multiple_pack_choices_require_explicit_pinned_add(ws4):
     assert not any(item["kind"] == "node" and item["source"]["repo"] == OTHER_REPO
                    for item in dropped["plan"]["requirements"])
     calls = len(ws4.case.calls)
+    invocations, inspections = len(ws4.replay.invocations), len(ws4.inspections)
+    # WS-3 enrollment refuses an unapproved plan with exit 2, the exact
+    # unapproved plan echoed back, and nothing published.
     refused = ws4.invoke(*exact_args, "--apply", dropped["plan"]["digest"], admitted=False)
-    assert refused["status"] == "blocked" and "plan" not in refused
-    assert refused["issues"][0]["code"] == "input_rejected" and len(ws4.case.calls) == calls
+    assert refused["status"] == "refused" and refused["reason"] == "not_authorized"
+    assert refused["next_step"] == ("Nothing further was written. Preview the plan again and "
+                                    "approve its current digest; effects listed as done remain "
+                                    "on the target.")
+    assert refused["plan"] == dropped["plan"]
+    assert refused["approved_digest"] == dropped["plan"]["digest"]
+    assert refused["published"] is False
+    # One read-only admission re-plan of the same declaration, then nothing:
+    # no new registry lookup, git call or unapproved source read, and no write.
+    assert len(ws4.case.calls) == calls + 1
+    assert ws4.case.calls[-1]["plan"] == dropped["plan"]
+    assert len(ws4.replay.invocations) == invocations
+    assert len(ws4.case.git_calls) == 1
+    assert ws4.inspections[inspections:] == [(SAM_REPO, SAM_COMMIT)]
 
 
 def test_model_candidates_keep_exact_destination_and_no_writes(ws4):

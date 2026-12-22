@@ -16,6 +16,8 @@ from tests.core.generation.fixtures.plan56_sam import (  # noqa: F401
 )
 
 SAM_CLASSES = {"SAMAudioPipelineLoader", "SAMAudioTextSeparator"}
+SAM_REPO = "https://github.com/ethanfel/ComfyUI-SAM-Audio.git"
+SAM_COMMIT = "3cfbd03da3019c7252ba13efd5694b1b2ff487e5"
 
 
 def test_import_report_survives_without_mutating_canonical_revision(tmp_path, sam_api_path):
@@ -24,7 +26,10 @@ def test_import_report_survives_without_mutating_canonical_revision(tmp_path, sa
     report = graph._astrid_import_report
     reported = {row.get("class_type") for row in report["diagnostics"]
                 if row["code"] in {"unresolved_runtime_class", "unknown_class_type"}}
-    assert SAM_CLASSES <= reported
+    # The pinned VibeComfy lock declares ComfyUI-SAM-Audio, so the import has no
+    # unresolved classes; the classes remain present in the canonical graph.
+    assert reported == set()
+    assert SAM_CLASSES <= {node.class_type for node in graph.runtime_nodes().values()}
     assert loaded.resolved.revision_id == report["revision_id"]
     assert "_astrid_import_report" not in graph.metadata
 
@@ -48,9 +53,19 @@ def test_sam_deferred_target_dry_run_blocks_both_missing_classes(
                      "--dry-run", "--json"]) == 2
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "blocked"
-    assert {issue["details"]["node"] for issue in result["issues"]
-            if issue["code"] == "missing_node_pack"} == SAM_CLASSES
-    assert result["target"]["placement"] == placement
+    # The pinned VibeComfy lock declares SAM-Audio: no missing-pack gap remains,
+    # and the run stops for node-code consent on the exact pinned repository.
+    assert not any(issue["code"] == "missing_node_pack" for issue in result["issues"])
+    consent = [issue for issue in result["issues"] if issue["code"] == "needs_consent"]
+    if placement == "runpod":
+        assert consent
+        approvals = consent[0]["details"]["approvals"]
+        assert {(item["identity"]["repo"], item["identity"]["commit"]) for item in approvals} == {
+            (SAM_REPO, SAM_COMMIT)}
+        assert result["target"] == {"kind": "runpod"}
+    else:
+        # A local dry run stops at the missing managed engine before consent.
+        assert not consent and result["target"] is None
     engine_issues = [issue for issue in result["issues"] if issue["code"] == "engine_not_found"]
     assert len(engine_issues) == (1 if placement == "local" else 0)
     assert result["fixes"], "blocked readiness must retain actionable guidance"
@@ -90,6 +105,19 @@ def test_cached_custom_schema_does_not_make_runpod_ready(monkeypatch, sam_api_pa
     # Core SaveAudio is deliberately outside VibeComfy's legacy explicit
     # CORE_COMFY_CLASSES set; the shipped core index must still cover it.
     pending = {"engine": "comfyui", "placement": "runpod", "state": "pending_host_readiness"}
+    # With the pinned lock the SAM classes have an installable provider, so the
+    # cached custom schema is never consulted and no readiness gap is reported.
+    assert entries.target_schema(entry, graph, None, pending_target=pending) is None
+    assert seen == set()
+
+    # Remove the lock evidence: a cached schema alone still cannot establish a
+    # custom-node installable provider.
+    from vibecomfy.node_packs import read_lockfile
+
+    locked = read_lockfile()
+    monkeypatch.setattr("vibecomfy.node_packs.read_lockfile",
+                        lambda: [ref for ref in locked
+                                 if not (set(ref.class_set) & SAM_CLASSES)])
     with pytest.raises(GenerationReadinessError) as caught:
         entries.target_schema(entry, graph, None, pending_target=pending)
     readiness = caught.value.readiness

@@ -115,6 +115,8 @@ def test_bare_prompt_uses_auto_target_and_sdk_default_model(monkeypatch, capsys)
 
     assert cli.main(["image", "a dog eating an ice cream", "--project", "demo"]) == 0
 
+    # ``--placement`` defaults to ``auto``: the command forwards it so the facade
+    # resolves the saved default target instead of the CLI inventing a placement.
     assert calls == [{
         "model": None, "placement": "auto", "dry_run": False,
         "prompt": "a dog eating an ice cream", "project": "demo",
@@ -137,6 +139,7 @@ def test_entry_edit_and_settings_reach_the_existing_facade_once(monkeypatch, cap
 
     monkeypatch.setattr(entries, "resolve_entry_inputs", resolve)
     target = "http://127.0.0.1:8188"
+    attached = {"kind": "attached", "endpoint": target}
     assert cli.main([
         modality, "a dog", "--entry", "flux-schnell", "--mode", "edit",
         "--placement", target, "--project", "demo", "--out", "export",
@@ -144,7 +147,7 @@ def test_entry_edit_and_settings_reach_the_existing_facade_once(monkeypatch, cap
         "--steps", "8", "--seed", "41", "--cfg", "1.5", "--json",
     ]) == 0
     assert calls == [{
-        "entry": "flux-schnell", "mode": "edit", "placement": target,
+        "entry": "flux-schnell", "mode": "edit", "placement": attached,
         "dry_run": False, "prompt": "a dog", "project": "demo", "out": "export",
         "image_ref": "reference.png", dimension_input: "768x512",
         "steps": 8, "seed": 41, "guidance_scale": 1.5,
@@ -159,7 +162,7 @@ def test_dry_run_is_forwarded_to_sdk_without_a_second_invocation(monkeypatch, ca
     assert cli.main(["image", "a dog", "--model", "flux-schnell", "--placement", "managed", "--dry-run"]) == 0
     assert len(calls) == 1
     assert calls[0]["model"] == "flux-schnell"
-    assert calls[0]["placement"] == "managed"
+    assert calls[0]["placement"] == {"kind": "local"}  # managed is the local machine kind
     assert calls[0]["dry_run"] is True
     assert "client" not in calls[0]
     assert json.loads(capsys.readouterr().out)["image_paths"] == ["dog.png"]
@@ -340,7 +343,7 @@ def test_runpod_generate_with_live_machine_uses_existing_runpod_target(monkeypat
     calls = _facade(monkeypatch)
 
     assert cli.main(["image", "boat", "--placement", "runpod"]) == 0
-    assert calls[0]["placement"] == "runpod"
+    assert calls[0]["placement"] == {"kind": "runpod"}
     capsys.readouterr()
 
 
@@ -422,11 +425,12 @@ def test_public_generation_forms_reach_the_existing_facade(monkeypatch, capsys, 
     # Prompt-only video is refused before connecting; use a reference to
     # continue exercising public forwarding for an admissible video form.
     reference = ["--image-ref", "dog.png"] if modality == "video" else []
+    attached = {"kind": "attached", "endpoint": "http://127.0.0.1:8188"}
     assert _public_main(entrypoint)([
         "generate", modality, "a dog", "--placement", "http://127.0.0.1:8188", "--json", *reference,
     ]) == 0
     assert calls == [{
-        "model": None, "placement": "http://127.0.0.1:8188", "dry_run": False,
+        "model": None, "placement": attached, "dry_run": False,
         "prompt": "a dog", "client": "runtime-client",
         **({"image_ref": "dog.png"} if modality == "video" else {}),
     }]
@@ -503,7 +507,7 @@ def test_audio_help_lists_runpod_without_excluding_sound_effects(monkeypatch, ca
     assert exc.value.code == 0
     help_text = " ".join(capsys.readouterr().out.split())
     assert "Audio mode: music, tts, or sfx." in help_text
-    assert "auto (default), managed, a loopback ComfyUI URL, or runpod." in help_text
+    assert "auto (default), managed, a loopback ComfyUI URL, runpod or modal." in help_text
     assert "music/tts only" not in help_text
 
 
@@ -564,9 +568,9 @@ def test_audio_cli_forwards_runpod_controls_to_facade(monkeypatch, capsys, mode)
     monkeypatch.setattr(cli, '_open_client', lambda: nullcontext('runtime-client'))
     assert cli.main(['audio', 'hello', '--mode', mode, '--placement', 'runpod',
         '--recovery-path', 'receipt.json', '--resume', '--no-wait', '--json']) == 0
-    assert calls == [{'model': None, 'mode': mode, 'placement': 'runpod', 'prompt': 'hello',
-        'dry_run': False, 'client': 'runtime-client', 'wait': False,
-        'recovery_path': 'receipt.json', 'resume': True}]
+    assert calls == [{'model': None, 'mode': mode, 'placement': {'kind': 'runpod'},
+                      'prompt': 'hello', 'dry_run': False, 'client': 'runtime-client',
+                      'wait': False, 'recovery_path': 'receipt.json', 'resume': True}]
     assert json.loads(capsys.readouterr().out)['kernel_task_id'] == 'task-a'
 
 
@@ -583,7 +587,7 @@ def test_audio_cli_runpod_sound_effects_admits_like_any_slot(monkeypatch, capsys
     monkeypatch.setattr(cli, '_open_client', lambda: nullcontext('runtime-client'))
     assert cli.main(['audio', 'waves', '--mode', 'sfx', '--placement', 'runpod',
         '--recovery-path', 'receipt.json', '--no-wait', '--json']) == 0
-    assert calls and calls[0]['mode'] == 'sfx' and calls[0]['placement'] == 'runpod'
+    assert calls and calls[0]['mode'] == 'sfx' and calls[0]['placement'] == {'kind': 'runpod'}
     assert calls[0]['recovery_path'] == 'receipt.json'
     assert json.loads(capsys.readouterr().out)['kernel_task_id'] == 'task-a'
 
@@ -595,6 +599,8 @@ def test_audio_cli_omitted_target_uses_auto(monkeypatch, capsys, mode):
         audio=lambda **kwargs: calls.append(kwargs) or {'status': 'preview'}))
     monkeypatch.setattr(cli, '_open_client', lambda: pytest.fail('preview connected to Runtime'))
     assert cli.main(['audio', 'hello', '--mode', mode, '--dry-run', '--json']) == 0
+    # No --placement: the command forwards the ``auto`` default, so the facade
+    # resolves the saved default instead of the CLI inventing a placement.
     assert calls == [{'model': None, 'mode': mode, 'placement': 'auto',
                       'prompt': 'hello', 'dry_run': True}]
     assert json.loads(capsys.readouterr().out) == {'status': 'preview'}
@@ -639,7 +645,7 @@ def test_video_cli_runpod_overrides_accept_recovery_path(monkeypatch, capsys):
             "--recovery-path", "receipt.json", "--no-wait", "--json"]
 
     assert cli.main(argv) == 0
-    assert calls[0]["placement"] == "runpod"
+    assert calls[0]["placement"] == {"kind": "runpod"}
     assert calls[0]["recovery_path"] == "receipt.json"
     assert json.loads(capsys.readouterr().out) == {"kernel_task_id": "video-task"}
 
@@ -664,7 +670,7 @@ def test_workflow_runpod_job_choices_reach_facade_and_validate(monkeypatch, caps
     monkeypatch.setattr(cli, '_open_client', lambda: nullcontext('runtime-client'))
     args = ['workflow', 'workflow.json', '--placement', 'runpod', '--input', 'node:5.value=3', '--no-wait']
     assert cli.main(args) == 0
-    assert calls[0]['placement'] == 'runpod'
+    assert calls[0]['placement'] == {'kind': 'runpod'}
     assert calls[0]['inputs'] == {'node:5.value': 3}
     assert calls[0]['workflow'].name == 'workflow.json'
     capsys.readouterr()
@@ -676,7 +682,11 @@ def test_workflow_no_run_does_not_require_a_machine(monkeypatch):
     monkeypatch.setattr(cli, '_open_client', lambda: pytest.fail('authoring opened Runtime'))
     monkeypatch.setattr(cli, '_generate_facade', lambda: pytest.fail('authoring admitted a job'))
     saved = []
-    monkeypatch.setattr(cli, '_workflow_command', lambda parsed: saved.append(parsed) or 0)
+    def authoring(parsed, **forwarded):
+        saved.append(parsed)
+        return 0
+
+    monkeypatch.setattr(cli, '_workflow_command', authoring)
     assert cli.main(['workflow', 'workflow.json', '--as-entry', 'example',
                      '--no-run', '--placement', 'runpod']) == 0
     assert len(saved) == 1 and saved[0].no_run and saved[0].as_entry == 'example'
