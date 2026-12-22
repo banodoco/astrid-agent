@@ -1,4 +1,5 @@
 """Shared installer transactions, including every update failure boundary."""
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -8,11 +9,19 @@ import pytest
 from astrid.installer import core
 from astrid.installer.core import Installer, Version, current, switch, write_json
 
+# The in-place update transaction serves release-1-and-later installs. An R0
+# selection is refused before any journal is written (astrid/installer/core.py,
+# Installer.run: "R0 requires the copy-only upgrade boundary"; asserted by
+# tests/test_installer_r0_entry.py), so these transactions run on a release-1
+# installation and the same-release install below repairs it.
+RELEASE = 1
+
 
 def make_version(root: Path, name: str) -> Version:
     folder = root / 'versions' / name
     folder.mkdir(parents=True)
-    value = Version(folder, folder / 'py/bin/python', folder / 'profile.json', {'PATH': '/tools/bin:/usr/bin:/bin'})
+    value = Version(folder, folder / 'py/bin/python', folder / 'profile.json',
+                    {'PATH': '/tools/bin:/usr/bin:/bin'}, release=RELEASE)
     value.python.parent.mkdir(parents=True)
     value.python.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
     write_json(folder / 'version.json', value.document())
@@ -116,6 +125,12 @@ class FakeBackend:
         self.step('remove-data' if delete_data else 'remove-program')
         return self.residue
 
+    def run(self, argv, **_kwargs):
+        # The selected interpreter's canonical-schema probe that decides whether
+        # an update backs up and migrates: this realm is one revision behind.
+        assert 'inspect_canonical_schema' in argv[5]
+        return json.dumps({'identity': {'version': 29}, 'target': 33})
+
 
 @pytest.fixture
 def installation(tmp_path):
@@ -170,8 +185,9 @@ def test_success_keeps_old_version_and_opens_only_after_identity_verification(in
 def test_existing_install_is_idempotent_repair_without_data_or_tool_mutations(installation, mode):
     root, data, backend, installer, lines = installation
     before = backend.sentinel.stat().st_mtime_ns
-    installer.run(mode, {})
-    installer.run(mode, {})
+    # A served release equal to the installed one is the same-release repair.
+    installer.run(mode, {'release': RELEASE})
+    installer.run(mode, {'release': RELEASE})
     assert backend.calls == ['workspace', 'verify-old', 'restart-required', 'open'] * 2
     assert current(root) == backend.old
     assert backend.sentinel.read_text() == 'original'
@@ -190,7 +206,7 @@ def test_repair_restarts_after_failed_verification_or_changed_service_settings(i
     backend.verify = verify
     backend.restart_required = lambda: True
 
-    installer.run('repair', {})
+    installer.run('repair', {'release': RELEASE})
 
     assert backend.calls == [
         'workspace', 'verify-old', 'stop', 'register-old', 'start-old', 'verify-old', 'open'
@@ -203,7 +219,7 @@ def test_repair_does_not_restart_after_unexpected_verification_failures(installa
     backend.verify = Mock(side_effect=failure)
 
     with pytest.raises(type(failure)):
-        installer.run('repair', {})
+        installer.run('repair', {'release': RELEASE})
 
     assert backend.calls == ['workspace']
 
