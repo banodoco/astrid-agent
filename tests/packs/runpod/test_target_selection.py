@@ -1340,3 +1340,34 @@ def test_capacity_wait_uses_refusal_policy_for_new_reason(case, monkeypatch, ret
             asyncio.run(case.owner._select(waiting_grant(case)))
         assert caught.value is failure
         assert sleeps == [] and case.creates == 0
+
+
+def _plant_stale_journal(case, *, with_pod):
+    asyncio.run(case.owner._select(case.grant))
+    record = json.loads(case.owner.path.read_text())
+    case.now += timedelta(hours=2)  # Past the first invocation's paid deadline.
+    if not with_pod:
+        record.update(state="capacity_retry_ready", safe_to_retry=True,
+                      capacity_rejection="ProviderCapacityUnavailable", create_attempts=2)
+        for key in ("pod_id", "name", "claimed_at", "provider_observation",
+                    "target_identity_verified"):
+            record.pop(key, None)
+    case.owner.path.write_text(json.dumps(record))
+    return replace(case.grant, invocation_id="invocation-2",
+                   deadline=(case.now + timedelta(hours=1)).isoformat())
+
+
+def test_stale_capacity_intent_from_terminal_task_does_not_block_next_claim(case):
+    grant = _plant_stale_journal(case, with_pod=False)
+    result = asyncio.run(case.owner._select(grant))
+    assert result["pod_id"] == "pod-2" and case.creates == 2
+    assert result["paid_limits"]["invocation_id"] == "invocation-2"
+
+
+def test_stale_intent_with_created_pod_refuses_and_names_pod_release(case):
+    grant = _plant_stale_journal(case, with_pod=True)
+    with pytest.raises(AcquisitionUnresolvedError) as caught:
+        asyncio.run(case.owner._select(grant))
+    assert "pod-1" in str(caught.value)
+    assert "astrid machines release pod-1" in str(caught.value)
+    assert case.creates == 1

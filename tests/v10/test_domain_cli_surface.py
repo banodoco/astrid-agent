@@ -907,6 +907,32 @@ def test_status_labels_recency_unavailable_when_project_pagination_fails(monkeyp
     assert "recent: 2026-10-30T12:00:00Z  demo  promo  Promo" not in output
 
 
+def test_status_no_runtime_running_is_structured_refusal(monkeypatch, capsys) -> None:
+    from astrid.core.gateway import dispatch
+
+    monkeypatch.setattr("astrid.sdk.storage_root.resolve_runtime_data_root", lambda: "/tmp/support")
+    monkeypatch.setattr("astrid.runtime_cli.RuntimeCLI", lambda: object())
+    monkeypatch.setattr(
+        "astrid.core.gateway.diagnostics.collect_diagnostic",
+        lambda *_, **__: ({"problemCode": "runtime_unavailable"}, None, None),
+    )
+    monkeypatch.setattr("astrid.core.auth.contributor_key_present", lambda: False)
+
+    assert dispatch._dispatch_status([]) != 0
+    text = capsys.readouterr()
+    combined = text.out + text.err
+    assert "unstructured - this is a bug" not in combined
+    assert "no runtime is running" in combined.lower()
+    assert "astrid-runtime up" in combined
+
+    assert dispatch._dispatch_status(["--json"]) != 0
+    text = capsys.readouterr()
+    combined = text.out + text.err
+    assert "unstructured - this is a bug" not in combined
+    assert "no runtime is running" in combined.lower()
+    assert "astrid-runtime up" in combined
+
+
 def test_print_product_help_prints_to_stdout(capsys) -> None:
     _print_product_help()
     captured = capsys.readouterr()

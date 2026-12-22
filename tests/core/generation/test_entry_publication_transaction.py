@@ -384,3 +384,46 @@ def test_v2_missing_sidecar_requests_consent_in_alignment_and_generation(
     assert "requires_code_consent" not in pack
     assert pack["code_approvals"] == [record]
 
+
+def test_damaged_revision_is_typed_refusal_in_alignment_and_readiness(
+        tmp_path, entry_root, monkeypatch):
+    from astrid.core.generation import asset_alignment as alignment, entries
+    from astrid.core.generation.preflight import GenerationReadinessError
+
+    node = {"repo": REPO, "commit": PIN}
+    record = approvals.approval_record(node, placement_class="local")
+    source = _source(tmp_path, ref=node)
+    import_as_entry(source, "mine")
+    directory = entry_root / "mine"
+    # A root approval exists but must never be read for a damaged v2 revision.
+    approvals.write_entry_approvals(directory, [record])
+    selected = import_as_entry(source, "mine", replace=True)
+    revision = Path(selected["bundle"]).parent
+    assert revision.name.startswith("revision-v2-")
+    (revision / "entry.json").write_text(
+        json.dumps(_manifest("bundle", "other")), encoding="utf-8")
+
+    read_calls = []
+    original_read = approvals.read_entry_approvals
+
+    def spy_read(path):
+        read_calls.append(path)
+        return original_read(path)
+
+    monkeypatch.setattr(approvals, "read_entry_approvals", spy_read)
+    saved = entries.find_entry("mine")
+    assert saved is not None and saved["source"] == "user-entry"
+
+    with pytest.raises(GenerationReadinessError) as caught:
+        alignment.catalog_manifests("mine")
+    assert caught.value.readiness["issues"][0]["code"] == "entry_revision_invalid"
+    assert "mine" in json.dumps(caught.value.readiness)
+    assert not read_calls
+
+    with pytest.raises(GenerationReadinessError) as caught:
+        approvals.authorize_nodes([node], placement_class="local", entry=saved,
+                                  retry_argv=["astrid", "generate", "image"])
+    assert caught.value.readiness["issues"][0]["code"] == "entry_revision_invalid"
+    assert "mine" in json.dumps(caught.value.readiness)
+    assert not read_calls
+
