@@ -27,7 +27,10 @@ and nothing else:
   randomness, recomputed under ``follow``.
 * :class:`TargetDescriptor` — the pack-owned sampling spec and lowering
   preset, including the target-owned ``reduction`` (``mean`` / ``peak`` /
-  ``center``) that retargeting must not carry wrongly.
+  ``center``) that retargeting must not carry wrongly. The target id is a
+  namespaced, versioned reference (``acme.dial@1``) and the grouping is host
+  data (:class:`SamplingSpec` requires ``cells``), so the SDK's own defaults
+  carry no resource or H3 term.
 
 Every refusal is a :class:`SignalContractError` that names a stable ``code``,
 the controls or fields involved, and one concrete remedy — never a silent
@@ -44,6 +47,7 @@ Authority: ``plans/149-composable-signals-and-modulation/plan.md``
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Callable, TypeVar, cast
@@ -82,6 +86,7 @@ __all__ = [
     "validate_events",
     "validate_operator",
     "validate_scalar_operation",
+    "validate_target_id",
     "validate_time_authority",
 ]
 
@@ -113,12 +118,18 @@ the creator, so retargeting cannot carry the wrong reduction."""
 
 LOWERING_PRESETS: tuple[str, ...] = (
     "scalar_per_frame",
-    "scalar_per_h3_group",
+    "scalar_per_group",
     "constant_only",
     "events_per_frame",
     "custom",
 )
-"""Permitted lowering presets plus the custom-lowering escape hatch."""
+"""Permitted lowering presets plus the custom-lowering escape hatch.
+
+``scalar_per_group`` names the *shape* of the result — one scalar per cell. The
+grouping itself is host data, named by :class:`SamplingSpec`'s ``cells``, so no
+preset carries a resource or pack identity. ``custom`` defers to a pack
+lowering, which :class:`Lowering` requires by versioned reference.
+"""
 
 # ---------------------------------------------------------------------------
 # Refusal codes
@@ -137,6 +148,11 @@ OPERATOR_IO_DECLARED = "operator_io_declared"
 OPERATOR_UNDECLARED_RANDOMNESS = "operator_undeclared_randomness"
 UNKNOWN_LOWERING_PRESET = "unknown_lowering_preset"
 UNKNOWN_REDUCER = "unknown_reducer"
+EMPTY_CELLS = "empty_cells"
+UNQUALIFIED_TARGET_ID = "unqualified_target_id"
+MISSING_CUSTOM_LOWERING = "missing_custom_lowering"
+UNQUALIFIED_CUSTOM_LOWERING = "unqualified_custom_lowering"
+UNEXPECTED_CUSTOM_LOWERING = "unexpected_custom_lowering"
 
 
 class SignalContractError(ValueError):
@@ -841,17 +857,47 @@ def validate_operator(declaration: OperatorDeclaration) -> None:
 # ---------------------------------------------------------------------------
 
 
+_QUALIFIED_REF = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+@[0-9]+")
+"""A namespaced, versioned reference: ``<namespace>.<name>@<version>``.
+
+The namespace is what lets a resource vocabulary be versioned independently of
+the core schema (``acme.dial@1``, ``my_pack.lowerings@1``), so a reference
+never resolves against a term the core itself carries. Match it with
+``fullmatch``; a bare name such as ``foo`` is not one.
+"""
+
+
+def validate_target_id(target_id: str) -> None:
+    """A target id is a **namespaced, versioned** reference (``acme.dial@1``).
+
+    A bare name (``foo``) is refused **by name**: it would put one host's
+    resource vocabulary into a core format that carries none, and it could not
+    be versioned apart from the schema.
+    """
+    if not isinstance(target_id, str) or _QUALIFIED_REF.fullmatch(target_id) is None:
+        raise _refuse(
+            UNQUALIFIED_TARGET_ID,
+            f"target id {target_id!r} is not a namespaced, versioned reference",
+            controls=(str(target_id),),
+            fix="name the target as <namespace>.<name>@<version>, e.g. acme.dial@1",
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class SamplingSpec:
     """The consumer's sampling spec, applied by ``Project``.
 
     The pack owns this; the creator never chooses a reduction or a precision.
+    Grouping is **host data**: ``cells`` is required and names the grouping the
+    host supplies (``group``, a pack's own temporal grouping, …), so the SDK
+    ships no grouping default at all and a non-media resource groups through the
+    same open field rather than through a core term.
     """
 
     stage: str = "project"
     axis: str = "frame"
     origin: str = "clip_start"
-    cells: str = "h3_groups"
+    cells: str = field(kw_only=True)
     reduction: str = "mean"
     interpolation: str = "hold"
     event_assignment: str = "floor"
@@ -862,6 +908,14 @@ class SamplingSpec:
     outside: str = "clamp"
 
     def __post_init__(self) -> None:
+        if not isinstance(self.cells, str) or not self.cells.strip():
+            raise _refuse(
+                EMPTY_CELLS,
+                f"sampling cells is empty ({self.cells!r})",
+                controls=("cells",),
+                fix='name the grouping the host supplies, e.g. cells="group"',
+            )
+
         if self.reduction not in REDUCERS:
             raise _refuse(
                 UNKNOWN_REDUCER,
@@ -896,9 +950,17 @@ class SamplingSpec:
 
 @dataclass(frozen=True, slots=True)
 class Lowering:
-    """``Lower`` turns projected coefficients into the consumer's representation."""
+    """``Lower`` turns projected coefficients into the consumer's representation.
 
-    preset: str = "scalar_per_h3_group"
+    ``preset`` names the *shape* of the result, never the resource: the grouping
+    stays host data on :class:`SamplingSpec`. ``custom`` defers to a pack
+    lowering, which MUST be named by a **versioned pack reference**
+    (``my_pack.lowerings@1``), so the wire never carries an unversioned name and
+    the core gains no pack vocabulary.
+    """
+
+    preset: str = "scalar_per_group"
+    custom_ref: str | None = None
 
     def __post_init__(self) -> None:
         if self.preset not in LOWERING_PRESETS:
@@ -908,18 +970,55 @@ class Lowering:
                 controls=(self.preset,),
                 fix="use a declared preset, or 'custom' with an explicit lowering",
             )
+        if self.preset == "custom":
+            ref = self.custom_ref
+            if not ref:
+                raise _refuse(
+                    MISSING_CUSTOM_LOWERING,
+                    "the custom lowering preset names no lowering",
+                    controls=("custom",),
+                    fix=(
+                        "name the pack lowering it defers to, as a versioned "
+                        "reference: custom_ref='my_pack.lowerings@1'"
+                    ),
+                )
+            if not isinstance(ref, str) or _QUALIFIED_REF.fullmatch(ref) is None:
+                raise _refuse(
+                    UNQUALIFIED_CUSTOM_LOWERING,
+                    f"custom lowering {ref!r} is not a namespaced, versioned reference",
+                    controls=(str(ref),),
+                    fix="qualify it as <pack>.<name>@<version>, e.g. my_pack.lowerings@1",
+                )
+        elif self.custom_ref is not None:
+            raise _refuse(
+                UNEXPECTED_CUSTOM_LOWERING,
+                f"lowering preset {self.preset!r} carries a custom lowering ({self.custom_ref!r})",
+                controls=(self.preset, str(self.custom_ref)),
+                fix="drop custom_ref, or declare preset='custom'",
+            )
 
     def to_dict(self) -> dict[str, Any]:
-        return {"preset": self.preset}
+        out: dict[str, Any] = {"preset": self.preset}
+        if self.custom_ref is not None:
+            out["custom_ref"] = self.custom_ref
+        return out
 
 
 @dataclass(frozen=True, slots=True)
 class TargetDescriptor:
-    """The pack's ``target_descriptor``: what can be controlled and how it samples."""
+    """The pack's ``target_descriptor``: what can be controlled and how it samples.
+
+    ``target`` is a namespaced, versioned reference (``acme.dial@1``) and
+    ``sampling`` is required: the grouping is host data, so there is no sampling
+    the SDK can invent on the host's behalf.
+    """
 
     target: str
-    sampling: SamplingSpec = field(default_factory=SamplingSpec)
+    sampling: SamplingSpec
     lowering: Lowering = field(default_factory=Lowering)
+
+    def __post_init__(self) -> None:
+        validate_target_id(self.target)
 
     def to_dict(self) -> dict[str, Any]:
         return {

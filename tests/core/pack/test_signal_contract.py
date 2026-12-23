@@ -4,14 +4,19 @@ Covers the candidate revision ``astrid.signal/candidate-1`` / ``binding_version:
 2``: the ``@signal`` envelope, host-filled fields, lossless canonical
 round-trip, and the refusals the contract names (unknown kind, missing/unknown
 time authority, non-rational timebase, duplicate/empty event ids, frozen-scalar
-out-of-range, dynamic-on-scalar, impure operator, unknown reducer/preset).
+out-of-range, dynamic-on-scalar, impure operator, unknown reducer/preset,
+empty sampling cells, unqualified target id and custom lowering). RS1.9 makes
+the sampling grouping host data and keeps every H3 term out of the SDK's own
+defaults; the last test scans that wire rather than this file's grammar.
 
 CPU only: no host, no engine, no network, no rendering.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import re
 
 import pytest
 
@@ -240,32 +245,114 @@ def test_operator_refuses_io_and_undeclared_randomness():
 
 
 def test_sampling_spec_reduction_and_event_assignment_are_closed():
-    assert sig.SamplingSpec(reduction="peak").reduction == "peak"
+    assert sig.SamplingSpec(cells="group", reduction="peak").reduction == "peak"
     with pytest.raises(sig.SignalContractError) as excinfo:
-        sig.SamplingSpec(reduction="median")
+        sig.SamplingSpec(cells="group", reduction="median")
     assert excinfo.value.code == sig.UNKNOWN_REDUCER
 
     with pytest.raises(sig.SignalContractError) as excinfo:
-        sig.SamplingSpec(event_assignment="round")
+        sig.SamplingSpec(cells="group", event_assignment="round")
     assert excinfo.value.code == sig.UNKNOWN_REDUCER
 
 
-def test_lowering_preset_is_closed():
-    assert sig.Lowering(preset="scalar_per_h3_group").preset == "scalar_per_h3_group"
+def test_sampling_cells_is_required_host_data():
+    """RS1.9: the grouping is host data, so the SDK ships no ``cells`` default."""
+    with pytest.raises(TypeError):
+        sig.SamplingSpec()
+
+    assert sig.SamplingSpec(cells="group").to_dict()["cells"] == "group"
+    # A non-media resource groups through the same open field: the grouping is
+    # data, so a pack's own temporal grouping needs no core term to express it.
+    wan = sig.SamplingSpec(cells="wan_temporal_group")
+    assert wan.to_dict()["cells"] == "wan_temporal_group"
+
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        sig.SamplingSpec(cells="   ")
+    assert excinfo.value.code == sig.EMPTY_CELLS
+
+
+def test_lowering_preset_is_closed_and_names_no_resource():
+    assert sig.Lowering().preset == "scalar_per_group"
+    assert sig.Lowering(preset="scalar_per_group").preset == "scalar_per_group"
     with pytest.raises(sig.SignalContractError) as excinfo:
         sig.Lowering(preset="tensor_kernel")
     assert excinfo.value.code == sig.UNKNOWN_LOWERING_PRESET
 
 
+def test_custom_lowering_requires_a_versioned_pack_reference():
+    custom = sig.Lowering(preset="custom", custom_ref="my_pack.lowerings@1")
+    assert custom.to_dict() == {"preset": "custom", "custom_ref": "my_pack.lowerings@1"}
+
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        sig.Lowering(preset="custom")
+    assert excinfo.value.code == sig.MISSING_CUSTOM_LOWERING
+
+    for unqualified in ("lowerings@1", "my_pack@1", "my_pack.lowerings", "my_pack.lowerings@"):
+        with pytest.raises(sig.SignalContractError) as excinfo:
+            sig.Lowering(preset="custom", custom_ref=unqualified)
+        assert excinfo.value.code == sig.UNQUALIFIED_CUSTOM_LOWERING
+
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        sig.Lowering(preset="scalar_per_frame", custom_ref="my_pack.lowerings@1")
+    assert excinfo.value.code == sig.UNEXPECTED_CUSTOM_LOWERING
+
+
+def test_target_id_must_be_namespaced_and_versioned():
+    sig.validate_target_id("acme.dial@1")
+    sig.validate_target_id("family.instance@1")
+    sig.validate_target_id("camrig.orbit@1")
+
+    for bare in ("foo", "dial@1", "acme.dial", "acme.dial@v1", ""):
+        with pytest.raises(sig.SignalContractError) as excinfo:
+            sig.validate_target_id(bare)
+        assert excinfo.value.code == sig.UNQUALIFIED_TARGET_ID
+
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        sig.TargetDescriptor(target="foo", sampling=sig.SamplingSpec(cells="group"))
+    assert excinfo.value.code == sig.UNQUALIFIED_TARGET_ID
+
+
 def test_target_descriptor_serializes_the_worked_example():
     descriptor = sig.TargetDescriptor(
         target="dial.mix@1",
-        sampling=sig.SamplingSpec(),
-        lowering=sig.Lowering(preset="scalar_per_h3_group"),
+        sampling=sig.SamplingSpec(cells="group"),
+        lowering=sig.Lowering(),
     )
     data = descriptor.to_dict()
     assert data["target"] == "dial.mix@1"
+    assert data["sampling"]["cells"] == "group"
     assert data["sampling"]["reduction"] == "mean"
     assert data["sampling"]["event_assignment"] == "floor"
     assert data["sampling"]["outside"] == "clamp"
-    assert data["lowering"] == {"preset": "scalar_per_h3_group"}
+    assert data["lowering"] == {"preset": "scalar_per_group"}
+
+
+def _h3_terms(text: str) -> list[str]:
+    """Whole tokens in ``text`` that carry an H3 term (RS1.9 blocklist scan)."""
+    return sorted({part for part in re.split(r"[^A-Za-z0-9]+", text) if "h3" in part.lower()})
+
+
+def test_sdk_default_wire_carries_no_h3_term():
+    """RS1.9: the SDK's own defaults name no H3 term.
+
+    The scan reads the wire the SDK produces from its own defaults, not this
+    file's grammar — scanning the test's own text is how the previous scan
+    reported zero hits while the descriptor carried ``h3``.
+    """
+    descriptor = sig.TargetDescriptor(
+        target="acme.dial@1",
+        sampling=sig.SamplingSpec(cells="group"),
+        lowering=sig.Lowering(),
+    )
+    assert _h3_terms(json.dumps(descriptor.to_dict())) == []
+
+    # A closed vocabulary or a dataclass default is the SDK's own text, never
+    # host data, so none of them may name a term either.
+    shipped = " ".join((*sig.LOWERING_PRESETS, *sig.REDUCERS, *sig.SIGNAL_KINDS))
+    assert _h3_terms(shipped) == []
+    for owner in (sig.SamplingSpec, sig.Lowering, sig.TargetDescriptor):
+        for spec_field in dataclasses.fields(owner):
+            if spec_field.default is dataclasses.MISSING:
+                continue
+            where = f"{owner.__name__}.{spec_field.name}"
+            assert _h3_terms(str(spec_field.default)) == [], where
