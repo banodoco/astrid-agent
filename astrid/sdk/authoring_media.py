@@ -131,7 +131,13 @@ def _staged_local_media(path: Path, metadata: Mapping[str, Any], changed_error: 
         yield staged
 
 
-def _metadata(path: Path) -> dict[str, Any]:
+def _probe_local_media(path: Path) -> dict[str, Any]:
+    """The type, dimensions and duration the Agent probes for one local file.
+
+    This reads no more than the probe needs, so ``media import`` can send the
+    file's identity and this probe to the Runtime's clone route without hashing
+    the whole file first.
+    """
     if not path.is_file():
         raise ValueError(f"Local media must be a regular file: {path}")
     media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
@@ -160,6 +166,12 @@ def _metadata(path: Path) -> dict[str, Any]:
         metadata["duration_seconds"] = probe.duration_seconds
         if kind == "video":
             metadata.update(width=probe.width, height=probe.height)
+    return metadata
+
+
+def _metadata(path: Path) -> dict[str, Any]:
+    """The probe plus the content digest and size the streaming route needs."""
+    metadata = _probe_local_media(path)
     metadata["digest"], metadata["size"] = _hash_local_file(path)
     return metadata
 
