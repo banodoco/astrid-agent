@@ -35,23 +35,43 @@ def existing_selectors(transport, project, digest):
     return matches[0] if len(matches) == 1 else None
 
 
+def _media_kind(source, verified):
+    """The media kind for a local source, from the verified pin or the file name."""
+    media_type = verified.get('media_type')
+    if not isinstance(media_type, str) or '/' not in media_type:
+        import mimetypes
+
+        media_type = mimetypes.guess_type(Path(source).name)[0] or ''
+    return media_type.split('/', 1)[0]
+
+
 def _with_local_dimensions(verified, source, metadata=None):
-    """Carry probed still dimensions into capture when Runtime omits them."""
+    """Carry probed still dimensions into capture when Runtime omits them.
+
+    A visual file whose resolution cannot be determined is refused rather than
+    registered without one: a resolution-less image or video clip later renders
+    as "property resolution is missing or invalid".
+    """
     width, height = verified.get('width'), verified.get('height')
     if (type(width) is int and type(height) is int and width > 0 and height > 0):
         return verified
+    probe_error = None
     if metadata is None:
         from astrid.core.media import MediaProbeError
         from astrid.sdk.authoring_media import _metadata
 
         try:
             metadata = _metadata(source)
-        except (MediaProbeError, OSError, ValueError):
-            return verified
-    width, height = metadata.get('width'), metadata.get('height')
-    if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
-        return verified
-    return {**verified, 'width': width, 'height': height}
+        except (MediaProbeError, OSError, ValueError) as exc:
+            metadata, probe_error = None, exc
+    width, height = (metadata or {}).get('width'), (metadata or {}).get('height')
+    if type(width) is int and type(height) is int and width > 0 and height > 0:
+        return {**verified, 'width': width, 'height': height}
+    if _media_kind(source, verified) in ('image', 'video'):
+        detail = f': {probe_error}' if probe_error is not None else ''
+        raise TimelineEditError(f'cannot determine the resolution of {str(source)!r}{detail}; '
+                                'use a readable image or video file')
+    return verified
 
 
 def _selection(session, bundle, source):
