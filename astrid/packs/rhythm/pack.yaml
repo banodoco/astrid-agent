@@ -7,7 +7,7 @@ description: >-
   signal envelope through the authoring SDK, keeps drawn overrides in their own re-matchable layer,
   and reports phase and tempo only where the fixture measured them.
 status: experimental
-visibility: visible
+visibility: hidden
 domain: media
 stability: experimental
 support: project
