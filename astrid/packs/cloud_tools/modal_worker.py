@@ -311,11 +311,14 @@ def astrid_commands() -> list[str]:
     from astrid.core.foundation.paths import REPO_ROOT
 
     runtime = json.loads((REPO_ROOT / "runtime.lock.json").read_text(encoding="utf-8"))["source_commit"]
+    vibecomfy = json.loads(
+        (REPO_ROOT / "astrid/packs/vibecomfy/pins.json").read_text(encoding="utf-8")
+    )["sources"]["vibecomfy"]["revision"]
     return [
         f"git clone https://github.com/banodoco/astrid-runtime {RUNTIME_ROOT} && git -C {RUNTIME_ROOT} checkout {runtime}"
         f" && pip install --no-deps {RUNTIME_ROOT} {RUNTIME_ROOT}/packages/python",
         f"git clone https://github.com/banodoco/VibeComfy {VIBECOMFY_ROOT}"
-        f" && git -C {VIBECOMFY_ROOT} checkout 861ce4f2593d3cfc086a72e4922dfdf99815a34c",
+        f" && git -C {VIBECOMFY_ROOT} checkout {vibecomfy}",
     ]
 
 

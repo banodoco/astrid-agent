@@ -29,12 +29,19 @@ def _gpu_placement(placement, gpu_types, parser):
 def placement_request(selector, approval_ref=None, max_lifetime_s=None):
     """The one placement request ``astrid generate`` submits, with its approval and lifetime.
 
-    ``_admit_generation_placement`` admits exactly this mapping: the approval
-    rides beside an explicit machine kind, never inside a saved default, and
-    the declared lifetime extends the placement policy. Both are checked here,
-    before any Runtime connection is opened, so a mistyped approval or bound is
-    a usage error instead of a refused paid call.
+    A plain selector travels exactly as the caller spelled it, so the public SDK
+    resolves ``auto``, ``managed``, a ComfyUI URL or a machine kind itself.
+    ``_admit_generation_placement`` admits the mapping only when an approval or a
+    declared lifetime rides along: the approval rides beside an explicit machine
+    kind, never inside a saved default, and the declared lifetime extends the
+    placement policy. Both are checked here, before any Runtime connection is
+    opened, so a mistyped approval or bound is a usage error instead of a refused
+    paid call.
     """
+    if approval_ref is None and max_lifetime_s is None:
+        # Nothing rides beside the selector, so forward the caller's own word:
+        # the public SDK reads the same spelling the command line documents.
+        return selector
     from astrid.core.foundation.hash import validate_digest
     from astrid.core.generation.placement import Placement, request_from_selector
 
