@@ -336,7 +336,14 @@ class RenderExportTaskAdapter:
         from astrid.core.rendering.remotion_runtime import remotion_runtime_status
 
         remotion_reasons = remotion_routing_reasons(config)
-        requires_remotion = bool(remotion_reasons)
+        # A task may name the renderer explicitly (the host forwards only a
+        # selector the caller chose); otherwise the fixed routing policy decides.
+        requested_selector = params.get("selector")
+        if requested_selector not in (None, FFMPEG_SELECTOR, REMOTION_SELECTOR):
+            raise RenderExportRefused(
+                f"render_export selector must be {FFMPEG_SELECTOR} or {REMOTION_SELECTOR}"
+            )
+        requires_remotion = bool(remotion_reasons) or requested_selector == REMOTION_SELECTOR
         if requires_remotion:
             _LOG.info("Remotion runtime needed because: %s", remotion_reasons[0])
         remotion_status = (
@@ -445,7 +452,7 @@ class RenderExportTaskAdapter:
             output_path = staging_dir / output_name
             # Element-only refusals stay on FFmpeg, which renders just those
             # clips with the Remotion runtime configured below.
-            selector = (
+            selector = requested_selector or (
                 choose_renderer(config, remotion_ok=True)[0]
                 if requires_remotion
                 else FFMPEG_SELECTOR
@@ -951,12 +958,97 @@ def _clip_task_main(argv: list[str]) -> int:
     return 0
 
 
+MANAGED_REFERENCE = "timeline-reference.json"
+
+
+def _managed_task(task_data: Mapping[str, Any], staging_dir: Path) -> Any:
+    """Assemble one render task from the worker's attempt-local ``managed-objects``.
+
+    The parent staged the approved objects (the timeline reference, the frozen
+    config, the registry and each media object) below ``staging_dir/managed-objects``
+    and named them relatively. The reference records each object's digest and
+    size; the set is closed, so an extra or altered object refuses the render
+    before any frame is produced.
+    """
+    from types import SimpleNamespace
+
+    root = (Path(staging_dir) / "managed-objects").resolve()
+    spec = task_data.get("spec")
+    managed = spec.get("managed_snapshot") if isinstance(spec, Mapping) else None
+    if not isinstance(managed, Mapping) or not root.is_dir():
+        raise RenderExportRefused("render_export managed objects are missing")
+
+    def read(name: object) -> bytes:
+        if not isinstance(name, str) or Path(name).name != name or name.startswith("."):
+            raise RenderExportRefused(f"render_export managed object name is unsafe: {name!r}")
+        path = root / name
+        if path.is_symlink() or not path.is_file():
+            raise RenderExportRefused(f"render_export managed object {name!r} is not a regular file")
+        return path.read_bytes()
+
+    try:
+        reference = json.loads(read(managed.get("reference")))
+        config = json.loads(read(managed.get("config")))
+        registry = json.loads(read(managed.get("registry")))
+    except ValueError as exc:
+        raise RenderExportRefused("render_export managed document is not JSON") from exc
+    objects = reference.get("objects") if isinstance(reference, Mapping) else None
+    if not isinstance(objects, Mapping):
+        raise RenderExportRefused("render_export timeline reference lists no objects")
+    present = {path.name for path in root.iterdir()} - {managed["reference"]}
+    if present != set(objects):
+        raise RenderExportRefused("render_export managed objects differ from the timeline reference")
+    for name, row in objects.items():
+        data = read(name)
+        if (
+            not isinstance(row, Mapping)
+            or row.get("sha256") != hashlib.sha256(data).hexdigest()
+            or row.get("bytes") != len(data)
+        ):
+            raise RenderExportRefused(f"render_export managed object {name!r} failed verification")
+    params = dict(spec.get("params") or {})
+    if (
+        params.get("timeline_ref") != reference.get("timeline_ref")
+        or params.get("expected_version") != reference.get("expected_version")
+    ):
+        raise RenderExportRefused("render_export task does not match its timeline reference")
+    materialized = params.get("materialized_objects")
+    if not isinstance(materialized, Mapping):
+        raise RenderExportRefused("render_export requires the host materialized_objects handoff")
+    params["materialized_objects"] = {
+        str(key): str(root / name) for key, name in materialized.items() if name in objects
+    }
+    if len(params["materialized_objects"]) != len(materialized):
+        raise RenderExportRefused("render_export materialized object is not in the timeline reference")
+    task = SimpleNamespace(
+        id=str(task_data.get("id", "render-export-child")),
+        attempt_id=str(task_data.get("attempt_id", "")),
+        created_at=str(task_data.get("created_at", "")),
+        spec={
+            **{key: value for key, value in spec.items() if key != "managed_snapshot"},
+            "params": params,
+            "timeline_snapshot": {"config": config, "registry": registry},
+        },
+    )
+    task.worker = {
+        "task_id": task.id,
+        "attempt_id": task.attempt_id,
+        "process_id": os.getpid(),
+        "timeline_ref": reference["timeline_ref"],
+        "expected_version": reference["expected_version"],
+        "plan_digest": reference.get("plan_digest"),
+    }
+    return task
+
+
 def main(argv: list[str] | None = None) -> int:
     """Narrow child-process entrypoint used by transport workers.
 
     The parent owns fencing and termination; this command only transforms a
     frozen task JSON into files under the caller-provided staging directory.
-    It never accepts renderer selection or a project checkout path.
+    It never accepts a backend configuration or a project checkout path. A
+    managed task names its approved objects below ``<staging>/managed-objects``;
+    the manifest then carries the worker identity the parent verifies.
     """
     import sys
 
@@ -973,18 +1065,27 @@ def main(argv: list[str] | None = None) -> int:
     task_data = json.loads(args.task_json.read_text(encoding="utf-8"))
     if not isinstance(task_data, Mapping):
         raise RenderExportRefused("render_export child task JSON must be an object")
-    task = SimpleNamespace(
-        id=str(task_data.get("id", "render-export-child")),
-        created_at=str(task_data.get("created_at", "")),
-        spec=task_data.get("spec"),
+    spec = task_data.get("spec")
+    if isinstance(spec, Mapping) and "managed_snapshot" in spec:
+        task = _managed_task(task_data, args.staging_dir)
+    else:
+        task = SimpleNamespace(
+            id=str(task_data.get("id", "render-export-child")),
+            created_at=str(task_data.get("created_at", "")),
+            spec=spec,
+        )
+    manifest = dict(
+        execute_render_export_task(
+            task=task,
+            staging_dir=args.staging_dir,
+            deadline_seconds=args.deadline_seconds,
+        )
     )
-    manifest = execute_render_export_task(
-        task=task,
-        staging_dir=args.staging_dir,
-        deadline_seconds=args.deadline_seconds,
-    )
+    worker = getattr(task, "worker", None)
+    if worker is not None:
+        manifest["worker"] = worker
     (args.staging_dir / "manifest.json").write_text(
-        json.dumps(dict(manifest), sort_keys=True, separators=(",", ":")) + "\n",
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
         encoding="utf-8",
     )
     return 0

@@ -91,7 +91,7 @@ from astrid.core.execution.platform_helpers import (
     owned_by_current_user,
     process_control_support,
 )
-from astrid.core.execution import attempt_reclaim, retained_scratch
+from astrid.core.execution import attempt_reclaim, rented_render, retained_scratch
 from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
 from astrid.core.execution.storage_envelope import (
     StorageEnvelopeError,
@@ -1283,32 +1283,16 @@ def _completed_process_evidence(
     }
 
 
-def _snapshot_verified_render_outputs(output_root: Path, attempt_output_root: Path) -> Path:
-    """Copy a validated render receipt and its exact bytes before cleanup.
-
-    Descendant custody may remain uncertain after the original command exits.
-    Its mutable output paths cannot then supply the successful publication.
-    """
-    manifest_path = output_root / "manifest.json"
-    if manifest_path.is_symlink() or not manifest_path.is_file():
-        raise HostError("render result manifest receipt is unavailable")
-    try:
-        encoded = manifest_path.read_bytes()
-        manifest = json.loads(encoded)
-        if not isinstance(manifest, dict):
-            raise HostError("render result manifest must be an object")
-        validated = validate_result_manifest(manifest, staging_root=output_root)
-        snapshot = Path(tempfile.mkdtemp(prefix=".verified-render-", dir=attempt_output_root))
-        for output in validated.outputs:
-            destination = snapshot / output.path
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(output_root / output.path, destination)
-        (snapshot / "manifest.json").write_bytes(encoded)
-        # Catch a writer changing any source between validation and copy.
-        validate_result_manifest(manifest, staging_root=snapshot)
-    except (OSError, ValueError, AstridError) as exc:
-        raise HostError(f"render output verification failed: {exc}") from exc
-    return snapshot
+def _copy_into_attempt_outputs(output_root: Path, attempt_output_root: Path) -> Path:
+    """Copy final regular files (and the result manifest) into the attempt-local output spool."""
+    attempt_output_root.mkdir(parents=True, exist_ok=True)
+    for source in output_root.rglob("*"):
+        if source.is_symlink() or not source.is_file():
+            continue
+        destination = attempt_output_root / source.relative_to(output_root)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+    return attempt_output_root
 
 
 def _bind_host_owned_command_outputs(
@@ -4250,7 +4234,7 @@ def _render_media_roots(root: Path) -> tuple[Path, ...]:
     """Keep render media out of the diagnostic evidence budget."""
     return tuple(
         path for path in root.iterdir()
-        if path.name in {"inputs", "managed-objects", "outputs", "render-inputs"}
+        if path.name in {"inputs", "managed-objects", "outputs", "render-inputs", rented_render.WORKER_STAGING}
         or any(marker in path.name for marker in _RENDERER_WORKSPACE_MARKERS)
     )
 
@@ -10165,6 +10149,8 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
         Built-in pipeline steps and command capabilities are both runnable from
         an attempt directory alone.
         """
+        if record.id == "rendering.render" and rented_render.is_rented(inputs):
+            return rented_render.run_rented_render(self, record, inputs, output_root, attempt, cancelled, import_binding)
         command_admission = dict(admission or {})
         align = command_admission.pop("align", None)
         generation_entry = command_admission.pop("entry", None)
@@ -10604,25 +10590,14 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
                 raise HostError(f"capability {record.id!r} exited {returncode}: {detail}")
             if not isinstance(process_id, int) or process_id <= 0:
                 raise HostError(f"capability {record.id!r} child process_id is missing")
-            # The managed VibeComfy session must write inside its attested
-            # VibeComfy release root while running, but Astrid's settlement
-            # contract owns an attempt-local output spool. Copy final regular
-            # files (including the result manifest) back into that spool before
-            # harvesting so typed-output custody remains inside the attempt.
+            # The managed VibeComfy session writes inside its attested release root;
+            # settlement owns an attempt-local spool, so final regular files come back.
             if output_root != attempt_output_root:
-                attempt_output_root.mkdir(parents=True, exist_ok=True)
-                for source in output_root.rglob("*"):
-                    if source.is_symlink() or not source.is_file():
-                        continue
-                    relative = source.relative_to(output_root)
-                    destination = attempt_output_root / relative
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source, destination)
-                output_root = attempt_output_root
+                output_root = _copy_into_attempt_outputs(output_root, attempt_output_root)
                 values = {**values, "out": str(output_root)}
             producer_output_root = output_root
             if render_manifest_present:
-                output_root = _snapshot_verified_render_outputs(output_root, attempt_output_root)
+                output_root = rented_render.snapshot_verified_render_outputs(output_root, attempt_output_root)
                 values = {**values, "out": str(output_root)}
             try:
                 outputs = harvest_staged_outputs(

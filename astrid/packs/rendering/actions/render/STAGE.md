@@ -209,6 +209,21 @@ attempt-local render plan. Nothing here contacts a provider, opens a project
 database, or reads a caller path. Preview the resolved plan through the public
 SDK (`astrid.sdk.invocation.preview_managed_render`) before admitting.
 
+A `rented` render is still the one admitted `rendering.render` task; only the
+step that makes frames moves. The host claims one isolated worker of the
+approved image, materializes the approved objects in the worker's attempt-local
+`managed-objects` (the timeline reference, the frozen config, the registry and
+the closed asset list, each digest-checked), and launches the existing bounded
+`render_export` child there. The host owns the wait, the termination, the final
+inventory and the release. Before anything is published the host verifies, on
+its own machine, the worker's task, attempt, timeline version and plan, the
+output's path, digest and byte count, and that the file plays. A cancelled or
+superseded attempt publishes nothing, and an attempt that already holds a
+verified result is never rented or published a second time. A rented render
+refuses `range`, `profile`, `delivery_audio`, `review`, backend configuration
+and element resources before any transfer, because the worker child does not
+carry them.
+
 ## Inputs
 
 | Name            | Type   | Required | Description |

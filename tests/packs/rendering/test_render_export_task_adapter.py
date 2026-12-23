@@ -1854,3 +1854,105 @@ def test_registry_generator90_timeout_never_publishes_state(tmp_path, monkeypatc
     assert caught.value.__cause__ is primary
     assert caught.value.probe_receipt["outcome"] == "REGISTRY_TIMEOUT_NOT_PROVEN"
     assert not (project / ".astrid-registry-state.json").exists()
+
+
+# --- the managed worker entrypoint (Plan 25 RT2) -----------------------------------------------
+
+
+def _managed_worker_tree(root: Path, *, corrupt: bool = False, extra: bool = False) -> Path:
+    """The tree a rented worker receives: task.json beside ``attempt/managed-objects``."""
+    objects = root / "attempt" / "managed-objects"
+    objects.mkdir(parents=True)
+    media = FIXTURE_VIDEO.read_bytes()
+    digest = hashlib.sha256(media).hexdigest()
+    (objects / f"{digest}.media").write_bytes(media)
+    (objects / "frozen-config.json").write_text(json.dumps(_timeline_config()))
+    (objects / "registry.json").write_text(json.dumps({"assets": {"source": {
+        "media_id": "media-source", "content_sha256": digest, "type": "video/mp4"}}}))
+    rows = {}
+    for path in sorted(objects.iterdir()):
+        data = path.read_bytes()
+        rows[path.name] = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+    (objects / "timeline-reference.json").write_text(json.dumps({
+        "timeline_ref": "timeline-1", "expected_version": 4, "plan_digest": "sha256:" + "9" * 64, "objects": rows}))
+    if corrupt:
+        (objects / f"{digest}.media").write_bytes(media + b"x")
+    if extra:
+        (objects / "stowaway.bin").write_bytes(b"not approved")
+    (root / "task.json").write_text(json.dumps({
+        "id": "render-task-9", "attempt_id": "attempt-9", "created_at": "",
+        "spec": {
+            "family": "render_export", "project_slug": "render-project",
+            "params": {"timeline_ref": "timeline-1", "expected_version": 4, "output_filename": "worker.mp4",
+                       "materialized_objects": {"media-source": f"{digest}.media", digest: f"{digest}.media"}},
+            "managed_snapshot": {"reference": "timeline-reference.json", "config": "frozen-config.json",
+                                 "registry": "registry.json"},
+        },
+    }))
+    return root
+
+
+def _worker_args(root: Path) -> list[str]:
+    return ["--task-json", str(root / "task.json"), "--staging-dir", str(root / "attempt")]
+
+
+def test_managed_worker_entrypoint_renders_from_its_attempt_local_objects_and_names_its_identity(
+    tmp_path: Path,
+) -> None:
+    root = _managed_worker_tree(tmp_path / "worker")
+    assert task_adapter_module.main(_worker_args(root)) == 0
+
+    manifest = json.loads((root / "attempt" / "manifest.json").read_text())
+    video = root / "attempt" / "worker.mp4"
+    assert manifest["outputs"][0]["path"] == "worker.mp4"
+    assert manifest["outputs"][0]["content_hash"] == "sha256:" + hashlib.sha256(video.read_bytes()).hexdigest()
+    assert manifest["worker"] == {
+        "task_id": "render-task-9", "attempt_id": "attempt-9", "process_id": os.getpid(),
+        "timeline_ref": "timeline-1", "expected_version": 4, "plan_digest": "sha256:" + "9" * 64,
+    }
+
+
+@pytest.mark.parametrize(("defect", "message"), [
+    ("corrupt", "failed verification"),
+    ("extra", "differ from the timeline reference"),
+])
+def test_managed_worker_entrypoint_refuses_objects_that_differ_from_the_reference(
+    tmp_path: Path, defect: str, message: str,
+) -> None:
+    root = _managed_worker_tree(tmp_path / "worker", **{defect: True})
+    with pytest.raises(RenderExportRefused, match=message):
+        task_adapter_module.main(_worker_args(root))
+    assert not (root / "attempt" / "worker.mp4").exists()
+
+
+def test_managed_worker_entrypoint_refuses_a_task_that_names_another_version(tmp_path: Path) -> None:
+    root = _managed_worker_tree(tmp_path / "worker")
+    task = json.loads((root / "task.json").read_text())
+    task["spec"]["params"]["expected_version"] = 5
+    (root / "task.json").write_text(json.dumps(task))
+    with pytest.raises(RenderExportRefused, match="does not match its timeline reference"):
+        task_adapter_module.main(_worker_args(root))
+
+
+def test_an_explicit_selector_reaches_the_executor_and_an_unknown_one_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "render-project").mkdir(parents=True, exist_ok=True)
+    task = _task(root=tmp_path)
+    task.spec["params"]["selector"] = "rendering.ffmpeg"
+    captured: dict[str, Any] = {}
+
+    def fake_run_executor(request: Any, _registry: Any) -> Any:
+        captured.update(request.inputs)
+        output = Path(request.out) / request.inputs["output_name"]
+        output.write_bytes(b"\x00\x00\x00\x18ftyp")
+        return SimpleNamespace(ok=True, error=None, payload={}, outputs={"video": output})
+
+    monkeypatch.setattr(task_adapter_module, "run_executor", fake_run_executor)
+    monkeypatch.setattr(task_adapter_module, "load_default_registry", lambda: object())
+    manifest = execute_render_export_task(task=task, staging_dir=tmp_path / "staging")
+    assert captured["selector"] == manifest["inputs"]["selector"] == "rendering.ffmpeg"
+
+    task.spec["params"]["selector"] = "rendering.unknown"
+    with pytest.raises(RenderExportRefused, match="selector must be"):
+        execute_render_export_task(task=task, staging_dir=tmp_path / "staging2")
