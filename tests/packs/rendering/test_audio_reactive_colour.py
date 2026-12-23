@@ -12,6 +12,8 @@ from astrid.core.timeline.validators.timeline import validate_timeline
 from astrid.packs.rendering.actions.render import audio_reactive_colour
 from astrid.packs.rendering.actions.render import run as render_run
 
+from astrid.packs.rendering.rendering.renderers.ffmpeg import signal_colour
+from astrid.sdk import signals as sig
 
 
 def _timeline(*, events: list[dict] | None = None) -> dict:
@@ -232,3 +234,284 @@ def test_real_ffmpeg_render_has_exact_marker_frames_and_audio(tmp_path: Path) ->
     assert video["r_frame_rate"] == "48/1"
     assert video["nb_frames"] == "24"
     assert audio["codec_name"] == "aac"
+
+
+# ---------------------------------------------------------------------------
+# MOD-4 — the deterministic colour consumer (thin pre-RS1 proof)
+#
+# One SignalEnvelope in, one colour per decoded frame out. The fixture is the
+# V1 slice: 48 kHz kicks at samples 3000, 8000 and 17000, colour at 48 fps
+# against H3 at 24 fps.
+# ---------------------------------------------------------------------------
+
+V1_CANVAS_FPS = 48
+V1_SAMPLED_FPS = 24
+V1_CANVAS_FRAMES = 24
+KICKS = (("k1", 3000, 1.0), ("k2", 8000, 0.4), ("k3", 17000, 1.0))
+COLLIDING = (("e1", 20000, 0.25), ("e2", 20999, 0.75))
+
+
+def _v1_envelope(
+    *,
+    authority: str = "decoded_audio",
+    kind: str = "events",
+    samples: tuple[tuple[str, int, float], ...] = KICKS,
+    quantity: str = "kick_onset",
+    observation_resolution: int = 480,
+) -> sig.SignalEnvelope:
+    declaration = sig.SignalDeclaration(
+        id="kick_events_v1",
+        kind=kind,
+        quantity=quantity,
+        time_authority=authority,
+        normalization_range=(0, 240000),
+        observation_resolution=observation_resolution,
+    )
+    payload = (
+        [sig.SignalEvent(id=name, at=at, value=value) for name, at, value in samples]
+        if kind == "events"
+        else [sig.CurveKey(at=at, value=value) for _, at, value in samples]
+    )
+    return sig.build_envelope(
+        declaration,
+        payload,
+        host=sig.HostFill(
+            source=sig.Source(digest="sha256:v1", stream="a0", decode_policy="pcm_s24le"),
+            timebase=sig.Timebase(rate=sig.RationalRate(48000, 1), range=(0, 240000)),
+            made_by=sig.Provenance(action="rhythm.detect", digest="sha256:fixture"),
+        ),
+    )
+
+
+def _v1_frame_map() -> signal_colour.FrameMap:
+    return signal_colour.FrameMap.each_canvas_frame(
+        V1_CANVAS_FRAMES, canvas_fps=V1_CANVAS_FPS, sampled_fps=V1_SAMPLED_FPS
+    )
+
+
+def _v1_clock(**overrides: object) -> signal_colour.SourceClock:
+    return signal_colour.SourceClock(
+        canvas_fps=V1_CANVAS_FPS, sampled_fps=V1_SAMPLED_FPS, **overrides  # type: ignore[arg-type]
+    )
+
+
+def _target(reduction: str) -> signal_colour.ColourTarget:
+    return signal_colour.ColourTarget(
+        target="ffmpeg.audio-reactive-colour@1", reduction=reduction
+    )
+
+
+def _project(
+    envelope: sig.SignalEnvelope | None = None,
+    *,
+    reduction: str = "mean",
+    frame_map: signal_colour.FrameMap | None = None,
+    clock: signal_colour.SourceClock | None = None,
+) -> signal_colour.ColourProjection:
+    return signal_colour.project_colour(
+        _v1_envelope() if envelope is None else envelope,
+        target=_target(reduction),
+        frame_map=_v1_frame_map() if frame_map is None else frame_map,
+        clock=_v1_clock() if clock is None else clock,
+    )
+
+
+def _frame(projection: signal_colour.ColourProjection, number: int):
+    return next(frame for frame in projection.frames if frame.frame == number)
+
+
+def test_v1_fixture_decodes_colour_to_the_frames_the_ffmpeg_fixture_asserts(
+    tmp_path: Path,
+) -> None:
+    projection = _project()
+
+    markers = projection.markers()
+    assert [marker.frame for marker in markers] == [3, 8, 17]
+    assert [marker.event_id for marker in markers] == ["k1", "k2", "k3"]
+
+    # The same transitions the production FFmpeg fixture proves on decoded pixels.
+    audio_path = tmp_path / "tone.wav"
+    audio_path.write_bytes(b"placeholder")
+    spec = audio_reactive_colour.match_and_validate(
+        _timeline(), _registry(audio_path), tmp_path / "hype.assets.json"
+    )
+    assert spec is not None
+    assert [marker.frame for marker in markers] == list(
+        audio_reactive_colour.event_frames(spec)
+    )
+
+    # Sample 17000 at 48 kHz lands on H3 frame 8.5; event_assignment: floor puts it
+    # on H3 frame 8, and the repeating 1,4,4,4,4 grouping puts that in group 2.
+    assert len(projection.frames) == V1_CANVAS_FRAMES
+    assert [_frame(projection, number).sampled_frame for number in (3, 8, 17)] == [1, 4, 8]
+    assert [_frame(projection, number).cell for number in (3, 8, 17)] == [1, 1, 2]
+    assert _frame(projection, 17).lineage == ("k3",)
+
+
+def test_colour_lowers_to_the_ffmpeg_renderer_discrete_event_list() -> None:
+    projection = _project()
+    assert projection.lowering == "events_per_frame"
+    assert projection.initial_color == projection.frames[0].color
+
+    markers = projection.markers()
+    assert all(isinstance(marker, audio_reactive_colour.ColourEvent) for marker in markers)
+    frames = [marker.frame for marker in markers]
+    assert frames == sorted(set(frames))  # strictly increasing: one marker per frame
+
+
+@pytest.mark.parametrize(
+    ("authority", "code"),
+    [
+        ("optical_flow", signal_colour.OPTICAL_FLOW_TIME_AUTHORITY),
+        ("midi", signal_colour.MIDI_TIME_AUTHORITY),
+        ("vfr_video_frames", signal_colour.VFR_TIME_AUTHORITY),
+        ("live_osc", signal_colour.LIVE_OSC_TIME_AUTHORITY),
+    ],
+)
+def test_named_time_authorities_are_refused_by_name_with_one_remedy(
+    authority: str, code: str
+) -> None:
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        _project(_v1_envelope(authority=authority))
+    assert excinfo.value.code == code
+    assert authority in excinfo.value.controls
+    assert excinfo.value.fix
+
+
+def test_an_authority_outside_the_admitted_set_is_refused_by_name() -> None:
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        _project(_v1_envelope(authority="generated_time_beats"))
+    assert excinfo.value.code == "unknown_time_authority"
+    assert "generated_time_beats" in excinfo.value.controls
+    assert "cfr_video_frames" in excinfo.value.controls
+    assert excinfo.value.fix
+
+
+def test_refusal_keys_on_the_declared_authority_not_the_producer_type() -> None:
+    # The same producer facts, a different declared authority: the authority decides.
+    assert _project(_v1_envelope()).admission == signal_colour.EXACT_SYNC
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        _project(_v1_envelope(authority="optical_flow"))
+    assert excinfo.value.code == signal_colour.OPTICAL_FLOW_TIME_AUTHORITY
+
+    # A curve over decoded audio is exact sync, and an event list over constant
+    # frame-rate video frames is a movement curve: the producer's kind never decides.
+    assert _project(_v1_envelope(kind="curve")).admission == signal_colour.EXACT_SYNC
+    assert (
+        _project(_v1_envelope(kind="events", authority="cfr_video_frames")).admission
+        == signal_colour.MOVEMENT_CURVE_NO_ONSET_CLAIM
+    )
+
+
+def test_cfr_rehearsal_movement_curve_is_admitted_without_an_onset_claim() -> None:
+    projection = _project(_v1_envelope(authority="cfr_video_frames", kind="curve"))
+    assert projection.time_authority == "cfr_video_frames"
+    assert projection.admission == signal_colour.MOVEMENT_CURVE_NO_ONSET_CLAIM
+    assert projection.onset_accuracy_claimed is False
+
+    # A curve key has no id, so it keeps its declared tick as its identity.
+    assert [marker.frame for marker in projection.markers()] == [3, 8, 17]
+    assert _frame(projection, 17).lineage == ("key@17000",)
+
+
+def test_one_to_many_canvas_to_sampled_map_is_refused_before_any_sampling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _sampled(*args: object, **kwargs: object):
+        raise AssertionError("the frame map must be refused before any sampling")
+
+    monkeypatch.setattr(signal_colour, "_assign_samples", _sampled)
+
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        _project(frame_map=signal_colour.FrameMap(entries=((0, 0), (1, 0), (2, 1), (2, 5))))
+    assert excinfo.value.code == signal_colour.ONE_TO_MANY_FRAME_MAP
+    assert "canvas_frame=2" in excinfo.value.controls
+    assert excinfo.value.fix
+
+
+def test_a_well_formed_one_to_one_canvas_map_is_accepted() -> None:
+    projection = _project(
+        frame_map=signal_colour.FrameMap(entries=((2, 1), (0, 0), (1, 0)))
+    )
+    assert [frame.frame for frame in projection.frames] == [0, 1, 2]
+    assert [frame.sampled_frame for frame in projection.frames] == [0, 0, 1]
+
+
+def test_a_malformed_canvas_map_is_refused_by_name() -> None:
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        _project(frame_map=signal_colour.FrameMap(entries=()))
+    assert excinfo.value.code == signal_colour.MALFORMED_FRAME_MAP
+
+
+@pytest.mark.parametrize(
+    ("reduction", "expected"),
+    [("peak", 0.75), ("mean", 0.5), ("center", 0.25)],
+)
+def test_the_reducer_is_supplied_by_the_target_descriptor(reduction: str, expected: float) -> None:
+    projection = _project(_v1_envelope(samples=COLLIDING), reduction=reduction)
+    assert projection.reduction == reduction
+    collision = _frame(projection, 20)
+    assert collision.value == pytest.approx(expected)
+    assert collision.lineage == ("e1", "e2")
+
+
+def test_the_reducer_is_never_inferred_from_the_signal() -> None:
+    envelope = _v1_envelope(samples=COLLIDING)
+    values = {
+        reduction: _frame(_project(envelope, reduction=reduction), 20).value
+        for reduction in ("peak", "mean", "center")
+    }
+    # One signal, three targets: three different coefficients and three colours.
+    assert len(set(values.values())) == 3
+
+    # Signal facts that are not the reduction leave the projection untouched.
+    other = _v1_envelope(samples=COLLIDING, quantity="snare_onset", observation_resolution=4800)
+    assert _project(other).to_json() == _project(envelope).to_json()
+
+
+def test_the_reducer_is_required_and_never_defaulted() -> None:
+    with pytest.raises(TypeError):
+        signal_colour.project_colour(_v1_envelope())  # type: ignore[call-arg]
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        _target("loudest")
+    assert excinfo.value.code == sig.UNKNOWN_REDUCER
+
+
+def test_two_events_in_one_output_frame_advance_state_and_keep_lineage() -> None:
+    colliding = _project(_v1_envelope(samples=COLLIDING))
+    alone = _project(_v1_envelope(samples=(("e2", 20999, 0.75),)))
+
+    collision = _frame(colliding, 20)
+    assert collision.lineage == ("e1", "e2")  # both events keep their lineage
+    assert [marker.frame for marker in colliding.markers()] == [20]  # one final colour
+
+    # The state advanced for both events, so the colliding frame is not the
+    # single-cue frame; keeping the cue keeps every later colour where it was.
+    assert collision.color != _frame(alone, 20).color
+    assert [frame.to_dict() for frame in colliding.frames if frame.frame < 20] == [
+        frame.to_dict() for frame in alone.frames if frame.frame < 20
+    ]
+    assert [frame.color for frame in colliding.frames if frame.frame > 20] != [
+        frame.color for frame in alone.frames if frame.frame > 20
+    ]
+
+
+def test_the_projection_is_byte_identical_for_the_same_inputs() -> None:
+    first = _project(_v1_envelope(samples=COLLIDING))
+    second = _project(_v1_envelope(samples=COLLIDING))
+    assert first.to_json() == second.to_json()
+    assert first.digest() == second.digest()
+
+
+def test_v1_exact_sync_needs_a_constant_positive_speed_and_a_single_pass() -> None:
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        _v1_clock(constant_speed=False)
+    assert excinfo.value.code == signal_colour.NON_CONSTANT_SPEED
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        _v1_clock(passes=2)
+    assert excinfo.value.code == signal_colour.MULTIPLE_PASSES
+
+
+def test_a_constant_speed_other_than_one_scales_the_frame_placement() -> None:
+    projection = _project(_v1_envelope(), clock=_v1_clock(speed=sig.RationalRate(2, 1)))
+    assert [marker.frame for marker in projection.markers()] == [1, 4, 8]
