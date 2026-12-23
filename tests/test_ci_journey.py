@@ -933,6 +933,8 @@ def test_macos_cleanup_receipt_fails_if_r1_service_remains(tmp_path, monkeypatch
     root, data = run_root / "program", run_root / "data"
     args = argparse.Namespace(run_root=run_root, root=root, data_root=data,
                               leg="fresh-install", shell="sh", retain_for_next_leg=False)
+    for key in ("ASTRID_CI_EXPECTED_RUNNER", "RUNNER_OS", "ImageOS", "ImageVersion"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(journey.sys, "platform", "darwin")
     monkeypatch.setattr(journey.os, "getuid", lambda: 501)
     monkeypatch.setattr(journey, "assert_host_available", lambda *a, **kw: None)
@@ -1260,6 +1262,8 @@ def test_windows_release0_failure_retains_raw_bootstrap_and_exit_through_cleanup
     args = argparse.Namespace(run_root=run_root, root=root, data_root=data,
                               leg="release9-then-install", shell="powershell.exe", retain_for_next_leg=False)
     raw = b"first product error\r\n\xff\x00" + b"x" * (journey.EVIDENCE_LOG_LIMIT + 31)
+    for key in ("ASTRID_CI_EXPECTED_RUNNER", "RUNNER_OS", "ImageOS", "ImageVersion"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(journey.sys, "platform", "win32")
     monkeypatch.setattr(journey, "assert_host_available", lambda *unused: None)
     monkeypatch.setattr(journey, "capture_manager_state", lambda *unused: None)

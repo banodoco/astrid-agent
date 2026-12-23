@@ -83,6 +83,11 @@ from astrid.core.execution.host_render_support import (
     _render_preflight,
     _route_omitted_selector,
 )
+from astrid.core.execution.host_terminal_guards import (
+    observation_masking,
+    persist_terminal_request as _persist_terminal_request,
+    runtime_cancelled,
+)
 from astrid.core.execution.machine_reaper import MachineReapMixin
 from astrid.core.execution.pipe_io import PipeReader, PipeWriter, close_pipe_workers
 from astrid.core.execution.platform_helpers import (
@@ -380,19 +385,6 @@ def _terminal_publication_rejection(
     except Exception:  # noqa: BLE001 - failed observations cannot prove rejection
         pass
     return None
-
-
-def _persist_terminal_request(path: Path, request: Mapping[str, Any]) -> None:
-    """Keep the exact fenced wire request before sending any terminal mutation."""
-    temporary = path.with_suffix(".tmp")
-    from runtime_protocol.platform import owner_only
-
-    with temporary.open("w", encoding="utf-8") as stream:
-        owner_only(stream.fileno())  # 0600 on POSIX; owner-only DACL on Windows
-        json.dump(request, stream, separators=(",", ":"), allow_nan=False)
-        stream.flush()
-        filesystem.fsync(stream.fileno())
-    temporary.replace(path)
 
 
 class _RuntimeSourceCustody:
@@ -11423,8 +11415,7 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
                 detail["runtime_code"] = code
             if request_id and all(char.isalnum() or char in "._:-" for char in request_id):
                 detail["request_id"] = request_id
-            # Transport errors can expose raw exception text through message.
-            # Persist typed identifiers only, never exception/message strings.
+            # Transport errors can expose raw exception text; persist typed identifiers only, never message strings.
             return detail
 
         def lease_snapshot_detail(current):
@@ -11448,8 +11439,9 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
             with completion_lock:
                 diagnostic = dict(terminal["lease_diagnostic"])
                 previous = observation_conditions.get(condition, ("observing", None, None))
-                # A verdict may complete the immediately preceding refusal.
-                # Otherwise old transport details do not describe this event.
+                if observation_masking(observation_conditions, condition, category, diagnostic):
+                    return
+                # A verdict may complete the preceding refusal; otherwise old transport details do not describe this event.
                 if not (verdict and category == diagnostic.get("category") and error is None):
                     for key in ("runtime_code", "request_id", "exception_type"):
                         diagnostic.pop(key, None)
@@ -11561,7 +11553,7 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
                                     current=current, error=error, condition=condition)
             operation = "heartbeat" if category.startswith("heartbeat") else "task"
             refused = _runtime_authority_refusal(error, operation=operation) is not None
-            if refused and not terminal.get("publication_pending"):
+            if refused and not terminal.get("publication_pending") and not runtime_cancelled(task_snapshot):
                 force_abort("timeout" if lifetime.expired() else "lease_lost")
             return not refused
 

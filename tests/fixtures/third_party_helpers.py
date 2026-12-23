@@ -135,7 +135,8 @@ def create_backend_only_pack(
     }
 
     payload: dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 3,
+        "pack_api": "2.0",
         "id": pack_id,
         "name": f"{pack_id.replace('-', ' ').title()} Pack",
         "version": "0.1.0",
@@ -144,6 +145,7 @@ def create_backend_only_pack(
         "support": "community",
         "visibility": "visible",
         "extensions": extensions_block,
+        "resources": [],
     }
 
     manifest_path = pack_root / "pack.yaml"
@@ -161,6 +163,7 @@ def create_element_only_pack(
     *,
     pack_id: str = "third_party_elements",
     kind_id: str = "widgets",
+    element_id: str = "glow",
     kind_singular: str = "widget",
     kind_label: str = "Widgets",
     kind_description: str = "Custom widget elements from a third-party pack.",
@@ -187,7 +190,8 @@ def create_element_only_pack(
     }
 
     payload: dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 3,
+        "pack_api": "2.0",
         "id": pack_id,
         "name": f"{pack_id.replace('-', ' ').title()} Pack",
         "version": "0.1.0",
@@ -196,10 +200,25 @@ def create_element_only_pack(
         "support": "community",
         "visibility": "visible",
         "extensions": extensions_block,
+        "rendering": {
+            f"{kind_id}/{element_id}": {
+                "type": "element",
+                "path": f"rendering/elements/{kind_id}/{element_id}/element.yaml",
+            },
+        },
     }
 
     manifest_path = pack_root / "pack.yaml"
     manifest_path.write_text(_dump_yaml(payload), encoding="utf-8")
+    # v3 admits elements only through the manifest's ``rendering`` block, so the
+    # declared element tree must exist on disk for the pack to load.
+    create_element_kind_structure(
+        pack_root,
+        kind_id=kind_id,
+        kind_singular=kind_singular,
+        element_id=element_id,
+        pack_id=pack_id,
+    )
     return pack_root
 
 
@@ -219,12 +238,12 @@ def create_element_kind_structure(
 ) -> Path:
     """Write a minimal element directory tree under *pack_root*.
 
-        elements/<kind_id>/<element_id>/component.tsx
-        elements/<kind_id>/<element_id>/element.yaml
+        rendering/elements/<kind_id>/<element_id>/component.tsx
+        rendering/elements/<kind_id>/<element_id>/element.yaml
 
     Returns the element root directory.
     """
-    element_root = pack_root / "elements" / kind_id / element_id
+    element_root = pack_root / "rendering" / "elements" / kind_id / element_id
     element_root.mkdir(parents=True, exist_ok=True)
 
     (element_root / "component.tsx").write_text(

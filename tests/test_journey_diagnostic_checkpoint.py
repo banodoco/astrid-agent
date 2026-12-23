@@ -2,7 +2,6 @@
 
 import argparse
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -267,16 +266,12 @@ def test_census_rejects_changes_between_passes(tmp_path, monkeypatch):
         jumps._preseed_workspace_state(data)
 
 
+@pytest.mark.integration  # a real Runtime realm, from the integration lane's checkout (tests/helpers/runtime.py)
 def test_real_r0_realm_checkpoint_when_runtime_checkout_available(tmp_path, monkeypatch):
-    checkout = os.environ.get("JOURNEY_TEST_R0_RUNTIME")
-    if not checkout:
-        pytest.skip("set JOURNEY_TEST_R0_RUNTIME to the frozen R0 Runtime checkout")
-    revision = subprocess.check_output(
-        ["git", "-C", checkout, "rev-parse", "HEAD"], text=True).strip()
-    assert revision == jumps.RELEASE0_REFS["runtime"]
-    monkeypatch.syspath_prepend(checkout)
-    from runtime_protocol.store import RealmStore
+    from tests.helpers.runtime import use_runtime
 
+    use_runtime()
+    from runtime_protocol.store import RealmStore
     data = tmp_path / "data"
     realm = data / "runtime" / "realms" / "r0"
     store = RealmStore.initialize(realm)
@@ -301,7 +296,7 @@ def test_real_r0_realm_checkpoint_when_runtime_checkout_available(tmp_path, monk
         store.close()
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="requires native Windows byte-range locks")
+@pytest.mark.windows_native
 def test_native_windows_locked_owner_file_is_not_read(tmp_path):
     import ctypes
     import msvcrt

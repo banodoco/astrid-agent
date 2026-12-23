@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
-from typing import Callable
 
-import yaml
+import pytest
 
 from astrid.packs.training.actions.training_run.run import main as training_run_main
 
@@ -14,33 +12,25 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 EXAMPLE_CONFIG = REPO_ROOT / "examples" / "configs" / "training" / "seinfeld-training.yaml"
 
 
-def test_seinfeld_example_dry_run_uses_config_not_generic_literals(
-    tmp_path: Path,
-    backend_factory: Callable[..., tuple[object, object, list[str]]],
-    clip_pair: Callable[[Path, str], tuple[Path, Path]],
-    flat_manifest: Callable[[Path, Path, Path], Path],
+# D5 retirement (Plan 91 AG-C1b). The former happy-path test here —
+# test_seinfeld_example_dry_run_uses_config_not_generic_literals — ran the public
+# training.training_run action to completion. Since 30af70b47 (04_G17_HONEST_AVAILABILITY)
+# _cmd_run refuses at entry through require_action_available("training.checkpoint_review_sampler"),
+# which astrid/packs/training/pack.yaml (extensions.astrid.generation_availability.actions)
+# declares `available: false` with error code `generation_action_unavailable`; the same state is
+# recorded at astrid/packs/_core/docs/references/capabilities.md:193. The declaration is the
+# product statement of current behaviour, so the public action is unreachable and no user path
+# exercises the sampler (verdict AG-WC-CA34). The still-supported surface — the example config
+# and the trainer-adapter config generation — is covered by
+# tests/packs/builtin/training_run/test_defaults.py and
+# tests/packs/builtin/training_run/test_config_manifest_trainer.py. The refusal itself is the
+# current behaviour and is asserted below (the `410 retired_route` pattern).
+
+
+def test_seinfeld_training_run_refuses_when_checkpoint_review_sampler_unavailable(
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _compute, remote, events = backend_factory()
-    clip, caption = clip_pair(tmp_path / "dataset")
-    manifest = flat_manifest(tmp_path / "ai-toolkit-ltx.manifest.json", clip, caption)
-    run_dir = tmp_path / "seinfeld-run"
-    payload = yaml.safe_load(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
-    payload["manifest_path"] = str(manifest)
-    payload["output"]["run_dir"] = str(run_dir)
-    config_path = tmp_path / "seinfeld-training.yaml"
-    config_path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    rc = training_run_main(["--config", str(EXAMPLE_CONFIG), "--dry-run", "--json"])
 
-    rc = training_run_main(["--config", str(config_path), "--dry-run", "--json"])
-
-    assert rc == 0
-    assert events == []
-    assert remote.exec_calls == []
-    assert remote.pull_calls == []
-    state = json.loads((run_dir / "last_run.json").read_text(encoding="utf-8"))
-    generated = yaml.safe_load(Path(state["artifacts"]["trainer_config_path"]).read_text(encoding="utf-8"))
-    process = generated["config"]["process"][0]
-    assert generated["config"]["name"] == "seinfeld-scene-v1"
-    assert process["trigger_word"] == "seinfeld scene"
-    assert process["network"]["linear"] == 32
-    assert process["train"]["steps"] == 2000
-    assert process["sample"]["prompts"] == payload["checkpoint"]["sample_prompts"]
+    assert rc == 2
+    assert "code: generation_action_unavailable" in capsys.readouterr().err
