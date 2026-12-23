@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from astrid.core.cli.choices_registry import add_kind_arg
 from astrid.core.contracts.errors import AstridError
@@ -19,7 +22,11 @@ from astrid.core.search import (
     search as run_search,
 )
 
-from .registry import ElementRegistryError, load_default_registry
+from .registry import (
+    ElementRegistryError,
+    clear_default_registry_cache,
+    load_default_registry,
+)
 from .schema import ElementDefinition, ElementValidationError, to_capability_handle
 
 
@@ -27,6 +34,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if getattr(args, "refresh", False):
+            clear_default_registry_cache()
         if getattr(args, 'project_pack_action', None) == 'resolve':
             from .project_packs import resolve_admitted_element
             record=resolve_admitted_element(args.realm,args.project,{'packId':args.pack,'id':args.element,'kind':ELEMENT_KIND_REGISTRY.singular(args.kind),'revision':args.revision})
@@ -64,6 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--project-root", type=Path, help="Project root for local pack discovery. Defaults to current working directory.")
     parser.add_argument("--pack-root", action="append", default=[], metavar="PATH", help="Extra pack root directory to discover elements from; may be repeated.")
+    parser.add_argument("--refresh", action="store_true", help="Clear the shared element registry cache before discovery.")
     subparsers = parser.add_subparsers(dest="command", required=True)
     list_parser = subparsers.add_parser("list", aliases=["ls"], help="List available elements.")
     list_parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
@@ -90,6 +100,15 @@ def build_parser() -> argparse.ArgumentParser:
     validate_parser.add_argument("kind", nargs="?")
     validate_parser.add_argument("element_id", nargs="?")
     validate_parser.set_defaults(handler=_cmd_validate)
+
+    new_parser = subparsers.add_parser("new", aliases=["scaffold"], help="Scaffold a new element source directory under a pack root.")
+    new_parser.add_argument("kind", help="Element kind, singular or plural.")
+    new_parser.add_argument("element_id", help="New element id; becomes the source directory name.")
+    # Keep the global --pack-root usable either before or after the subcommand: SUPPRESS
+    # means a trailing flag appends to the global list instead of clobbering it with [].
+    new_parser.add_argument("--pack-root", action="append", default=argparse.SUPPRESS, metavar="PATH", help="Pack root to write into; same as the global --pack-root.")
+    new_parser.add_argument("--json", action="store_true", help="Emit the created paths as JSON.")
+    new_parser.set_defaults(handler=_cmd_new)
 
     project_pack = subparsers.add_parser('project-pack',help='Explicitly create, inspect or admit a durable project drafts source pack.')
     actions=project_pack.add_subparsers(dest='project_pack_action',required=True)
@@ -242,6 +261,117 @@ def _cmd_validate(args: argparse.Namespace, registry: Any) -> int:
     return 0
 
 
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+def _cmd_new(args: argparse.Namespace, registry: Any) -> int:
+    """Scaffold a real element source (``element.yaml`` + ``component.tsx``) in a pack.
+
+    Writes the declaration the loader reads, so the result loads, validates and
+    appears in ``list`` immediately; nothing is generated only in memory.
+    """
+    pack_root = _single_pack_root(args)
+    manifest_path = pack_root / "pack.yaml"
+    payload = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"{manifest_path} must contain a mapping")
+    pack_id = str(payload.get("id") or "")
+    if not pack_id:
+        raise ValueError(f"{manifest_path} declares no pack id")
+    element_id = args.element_id
+    _validate_element_id(element_id)
+    kind = args.kind
+    schema_version = payload.get("schema_version")
+    declaration: dict[str, str] | None = None
+    if schema_version == 3:
+        # v3 packs project only declared descriptors: element files live under
+        # rendering/ and pack.yaml names each one.
+        relative = Path("rendering") / "elements" / kind / element_id
+        declaration_key = f"{kind}/{element_id}"
+        rendering = payload.get("rendering") or {}
+        if not isinstance(rendering, dict):
+            raise ValueError(f"{manifest_path}: rendering must be an object")
+        if declaration_key in rendering:
+            raise ValueError(f"element {declaration_key!r} is already declared in {manifest_path}")
+        declaration = {"type": "element", "path": (relative / "element.yaml").as_posix()}
+        rendering[declaration_key] = declaration
+        payload["rendering"] = rendering
+    else:
+        # v1/v2 packs discover element folders under <pack-root>/elements/<kind>/<id>/.
+        relative = Path("elements") / kind / element_id
+    element_root = pack_root / relative
+    if element_root.exists():
+        raise ValueError(f"element source already exists: {element_root}")
+    element_root.mkdir(parents=True)
+    manifest_body = {
+        "schema_version": 1,
+        "id": element_id,
+        "kind": registry.element_kind_registry.singular(kind, error_cls=ElementRegistryError),
+        "pack_id": pack_id,
+        "short_description": f"{_title_from_id(element_id)} element.",
+        "metadata": {"label": _title_from_id(element_id)},
+        "schema": {"type": "object", "additionalProperties": True},
+        "defaults": {},
+        "dependencies": {"js_packages": [], "python_requirements": []},
+    }
+    (element_root / "element.yaml").write_text(
+        yaml.safe_dump(manifest_body, sort_keys=False), encoding="utf-8"
+    )
+    (element_root / "component.tsx").write_text(_component_stub(element_id), encoding="utf-8")
+    if declaration is not None:
+        manifest_path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    files = [str(element_root / "element.yaml"), str(element_root / "component.tsx")]
+    if declaration is not None:
+        files.append(str(manifest_path))
+    if getattr(args, "json", False):
+        print(json.dumps(
+            {"kind": kind, "id": element_id, "pack_id": pack_id, "element_root": str(element_root), "files": files},
+            indent=2,
+            sort_keys=True,
+        ))
+        return 0
+    print(f"created {kind}/{element_id} in pack {pack_id!r}")
+    for path in files:
+        print(f"  {path}")
+    return 0
+
+
+def _single_pack_root(args: argparse.Namespace) -> Path:
+    """Resolve the one pack a scaffold writes into from ``--pack-root``.
+
+    Accepts either the pack directory itself (holds ``pack.yaml``) or a
+    container directory holding exactly one pack.
+    """
+    roots = [Path(item).expanduser().resolve() for item in (getattr(args, "pack_root", None) or [])]
+    if len(roots) != 1:
+        raise ValueError("elements new needs exactly one --pack-root: the pack to write the element into")
+    root = roots[0]
+    if (root / "pack.yaml").is_file():
+        return root
+    candidates = sorted(child for child in root.glob("*/pack.yaml"))
+    if len(candidates) == 1:
+        return candidates[0].parent
+    raise ValueError(f"pack root {root} holds no pack.yaml and is not a container of exactly one pack")
+
+
+def _validate_element_id(value: str) -> None:
+    if not isinstance(value, str) or not _ID_RE.match(value) or value in {".", ".."}:
+        raise ValueError("element id must be a safe non-empty identifier")
+
+
+def _title_from_id(element_id: str) -> str:
+    return " ".join(part.capitalize() for part in re.split(r"[-_.]+", element_id) if part) or element_id
+
+
+def _component_stub(element_id: str) -> str:
+    name = "".join(part.capitalize() for part in re.split(r"[^A-Za-z0-9]+", element_id) if part) or "Element"
+    return (
+        "import type {CSSProperties, ReactElement} from 'react';\n\n"
+        f"export default function {name}(): ReactElement {{\n"
+        "  const style: CSSProperties = {width: '100%', height: '100%'};\n"
+        f"  return <div data-element=\"{element_id}\" style={{style}} />;\n"
+        "}\n"
+    )
 
 
 if __name__ == "__main__":

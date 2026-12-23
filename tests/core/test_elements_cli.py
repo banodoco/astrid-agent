@@ -3,6 +3,9 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import yaml
 
 from astrid.core.element import cli
 from tests.helpers.cli_runner import run_cli
@@ -22,7 +25,9 @@ class ElementsCliTest(unittest.TestCase):
                     "id": "demo",
                     "name": "Demo Pack",
                     "version": "0.1.0",
-                    "schema_version": 2,
+                    "schema_version": 3,
+                    "pack_api": "2.3",
+                    "documentation": {"kind": "none", "reason": "element CLI test pack"},
                     "extensions": {
                         "elements": {
                             "kinds": [
@@ -30,12 +35,18 @@ class ElementsCliTest(unittest.TestCase):
                             ]
                         }
                     },
+                    "rendering": {
+                        "widgets/glow": {
+                            "type": "element",
+                            "path": "rendering/elements/widgets/glow/element.yaml",
+                        }
+                    },
                 }
             )
             + "\n",
             encoding="utf-8",
         )
-        element_root = pack_root / "elements" / "widgets" / "glow"
+        element_root = pack_root / "rendering" / "elements" / "widgets" / "glow"
         element_root.mkdir(parents=True)
         (element_root / "component.tsx").write_text(
             "export default function Glow() { return null; }\n",
@@ -117,6 +128,80 @@ class ElementsCliTest(unittest.TestCase):
             self.assertEqual([hit["id"] for hit in widget_hits], ["glow"])
             self.assertEqual(payload["hits"][0]["id"], "glow")
             self.assertEqual(payload["hits"][0]["kind"], "widgets")
+
+    def test_new_scaffolds_a_loadable_element(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pack_root = self.write_custom_pack(Path(tmp))
+
+            result, stdout, stderr = self.capture(
+                ["--pack-root", str(pack_root), "new", "widget", "spark"]
+            )
+            self.assertEqual(result, 0, stderr)
+            element_root = pack_root / "demo" / "rendering" / "elements" / "widgets" / "spark"
+            manifest = yaml.safe_load((element_root / "element.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["id"], "spark")
+            self.assertEqual(manifest["kind"], "widget")
+            self.assertEqual(manifest["pack_id"], "demo")
+            self.assertTrue((element_root / "component.tsx").is_file())
+            pack_manifest = yaml.safe_load((pack_root / "demo" / "pack.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(
+                pack_manifest["rendering"]["widgets/spark"],
+                {"type": "element", "path": "rendering/elements/widgets/spark/element.yaml"},
+            )
+
+            # The scaffold is a real source: with the shared cache refreshed it
+            # discovers, loads and validates (the pack root's own mtime is
+            # unchanged by files written deeper inside it).
+            result, stdout, stderr = self.capture(
+                ["--refresh", "--pack-root", str(pack_root), "list", "--json", "--kind", "widget"]
+            )
+            self.assertEqual(result, 0, stderr)
+            self.assertIn("spark", {item["id"] for item in json.loads(stdout)["elements"]})
+
+            result, stdout, stderr = self.capture(
+                ["--refresh", "--pack-root", str(pack_root), "validate", "widget", "spark"]
+            )
+            self.assertEqual(result, 0, stderr)
+            self.assertIn("widgets/spark: ok", stdout)
+
+    def test_new_accepts_pack_root_after_the_subcommand(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pack_root = self.write_custom_pack(Path(tmp))
+
+            result, stdout, stderr = self.capture(["new", "widget", "trail", "--pack-root", str(pack_root)])
+
+            self.assertEqual(result, 0, stderr)
+            self.assertTrue(
+                (pack_root / "demo" / "rendering" / "elements" / "widgets" / "trail" / "element.yaml").is_file()
+            )
+
+    def test_new_refuses_to_overwrite_an_existing_element(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pack_root = self.write_custom_pack(Path(tmp))
+
+            result, stdout, stderr = self.capture(["--pack-root", str(pack_root), "new", "widget", "glow"])
+
+            self.assertEqual(result, 2)
+            self.assertIn("already declared", stderr)
+
+    def test_new_without_a_pack_root_is_refused(self) -> None:
+        result, stdout, stderr = self.capture(["new", "effects", "solo"])
+
+        self.assertEqual(result, 2)
+        self.assertIn("--pack-root", stderr)
+
+    def test_refresh_flag_clears_the_registry_cache(self) -> None:
+        calls: list[bool] = []
+        with mock.patch.object(cli, "clear_default_registry_cache", side_effect=lambda: calls.append(True)):
+            result, stdout, stderr = self.capture(["--refresh", "list", "--json", "--kind", "effects"])
+            self.assertEqual(result, 0, stderr)
+            self.assertEqual(len(calls), 1)
+
+        calls.clear()
+        with mock.patch.object(cli, "clear_default_registry_cache", side_effect=lambda: calls.append(True)):
+            result, stdout, stderr = self.capture(["list", "--json", "--kind", "effects"])
+            self.assertEqual(result, 0, stderr)
+            self.assertEqual(calls, [])
 
     def test_invalid_kind_error_lists_dynamic_valid_kinds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
