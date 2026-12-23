@@ -1,0 +1,41 @@
+schema_version: 3
+id: rhythm
+name: Astrid Rhythm
+version: 0.1.0
+description: >-
+  Optional, fixture-level rhythm producer. Reads an authorized selection, derives kick events and a
+  signal envelope through the authoring SDK, keeps drawn overrides in their own re-matchable layer,
+  and reports phase and tempo only where the fixture measured them.
+status: experimental
+visibility: visible
+domain: media
+stability: experimental
+support: project
+keywords:
+- rhythm
+- signal
+- audio
+- events
+- fixture
+agent:
+  purpose: >-
+    Use this pack to derive a kick-event signal from an authorized audio selection without changing
+    the soundtrack or the model conditioning, and to keep drawn overrides in their own layer that is
+    re-matched after a song swap.
+  do_not_use_for: >-
+    Do not use this pack to report a beat grid, tempo or phase: a kick list is not a beat grid, and
+    the producer reports phase and tempo only where they were measured. Do not use it as an installed
+    audio analyser, a model or a GPU job, because before 149-RS1 the pack ships fixture-level
+    evaluation only and never adds a guide track or model conditioning.
+documentation:
+  kind: skill
+  path: docs/SKILL.md
+resources:
+- kind: implementation
+  path: __init__.py
+- kind: implementation
+  path: producer.py
+- kind: implementation
+  path: overrides.py
+- kind: documentation
+  path: docs/SKILL.md

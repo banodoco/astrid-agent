@@ -23,7 +23,7 @@ PACKS = ROOT / "astrid/packs"
 # so deriving here would make the exact-set assertions circular).
 PACK_IDS = tuple(sorted({
     "cloud_tools", "developer", "generation", "h3_av", "local", "rendering",
-    "runpod", "setup", "timeline", "training", "vibecomfy", "wan2gp",
+    "rhythm", "runpod", "setup", "timeline", "training", "vibecomfy", "wan2gp",
 }))
 RETIRED = {"builtin", "references", "astrid", "runaway", "shots"}
 
@@ -56,7 +56,7 @@ def test_catalog_preserves_stage1_capability_census() -> None:
     elements = load_elements()
     assert tuple(pack.id for pack in packs) == PACK_IDS
     assert (len(packs), len(executors.list()), len(orchestrators.list()), len(elements.list())) == (
-        12,
+        13,
         49,
         0,
         27,
