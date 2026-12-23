@@ -85,3 +85,37 @@ def test_v2_doc_patch_keeps_effect_pins_including_after_side():
     assert after
     assert after[0]['path'] == ['name']
     assert after[0]['step_id'] == 'rename'
+
+
+def _fork_call(realm):
+    return capture_occurrence_fork(
+        bundle_from_document(realm.documents[realm.head['revision_id']]), 'occurrence:occ-0', 'shot-fork')
+
+
+def test_v2_fork_step_keeps_its_effect_pins():
+    # HF-4445a item (1): a v2 commit's fork step keeps its effect pins. Deleting
+    # the `self.v2` arm of the gate would drop them, because the step is a fork.
+    realm = DetachedRealm(fork_document())
+    call = _fork_call(realm)
+    created = submit(realm, call, label='Fork', steps=[
+        {'id': 'fork', 'label': 'Fork', 'intent': '', 'tags': [], 'command_ordinals': [0], 'patch': []}])
+    assert created['data']['status'] == 'accepted'
+    records = realm.entries[-1]['records']
+    pins = [binding for binding in records['commands'][0]['bindings'] if binding['key'] == 'commit.effect']
+    assert pins
+    assert {binding['boundary']['side'] for binding in pins} == {'before', 'after'}
+
+
+def test_legacy_fork_and_edit_batch_keeps_the_edit_effect_pins():
+    # HF-4445a item (2): a legacy `[fork, edit]` batch keeps the edit record's
+    # effect pins. Only a pure fork capture holds to the four native bindings.
+    realm = DetachedRealm(fork_document())
+    edit = {'schema_version': 1, 'op': 'clip.set', 'version': '1',
+            'select': 'occurrence:occ-1/clip:clip-a', 'args': {'values': {'hold': 3}, 'clear': []}}
+    created = submit(realm, _fork_call(realm), edit)
+    assert created['data']['status'] == 'accepted'
+    records = realm.entries[-1]['records']
+    assert [command['command']['op'] for command in records['commands']] == ['occurrence.fork', 'clip.set']
+    assert [binding['key'] for binding in records['commands'][0]['bindings']] == [role[0] for role in FORK_ROLES]
+    pins = [binding for binding in records['commands'][1]['bindings'] if binding['key'] == 'commit.effect']
+    assert pins
