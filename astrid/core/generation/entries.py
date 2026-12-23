@@ -819,6 +819,25 @@ def _implementation_engine(description: Mapping[str, Any], *, engines: Mapping[s
     action = description.get('action')
     return engines.get(str(action).split('.', 1)[0]) if action else None
 
+
+def _implementation_model(description: Mapping[str, Any], *, entry_id: str) -> str:
+    """The model an implementation's resolved target runs, derived from that declaration.
+
+    A native entry names the model it runs as one of its own inputs (``wan2gp.generate_video``
+    declares ``model`` defaulting to ``wan-2.2``), so its entry id is not the model a reader needs.
+    A workflow entry is its own model identity: the catalog model a ready template binds
+    (``registry_id``) when it has one, else the entry id it is reached by. Nothing here loads a
+    graph or probes a target; the declaration decides.
+    """
+    for row in (description.get('mode_descriptions') or {'': {'inputs': description.get('inputs') or []}}).values():
+        for port in row.get('inputs') or ():
+            if port.get('name') == 'model':
+                declared = port.get('default')
+                if isinstance(declared, str) and declared:
+                    return declared
+    return str(description.get('registry_id') or entry_id)
+
+
 def _declared_ports(description: Mapping[str, Any]) -> dict[str, str]:
     """Every port the target entry declares, across its modes, as name -> normalized type."""
     ports: dict[str, str] = {}
@@ -882,6 +901,7 @@ def resolve_grouped_entry(entry_id: str, *, registry: Any = None, mode: str | No
             bindings[port_name] = target_port
         implementations.append({'id': name, 'entry': target,
                                 'engine': _implementation_engine(description, engines=engines),
+                                'model': _implementation_model(description, entry_id=target),
                                 'mode': description.get('mode'), 'bindings': bindings,
                                 'availability': description.get('availability'),
                                 'reason': description.get('reason'), 'fix': description.get('fix')})
@@ -1094,8 +1114,11 @@ def build_selection(row: Mapping[str, Any], *, named: str | None = None, engine:
                     _resolved: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """The selection one grouped declaration yields: the tool, its owner, one implementation and why.
 
-    The selection carries the seal of the bundle the implementation binds (see :func:`_bundle_seal`),
-    so the digest it is given covers the graph a preview was made against and not just its name.
+    The selection names the model the chosen implementation runs beside the entry it is reached by
+    (see :func:`_implementation_model`): a native entry's id is an action, not the model it runs.
+
+    It also carries the seal of the bundle the implementation binds (see :func:`_bundle_seal`), so
+    the digest it is given covers the graph a preview was made against and not just its name.
     """
     mode = _selection_mode(row, row['kind'], mode)
     discovery = _discovery or _EntryDiscovery()
@@ -1110,7 +1133,8 @@ def build_selection(row: Mapping[str, Any], *, named: str | None = None, engine:
     chosen, how = _choose_implementation(resolved, named=named, engine=engine)
     selection = {'tool': resolved['id'], 'pack': resolved['pack'], 'contribution': resolved['contribution'],
                  'ref': resolved['ref'], 'kind': resolved['kind'], 'implementation': chosen['id'],
-                 'entry': chosen['entry'], 'engine': chosen['engine'], 'mode': chosen['mode'] or mode,
+                 'entry': chosen['entry'], 'engine': chosen['engine'], 'model': chosen['model'],
+                 'mode': chosen['mode'] or mode,
                  'bindings': dict(chosen['bindings']), 'bundle': _bundle_seal(chosen['entry'],
                                                                               discovery=discovery,
                                                                               registry=registry),

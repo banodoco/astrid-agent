@@ -2670,8 +2670,12 @@ class GenerationFacade:
             pending_target if is_remote_target else target_record),
                                       issues=compare_versions(recorded, observed))
         if dry_run:
-            preview = dict(plan or {"model": entry_id, "mode": mode})
-            preview.update(model=entry_id, mode=mode, reason=("explicitly selected workflow entry" if model is not None or workflow_entry is not None else "highest-ranked ready local entry for the requested kind and mode on the selected target"))
+            # A grouped request resolved a record naming the model it runs, which is not always the
+            # entry it was reached by: a native entry's id is an action (Plan 17 R1.9). Report that
+            # model, and keep the entry id the lookup key everywhere else.
+            reported_model = entry_id if _selection is None else str(_selection['model'])
+            preview = dict(plan or {"model": reported_model, "mode": mode})
+            preview.update(model=reported_model, mode=mode, reason=("explicitly selected workflow entry" if model is not None or workflow_entry is not None else "highest-ranked ready local entry for the requested kind and mode on the selected target"))
             # Name the VibeComfy workflow the selected entry resolved to.
             ready_template = (getattr(workflow, 'metadata', None) or {}).get('ready_template')
             if isinstance(ready_template, str) and ready_template:
