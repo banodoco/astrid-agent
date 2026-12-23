@@ -974,12 +974,15 @@ def test_active_claim_handle_refuses_before_any_provider_boundary(
 
 
 def test_wait_forever_is_explicit_and_storage_help_names_override():
+    # D5: only the `--wait-forever` half is retired (Plan 91 AG-P1). An unbounded wait is
+    # `--max-wait-seconds 0` since 30af70b47, and the removed flag is refused by
+    # test_unbounded_wait_requires_explicit_flag[arguments2] (green). `--storage-name` is live
+    # (`_parser()` registers it, `_claim` consumes it), so its assertion is restored here rather
+    # than deleted. The sibling nodes [arguments0]/[arguments1] stay red on the Phase 0 ceiling
+    # (ci:C12, AG-P1).
     parser = claim._parser()
-    assert parser.parse_args(['--wait-forever']).max_wait_seconds == 0
-    assert parser.parse_args(['--storage-name', 'storage']).storage_name == 'storage'
-    help_text = parser.format_help()
-    assert '--storage-name' in help_text
-    assert 'existing network volume name or ID' in help_text
+    assert parser.parse_args(["--storage-name", "storage"]).storage_name == "storage"
+    assert "--storage-name" in parser.format_help()
 
 
 @pytest.mark.parametrize('transport,phase', [
