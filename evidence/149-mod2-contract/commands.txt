@@ -1,0 +1,38 @@
+# Plan 149 · MOD-2 — read-only commands used
+
+Branch: banodoco/astrid-agent `task/149/MOD-2`, cut from `release/19/plan-149` @ `6ad208bee`.
+Everything below is read-only or produces this artifact only; no product, schema, test or `pack.yaml` file is touched.
+
+## Basis
+
+    git clone --filter=blob:none https://github.com/banodoco/astrid-agent.git astrid-agent
+    git -C astrid-agent checkout release/19/plan-149        # HEAD 6ad208bee
+    git -C astrid-agent checkout -b task/149/MOD-2
+
+Sources read (astrid-dev planning baseline `b1f99d07bd21f6d7b87ef87046c5967a6c446381`):
+
+    plans/149-composable-signals-and-modulation/plan.md
+    plans/149-composable-signals-and-modulation/tasks.md
+    plans/149-composable-signals-and-modulation/inputs.md
+
+## Verbatim reproduction check of the worked example
+
+    sed -n '25,77p' plans/149-composable-signals-and-modulation/inputs.md   > /tmp/src-worked.txt
+    sed -n '223,275p' /tmp/mod2-out/contract.md                            > /tmp/contract-worked.txt
+    diff /tmp/src-worked.txt /tmp/contract-worked.txt      # -> identical
+
+## Extension-point confirmation (astrid-agent @ 6ad208bee)
+
+    grep -n "_check_protocol"            astrid/core/extensions/registry.py    # 514, 527
+    sed -n '505,600p'                    astrid/core/extensions/registry.py
+    sed -n '1,92p'                       astrid/core/extensions/sidecar.py
+    grep -rn "generation\.mapping\|generation_mapping" astrid/                  # -> 0 hits
+
+## Storage-comparison evidence
+
+    # MOD-1 artifact: the shipped binding contract rejects `source: projection` today
+    cat evidence/149-mod1-dependency-ledger/projection-source-probe/output.txt
+
+## Non-actions (proving zero footprint)
+
+    git -C astrid-agent status --porcelain    # only evidence/149-mod2-contract/* added
