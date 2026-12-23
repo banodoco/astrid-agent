@@ -613,6 +613,38 @@ def test_mutation_of_bound_graph_after_preview_is_refused(external_root: Path, p
     assert provider.targets == [] and provider.live == 0
 
 
+# --- Plan 17 review R1.2: grouped selection offers only admitted contributions -------------------------------
+
+
+@pytest.mark.timeout(600)
+def test_disabled_hookless_contribution_is_unavailable_to_selection(
+        external_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R1.2: a disabled hookless ``vibecomfy.workflows`` contribution is unavailable to grouped selection.
+
+    The authored pack's ComfyUI contribution declares no hook, so entry discovery reads its thin YAML
+    itself: the raw reader, not the registry, decided what selection could offer. While the contribution
+    is admitted both bindings resolve; once ``[extensions] disable`` names it the registry refuses it,
+    so its entry is not offered and the grouped tool cannot resolve that implementation. The disable is
+    scoped to the contribution: the pack's own grouped declaration is still offered.
+    """
+    _ensure_pack(external_root)
+    _both_bindings_resolve(ExtensionRegistry().load(), _PACK)
+
+    disabled = f'{_PACK}.short_video'  # ``<pack>.<manifest stem>``, the id ``[extensions] disable`` names
+    monkeypatch.setattr(registry_module, 'disabled_ids', lambda: frozenset({disabled}))
+    registry = ExtensionRegistry().load()
+
+    assert disabled in {problem.id for problem in registry.problems()}
+    assert disabled not in {item.id for item in registry.contributions('vibecomfy.workflows')}
+    offered = [row for row in entries.user_entries() if row.get('contribution') == disabled]
+    assert offered == []
+    assert entries.find_entry('short_video_comfy') is None
+    assert [row['id'] for row in entries.grouped_entries(registry=registry)] == ['short_video']
+    with pytest.raises(ValueError,
+                       match="implementation 'comfyui' cannot resolve target 'short_video_comfy'"):
+        entries.resolve_grouped_entry('short_video', registry=registry)
+
+
 def _unwrap_workflow_json(monkeypatch: pytest.MonkeyPatch) -> None:
     """Hand the real graph loader the bare API graph inside the authored ``{workflow_id, prompt}`` wrapper."""
     from astrid.packs.vibecomfy import production_engine

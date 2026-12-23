@@ -55,11 +55,24 @@ def _yaml(path: Path) -> Any:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
-def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
-    """Thin entries of every ``vibecomfy.workflows`` contribution, from each pack's manifests.
+def _admitted_workflow_manifests(registry: Any = None) -> set[Path]:
+    """The ``vibecomfy.workflows`` manifests the extension registry admits, as resolved paths.
 
-    Reads YAML only (no registry, no import, no hook). The registry still
-    validates a contribution wherever it is run.
+    The registry is the one source of admission: it applies the disabled, quarantined,
+    experimental, shadowed and runtime-failure filters. ``contributions`` reads declaration data
+    only, so asking it imports no contribution code.
+    """
+    from astrid.core.generation.workflows import POINT
+
+    return {contribution.path.resolve()
+            for contribution in _extension_registry(registry).contributions(POINT)}
+
+
+def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
+    """Thin entries of every admitted ``vibecomfy.workflows`` contribution, per pack manifest.
+
+    Reads YAML only (no import, no hook), but offers only what the extension registry admits:
+    a manifest it refuses is never offered here, whichever step later resolves the entry.
     """
     try:
         from astrid.core.extensions.scopes import contribution_roots
@@ -73,6 +86,9 @@ def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
     # picking one silently would lose the other. The same pack seen again in a later root
     # is that pack's own override, so it still yields to the first.
     rows, excluded, owned = [], set(exclude), set()
+    # Admission is the registry's: a manifest it refuses (disabled, quarantined, experimental or
+    # shadowed) is never read, so selection is never offered a contribution the registry refuses.
+    admitted = _admitted_workflow_manifests()
     for root in roots:
         path = Path(root.path)
         if not path.is_dir():
@@ -86,6 +102,8 @@ def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
             if not folder.is_dir():
                 continue
             for manifest in sorted(folder.glob("*.y*ml")):
+                if manifest.resolve() not in admitted:
+                    continue
                 try:
                     data = _yaml(manifest)
                     ready = (manifest.parent / str(data["ready_root"])).resolve()
