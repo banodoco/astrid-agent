@@ -981,7 +981,7 @@ def test_wait_forever_is_explicit_and_storage_help_names_override():
     # test_unbounded_wait_requires_explicit_flag[arguments3] = ['--wait-forever'] (exit 2).
     # `--storage-name` IS live (`_parser()` registers it with help, `_claim` consumes it), so its
     # registration and help assertions are restored here rather than deleted. The sibling nodes
-    # [arguments0]/[arguments1] stay red on the Phase 0 ceiling (ci:C12, AG-P1).
+    # [arguments0]/[arguments1] stay red on the Phase 0 ceiling (ci:C66, AG-C142).
     parser = claim._parser()
     assert parser.parse_args(["--storage-name", "storage"]).storage_name == "storage"
     help_text = parser.format_help()
