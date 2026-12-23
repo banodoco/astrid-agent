@@ -7,7 +7,10 @@ time authority, non-rational timebase, duplicate/empty event ids, frozen-scalar
 out-of-range, dynamic-on-scalar, impure operator, unknown reducer/preset,
 empty sampling cells, unqualified target id and custom lowering). RS1.9 makes
 the sampling grouping host data and keeps every H3 term out of the SDK's own
-defaults; the last test scans that wire rather than this file's grammar.
+defaults; a scan reads that wire rather than this file's grammar. RS1.11 adds
+the strict-parsing refusals: a coerced scalar, a non-finite number, a tick
+outside the half-open timebase, an unknown or missing field by name, a
+duplicate curve tick and a removed time authority.
 
 CPU only: no host, no engine, no network, no rendering.
 """
@@ -356,3 +359,116 @@ def test_sdk_default_wire_carries_no_h3_term():
                 continue
             where = f"{owner.__name__}.{spec_field.name}"
             assert _h3_terms(str(spec_field.default)) == [], where
+
+
+# ---------------------------------------------------------------------------
+# RS1.11 — the parser never coerces a value and never drops a field (Finding 11)
+# ---------------------------------------------------------------------------
+
+
+def _envelope_dict() -> dict:
+    """A fresh, mutable copy of the worked-example envelope's serialized form."""
+    return _worked_example_envelope().to_dict()
+
+
+def _curve_envelope() -> sig.SignalEnvelope:
+    declaration = sig.SignalDeclaration(
+        id="energy_curve_v1", kind="curve", quantity="energy", time_authority="decoded_audio"
+    )
+    host = sig.HostFill(
+        source=sig.Source(digest="sha256:abc"),
+        timebase=sig.Timebase(sig.RationalRate(48000, 1), (0, 96000)),
+        made_by=sig.Provenance(action="rhythm.detect"),
+    )
+    return sig.build_envelope(
+        declaration, (sig.CurveKey(at=0, value=0.0), sig.CurveKey(at=4800, value=1.0)), host=host
+    )
+
+
+def test_rate_must_be_exact_integers_not_a_truncated_float():
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        sig.RationalRate.from_pair([29.97, 1])
+    assert excinfo.value.code == sig.COERCION_REFUSED
+
+
+def test_tick_must_be_an_exact_integer_not_a_truncated_float():
+    data = _envelope_dict()
+    data["events"][0]["at"] = 3000.9
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        sig.SignalEnvelope.from_dict(data)
+    assert excinfo.value.code == sig.COERCION_REFUSED
+
+
+def test_scalar_value_must_be_a_number_not_a_numeric_string():
+    data = _envelope_dict()
+    data["events"][0]["value"] = "0.5"
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        sig.SignalEnvelope.from_dict(data)
+    assert excinfo.value.code == sig.COERCION_REFUSED
+
+
+def test_non_finite_scalar_value_is_refused():
+    data = _envelope_dict()
+    data["events"][0]["value"] = float("nan")
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        sig.SignalEnvelope.from_dict(data)
+    assert excinfo.value.code == sig.NON_FINITE_NUMBER
+
+
+@pytest.mark.parametrize("at", [-1, 240000])
+def test_event_outside_the_timebase_is_refused(at):
+    data = _envelope_dict()
+    data["events"][0]["at"] = at
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        sig.SignalEnvelope.from_dict(data)
+    assert excinfo.value.code == sig.EVENT_OUT_OF_TIMEBASE
+
+
+def test_unknown_field_is_refused_by_name():
+    data = _envelope_dict()
+    data["mystery"] = 1
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        sig.SignalEnvelope.from_dict(data)
+    assert excinfo.value.code == sig.UNKNOWN_FIELD
+    assert "mystery" in excinfo.value.controls
+
+
+def test_duplicate_curve_ticks_are_refused_naming_both_keys():
+    declaration = sig.SignalDeclaration(
+        id="energy_curve_v1", kind="curve", quantity="energy", time_authority="decoded_audio"
+    )
+    host = sig.HostFill(
+        source=sig.Source(digest="sha256:abc"),
+        timebase=sig.Timebase(sig.RationalRate(48000, 1), (0, 96000)),
+        made_by=sig.Provenance(action="rhythm.detect"),
+    )
+    keys = (sig.CurveKey(at=4800, value=0.0), sig.CurveKey(at=4800, value=1.0))
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        sig.build_envelope(declaration, keys, host=host)
+    assert excinfo.value.code == sig.DUPLICATE_CURVE_TICK
+    assert excinfo.value.controls == ("keys[0]", "keys[1]")
+
+
+def test_event_object_inside_a_curve_is_refused():
+    data = _curve_envelope().to_dict()
+    data["keys"] = [{"id": "k1", "at": 0, "value": 1.0}]
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        sig.SignalEnvelope.from_dict(data)
+    assert excinfo.value.code == sig.UNKNOWN_FIELD
+    assert "id" in excinfo.value.controls
+
+
+def test_missing_normalization_range_is_refused_not_defaulted():
+    data = _envelope_dict()
+    del data["normalization"]["range"]
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        sig.SignalEnvelope.from_dict(data)
+    assert excinfo.value.code == sig.MISSING_NORMALIZATION_RANGE
+
+
+def test_removed_time_authority_is_refused_by_name():
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        sig.SignalDeclaration(
+            id="s", kind="events", quantity="q", time_authority="reference_media_time"
+        )
+    assert excinfo.value.code == sig.REMOVED_TIME_AUTHORITY

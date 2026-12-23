@@ -39,6 +39,11 @@ outside its declared domain is refused rather than clamped
 (``scalar_operation_out_of_range``); a dynamic binding sent to a scalar-only
 operation is refused before submission (``dynamic_binding_on_scalar``).
 
+Parsing is closed in the same way: ``from_dict`` refuses a value it would have
+to coerce (``coercion_refused``), a non-finite number, a cue outside the
+half-open timebase, and a field the contract does not name (``unknown_field``),
+so a parse never drops data and the round trip stays lossless.
+
 Authority: ``plans/149-composable-signals-and-modulation/plan.md``
 ("Developer extension surface", "One pipeline, three stages",
 "Pre-RS1 host-neutral resource contract") and
@@ -47,6 +52,7 @@ Authority: ``plans/149-composable-signals-and-modulation/plan.md``
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -81,6 +87,7 @@ __all__ = [
     "build_envelope",
     "operator",
     "signal",
+    "validate_curve",
     "validate_declaration",
     "validate_envelope",
     "validate_events",
@@ -107,6 +114,10 @@ NAMED_TIME_AUTHORITIES: tuple[str, ...] = ("decoded_audio", "cfr_video_frames")
 """Time authorities the plan names. The set is **open** — a producer MUST declare
 its authority rather than let a consumer infer one — but these are the two values
 in scope for v1 exact sync."""
+
+REMOVED_TIME_AUTHORITIES: tuple[str, ...] = ("reference_media_time",)
+"""Time authorities an earlier revision allowed and v1 removes. Declaring one is
+refused **by name** at authoring time; both consumers refuse it too."""
 
 TIMING_UNCERTAINTY_UNKNOWN = "unknown"
 """``timing_uncertainty`` is always ``unknown`` in the candidate: it MUST NOT be
@@ -153,6 +164,15 @@ UNQUALIFIED_TARGET_ID = "unqualified_target_id"
 MISSING_CUSTOM_LOWERING = "missing_custom_lowering"
 UNQUALIFIED_CUSTOM_LOWERING = "unqualified_custom_lowering"
 UNEXPECTED_CUSTOM_LOWERING = "unexpected_custom_lowering"
+COERCION_REFUSED = "coercion_refused"
+NON_FINITE_NUMBER = "non_finite_number"
+MALFORMED_FIELD = "malformed_field"
+UNKNOWN_FIELD = "unknown_field"
+MISSING_FIELD = "missing_field"
+MISSING_NORMALIZATION_RANGE = "missing_normalization_range"
+EVENT_OUT_OF_TIMEBASE = "event_out_of_timebase"
+DUPLICATE_CURVE_TICK = "duplicate_curve_tick"
+REMOVED_TIME_AUTHORITY = "removed_time_authority"
 
 
 class SignalContractError(ValueError):
@@ -191,6 +211,102 @@ def _refuse(
     fix: str | None = None,
 ) -> "SignalContractError":
     return SignalContractError(code, message, controls=controls, fix=fix)
+
+# ---------------------------------------------------------------------------
+# Strict parsing — the authoring surface never coerces and never drops a field
+# ---------------------------------------------------------------------------
+
+
+def _require_exact_fields(
+    data: Mapping[str, Any],
+    allowed: Iterable[str],
+    *,
+    where: str,
+    required: Iterable[str] = (),
+) -> None:
+    """Refuse an unknown field **by name**, and any missing required field.
+
+    The parsed shape is closed: a field the contract does not name is refused
+    rather than dropped, so a parse can never discard data silently and the
+    round trip is lossless.
+    """
+    allowed_set = set(allowed)
+    key_set = set(data)
+    unknown = sorted(key_set - allowed_set)
+    if unknown:
+        raise _refuse(
+            UNKNOWN_FIELD,
+            f"{where} has unknown field(s) {unknown}",
+            controls=tuple(unknown),
+            fix=f"use only the declared fields {sorted(allowed_set)}",
+        )
+    missing = sorted(set(required) - key_set)
+    if missing:
+        raise _refuse(
+            MISSING_FIELD,
+            f"{where} is missing required field(s) {missing}",
+            controls=tuple(missing),
+            fix=f"supply every required field: {sorted(set(required))}",
+        )
+
+
+def _require_int(value: Any, *, field: str) -> int:
+    """An exact ``int``. A float, bool, string or non-finite number is refused, never coerced."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _refuse(
+            COERCION_REFUSED,
+            f"{field} must be an int, got {type(value).__name__} ({value!r})",
+            controls=(field,),
+            fix="declare an exact integer; the parser never truncates a float or parses one from text",
+        )
+    return value
+
+
+def _require_str(value: Any, *, field: str) -> str:
+    """An exact ``str``. Any other type is refused, never rendered."""
+    if not isinstance(value, str):
+        raise _refuse(
+            COERCION_REFUSED,
+            f"{field} must be a string, got {type(value).__name__} ({value!r})",
+            controls=(field,),
+            fix="declare a string",
+        )
+    return value
+
+
+def _require_finite_number(value: Any, *, field: str) -> float:
+    """An exact finite ``int``/``float``. bool, string, NaN and infinity are refused."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _refuse(
+            COERCION_REFUSED,
+            f"{field} must be a number, got {type(value).__name__} ({value!r})",
+            controls=(field,),
+            fix="declare a number; the parser never parses one from text",
+        )
+    number = float(value)
+    if not math.isfinite(number):
+        raise _refuse(
+            NON_FINITE_NUMBER,
+            f"{field} must be finite, got {value!r}",
+            controls=(field,),
+            fix="declare a finite number",
+        )
+    return number
+
+
+def _require_int_pair(value: Any, *, field: str) -> tuple[int, int]:
+    """An exact two-integer pair, such as a rate or a closed range."""
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence) or len(value) != 2:
+        raise _refuse(
+            MALFORMED_FIELD,
+            f"{field} must be a two-element pair, got {value!r}",
+            controls=(field,),
+            fix="declare exactly two integers",
+        )
+    return (
+        _require_int(value[0], field=f"{field}[0]"),
+        _require_int(value[1], field=f"{field}[1]"),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -240,13 +356,16 @@ class RationalRate:
 
     @classmethod
     def from_pair(cls, pair: Sequence[int]) -> "RationalRate":
-        if len(pair) != 2:
+        if isinstance(pair, (str, bytes)) or not isinstance(pair, Sequence) or len(pair) != 2:
             raise _refuse(
                 NON_RATIONAL_TIMEBASE,
-                f"rate {list(pair)!r} is not a [numerator, denominator] pair",
+                f"rate {pair!r} is not a [numerator, denominator] pair",
                 fix="declare the rate as [numerator, denominator]",
             )
-        return cls(int(pair[0]), int(pair[1]))
+        return cls(
+            _require_int(pair[0], field="rate[0]"),
+            _require_int(pair[1], field="rate[1]"),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,6 +377,18 @@ class Timebase:
 
     def __post_init__(self) -> None:
         start, end = self.range
+        if (
+            isinstance(start, bool)
+            or not isinstance(start, int)
+            or isinstance(end, bool)
+            or not isinstance(end, int)
+        ):
+            raise _refuse(
+                MALFORMED_FIELD,
+                f"timebase range {self.range!r} must be two integers",
+                controls=("timebase.range",),
+                fix="declare the range as [start, end] integers",
+            )
         if start >= end:
             raise _refuse(
                 NON_RATIONAL_TIMEBASE,
@@ -273,8 +404,13 @@ class Timebase:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "Timebase":
-        rng = data.get("range") or (0, 0)
-        return cls(RationalRate.from_pair(data["rate"]), (int(rng[0]), int(rng[1])))
+        _require_exact_fields(
+            data, ("rate", "range"), where="timebase", required=("rate", "range")
+        )
+        return cls(
+            RationalRate.from_pair(data["rate"]),
+            _require_int_pair(data["range"], field="timebase.range"),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -304,7 +440,18 @@ class Source:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "Source":
-        return cls(data["digest"], data.get("stream"), data.get("decode_policy"))
+        _require_exact_fields(
+            data, ("digest", "stream", "decode_policy"), where="source", required=("digest",)
+        )
+        stream = data.get("stream")
+        decode_policy = data.get("decode_policy")
+        return cls(
+            _require_str(data["digest"], field="source.digest"),
+            None if stream is None else _require_str(stream, field="source.stream"),
+            None
+            if decode_policy is None
+            else _require_str(decode_policy, field="source.decode_policy"),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -320,7 +467,23 @@ class Provenance:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "Provenance":
-        return cls(data["action"], data.get("digest"), dict(data.get("settings") or {}))
+        _require_exact_fields(
+            data, ("action", "digest", "settings"), where="made_by", required=("action",)
+        )
+        settings = data.get("settings")
+        if settings is not None and not isinstance(settings, Mapping):
+            raise _refuse(
+                MALFORMED_FIELD,
+                f"made_by.settings must be an object, got {type(settings).__name__}",
+                controls=("made_by.settings",),
+                fix="declare settings as a JSON object",
+            )
+        digest = data.get("digest")
+        return cls(
+            _require_str(data["action"], field="made_by.action"),
+            None if digest is None else _require_str(digest, field="made_by.digest"),
+            dict(settings or {}),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,8 +498,18 @@ class Normalization:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "Normalization":
-        rng = data.get("range") or (0, 0)
-        return cls((int(rng[0]), int(rng[1])), data.get("rule", "min_max"))
+        _require_exact_fields(data, ("range", "rule"), where="normalization")
+        if "range" not in data:
+            raise _refuse(
+                MISSING_NORMALIZATION_RANGE,
+                "normalization.range is required; it is never silently defaulted to [0, 0]",
+                controls=("normalization.range",),
+                fix="declare the normalization range the producer measured",
+            )
+        return cls(
+            _require_int_pair(data["range"], field="normalization.range"),
+            _require_str(data.get("rule", "min_max"), field="normalization.rule"),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,7 +530,18 @@ class ParameterControl:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ParameterControl":
-        return cls(data["name"], data["kind"], data.get("label"), data.get("default"))
+        _require_exact_fields(
+            data,
+            ("name", "kind", "label", "default"),
+            where="parameter",
+            required=("name", "kind"),
+        )
+        return cls(
+            _require_str(data["name"], field="parameter.name"),
+            _require_str(data["kind"], field="parameter.kind"),
+            data.get("label"),
+            data.get("default"),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -387,11 +571,25 @@ class HostFill:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "HostFill":
+        _require_exact_fields(
+            data,
+            ("source", "timebase", "made_by", "settings", "parameters"),
+            where="host fill",
+            required=("source", "timebase", "made_by"),
+        )
+        settings = data.get("settings")
+        if settings is not None and not isinstance(settings, Mapping):
+            raise _refuse(
+                MALFORMED_FIELD,
+                f"host fill settings must be an object, got {type(settings).__name__}",
+                controls=("settings",),
+                fix="declare settings as a JSON object",
+            )
         return cls(
             source=Source.from_dict(data["source"]),
             timebase=Timebase.from_dict(data["timebase"]),
             made_by=Provenance.from_dict(data["made_by"]),
-            settings=dict(data.get("settings") or {}),
+            settings=dict(settings or {}),
             parameters=tuple(ParameterControl.from_dict(p) for p in data.get("parameters") or ()),
         )
 
@@ -415,7 +613,14 @@ class SignalEvent:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "SignalEvent":
-        return cls(str(data["id"]), int(data["at"]), float(data["value"]))
+        _require_exact_fields(
+            data, ("id", "at", "value"), where="event", required=("id", "at", "value")
+        )
+        return cls(
+            _require_str(data["id"], field="event.id"),
+            _require_int(data["at"], field="event.at"),
+            _require_finite_number(data["value"], field="event.value"),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -430,7 +635,11 @@ class CurveKey:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "CurveKey":
-        return cls(int(data["at"]), float(data["value"]))
+        _require_exact_fields(data, ("at", "value"), where="curve key", required=("at", "value"))
+        return cls(
+            _require_int(data["at"], field="curve_key.at"),
+            _require_finite_number(data["value"], field="curve_key.value"),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -561,12 +770,73 @@ class SignalEnvelope:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "SignalEnvelope":
-        kind = str(data["kind"])
+        _require_exact_fields(
+            data,
+            (
+                "schema",
+                "id",
+                "kind",
+                "source",
+                "time_authority",
+                "timebase",
+                "quantity",
+                "unit",
+                "normalization",
+                "observation_resolution",
+                "timing_uncertainty",
+                "made_by",
+                "settings",
+                "parameters",
+                "events",
+                "keys",
+            ),
+            where="envelope",
+            required=(
+                "id",
+                "kind",
+                "source",
+                "time_authority",
+                "timebase",
+                "quantity",
+                "unit",
+                "normalization",
+                "made_by",
+            ),
+        )
+        kind = _require_str(data["kind"], field="kind")
         if kind == "events":
+            if "keys" in data:
+                raise _refuse(
+                    MALFORMED_FIELD,
+                    "an events envelope carries 'events', never 'keys'",
+                    controls=("events", "keys"),
+                    fix="drop 'keys', or use kind: curve",
+                )
+            if "events" not in data:
+                raise _refuse(
+                    MISSING_FIELD,
+                    "an events envelope must carry 'events'",
+                    controls=("events",),
+                    fix="supply the events list (use [] for none)",
+                )
             payload: tuple[Any, ...] = tuple(
                 SignalEvent.from_dict(e) for e in data.get("events") or ()
             )
         elif kind == "curve":
+            if "events" in data:
+                raise _refuse(
+                    MALFORMED_FIELD,
+                    "a curve envelope carries 'keys', never 'events'",
+                    controls=("keys", "events"),
+                    fix="drop 'events', or use kind: events",
+                )
+            if "keys" not in data:
+                raise _refuse(
+                    MISSING_FIELD,
+                    "a curve envelope must carry 'keys'",
+                    controls=("keys",),
+                    fix="supply the keys list (use [] for none)",
+                )
             payload = tuple(CurveKey.from_dict(k) for k in data.get("keys") or ())
         else:
             raise _refuse(
@@ -574,22 +844,38 @@ class SignalEnvelope:
                 f"signal kind {kind!r} is not one of {list(SIGNAL_KINDS)}",
                 fix="use kind: events or kind: curve",
             )
+        observation_resolution = data.get("observation_resolution")
+        if observation_resolution is not None:
+            observation_resolution = _require_int(
+                observation_resolution, field="observation_resolution"
+            )
+        settings = data.get("settings")
+        if settings is not None and not isinstance(settings, Mapping):
+            raise _refuse(
+                MALFORMED_FIELD,
+                f"envelope.settings must be an object, got {type(settings).__name__}",
+                controls=("settings",),
+                fix="declare settings as a JSON object",
+            )
         envelope = cls(
-            id=str(data["id"]),
+            id=_require_str(data["id"], field="id"),
             kind=kind,
             source=Source.from_dict(data["source"]),
-            time_authority=str(data["time_authority"]),
+            time_authority=_require_str(data["time_authority"], field="time_authority"),
             timebase=Timebase.from_dict(data["timebase"]),
-            quantity=str(data["quantity"]),
-            unit=str(data["unit"]),
+            quantity=_require_str(data["quantity"], field="quantity"),
+            unit=_require_str(data["unit"], field="unit"),
             normalization=Normalization.from_dict(data["normalization"]),
-            observation_resolution=data.get("observation_resolution"),
-            timing_uncertainty=str(data.get("timing_uncertainty", TIMING_UNCERTAINTY_UNKNOWN)),
+            observation_resolution=observation_resolution,
+            timing_uncertainty=_require_str(
+                data.get("timing_uncertainty", TIMING_UNCERTAINTY_UNKNOWN),
+                field="timing_uncertainty",
+            ),
             payload=payload,
             made_by=Provenance.from_dict(data["made_by"]),
-            settings=dict(data.get("settings") or {}),
+            settings=dict(settings or {}),
             parameters=tuple(ParameterControl.from_dict(p) for p in data.get("parameters") or ()),
-            schema=str(data.get("schema", SIGNAL_SCHEMA)),
+            schema=_require_str(data.get("schema", SIGNAL_SCHEMA), field="schema"),
         )
         validate_envelope(envelope)
         return envelope
@@ -662,6 +948,14 @@ def validate_declaration(declaration: SignalDeclaration) -> None:
             "every @signal must declare time_authority; it is never inferred",
             controls=("time_authority",),
             fix="pass time_authority=decoded_audio|cfr_video_frames|...",
+        )
+
+    if declaration.time_authority in REMOVED_TIME_AUTHORITIES:
+        raise _refuse(
+            REMOVED_TIME_AUTHORITY,
+            f"time authority {declaration.time_authority!r} was removed in v1",
+            controls=(declaration.time_authority,),
+            fix="declare decoded_audio or cfr_video_frames",
         )
 
 
@@ -737,8 +1031,47 @@ def validate_envelope(envelope: SignalEnvelope) -> None:
             controls=("timing_uncertainty",),
             fix="never infer uncertainty from resolution or time authority; leave it unknown",
         )
+    start, end = envelope.timebase.range
     if envelope.kind == "events":
         validate_events(envelope.payload)  # type: ignore[arg-type]
+        _validate_spans(envelope.payload, start, end, where="events")
+    else:
+        validate_curve(envelope.payload, envelope.timebase)  # type: ignore[arg-type]
+
+
+def _validate_spans(
+    payload: Sequence[Any], start: int, end: int, *, where: str
+) -> None:
+    """Every payload tick is finite and inside the half-open timebase range ``[start, end)``."""
+    for index, item in enumerate(payload):
+        at = _require_int(item.at, field=f"{where}[{index}].at")
+        _require_finite_number(item.value, field=f"{where}[{index}].value")
+        if not start <= at < end:
+            raise _refuse(
+                EVENT_OUT_OF_TIMEBASE,
+                f"{where}[{index}] at tick {at} is outside the timebase [{start}, {end})",
+                controls=(f"{where}[{index}]", "timebase.range"),
+                fix="place the cue inside the declared timebase range, or widen the timebase",
+            )
+
+
+def validate_curve(keys: Sequence[CurveKey], timebase: Timebase) -> None:
+    """Curve keys are finite, unique and inside the timebase range.
+
+    Two keys at one tick are refused rather than merged, so a curve can never
+    silently drop or overwrite an authored value.
+    """
+    _validate_spans(keys, timebase.range[0], timebase.range[1], where="keys")
+    seen: dict[int, int] = {}
+    for index, key in enumerate(keys):
+        if key.at in seen:
+            raise _refuse(
+                DUPLICATE_CURVE_TICK,
+                f"two curve keys share tick {key.at}",
+                controls=(f"keys[{seen[key.at]}]", f"keys[{index}]"),
+                fix="give each curve key its own tick; keys are never merged silently",
+            )
+        seen[key.at] = index
 
 
 def validate_scalar_operation(
