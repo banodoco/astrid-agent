@@ -1,0 +1,8 @@
+{
+  "repository": "banodoco/Steerable-Motion",
+  "branch": "release/18/main",
+  "revision": "0a9f98e5d621be274ddefa69f405a929ee8fd4a9",
+  "path": "extensions/points/provider.schema.json",
+  "sha256": "002d2feebc7ac386dfe2be1f953afe5eb79eede7fd89c8b2e8ad10f4ec4ad89c",
+  "note": "Canonical Steerable-Motion provider schema; the Agent host-snapshot copy at tests/fixtures/steerable_motion/steerable_motion/extensions/points/provider.schema.json is generated from exactly these bytes."
+}

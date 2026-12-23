@@ -1,11 +1,11 @@
 {
   "schema": "astrid.installed-stock-baseline/v1",
   "digest_rule": "pack-tree-v1",
-  "group_tree": "e22172328990c17255025510acce0c9be94180df",
+  "group_tree": "ee5b8b02e0aef42f06aa22ef899eac2d27d00c42",
   "packs": {
     "steerable_motion": {
-      "digest": "c7ba194b980654123244442120446f54a580890198496e65941a8c19f694cf90",
-      "tree": "7e0ec79a147cf062f1d7b160725962a419d21ed1",
+      "digest": "3c09a0485b953f9a21208bcc3d2f9e29074d1b087f64b0a74912c5819a9714a1",
+      "tree": "791e37a72ae1346ec3533a9fd0d94a4860c65b6a",
       "files": 86
     },
     "nkd": {
@@ -22,7 +22,7 @@
   "source": {
     "repository": "banodoco/Steerable-Motion",
     "branch": "release/18/main",
-    "commit": "eb478967fc9dc7b07663528009fccac3b03641da",
+    "commit": "0a9f98e5d621be274ddefa69f405a929ee8fd4a9",
     "host": "repository root without subpacks/ and tests/",
     "children": {
       "nkd": "subpacks/nkd",
