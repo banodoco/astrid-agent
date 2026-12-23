@@ -62,6 +62,22 @@ def tuple_pins(source_root):
         for directory in remote_placement.SOURCE_DIRS}
 
 
+#: The exact ``task`` field in generated job metadata. Its value is an opaque
+#: 32-character lowercase hex, so the forbidden port digits may occur inside
+#: it by chance; only that exact field value is excluded from the port check.
+_TASK_ID_FIELD_RE = re.compile(r'("task"\s*:\s*")[0-9a-f]{32}(")')
+
+
+def _assert_no_forbidden_port(detached):
+    """Refuse a ``--port`` flag or the pod door port in a generation command.
+
+    The digits inside a valid ``task`` field value above are the only
+    excluded occurrence; the same digits anywhere else still fail.
+    """
+    assert "--port" not in detached
+    assert "17340" not in _TASK_ID_FIELD_RE.sub(r"\1\2", detached)
+
+
 class MachineProviderHTTP:
     """RunPod GraphQL/REST and pod-agent contracts for the machine route."""
 
@@ -373,7 +389,7 @@ class MachineProviderHTTP:
         argv = shlex.split(next(line for line in detached.splitlines() if "--placement local" in line).split(" > ")[0])
         assert argv[1] == "generate" and argv[3:5] == ["--placement", "local"], argv
         assert self.expect_entry is None or argv[2] == self.expect_entry, argv
-        assert "17340" not in detached and "--port" not in detached
+        _assert_no_forbidden_port(detached)
         root = argv[argv.index("--job") + 1].rsplit("/", 1)[0]
         job = json.loads(self.files[root + "/job.json"])
         assert f"export ASTRID_PACKS_PATH={root}/selection/packs" in detached
@@ -798,6 +814,7 @@ def _machines_json(capsys):
     return json.loads(capsys.readouterr().out)
 
 
+@pytest.mark.timeout(300)  # measured 80.32 s local, 0fe6d1f3
 def test_cold_run_then_warm_second_run_reuses_the_machine(journey):
     j = journey
     s = j.start()
@@ -863,6 +880,7 @@ def test_cold_run_then_warm_second_run_reuses_the_machine(journey):
     assert order[:2] == ["pod-delete", "pod-404"]
 
 
+@pytest.mark.timeout(300)  # measured 58.78 s local, 0fe6d1f3
 def test_resolved_runpod_policy_controls_the_claim_and_warm_hold(journey):
     j = journey
     state = j.start(gpu_types=["gpu-exact"])
@@ -878,6 +896,7 @@ def test_resolved_runpod_policy_controls_the_claim_and_warm_hold(journey):
 
 @pytest.mark.parametrize("placement", ["runpod", {"kind": "runpod", "policy": {"idle_timeout_s": 300}}],
                          ids=["default", "explicit"])
+@pytest.mark.timeout(300)  # measured 71.52 s local, 0fe6d1f3
 def test_paid_idle_bound_caps_placement_and_reports_effective_timeout(journey, placement):
     from astrid.sdk.generation import _runpod_operation
     j = journey
@@ -902,6 +921,7 @@ def test_paid_idle_bound_caps_placement_and_reports_effective_timeout(journey, p
     _released(state["provider"], j.release())
 
 
+@pytest.mark.timeout(300)  # measured 70.68 s local, 0fe6d1f3
 def test_overridden_gpu_lease_remains_manageable_with_saved_preferences(journey):
     from astrid.sdk.generation import _runpod_operation
     j = journey
@@ -917,9 +937,11 @@ def test_overridden_gpu_lease_remains_manageable_with_saved_preferences(journey)
     _released(state["provider"], j.release())
 
 
-def test_a_failed_reset_releases_the_pod_instead_of_settling_it(journey):
+@pytest.mark.timeout(300)  # measured 56.92 s local, 0fe6d1f3
+def test_a_failed_reset_releases_the_pod_instead_of_settling_it(journey, monkeypatch):
     """T5f: the outputs are delivered, but a pod whose reset failed is never left warm."""
     j = journey
+    captured = _capture_timing_collectors(monkeypatch)
     s = j.start()
     j.claim()
     provider = s["provider"]
@@ -928,6 +950,9 @@ def test_a_failed_reset_releases_the_pod_instead_of_settling_it(journey):
     assert first.ok, first.to_dict()
     delivered = deliver_generation(first, client=s["client"], out=j.tmp / "first", project=s["project"])
     assert Path(delivered["image_paths"][0]).read_bytes() == provider.image
+    machine = s["client"].tasks.show(first.task_id).data["result"]["machine"]
+    _published_timing_ok(machine["timing"])
+    _timing_ok(_completed_timing(captured, machine["timing"]))
     record = j.record()
     _released(provider, record)
     assert record["lease"]["ended"] == "reset_failed" and record["lease"]["job"]["state"] == "exited"
@@ -936,6 +961,7 @@ def test_a_failed_reset_releases_the_pod_instead_of_settling_it(journey):
     assert order[-3:] == ["fetch-manifest", "reset", "pod-delete"]
 
 
+@pytest.mark.timeout(300)  # measured 68.49 s local, 0fe6d1f3
 def test_a_custody_change_refuses_warm_reuse(journey):
     j = journey
     s = j.start(volume=VOLUME)
@@ -1121,6 +1147,7 @@ def _install(tmp_path, monkeypatch, pack_id, entry):
     return source
 
 
+@pytest.mark.timeout(300)  # measured 98.81 s local, 0fe6d1f3
 def test_an_installed_pack_entry_and_an_as_entry_user_entry_run_on_the_machine(journey, monkeypatch):
     """T5e (a) and (b): the selection ships; the pod resolves both entries from it only."""
     from vibecomfy.entries import entries_dir, import_as_entry
@@ -1169,6 +1196,7 @@ def test_an_entry_from_a_pack_outside_the_active_selection_is_refused_before_the
     assert not [e for e in provider.events if e[0] == "graphql" and "podFindAndDeployOnDemand" in e[1]]
 
 
+@pytest.mark.timeout(300)  # measured 58.79 s local, 0fe6d1f3
 def test_a_workflow_file_job_runs_on_the_machine_without_a_named_entry(journey):
     """T5g: a one-off workflow file (describe_workflow id 'workflow') is a bundle-only job."""
     j = journey
@@ -1191,6 +1219,7 @@ def test_a_workflow_file_job_runs_on_the_machine_without_a_named_entry(journey):
 
 
 @pytest.mark.parametrize("cold_owner", [False, True])
+@pytest.mark.timeout(300)  # measured 65.11 s local, 0fe6d1f3
 def test_machine_cli_release_binds_requested_id_through_runtime_to_owner(journey, monkeypatch, capsys, cold_owner):
     """A stale CLI journal cannot authorize releasing the host's replacement pod."""
     from contextlib import contextmanager
@@ -1229,6 +1258,7 @@ def test_machine_cli_release_binds_requested_id_through_runtime_to_owner(journey
     assert state["provider"].deploys == 1
 
 
+@pytest.mark.timeout(300)  # measured 66.47 s local, 0fe6d1f3
 def test_machine_cli_keep_then_release_uses_the_retained_owner(journey, monkeypatch, capsys):
     from contextlib import contextmanager
     from astrid.core import machines_cli
@@ -1267,6 +1297,7 @@ def test_machine_cli_keep_then_release_uses_the_retained_owner(journey, monkeypa
     _released(state["provider"], j.record())
 
 
+@pytest.mark.timeout(300)  # measured 64.58 s local, 0fe6d1f3
 def test_machine_cli_claim_then_generate_reuses_pod_and_paid_expiry(journey, monkeypatch, capsys):
     from contextlib import contextmanager
     from astrid.core import machines_cli
@@ -1306,6 +1337,7 @@ def test_machine_cli_claim_then_generate_reuses_pod_and_paid_expiry(journey, mon
     _released(state["provider"], j.release())
 
 
+@pytest.mark.timeout(300)  # measured 67.6 s local, 0fe6d1f3
 def test_machine_claim_quote_after_owner_loss_refuses_without_releasing_custody(journey):
     j = journey
     state = j.start()
@@ -1353,23 +1385,70 @@ def _timing_ok(block):
             <= stamps["job_started_at"] <= stamps["job_ended_at"] <= stamps["released_at"])
 
 
-def test_a_successful_job_carries_the_phase_timing_block_and_no_receipt(journey):
+def _published_timing_ok(block):
+    """The block as published: CT-6 defers reset until after terminal
+    publication, so it ends at ``job_ended_at`` with no release stamp yet."""
+    assert block["schema"] == "astrid.generation.phase-timing.v1"
+    stamps = block["stamps"]
+    assert "capacity_wait_started_at" not in stamps
+    assert block["phases"]["capacity_wait"] is None
+    assert "released_at" not in stamps, "release stamp preceded deferred cleanup"
+    assert (stamps["claimed_at"] <= stamps["preparation_ended_at"]
+            <= stamps["job_started_at"] <= stamps["job_ended_at"])
+
+
+def _capture_timing_collectors(monkeypatch):
+    """Observe the real PhaseTiming collectors the host creates for jobs."""
+    from astrid.core.execution import phase_timing
+
+    captured = []
+
+    class _Capturing(phase_timing.PhaseTiming):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            captured.append(self)
+
+    monkeypatch.setattr(phase_timing, "PhaseTiming", _Capturing)
+    return captured
+
+
+def _completed_timing(captured, published):
+    """Bounded observation of the same job's collector through deferred
+    cleanup: stamps must match the published block, then gain released_at."""
+    published_stamps = published["stamps"]
+    deadline = time.monotonic() + 60
+    while True:
+        for collector in captured:
+            stamps = collector.block()["stamps"]
+            if "released_at" in stamps and all(
+                    stamps.get(name) == value for name, value in published_stamps.items()):
+                return collector.block()
+        assert time.monotonic() < deadline, "deferred cleanup never stamped released_at"
+        time.sleep(0.05)
+
+
+@pytest.mark.timeout(300)  # measured 63.78 s local, 0fe6d1f3
+def test_a_successful_job_carries_the_phase_timing_block_and_no_receipt(journey, monkeypatch):
     j = journey
+    captured = _capture_timing_collectors(monkeypatch)
     s = j.start()
     j.claim()
     first = j.image()
     assert first.ok, first.to_dict()
     machine = s["client"].tasks.show(first.task_id).data["result"]["machine"]
-    _timing_ok(machine["timing"])
+    _published_timing_ok(machine["timing"])
     assert machine["timing"]["phases"]["collection"]["seconds"] is not None
     assert _receipts()[1] == []
+    _timing_ok(_completed_timing(captured, machine["timing"]))
     _released(s["provider"], j.release())
 
 
-def test_an_execution_failure_writes_a_receipt_and_both_records_carry_timing(journey):
+@pytest.mark.timeout(300)  # measured 70.9 s local, 0fe6d1f3
+def test_an_execution_failure_writes_a_receipt_and_both_records_carry_timing(journey, monkeypatch):
     from astrid.core._shared import run_logs
 
     j = journey
+    captured = _capture_timing_collectors(monkeypatch)
     s = j.start()
     j.claim()
     s["provider"].job_failure = (1, (FRAME + json.dumps({"code": "generation_failed", "category": "execution"}) + "\n").encode())
@@ -1383,10 +1462,12 @@ def test_an_execution_failure_writes_a_receipt_and_both_records_carry_timing(jou
     assert receipt["collection"]["bytes"] == 0
     assert receipt["collection"]["cap_bytes"] == run_logs.CAP_BYTES
     assert receipt["files"] == []
-    _timing_ok(receipt["timing"])
+    _published_timing_ok(receipt["timing"])
+    _timing_ok(_completed_timing(captured, receipt["timing"]))
     _released(s["provider"], j.release())
 
 
+@pytest.mark.timeout(300)  # measured 69.11 s local, 0fe6d1f3
 def test_a_pod_validation_exit_writes_a_workflow_validation_receipt(journey):
     j = journey
     s = j.start()
@@ -1399,6 +1480,7 @@ def test_a_pod_validation_exit_writes_a_workflow_validation_receipt(journey):
     _released(s["provider"], j.release())
 
 
+@pytest.mark.timeout(300)  # measured 57.97 s local, 0fe6d1f3
 def test_a_manifest_digest_mismatch_writes_an_output_collection_receipt(journey):
     j = journey
     s = j.start()
@@ -1423,6 +1505,7 @@ def test_no_stock_writes_a_no_machine_receipt(journey):
     assert receipt["identity"]["machine_id"] is None
 
 
+@pytest.mark.timeout(300)  # measured 64.47 s local, 0fe6d1f3
 def test_generate_failure_prints_the_journey_receipt(journey, capsys):
     from astrid.core.generation.cli import main as generate
 
@@ -1437,3 +1520,70 @@ def test_generate_failure_prints_the_journey_receipt(journey, capsys):
     assert generate(["failure", "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == on_disk
     _released(s["provider"], j.release())
+
+
+# -- Deterministic tests for the detached-command port check -------------------
+
+_COLLIDING_TASK_ID = "a" * 10 + "17340" + "b" * 17  # 32 lowercase hex chars
+
+
+def _detached_with_metadata(metadata, extra=""):
+    return (f"/opt/astrid/bin/python -c 'write-active-job' '{json.dumps(metadata)}' "
+            f"active-job.json {extra}").strip()
+
+
+@pytest.mark.parametrize("field", ["task"])
+def test_task_id_containing_the_forbidden_port_digits_passes(field):
+    assert len(_COLLIDING_TASK_ID) == 32 and "17340" in _COLLIDING_TASK_ID
+    text = _detached_with_metadata({"run_id": "run-1", field: _COLLIDING_TASK_ID},
+                                   "generate cpu-image --placement local")
+    _assert_no_forbidden_port(text)
+
+
+@pytest.mark.parametrize("field", ["task_id", "kernel_task_id"])
+def test_colliding_digits_under_a_task_id_field_fail(field):
+    assert len(_COLLIDING_TASK_ID) == 32 and "17340" in _COLLIDING_TASK_ID
+    text = _detached_with_metadata({"run_id": "run-1", field: _COLLIDING_TASK_ID},
+                                   "generate cpu-image --placement local")
+    with pytest.raises(AssertionError):
+        _assert_no_forbidden_port(text)
+
+
+def test_real_port_elsewhere_fails_even_alongside_a_colliding_task_id():
+    assert len(_COLLIDING_TASK_ID) == 32 and "17340" in _COLLIDING_TASK_ID
+    text = _detached_with_metadata({"task": _COLLIDING_TASK_ID}, "export DOOR_PORT=17340")
+    with pytest.raises(AssertionError):
+        _assert_no_forbidden_port(text)
+
+
+def test_port_flag_fails_even_with_a_colliding_task_id():
+    assert len(_COLLIDING_TASK_ID) == 32 and "17340" in _COLLIDING_TASK_ID
+    text = _detached_with_metadata({"task": _COLLIDING_TASK_ID}, "generate cpu-image --port 8000")
+    with pytest.raises(AssertionError):
+        _assert_no_forbidden_port(text)
+
+
+def test_port_in_a_url_fails_even_with_a_colliding_task_id():
+    assert len(_COLLIDING_TASK_ID) == 32 and "17340" in _COLLIDING_TASK_ID
+    text = _detached_with_metadata({"task": _COLLIDING_TASK_ID}, "curl https://pod.invalid:17340/jobs")
+    with pytest.raises(AssertionError):
+        _assert_no_forbidden_port(text)
+
+
+def test_colliding_digits_in_a_wrong_field_fail():
+    assert len(_COLLIDING_TASK_ID) == 32 and "17340" in _COLLIDING_TASK_ID
+    text = _detached_with_metadata({"run_id": _COLLIDING_TASK_ID})
+    with pytest.raises(AssertionError):
+        _assert_no_forbidden_port(text)
+
+
+@pytest.mark.parametrize(("task_id", "expected_len"), [
+    ("a" * 9 + "17340" + "b" * 17, 31),
+    ("a" * 11 + "17340" + "b" * 17, 33),
+    (_COLLIDING_TASK_ID.upper(), 32),
+    ("a" * 10 + "17340" + "b" * 16 + "g", 32),
+], ids=["31-chars", "33-chars", "uppercase", "non-hex"])
+def test_malformed_task_id_containing_the_port_digits_fails(task_id, expected_len):
+    assert len(task_id) == expected_len and "17340" in task_id
+    with pytest.raises(AssertionError):
+        _assert_no_forbidden_port(_detached_with_metadata({"task": task_id}))

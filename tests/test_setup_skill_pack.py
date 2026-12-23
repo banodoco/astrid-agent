@@ -39,7 +39,7 @@ def test_generic_sync_name_preserves_existing_targets(tmp_path):
     units = [d for d in [*mains, *list_extras(mains)] if d.pack_id != "setup"]
     # Plan 59 declared the six added skills (01ced7b73, b2fe72bbe, 22b75ed34); the bundled
     # H3 generator and its Retake skills left with the steerable_motion pack (Plan 141).
-    expected_ids = {"_core", "developer", "developer-fast-iteration",
+    expected_ids = {"_core", "cloud_tools", "developer", "developer-fast-iteration",
                     "developer-releasing", "generation", "local", "rendering",
                     "runpod", "timeline", "timeline-editing", "timeline-narrated", "timeline-review",
                     "timeline-series", "timeline-shots", "timeline-show", "timeline-transcripts",
