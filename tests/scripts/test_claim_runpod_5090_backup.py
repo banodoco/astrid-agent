@@ -974,15 +974,19 @@ def test_active_claim_handle_refuses_before_any_provider_boundary(
 
 
 def test_wait_forever_is_explicit_and_storage_help_names_override():
-    # D5: only the `--wait-forever` half is retired (Plan 91 AG-P1). An unbounded wait is
-    # `--max-wait-seconds 0` since 30af70b47, and the removed flag is refused by
-    # test_unbounded_wait_requires_explicit_flag[arguments2] (green). `--storage-name` is live
-    # (`_parser()` registers it, `_claim` consumes it), so its assertion is restored here rather
-    # than deleted. The sibling nodes [arguments0]/[arguments1] stay red on the Phase 0 ceiling
-    # (ci:C12, AG-P1).
+    # D5 (Plan 91 AG-P1g): the support line is current behaviour only, and "a test of something
+    # users do today is never deleted for being hard to fix". `--wait-forever` no longer exists in
+    # the live parser (dropped by the GPU-Agent-source imports d4ab21d20 / a9277a1ff), so only
+    # that half is retired; its removal is pinned by
+    # test_unbounded_wait_requires_explicit_flag[arguments3] = ['--wait-forever'] (exit 2).
+    # `--storage-name` IS live (`_parser()` registers it with help, `_claim` consumes it), so its
+    # registration and help assertions are restored here rather than deleted. The sibling nodes
+    # [arguments0]/[arguments1] stay red on the Phase 0 ceiling (ci:C12, AG-P1).
     parser = claim._parser()
     assert parser.parse_args(["--storage-name", "storage"]).storage_name == "storage"
-    assert "--storage-name" in parser.format_help()
+    help_text = parser.format_help()
+    assert '--storage-name' in help_text
+    assert 'existing network volume name or ID' in help_text
 
 
 @pytest.mark.parametrize('transport,phase', [
@@ -1076,6 +1080,7 @@ def test_new_allocation_failure_releases_exact_unactivated_pod(
 @pytest.mark.parametrize('arguments', [
     ['--max-wait-seconds', '0'], ['--max-wait-seconds', '-1'],
     ['--max-wait-seconds', '1', '--wait-forever'],
+    ['--wait-forever'],
 ])
 def test_unbounded_wait_requires_explicit_flag(arguments):
     with pytest.raises(SystemExit, match='2'):
