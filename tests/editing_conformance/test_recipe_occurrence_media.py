@@ -524,3 +524,30 @@ def test_noninteger_positive_speed_preserves_source_units_and_half_open_boundary
     plain['args']['row']['at'] = 7.001
     with pytest.raises(CommandError, match='exceeds occurrence'):
         execute(bundle, [plain], verified_media=verified)
+
+
+def _frame_exact_boundary_case(hold):
+    # A 62/24 s shot is stored as 2583 whole milliseconds. The exact-second
+    # range ending at the shot length must still fit that stored length.
+    document, _old, new, verified = inputs('video')
+    bundle = bundle_from_document(document)
+    State(bundle).occurrence(OWNER)['duration_ms'] = 2583
+    row = {'id': 'reserved-child', 'clipType': 'video', 'asset': new['asset'],
+           'track': 'picture', 'at': 0, 'hold': hold,
+           'from': 0, 'to': hold, 'speed': 1}
+    return bundle, row, new, verified
+
+
+def test_range_equal_to_frame_shot_length_within_rounded_ms_is_accepted():
+    bundle, row, new, verified = _frame_exact_boundary_case(62 / 24)
+    command = capture_occurrence_add_media(bundle, OWNER, row, new, verified_media=verified)
+    plan = execute(bundle, [command], verified_media=verified)
+    child = State(plan.bundle).entity(OWNER + '/clip:reserved-child')
+    assert (child['at'], child['hold'], child['from'], child['to']) == (0, 62 / 24, 0, 62 / 24)
+
+
+def test_range_two_ms_beyond_frame_shot_length_is_refused():
+    bundle, row, new, verified = _frame_exact_boundary_case(62 / 24 + 0.002)
+    with pytest.raises(CommandError, match='exceeds occurrence') as error:
+        capture_occurrence_add_media(bundle, OWNER, row, new, verified_media=verified)
+    assert error.value.kind == 'occurrence_boundary'

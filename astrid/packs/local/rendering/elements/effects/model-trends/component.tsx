@@ -7,7 +7,7 @@ import {
   fadeOpacity,
   normalizeEffects,
   slideTransform,
-} from '../../../../shared/clip-effects';
+} from '../../../../../rendering/shared/clip-effects';
 import {
   type ElementComponentProps,
   narrowParams,

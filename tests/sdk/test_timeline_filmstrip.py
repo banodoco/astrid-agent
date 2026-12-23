@@ -1,4 +1,5 @@
 import hashlib
+import json
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -523,6 +524,93 @@ def test_composed_capture_rejects_wrong_project_and_candidate_runs(
             project='p', client=ComposedCaptureClient(**client_options),
         )
     assert reads == []
+
+
+class _PruneCaptureClient(ComposedCaptureClient):
+    """Composed-capture client whose Runtime admits only the good media."""
+
+    media = SimpleNamespace(list=lambda _project, **_kwargs: [[
+        {'media_id': 'm-good', 'digest': 'a' * 64},
+    ], None])
+
+
+def _patch_prune_parent(monkeypatch, *, config, registry):
+    from astrid.packs.rendering.actions.render import managed_timeline
+
+    def project_exact_parent(*, client, project_id, timeline_id, parent_revision_id):
+        parent = {
+            'project_id': project_id, 'timeline_id': timeline_id,
+            'revision_id': parent_revision_id, 'content_digest': 'sha256:' + 'd' * 64,
+        }
+        closure = {
+            'parent_revision_id': parent_revision_id,
+            'children': [], 'shots': [], 'occurrences': [],
+        }
+        return parent, SimpleNamespace(
+            config=deepcopy(config), registry=deepcopy(registry)), closure
+
+    monkeypatch.setattr(managed_timeline, '_project_exact_parent_head', project_exact_parent)
+
+
+def _prune_registry():
+    return {'assets': {
+        'good': {'media_id': 'm-good', 'content_sha256': 'a' * 64},
+        'stale': {'file': '/tmp/stale.mp4', 'media_id': 'm-stale', 'content_sha256': 'b' * 64},
+    }}
+
+
+def _prune_config(clips):
+    return {
+        'theme_overrides': {'visual': {'canvas': {'fps': 24}}},
+        'tracks': [{'id': 'picture', 'kind': 'visual'}],
+        'clips': clips,
+    }
+
+
+def test_composed_capture_prunes_stale_unused_asset_from_snapshot_and_identity(monkeypatch):
+    # banodoco/astrid-dev#1238 real path: one retired-locator registry entry
+    # no clip uses must not block capture, and neither the snapshot registry
+    # nor the capture identity may carry it.
+    _patch_prune_parent(monkeypatch, config=_prune_config([
+        {'id': 'clip-good', 'track': 'picture', 'asset': 'good', 'at': 0, 'hold': 1},
+    ]), registry=_prune_registry())
+    result = prepare_filmstrip(
+        {'composed_capture': True, 'revision_id': 'saved-revision', 'timeline_ref': 'tl'},
+        project='p', client=_PruneCaptureClient(),
+    )
+
+    snapshot = result['capture_snapshot']
+    assert result['mode'] == 'composed_capture'
+    assert set(snapshot['registry']['assets']) == {'good'}
+    authority = snapshot['metadata']['capture_authority']
+
+    def identity(registry):
+        return 'sha256:' + hashlib.sha256(json.dumps(
+            {'authority': authority, 'config': snapshot['config'], 'registry': registry},
+            sort_keys=True, separators=(',', ':'), default=str,
+        ).encode('utf-8')).hexdigest()
+
+    assert result['capture_identity'] == identity(snapshot['registry'])
+    assert result['capture_identity'] != identity(_prune_registry())
+
+
+@pytest.mark.parametrize('clip', [
+    {'id': 'clip-stale', 'track': 'picture', 'asset': 'stale', 'at': 0, 'hold': 1},
+    {'id': 'clip-bind', 'track': 'picture', 'at': 0, 'hold': 1,
+     'params': {'mediaBindings': {'bg': 'stale'}}},
+], ids=['asset', 'mediaBindings'])
+def test_composed_capture_refuses_stale_asset_a_clip_uses(monkeypatch, clip):
+    from astrid.packs.rendering.actions.render.managed_timeline import (
+        ManagedRenderValidationError,
+    )
+
+    _patch_prune_parent(
+        monkeypatch, config=_prune_config([clip]), registry=_prune_registry())
+    with pytest.raises(ManagedRenderValidationError, match=clip['id']):
+        prepare_filmstrip(
+            {'composed_capture': True, 'revision_id': 'saved-revision', 'timeline_ref': 'tl'},
+            project='p', client=_PruneCaptureClient(),
+        )
 
 
 def test_composed_capture_keeps_matching_video_only_as_include_media_attachment(monkeypatch):

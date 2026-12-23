@@ -62,6 +62,55 @@ def _duplicate_key(project: str, source: str, slug: str) -> str:
     return "timeline-duplicate-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
+def _definite_refusal(exc: Any) -> bool:
+    """True when ``exc`` (or its wrapped cause) is a definite Runtime refusal.
+
+    A refusal that definitively did not land (invalid/refused/conflict status
+    or a validation error code) must never be presented as an unknown
+    outcome: the destination can be rolled back instead of being retained
+    with its pending copy forever.
+    """
+    seen: set[int] = set()
+    node: Any = exc
+    while node is not None and id(node) not in seen:
+        seen.add(id(node))
+        if isinstance(node, dict):
+            details = node.get("details") if isinstance(node.get("details"), dict) else {}
+            code = node.get("code")
+            if details.get("status") in {"invalid", "refused", "conflict"}:
+                return True
+            if code in {"validation_error", "invalid_document"}:
+                return True
+            node = None
+            break
+        if type(node).__name__ in {"CommitRefused", "CommitTooLarge"}:
+            return True
+        details = getattr(node, "details", None)
+        if isinstance(details, dict):
+            if details.get("status") in {"invalid", "refused", "conflict"}:
+                return True
+            nested = details.get("details")
+            if isinstance(nested, dict) and nested.get("status") in {"invalid", "refused", "conflict"}:
+                return True
+        if getattr(node, "code", None) in {"validation_error", "invalid_document"}:
+            return True
+        node = getattr(node, "__cause__", None) or getattr(node, "cause", None)
+    return False
+
+
+def _release_flight(session: Any) -> None:
+    """Drop a definitively refused copy flight and its queued commands (by flight count)."""
+    from astrid.sdk.timeline.sync import _release_oversize
+
+    with session.session.outbox.locked():
+        state = session.session._state()
+        flight = state.get("flight")
+        if flight is None:
+            return
+        _release_oversize(state, flight)
+        session.session.outbox.write(state)
+
+
 def _commit_bundle(project: str, timeline: str, desired: Mapping[str, Any], *, label: str,
                    client: Any, idempotency_key: str) -> dict[str, Any]:
     """Submit the authenticated copy through the normal durable command session."""
@@ -91,6 +140,9 @@ def _commit_bundle(project: str, timeline: str, desired: Mapping[str, Any], *, l
             with session.session.outbox.locked():
                 pending = session.session._state()
             if pending["flight"] is not None and not pending.get("conflict"):
+                if _definite_refusal(exc):
+                    _release_flight(session)
+                    raise
                 raise _CopyOutcomeUnknown(timeline, exc) from exc
             raise
     return {"old_head": result["data"].get("previous_revision_id"),
@@ -98,9 +150,15 @@ def _commit_bundle(project: str, timeline: str, desired: Mapping[str, Any], *, l
             "receipt": result.get("receipt")}
 
 
-def _source_reference(client: Any, project: str, source: str, content: Mapping[str, Any]) -> dict[str, Any]:
-    """Select an exact accepted publication; the private port verifies authority."""
-    source_revision = content["base_parent"]["revision_id"]
+def _source_reference(client: Any, project: str, source: str, content: Mapping[str, Any],
+                      revision_id: str | None = None) -> dict[str, Any]:
+    """Select an exact accepted publication; the private port verifies authority.
+
+    An explicit ``revision_id`` (the saved revision the caller asked to copy)
+    wins over the content pin, so the authenticated source is always the
+    requested revision and never whatever the current head happens to be.
+    """
+    source_revision = revision_id or content["base_parent"]["revision_id"]
     cursor, seen = None, set()
     while True:
         history = client.timelines.history(project, source, cursor=cursor, limit=200)
@@ -358,9 +416,23 @@ def _duplicate(client: Any, project: str, source: str | Mapping[str, Any] | Path
                 "shots": len(prepared["publication"].get("shot_revisions", [])),
                 "old_head": None, "notes": []}
     src = Checkout.open(project, str(source), revision_id=revision_id, client=client)
+    # The opened source must be the requested revision: copying the head's
+    # content (and its assets) when a saved revision was asked for would
+    # publish the wrong film or refuse its candidate as invalid.
+    pinned = ((src.bundle.get(STRUCTURE_KEY) or src.bundle).get("base_parent") or {}).get("revision_id")
+    if revision_id is not None and pinned != revision_id:
+        raise TimelineEditError(f"duplicate refused: the opened source is revision {pinned!r}, "
+                                f"not the requested {revision_id!r}; nothing was created")
     # A duplicate copies the head as it is: what the source already fails is carried over and reported, never
     # re-judged. Only a problem the copy has and the source does not refuses it (checked below).
     source_report = src._check_core()
+    # Type mismatches cannot enter an authenticated candidate at all, so they
+    # refuse before anything is created. Other source problems (orphans,
+    # overruns, unknown assets) are carried over as they are, above.
+    type_blocking = [line for line in source_report.blocking if line.startswith("type")]
+    if type_blocking:
+        raise TimelineEditError("duplicate refused: the source revision has blocking problems ("
+                                + "; ".join(type_blocking[:3]) + "); nothing was created")
     operation_key = idempotency_key or ("dup-" + uuid.uuid4().hex)
     create_key = f"{operation_key}-destination"
     copy_key = f"{operation_key}-copy"
@@ -406,22 +478,38 @@ def _duplicate(client: Any, project: str, source: str | Mapping[str, Any] | Path
         from astrid.sdk.timeline.native_timeline_duplicate import copy_command
 
         bundle["_duplicate_command"] = copy_command(
-            _source_reference(client, project, source, content),
+            _source_reference(client, project, source, content, revision_id=revision_id),
             id_map(list(dict.fromkeys(str(row["shot_id"]) for row in content["placements"])), slug or new_id),
             id_map([str(row["occurrence_id"]) for row in content["placements"]], f"occ-{slug or new_id}"))
         receipt = _commit_bundle(project, new_id, bundle, label=f"duplicate of {source}",
                                  client=client, idempotency_key=copy_key)
-    except _CopyOutcomeUnknown:
-        raise
-    except Exception as exc:
-        if idempotency_key is not None:
-            raise TimelineEditError(f"{exc} (destination setup is retained for retry: {new_id!r})") from exc
-        archived = client.timelines.archive(project, new_id)  # all or nothing: the empty timeline goes too
-        if getattr(archived, "ok", False):
-            raise TimelineEditError(f"{exc} (nothing kept: the new timeline {new_id!r} was archived again)") from exc
-        raise TimelineEditError(f"{exc} (the empty timeline {new_id!r} was created and could not be archived: "
-                                f"`timelines archive {new_id} --project {project}`)") from exc
-    setup_receipt = created.receipt
+    except _CopyOutcomeUnknown as exc:
+        # A definite refusal (e.g. an invalid candidate) retained as unknown
+        # must still roll the destination back; only a genuinely unanswered
+        # copy keeps its saved request for exact retry.
+        if not _definite_refusal(exc):
+            raise
+        failure: Exception = exc
+    except Exception as exc:  # noqa: BLE001 - rolled back below, never swallowed
+        failure = exc
+    else:
+        failure = None
+    if failure is not None:
+        # A definite refusal definitively did not land, so the empty destination
+        # is archived whether or not a stable idempotency key was passed; any
+        # other failure with a key keeps its setup for an exact retry.
+        if idempotency_key is not None and not _definite_refusal(failure):
+            raise TimelineEditError(f"{failure} (destination setup is retained for retry: {new_id!r})") from failure
+        try:
+            archived = client.timelines.archive(project, new_id)  # all or nothing: the empty timeline goes too
+            archived_ok = bool(getattr(archived, "ok", False))
+        except Exception:  # noqa: BLE001 - reported as could-not-archive below
+            archived_ok = False
+        if archived_ok:
+            raise TimelineEditError(f"{failure} (nothing kept: the new timeline {new_id!r} was archived again)") from failure
+        raise TimelineEditError(f"{failure} (the empty timeline {new_id!r} was created and could not be archived: "
+                                f"`timelines archive {new_id} --project {project}`)") from failure
+    setup_receipt = getattr(created, "receipt", None)
     if hasattr(setup_receipt, "as_dict"):
         setup_receipt = setup_receipt.as_dict()
     return {

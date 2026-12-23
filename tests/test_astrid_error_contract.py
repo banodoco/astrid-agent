@@ -621,3 +621,23 @@ def test_non_tls_network_failure_keeps_its_original_shape() -> None:
 
     assert error.code is None
     assert error.degraded is True
+
+
+def test_closed_stdout_pipe_exits_quietly_without_bug_banner() -> None:
+    import os
+    import subprocess
+    import sys
+
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [repo, os.environ.get("PYTHONPATH")]))}
+    # Close the read end before the child writes anything, as `astrid --help | head -3` does once head exits.
+    process = subprocess.Popen(
+        [sys.executable, "-m", "astrid", "--help"],
+        cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    assert process.stdout is not None
+    process.stdout.close()
+    stderr = process.stderr.read().decode(errors="replace")
+    process.wait(timeout=120)
+    assert "this is a bug" not in stderr, stderr
+    assert "Broken pipe" not in stderr, stderr

@@ -136,7 +136,14 @@ _BUILTIN_MEDIA_CLIP_TYPES = frozenset({"media", "video", "image", "audio", "hold
 DEFAULT_COMPOSITION_ID = "TimelineComposition"
 _REGISTRY_STATE_PATH = ".astrid-registry-state.json"
 _CONFIG_KEYS = frozenset(
-    {"project_dir", "composition_id", "composition", "theme_path", "min_free_gb"}
+    {
+        "project_dir",
+        "composition_id",
+        "composition",
+        "theme_path",
+        "min_free_gb",
+        "streaming_memory_budget_bytes",
+    }
 )
 
 
@@ -1229,6 +1236,7 @@ def _execute_remotion(
     window: FrameWindow | None = None,
     composition_duration_frames: int | None = None,
     editor_pack_revisions: Mapping[str, str] | None = None,
+    streaming_memory_budget_bytes: int = 0,
 ) -> _ExecutionDetails:
     """Render one private video and return the data needed for provenance."""
 
@@ -1260,6 +1268,7 @@ def _execute_remotion(
                 window=window,
                 composition_duration_frames=composition_duration_frames,
                 editor_pack_revisions=editor_pack_revisions,
+                streaming_memory_budget_bytes=streaming_memory_budget_bytes,
             )
 
     # Direct backend callers may pass the final output as the staging path.
@@ -1302,6 +1311,7 @@ def _execute_remotion(
                 window=window,
                 composition_duration_frames=composition_duration_frames,
                 editor_pack_revisions=editor_pack_revisions,
+                streaming_memory_budget_bytes=streaming_memory_budget_bytes,
             )
         os.replace(isolated_stage, final_path)
         return details
@@ -1335,6 +1345,7 @@ def _execute_remotion_locked(
     window: FrameWindow | None = None,
     composition_duration_frames: int | None = None,
     editor_pack_revisions: Mapping[str, str] | None = None,
+    streaming_memory_budget_bytes: int = 0,
 ) -> _ExecutionDetails:
     """Execute one render while the caller owns the non-recursive outer lock."""
 
@@ -1376,15 +1387,12 @@ def _execute_remotion_locked(
         }
         if pcm_aac_mp4:
             remotion_env_additions["ASTRID_REMOTION_PCM_AAC_OUTPUT"] = str(cli_video)
-        # No machine-RAM heuristic. Unallocated renders use ordinary
-        # disk fallback, which the admission envelope fully reserves.
-        allocation = os.environ.get("ASTRID_REMOTION_STREAM_MEMORY_BUDGET_BYTES", "0")
-        try:
-            allocation_bytes = int(allocation)
-        except ValueError:
-            raise ValueError("invalid owner streaming memory allocation") from None
-        if allocation_bytes < 0:
-            raise ValueError("invalid owner streaming memory allocation")
+        # No machine-RAM heuristic. The only allocation is the one render
+        # admission charged for and carried in the backend config; the host's
+        # own environment is never read, so admission and renderer cannot
+        # disagree. Unallocated renders use ordinary disk fallback, which the
+        # admission envelope fully reserves.
+        allocation_bytes = _validated_streaming_budget(streaming_memory_budget_bytes)
         if not alpha and not frame_mode and allocation_bytes > 0:
             remotion_env_additions["ASTRID_REMOTION_STREAM_FRAMES"] = "1"
             remotion_env_additions["ASTRID_REMOTION_STREAM_MEMORY_BUDGET_BYTES"] = str(allocation_bytes)
@@ -1675,6 +1683,18 @@ def capture_remotion_frames(
     if missing:
         raise RuntimeError(f"Remotion frame capture omitted requested frames: {missing}")
     return result
+
+
+def _validated_streaming_budget(value: Any) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError("invalid owner streaming memory allocation")
+    return value
+
+
+def _admitted_streaming_budget(request: RenderRequest) -> int:
+    """Return the streaming allocation render admission charged for (0 if none)."""
+    config = request.backend_config.get(BACKEND_ID, {})
+    return _validated_streaming_budget(config.get("streaming_memory_budget_bytes", 0))
 
 
 def _settings_from_request(request: RenderRequest, workspace: Path) -> _RenderSettings:
@@ -2004,6 +2024,7 @@ def _protocol_render(request: RenderRequest, *, workspace: Path) -> RenderResult
                 encode_aac_at_stitch=True,
                 editor_pack_revisions=(json.loads(request.metadata["editor_pack_revisions"])
                                        if "editor_pack_revisions" in request.metadata else None),
+                streaming_memory_budget_bytes=_admitted_streaming_budget(request),
             )
             os.replace(staged_video, output_path)
         finally:
