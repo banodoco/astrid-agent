@@ -20,6 +20,21 @@ def prepare_machine_inputs(terminal, inputs, build_context, baseline):
     terminal["machine_input_baseline"] = baseline
 
 
+def require_admitted_engine(engine):
+    """Plan 12 E1: refuse an engine no admitted generation.engine implements, before any claim."""
+    if engine is None:
+        return
+    from astrid.core.generation.entries import engine_table
+    from astrid.core.generation.targets import canonical_engine
+
+    try:
+        name = canonical_engine(engine)
+    except ValueError as exc:
+        raise HostError(str(exc)) from exc
+    if not callable(getattr(engine_table().get(name), "execute", None)):
+        raise HostError(f"no admitted generation.engine contribution implements {name!r}")
+
+
 # A paid refusal names the one field that disagreed: it is a custody refusal, never a retry.
 # The quoted dry run is the cheapest record of the request digest, so its hint names the seed
 # pin and the input files that change it.
@@ -196,6 +211,7 @@ def run_machine_job_in_scope(host, record, task_data, policy, target_context, in
 
     if record.id != "vibecomfy.run":
         raise HostError("only generation runs on a rented machine")
+    require_admitted_engine(policy.get("engine"))
     owner, selected = target_context
     provider, job = _admit_machine_job(
         owner, selected, task_data, policy, inputs,

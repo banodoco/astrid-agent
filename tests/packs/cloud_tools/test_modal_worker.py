@@ -6,9 +6,13 @@ import base64
 import hashlib
 import importlib.util
 import json
+import re
 import shlex
+import shutil
+import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 
 import modal
 import modal.client
@@ -19,6 +23,18 @@ from astrid.core._shared.result_manifest import build_manifest, write_manifest
 from astrid.core.execution.machine_attempts import _verified_files
 from astrid.core.execution.machine_run import MachineJob, MachineRunError
 from astrid.packs.cloud_tools import modal_worker
+from astrid.core.generation import baked_object_info
+from astrid.core.generation.baked_object_info import (
+    BakedManifestError,
+    MANIFEST_NAME,
+    OBJECT_INFO_NAME,
+    canonical_bytes,
+    normalize_object_info,
+    object_info_sha256,
+    read_baked_manifest,
+    write_baked_manifest,
+)
+from astrid.core.generation.vibecomfy_dependency import VIBECOMFY_ENGINE_REVISION
 from astrid.packs.cloud_tools.transfer import DEFAULT_LIMITS, LimitError
 from astrid.packs.cloud_tools.worker import load_worker_manifest, verify_worker_bundle
 from tests.packs.cloud_tools.test_submit import (  # noqa: E402
@@ -33,6 +49,7 @@ from tests.packs.cloud_tools.test_submit import (  # noqa: E402
 )
 
 PACK = Path(modal_worker.__file__).parent
+REPO_ROOT = PACK.resolve().parents[2]
 CLIP = b"clip-bytes"
 
 
@@ -249,7 +266,36 @@ def test_check_report_reads_the_shipped_graph_without_starting_comfyui(setup, tm
     assert modal_worker.envelope_graphs(modal_worker.ship_job(plain, tmp_path / "staging-plain")) == {}
     assert modal_worker.check_report(modal_worker.ship_job(plain, tmp_path / "staging-plain"),
                                      object_info=OBJECT_INFO) == {
-        "schema": modal_worker.CHECK_SCHEMA, "checked": False, "problems": []}
+        "schema": modal_worker.CHECK_SCHEMA, "checked": False, "problems": [], "refusals": [],
+        "object_info_sha256": object_info_sha256(OBJECT_INFO)}
+
+
+def test_a_graph_input_present_but_undecodable_is_refused_not_skipped(setup, tmp_path):  # noqa: F811
+    s = setup
+    s.job = graph_job(s.job, s.job.scratch / "graph.json", {"1": {"class_type": "KSampler"}})
+    payload = json.loads(modal_worker.ship_job(s.job, tmp_path / "staging").decode("utf-8"))
+    remote = payload["job"]["execution"]["source"]
+    assert remote.endswith(".json") and remote in payload["files"]
+
+    # Declared but its bytes no longer decode: a refusal, never read as "ships no graph".
+    payload["files"][remote] = base64.b64encode(b"not a comfyui graph").decode("utf-8")
+    corrupt = json.dumps(payload).encode("utf-8")
+    with pytest.raises(modal_worker.GraphDecodeError, match="could not be decoded"):
+        modal_worker.envelope_graphs(corrupt)
+    report = modal_worker.check_report(corrupt, object_info=OBJECT_INFO)
+    assert report["checked"] is True and report["refusals"] == []
+    assert any(remote in problem for problem in report["problems"])
+
+    # Declared but its bytes are not among the shipped files: also a refusal.
+    missing = json.loads(json.dumps(payload))
+    del missing["files"][remote]
+    with pytest.raises(modal_worker.GraphDecodeError, match="not among the shipped files"):
+        modal_worker.envelope_graphs(json.dumps(missing).encode("utf-8"))
+
+    # The host refuses before it ever spawns the CPU check or a GPU call.
+    machine_module = sys.modules[type(load_machine()._entry).__module__]
+    with pytest.raises(MachineRunError, match="could not be read back"):
+        machine_module.check_graph(transport=object(), deployment=object(), payload=corrupt)
 
 
 def test_a_failed_cpu_check_is_reported_not_spawned(setup, stub):  # noqa: F811 - fixture imported above
@@ -259,6 +305,141 @@ def test_a_failed_cpu_check_is_reported_not_spawned(setup, stub):  # noqa: F811 
     with pytest.raises(MachineRunError, match="CPU check"):
         s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
     assert "fu-job" not in stub.maps
+
+
+def _baked_dir(path: Path, object_info: dict) -> Path:
+    """A ``/astrid-baked`` directory as the image build leaves it: projected and sealed."""
+    path.mkdir(parents=True, exist_ok=True)
+    sealed, provenance = normalize_object_info(object_info)
+    (path / OBJECT_INFO_NAME).write_bytes(canonical_bytes(sealed) + b"\n")
+    write_baked_manifest(path / MANIFEST_NAME, object_info_sha256=object_info_sha256(sealed),
+                         provenance=provenance, required_nodes=sorted(sealed))
+    return path
+
+
+def _check_payload(setup, tmp_path, graph):
+    setup.job = graph_job(setup.job, setup.job.scratch / "graph.json", graph)
+    return modal_worker.ship_job(setup.job, tmp_path / "staging")
+
+
+def test_check_report_reads_the_sealed_projection_and_never_boots_comfyui(setup, tmp_path, monkeypatch):  # noqa: F811
+    payload = _check_payload(setup, tmp_path,
+                             {"1": {"class_type": "CheckpointLoaderSimple",
+                                    "inputs": {"ckpt_name": "checkpoints/model-a.safetensors"}}})
+
+    def refuse_to_boot(*_args, **_kwargs):
+        raise AssertionError("the preflight must not boot ComfyUI")
+
+    monkeypatch.setattr(modal_worker, "comfy_object_info", refuse_to_boot)
+    baked = _baked_dir(tmp_path / "baked", OBJECT_INFO)
+    seal = read_baked_manifest(baked / MANIFEST_NAME)["object_info_sha256"]
+    report = modal_worker.check_report(payload, baked_dir=baked,
+                                       inventory={"checkpoints/model-a.safetensors"})
+    # The report carries the deployment's own seal, read from the image manifest it was built with.
+    assert report == {"schema": modal_worker.CHECK_SCHEMA, "checked": True, "problems": [], "refusals": [],
+                      "object_info_sha256": seal}
+    assert modal_worker.report_seal(report) == seal
+    missing = modal_worker.check_report(payload, baked_dir=baked, inventory=set())
+    assert any("checkpoints/model-a.safetensors" in problem for problem in missing["problems"])
+
+
+def test_every_check_report_carries_the_deployment_seal_from_its_own_image_manifest(setup, tmp_path):  # noqa: F811
+    """The seal a report carries is the deployment's: read from its image manifest, reported even with no graph."""
+    plain = modal_worker.ship_job(setup.job, tmp_path / "staging-plain")
+    assert modal_worker.envelope_graphs(plain) == {}
+    baked = _baked_dir(tmp_path / "baked", OBJECT_INFO)
+    seal = read_baked_manifest(baked / MANIFEST_NAME)["object_info_sha256"]
+    # A job that ships no graph reports the deployment's seal just the same: the host binds an H3
+    # build commitment to it even when there is no graph to check.
+    assert modal_worker.check_report(plain, baked_dir=baked) == {
+        "schema": modal_worker.CHECK_SCHEMA, "checked": False, "problems": [], "refusals": [],
+        "object_info_sha256": seal}
+    assert modal_worker.sealed_projection(baked_dir=baked) == seal == object_info_sha256(OBJECT_INFO)
+    # The offline proof's injected projection stands in for the image's; its digest is the seal.
+    assert modal_worker.check_report(plain, object_info=OBJECT_INFO) == {
+        "schema": modal_worker.CHECK_SCHEMA, "checked": False, "problems": [], "refusals": [],
+        "object_info_sha256": object_info_sha256(OBJECT_INFO)}
+    # Only a seal of the agreed shape is read back; a missing or malformed one is "none".
+    assert modal_worker.report_seal({"object_info_sha256": seal}) == seal
+    assert modal_worker.report_seal(graph_report()) is None
+    assert modal_worker.report_seal({"object_info_sha256": None}) is None
+    assert modal_worker.report_seal({"object_info_sha256": "sha256:nothex"}) is None
+    assert modal_worker.report_seal({"object_info_sha256": "sha256:" + "AB" * 32}) is None
+    assert modal_worker.report_seal(b"not json") is None
+    # Only a job carrying an admitted H3 build commitment is preflighted for its seal alone.
+    assert modal_worker.ships_build_commitment(plain) is False
+    assert modal_worker.ships_build_commitment(b"not json") is False
+    committed = json.loads(plain.decode("utf-8"))
+    committed["job"]["execution"]["build_execution_context"] = {"expected_digest": "sha256:" + "11" * 32}
+    assert modal_worker.ships_build_commitment(json.dumps(committed).encode("utf-8")) is True
+
+
+def test_check_report_refuses_a_missing_or_tampered_projection(setup, tmp_path):  # noqa: F811
+    payload = _check_payload(setup, tmp_path, {"1": {"class_type": "KSampler"}})
+    with pytest.raises(BakedManifestError):
+        modal_worker.check_report(payload, baked_dir=tmp_path / "absent")
+    baked = _baked_dir(tmp_path / "baked", OBJECT_INFO)
+    (baked / OBJECT_INFO_NAME).write_bytes(b'{"tampered": true}')
+    with pytest.raises(BakedManifestError):
+        modal_worker.check_report(payload, baked_dir=baked)
+
+
+def test_an_h3_job_whose_deployment_reports_no_seal_is_refused_before_any_gpu_call(
+        setup, stub):  # noqa: F811 - fixture imported above
+    """The seal of an H3 build commitment is REQUIRED: a deployment reporting none never reaches the GPU."""
+    from dataclasses import replace
+
+    s = setup
+    stub.state = "succeeded"  # every preflight answers; only what it reports varies below
+    context = {"version": 1, "namespace": "h3_av.build.v1", "expected_digest": "sha256:" + "11" * 32,
+               "task_id": "t", "attempt_id": "a", "output_role": "vibecomfy_run:0"}
+    s.job = replace(s.job, inputs={"build_execution_context": context})
+    stub.result = json.dumps(graph_report()).encode("utf-8")  # the deployment reports no seal at all
+    with pytest.raises(s.pin.SealUnavailableError, match="reported no sealed projection digest"):
+        s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
+    assert stub.maps == ["fu-check"]  # the CPU check ran; no GPU was spawned
+    for malformed in ({"object_info_sha256": None}, {"object_info_sha256": "sha256:nothex"},
+                      {"object_info_sha256": "sha256:" + "AB" * 32}):
+        stub.result = json.dumps({**graph_report(), **malformed}).encode("utf-8")
+        with pytest.raises(s.pin.SealUnavailableError, match="reported no sealed projection digest"):
+            s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
+    assert stub.maps == ["fu-check"] * 4  # four preflights so far; none reached the GPU
+
+    # A deployment that reports its seal is handed off across the host's paid boundary: what an
+    # H3 build commitment binds there is the deployment's seal, not this host's /astrid-baked.
+    seal = "sha256:" + "ab" * 32
+    stub.result = json.dumps({**graph_report(), "object_info_sha256": seal}).encode("utf-8")
+    seen = []
+    assert s.host.submit(s.job, cancelled=lambda: False,
+                         before_paid_call=lambda: seen.append(baked_object_info.deployment_seal())) == "fc-1"
+    assert seen == [seal] and stub.maps == ["fu-check"] * 5 + ["fu-job"]
+    assert baked_object_info.deployment_seal() is None  # the handoff never outlives the attempt
+    # A graph-less job with no build commitment is not preflighted at all, as before.
+    plain = replace(s.job, inputs={})
+    assert s.host.submit(plain, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY) == "fc-1"
+    assert stub.maps == ["fu-check"] * 5 + ["fu-job"] * 2
+
+
+def test_check_report_defines_parity_as_live_equals_sealed_plus_inventory(setup, tmp_path):  # noqa: F811
+    payload = _check_payload(setup, tmp_path, {"1": {"class_type": "KSampler"}})
+    sealed, _ = normalize_object_info(OBJECT_INFO)
+    live = {"CheckpointLoaderSimple": {"input": {"required": {
+                "ckpt_name": [["checkpoints/model-a.safetensors"]]}}},
+            "KSampler": {"input": {"required": {"steps": ("INT",)}}}}
+    held = {"checkpoints/model-a.safetensors"}
+    assert modal_worker.check_report(payload, object_info=sealed, inventory=held, live=live)["problems"] == []
+    broken = modal_worker.check_report(payload, object_info=sealed,
+                                       inventory={"checkpoints/other.safetensors"}, live=live)
+    assert any("sealed projection plus the volume inventory" in problem for problem in broken["problems"])
+
+
+def test_a_node_absent_from_the_sealed_projection_is_a_structured_cpu_import_refusal(setup, tmp_path):  # noqa: F811
+    payload = _check_payload(setup, tmp_path, {"1": {"class_type": "NopeLoader"}})
+    report = modal_worker.check_report(payload, object_info=OBJECT_INFO)
+    assert report["refusals"] == [{
+        "reason": "cpu_import_failed", "node": "NopeLoader", "pack": modal_worker.APP_NAME,
+        "error_class": "ImportError",
+        "fixes": [{"kind": "human", "then_argv": ["astrid", "packs", "install", "NopeLoader"]}]}]
 
 
 # -- the pin and the deployed GPU ------------------------------------------------------------------------
@@ -398,11 +579,20 @@ def test_the_image_is_the_recipe_the_pods_build():
 
 
 def test_the_vibecomfy_checkout_is_the_pr_240_head_the_plan_names():
-    """The image's VibeComfy source is the revision that carries the multi-output node attribution."""
+    """The image's VibeComfy source is the revision the VibeComfy pin names, as the Runtime's is its lock."""
+    lock = json.loads((REPO_ROOT / "runtime.lock.json").read_text(encoding="utf-8"))
+    pins = json.loads(
+        (REPO_ROOT / "astrid/packs/vibecomfy/pins.json").read_text(encoding="utf-8"))
+    vibecomfy = pins["sources"]["vibecomfy"]["revision"]
+    assert vibecomfy == VIBECOMFY_ENGINE_REVISION
     commands = modal_worker.astrid_commands()
     assert [command for command in commands if "VibeComfy" in command] == [
-        "git clone https://github.com/banodoco/VibeComfy /vibecomfy"
-        " && git -C /vibecomfy checkout 861ce4f2593d3cfc086a72e4922dfdf99815a34c"]
+        f"git clone https://github.com/banodoco/VibeComfy {modal_worker.VIBECOMFY_ROOT}"
+        f" && git -C {modal_worker.VIBECOMFY_ROOT} checkout {vibecomfy}"]
+    assert f"checkout {lock['source_commit']}" in commands[0]
+    # Neither revision is a literal in the product path: both come from their pins.
+    product = (PACK / "modal_worker.py").read_text(encoding="utf-8")
+    assert not re.search(r"\b[0-9a-f]{40}\b", product)
 
 
 def test_the_build_seals_the_baked_engine_the_run_reads_back():
@@ -488,6 +678,125 @@ def test_a_refused_cpu_check_is_a_machine_error_before_any_gpu_call(setup, stub)
     with pytest.raises(MachineRunError, match="the check cannot start ComfyUI"):
         s.host.submit(s.job, cancelled=lambda: False, before_paid_call=PAID_BOUNDARY)
     assert "fu-check" in stub.maps and "fu-job" not in stub.maps
+
+
+# -- the image ships the package the container imports -----------------------------------------------
+
+
+def record_image_mounts(monkeypatch):
+    """Record the local sources ``worker_image`` mounts, without deploying or building anything."""
+    mounts = {"sources": [], "files": []}
+
+    def python_source(self, *modules, copy=False, ignore=None):
+        mounts["sources"].append((modules, ignore))
+        return self
+
+    def local_file(self, local_path, remote_path, copy=False):
+        mounts["files"].append((Path(local_path), remote_path))
+        return self
+
+    monkeypatch.setattr(modal.Image, "add_local_python_source", python_source)
+    monkeypatch.setattr(modal.Image, "add_local_file", local_file)
+    return mounts
+
+
+def staged_container_root(tmp_path, mounts):
+    """Materialise exactly the files the mounts put in the container, outside any checkout.
+
+    An empty ``ignore`` keeps every file of the package; modal's default matcher keeps only ``.py``.
+    """
+    root = tmp_path / "container-root"
+    for modules, ignore in mounts["sources"]:
+        keeps_everything = isinstance(ignore, (list, tuple)) and not ignore
+        for module in modules:
+            for path in (REPO_ROOT / module).rglob("*"):
+                relative = path.relative_to(REPO_ROOT / module)
+                if not path.is_file() or (not keeps_everything and relative.suffix != ".py"):
+                    continue
+                target = root / module / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, target)
+    for local, remote in mounts["files"]:
+        target = root / PurePosixPath(remote).relative_to("/root")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(local, target)
+    return root
+
+
+def test_the_worker_image_ships_the_project_metadata_and_every_pack_resource(monkeypatch, tmp_path):
+    mounts = record_image_mounts(monkeypatch)
+    modal_worker.worker_image()
+    assert mounts["files"] == [(REPO_ROOT / name, f"/root/{name}") for name in modal_worker.REPO_INPUTS]
+    assert len(mounts["sources"]) == 1
+    modules, ignore = mounts["sources"][0]
+    assert modules == ("astrid",) and list(ignore) == []
+    root = staged_container_root(tmp_path, mounts)
+    for name in modal_worker.REPO_INPUTS:
+        assert (root / name).read_bytes() == (REPO_ROOT / name).read_bytes()
+    pack = root / "astrid" / "packs" / "cloud_tools"
+    assert sorted(path.name for path in pack.iterdir() if path.suffix != ".py") == [
+        "docs", "extensions", "pack.yaml", "profiles", "worker-manifest.json"]
+
+
+# The container has no installed ``astrid`` distribution: only the mounted sources. ``version.py``
+# falls back to the project metadata, which is why the image mounts ``pyproject.toml``.
+STAGED_IMPORT = """
+import importlib.metadata as metadata
+import pathlib
+import sys
+
+stage = pathlib.Path(sys.argv[1]).resolve()
+metadata.version = lambda name: (_ for _ in ()).throw(metadata.PackageNotFoundError(name))
+sys.meta_path[:] = [finder for finder in sys.meta_path if "__editable__" not in type(finder).__module__]
+sys.path.insert(0, str(stage))
+import astrid
+import astrid.version
+from astrid.packs.cloud_tools import modal_worker
+
+print(pathlib.Path(astrid.__file__).resolve())
+print(astrid.version.ASTRID_VERSION)
+print(modal_worker.image_recipe()["base_python"])
+print(",".join(modal_worker.REPO_INPUTS), modal_worker.CHECK_DEADLINE_S)
+"""
+
+
+def test_a_staged_worker_imports_and_reads_its_pack_data_without_the_checkout(monkeypatch, tmp_path):
+    mounts = record_image_mounts(monkeypatch)
+    modal_worker.worker_image()
+    root = staged_container_root(tmp_path, mounts)
+    done = subprocess.run([sys.executable, "-c", STAGED_IMPORT, str(root)],
+                          capture_output=True, text=True, cwd=tmp_path, timeout=300)
+    assert done.returncode == 0, done.stderr
+    shown = done.stdout.split()
+    assert shown[0] == str(root / "astrid" / "__init__.py")
+    assert shown[1] == (REPO_ROOT / "pyproject.toml").read_text().split('version = "')[1].split('"')[0]
+    assert shown[2] == "3.12"  # the pack's worker-manifest.json was read from the staged tree
+    assert shown[3] == "pyproject.toml,runtime.lock.json" and int(shown[4]) > 0
+
+
+# -- the CPU preflight has a finite client deadline ------------------------------------------------
+
+
+class WedgedCheck:
+    """A stalled CPU-check double: the call is spawned but never reports."""
+
+    def __init__(self, error):
+        self.seen = []
+        self._error = error
+
+    def get(self, timeout=None):
+        self.seen.append(timeout)
+        raise self._error
+
+
+def test_a_stalled_cpu_check_times_out_with_a_clear_error_and_no_gpu_call():
+    """The host's own deadline ends the wait, so a wedged check never reaches a paid call."""
+    module = sys.modules[type(load_machine()._entry).__module__]
+    assert 0 < modal_worker.CHECK_DEADLINE_S < float("inf")
+    call = WedgedCheck(TimeoutError("the call did not report"))
+    with pytest.raises(MachineRunError, match="did not report within 600s"):
+        module.wait_for_check(call)
+    assert call.seen == [modal_worker.CHECK_DEADLINE_S]
 
 
 # -- the host approval issuer ----------------------------------------------------------------------------

@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from astrid.sdk.pinokio_start import is_pinokio_owned, pinokio_start_action
 from astrid.sdk.storage_root import ensure_no_unmigrated_runtime, resolve_runtime_data_root
 
 RUNTIME_COMMAND_ENV = "ASTRID_RUNTIME_CLI"
@@ -374,8 +375,19 @@ def _emit(data: Mapping[str, Any], *, json_mode: bool) -> None:
         print(f"{key}: {value}")
 
 
-def _next_action(code: str) -> str:
+# Thin wrapper kept so the old name still works.
+def _pinokio_start_action(env: Mapping[str, Any] | None = None) -> str:
+    return pinokio_start_action(env)
+
+
+def _is_pinokio_owned(error: str = "", env: Mapping[str, Any] | None = None) -> bool:
+    return is_pinokio_owned(error, env)
+
+
+def _next_action(code: str, error: str = "", *, env: Mapping[str, Any] | None = None) -> str:
     """Return recovery advice that addresses the reported failure."""
+    if "pinokio owns" in error.lower() or (code == "runtime_unavailable" and _is_pinokio_owned(error, env)):
+        return _pinokio_start_action(env)
     return {
         "workspace_identity_mismatch": "check that the selected workspace matches the requested workspace",
         "workspace_ambiguous": "select one workspace with astrid projects select <project>",
@@ -436,14 +448,19 @@ def main(argv: list[str] | None = None) -> int:
                     forwarded.append("--non-interactive")
             forwarded.append("--json")
             result = runtime.invoke(forwarded)
-        _emit(result.data, json_mode=args.json)
+        data = dict(result.data)
+        if not result.ok:
+            reported = f"{data.get('error') or ''} {data.get('message') or ''}"
+            if "pinokio owns" in reported.lower() and "program/run" not in str(data.get("next_action") or ""):
+                data["next_action"] = _pinokio_start_action()
+        _emit(data, json_mode=args.json)
         return result.returncode
     except (RuntimeCLIError, ValueError) as exc:
         payload = {
             "ok": False,
             "problem_code": getattr(exc, "code", "runtime_unavailable"),
             "error": str(exc),
-            "next_action": _next_action(getattr(exc, "code", "invalid_configuration")),
+            "next_action": _next_action(getattr(exc, "code", "invalid_configuration"), str(exc)),
         }
         _emit(payload, json_mode=getattr(args, "json", False))
         return 1

@@ -26,6 +26,8 @@ from astrid.core.pack.alias_resolver import (
     create_shared_alias_resolver,
 )
 from astrid.core.pack.discovery import discover_pack_metadata
+from astrid.core.pack.gitignore import _ALWAYS_SKIP
+from astrid.core.pack.install import _OMIT
 from astrid.core.pack.walkers import iter_element_manifest_paths
 from astrid.core.registry import CapabilityRegistry
 
@@ -38,6 +40,18 @@ from .schema import (
 
 class ElementRegistryError(ElementValidationError):
     """Raised when element registry state is inconsistent."""
+
+
+def _snapshot_kind_registry(
+    registry: ElementKindRegistry,
+) -> ElementKindRegistry:
+    """Return a private copy of a kind catalog.
+
+    A published snapshot must never retain the process-global catalog:
+    registering a kind through any other registry would otherwise mutate
+    the snapshot without the publication lock (#1588).
+    """
+    return deepcopy(registry)
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -106,7 +120,9 @@ class ElementRegistry(CapabilityRegistry[tuple[str, str], ElementDefinition]):
         diagnostics: Iterable[SkippedElement] = (),
     ) -> None:
         super().__init__(alias_resolver=alias_resolver)
-        self.element_kind_registry = element_kind_registry or ELEMENT_KIND_REGISTRY
+        self.element_kind_registry = _snapshot_kind_registry(
+            element_kind_registry or ELEMENT_KIND_REGISTRY
+        )
         self.diagnostics: tuple[SkippedElement, ...] = tuple(diagnostics)
         for element in elements:
             self.register(element)
@@ -198,9 +214,17 @@ class ElementRegistry(CapabilityRegistry[tuple[str, str], ElementDefinition]):
         return {key: definitions[0] for key, definitions in self._entries.items()}
 
 _default_registry_lock = Lock()
+# Non-blocking single-flight gate for the lock-free fast path in
+# load_default_registry: only the thread that takes it refreshes a stale
+# snapshot inline; other threads serve the snapshot while a peer publishes.
+_default_registry_refresh_lock = Lock()
 _default_registry_cache = {}
 # Pass the resolved root through the public loader without changing its arguments.
 _resolved_lookup_root = ContextVar("resolved_lookup_root", default=None)
+# Set by load_default_registry when it serves a snapshot a peer refresh has
+# already passed: a resolution hit against that snapshot must revalidate
+# through the serialized publication instead of trusting the removal (#1542).
+_served_stale_snapshot = ContextVar("served_stale_snapshot", default=False)
 
 
 def _project_root_key(project_root):
@@ -227,13 +251,44 @@ def _pack_roots(project_root, extra_pack_roots):
     return tuple(paths)
 
 
+# Generated/vendored trees the loader never reads; pruning them bounds the
+# fingerprint walk (#1497). Reuse the install omit list and the gitignore
+# hard-coded skips so a linked source pack's .venv/.cache/etc. neither cost
+# a stat per file nor trigger rediscovery on write.
+_FINGERPRINT_EXCLUDED_DIRS = frozenset(
+    {entry.rstrip("/") for entry in _ALWAYS_SKIP if entry.endswith("/")} | set(_OMIT)
+)
+
+
 def _root_state(roots):
+    """Fingerprint each pack root for cache validation.
+
+    The root directory's own mtime cannot see in-place edits, so each entry
+    also carries ``(path, size, mtime_ns)`` for every file under the root:
+    manifests alone miss edits to nested files the loader depends on, such
+    as an element's component, assets, or Python entry (#1497).  Stat-only
+    (no file reads), so an unchanged root still serves the cached corpus
+    without rediscovery.  Computed only when the registry is asked.
+    """
     state = []
     for root in roots:
         try:
-            state.append(root.stat().st_mtime_ns)
+            root_mtime_ns = root.stat().st_mtime_ns
         except FileNotFoundError:
-            state.append(None)
+            state.append((None, ()))
+            continue
+        files = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [name for name in dirnames if name not in _FINGERPRINT_EXCLUDED_DIRS]
+            for filename in filenames:
+                path = Path(dirpath) / filename
+                try:
+                    stamp = path.stat()
+                except OSError:
+                    files.append((str(path), -1, -1))
+                    continue
+                files.append((str(path), stamp.st_size, stamp.st_mtime_ns))
+        state.append((root_mtime_ns, tuple(sorted(files))))
     return tuple(state)
 
 
@@ -245,6 +300,17 @@ def _assemble_registry(data):
                            element_kind_registry=kinds, diagnostics=diagnostics)
 
 
+def _refresh_locked(key, roots, state):
+    """Reload the corpus for ``key``; caller holds ``_default_registry_lock``."""
+    global _default_registry_cache
+    entry = _default_registry_cache.get(key)
+    if entry is not None and (roots, state) == entry[:2]:
+        return deepcopy(entry[2])
+    entry = (roots, state, _assemble_registry(_load_default_registry_data(*key)))
+    _default_registry_cache = {**_default_registry_cache, key: entry}
+    return deepcopy(entry[2])
+
+
 def _publish(key=None, lookup=None, *, clear=False):
     """Serialize every publication, including invalidation and first load."""
     global _default_registry_cache
@@ -253,24 +319,12 @@ def _publish(key=None, lookup=None, *, clear=False):
             _default_registry_cache = {}
             return
         entry = _default_registry_cache.get(key)
-        if entry is not None and lookup is not None:
-            registry = deepcopy(entry[2])
-            result = lookup(registry)
-            if result is not None:
-                return result, registry
-        if entry is None:
-            roots = _pack_roots(key[0], key[2])
-            state = _root_state(roots)
-        elif lookup is not None:
-            roots = _pack_roots(key[0], key[2])
-            state = _root_state(roots)
-        else:
-            return deepcopy(entry[2])
+        roots = _pack_roots(key[0], key[2])
+        state = _root_state(roots)
         if entry is not None and (roots, state) == entry[:2]:
-            return result, registry
-        entry = (roots, state, _assemble_registry(_load_default_registry_data(*key)))
-        _default_registry_cache = {**_default_registry_cache, key: entry}
-        registry = deepcopy(entry[2])
+            registry = deepcopy(entry[2])
+        else:
+            registry = _refresh_locked(key, roots, state)
         return (lookup(registry), registry) if lookup is not None else registry
 
 
@@ -328,19 +382,24 @@ def lookup_default_registry(lookup, *, project_root=None):
     """Resolve misses against a serialized, pre-discovery root stamp.
 
     Root mtimes cannot see in-place edits or a pack landing after the stamp
-    read until a later miss (issue #1584).
+    read until a later miss (issue #1584). A hit served from a snapshot a
+    peer refresh has already passed revalidates the same way, so a removed
+    pack stops resolving instead of validating from the stale snapshot (#1542).
     """
     root_key = _project_root_key(REPO_ROOT if project_root is None else project_root)
     key = (root_key, False, ())
     original_root = REPO_ROOT if project_root is None else project_root
     token = _resolved_lookup_root.set((original_root, root_key))
+    stale_token = _served_stale_snapshot.set(False)
     try:
         registry = (load_default_registry() if project_root is None
                     else load_default_registry(project_root=project_root))
     finally:
+        served_stale = _served_stale_snapshot.get()
+        _served_stale_snapshot.reset(stale_token)
         _resolved_lookup_root.reset(token)
     result = lookup(registry)
-    if result is not None:
+    if result is not None and not served_stale:
         return result, registry
     return _publish(key, lookup)
 
@@ -350,8 +409,15 @@ def load_default_registry(
     project_root: str | Path = REPO_ROOT,
     include_missing_roots: bool = False,
     extra_pack_roots: tuple[str, ...] = (),
+    blocking: bool = False,
 ) -> ElementRegistry:
-    """Return an independently mutable registry from the published corpus."""
+    """Return an independently mutable registry from the published corpus.
+
+    With ``blocking``, a stale snapshot waits for the serialized publication
+    instead of serving the old corpus while a peer refreshes: bounded
+    same-process discovery for membership and renderer snapshots (#1564).
+    Plain loads keep the non-blocking fast path.
+    """
     resolved = _resolved_lookup_root.get()
     if resolved is not None and project_root == resolved[0]:
         _resolved_lookup_root.set(None)
@@ -361,7 +427,29 @@ def load_default_registry(
     extra_pack_roots = tuple(str(Path(root).resolve()) for root in extra_pack_roots)
     key = (project_root, include_missing_roots, extra_pack_roots)
     entry = _default_registry_cache.get(key)
-    return deepcopy(entry[2]) if entry is not None else _publish(key)
+    if entry is None:
+        _served_stale_snapshot.set(False)
+        return _publish(key)
+    roots = _pack_roots(key[0], key[2])
+    state = _root_state(roots)
+    if (roots, state) == entry[:2]:
+        _served_stale_snapshot.set(False)
+        return deepcopy(entry[2])
+    if blocking:
+        return _publish(key)
+    # Stale snapshot: refresh inline when no peer is already publishing.
+    # While a peer refresh is in flight, serve the snapshot now and mark it
+    # stale-served, so lookup_default_registry revalidates even hits against
+    # the fresh publication in _publish instead of trusting the snapshot.
+    if _default_registry_refresh_lock.acquire(blocking=False):
+        try:
+            with _default_registry_lock:
+                _served_stale_snapshot.set(False)
+                return _refresh_locked(key, roots, state)
+        finally:
+            _default_registry_refresh_lock.release()
+    _served_stale_snapshot.set(True)
+    return deepcopy(entry[2])
 
 
 def default_sources(*, project_root: str | Path = REPO_ROOT) -> tuple[ElementSource, ...]:
@@ -405,7 +493,7 @@ def load_source_elements(
     from .schema import ELEMENT_MANIFEST_NAMES
 
     elements: list[ElementDefinition] = []
-    registry = element_kind_registry or ELEMENT_KIND_REGISTRY
+    registry = _snapshot_kind_registry(element_kind_registry or ELEMENT_KIND_REGISTRY)
     for kind in registry.canonical_kinds():
         kind_root = source.root / kind
         if not kind_root.is_dir():
@@ -461,7 +549,7 @@ def _element_kind_registry_for_packs(
                     "one pack's extensions.elements.kinds"
                 )
     if not descriptors:
-        return ELEMENT_KIND_REGISTRY
+        return _snapshot_kind_registry(ELEMENT_KIND_REGISTRY)
     try:
         return ElementKindRegistry(descriptors=descriptors)
     except ValueError as exc:

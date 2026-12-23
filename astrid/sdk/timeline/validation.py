@@ -439,6 +439,47 @@ def _same_fields(current: Mapping[str, Any], previous: Mapping[str, Any] | None,
         _canonical({key: previous[key] for key in fields if key in previous}), sort_keys=True)
 
 
+def _retained_sameness(
+    clip: Mapping[str, Any], prior: Mapping[str, Any] | None, *,
+    assets: Mapping[str, Any], baseline_assets: Mapping[str, Any], path: str,
+) -> tuple[Fraction, Fraction, Fraction] | None:
+    """Return ``(current_start, prior_start, duration)`` when every authored input but the start is retained.
+
+    Duration, source window, speed, asset selection, registry entry, and every
+    other authored clip input remain fixed. Only ``at``/``at_ms`` may differ.
+    """
+    if prior is None:
+        return None
+    current_without_start = {key: value for key, value in clip.items()
+                             if key not in ("at", "at_ms")}
+    prior_without_start = {key: value for key, value in prior.items()
+                           if key not in ("at", "at_ms")}
+    if not equal(current_without_start, prior_without_start):
+        return None
+    selector_fields = ("asset", "asset_id")
+    current_selector = {key: clip[key] for key in selector_fields if key in clip}
+    prior_selector = {key: prior[key] for key in selector_fields if key in prior}
+    if not equal(current_selector, prior_selector):
+        return None
+    asset_key = clip.get("asset", clip.get("asset_id"))
+    if asset_key is not None:
+        if not isinstance(asset_key, str) or not isinstance(baseline_assets, Mapping):
+            return None
+        current_entry = assets.get(asset_key)
+        prior_entry = baseline_assets.get(asset_key)
+        if (not isinstance(current_entry, Mapping) or not isinstance(prior_entry, Mapping)
+                or not equal(current_entry, prior_entry)):
+            return None
+    try:
+        current_start, current_duration = _clip_duration(clip, path)
+        prior_start, prior_duration = _clip_duration(prior, path)
+    except FinalCandidateError:
+        return None
+    if current_duration != prior_duration:
+        return None
+    return current_start, prior_start, current_duration
+
+
 def _retained_overrun_does_not_worsen(
     clip: Mapping[str, Any], prior: Mapping[str, Any] | None, *,
     bound: Fraction | None, baseline_bound: Fraction | None,
@@ -450,38 +491,35 @@ def _retained_overrun_does_not_worsen(
     other authored clip input remain fixed. Only ``at``/``at_ms`` may move,
     and exact rational overrun may not increase.
     """
-    if prior is None or bound is None or baseline_bound is None:
+    if bound is None or baseline_bound is None:
         return False
-    current_without_start = {key: value for key, value in clip.items()
-                             if key not in ("at", "at_ms")}
-    prior_without_start = {key: value for key, value in prior.items()
-                           if key not in ("at", "at_ms")}
-    if not equal(current_without_start, prior_without_start):
+    sameness = _retained_sameness(
+        clip, prior, assets=assets, baseline_assets=baseline_assets, path=path)
+    if sameness is None:
         return False
-    selector_fields = ("asset", "asset_id")
-    current_selector = {key: clip[key] for key in selector_fields if key in clip}
-    prior_selector = {key: prior[key] for key in selector_fields if key in prior}
-    if not equal(current_selector, prior_selector):
-        return False
-    asset_key = clip.get("asset", clip.get("asset_id"))
-    if asset_key is not None:
-        if not isinstance(asset_key, str) or not isinstance(baseline_assets, Mapping):
-            return False
-        current_entry = assets.get(asset_key)
-        prior_entry = baseline_assets.get(asset_key)
-        if (not isinstance(current_entry, Mapping) or not isinstance(prior_entry, Mapping)
-                or not equal(current_entry, prior_entry)):
-            return False
-    try:
-        current_start, current_duration = _clip_duration(clip, path)
-        prior_start, prior_duration = _clip_duration(prior, path)
-    except FinalCandidateError:
-        return False
-    if current_duration != prior_duration:
-        return False
-    previous_overrun = max(Fraction(0), prior_start + prior_duration - baseline_bound)
-    current_overrun = max(Fraction(0), current_start + current_duration - bound)
+    current_start, prior_start, duration = sameness
+    previous_overrun = max(Fraction(0), prior_start + duration - baseline_bound)
+    current_overrun = max(Fraction(0), current_start + duration - bound)
     return current_overrun <= previous_overrun
+
+
+def _retained_window_cut(
+    clip: Mapping[str, Any], prior: Mapping[str, Any] | None, *,
+    bound: Fraction | None, baseline_bound: Fraction | None,
+    assets: Mapping[str, Any], baseline_assets: Mapping[str, Any], path: str,
+) -> bool:
+    """Allow an occurrence-window cut over a clip retained exactly, start included.
+
+    A placement-window change is not a child edit when the clip passes every
+    sameness test above with an unchanged start. The projections already
+    trim or drop the retained clip at the new bound, so a window ending at
+    or before its start is accepted like one ending inside it.
+    """
+    if bound is None or baseline_bound is None:
+        return False
+    sameness = _retained_sameness(
+        clip, prior, assets=assets, baseline_assets=baseline_assets, path=path)
+    return sameness is not None and sameness[0] == sameness[1]
 
 
 def _validate_clip_list(
@@ -514,14 +552,19 @@ def _validate_clip_list(
         timing_changed = not _same_fields(
             clip, prior, ("at", "at_ms", "from", "to", "hold", "duration", "speed"))
         # D12a checks the interval of a clip the candidate added or changed, or of any clip when its
-        # occurrence bound changes. A retained overrun must pass the provenance check below.
+        # occurrence bound changes. A retained overrun must pass the provenance check below. On a
+        # bound change alone, a clip retained exactly (timing and start unchanged) is a window cut,
+        # not a child edit, so the half-open check is skipped for it.
         bound_changed = bound != baseline_bound
         if timing_changed or bound_changed:
             start, duration = _clip_duration(clip, clip_path)
             if bound is not None and start + duration > bound:
                 if not _retained_overrun_does_not_worsen(
                         clip, prior, bound=bound, baseline_bound=baseline_bound,
-                        assets=assets, baseline_assets=before_assets, path=clip_path):
+                        assets=assets, baseline_assets=before_assets, path=clip_path) and not (
+                        bound_changed and not timing_changed and _retained_window_cut(
+                            clip, prior, bound=bound, baseline_bound=baseline_bound,
+                            assets=assets, baseline_assets=before_assets, path=clip_path)):
                     _fail(clip_path, "timeline interval must fit the occurrence's half-open bounds")
         asset_key = clip.get("asset", clip.get("asset_id"))
         if asset_key is not None:
@@ -604,6 +647,80 @@ def _timing_parent_view(bundle: Mapping[str, Any]) -> Mapping[str, Any]:
             "config": {**timing_config, "clips": clips}}}
 
 
+def _is_shipped_stock_definition(item: Any) -> bool:
+    """Return whether *item* ships with Astrid under ``loader.packs_root()``.
+
+    The default registry also covers machine-local roots (the personal
+    collection, ``astrid/packs/local``, managed sources and
+    ``ASTRID_PACKS_PATH``).  A definition found only through one of those
+    roots proves nothing about a shipped pack, so the stock fallback must
+    ignore it and leave the reference to its retained project-pack pin.
+    """
+    from pathlib import Path
+
+    from astrid.core.pack.loader import packs_root
+
+    root_value = getattr(item, "root", None)
+    if root_value is None:
+        return False
+    try:
+        stock_root = packs_root().resolve()
+        local_root = (stock_root / "local").resolve()
+        root = Path(root_value).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if root == local_root or local_root in root.parents:
+        return False
+    return root == stock_root or stock_root in root.parents
+
+
+def _stock_schema_for_selected(reference: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Resolve a stock (shipped-pack) element from the normal registry.
+
+    Stock elements are never retained as project-pack pins, so no retained
+    input can carry them.  A reference minted from the registry catalog
+    still identifies exactly one shipped definition by pack, kind, id and
+    revision; anything else (unknown revision, unreadable registry, a
+    definition supplied only by a machine-local pack root, or several
+    definitions with different schemas) resolves to no schema here and the
+    caller refuses with its retained-schema message.
+    """
+    from astrid.core.element.registry import lookup_default_registry
+    from astrid.core.pack import ELEMENT_KIND_REGISTRY
+
+    try:
+        plural = ELEMENT_KIND_REGISTRY.normalize(str(reference.get("kind", "")))
+    except ValueError:
+        return None
+
+    def find(registry):
+        return [item for item in registry.list(kind=plural, include_shadowed=True)
+                if item.id == reference.get("id")
+                and (item.metadata.get("pack_id") or item.source.removeprefix("pack:"))
+                == reference.get("packId")]
+
+    try:
+        candidates, _registry = lookup_default_registry(find)
+    except Exception:  # noqa: BLE001 - an unreadable registry cannot prove a stock schema
+        return None
+    candidates = [item for item in candidates if _is_shipped_stock_definition(item)]
+    if not candidates:
+        return None
+    from astrid.core.element.catalog import _element_revision
+
+    revision = reference.get("revision")
+    matched = [item for item in candidates
+               if revision in (_element_revision(item), item.metadata.get("render_revision"))]
+    if not matched:
+        return None
+    schemas = [item.schema for item in matched]
+    if any(not isinstance(schema, Mapping) for schema in schemas):
+        return None
+    if any(schema != schemas[0] for schema in schemas[1:]):
+        _fail("elementRef", "selected project element has ambiguous retained declarations")
+    return schemas[0]
+
+
 def _schema_for_selected(
     clip: Mapping[str, Any], *, schema_inputs: Sequence[Any], realm_id: str | None, project: str,
     required: bool = True, identity_only: bool = False,
@@ -638,6 +755,9 @@ def _schema_for_selected(
     if not matches:
         if not required:
             return None
+        stock_schema = _stock_schema_for_selected(reference)
+        if stock_schema is not None:
+            return stock_schema
         _fail("elementRef", "selected project element has no unique retained schema")
     from astrid.core.element.project_packs import admitted_element_snapshot_descriptor
 
@@ -1010,6 +1130,8 @@ def validate_final_candidate(
         if shot_id not in shots:
             _fail(f"candidate.placements[{occurrence_id!r}].shot_id", "references a missing shot")
         duration_ms = _validation_number(placement.get("duration_ms"), f"candidate.placements[{occurrence_id!r}].duration_ms", positive=True)
+        if duration_ms.denominator != 1:
+            _fail(f"candidate.placements[{occurrence_id!r}].duration_ms", "must be an integer")
         start_ms = (placement.get("placement") or {}).get("start_ms", placement.get("at_ms", 0))
         start = _validation_number(start_ms, f"candidate.placements[{occurrence_id!r}].placement.start_ms") / 1000
         if start < 0:

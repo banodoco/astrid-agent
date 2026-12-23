@@ -741,6 +741,15 @@ def test_skill_length_leaves_room_for_later_sections():
     assert actual <= allowed, f'H3 skill has {actual} lines; allowed {allowed}'
 
 
+def test_skills_tell_the_agent_to_follow_the_task_it_admits():
+    """I29 (#3474): an admitted `--no-wait` job is followed, not watched by polling `tasks show`."""
+    retake = Path(__file__).resolve().parents[3] / "astrid/packs/h3_av/docs/retake/takes/SKILL.md"
+    for label, path in (("h3_av generate skill", SKILL), ("retake takes skill", retake)):
+        prose = " ".join(path.read_text(encoding="utf-8").split())
+        assert "astrid tasks follow <task> --project <P>" in prose, label
+        assert "in the background" in prose, label
+
+
 @pytest.mark.parametrize(("name", "frames", "holds"), [
     ("exact-first-last", [0, 71], [[0, 1], [69, 72]]),
     ("exact-mid-shot-still", [37], [[35, 39]]),
