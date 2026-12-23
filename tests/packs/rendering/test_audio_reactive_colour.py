@@ -242,6 +242,9 @@ def test_real_ffmpeg_render_has_exact_marker_frames_and_audio(tmp_path: Path) ->
 # One SignalEnvelope in, one colour per decoded frame out. The fixture is the
 # V1 slice: 48 kHz kicks at samples 3000, 8000 and 17000, colour at 48 fps
 # against H3 at 24 fps.
+# The reduction input is one value per sampled frame of the output frame's cell,
+# 0.0 where no sample landed (RS1.3), so one unit pulse in a four-frame cell reads
+# `mean` 0.25 rather than 1.0, and a cell that fires nothing reduces to 0.0.
 # ---------------------------------------------------------------------------
 
 V1_CANVAS_FPS = 48
@@ -445,7 +448,7 @@ def test_a_malformed_canvas_map_is_refused_by_name() -> None:
 
 @pytest.mark.parametrize(
     ("reduction", "expected"),
-    [("peak", 0.75), ("mean", 0.5), ("center", 0.25)],
+    [("peak", 0.75), ("mean", 0.125), ("center", 0.25)],
 )
 def test_the_reducer_is_supplied_by_the_target_descriptor(reduction: str, expected: float) -> None:
     projection = _project(_v1_envelope(samples=COLLIDING), reduction=reduction)
@@ -467,6 +470,67 @@ def test_the_reducer_is_never_inferred_from_the_signal() -> None:
     # Signal facts that are not the reduction leave the projection untouched.
     other = _v1_envelope(samples=COLLIDING, quantity="snare_onset", observation_resolution=4800)
     assert _project(other).to_json() == _project(envelope).to_json()
+
+
+def test_a_unit_pulse_reduces_over_its_cells_own_sampled_frames() -> None:
+    # Sample 17,000 of 48 kHz is H3 frame 8.5, so `floor` puts it in cell 2, whose
+    # four sampled frames are (5, 6, 7, 8): one fires and three are silent. This is
+    # the same per-sampled-frame list Steerable Motion's h3.timing_fixture reduces
+    # for its cell 2, with the same oracle: peak 1.0 and mean 0.25, not 1.0 for both.
+    peak, mean = _project(reduction="peak"), _project(reduction="mean")
+    assert _frame(peak, 17).cell == 2
+    assert _frame(peak, 17).value == pytest.approx(1.0)
+    assert _frame(mean, 17).value == pytest.approx(0.25)
+
+
+def test_a_cell_that_fires_nothing_reduces_over_its_own_zero_frames() -> None:
+    # A cell's coefficient is the reduction over its own sampled frames, so a cell
+    # with no sample is 0.0 for every reducer — never the pulse carried into it.
+    assert signal_colour._cell_values({}, (9, 10, 11, 12), "mean") == (0.0, 0.0, 0.0, 0.0)
+    for reduction in ("peak", "mean", "center"):
+        assert signal_colour._reduce((0.0, 0.0, 0.0, 0.0), reduction) == 0.0
+    assert signal_colour._reduce((1.0, 0.0, 0.0, 0.0), "peak") == 1.0
+    assert signal_colour._reduce((1.0, 0.0, 0.0, 0.0), "mean") == 0.25
+
+
+def test_a_pulse_is_not_carried_at_its_own_value_into_later_frames() -> None:
+    # The pulse sits in cell 2; frames 18-23 read cell 3, which fires nothing and so
+    # holds the reduced coefficient 0.25, never the raw pulse 1.0 it used to hold.
+    projection = _project(reduction="mean")
+    assert _frame(projection, 17).value == pytest.approx(0.25)
+    assert _frame(projection, 23).value == pytest.approx(0.25)
+    assert _frame(projection, 23).value != pytest.approx(1.0)
+
+
+def test_the_reduction_input_is_one_value_per_sampled_frame_of_the_cell() -> None:
+    # Cell 1 is frames (1, 2, 3, 4): k1 fires frame 1, k2 fires frame 4, and frames
+    # 2 and 3 are silent. Steerable Motion's h3.timing_fixture builds this same list
+    # for its cell 1, which is the agreement RS1.3 asks of the two consumers.
+    fired = {
+        1: (signal_colour._Sample(lineage="k1", tick=3000, value=1.0),),
+        4: (signal_colour._Sample(lineage="k2", tick=8000, value=0.4),),
+    }
+    assert signal_colour._cell_values(fired, (1, 2, 3, 4), "mean") == (1.0, 0.0, 0.0, 0.4)
+    assert signal_colour._reduce((1.0, 0.0, 0.0, 0.4), "mean") == pytest.approx(0.35)
+
+    # And the projection reads the same list: frames 3 and 8 are both cell 1.
+    projection = _project()
+    assert _frame(projection, 3).value == pytest.approx(0.25)
+    assert _frame(projection, 8).value == pytest.approx(0.35)
+
+
+def test_center_reads_the_frame_nearest_the_middle_and_ties_to_the_earlier_one() -> None:
+    # An odd cell has one middle frame; an even cell has none, so `center` takes the
+    # earlier of its two middle frames — a sampled frame's value, never an event's.
+    assert signal_colour._reduce((0.1, 0.2, 0.3), "center") == pytest.approx(0.2)
+    assert signal_colour._reduce((0.1, 0.2, 0.3, 0.4), "center") == pytest.approx(0.2)
+    assert signal_colour._reduce((0.0, 0.4, 0.1, 0.0), "center") == pytest.approx(0.4)
+
+    # The V1 collision lands on sampled frame 10 of cell 3 (frames 9-12); its value
+    # 0.25 is the earlier middle frame's, while the later middle frame is silent.
+    collision = _frame(_project(_v1_envelope(samples=COLLIDING), reduction="center"), 20)
+    assert collision.cell == 3
+    assert collision.value == pytest.approx(0.25)
 
 
 def test_the_reducer_is_required_and_never_defaulted() -> None:

@@ -51,19 +51,27 @@ before any sampling happens (T33), while a well-formed one-to-one map is
 accepted. The map's sampled frames, grouped by the host's own group sizes, are what
 name each output frame's cell.
 
+Reduction over a cell's sampled frames
+--------------------------------------
+A cell's coefficient is the target's ``reduction`` over the cell's **own sampled
+frames** — one value per frame of the cell in sampled-frame order, the sample's
+value where one landed and 0.0 where none did. A momentary unit pulse on one
+frame of a four-frame cell therefore reads ``peak == 1.0`` and ``mean == 0.25``
+rather than 1.0 for every reducer, and two samples on one sampled frame are
+themselves reduced with the target's reducer, so that frame contributes exactly
+one value. ``center`` is the value at the sampled frame nearest the middle of the
+cell; an even count has no single middle frame, so the tie breaks to the
+**earlier** of the two middle frames. The Steerable Motion ``h3.timing_fixture``
+consumer reduces over the same per-frame list for the same cell.
+
 Colour collisions advance state for every event
 -----------------------------------------------
 State advances once per event, in canvas-frame order, and an output frame emits
 the **final** colour after every one of its events has advanced. Dropping a cue
 would shift every later colour, so the advancing rule is kept, each event keeps
-its lineage in :attr:`ResolvedColourFrame.lineage`, and a held frame repeats a
-value without ever refiring an event (T10, T12).
-
-[MOD-4 proposes] ``center`` is the value of the event whose start time is nearest
-the middle of the frame's events in time order; the reduction covers the events
-of the frame's cell that have already fired, so the projection stays causal. A
-frame that has fired no event holds the previous frame's value and stays inside
-the ``outside: clamp`` domain. ``149-RS1`` evaluates both choices.
+its lineage in :attr:`ResolvedColourFrame.lineage`, and an output frame whose cell
+has not fired yet repeats the previous frame's value without ever refiring an
+event (T10, T12).
 """
 
 from __future__ import annotations
@@ -577,13 +585,58 @@ def _assign_samples(
     return {frame: tuple(items) for frame, items in by_frame.items()}
 
 
-def _reduce(samples: Sequence[_Sample], reduction: str) -> float:
-    """The target-owned reduction over one cell's fired samples."""
-    values = [sample.value for sample in samples]
+def _group_frames(sampled_frame: int, group_sizes: Sequence[int]) -> tuple[int, ...]:
+    """Every sampled frame of the repeating group (cell) containing ``sampled_frame``.
+
+    The same grouping :func:`_cell_of` indexes: cell ``c`` owns ``group_sizes[c]``
+    sampled frames starting at that cell's offset in the ``sum(group_sizes)``
+    period. This is the list a cell's coefficient reduces over, so both consumers
+    reduce over one value per sampled frame of the cell.
+    """
+    period = sum(group_sizes)
+    start = (sampled_frame // period) * period
+    for size in group_sizes:
+        if sampled_frame - start < size:
+            return tuple(range(start, start + size))
+        start += size
+    raise AssertionError("group sizes must cover the sampled period")
+
+
+def _cell_values(
+    fired: Mapping[int, Sequence[_Sample]], frames: Sequence[int], reduction: str
+) -> tuple[float, ...]:
+    """One coefficient per sampled frame of a cell, in sampled-frame order.
+
+    A frame that has fired samples takes the target's reduction over just those
+    samples — the collision rule, so two samples on one frame still give one
+    coefficient — and every other frame takes 0.0. A cell's own coefficient is
+    :func:`_reduce` over this list: the same input the Steerable Motion
+    ``h3.timing_fixture`` consumer reduces for the same cell.
+    """
+    values: list[float] = []
+    for frame in frames:
+        samples = fired.get(frame)
+        values.append(
+            _reduce([sample.value for sample in samples], reduction) if samples else 0.0
+        )
+    return tuple(values)
+
+
+def _reduce(values: Sequence[float], reduction: str) -> float:
+    """The target-owned reduction over one cell's per-sampled-frame values.
+
+    ``values`` is exactly one coefficient per sampled frame of the cell, in
+    sampled-frame order — 0.0 where no sample landed — so ``peak`` reads the
+    loudest frame, ``mean`` spreads a pulse over the cell's frame count, and
+    ``center`` reads the frame nearest the middle of the cell.
+    """
     if reduction == "peak":
         return max(values)
     if reduction == "mean":
         return sum(values) / len(values)
+    # `center` is the value at the sampled frame nearest the middle of the cell.
+    # An odd count has one middle frame; an even count has none, so the tie breaks
+    # to the earlier of the two middle frames: `center` reads frames, never events.
     return values[(len(values) - 1) // 2]
 
 
@@ -620,25 +673,30 @@ def project_colour(
     frames: list[ResolvedColourFrame] = []
     fired = 0
     held_value = 0.0
-    fired_by_cell: dict[int, list[_Sample]] = {}
+    fired_by_frame: dict[int, list[_Sample]] = {}
     pending = sorted(by_frame)
     pending_index = 0
     for canvas_frame in sorted(canvas for canvas, _ in frame_map.entries):
-        # Every sample that has already fired joins its own cell's reduction, so
-        # the projection is causal: a later event never changes an earlier frame.
+        # Every sample that has already fired joins its own sampled frame, so the
+        # projection is causal: a later event never changes an earlier frame.
         while pending_index < len(pending) and pending[pending_index] <= canvas_frame:
             for sample in by_frame[pending[pending_index]]:
-                cell = _cell_of(
-                    _frame_of(sample.tick, clock.sampled_fps, clock, rate),
-                    frame_map.group_sizes,
-                )
-                fired_by_cell.setdefault(cell, []).append(sample)
+                fired_by_frame.setdefault(
+                    _frame_of(sample.tick, clock.sampled_fps, clock, rate), []
+                ).append(sample)
             pending_index += 1
         sampled_frame = frame_map.sampled_for(canvas_frame)
         cell = _cell_of(sampled_frame, frame_map.group_sizes)
-        cell_samples = fired_by_cell.get(cell)
-        if cell_samples:
-            held_value = _reduce(cell_samples, target.reduction)
+        cell_frames = _group_frames(sampled_frame, frame_map.group_sizes)
+        # The cell's coefficient is the target's reduction over one value per
+        # sampled frame of the cell, 0.0 where no sample landed. A cell that has
+        # fired nothing yet holds the previous frame's value, so a colour changes
+        # where a cell fires and never merely where a cell begins.
+        if any(frame in fired_by_frame for frame in cell_frames):
+            held_value = _reduce(
+                _cell_values(fired_by_frame, cell_frames, target.reduction),
+                target.reduction,
+            )
         lineage = tuple(sample.lineage for sample in by_frame.get(canvas_frame, ()))
         # Every event advances the state once, then the frame emits the final
         # colour: a cue is never deferred, and a collision still emits one colour.
