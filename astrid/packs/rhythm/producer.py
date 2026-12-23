@@ -47,6 +47,7 @@ __all__ = [
     "SELECTION_EMPTY",
     "SELECTION_NOT_AUTHORIZED",
     "SELECTION_OUT_OF_RANGE",
+    "SELECTION_SOURCE_MISMATCH",
     "UNKNOWN_SETTING",
     "Authorization",
     "AuthorizedRange",
@@ -70,6 +71,9 @@ __all__ = [
 
 SELECTION_NOT_AUTHORIZED = "selection_not_authorized"
 """The selection reads a source the creator did not authorize."""
+
+SELECTION_SOURCE_MISMATCH = "selection_source_mismatch"
+"""The selection declares a source that is not the session's decoded audio."""
 
 SELECTION_OUT_OF_RANGE = "selection_out_of_range"
 """The selection is outside the authorized range, or outside the decoded fixture."""
@@ -396,10 +400,16 @@ def analysis_key(session: Session, selection: Selection) -> str:
 def analyze(session: Session, selection: Selection) -> Observation:
     """Read *selection* and return its observation, reusing the cached one under its analysis key.
 
-    The selection is authorized **before** the cache is consulted, so an
-    unauthorized read is refused rather than served.
+    The selection is authorized **and matched to the session's decoded audio**
+    before the cache is consulted, so an unauthorized read, or a selection
+    naming another song, is refused rather than served.
     """
-    _authorize(session.authorization, selection, frames=session.fixture.frames)
+    _authorize(
+        session.authorization,
+        selection,
+        frames=session.fixture.frames,
+        session_digest=source_digest(session.fixture),
+    )
     key = analysis_key(session, selection)
     cached = session._cache.get(key)
     if cached is not None:
@@ -425,7 +435,13 @@ def beat_grid(observation: Observation) -> None:
     )
 
 
-def _authorize(authorization: Authorization, selection: Selection, *, frames: int) -> None:
+def _authorize(
+    authorization: Authorization,
+    selection: Selection,
+    *,
+    frames: int,
+    session_digest: str,
+) -> None:
     if selection.start >= selection.end:
         raise RhythmRefusal(
             SELECTION_EMPTY,
@@ -439,6 +455,15 @@ def _authorize(authorization: Authorization, selection: Selection, *, frames: in
             f"source {selection.source_digest} is not authorized for analysis",
             controls=(selection.source_digest,),
             fix="authorize the source the creator chose, or select an authorized source",
+        )
+
+    if selection.source_digest != session_digest:
+        raise RhythmRefusal(
+            SELECTION_SOURCE_MISMATCH,
+            f"selection declares source {selection.source_digest} but the session's decoded "
+            f"audio is {session_digest}",
+            controls=(selection.source_digest, session_digest),
+            fix="select the source the session decoded, or load the authorized source first",
         )
     if not authorization.permits(selection):
         raise RhythmRefusal(

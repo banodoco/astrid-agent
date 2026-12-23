@@ -277,3 +277,37 @@ def test_a_kick_list_is_not_reported_as_a_beat_grid() -> None:
     with pytest.raises(rh.RhythmRefusal) as excinfo:
         rh.beat_grid(plain)
     assert excinfo.value.code == rh.GRID_NOT_REPORTED
+
+
+def test_a_selection_declaring_another_source_is_refused_before_analysis() -> None:
+    authorized = _fixture(seed=b"\x01\x02\x03")  # song A: the source the creator authorized
+    loaded = _fixture(seed=b"\x09\x08\x07", onsets=(50, 1_000, 4_000))  # song B: the session audio
+    session = rh.Session(
+        fixture=loaded,
+        authorization=_authorization(authorized),
+        soundtrack=SOUNDTRACK,
+    )
+
+    # A selection that names authorized song A while the session holds song B.
+    mismatched = rh.Selection(source_digest=rh.source_digest(authorized), start=0, end=FRAMES)
+    with pytest.raises(rh.RhythmRefusal) as excinfo:
+        rh.analyze(session, mismatched)
+
+    assert excinfo.value.code == rh.SELECTION_SOURCE_MISMATCH
+    assert excinfo.value.controls == (rh.source_digest(authorized), rh.source_digest(loaded))
+    assert rh.source_digest(authorized) in str(excinfo.value)
+    assert rh.source_digest(loaded) in str(excinfo.value)
+    assert excinfo.value.fix
+
+    # Refused before any read: nothing analysed, nothing cached, B's onset at 50 never stamped.
+    assert (session.analyses, session.cache_hits) == (0, 0)
+    assert session._cache == {}
+
+    # The happy path is unchanged: a selection matching the session's own audio analyses.
+    matching = rh.Session(
+        fixture=loaded, authorization=_authorization(loaded), soundtrack=SOUNDTRACK
+    )
+    observation = rh.analyze(matching, _selection(loaded))
+    assert observation.envelope.source.digest == rh.source_digest(loaded)
+    assert _onsets(observation) == [50, 1_000, 4_000]
+    assert (matching.analyses, matching.cache_hits) == (1, 0)
