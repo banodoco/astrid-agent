@@ -8,12 +8,16 @@ and an invented third-party resource — together with the ``T31–T34`` cases
 (named-policy arbitration, ``scheduled`` vs ``fired`` receipts, the host frame
 map and target-declared composition) into runnable, deterministic CPU tests.
 
-Each probe exercises the same generic core the host adapts: a requirement, a
-receipt, a refusal, arbitration, holds, masks, grouping and composition. The
-core carries **no** H3 term, node name or pack identity — the host vocabulary
-lives only in adapter *data*. Every probe therefore asserts the two properties
-the plan requires *before the wire freeze*: the behaviour is specified, and the
-core wire format needs **zero** edits to express it.
+Each probe exercises the same generic core the host adapts — a requirement, a
+receipt, a refusal, arbitration, holds, masks, grouping and composition — now
+carried by ``astrid.sdk.resource_contract`` (pure standard library), which the
+probes import. The core carries **no** H3 term, node name or pack identity — the
+host vocabulary lives only in adapter *data*. Every probe therefore asserts the
+two properties the plan requires *before the wire freeze*: the behaviour is
+specified, and the core wire format needs **zero** edits to express it. RS1.1
+adds the six refusal classes (cycles, incompatible units, duplicate writers,
+bare-name inputs, positional occurrence ids, unexposed overrides) and the
+projection identity, each exercised below.
 
 CPU only: Python standard library, deterministic, no GPU, no live rendering, no
 network, no third-party package.
@@ -21,143 +25,38 @@ network, no third-party package.
 
 from __future__ import annotations
 
-import hashlib
 import json
 
-# ---------------------------------------------------------------------------
-# BEGIN shared generic core
-# ---------------------------------------------------------------------------
-# The core owns the requirement, receipt, refusal, arbitration, hold, mask,
-# grouping and composition grammar. It carries NO H3 term, node name or pack
-# identity: those live in the adapter's host footprint (data). It is never
-# edited per probe.
-
-CORE_GRAMMAR = {
-    "requirement": ("target", "namespace", "name", "version",
-                    "capabilities", "parameters"),
-    "receipt": ("binding", "target", "scheduled", "fired", "may_skip_inner",
-                "declared", "observed", "influence", "order", "effective",
-                "steps"),
-    "refusal": ("status", "code", "detail", "remedy"),
-    "policy": ("elementwise.min", "elementwise.max", "sum_saturating",
-               "single_writer"),
-    "status": ("accepted", "refused"),
-    "influence": ("none", "applied"),
-    "domain": ("video", "audio"),
-    "mask_kind": ("temporal_hold", "spatial_mask"),
-    "grouping": ("group_size", "group_mode"),
-    "refusal_code": (
-        "unknown_target", "unknown_policy", "conflicting_writers",
-        "frame_map_not_one_to_one", "composition_not_declared",
-        "unknown_grouping", "multi_domain_hold", "unknown_domain",
-        "unknown_mask_kind", "spatial_mask_not_supported",
-    ),
-}
-
-# Terms that MUST NOT occur in the core wire format: H3 node classes and the
-# host/pack identities the plan names. Adapter *data* may use them; the core
-# grammar may not.
-BLOCKED_TERMS = (
-    "h3", "openh3", "h3av", "minimax", "hunyuan", "kent", "kentskooking",
-    "steerable", "lora", "ref2va", "refmod", "contextsmashing", "bfsnodes",
-    "wan", "wanvideo", "comfy", "comfyui", "dial", "turbo", "ramp",
+from astrid.sdk.resource_contract import (
+    CORE_GRAMMAR,
+    HOLD_TICKS as _TICKS,
+    MASK_KINDS,
+    REDUCERS,
+    ProjectionIdentity,
+    admit_mask,
+    arbitrate,
+    blocked_hits,
+    check_duplicate_writers,
+    combine_holds,
+    compose,
+    core_grammar_digest,
+    core_term_count,
+    group_temporally,
+    hold_vector,
+    make_hold_claim,
+    project_frames,
+    run_steps,
+    validate_dependency_graph,
+    validate_input_ref,
+    validate_occurrence_id,
+    validate_override,
+    validate_units,
 )
-
-
-def _tokens(text):
-    """Lower-case alphanumeric tokens of ``text``."""
-    out, cur = [], []
-    for ch in text.lower():
-        if ch.isalnum():
-            cur.append(ch)
-        elif cur:
-            out.append("".join(cur))
-            cur = []
-    if cur:
-        out.append("".join(cur))
-    return out
-
-
-def blocked_hits(text):
-    """Blocklisted terms occurring as whole tokens in ``text`` (empty = clean)."""
-    present = set(_tokens(text))
-    return sorted(term for term in BLOCKED_TERMS if term in present)
-
-
-def core_grammar_digest():
-    payload = json.dumps(CORE_GRAMMAR, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def core_term_count():
-    return sum(len(v) for v in CORE_GRAMMAR.values())
-
-
-def refuse(code, detail, remedy):
-    """The generic refusal: a named code, a detail line and one remedy."""
-    return {"status": "refused", "code": code, "detail": detail, "remedy": remedy}
-
-
-# ---------------------------------------------------------------------------
-# END shared generic core
-# ---------------------------------------------------------------------------
 
 
 # ===========================================================================
 # T31 — two attention writers over one span: named-policy arbitration / refusal
 # ===========================================================================
-
-
-def arbitrate(span, writers):
-    """Dispatch two-or-more writers over one span.
-
-    ``writers`` is in arrival order, each ``{"binding", "policy", "value"}``.
-    Returns either an accepted arbitration (named policy, recorded order,
-    effective value) or a refusal that names the writer(s) and the policy at
-    fault. Silent last-writer-wins is forbidden.
-    """
-    ordered = sorted(writers, key=lambda w: w["binding"])  # deterministic order
-
-    # An unknown policy is refused by name, never defaulted or ignored.
-    for w in ordered:
-        if w["policy"] not in CORE_GRAMMAR["policy"]:
-            return refuse(
-                "unknown_policy",
-                f"writer {w['binding']} over {span} declares policy "
-                f"{w['policy']!r}, which the host does not register",
-                f"register the policy, or use one of {list(CORE_GRAMMAR['policy'])}",
-            )
-
-    policies = sorted({w["policy"] for w in ordered})
-    if len(policies) > 1:
-        names = ", ".join(f"{w['binding']} (policy {w['policy']})" for w in ordered)
-        return refuse(
-            "conflicting_writers",
-            f"writers over {span} do not share one declared policy: {names}",
-            "give every writer the same named policy, or bind a single writer",
-        )
-
-    policy = policies[0]
-    if policy == "single_writer" and len(ordered) > 1:
-        return refuse(
-            "conflicting_writers",
-            f"{span} declares policy single_writer but has writers "
-            f"{', '.join(w['binding'] for w in ordered)}",
-            "remove all but one writer, or declare a composing policy",
-        )
-
-    values = [w["value"] for w in ordered]
-    if policy == "elementwise.min":
-        value = min(values)
-    elif policy == "elementwise.max":
-        value = max(values)
-    elif policy == "sum_saturating":
-        value = min(1.0, sum(values))
-    else:  # single_writer
-        value = values[0]
-
-    return {"status": "accepted", "policy": policy, "span": span,
-            "order": [w["binding"] for w in ordered], "value": value}
 
 
 def test_t31_writers_share_a_named_policy_and_are_arrival_order_invariant():
@@ -206,33 +105,6 @@ def test_t31_unregistered_policy_is_refused_by_name_never_defaulted():
 # T32 — a bound control on a step the engine skips
 # ===========================================================================
 
-STEPWISE_CAPABILITIES = ("may_skip_inner",)
-# The signal is a stateless pure function of the step index: the same step
-# evaluates to the same value whether it runs once, is repeated or is skipped.
-STEPWISE_SIGNAL = (0.00, 0.50, 0.50)
-
-
-def run_steps(skip_unchanged):
-    """Run the scheduled steps; skip the inner call of a step whose bound value
-    is unchanged from the previous step. Returns one receipt per step."""
-    rows = []
-    previous = None
-    for step in range(len(STEPWISE_SIGNAL)):
-        value = STEPWISE_SIGNAL[step]                     # stateless: no call counting
-        skip = skip_unchanged and previous is not None and value == previous
-        rows.append({
-            "binding": f"binding:s{step}",
-            "target": "acme.stepwise@1",
-            "scheduled": True,
-            "fired": not skip,
-            "may_skip_inner": "may_skip_inner" in STEPWISE_CAPABILITIES,
-            "declared": {"influence": "scheduled"},
-            "observed": {"influence": "applied" if not skip else "none", "value": value},
-            "value": value,
-        })
-        previous = value
-    return rows
-
 
 def test_t32_skipped_step_is_scheduled_not_fired_and_claims_no_influence():
     skipped = run_steps(skip_unchanged=True)
@@ -275,45 +147,6 @@ class _Sampler:
     def sample(self, sampled_frame):
         self.calls += 1
         return sampled_frame  # identity sampling: the coefficient is the frame index
-
-
-def validate_frame_map(fm_id, mapping):
-    """Validate a host-supplied canvas-to-sampled map *before* any sampling.
-
-    v1 requires a one-to-one map: exactly one sampled frame per covered canvas
-    frame, and distinct sampled frames. Anything else is refused by name.
-    """
-    for canvas in sorted(mapping, key=int):
-        sampled = mapping[canvas]
-        if len(sampled) != 1:
-            return refuse(
-                "frame_map_not_one_to_one",
-                f"map {fm_id}: canvas frame {canvas} maps to {len(sampled)} "
-                f"sampled frames {sampled}",
-                "supply a one-to-one canvas-to-sampled map (exactly one sampled "
-                "frame per canvas frame)",
-            )
-    seen = {}
-    for canvas in sorted(mapping, key=int):
-        sampled = mapping[canvas][0]
-        if sampled in seen:
-            return refuse(
-                "frame_map_not_one_to_one",
-                f"map {fm_id}: canvas frames {seen[sampled]} and {canvas} both "
-                f"map to sampled frame {sampled}",
-                "supply a one-to-one canvas-to-sampled map (distinct sampled frames)",
-            )
-        seen[sampled] = canvas
-    return {"status": "accepted", "map": fm_id,
-            "sampled": [mapping[c][0] for c in sorted(mapping, key=int)]}
-
-
-def project_frames(fm_id, mapping, sampler):
-    verdict = validate_frame_map(fm_id, mapping)
-    if verdict["status"] == "refused":
-        return verdict, None
-    coefficients = [sampler.sample(int(canvas)) for canvas in sorted(mapping, key=int)]
-    return verdict, coefficients
 
 
 def test_t33_one_to_one_map_is_accepted_and_sampled():
@@ -366,51 +199,6 @@ TARGET_COMPOSING = {
 TARGET_STRICT = {"target": "acme.motion_strict@1"}         # declares no composition
 
 
-def compose(target, bindings):
-    """Apply the target's declared composition to its bound parameters.
-
-    ``bindings``: one dynamic axis per binding, ``{"binding", "axis", "value"}``.
-    A single binding needs no composition; two or more require the target to
-    declare how they combine, else the stack is refused by name.
-    """
-    declaration = target.get("composition")
-    if declaration is None:
-        if len(bindings) > 1:
-            axes = sorted(b["axis"] for b in bindings)
-            return refuse(
-                "composition_not_declared",
-                f"target {target['target']} does not declare a composition for "
-                f"params {axes}",
-                "bind one dynamic axis, or use a target that declares the combination",
-            )
-        return {"status": "accepted", "target": target["target"],
-                "order": [bindings[0]["axis"]], "op": None,
-                "effective": bindings[0]["value"], "steps": []}
-
-    order = list(declaration["order"])
-    by_axis = {b["axis"]: b for b in bindings}
-    missing = [axis for axis in order if axis not in by_axis]
-    if missing:
-        return refuse(
-            "composition_not_declared",
-            f"target {target['target']} declares composition over {order} but no "
-            f"binding supplies {missing}",
-            "bind every declared axis, or use a target whose composition covers "
-            "the bound axes",
-        )
-
-    effective = 1.0
-    steps = []
-    for axis in order:
-        inbound = by_axis[axis]["value"]
-        effective = effective * inbound if declaration["op"] == "product" else inbound
-        steps.append({"axis": axis, "op": declaration["op"],
-                      "reducer": declaration["reducers"].get(axis),
-                      "in": inbound, "out": effective})
-    return {"status": "accepted", "target": target["target"], "order": order,
-            "op": declaration["op"], "effective": effective, "steps": steps}
-
-
 def test_t34_declared_composition_applies_in_recorded_order():
     stacked = [{"binding": "binding:b1", "axis": "axis_a", "value": 0.50},
                {"binding": "binding:b2", "axis": "axis_b", "value": 2.00}]
@@ -444,36 +232,6 @@ def test_t34_single_binding_needs_no_composition():
 # RP-1  Wan temporal grouping — a non-H3 resource groups with grouping as data
 # ===========================================================================
 
-SUPPORTED_GROUP_MODES = ("contiguous",)
-
-
-def group_temporally(frame_count, grouping):
-    """Group ``frame_count`` frames under a declared temporal ``grouping``.
-
-    The grouping is carried as *data* in the requirement's ``parameters`` — a
-    ``group_size`` and a registered ``group_mode`` — so any resource groups
-    temporally with zero core wire-format edits and no host term.
-    """
-    size = grouping.get("group_size")
-    mode = grouping.get("group_mode", "contiguous")
-    if not isinstance(size, int) or isinstance(size, bool) or size < 1:
-        return refuse(
-            "unknown_grouping",
-            f"group_size {size!r} is not a positive integer",
-            "declare a positive integer group_size",
-        )
-    if mode not in SUPPORTED_GROUP_MODES:
-        return refuse(
-            "unknown_grouping",
-            f"group_mode {mode!r} is not registered; v1 registers "
-            f"{list(SUPPORTED_GROUP_MODES)}",
-            "declare a registered group_mode",
-        )
-    groups = [list(range(i, min(i + size, frame_count)))
-              for i in range(0, frame_count, size)]
-    return {"status": "accepted", "group_size": size, "group_mode": mode,
-            "groups": groups}
-
 
 def test_rp1_non_h3_resource_groups_temporally_with_grouping_as_data():
     verdict = group_temporally(10, {"group_size": 4, "group_mode": "contiguous"})
@@ -494,45 +252,6 @@ def test_rp1_bad_grouping_is_refused_by_name():
 # ===========================================================================
 # RP-2  H3-AudioRefine hold claims — independent domains, combine by elementwise min
 # ===========================================================================
-
-HOLD_DOMAINS = ("video", "audio")
-_TICKS = tuple(range(0, 12))
-
-
-def make_hold_claim(domains, region):
-    """A hold claim freezes exactly one domain over a half-open ``region``."""
-    named = tuple(domains)
-    if len(named) != 1:
-        return refuse(
-            "multi_domain_hold",
-            f"a hold claim names domains {list(named)}; a claim freezes exactly "
-            "one domain",
-            "split into one claim per domain — video and audio hold independently",
-        )
-    if named[0] not in HOLD_DOMAINS:
-        return refuse(
-            "unknown_domain",
-            f"hold domain {named[0]!r} is not one of {list(HOLD_DOMAINS)}",
-            "name exactly one registered domain",
-        )
-    return {"status": "accepted", "domain": named[0], "region": tuple(region)}
-
-
-def hold_vector(region):
-    """Per-tick hold over ``_TICKS``: ``0.0`` where held, ``1.0`` where free.
-
-    A tick is a unit cell ``[t, t+1)``; a cell that *partly* overlaps the region
-    rounds toward protection (held).
-    """
-    start, end = region
-    return [0.0 if (t + 1 > start and t < end) else 1.0 for t in _TICKS]
-
-
-def combine_holds(*vectors):
-    """Combine hold vectors with an elementwise ``min`` (a hard zero stays zero)."""
-    if not vectors:
-        return [1.0] * len(_TICKS)
-    return [min(values) for values in zip(*vectors)]
 
 
 def test_rp2_video_hold_never_freezes_audio():
@@ -576,25 +295,6 @@ def test_rp2_a_claim_freezing_two_domains_is_refused_by_name():
 # ===========================================================================
 # RP-3  BFSNodes spatial mask — distinct from a temporal hold, refused in v1
 # ===========================================================================
-
-MASK_KINDS = ("temporal_hold", "spatial_mask")
-SUPPORTED_MASK_KINDS = ("temporal_hold",)
-
-
-def admit_mask(kind):
-    """Admit a declared mask kind; v1 supports only a temporal hold."""
-    if kind not in MASK_KINDS:
-        return refuse("unknown_mask_kind",
-                      f"mask kind {kind!r} is not one of {list(MASK_KINDS)}",
-                      "declare a registered mask kind")
-    if kind not in SUPPORTED_MASK_KINDS:
-        return refuse(
-            "spatial_mask_not_supported",
-            f"mask kind {kind!r} is not supported in v1; v1 supports "
-            f"{list(SUPPORTED_MASK_KINDS)}",
-            "use a temporal hold, or wait for the spatial-mask capability",
-        )
-    return {"status": "accepted", "kind": kind}
 
 
 def test_rp3_spatial_mask_is_a_distinct_kind_from_a_temporal_hold():
@@ -681,3 +381,206 @@ def test_sample_wires_carry_no_host_vocabulary():
     ]
     for wire in wires:
         assert blocked_hits(json.dumps(wire, sort_keys=True)) == []
+
+
+# ===========================================================================
+# RS1.1 — dependency cycles are refused by name
+# ===========================================================================
+
+
+def test_rs11_acyclic_dependency_graph_is_accepted_in_dependency_order():
+    verdict = validate_dependency_graph({
+        "binding:b3": ["operator:o1"],
+        "operator:o1": ["binding:b2"],
+        "binding:b2": [],
+    })
+    assert verdict["status"] == "accepted"
+    order = verdict["order"]
+    assert order.index("binding:b2") < order.index("operator:o1")
+    assert order.index("operator:o1") < order.index("binding:b3")
+
+
+def test_rs11_cyclic_dependency_graph_is_refused_naming_the_cycle():
+    verdict = validate_dependency_graph({
+        "binding:b1": ["operator:o1"],
+        "operator:o1": ["binding:b1"],
+    })
+    assert verdict["status"] == "refused"
+    assert verdict["code"] == "dependency_cycle"
+    assert "binding:b1" in verdict["detail"] and "operator:o1" in verdict["detail"]
+    assert verdict["remedy"]
+
+
+def test_rs11_self_dependency_is_a_cycle():
+    verdict = validate_dependency_graph({"binding:b1": ["binding:b1"]})
+    assert verdict["status"] == "refused"
+    assert verdict["code"] == "dependency_cycle"
+
+
+# ===========================================================================
+# RS1.1 — incompatible units are refused by name
+# ===========================================================================
+
+
+def test_rs11_same_unit_quantities_combine():
+    verdict = validate_units([
+        {"binding": "binding:b1", "unit": "scalar"},
+        {"binding": "binding:b2", "unit": "scalar"},
+    ])
+    assert verdict["status"] == "accepted"
+    assert verdict["unit"] == "scalar"
+    assert verdict["bindings"] == ["binding:b1", "binding:b2"]
+
+
+def test_rs11_incompatible_units_are_refused_naming_each_quantity():
+    verdict = validate_units([
+        {"binding": "binding:b1", "unit": "scalar"},
+        {"binding": "binding:b2", "unit": "seconds"},
+    ])
+    assert verdict["status"] == "refused"
+    assert verdict["code"] == "incompatible_units"
+    assert "binding:b1 (scalar)" in verdict["detail"]
+    assert "binding:b2 (seconds)" in verdict["detail"]
+    assert verdict["remedy"]
+
+
+# ===========================================================================
+# RS1.1 — duplicate writers are refused by name
+# ===========================================================================
+
+
+def test_rs11_one_writer_per_binding_is_accepted():
+    verdict = check_duplicate_writers([
+        {"binding": "binding:b1", "writer": "writer:w1"},
+        {"binding": "binding:b2", "writer": "writer:w1"},  # one writer, two bindings
+    ])
+    assert verdict["status"] == "accepted"
+    assert verdict["bindings"] == ["binding:b1", "binding:b2"]
+
+
+def test_rs11_two_writers_on_one_binding_are_refused_by_name():
+    verdict = check_duplicate_writers([
+        {"binding": "binding:b1", "writer": "writer:w1"},
+        {"binding": "binding:b1", "writer": "writer:w2"},
+    ])
+    assert verdict["status"] == "refused"
+    assert verdict["code"] == "duplicate_writers"
+    assert "binding:b1" in verdict["detail"]
+    assert "writer:w1" in verdict["detail"] and "writer:w2" in verdict["detail"]
+    assert verdict["remedy"]
+
+
+# ===========================================================================
+# RS1.1 — bare-name inputs are refused by name
+# ===========================================================================
+
+
+def test_rs11_qualified_input_reference_is_accepted():
+    verdict = validate_input_ref("family.instance")
+    assert verdict["status"] == "accepted"
+    assert verdict["family"] == "family"
+    assert verdict["instance"] == "instance"
+
+
+def test_rs11_bare_name_input_is_refused_by_name():
+    for bare in ("foo", "", "foo.", ".foo"):
+        verdict = validate_input_ref(bare)
+        assert verdict["status"] == "refused"
+        assert verdict["code"] == "bare_name_input"
+        assert verdict["remedy"]
+
+
+# ===========================================================================
+# RS1.1 — positional occurrence ids are refused by name
+# ===========================================================================
+
+
+def test_rs11_durable_occurrence_id_is_accepted():
+    verdict = validate_occurrence_id("occ:clip-3#layer-2")
+    assert verdict["status"] == "accepted"
+    assert verdict["occurrence"] == "occ:clip-3#layer-2"
+
+
+def test_rs11_positional_occurrence_id_is_refused_by_name():
+    for positional in (0, 3, "3", "-1", ""):
+        verdict = validate_occurrence_id(positional)
+        assert verdict["status"] == "refused"
+        assert verdict["code"] == "positional_occurrence_id"
+        assert verdict["remedy"]
+
+
+# ===========================================================================
+# RS1.1 — unexposed overrides are refused by name
+# ===========================================================================
+
+_TARGET_EXPOSED = {"target": "acme.surface@1", "exposed": ["strength", "seed"]}
+
+
+def test_rs11_override_of_an_exposed_field_is_accepted():
+    verdict = validate_override(_TARGET_EXPOSED, {"binding": "binding:b1",
+                                                  "field": "strength", "value": 0.5})
+    assert verdict["status"] == "accepted"
+    assert verdict["field"] == "strength"
+    assert verdict["value"] == 0.5
+
+
+def test_rs11_override_of_an_unexposed_field_is_refused_by_name():
+    verdict = validate_override(_TARGET_EXPOSED, {"binding": "binding:b1",
+                                                  "field": "hidden", "value": 0.5})
+    assert verdict["status"] == "refused"
+    assert verdict["code"] == "unexposed_override"
+    assert "hidden" in verdict["detail"]
+    assert "acme.surface@1" in verdict["detail"]
+    assert "binding:b1" in verdict["detail"]
+
+
+# ===========================================================================
+# RS1.1 — the projection identity (occurrence, axis, origin, frame map, reducer)
+# ===========================================================================
+
+
+def test_rs11_projection_identity_round_trips_through_its_mapping():
+    identity = ProjectionIdentity(
+        occurrence="occ:clip-3#layer-2",
+        axis="axis_a",
+        origin="canvas",
+        frame_map={"0": [0], "1": [1], "2": [2], "3": [3]},
+        reducer="mean",
+    )
+    mapping = identity.to_mapping()
+    assert set(mapping) == {"occurrence", "axis", "origin", "frame_map", "reducer"}
+    assert mapping["reducer"] == "mean"
+    assert ProjectionIdentity.from_mapping(mapping) == identity
+    # the wire spelling (JSON) round-trips too: lists decode to equal maps.
+    assert ProjectionIdentity.from_mapping(json.loads(json.dumps(mapping))) == identity
+
+
+def test_rs11_projection_identity_validates_its_reducer_and_occurrence():
+    accepted = ProjectionIdentity("occ:clip-3", "axis_a", "canvas", {}, "peak")
+    assert accepted.reducer in REDUCERS
+    assert accepted.validate()["status"] == "accepted"
+
+    bad_reducer = ProjectionIdentity("occ:clip-3", "axis_a", "canvas", {}, "median")
+    verdict = bad_reducer.validate()
+    assert verdict["status"] == "refused"
+    assert verdict["code"] == "unknown_reducer"
+    assert "median" in verdict["detail"]
+
+    positional = ProjectionIdentity("2", "axis_a", "canvas", {}, "mean")
+    assert positional.validate()["code"] == "positional_occurrence_id"
+
+
+def test_rs11_projection_identity_refuses_a_non_one_to_one_frame_map():
+    identity = ProjectionIdentity("occ:clip-3", "axis_a", "canvas",
+                                  {"0": [0], "1": [1], "2": [1]}, "mean")
+    verdict = identity.validate()
+    assert verdict["status"] == "refused"
+    assert verdict["code"] == "frame_map_not_one_to_one"
+
+
+def test_rs11_core_grammar_carries_the_six_rs11_refusal_classes():
+    codes = CORE_GRAMMAR["refusal_code"]
+    for code in ("dependency_cycle", "incompatible_units", "duplicate_writers",
+                 "bare_name_input", "positional_occurrence_id",
+                 "unexposed_override"):
+        assert code in codes
