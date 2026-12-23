@@ -1201,8 +1201,7 @@ def _validate_catalog_target_request(*, registry, candidate, mode, modality, inp
     from astrid.core.generation.preflight import validate_generation_request
     mode_spec = candidate.modes.get(mode)
     spec = mode_spec.backends.get('local') if mode_spec is not None else None
-    from astrid.core.generation.backends.vibecomfy import VibeComfyBackend
-    translation = getattr(spec, 'param_map', None) or VibeComfyBackend.DEFAULT_PARAM_MAP.get(mode, {})
+    translation = getattr(spec, 'param_map', None) or {}
     required_inputs = {**inputs}
     for canonical, public in translation.items():
         if canonical not in required_inputs and public in inputs:
@@ -1359,7 +1358,7 @@ def _prepare_verified_image_recipe(*, inputs: dict[str, Any], target_client: Any
             raise CapabilityValidationError("resolved producer role is absent or ambiguous in the frozen workflow")
     workflow_inputs = {name: {"node_id": item.node_id, "field": item.field, "value": item.value}
                        for name, item in sorted(workflow.inputs.items())}
-    param_map = dict(spec.param_map or VibeComfyBackend.DEFAULT_PARAM_MAP["t2i"])
+    param_map = dict(spec.param_map)
     control_bindings = {key: (["width", "height"] if key == "size" else [param_map[key]])
                         for key in effective if key != "count" and key in param_map}
     with TemporaryDirectory(prefix="astrid-private-image-recipe-") as scratch:

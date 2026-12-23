@@ -188,7 +188,8 @@ Notes:
 
 ### `FalBackend` changes
 
-1. **Add a `music` default param map** in `FalBackend.DEFAULT_PARAM_MAP`:
+1. **Add a per-route `param_map` for the `music` mode** to each music
+   route's `cloud` backend in `models.yaml`:
    ```python
    "music": {
        "prompt": "prompt",

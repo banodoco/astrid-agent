@@ -434,9 +434,8 @@ def _load_entry_workflow(entry: dict[str, Any]) -> Any:
 def _entry_bindings(workflow: Any, binds: dict[str, Any] | None, mode: str,
                     param_map: dict[str, str] | None = None) -> dict[str, Any]:
     """Use the executor's existing canonical-to-public workflow translation."""
-    from astrid.core.generation.backends.vibecomfy import VibeComfyBackend
     mapping = dict(binds if binds is not None else {name: name for name in workflow.inputs})
-    translation = param_map or VibeComfyBackend.DEFAULT_PARAM_MAP.get(mode, {})
+    translation = param_map or {}
     for canonical, public in translation.items():
         if canonical not in mapping and public in mapping:
             mapping[canonical] = mapping[public]

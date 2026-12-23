@@ -49,16 +49,6 @@ class WavespeedBackend(BackendAdapter):
         client: Inject a mock :class:`HttpClient` for testing.
     """
 
-    #: Default canonical→remote parameter name mapping per mode.
-    DEFAULT_PARAM_MAP: dict[str, dict[str, str]] = {
-        # ── Audio modes ────────────────────────────────────────────────
-        "music": {
-            "prompt": "prompt",
-            "lyrics_prompt": "lyrics",
-            "instrumental": "is_instrumental",
-        },
-    }
-
     def __init__(
         self,
         env_file: Path | None = None,
@@ -86,8 +76,6 @@ class WavespeedBackend(BackendAdapter):
         backend_spec: BackendSpec = mode_spec.backends["wavespeed"]
         endpoint = backend_spec.endpoint
         param_map: dict[str, str] = dict(backend_spec.param_map)
-        if not param_map:
-            param_map = dict(self.DEFAULT_PARAM_MAP.get(mode, {}))
 
         api_key = self._resolve_api_key()
 

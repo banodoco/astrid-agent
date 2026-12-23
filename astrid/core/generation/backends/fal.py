@@ -86,136 +86,6 @@ class FalBackend(BackendAdapter):
         client: Inject a mock :class:`HttpClient` for testing.
     """
 
-    #: Default canonical→remote parameter name mapping per mode.
-    #: Used as a fallback when ``BackendSpec.param_map`` is empty so that
-    #: models.yaml entries can eventually drop the redundant wiring.
-    DEFAULT_PARAM_MAP: dict[str, dict[str, str]] = {
-        # ── Image modes ────────────────────────────────────────────────
-        "t2i": {
-            "prompt": "prompt",
-            "negative_prompt": "negative_prompt",
-            "seed": "seed",
-            "count": "num_images",
-            "size": "image_size",
-            "guidance_scale": "guidance_scale",
-            "steps": "num_inference_steps",
-        },
-        "upscale": {
-            "image_ref": "image_url",
-            "upscale_mode": "upscale_mode",
-            "upscale_factor": "upscale_factor",
-            "target_resolution": "target_resolution",
-            "seed": "seed",
-            "noise_scale": "noise_scale",
-            "enable_safety_checker": "enable_safety_checker",
-            "output_format": "output_format",
-        },
-        "i2i": {
-            "prompt": "prompt",
-            "seed": "seed",
-            "image_ref": "image_url",
-            "count": "num_images",
-            "size": "image_size",
-            "strength": "strength",
-            "guidance_scale": "guidance_scale",
-            "steps": "num_inference_steps",
-        },
-        "edit": {
-            "prompt": "prompt",
-            "seed": "seed",
-            "image_ref": "image_url",
-            "count": "num_images",
-            "size": "image_size",
-            "guidance_scale": "guidance_scale",
-            "steps": "num_inference_steps",
-        },
-        "inpaint": {
-            "prompt": "prompt",
-            "seed": "seed",
-            "image_ref": "image_url",
-            "mask_ref": "mask_url",
-            "count": "num_images",
-            "size": "image_size",
-            "strength": "strength",
-            "guidance_scale": "guidance_scale",
-            "steps": "num_inference_steps",
-        },
-        # ── Video modes ────────────────────────────────────────────────
-        "t2v": {
-            "prompt": "prompt",
-            "negative_prompt": "negative_prompt",
-            "seed": "seed",
-            "frames": "num_frames",
-            "fps": "fps",
-            "duration": "duration",
-            "resolution": "aspect_ratio",
-            "guidance_scale": "guidance_scale",
-            "steps": "num_inference_steps",
-            "shift": "shift",
-            "loras": "loras",
-            "enable_safety_checker": "enable_safety_checker",
-            "enable_prompt_expansion": "enable_prompt_expansion",
-            "acceleration": "acceleration",
-        },
-        "i2v": {
-            "prompt": "prompt",
-            "negative_prompt": "negative_prompt",
-            "seed": "seed",
-            "image_ref": "image_url",
-            "resolution": "aspect_ratio",
-            "frames": "num_frames",
-            "fps": "fps",
-            "guidance_scale": "guidance_scale",
-            "steps": "num_inference_steps",
-            "shift": "shift",
-            "loras": "loras",
-            "enable_safety_checker": "enable_safety_checker",
-            "enable_prompt_expansion": "enable_prompt_expansion",
-            "acceleration": "acceleration",
-        },
-        "flf": {
-            "prompt": "prompt",
-            "negative_prompt": "negative_prompt",
-            "seed": "seed",
-            "image_ref": "image_url",
-            "image_end_ref": "end_image_url",
-            "resolution": "aspect_ratio",
-            "frames": "num_frames",
-            "guidance_scale": "guidance_scale",
-            "steps": "num_inference_steps",
-            "shift": "shift",
-            "loras": "loras",
-            "enable_safety_checker": "enable_safety_checker",
-            "enable_prompt_expansion": "enable_prompt_expansion",
-            "acceleration": "acceleration",
-        },
-        "v2v": {
-            "prompt": "prompt",
-            "seed": "seed",
-            "image_ref": "image_url",
-            "video_ref": "video_url",
-            "mode": "mode",
-            "driving_type": "driving_type",
-            "subject_type": "subject_type",
-            "resolution": "resolution",
-            "guidance_scale": "guidance_scale",
-            "steps": "num_inference_steps",
-            "shift": "shift",
-        },
-        # ── Audio modes ────────────────────────────────────────────────
-        "music": {
-            "prompt": "prompt",
-            "negative_prompt": "negative_prompt",
-            "seed": "seed",
-            "duration": "duration",
-            "guidance_scale": "guidance_scale",
-            "steps": "num_inference_steps",
-            "lyrics_prompt": "lyrics",
-            "instrumental": "is_instrumental",
-            "output_format": "output_format",
-        },
-    }
-
     def __init__(
         self,
         env_file: Path | None = None,
@@ -270,7 +140,7 @@ class FalBackend(BackendAdapter):
                 "invalid fal catalog endpoint", code="FAL_ENDPOINT_INVALID", field="endpoint",
                 fix="Use a registered fal endpoint slug.",
             )
-        param_map = dict(backend_spec.param_map or self.DEFAULT_PARAM_MAP.get(mode, {}))
+        param_map = dict(backend_spec.param_map)
         _validate_references(params, param_map)
         wait = params.get("timeout_seconds", params.get("max_wait_sec"))
         if wait is not None and (type(wait) is not int or wait <= 0):

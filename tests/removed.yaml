@@ -1328,3 +1328,42 @@
 - test: tests/packs/rendering/test_presenter_series_inspection.py
   reason: "Imported the removed tests.packs.rendering.test_presenter_scene_capability helper and exercised the am-presenter element through astrid_motion."
   removed_by: "plan06-agent-20261107-12 (finding B fix-forward)"
+- test: tests/core/generation/test_param_map_migration_parity.py::test_param_map_parity
+  reason: "Compared each route's manifest param_map against the adapters' mode-wide DEFAULT_PARAM_MAP fallback. Plan 55 LS-19 removed that fallback so models.yaml is the single source; the declaration invariant and the three astrid-agent#610 entries are now covered by tests/core/generation/test_param_map_declared.py."
+  removed_by: "plan55-LS-19"
+- test: tests/core/generation/backends/test_param_map_fallback.py::TestFalParamMapFallback::test_fallback_uses_default_for_empty_param_map
+  reason: "Exercised the FalBackend.DEFAULT_PARAM_MAP fallback for a route with an empty manifest param_map. Plan 55 LS-19 removed that fallback; a route now carries its own param_map."
+  removed_by: "plan55-LS-19"
+- test: tests/core/generation/backends/test_param_map_fallback.py::TestFalParamMapFallback::test_fallback_t2i_prompt_mapping
+  reason: "Exercised the FalBackend.DEFAULT_PARAM_MAP fallback. Plan 55 LS-19 removed it; the declared manifest param_map is asserted by tests/core/generation/test_param_map_declared.py."
+  removed_by: "plan55-LS-19"
+- test: tests/core/generation/backends/test_param_map_fallback.py::TestFalParamMapFallback::test_fallback_i2i_mapping
+  reason: "Exercised the FalBackend.DEFAULT_PARAM_MAP fallback. Plan 55 LS-19 removed it; the declared manifest param_map is asserted by tests/core/generation/test_param_map_declared.py."
+  removed_by: "plan55-LS-19"
+- test: tests/core/generation/backends/test_param_map_fallback.py::TestFalParamMapFallback::test_fallback_t2v_mapping
+  reason: "Exercised the FalBackend.DEFAULT_PARAM_MAP fallback. Plan 55 LS-19 removed it; the declared manifest param_map is asserted by tests/core/generation/test_param_map_declared.py."
+  removed_by: "plan55-LS-19"
+- test: tests/core/generation/backends/test_param_map_fallback.py::TestFalParamMapFallback::test_fallback_flf_mapping
+  reason: "Exercised the FalBackend.DEFAULT_PARAM_MAP fallback. Plan 55 LS-19 removed it; the declared manifest param_map is asserted by tests/core/generation/test_param_map_declared.py."
+  removed_by: "plan55-LS-19"
+- test: tests/core/generation/backends/test_param_map_fallback.py::TestFalParamMapFallback::test_override_takes_precedence_over_default
+  reason: "Asserted the manifest param_map wins over the FalBackend.DEFAULT_PARAM_MAP fallback. Plan 55 LS-19 removed the fallback; the file is removed and the declared map is asserted by tests/core/generation/test_param_map_declared.py."
+  removed_by: "plan55-LS-19"
+- test: tests/core/generation/backends/test_param_map_fallback.py::TestFalParamMapFallback::test_unknown_mode_falls_back_to_empty_map
+  reason: "Exercised the FalBackend.DEFAULT_PARAM_MAP fallback for a mode it did not declare. Plan 55 LS-19 removed it; a route now carries its own param_map."
+  removed_by: "plan55-LS-19"
+- test: tests/core/generation/backends/test_param_map_fallback.py::TestVibeComfyParamMapFallback::test_fallback_uses_default_t2i_for_empty_param_map
+  reason: "Exercised the VibeComfyBackend.DEFAULT_PARAM_MAP fallback for a route with an empty manifest param_map. Plan 55 LS-19 removed that fallback; a route now carries its own param_map."
+  removed_by: "plan55-LS-19"
+- test: tests/core/generation/backends/test_param_map_fallback.py::TestVibeComfyParamMapFallback::test_fallback_uses_default_i2i_mapping
+  reason: "Exercised the VibeComfyBackend.DEFAULT_PARAM_MAP fallback. Plan 55 LS-19 removed it; the declared manifest param_map is asserted by tests/core/generation/test_param_map_declared.py."
+  removed_by: "plan55-LS-19"
+- test: tests/core/generation/backends/test_param_map_fallback.py::TestVibeComfyParamMapFallback::test_fallback_uses_default_flf_mapping
+  reason: "Exercised the VibeComfyBackend.DEFAULT_PARAM_MAP fallback. Plan 55 LS-19 removed it; the declared manifest param_map is asserted by tests/core/generation/test_param_map_declared.py."
+  removed_by: "plan55-LS-19"
+- test: tests/core/generation/backends/test_param_map_fallback.py::TestVibeComfyParamMapFallback::test_override_takes_precedence_over_default
+  reason: "Asserted the manifest param_map wins over the VibeComfyBackend.DEFAULT_PARAM_MAP fallback. Plan 55 LS-19 removed the fallback; the file is removed and the declared map is asserted by tests/core/generation/test_param_map_declared.py."
+  removed_by: "plan55-LS-19"
+- test: tests/core/generation/backends/test_param_map_fallback.py::TestVibeComfyParamMapFallback::test_t2v_default_mapping
+  reason: "Exercised the VibeComfyBackend.DEFAULT_PARAM_MAP fallback. Plan 55 LS-19 removed it; the declared manifest param_map is asserted by tests/core/generation/test_param_map_declared.py."
+  removed_by: "plan55-LS-19"

@@ -142,7 +142,7 @@ follow-up:
 When local templates are ready, add:
 
 1. VibeComfy ready-templates under the appropriate pack.
-2. `VibeComfyBackend.DEFAULT_PARAM_MAP["music"]` entries.
+2. A per-route `param_map` for the `music` mode in `models.yaml`.
 3. Local backend entries in `models.yaml` for the supported models.
 4. A golden demo exercising local + cloud parity.
 

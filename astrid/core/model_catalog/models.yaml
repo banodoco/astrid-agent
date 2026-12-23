@@ -1,11 +1,11 @@
 schema_version: 2
 
-# param_map is optional for fal cloud and vibecomfy local backends.
-# When absent or empty, the adapter falls back to its DEFAULT_PARAM_MAP
-# class variable (FalBackend or VibeComfyBackend).  Codex backends
-# never read param_map; their entries are preserved as harmless dead data
-# (SD-002).  The schema cross-check (typo detection) still runs against
-# any param_map entries that *are* present (SD-003).
+# Every fal cloud and vibecomfy local route declares its own param_map; the
+# adapter no longer carries a mode-wide DEFAULT_PARAM_MAP fallback (Plan 55
+# LS-19).  Codex backends never read param_map and the openai backend resolves
+# its inputs directly; their entries are preserved as harmless dead data
+# (SD-002).  The schema cross-check (typo detection) runs against every
+# param_map entry (SD-003).
 #
 models:
   # =========================================================================
@@ -57,6 +57,7 @@ models:
         requires: [prompt]
         backends:
           local:
+            param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, count: count, size: size}
             template: image/qwen_image_2_1_turbo
             template_hash: "sha256:bad6d33473d91ec6f5eb0104ad0378d0333e747144e2a7321d830bb783d414c7"
             model_roles:
@@ -115,6 +116,7 @@ models:
           - prompt
         backends:
           local:
+            param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, count: count, size: size, guidance_scale: guidance, steps: steps}
             template: image/z_image_turbo
             template_hash: "sha256:62df2cd630b7a3b09daea0d9085b26858bf88ecd6d6a1c4d8c94ee41f7fe2bb4"
             model_roles:
@@ -122,6 +124,7 @@ models:
               text_encoder: {node_class: CLIPLoader, input: clip_name, binding: text_encoder, names: ['qwen_3_4b.safetensors']}
               vae: {node_class: VAELoader, input: vae_name, binding: vae, names: ['ae.safetensors', 'FLUX1\ae.safetensors']}
           cloud:
+            param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, count: num_images, size: image_size, guidance_scale: guidance_scale, steps: num_inference_steps}
             endpoint: fal-ai/z-image/turbo
             lora_endpoint: fal-ai/z-image/turbo/lora
           codex:
@@ -164,6 +167,7 @@ models:
               guidance_scale: guidance
               steps: steps
           cloud:
+            param_map: {prompt: prompt, seed: seed, image_ref: image_url, size: image_size, strength: strength, guidance_scale: guidance_scale, steps: num_inference_steps}
             endpoint: fal-ai/z-image/turbo/image-to-image
           codex:
             endpoint: codex/gpt-image
@@ -207,9 +211,11 @@ models:
           - prompt
         backends:
           local:
+            param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, count: count, size: size, guidance_scale: guidance, steps: steps}
             template: image/qwen_image_2512
             template_hash: "sha256:e2c120af630fc1fbf4a7130ea4aefa9043d566cf40cedcb3136f33012c311139"
           cloud:
+            param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, count: num_images, size: image_size, guidance_scale: guidance_scale, steps: num_inference_steps}
             endpoint: fal-ai/qwen-image
           codex:
             endpoint: codex/gpt-image
@@ -254,6 +260,7 @@ models:
             template_hash: "sha256:8e7690a35d580bef3da5de0d3fa62ddb13dcf7a10fd9f0f0c56bf61713bb3e6b"
             param_map: {prompt: prompt, seed: seed, image_ref: image}
           cloud:
+            param_map: {prompt: prompt, seed: seed, image_ref: image_url, count: num_images}
             endpoint: fal-ai/qwen-image-edit
           codex:
             endpoint: codex/gpt-image
@@ -399,6 +406,7 @@ models:
           - prompt
         backends:
           cloud:
+            param_map: {prompt: prompt, seed: seed, count: num_images, size: image_size, guidance_scale: guidance_scale, steps: num_inference_steps}
             endpoint: fal-ai/flux/dev
             lora_endpoint: fal-ai/flux-lora
             price:
@@ -429,6 +437,7 @@ models:
           - image_ref
         backends:
           cloud:
+            param_map: {prompt: prompt, seed: seed, image_ref: image_url, count: num_images, size: image_size, strength: strength, guidance_scale: guidance_scale, steps: num_inference_steps}
             endpoint: fal-ai/flux/dev/image-to-image
           codex:
             endpoint: codex/gpt-image
@@ -469,6 +478,7 @@ models:
           - prompt
         backends:
           cloud:
+            param_map: {prompt: prompt, seed: seed, count: num_images, size: image_size, guidance_scale: guidance_scale, steps: num_inference_steps}
             endpoint: fal-ai/flux/schnell
             hints:
               guidance_scale_override: 1.0
@@ -504,6 +514,7 @@ models:
           - prompt
         backends:
           cloud:
+            param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, size: image_size, guidance_scale: guidance_scale, steps: num_inference_steps}
             endpoint: fal-ai/flux-2/klein/9b
             lora_endpoint: fal-ai/flux-2/lora
           codex:
@@ -559,6 +570,7 @@ models:
           - prompt
         backends:
           cloud:
+            param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, size: image_size, guidance_scale: guidance_scale, steps: num_inference_steps}
             endpoint: fal-ai/flux-2/klein/4b
           codex:
             endpoint: codex/gpt-image
@@ -629,6 +641,7 @@ models:
           - prompt
         backends:
           cloud:
+            param_map: {prompt: prompt, seed: seed, count: num_images, size: image_size}
             endpoint: ideogram/v4
             hints:
               enable_safety_checker: false
@@ -679,6 +692,7 @@ models:
           - prompt
         backends:
           cloud:
+            param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, frames: num_frames, fps: fps, duration: duration, resolution: aspect_ratio, guidance_scale: guidance_scale, steps: num_inference_steps, shift: shift, loras: loras, enable_safety_checker: enable_safety_checker, enable_prompt_expansion: enable_prompt_expansion, acceleration: acceleration}
             endpoint: fal-ai/wan/v2.2-a14b/text-to-video/turbo
       i2v:
         supports:
@@ -700,6 +714,7 @@ models:
           - image_ref
         backends:
           cloud:
+            param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, image_ref: image_url, resolution: aspect_ratio, frames: num_frames, guidance_scale: guidance_scale, steps: num_inference_steps, shift: shift, loras: loras, enable_safety_checker: enable_safety_checker, enable_prompt_expansion: enable_prompt_expansion, acceleration: acceleration}
             endpoint: fal-ai/wan/v2.2-a14b/image-to-video/turbo
       flf:
         supports:
@@ -723,6 +738,7 @@ models:
           - image_end_ref
         backends:
           cloud:
+            param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, image_ref: image_url, image_end_ref: end_image_url, resolution: aspect_ratio, frames: num_frames, guidance_scale: guidance_scale, steps: num_inference_steps, shift: shift, loras: loras, enable_safety_checker: enable_safety_checker, enable_prompt_expansion: enable_prompt_expansion, acceleration: acceleration}
             endpoint: fal-ai/wan/v2.2-a14b/image-to-video/turbo
   # =========================================================================
   # ltx-2.3 — LTX-2.3 (text-to-video + image-to-video + first-last-frame)
@@ -770,9 +786,11 @@ models:
           - prompt
         backends:
           local:
+            param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, resolution: resolution, frames: frames, fps: fps}
             template: video/ltx2_3_t2v
             template_hash: "sha256:7d5201f83c21a5e3d0287099871c1e5305cc91fbf6931efcf5e11677acc8c342"
           cloud:
+            param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, frames: num_frames, fps: fps, resolution: aspect_ratio, guidance_scale: guidance_scale, steps: num_inference_steps, shift: shift, loras: loras, enable_safety_checker: enable_safety_checker}
             endpoint: fal-ai/ltx-2.3/text-to-video/fast
       i2v:
         supports:
@@ -793,9 +811,11 @@ models:
           - image_ref
         backends:
           local:
+            param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, image_ref: image, resolution: resolution, frames: frames, fps: fps}
             template: video/ltx2_3_i2v
             template_hash: "sha256:b4c03b1e3bd14ed3399eb8426af756c18057ea2dfae91ba1e1c7655b29a47560"
           cloud:
+            param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, image_ref: image_url, resolution: aspect_ratio, frames: num_frames, fps: fps, guidance_scale: guidance_scale, steps: num_inference_steps, shift: shift, loras: loras, enable_safety_checker: enable_safety_checker}
             endpoint: fal-ai/ltx-2.3/image-to-video/fast
             # When LoRAs are requested the backend routes to this quality
             # endpoint, which accepts a `loras` list of {path, scale,
@@ -818,6 +838,7 @@ models:
           - image_end_ref
         backends:
           local:
+            param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, image_ref: start_image, image_end_ref: end_image, resolution: resolution, frames: frames, fps: fps}
             template: video/ltx2_3_runexx_first_last_frame
             template_hash: "sha256:74019142182b684558178d0d1e8849df0f3d1887d2e03e1cc8dff5702682f1f4"
   # =========================================================================
@@ -843,6 +864,7 @@ models:
           - prompt
         backends:
           cloud:
+            param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, frames: num_frames, fps: fps, resolution: aspect_ratio, guidance_scale: guidance_scale, steps: num_inference_steps, shift: shift, loras: loras, enable_safety_checker: enable_safety_checker}
             endpoint: fal-ai/ltx-2.3/text-to-video
       i2v:
         supports:
@@ -863,6 +885,7 @@ models:
           - image_ref
         backends:
           cloud:
+            param_map: {prompt: prompt, negative_prompt: negative_prompt, seed: seed, image_ref: image_url, resolution: aspect_ratio, frames: num_frames, fps: fps, guidance_scale: guidance_scale, steps: num_inference_steps, shift: shift, loras: loras, enable_safety_checker: enable_safety_checker}
             endpoint: fal-ai/ltx-2.3/image-to-video
   # =========================================================================
   # scail-2 — SCAIL-2 video-to-video character animation (cloud-only)
@@ -897,6 +920,7 @@ models:
           - video_ref
         backends:
           cloud:
+            param_map: {prompt: prompt, seed: seed, image_ref: image_url, video_ref: video_url, driving_type: driving_type, subject_type: subject_type, resolution: resolution, guidance_scale: guidance_scale, steps: num_inference_steps, shift: shift}
             endpoint: fal-ai/scail-2
             price:
               unit: second
