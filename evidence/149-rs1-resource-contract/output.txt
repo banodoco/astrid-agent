@@ -1,0 +1,10 @@
+# Plan 149 — pre-RS1 resource-contract probes (RS1 evidence-bar CPU half)
+
+Banodoco/astrid-agent `tests/core/pack/test_resource_contract.py`.
+
+```
+$ python3 -m pytest -q tests/core/pack/test_resource_contract.py
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+23 passed, 1 warning in 2.44s
+```
