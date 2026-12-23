@@ -1033,6 +1033,22 @@ def _settle_registries(project: Path, contexts: Mapping[str, Any], python: str, 
     return selected
 
 
+def _transport_projection(environment: Mapping[str, str]) -> dict[str, str]:
+    """The rendering transport's child environment for one staged launch context.
+
+    The transport applies ``build_child_subprocess_env`` again, so launch
+    validation qualifies that exact projection. Selected-pack custody
+    (``ASTRID_SELECTED_PACK_MAP`` and ``ASTRID_VERIFIED_PACK_RELOCATIONS``) is
+    read from the real inherited environment, never from a staged overlay, so it
+    is dropped before projecting: a launch context that carried the selected map
+    otherwise collided with ``os.environ`` custody and validation refused a
+    value the host never owned. The custody gate itself is unchanged.
+    """
+    from astrid.core.subprocess_env import _PACK_CUSTODY_ENV, build_child_subprocess_env
+    staged = {key: value for key, value in environment.items() if key not in _PACK_CUSTODY_ENV}
+    return build_child_subprocess_env(base=staged, parent=staged)
+
+
 @_validation_timing("launch_transaction")
 def _prepare_remotion_validation(**kwargs: Any) -> dict[str, str]:
     # Keep the existing lock continuously through all four-file readback,
@@ -1053,11 +1069,10 @@ def _prepare_remotion_validation_locked(*, artifact_directory: Path, host_enviro
     if not re.fullmatch(r"[0-9a-f]{32}", launch_id) or not contexts:
         raise RemotionValidationError("runtime validation needs a fresh launch and explicit contexts")
     project = Path(project_raw).resolve(strict=True)
-    from astrid.core.subprocess_env import build_child_subprocess_env
     # Rendering transport applies this same filter again. Qualify its exact
     # projection alongside the parent consumer; do not propagate loader keys.
     contexts = {role: [candidate for environment in ([values] if isinstance(values, Mapping) else values)
-                       for candidate in (dict(environment), build_child_subprocess_env(base=environment, parent=environment))]
+                       for candidate in (dict(environment), _transport_projection(environment))]
                 for role, values in contexts.items()}
     registries = _settle_registries(project, contexts, python_executable,
         **({'installed_source': installed_source} if installed_source is not None else {}))
