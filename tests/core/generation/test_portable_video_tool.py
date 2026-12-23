@@ -553,9 +553,9 @@ def test_renamed_copy_discovered(external_root: Path) -> None:
 # ("requires a Runtime-admitted parent"). The Wan job is therefore settled through the host
 # (``GenericPackHost.run_task``) with the task inputs the selection normalised; the two refusals are asserted.
 #
-# The authored ComfyUI graph is the wrapper ``{workflow_id, prompt}``; the pinned VibeComfy refuses that shape
-# (``Unsupported workflow shape: prompt_api``). The ComfyUI settlement unwraps it at the graph loader so the
-# real binding runs on the real graph: Plan 34 needs a bare API graph or a ``workflow.py`` bundle in the pack.
+# The authored ComfyUI graph at ``workflows/short_video/workflow.json`` is a bare ComfyUI API graph, the
+# shape the pinned VibeComfy loader accepts directly (R1.4); the settlement loads it through
+# ``production_engine.load_workflow_path`` with no test-side patch.
 
 _DIGEST = 'sha256:' + '3' * 64
 _WAN_CAPABILITY = 'wan2gp.generate_video'
@@ -643,23 +643,6 @@ def test_disabled_hookless_contribution_is_unavailable_to_selection(
     with pytest.raises(ValueError,
                        match="implementation 'comfyui' cannot resolve target 'short_video_comfy'"):
         entries.resolve_grouped_entry('short_video', registry=registry)
-
-
-def _unwrap_workflow_json(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Hand the real graph loader the bare API graph inside the authored ``{workflow_id, prompt}`` wrapper."""
-    from astrid.packs.vibecomfy import production_engine
-    original = production_engine.load_workflow_path
-
-    def unwrap(workflow_path, scratch, **kwargs):
-        raw = json.loads(Path(workflow_path).read_bytes())
-        if isinstance(raw, dict) and isinstance(raw.get('prompt'), dict):
-            body = Path(scratch)
-            body.mkdir(parents=True, exist_ok=True)
-            (body / 'unwrapped_api.json').write_text(json.dumps(raw['prompt']), encoding='utf-8')
-            return original(body / 'unwrapped_api.json', scratch, **kwargs)
-        return original(workflow_path, scratch, **kwargs)
-
-    monkeypatch.setattr(production_engine, 'load_workflow_path', unwrap)
 
 
 def _comfy_runtime(tmp_path: Path):
@@ -756,7 +739,6 @@ def _settle_comfyui(external_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_pa
     from astrid.sdk.results import InvocationResult
 
     _ensure_pack(external_root)
-    _unwrap_workflow_json(monkeypatch)
     # A managed ComfyUI is "installed": the compute double stands in for it.
     monkeypatch.setattr(preflight, '_registered_managed_engine', lambda: {'owner': 'astrid'})
     monkeypatch.setattr(preflight, '_comfyui_runtime_available', lambda: True)

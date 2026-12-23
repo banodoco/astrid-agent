@@ -8,4 +8,6 @@
 - **Undeclared prerequisites:** none. The pack depends only on the public
   `vibecomfy.workflows`, `generation.grouped_entries` and `generation.defaults`
   points and on Plan 12 W4's public `wan2gp.generate_video` entry. It imports no
-  Astrid module and no private symbol, and it never edits the host.
+  Astrid module and no private symbol, and it never edits the host. Its ComfyUI
+  graph is stored as a bare API graph, the shape the pinned VibeComfy (`d9cdf4dd`)
+  loads directly (R1.4); no test-side patch stands in for the loader.

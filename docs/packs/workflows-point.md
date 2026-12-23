@@ -131,7 +131,7 @@ again. An input the implementation does not bind is refused.
 
 `test_two_route_settlement` installs the PG17-3 pack
 (`tests/fixtures/portable_generation/short_video`, tree
-`720aff4cf13dbd568fde97e84f7a279acd33130a`, unmodified) as an ordinary pack and settles
+`1129ac16d77a030f6066d50ab1f7f48fc23714da`, unmodified) as an ordinary pack and settles
 `prompt="a boat", seed=3, frames=17` once per implementation, then again with a failing job. Only
 compute (the engines write bytes; no model, GPU or network) and external transport are doubled.
 Admission, selection, input binding, availability, producer evidence checks, output typing and
@@ -141,7 +141,7 @@ upload and Runtime settlement run for real. This is simulated execution: no pixe
 | --- | --- | --- |
 | tool, owner | `short_video`, `short_video_pack` | `short_video`, `short_video_pack` |
 | target entry, engine | `short_video_comfy`, `comfyui` | `wan2gp.generate_video`, `wan2gp` |
-| selection digest | `sha256:b07002e648d968cf…` | `sha256:ee290017b55b2397…` |
+| selection digest | `sha256:4740e5af35c30a2a…` | `sha256:ee290017b55b2397…` |
 | bindings | `prompt→prompt seed→seed frames→frames` | `prompt→prompt seed→seed frames→frames` |
 | engine received | `workflow_inputs {"frames":17,"prompt":"a boat","seed":3}` | settings `prompt "a boat"`, `seed 3`, `video_length 17` |
 | provider runs | 1 | 1 |
@@ -162,16 +162,16 @@ normalised. Neither refusal falls back to the other implementation.
 
 - **Identify Agent and pack.** `git rev-parse HEAD HEAD:tests/fixtures/portable_generation/short_video`
   gives the Agent commit and the pack tree for Plans 47, 25 and 34. The tree must equal
-  `720aff4cf13dbd568fde97e84f7a279acd33130a`.
-- **Plan 34 (live output).** Two gaps stop a live run of this pack, and neither is covered by the doubles:
-  1. The pack's ComfyUI graph, `workflows/short_video/workflow.json`, is wrapped as
-     `{workflow_id, prompt}`. The pinned VibeComfy (`d9cdf4dd`) refuses that shape with
-     `Unsupported workflow shape: prompt_api`. The test unwraps it at
-     `production_engine.load_workflow_path`; the pack needs a bare API graph or a `workflow.py`
-     bundle before a real run.
-  2. `generate.video` cannot submit an action-backed entry (above), so a live Wan2GP request needs
+  `1129ac16d77a030f6066d50ab1f7f48fc23714da`.
+- **Plan 34 (live output).** One gap stops a live run of this pack, and it is not covered by the doubles:
+  1. `generate.video` cannot submit an action-backed entry (above), so a live Wan2GP request needs
      the Runtime-admitted submission path that Plan 34 owns, and the qualification of
      `wan2gp.generate_video`.
+- **Accepted ComfyUI bundle shape.** A `vibecomfy.workflows` `bundle` is either a bare ComfyUI API
+  graph (`{"<node_id>": {"class_type": …, "inputs": …}}`, the shape ComfyUI's `/prompt` accepts) or
+  a `workflow.py` bundle. The pinned VibeComfy (`d9cdf4dd`) refuses a `{workflow_id, prompt}`
+  wrapper as `Unsupported workflow shape: prompt_api`; this pack stores the bare API graph and the
+  settlement loads it through `production_engine.load_workflow_path` with no test-side patch.
 - **Plan 47 (install and rollback).** Nothing here proves installation; the test copies the pack
   into a clean pack root and discovers it.
 - **Plan 25.** The selection record (`tool`, `pack`, `implementation`, `entry`, `engine`, `digest`,
