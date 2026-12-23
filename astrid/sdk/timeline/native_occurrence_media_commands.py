@@ -14,6 +14,14 @@ from .capture import MAP_FIELDS, RELATIONS, number, occurrence_start, rate
 
 MEDIA_INTENT = {'ownership': 'occurrence'}
 
+# Representation-noise tolerance for a media clip's literal source window. It must
+# absorb the ~2e-15 IEEE-754 overshoot of an exact-in-integer-frames 24 fps window
+# (from=200/24, to=(200+170)/24 against a 370/24 s source, #5371) without hiding a
+# real overrun: the editing-conformance guard overruns a 2.5 s source by 1e-9 and
+# must still refuse. commit_session.py adds this same 1e-12 beside its frame
+# tolerance; the looser 1e-9 SDK timing tolerance would swallow that 1e-9 overrun.
+_SOURCE_WINDOW_EPSILON = 1e-12
+
 
 def _owner(ctx, ref, *, child=False):
     pattern = r'occurrence:(?!.*::)[^/]+' + (r'/clip:(?!.*::)[^/]+' if child else '')
@@ -230,11 +238,11 @@ def _clip(ctx, owner, row, limit, kind, verified, *, raw_window=False, bound_tra
         # to=(200+170)/24 against a 370/24 s source) sums to a value ~2e-15
         # above both its own source-window length and the source duration in
         # IEEE-754, so a strict equality or bound refuses a valid window.
-        # Compare with the SDK's existing timing tolerance (capture.py,
-        # _split_commands.py, _clip_scalar_commands.py) so that float noise is
-        # accepted while a genuine mismatch or overlong window still refuses.
-        if left < 0 or right <= left or not math.isclose(right - left, hold, abs_tol=1e-9) or any(
-                right > value['duration_seconds'] + 1e-9 for value in verified):
+        # Absorb exactly that representation noise (and nothing larger), so a
+        # genuine mismatch or overrun is still refused.
+        if left < 0 or right <= left or not math.isclose(
+                right - left, hold, rel_tol=0.0, abs_tol=_SOURCE_WINDOW_EPSILON) or any(
+                right > value['duration_seconds'] + _SOURCE_WINDOW_EPSILON for value in verified):
             raise CommandError('source window differs from hold or exceeds media', kind='unsupported_timing')
     track = owner + '/track:' + str(row.get('track'))
     ctx.select('collection.tracks', owner)

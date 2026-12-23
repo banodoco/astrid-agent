@@ -6,6 +6,7 @@ import base64
 import hashlib
 import importlib.util
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -577,11 +578,20 @@ def test_the_image_is_the_recipe_the_pods_build():
 
 
 def test_the_vibecomfy_checkout_is_the_pr_240_head_the_plan_names():
-    """The image's VibeComfy source is the revision that carries the multi-output node attribution."""
+    """The image's VibeComfy source is the revision the VibeComfy pin names, as the Runtime's is its lock."""
+    lock = json.loads((REPO_ROOT / "runtime.lock.json").read_text(encoding="utf-8"))
+    pins = json.loads(
+        (REPO_ROOT / "astrid/packs/vibecomfy/pins.json").read_text(encoding="utf-8"))
+    vibecomfy = pins["sources"]["vibecomfy"]["revision"]
+    assert vibecomfy == "d9cdf4dd753df61619ce420feb77793715e5018b"
     commands = modal_worker.astrid_commands()
     assert [command for command in commands if "VibeComfy" in command] == [
-        "git clone https://github.com/banodoco/VibeComfy /vibecomfy"
-        " && git -C /vibecomfy checkout 861ce4f2593d3cfc086a72e4922dfdf99815a34c"]
+        f"git clone https://github.com/banodoco/VibeComfy {modal_worker.VIBECOMFY_ROOT}"
+        f" && git -C {modal_worker.VIBECOMFY_ROOT} checkout {vibecomfy}"]
+    assert f"checkout {lock['source_commit']}" in commands[0]
+    # Neither revision is a literal in the product path: both come from their pins.
+    product = (PACK / "modal_worker.py").read_text(encoding="utf-8")
+    assert not re.search(r"\b[0-9a-f]{40}\b", product)
 
 
 def test_the_build_seals_the_baked_engine_the_run_reads_back():
