@@ -216,10 +216,92 @@ def _consent_retry(argv, nodes):
     return result
 
 
-def authorize_nodes(nodes, *, placement_class, consent=(), entry=None, retry_argv,
-                    persist=False):
-    """Obtain one informed yes per exact node; declarations alone approve nothing."""
+def _spend_bearing_retry(argv):
+    """Keep the emitted retry a read-only preview.
+
+    A spend-bearing refusal offers no consent token to replay: an offered
+    ``--consent`` is dropped rather than carried, so following this retry can
+    never turn a refusal into a live submission. ``--dry-run`` is retained
+    exactly once.
+    """
+    result = []
+    dry_run_seen = False
+    index = 0
+    while index < len(argv):
+        value = argv[index]
+        index += 1
+        if value == "--consent" and index < len(argv):
+            index += 1
+            continue
+        if value.startswith("--consent="):
+            continue
+        if value == "--dry-run" or value.startswith("--dry-run="):
+            if not dry_run_seen:
+                result.append(value)
+                dry_run_seen = True
+            continue
+        result.append(value)
+    if not dry_run_seen:
+        result.append("--dry-run")
+    return result
+
+
+def spend_bearing_api_classes_for_workflow(workflow) -> set[str]:
+    """The partner/API classes a workflow references (re-exported from VibeComfy).
+
+    Imported lazily: ``vibecomfy.node_packs`` pulls in the registry, which is not
+    ready while this module is being imported.
+    """
+    from vibecomfy.node_packs import spend_bearing_api_classes_for_workflow as scan
+
+    return scan(workflow)
+
+
+def refuse_spend_bearing_api_classes(workflow, *, placement_class, retry_argv, entry=None):
+    """Fail closed before dispatch when a workflow references a partner/API class.
+
+    Spend-bearing partner/API nodes (``comfy_api_nodes.*``) bill a third party
+    that Astrid does not own. No node-code consent approves them: ``PaidCallApproval``
+    is human/operator-only, so this gate refuses before any Modal or local
+    submission and its fix is the operator's approval path, never a consent retry.
+    ``then_argv`` stays a read-only preview (see ``_spend_bearing_retry``).
+    """
+    offending = sorted(spend_bearing_api_classes_for_workflow(workflow))
+    if not offending:
+        return None
     from .preflight import GenerationReadinessError, readiness_envelope
+
+    shown = ", ".join(offending)
+    step = ("Spend-bearing partner/API code will run against a third party that bills the person's account. "
+            "The following classes are human/operator-only and no node-code consent approves them: "
+            f"{shown}. Remove these nodes from the workflow, or obtain a PaidCallApproval as "
+            "astrid/packs/cloud_tools/docs/SKILL.md describes, then re-run this exact invocation. "
+            "Astrid never approves a spend-bearing call itself.")
+    raise GenerationReadinessError(readiness_envelope(
+        entry={"id": (entry or {}).get("id")},
+        target={"kind": placement_class}, attempt_count=0,
+        issues=[{"code": "spend_bearing_api_class", "severity": "error",
+                 "message": (f"workflow references spend-bearing partner/API classes ({shown}); "
+                             "PaidCallApproval is human/operator-only"),
+                 "details": {"class_types": offending},
+                 "fix_ids": ["approve-spend-bearing-api-class"]}],
+        fixes=[{"id": "approve-spend-bearing-api-class", "who": "human", "scope": "managed_write",
+                "instruction": {"step": step, "then_argv": _spend_bearing_retry(list(retry_argv))}}]))
+
+
+def authorize_nodes(nodes, *, placement_class, consent=(), entry=None, retry_argv,
+                    persist=False, workflow=None):
+    """Obtain one informed yes per exact node; declarations alone approve nothing.
+
+    A ``workflow`` is admitted only after its spend-bearing partner/API classes
+    are refused (plan 146 ``DP-3``): that gate runs before this consent gate so
+    an unapproved spend-bearing node never reaches a local or Modal submission.
+    """
+    from .preflight import GenerationReadinessError, readiness_envelope
+
+    if workflow is not None:
+        refuse_spend_bearing_api_classes(
+            workflow, placement_class=placement_class, retry_argv=retry_argv, entry=entry)
 
     current = [approval_record(node, placement_class=placement_class) for node in nodes]
     # Validate the node set's URL and directory constraints without mutating it.

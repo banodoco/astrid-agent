@@ -2560,7 +2560,7 @@ class GenerationFacade:
         code_approvals = authorize_nodes(node_manifest['extra']['nodes'],
             placement_class=placement.kind, consent=code_consent,
             entry=candidate if source == 'workflow' else None,
-            retry_argv=retry, persist=not dry_run)
+            retry_argv=retry, persist=not dry_run, workflow=workflow)
         target_record = getattr(target_client, 'generation_target', None)
         from astrid.core.generation.targets import TargetRecord
         if target_record is None:
