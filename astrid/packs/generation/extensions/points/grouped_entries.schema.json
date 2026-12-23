@@ -24,7 +24,9 @@
                 "name": {"type": "string", "minLength": 1},
                 "type": {"type": "string", "minLength": 1},
                 "required": {"type": "boolean"},
-                "description": {"type": "string"}
+                "description": {"type": "string"},
+                "min": {"type": "number"},
+                "max": {"type": "number"}
               }
             }
           },

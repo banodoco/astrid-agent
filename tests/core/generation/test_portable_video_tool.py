@@ -418,6 +418,42 @@ def test_refusal_before_spend(pack: Path, provider: Provider, capsys) -> None:
     assert provider.targets == [] and provider.live == 0
 
 
+def test_frame_count_bounds_are_refused(pack: Path, provider: Provider) -> None:
+    """A tool that declares frame-count bounds refuses 0, a negative count and an over-max count."""
+    from astrid.packs.wan2gp.src.compiler import compile_from_inputs
+    from astrid.sdk.generation import generate
+    _write_owner(pack, 'pack_a', workflow='comfy_a')
+    tools = pack / 'pack_a' / 'extensions' / 'generation.grouped_entries' / 'tools.yaml'
+    tools.write_text(tools.read_text(encoding='utf-8').replace(
+        '- {name: frames, type: integer, required: false}',
+        '- {name: frames, type: integer, required: false, min: 1, max: 257}'), encoding='utf-8')
+    registry = ExtensionRegistry().load()
+    assert registry.problems() == []
+
+    # The bound belongs to the tool's own declaration, so both implementations read it from one place.
+    row = next(row for row in entries.grouped_entries(registry=registry) if row['id'] == 'portable_video')
+    assert [port for port in row['inputs'] if port['name'] == 'frames'] == [
+        {'name': 'frames', 'type': 'integer', 'required': False, 'min': 1, 'max': 257}]
+    selection = entries.select_grouped('portable_video', kind='video', mode='t2v', registry=registry)
+    assert entries.validate_grouped_inputs(
+        selection, {'prompt': 'p', 'seed': 3, 'frames': 17}, registry=registry)['frames'] == 17
+
+    for bad in (0, -5, 300):
+        with pytest.raises(ValueError, match='frames'):
+            entries.validate_grouped_inputs(selection, {'prompt': 'p', 'seed': 3, 'frames': bad},
+                                            registry=registry)
+        with pytest.raises(Exception) as refused:  # the request refuses before any provider is contacted
+            generate.video(entry='portable_video', prompt='p', seed=3, frames=bad, dry_run=True)
+        assert _code(refused) == 'input_rejected'
+        assert 'frames' in str(refused.value)
+
+    # The native compiler the tool binds refuses a non-positive count reached directly.
+    for bad in (0, -5):
+        with pytest.raises(ValueError, match='positive integer'):
+            compile_from_inputs({'prompt': 'p', 'frames': bad})
+    assert provider.targets == [] and provider.live == 0
+
+
 @pytest.mark.timeout(300)
 def test_several_qualifying_implementations_are_returned_before_charging(pack: Path, provider: Provider, capsys) -> None:
     _write_owner(pack, 'pack_a', workflow='comfy_a', second=('hq', 'comfy_hq'))
