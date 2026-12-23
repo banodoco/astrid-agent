@@ -1,0 +1,36 @@
+T31 — two attention writers over one span (named-policy arbitration)
+Plan 149 pre-RS1 host-neutral resource contract · CPU fixture · python 3.12.3
+core grammar digest: 894460b9cea71f8d0524693083b2d79d13c1f6e27c92ca8042cba08ad468f3b9
+
+== hosting: the core never names a concrete resource ==
+target acme.attention@1 -> plural footprint
+  res:attention.temporal@[0,8)
+  res:attention.spatial@[0,1)
+span under test: acme.attention@1 :: res:attention.temporal@[0,8)
+
+== A. named-policy arbitration (arrival-order invariant) ==
+writers: binding:b1 policy=elementwise.min value=0.2500 ; binding:b2 policy=elementwise.min value=0.9000
+ARBITRATION: span=acme.attention@1 :: res:attention.temporal@[0,8) policy=elementwise.min order=['binding:b1', 'binding:b2'] value=0.2500
+  arrival [binding:b1,binding:b2] arbitrated=0.2500 last-writer-wins=0.9000 differ=True
+  arrival [binding:b2,binding:b1] arbitrated=0.2500 last-writer-wins=0.2500 differ=False
+  arbitrated invariant under arrival order: True ; last-writer-wins invariant: False
+
+== B. conflicting policies -> refusal names writers and policy ==
+writers: binding:b1 policy=elementwise.min ; binding:b2 policy=sum_saturating
+REFUSAL: code=conflicting_writers span=acme.attention@1 :: res:attention.temporal@[0,8) writers=[binding:b1, binding:b2] policies=[elementwise.min, sum_saturating]
+  detail=writers over acme.attention@1 :: res:attention.temporal@[0,8) do not share one declared policy: binding:b1 (policy elementwise.min), binding:b2 (policy sum_saturating)
+  remedy=give every writer the same named policy, or bind a single writer
+  refusal names both writers: True ; names both policies: True
+
+== C. unknown policy -> refused by name, never defaulted ==
+writer: binding:b9 policy=pack_alpha.squash@3
+REFUSAL: code=unknown_policy writer=binding:b9 policy=pack_alpha.squash@3
+  detail=writer binding:b9 over acme.attention@1 :: res:attention.temporal@[0,8) declares policy 'pack_alpha.squash@3', which the host does not register
+  remedy=register the policy, or use one of ['elementwise.min', 'elementwise.max', 'sum_saturating', 'single_writer']
+
+== host-neutrality: no H3 term, node name or pack identity ==
+host-neutrality [core grammar]: 34 core grammar terms scanned, 0 blocked-term hits []
+host-neutrality [case A wire]: 34 core grammar terms scanned, 0 blocked-term hits []
+
+T31 PASS: two writers over one span -> deterministic named-policy result (0.2500) that differs from last-writer-wins (0.9000); conflicting (conflicting_writers) and unknown (unknown_policy) policies refused by name with the writer and the policy; 0 H3/pack terms in the core wire format.
+determinism: two evaluations byte-identical (35 lines)

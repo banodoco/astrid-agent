@@ -1,0 +1,32 @@
+T32 — a bound control on a step the engine skips
+Plan 149 pre-RS1 host-neutral resource contract · CPU fixture · python 3.12.3
+core grammar digest: 894460b9cea71f8d0524693083b2d79d13c1f6e27c92ca8042cba08ad468f3b9
+
+== the provider ==
+target acme.stepwise@1 capabilities=['may_skip_inner']
+signal (stateless pure function of step) = ['0.0000', '0.5000', '0.5000']
+
+== A. receipt: scheduled, not fired, no influence ==
+RECEIPT: step=s0 scheduled=True fired=True may_skip_inner=True declared.influence=scheduled observed.influence=applied value=0.0000
+RECEIPT: step=s1 scheduled=True fired=True may_skip_inner=True declared.influence=scheduled observed.influence=applied value=0.5000
+RECEIPT: step=s2 scheduled=True fired=False may_skip_inner=True declared.influence=scheduled observed.influence=none value=0.5000
+
+== B. a receipt that reads influence off scheduling is wrong ==
+naive claim for step=s2: observed.influence=applied (wrong)
+correct claim for step=s2: observed.influence=none
+
+== invariant ==
+for every row: fired == (observed.influence == 'applied'); not fired => observed.influence == 'none'  [holds]
+
+== C. statelessness: the skipped step equals the fired step ==
+step=s0: skipped-run value=0.0000 fired-run value=0.0000 equal=True
+step=s1: skipped-run value=0.5000 fired-run value=0.5000 equal=True
+step=s2: skipped-run value=0.5000 fired-run value=0.5000 equal=True
+no per-step call counting; the value is a function of the step, so a skipped step is harmless
+
+== host-neutrality: no H3 term, node name or pack identity ==
+host-neutrality [core grammar]: 34 core grammar terms scanned, 0 blocked-term hits []
+host-neutrality [case A wire]: 34 core grammar terms scanned, 0 blocked-term hits []
+
+T32 PASS: a scheduled step whose inner call was skipped is recorded scheduled=True fired=False may_skip_inner=True observed.influence=none; the naive scheduling-derived receipt wrongly claims influence; the skipped step evaluates to the value a full run would produce; 0 H3/pack terms in the core wire format.
+determinism: two evaluations byte-identical (31 lines)

@@ -1,0 +1,29 @@
+T34 — a timed Dial stacked with Turbo (target-declared composition)
+Plan 149 pre-RS1 host-neutral resource contract · CPU fixture · python 3.12.3
+core grammar digest: 894460b9cea71f8d0524693083b2d79d13c1f6e27c92ca8042cba08ad468f3b9
+
+== the controls (adapter legend; roles only, no pack nouns in core) ==
+adapter legend: {'dial': 'axis_a', 'turbo': 'axis_b'}
+
+== A. target declares product over [axis_a, axis_b] ==
+COMPOSITION: target=acme.motion@1 op=product order=['axis_a', 'axis_b'] effective=1.0000
+  step axis=axis_a op=product reducer=mean in=0.5000 out=0.5000
+  step axis=axis_b op=product reducer=peak in=2.0000 out=1.0000
+  declared order applied: True ; reducers owned by target: [mean, peak] ; composed in recorded order with effective values
+  sampler_calls=2
+
+== B. target declares no composition -> refused by name ==
+REFUSAL: code=composition_not_declared target=acme.motion_strict@1 params=[axis_a, axis_b]
+  detail=target acme.motion_strict@1 does not declare a composition for params ['axis_a', 'axis_b']
+  remedy=bind one dynamic axis, or use a target that declares the combination
+  sampler_calls=0 (refused before sampling)
+
+== C. a single binding on the same target needs no composition ==
+ACCEPTED: target=acme.motion_strict@1 order=['axis_a'] effective=0.5000
+
+== host-neutrality: no H3 term, node name or pack identity ==
+host-neutrality [core grammar]: 34 core grammar terms scanned, 0 blocked-term hits []
+host-neutrality [case A wire]: 34 core grammar terms scanned, 0 blocked-term hits []
+
+T34 PASS: the target's declared product composes [axis_a, axis_b] in recorded order with effective values (0.5000 x 2.0000 = 1.0000) and target-owned reducers [mean, peak]; a target that declares no composition refuses the stack by name (composition_not_declared) before sampling; 0 H3/pack terms in the core wire format.
+determinism: two evaluations byte-identical (28 lines)

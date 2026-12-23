@@ -1,0 +1,15 @@
+# T33 — a one-to-many canvas-to-sampled frame map (Plan 149 pre-RS1 resource contract)
+#
+# CPU-only. No GPU, no live rendering, no network, no third-party packages:
+# Python standard library only and fully deterministic. The harness runs its
+# whole evaluation twice and asserts the two outputs are byte-identical.
+#
+# From this directory:
+python3 t33_frame_map.py | tee output.txt
+#
+# The last line must read "T33 PASS: ..." and the exit status must be 0.
+# Recorded output: output.txt
+#
+# The shared generic core (between the "BEGIN/END shared generic core" markers)
+# is vendored VERBATIM into all four probes; its sha256 is identical across
+# t31..t34 and is recorded in ../probes.md.

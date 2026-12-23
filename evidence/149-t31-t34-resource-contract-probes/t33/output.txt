@@ -1,0 +1,25 @@
+T33 — a one-to-many canvas-to-sampled frame map (refused by name)
+Plan 149 pre-RS1 host-neutral resource contract · CPU fixture · python 3.12.3
+core grammar digest: 894460b9cea71f8d0524693083b2d79d13c1f6e27c92ca8042cba08ad468f3b9
+
+== A. one-to-one map -> accepted, then sampled ==
+ACCEPTED: map=host.canvas_to_sampled shape=1:1 canvas_frames=4 -> sampled=[0, 1, 2, 3]
+  coefficients=[0, 1, 2, 3] sampler_calls=4
+
+== B. one-to-many map -> refused by name, before sampling ==
+REFUSAL: code=frame_map_not_one_to_one map=host.canvas_to_sampled canvas_frame=2 sampled=[2, 3]
+  detail=map host.canvas_to_sampled: canvas frame 2 maps to 2 sampled frames [2, 3]
+  remedy=supply a one-to-one canvas-to-sampled map (exactly one sampled frame per canvas frame)
+  sampler_calls=0 (refused before sampling)
+
+== C. many-to-one map -> refused by the same rule ==
+REFUSAL: code=frame_map_not_one_to_one map=host.canvas_to_sampled
+  detail=map host.canvas_to_sampled: canvas frames 1 and 2 both map to sampled frame 1
+  sampler_calls=0 (refused before sampling)
+
+== host-neutrality: no H3 term, node name or pack identity ==
+host-neutrality [core grammar]: 34 core grammar terms scanned, 0 blocked-term hits []
+host-neutrality [case A wire]: 34 core grammar terms scanned, 0 blocked-term hits []
+
+T33 PASS: a one-to-one canvas-to-sampled map is accepted and sampled (4 calls); a one-to-many map is refused by name (frame_map_not_one_to_one, canvas_frame=2, sampled=[2, 3]) with 0 sampler calls, as is a many-to-one map; 0 H3/pack terms in the core wire format.
+determinism: two evaluations byte-identical (24 lines)
