@@ -614,6 +614,10 @@ _DIGEST = 'sha256:' + '3' * 64
 _WAN_CAPABILITY = 'wan2gp.generate_video'
 _PACK = 'short_video_pack'
 _REQUEST = {'prompt': 'a boat', 'seed': 3, 'frames': 17}
+# The project the request names (R1.8). The Runtime holds exactly this one: the transport hands the
+# request's name on, the Runtime resolves it, and the settlement's association is read back from the
+# Runtime's own record rather than from a name this file chose for its fixture.
+_REQUEST_PROJECT = 'comfy'
 
 
 def _ensure_pack(root: Path) -> None:
@@ -698,8 +702,12 @@ def test_disabled_hookless_contribution_is_unavailable_to_selection(
         entries.resolve_grouped_entry('short_video', registry=registry)
 
 
-def _comfy_runtime(tmp_path: Path):
-    """A real in-process Runtime and host shim (as ``test_vibecomfy_multi_output_publication``)."""
+def _comfy_runtime(tmp_path: Path, project: str):
+    """A real in-process Runtime and host shim (as ``test_vibecomfy_multi_output_publication``).
+
+    ``project`` is the name the request carries: the Runtime holds exactly that project, so an attempt
+    is admitted into the project the request named and a name the Runtime does not hold is refused.
+    """
     from types import SimpleNamespace
 
     from astrid.core.execution.generic_host import GenericPackHost, RuntimeProtocolClient
@@ -709,7 +717,7 @@ def _comfy_runtime(tmp_path: Path):
     realm = tmp_path / 'realm'
     RealmStore.initialize(realm).close()
     service = RuntimeService(realm)
-    project = service.create_project({'slug': 'comfy', 'name': 'Comfy'}, idempotency_key='project')
+    service.create_project({'slug': project, 'name': project}, idempotency_key='project')
     service.register_capability({'capability_id': 'vibecomfy.run', 'definition_digest': _DIGEST})
 
     class Generated:
@@ -738,13 +746,13 @@ def _comfy_runtime(tmp_path: Path):
         SimpleNamespace(name='vibecomfy_run', artifact_type=None),
         SimpleNamespace(name='result_manifest', artifact_type=None)]))
 
-    def new_job():
+    def new_job(project_id: str):
         """Admit and claim one attempt at the last moment: a Runtime lease and executor are short lived."""
         key = uuid.uuid4().hex
         service.register_executor({'executor_id': 'cpu-worker', 'capabilities': ['vibecomfy.run']},
                                   idempotency_key=f'worker-{key}')
         created = service.create_task({'capability_id': 'vibecomfy.run', 'capability_digest': _DIGEST,
-                                       'project': project['id'], 'spec': {}, 'idempotency_key': f'task-{key}'})
+                                       'project': project_id, 'spec': {}, 'idempotency_key': f'task-{key}'})
         attempt = service.claim_next({'executor_id': 'cpu-worker', 'capability_ids': ['vibecomfy.run'],
                                       'runtime_epoch': service.health()['runtime_epoch']},
                                      idempotency_key=f'claim-{key}')
@@ -752,8 +760,7 @@ def _comfy_runtime(tmp_path: Path):
         protocol._attempt_runtime_epochs = {attempt['attempt_id']: attempt['runtime_epoch']}
         return created['task']['id'], created['run']['id'], attempt
 
-    return SimpleNamespace(service=service, project=project, protocol=protocol, host=host,
-                           record=record, new_job=new_job)
+    return SimpleNamespace(service=service, protocol=protocol, host=host, record=record, new_job=new_job)
 
 
 def _comfy_producer(tmp_path: Path, *, task_id: str, attempt_id: str):
@@ -781,11 +788,20 @@ def _comfy_producer(tmp_path: Path, *, task_id: str, attempt_id: str):
     return producer, video, envelope, payload
 
 
-def _settle_comfyui(external_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, fail: bool) -> dict:
-    """Submit ``short_video@comfyui`` through ``generate.video`` and settle it on a real in-process Runtime."""
+def _settle_comfyui(external_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, fail: bool,
+                    project: str = _REQUEST_PROJECT, runtime_project: str | None = None) -> dict:
+    """Submit ``short_video@comfyui`` through ``generate.video`` and settle it on a real in-process Runtime.
+
+    ``project`` is the name the request carries (R1.8) and the Runtime holds it, so the transport hands the
+    name on, the Runtime resolves it, and the reported association is read back from the Runtime's own record
+    of the registered output rather than from a name this file picked for its fixture. ``runtime_project``
+    overrides the project the Runtime holds, so a request can be pointed at a project the Runtime does not
+    hold. ``fallback_calls`` counts this run's reaches of the other implementation's engine.
+    """
     from types import SimpleNamespace
 
     from astrid.core._shared.result_manifest import harvest_staged_outputs
+    from astrid.core.execution import generic_host
     from astrid.core.generation import preflight
     from astrid.packs.vibecomfy.actions.run.run import _materialize_managed_generation_result
     from astrid.sdk.generation import generate
@@ -795,9 +811,18 @@ def _settle_comfyui(external_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_pa
     # A managed ComfyUI is "installed": the compute double stands in for it.
     monkeypatch.setattr(preflight, '_registered_managed_engine', lambda: {'owner': 'astrid'})
     monkeypatch.setattr(preflight, '_comfyui_runtime_available', lambda: True)
+    # The other implementation's engine is the fallback this route must never reach: counting that
+    # boundary reports what the run did instead of a literal zero (R1.8).
+    fallback = []
 
-    runtime = _comfy_runtime(tmp_path)
-    service, project, protocol, host = runtime.service, runtime.project, runtime.protocol, runtime.host
+    def _other_engine(*args, **kwargs):
+        fallback.append((args, kwargs))
+        raise AssertionError('the ComfyUI route reached the Wan2GP engine')
+
+    monkeypatch.setattr(generic_host, '_ManagedWanChildAdapter', _other_engine)
+
+    runtime = _comfy_runtime(tmp_path, runtime_project or project)
+    service, protocol, host = runtime.service, runtime.protocol, runtime.host
     compute = {'calls': 0, 'native': None}
     settled: dict = {}
     spool = tmp_path / 'spool'
@@ -811,11 +836,14 @@ def _settle_comfyui(external_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_pa
     def invoke_result(capability_id, **kwargs):
         # Selection, admission and binding already ran in ``generate.video``; this is the transport.
         inputs = kwargs.get('inputs') or {}
+        # The transport carries the request's project name; the Runtime resolves it, so a name it does
+        # not hold is refused here rather than this double quietly settling in a project of its own.
+        requested = service.get_project(kwargs.get('project'))
         compute['calls'] += 1
         compute['native'] = json.loads(inputs.get('workflow_inputs') or '{}')
         settled['selection'] = dict(((inputs.get('generation_intent') or {}).get('metadata') or {})
                                     .get('selection') or {})
-        task_id, run_id, attempt = runtime.new_job()
+        task_id, run_id, attempt = runtime.new_job(requested['id'])
         if fail:
             protocol.fail(task_id, attempt['lease_id'], 'producer failed',
                           attempt_id=attempt['attempt_id'], fence=attempt['fence'])
@@ -839,7 +867,7 @@ def _settle_comfyui(external_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_pa
                                          attempt_id=attempt['attempt_id'], successful=True)
         typed = host._typed_outputs(runtime.record, descriptors, spool)
         outputs = host._upload_outputs(
-            typed, project_id=project['id'], run_id=run_id, task_id=task_id,
+            typed, project_id=requested['id'], run_id=run_id, task_id=task_id,
             attempt_id=attempt['attempt_id'], lease_id=attempt['lease_id'], fence=attempt['fence'],
             runtime_epoch=attempt['runtime_epoch'])
         manifest_row = next(item for item in outputs if item.get('name') == 'result_manifest')
@@ -866,8 +894,9 @@ def _settle_comfyui(external_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_pa
     client = SimpleNamespace(media=SimpleNamespace(import_file=import_file), invoke_result=invoke_result)
     error = None
     try:
+        # The request names the project; the transport hands that name to the Runtime, which resolves it.
         generate.video(entry='short_video@comfyui', **_REQUEST, placement='managed', client=client,
-                       project='demo')
+                       project=project)
     except Exception as exc:  # noqa: BLE001 - the helper reports what the caller saw
         assert fail, f'the successful job was refused: {exc!r}'
         error = type(exc).__name__ + ': ' + str(exc)
@@ -879,12 +908,18 @@ def _settle_comfyui(external_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_pa
         if row.get('role') != 'auxiliary'
         and ((row.get('output_port') or row.get('name')) == 'vibecomfy_run'
              or str(row.get('media_type') or '').startswith('video/'))]
+    associations = settled.get('associations') or []
+    # The Runtime's own record of the registered output names its project; nothing here is taken from
+    # this double's setup, so a job admitted elsewhere would report that project instead (R1.8).
+    registered_project = (service.get_project(associations[0]['project_id'])['slug']
+                          if associations else None)
     service.close()
     return {'selection': settled.get('selection'), 'sent_inputs': compute['native'],
-            'provider_calls': compute['calls'], 'registered': registered, 'project': project['slug'],
+            'provider_calls': compute['calls'], 'registered': registered,
+            'project': registered_project,
             'manifest_digest': settled.get('manifest_digest'),
             'published_digest': registered[0]['digest'] if registered else None,
-            'error': error, 'fallback_calls': 0}
+            'error': error, 'fallback_calls': len(fallback)}
 
 
 
@@ -1117,7 +1152,8 @@ def test_two_route_settlement(fail: bool, external_root: Path, monkeypatch: pyte
     assert {key: wan['sent_inputs'][key] for key in ('prompt', 'seed', 'video_length')} == {
         'prompt': 'a boat', 'seed': 3, 'video_length': 17}
 
-    # Each provider ran once, and the failed job was not retried on the other implementation.
+    # Each provider ran once, and neither route reached the other implementation's engine: the ComfyUI
+    # half counts Wan2GP-engine reaches, the Wan half ComfyUI graph loads, both observed from this run.
     assert (comfy['provider_calls'], wan['provider_calls']) == (1, 1)
     assert (comfy['fallback_calls'], wan['fallback_calls']) == (0, 0)
     # The Wan route is not submittable through the facade today: unqualified, then action-backed.
@@ -1135,7 +1171,10 @@ def test_two_route_settlement(fail: bool, external_root: Path, monkeypatch: pyte
         return
 
     assert comfy['error'] is None and wan['error'] is None
-    for route, port, project in ((comfy, 'vibecomfy_run', 'comfy'), (wan, 'generated_videos', 'demo-project')):
+    # Each route reports the project the Runtime recorded for its output: the request's own for ComfyUI,
+    # the host task's for the Wan job.
+    for route, port, project in ((comfy, 'vibecomfy_run', _REQUEST_PROJECT),
+                                 (wan, 'generated_videos', 'demo-project')):
         (video,) = route['registered']
         assert (video['media_type'], video['output_port'], video['role'], video['ordinal']) == (
             'video/mp4', port, 'result', 0)
@@ -1143,6 +1182,49 @@ def test_two_route_settlement(fail: bool, external_root: Path, monkeypatch: pyte
         assert route['manifest_digest'] and route['published_digest']
         assert route['manifest_digest'] == route['published_digest']
     assert wan['staging_removed']
+
+
+# --- Plan 17 review R1.8: the ComfyUI settlement reports the run, not its own literals -----------------------
+#
+# ``_settle_comfyui`` used to hand back two of its own literals: ``fallback_calls`` was a constant zero and
+# the project was the name its Runtime fixture had chosen, while the request named ``demo`` — a project that
+# fixture did not hold either. Both values are observed now: the association is the Runtime's own record of
+# the registered output, resolved from the name the transport carried out of the request, and the fallback
+# count is taken from the other implementation's engine boundary during this run.
+
+
+@pytest.mark.timeout(900)  # a real in-process Runtime per case: about a minute each on a cold runner
+@pytest.mark.parametrize('requested', ['comfy', 'renders'])
+def test_comfyui_settlement_derives_from_request(requested: str, external_root: Path,
+                                                 monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """R1.8: the values this settlement reports are the run's, and the project follows the request.
+
+    Each request names its own project, and the Runtime holds only that one, so the reported association can
+    only be the project the Runtime recorded for the job its transport admitted: the request's name travels
+    through the transport into the Runtime's resolution, and nothing here is echoed from this file's fixture.
+    The fallback count is this run's reaches of the other implementation's engine. A request naming a project
+    the Runtime does not hold registers nothing, so the doubled transport settles where the request points or
+    not at all.
+    """
+    (tmp_path / requested).mkdir()
+    with monkeypatch.context() as patch:
+        settled = _settle_comfyui(external_root, patch, tmp_path / requested, fail=False,
+                                  project=requested)
+    assert settled['error'] is None
+    assert settled['provider_calls'] == 1
+    assert settled['project'] == requested
+    assert settled['fallback_calls'] == 0
+    assert [row['media_type'] for row in settled['registered']] == ['video/mp4']
+
+    # The Runtime holds one project and this request names another: the name is resolved where the run is
+    # admitted, so nothing is registered and no association is reported. A double that settled in a project
+    # of its own regardless of the request would register one here.
+    with monkeypatch.context() as patch:
+        refused = _settle_comfyui(external_root, patch, tmp_path / 'unheld', fail=True,
+                                  project='never-registered', runtime_project=requested)
+    assert refused['error']
+    assert refused['provider_calls'] == 0
+    assert refused['registered'] == [] and refused['project'] is None
 
 
 # --- Plan 17 R1.3: an explicit selector is never captured by a tool that shares its id ---------------
