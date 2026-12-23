@@ -1079,7 +1079,9 @@ def _selection_mode(row: Mapping[str, Any], kind: str, mode: str | None) -> str 
         if mode not in row['modes']:
             raise _selection_refusal('generation_selection_conflict',
                                      f'entry {row["id"]!r} does not support mode {mode!r}',
-                                     options=row['modes'])
+                                     options=row['modes'],
+                                     fix=f'use one of the modes {row["id"]!r} supports: '
+                                         f'{", ".join(row["modes"])}')
         return mode
     if len(row['modes']) == 1:
         return row['modes'][0]
@@ -1101,7 +1103,10 @@ def build_selection(row: Mapping[str, Any], *, named: str | None = None, engine:
         resolved = _resolved or resolve_grouped_entry(row['id'], registry=registry, mode=mode, pack=row['pack'],
                                                       _discovery=discovery)
     except ValueError as exc:
-        raise _selection_refusal('generation_selection_conflict', str(exc)) from exc
+        raise _selection_refusal(
+            'generation_selection_conflict', str(exc),
+            fix=f'fix the implementation binding {row["id"]!r} declares in the pack manifest, '
+                f'then rerun astrid generate describe --entry {row["id"]}') from exc
     chosen, how = _choose_implementation(resolved, named=named, engine=engine)
     selection = {'tool': resolved['id'], 'pack': resolved['pack'], 'contribution': resolved['contribution'],
                  'ref': resolved['ref'], 'kind': resolved['kind'], 'implementation': chosen['id'],
