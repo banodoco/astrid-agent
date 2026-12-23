@@ -51,7 +51,11 @@ def realm_fixture(tmp_path, monkeypatch, *, system='linux', blocker='running'):
     profile = oldroot / 'profile.json'
     write_json(profile, {'profile': 'astrid', 'runtime_checkout': str(tmp_path), 'source_checkout': str(tmp_path)})
     write_json(paths.source_profiles_dir / 'astrid.json', json.loads(profile.read_text(encoding='utf-8')))
-    old = Version(oldroot, Path(sys.executable), profile, {})
+    # The R0 copy-only upgrade boundary refuses a programmatic install/update on a
+    # release-0 install (astrid/installer/r0_stop.py::is_r0_installation, raised by
+    # astrid/installer/core.py::Installer.run; docs/install/r1-registration.md), so
+    # this fixture models an installed R1.
+    old = Version(oldroot, Path(sys.executable), profile, {}, release=1)
     write_json(oldroot / 'version.json', old.document())
     switch(root, old)
     (root / 'run').write_bytes(b'unchanged existing launcher')
@@ -95,6 +99,11 @@ def test_busy_stop_path_matrix_has_no_manager_signal_or_cleanup(tmp_path, monkey
                             backend.root / 'versions' / 'candidate' / 'profile.json', {})
         monkeypatch.setattr(backend, 'stage', Mock(return_value=candidate))
         monkeypatch.setattr(backend, 'validate_candidate', Mock())
+        # The fixture's realm carries only interruption tables, so the online
+        # schema read is stubbed as in tests/test_installer_startup_stop.py; the
+        # busy refusal this test asserts happens at the later fenced stop.
+        monkeypatch.setattr('astrid.installer.core.inspect_schema',
+                            lambda *_args, **_kwargs: {'identity': {'version': 29}, 'target': 33})
     if operation == 'recovery':
         write_json(backend.root / 'update-transaction.json', {'format': 'astrid-install-update/v1',
             'operation_id': 'a' * 32, 'data_root': str(data), 'old': old.document(), 'candidate': None,
@@ -104,7 +113,9 @@ def test_busy_stop_path_matrix_has_no_manager_signal_or_cleanup(tmp_path, monkey
             backend.stop(old, data)
         else:
             mode = 'install' if operation == 'repair' else 'uninstall' if operation in ('uninstall', 'delete-data') else 'update'
-            installer.run(mode, {}, delete_data=operation == 'delete-data')
+            # The served manifest names the installed release; an older manifest is
+            # refused by astrid/installer/core.py::update_required.
+            installer.run(mode, {'release': 1}, delete_data=operation == 'delete-data')
     from astrid.installer.core import is_lifecycle_refusal
     assert is_lifecycle_refusal(raised.value)
     assert raised.value.details is not None, (str(raised.value), repr(raised.value.__cause__))

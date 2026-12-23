@@ -2183,7 +2183,10 @@ def test_real_c1_post_stop_failure_retries_fence_before_old_activation(tmp_path,
     root = backend.root
     folder = root / "versions" / "old"
     folder.mkdir(parents=True)
-    old = Version(folder, Path(sys.executable), folder / "profile.json", {})
+    # The R0 copy-only upgrade boundary refuses a programmatic install/update on a
+    # release-0 install (astrid/installer/r0_stop.py::is_r0_installation, raised by
+    # astrid/installer/core.py::Installer.run), so the fixture models an installed R1.
+    old = Version(folder, Path(sys.executable), folder / "profile.json", {}, release=1)
     write_json(folder / "version.json", old.document())
     switch(root, old)
     candidate = Version(root / "versions" / "new", Path(sys.executable), folder / "profile.json", {})
@@ -2198,7 +2201,10 @@ def test_real_c1_post_stop_failure_retries_fence_before_old_activation(tmp_path,
     bootstrap = importlib.import_module("astrid_runtime.bootstrap")
 
     @contextmanager
-    def fence(selected_realm):
+    def fence(selected_realm, **_kwargs):
+        # runtime_protocol/lifecycle.py::interruption_fence also takes the
+        # Runtime support root (astrid_runtime/bootstrap.py passes support_root=);
+        # this stub only counts the admissions the rollback retries.
         admissions.append(selected_realm)
         with interruption_fence(selected_realm) as report:
             yield report
@@ -2222,8 +2228,10 @@ def test_real_c1_post_stop_failure_retries_fence_before_old_activation(tmp_path,
     backend.start = lambda previous, _: activated.append(("start", previous))
     backend.verify = lambda previous, *_, **_kwargs: activated.append(("verify", previous))
     backend.finish = lambda *_: pytest.fail("failed update cannot finish")
+    # The served manifest names the installed release; an older manifest is refused
+    # by astrid/installer/core.py::update_required.
     with pytest.raises(RuntimeOperationError) as raised:
-        Installer(root, data, backend, say=lambda _: None).run("update", {})
+        Installer(root, data, backend, say=lambda _: None).run("update", {"release": 1})
 
     assert raised.value.details == {"cause_details": failure.details}
     assert len(admissions) == 2
@@ -2320,7 +2328,10 @@ def test_repair_skips_down_for_proven_dead_runtime_and_keeps_discovery(tmp_path,
         )
         folder = backend.root / "versions" / "installed"
         folder.mkdir(parents=True)
-        old = Version(folder, folder / "py/bin/python", folder / "profile.json", {})
+        # The R0 copy-only upgrade boundary refuses a programmatic install/update on
+        # a release-0 install (astrid/installer/r0_stop.py::is_r0_installation, raised
+        # by astrid/installer/core.py::Installer.run), so the fixture models R1.
+        old = Version(folder, folder / "py/bin/python", folder / "profile.json", {}, release=1)
         old.python.parent.mkdir(parents=True)
         old.python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         write_json(folder / "version.json", old.document())
@@ -2338,7 +2349,9 @@ def test_repair_skips_down_for_proven_dead_runtime_and_keeps_discovery(tmp_path,
         backend.verify = verify
         backend.open = lambda: calls.append("open")
 
-        Installer(backend.root, data, backend, say=lambda _line: None).run("install", {})
+        # The served manifest names the installed release; an older manifest is
+        # refused by astrid/installer/core.py::update_required.
+        Installer(backend.root, data, backend, say=lambda _line: None).run("install", {"release": 1})
 
         assert calls == ["verify-unhealthy", "register", "start", "verify", "open"]
         assert not discovery.exists(), "C1 removes the proven stale publication after its fenced stop"

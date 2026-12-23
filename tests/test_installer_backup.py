@@ -12,6 +12,7 @@ import pytest
 
 from astrid.installer.backend import Backend
 from astrid.installer.core import (
+    RUNTIME_READY_TIMEOUT,
     BackupSpaceError,
     Installer,
     Version,
@@ -312,7 +313,10 @@ def test_windows_failed_update_restores_private_support_and_can_retry(
         python = folder / "py/Scripts/python.exe"
         python.parent.mkdir(parents=True)
         python.touch()
-        value = Version(folder, python, folder / "profile.json", {})
+        # The R0 copy-only upgrade boundary refuses a programmatic install/update on
+        # a release-0 install (astrid/installer/r0_stop.py::is_r0_installation, raised
+        # by astrid/installer/core.py::Installer.run), so the fixture models R1.
+        value = Version(folder, python, folder / "profile.json", {}, release=1)
         write_json(folder / "version.json", value.document())
         return value
 
@@ -332,15 +336,6 @@ def test_windows_failed_update_restores_private_support_and_can_retry(
     # The launch-admission script is published through PowerShell on Windows; this
     # POSIX host cannot run it. Its own tests cover the script.
     backend.publish_launch_admission = Mock()
-
-    def restore_realm(argv, **_kwargs):
-        if "inspect_canonical_schema" in str(argv[5]):
-            return json.dumps({"identity": {"version": 29}, "target": 33})
-        # Only the offline realm restore subprocess is faked. Support rollback
-        # and the transaction below use the real installer implementations.
-        shutil.copytree(Path(argv[-3]), Path(argv[-2]))
-
-    backend.run = Mock(side_effect=restore_realm)
 
     def upgrade(candidate, _data):
         if candidate == failed:
@@ -362,8 +357,10 @@ def test_windows_failed_update_restores_private_support_and_can_retry(
     backend.say = lines.append
     installer = Installer(backend.root, data, backend, say=lambda _line: None)
 
+    # The served manifest names the installed release; an older manifest is refused
+    # by astrid/installer/core.py::update_required.
     with pytest.raises(RuntimeError, match="^candidate upgrade failed$"):
-        installer.run("update", {})
+        installer.run("update", {"release": 1})
 
     assert current(backend.root) == old
     failed_line = next(line for line in lines if "failed update's workspace copy" in line)
@@ -378,13 +375,14 @@ def test_windows_failed_update_restores_private_support_and_can_retry(
     assert (data / "runtime/realms/other/excluded").is_file()
     assert (data / "logs/install.log").read_text() == "before the update\n"
 
-    installer.run("update", {})
+    installer.run("update", {"release": 1})
 
     assert current(backend.root) == retry
     assert read_json(backend.root / "update-transaction.json")["step"] == "complete"
     assert backend.start.call_args_list[-1].args == (retry, data)
-    backend.verify.assert_any_call(old, data, "selected")
-    backend.verify.assert_any_call(retry, data, "selected")
+    # astrid/installer/core.py verifies a restarted Runtime with the ready timeout.
+    backend.verify.assert_any_call(old, data, "selected", timeout=RUNTIME_READY_TIMEOUT)
+    backend.verify.assert_any_call(retry, data, "selected", timeout=RUNTIME_READY_TIMEOUT)
 
 
 @pytest.mark.parametrize("directory", [".", "runtime"])

@@ -245,14 +245,20 @@ def test_verified_lifecycle_records_shim_and_prints_final_hint(tmp_path, monkeyp
         python = old_root / "py/bin/python"
         python.parent.mkdir(parents=True)
         python.touch()
-        backend.old = Version(old_root, python, old_root / "profile.json", {})
+        # The R0 copy-only upgrade boundary refuses a programmatic install/update
+        # on a release-0 install (astrid/installer/r0_stop.py::is_r0_installation,
+        # raised by astrid/installer/core.py::Installer.run), so the fixture models
+        # an installed R1.
+        backend.old = Version(old_root, python, old_root / "profile.json", {}, release=1)
         write_json(old_root / "version.json", backend.old.document())
         if mode == "repair":
             backend.verify = lambda *_args, **_kwargs: None
             backend.restart_required = lambda: False
         shim, _ = launcher.install_shim(backend.service)
         shim.write_text(shim.read_text() + "\n# old content\n")
-    Installer(root, data, backend, say=lines.append).run(mode, {})
+    # The served manifest names the installed release; an older manifest is refused
+    # by astrid/installer/core.py::update_required.
+    Installer(root, data, backend, say=lines.append).run(mode, {"release": 1})
     record = read_json(root / "install.json")
     if system == "win32":
         assert launcher.owned_shim(Path(record["command_shim"]))
