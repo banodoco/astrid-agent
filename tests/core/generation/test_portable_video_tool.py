@@ -1186,3 +1186,52 @@ def test_grouped_tool_does_not_capture_explicit_model_or_entry(pack: Path, provi
     assert chosen['entry']['model'] == 'comfy_c'
     assert chosen['entry']['selection']['pack'] == 'pack_c'
     assert provider.live == 0
+
+
+# --- Plan 17 review R1.9: the selection record names the model, not only the entry -------------------
+#
+# ``build_selection`` named the tool, owner, implementation, entry, engine, mode and bindings, but no
+# model. For the native implementation the entry is an action id (``wan2gp.generate_video``), so the
+# record could not say which model a run would use, while the plan's Proof contract asks for the exact
+# model and engine. Each implementation now carries the model its resolved target declares; the record
+# travels unchanged through ``list``, ``describe``, the dry run and the submission, and a dry run
+# reports that model as its own ``model`` rather than the entry it was reached by.
+
+
+@pytest.mark.timeout(300)
+def test_selection_record_names_the_model(pack: Path, provider: Provider) -> None:
+    """The record names the resolved model beside the entry, and the dry run reports that model.
+
+    The native implementation is reached by an action entry and runs the model that entry declares
+    (``wan-2.2``); the ComfyUI implementation runs the workflow entry it binds. Both are named, so a
+    reader of the record never has to know that one implementation's entry id is not its model.
+    """
+    _write_owner(pack, 'pack_a', workflow='comfy_a')
+    registry = ExtensionRegistry().load()
+
+    resolved = entries.resolve_grouped_entry('portable_video', registry=registry)
+    by_id = {item['id']: item for item in resolved['implementations']}
+    # A workflow entry is its own model identity: the entry it is reached by.
+    assert (by_id['comfyui']['entry'], by_id['comfyui']['engine'], by_id['comfyui']['model']) == (
+        'comfy_a', 'comfyui', 'comfy_a')
+    # A native entry's id is an action, so its model is the one that entry declares, not its id.
+    assert (by_id['wan2gp']['entry'], by_id['wan2gp']['engine']) == ('wan2gp.generate_video', 'wan2gp')
+    assert by_id['wan2gp']['model'] == 'wan-2.2'
+
+    # Every request that selects one implementation carries that implementation's model.
+    for selector, entry_id, engine_name, model in (
+            ('portable_video', 'comfy_a', 'comfyui', 'comfy_a'),
+            ('portable_video@comfyui', 'comfy_a', 'comfyui', 'comfy_a'),
+            ('portable_video@wan2gp', 'wan2gp.generate_video', 'wan2gp', 'wan-2.2')):
+        chosen = entries.select_grouped(selector, kind='video', mode='t2v', registry=registry)
+        assert (chosen['entry'], chosen['engine'], chosen['model']) == (entry_id, engine_name, model)
+
+    # The dry run carries the record and reports its model: the implementation's own entry, not the
+    # tool the request named.
+    preview = _sdk_dry_run(entry='portable_video')
+    record = preview['entry']['selection']
+    assert (record['tool'], record['implementation'], record['entry'], record['model']) == (
+        'portable_video', 'comfyui', 'comfy_a', 'comfy_a')
+    assert preview['entry']['model'] == record['model']
+    assert preview['inputs'] == {'prompt': 'a boat', 'seed': 3, 'frames': 17}
+    assert provider.live == 0
