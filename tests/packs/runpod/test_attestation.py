@@ -375,10 +375,22 @@ def test_unusable_stamp_falls_back(warm_case, damage):
 def test_node_mutation_invalidates_before_native_work_and_stops_owner(warm_case):
     c = warm_case
     c.run()
-    c.prep._native = lambda *args, **kw: (
-        pytest.fail("mutation ran before stamp invalidation") if a._path(c.root, a.STAMP).exists()
-        else SimpleNamespace(stdout="{}", stderr=""))
+    # SP-18 now makes `nodes restore` a no-op while the receipt is clean, so drive the
+    # state that still requires the mutation: a dirty marker left by an interrupted
+    # restore (SP-18 flips it before mutating, so a repeat is what must invalidate).
+    receipt = Path(c.prep._nodes_receipt_path())
+    a._write(receipt, {**a._read(receipt), "dirty": True})
+    native_calls = []
+
+    def native(*args, **kw):
+        if a._path(c.root, a.STAMP).exists():
+            pytest.fail("mutation ran before stamp invalidation")
+        native_calls.append(args)
+        return SimpleNamespace(stdout="{}", stderr="")
+
+    c.prep._native = native
     c.prep._command(["nodes", "restore"])
+    assert native_calls, "the restore never reached native work"
     assert c.calls["stop_owned"] == 1
     assert not a._path(c.root, a.STAMP).exists()
     assert a._read(a._path(c.root, a.VOID))["reason"] == "node_install"
