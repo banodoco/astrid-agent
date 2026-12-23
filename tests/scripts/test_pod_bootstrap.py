@@ -1,14 +1,24 @@
 import json
 import os
 import re
+import runpy
 import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "pod_bootstrap.sh"
+# The bootstrap shell ships inside a Python payload module
+# (astrid/packs/runpod/pod_bootstrap.py) so the installed package carries it
+# without checkout-level scripts. Materialize the exact shipped text once so the
+# tests lint and execute it the way the product ships it.
+_PAYLOAD_SOURCE = Path(__file__).resolve().parents[2] / "astrid" / "packs" / "runpod" / "pod_bootstrap.py"
+_PAYLOAD = runpy.run_path(str(_PAYLOAD_SOURCE))
+SCRIPT = Path(tempfile.mkdtemp(prefix="pod-bootstrap-script-")) / "pod_bootstrap.sh"
+SCRIPT.write_text(_PAYLOAD["SCRIPT"])
+SCRIPT.chmod(0o755)
 
 
 def test_syntax_ok():
@@ -402,13 +412,10 @@ def test_marker_rerun_still_verifies_installed_astrid(tmp_path):
 
 def _pack_bootstrap_script() -> str:
     # Read the actual shipped shell payload, not the retired checkout shell script.
-    import runpy
-
-    path = SCRIPT.parents[1] / "astrid" / "packs" / "runpod" / "pod_bootstrap.py"
-    namespace = runpy.run_path(str(path))
-    assert Path(namespace["__file__"]).resolve() == path
-    print(f"pack bootstrap source={namespace['__file__']}")
-    return namespace["SCRIPT"]
+    path = Path(_PAYLOAD["__file__"]).resolve()
+    assert path == _PAYLOAD_SOURCE
+    print(f"pack bootstrap source={path}")
+    return _PAYLOAD["SCRIPT"]
 
 
 def _gpu_sanity_function() -> str:
