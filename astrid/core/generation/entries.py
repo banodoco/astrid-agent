@@ -878,11 +878,41 @@ def _selection_refusal(code: str, message: str, *, options: Sequence[str] = (), 
     return AstridError(message, code=code, valid_options=list(options), fix=fix)
 
 
+def _content_seal(path: Path) -> str:
+    """The digest of one file's exact content; a file that cannot be read seals as its own token."""
+    import hashlib
+    try:
+        return 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return 'unreadable'
+
+
+def _bundle_seal(entry: str, *, discovery: _EntryDiscovery, registry: Any = None) -> dict[str, str]:
+    """The seal of the workflow bundle ``entry`` binds: the manifest that declares it and its graph.
+
+    The target of a selected implementation is an ordinary workflow entry, and its graph is a file an
+    author can edit after a preview. Sealing that exact content, and the ``vibecomfy.workflows``
+    manifest that declares it, is what lets :func:`select_grouped` refuse a preview whose graph was
+    replaced rather than load the new one. An action-backed or catalog entry binds no bundle of its
+    own and seals empty.
+    """
+    row = next((row for row in discovery.users() if row['id'] == entry), None)
+    if row is None or not row.get('bundle'):
+        return {}
+    seal = {'graph': _content_seal(bundle_path(row))}
+    declared = row.get('contribution')
+    manifest = next((item for item in _extension_registry(registry).contributions('vibecomfy.workflows')
+                     if item.id == declared), None) if declared else None
+    if manifest is not None:
+        seal['manifest'] = _content_seal(manifest.path)
+    return seal
+
+
 def _selection_digest(selection: Mapping[str, Any]) -> str:
-    """The digest of what was selected: owner, manifest revision, implementation, target and bindings."""
+    """The digest of what was selected: owner, manifest revision, implementation, target, bindings and bundle."""
     import hashlib
     body = {key: selection[key] for key in ('tool', 'pack', 'ref', 'implementation', 'entry', 'engine',
-                                            'mode', 'bindings')}
+                                            'mode', 'bindings', 'bundle')}
     return 'sha256:' + hashlib.sha256(
         json.dumps(body, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
 
@@ -1015,18 +1045,26 @@ def build_selection(row: Mapping[str, Any], *, named: str | None = None, engine:
                     mode: str | None = None, registry: Any = None, source: str = 'explicit',
                     _discovery: _EntryDiscovery | None = None,
                     _resolved: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """The selection one grouped declaration yields: the tool, its owner, one implementation and why."""
+    """The selection one grouped declaration yields: the tool, its owner, one implementation and why.
+
+    The selection carries the seal of the bundle the implementation binds (see :func:`_bundle_seal`),
+    so the digest it is given covers the graph a preview was made against and not just its name.
+    """
     mode = _selection_mode(row, row['kind'], mode)
+    discovery = _discovery or _EntryDiscovery()
     try:
         resolved = _resolved or resolve_grouped_entry(row['id'], registry=registry, mode=mode, pack=row['pack'],
-                                                      _discovery=_discovery)
+                                                      _discovery=discovery)
     except ValueError as exc:
         raise _selection_refusal('generation_selection_conflict', str(exc)) from exc
     chosen, how = _choose_implementation(resolved, named=named, engine=engine)
     selection = {'tool': resolved['id'], 'pack': resolved['pack'], 'contribution': resolved['contribution'],
                  'ref': resolved['ref'], 'kind': resolved['kind'], 'implementation': chosen['id'],
                  'entry': chosen['entry'], 'engine': chosen['engine'], 'mode': chosen['mode'] or mode,
-                 'bindings': dict(chosen['bindings']), 'source': source, 'chosen_by': how}
+                 'bindings': dict(chosen['bindings']), 'bundle': _bundle_seal(chosen['entry'],
+                                                                              discovery=discovery,
+                                                                              registry=registry),
+                 'source': source, 'chosen_by': how}
     selection['digest'] = _selection_digest(selection)
     return selection
 
@@ -1069,7 +1107,8 @@ def select_grouped(selector: str | None, *, kind: str, mode: str | None = None, 
         raise _selection_refusal(
             'generation_selection_stale',
             f'the selection changed after preview: previewed {expect}, now {selection["digest"]} '
-            f'({selection["tool"]} from {selection["pack"]}, implementation {selection["implementation"]})',
+            f'({selection["tool"]} from {selection["pack"]}, implementation {selection["implementation"]}, '
+            f'binding {selection["entry"]})',
             fix='run the dry run again and submit its selection')
     return selection
 

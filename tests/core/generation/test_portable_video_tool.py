@@ -568,6 +568,51 @@ def _ensure_pack(root: Path) -> None:
         _install_authored_pack(root, _PACK)
 
 
+# --- Plan 17 review R1.1: a preview seals the bundle it was made against --------------------------------------
+
+
+@pytest.mark.timeout(600)
+def test_mutation_of_bound_graph_after_preview_is_refused(external_root: Path, provider: Provider) -> None:
+    """R1.1: the digest seals the bound ``vibecomfy.workflows`` bundle, so an edit after the preview refuses.
+
+    The selected implementation's target is a workflow contribution whose graph and manifest are files an
+    author can edit between the dry run and the submission. Both are folded into the digest, so a submission
+    that hands back the previewed digest refuses as ``generation_selection_stale`` naming the binding that
+    changed: the edited graph is never loaded and no provider is contacted.
+    """
+    _ensure_pack(external_root)
+    pack = external_root / _PACK
+    graph = pack / 'workflows' / 'short_video' / 'workflow.json'
+    manifest = pack / 'extensions' / 'vibecomfy.workflows' / 'short_video.yaml'
+
+    preview = _sdk_dry_run(entry='short_video')
+    selection = preview['entry']['selection']
+    assert (selection['implementation'], selection['entry']) == ('comfyui', 'short_video_comfy')
+    digest = selection['digest']
+
+    # The bound graph changes under the preview: the digest moves with its exact content.
+    graph.write_text(graph.read_text(encoding='utf-8').replace(
+        'wan2.1_t2v_1.3B_fp16.safetensors', 'wan2.1_t2v_14B_fp16.safetensors'), encoding='utf-8')
+    after = _sdk_dry_run(entry='short_video')['entry']['selection']
+    assert after['digest'] != digest
+    assert after['bundle']['graph'] == 'sha256:' + hashlib.sha256(graph.read_bytes()).hexdigest()
+
+    provider.targets.clear()  # only the refusals below are counted
+    with pytest.raises(Exception) as changed_graph:
+        _submit(entry='short_video', expect_selection=digest)
+    assert _code(changed_graph) == 'generation_selection_stale'
+    assert 'short_video_comfy' in str(changed_graph.value)
+    assert provider.targets == [] and provider.live == 0
+
+    # The manifest that declares the bundle is sealed as well: even a comment-only edit refuses.
+    manifest.write_text(manifest.read_text(encoding='utf-8') + '# reviewed after the preview\n',
+                        encoding='utf-8')
+    with pytest.raises(Exception) as changed_manifest:
+        _submit(entry='short_video', expect_selection=digest)
+    assert _code(changed_manifest) == 'generation_selection_stale'
+    assert provider.targets == [] and provider.live == 0
+
+
 def _unwrap_workflow_json(monkeypatch: pytest.MonkeyPatch) -> None:
     """Hand the real graph loader the bare API graph inside the authored ``{workflow_id, prompt}`` wrapper."""
     from astrid.packs.vibecomfy import production_engine
