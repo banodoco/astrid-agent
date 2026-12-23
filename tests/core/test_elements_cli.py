@@ -1,5 +1,5 @@
+import hashlib
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +8,7 @@ from unittest import mock
 import yaml
 
 from astrid.core.element import cli
+from astrid.core.element import project_packs as packs
 from tests.helpers.cli_runner import run_cli
 
 
@@ -68,6 +69,89 @@ class ElementsCliTest(unittest.TestCase):
             encoding="utf-8",
         )
         return root
+
+    def write_compilable_pack(self, root: Path) -> Path:
+        """A canonical v3 pack with one built-in-kind element, for ``elements compile``."""
+        pack_root = root / "demo"
+        element_root = pack_root / "rendering" / "elements" / "effects" / "glow"
+        element_root.mkdir(parents=True)
+        (pack_root / "pack.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "schema_version": 3,
+                    "id": "demo",
+                    "name": "Demo Pack",
+                    "version": "0.1.0",
+                    "pack_api": "2.3",
+                    "status": "active",
+                    "domain": "media",
+                    "stability": "experimental",
+                    "support": "project",
+                    "visibility": "visible",
+                    "description": "element CLI compile test pack",
+                    "documentation": {"kind": "none", "reason": "element CLI test pack"},
+                    "rendering": {
+                        "effects/glow": {
+                            "type": "element",
+                            "path": "rendering/elements/effects/glow/element.yaml",
+                        }
+                    },
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        (element_root / "component.tsx").write_text(
+            "export default function Glow() { return null; }\n",
+            encoding="utf-8",
+        )
+        (element_root / "element.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "schema_version": 1,
+                    "id": "glow",
+                    "kind": "effects",
+                    "pack_id": "demo",
+                    "short_description": "Glow",
+                    "metadata": {"label": "Glow"},
+                    "schema": {"type": "object", "additionalProperties": True},
+                    "defaults": {},
+                    "dependencies": {"js_packages": [], "python_requirements": []},
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        return pack_root
+
+    def test_compile_emits_the_module_admit_would_publish(self) -> None:
+        module = b"export default function Glow() { return null; }\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            pack_root = self.write_compilable_pack(Path(tmp))
+            with mock.patch.object(
+                packs, "_renderer_compiler", return_value=(Path("/usr/bin/node"), Path("/dev/null"))
+            ), mock.patch("astrid.pack_build.compile_element_module", return_value=module):
+                result, stdout, stderr = self.capture(
+                    ["compile", "effects", "glow", "--pack-root", str(pack_root), "--json"]
+                )
+            self.assertEqual(result, 0, stderr)
+            payload = json.loads(stdout)
+            self.assertEqual(payload["kind"], "effects")
+            self.assertEqual(payload["id"], "glow")
+            self.assertEqual(payload["pack_id"], "demo")
+            self.assertEqual(payload["compiled_path"], "compiled/rendering/elements/effects/glow/component.tsx.mjs")
+            self.assertEqual(payload["sha256"], hashlib.sha256(module).hexdigest())
+            self.assertEqual(payload["size"], len(module))
+
+    def test_compile_refuses_an_undeclared_element(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pack_root = self.write_compilable_pack(Path(tmp))
+            result, stdout, stderr = self.capture(
+                ["compile", "effects", "missing", "--pack-root", str(pack_root)]
+            )
+            self.assertNotEqual(result, 0)
+            self.assertIn("declares no effects/missing", stderr)
+            self.assertIn("effects/glow", stderr)
 
     def test_list_inspect_and_validate(self) -> None:
         result, stdout, stderr = self.capture(["list", "--json", "--kind", "effects"])

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
+import shutil
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -109,6 +112,13 @@ def build_parser() -> argparse.ArgumentParser:
     new_parser.add_argument("--pack-root", action="append", default=argparse.SUPPRESS, metavar="PATH", help="Pack root to write into; same as the global --pack-root.")
     new_parser.add_argument("--json", action="store_true", help="Emit the created paths as JSON.")
     new_parser.set_defaults(handler=_cmd_new)
+
+    compile_parser = subparsers.add_parser("compile", help="Compile one declared element's component to an ESM module with no Runtime client.")
+    compile_parser.add_argument("kind", help="Element kind, singular or plural.")
+    compile_parser.add_argument("element_id", help="Declared element id to compile.")
+    compile_parser.add_argument("--pack-root", action="append", default=argparse.SUPPRESS, metavar="PATH", help="Pack root holding the pack; same as the global --pack-root.")
+    compile_parser.add_argument("--json", action="store_true", help="Emit the compiled module path and digest as JSON.")
+    compile_parser.set_defaults(handler=_cmd_compile)
 
     project_pack = subparsers.add_parser('project-pack',help='Explicitly create, inspect or admit a durable project drafts source pack.')
     actions=project_pack.add_subparsers(dest='project_pack_action',required=True)
@@ -336,15 +346,78 @@ def _cmd_new(args: argparse.Namespace, registry: Any) -> int:
     return 0
 
 
+def _cmd_compile(args: argparse.Namespace, registry: Any) -> int:
+    """Compile one declared element's component to ESM with **no** Runtime client.
+
+    Reuses the project-pack admission recipe (``_resources`` + ``_definitions`` +
+    ``_compile_components``) so an agent can see the exact module ``admit`` would
+    publish, without opening a Runtime or publishing anything.
+    """
+    from . import project_packs as packs
+
+    pack_root = _single_pack_root(args)
+    element_id = args.element_id
+    _validate_element_id(element_id)
+    requested_kind = registry.element_kind_registry.normalize(args.kind, error_cls=ElementRegistryError)
+    entry, resources = packs._resources(pack_root)
+    packs._check_imports(pack_root, resources)
+    definitions = packs._definitions(pack_root, entry)
+    declared = [f"{definition.kind}/{definition.id}" for definition, _ in definitions]
+    target = next(
+        (
+            definition
+            for definition, _ in definitions
+            if definition.id == element_id
+            and registry.element_kind_registry.normalize(definition.kind, error_cls=ElementRegistryError) == requested_kind
+        ),
+        None,
+    )
+    if target is None:
+        raise ValueError(
+            f"pack {entry.definition.id!r} declares no {requested_kind}/{element_id}; "
+            f"declared: {', '.join(declared) or 'none'}"
+        )
+    component = target.component.relative_to(pack_root).as_posix()
+    # Stage the pack verbatim (relative imports resolve inside it), then compile the one component.
+    staging = Path(tempfile.mkdtemp(prefix="astrid-element-compile-"))
+    try:
+        for relative, handle in sorted(resources.items()):
+            payload = (pack_root / relative).read_bytes()
+            if hashlib.sha256(payload).hexdigest() != handle.sha256:
+                raise ValueError("Source changed during compile; run it again")
+            destination = staging / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(payload)
+        packs._compile_components(staging, [component])
+        module = (staging / packs._compiled_path(component)).read_bytes()
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    digest = hashlib.sha256(module).hexdigest()
+    result = {
+        "kind": target.kind,
+        "id": target.id,
+        "pack_id": entry.definition.id,
+        "component": component,
+        "compiled_path": packs._compiled_path(component),
+        "sha256": digest,
+        "size": len(module),
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+    print(f"compiled {target.kind}/{target.id}: {result['compiled_path']} ({len(module)} bytes, sha256 {digest})")
+    return 0
+
+
 def _single_pack_root(args: argparse.Namespace) -> Path:
-    """Resolve the one pack a scaffold writes into from ``--pack-root``.
+    """Resolve the one pack a command reads or writes from ``--pack-root``.
 
     Accepts either the pack directory itself (holds ``pack.yaml``) or a
     container directory holding exactly one pack.
     """
     roots = [Path(item).expanduser().resolve() for item in (getattr(args, "pack_root", None) or [])]
     if len(roots) != 1:
-        raise ValueError("elements new needs exactly one --pack-root: the pack to write the element into")
+        raise ValueError("this command needs exactly one --pack-root: the pack to read or write")
     root = roots[0]
     if (root / "pack.yaml").is_file():
         return root
