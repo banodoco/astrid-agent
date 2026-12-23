@@ -162,6 +162,23 @@ def test_invalid_binding_refused(pack: Path, grouped: str, match: str) -> None:
         entries.resolve_grouped_entry('short_video', registry=registry)
 
 
+def test_refusal_carries_a_fix(pack: Path) -> None:
+    """A refusal that names a broken binding also names the fix, not only the reason (R1.6).
+
+    An unresolved target and a mismatched binding surface from ``build_selection``; an unsupported
+    mode surfaces from ``_selection_mode``. Each is a ``generation_selection_conflict`` that must
+    carry actionable advice, which the raw refusal exposes as ``fix``.
+    """
+    for grouped, mode in ((UNRESOLVED_TARGET, 't2v'), (MISMATCHED_INPUT, 't2v'), (GROUPED, 'bogus')):
+        _write_pack(pack, grouped=grouped)
+        registry = ExtensionRegistry().load()
+        row = entries.grouped_rows_for('short_video', registry=registry)[0]
+        with pytest.raises(Exception) as refusal:
+            entries.build_selection(row, mode=mode, registry=registry)
+        assert refusal.value.code == 'generation_selection_conflict'
+        assert refusal.value.fix.strip()
+
+
 # --- Plan 17 PG17-2: one selection in list, describe, dry run and submission -------------------------
 
 PORTS = """    inputs:
