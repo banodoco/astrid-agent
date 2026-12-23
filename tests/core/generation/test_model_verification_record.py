@@ -108,7 +108,7 @@ def test_vibecomfy_receipt_supplies_first_witness(model):
     value = json.loads(files[0].read_text())
     info = model.path.stat()
     assert value == {'schema': 'astrid.model-verification.v3', 'path': model.path.name,
-                     'stat': [info.st_size, info.st_mtime_ns, info.st_ino],
+                     'stat': [info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino],
                      'declared_sha256': model.row['sha256'], 'sha256': model.row['sha256']}
     assert model.prep._model_verification.files == [
         {'path': model.path.name, 'outcome': 'trusted_vibecomfy_receipt'}]
@@ -400,11 +400,9 @@ def test_each_stat_field_obeys_record_key(model, monkeypatch, field):
             model.verify()
     else:
         model.verify()
-    if field == 'st_ctime_ns':
-        # Schema v3 deliberately trusts through ctime changes between checks.
-        assert model.reads == []
-    else:
-        assert model.reads
+    # Every keyed component invalidates the record, ctime included: the owner's 22 Dec
+    # 2026 fast-lane guardrail binds high-resolution ctime as well as mtime.
+    assert model.reads
 
 
 def test_replaced_inode_rehashes_even_with_same_size_and_mtime(model):
@@ -558,8 +556,8 @@ def test_changed_device_rehashes_different_bytes_at_same_path(model, monkeypatch
     model.verify()
     assert model.reads == []
     assert model.prep._model_verification.files[-1]['outcome'] == 'trusted_record'
-    # The approved metadata key omits dev and ctime. A caller requiring byte
-    # integrity despite identical key fields selects full hashing explicitly.
+    # The approved metadata key omits dev only. A caller requiring byte integrity
+    # despite identical key fields selects full hashing explicitly.
     generation_settings_store.documents['generation'] = ({'models': {'trust_unchanged': False}}, 1)
     model.prep = preparation(model.root)
     with pytest.raises(IntegrityError, match='managed model bytes differ from the declared digest: weight.bin'):

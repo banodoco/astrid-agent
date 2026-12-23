@@ -73,6 +73,8 @@ def warm_case(tmp_path, monkeypatch):
         a._path(root, "session/session.json").unlink(missing_ok=True)
         (root / "runtime/out/sessions/comfyui/launch.json").unlink(missing_ok=True)
     context = SimpleNamespace(read_json=lambda path, **kw: a._read(Path(path)),
+                              ensure_dir=lambda path, **kw: Path(path).mkdir(parents=True, exist_ok=True),
+                              write_json_atomic=lambda path, value, **kw: a._write(Path(path), value),
                               service_client=SimpleNamespace(stop_owned=stop_owned))
     receipt = SimpleNamespace(status="installed", requirements_locks={}, source_commits={})
     plan = SimpleNamespace(steps=[SimpleNamespace(kind="source"), SimpleNamespace(kind="environment")])
@@ -444,3 +446,61 @@ else:
     assert sum(argv[:2] == ["generate", "list"] for argv in calls) == (0 if warm else 1)
     assert sum(argv[:2] == ["generate", "cpu-image"] for argv in calls) == 1
     assert a.MARK in result.stdout
+
+
+def test_in_place_edit_with_restored_mtime_still_reverifies(warm_case):
+    """SP-41 (owner guardrail 1, 22 Dec 2026): ctime is bound, so a same-user rewrite
+    that restores size, inode and mtime_ns is still seen and re-verified."""
+    from astrid.core.generation.engine_contracts import IntegrityError
+
+    c = warm_case
+    c.run()
+    before = c.model.stat()
+
+    def edit_and_restore_mtime():
+        c.model.write_bytes(b"corrupt!-model")
+        os.utime(c.model, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = c.model.stat()
+        assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+            before.st_ino, before.st_size, before.st_mtime_ns)
+        assert after.st_ctime_ns != before.st_ctime_ns
+
+    c.post_start = edit_and_restore_mtime
+    with pytest.raises(IntegrityError, match="attestation changed.*model_witness_changed"):
+        c.run()
+
+
+def test_same_name_swap_reverifies_the_model_witness(warm_case):
+    """SP-41 (owner guardrail 1, 22 Dec 2026): a different file at the witnessed path
+    is never the witnessed file, whatever its bytes."""
+    from astrid.core.generation.engine_contracts import IntegrityError
+
+    c = warm_case
+    c.run()
+    before = c.model.stat()
+
+    def swap():
+        replacement = c.model.with_name("swapped.bin")
+        replacement.write_bytes(c.model.read_bytes())
+        os.replace(replacement, c.model)
+        assert c.model.stat().st_ino != before.st_ino
+
+    c.post_start = swap
+    with pytest.raises(IntegrityError, match="attestation changed.*model_witness_changed"):
+        c.run()
+
+
+def test_unavailable_witness_metadata_never_licenses_a_cache_hit(warm_case):
+    """SP-41 (owner guardrail 1, 22 Dec 2026): identity, mtime_ns or ctime_ns missing
+    re-verifies instead of trusting, and both sides key the record the same way."""
+    from astrid.core.generation import model_verification as mv
+
+    info = warm_case.model.stat()
+    assert a._witness_stat(info) == mv._signature(info)
+    assert len(a._witness_stat(info)) == 4
+    assert a._witnessable(info) is True
+    for missing in (SimpleNamespace(st_ino=0, st_mtime_ns=1, st_ctime_ns=1),
+                    SimpleNamespace(st_ino=1, st_mtime_ns=0, st_ctime_ns=1),
+                    SimpleNamespace(st_ino=1, st_mtime_ns=1, st_ctime_ns=0)):
+        assert a._witnessable(missing) is False
+    assert mv._witnessable(SimpleNamespace(st_ino=1, st_mtime_ns=1, st_ctime_ns=1)) is True

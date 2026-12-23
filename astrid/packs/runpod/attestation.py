@@ -95,6 +95,21 @@ def invalidate(root: str | Path, reason: str) -> None:
     _write(_path(root, VOID), {"reason": reason})
 
 
+
+
+def _witness_stat(info: os.stat_result) -> list[int]:
+    """The v3 record key: identity, size and high-resolution mtime and ctime.
+
+    Kept in step with ``astrid.core.generation.model_verification._signature``; the
+    pod compares against the same record that module writes.
+    """
+    return [info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino]
+
+
+def _witnessable(info: os.stat_result) -> bool:
+    """False when identity, mtime_ns or ctime_ns is unavailable, so a cache hit is unlicensed."""
+    return info.st_ino != 0 and info.st_mtime_ns > 0 and info.st_ctime_ns > 0
+
 def _stat(path: Path) -> list[int] | None:
     _safe(path)
     try:
@@ -164,9 +179,13 @@ def _models(manifest: Mapping[str, Any]) -> dict[str, Any]:
         name = hashlib.sha256(relative.encode("utf-8", errors="surrogatepass")).hexdigest() + ".json"
         witness = _read(root / ".astrid/model-verification" / name)
         value = {"schema": "astrid.model-verification.v3", "path": relative,
-                 "stat": [info.st_size, info.st_mtime_ns, info.st_ino],
+                 "stat": _witness_stat(info),
                  "sha256": expected, "declared_sha256": expected}
-        if (not stat.S_ISREG(info.st_mode) or info.st_size != row["size"]
+        # Identity, size, high-resolution mtime and ctime must all agree: the owner's
+        # 22 Dec 2026 fast-lane guardrail, so a same-name swap and an in-place edit
+        # that restores the mtime both re-verify. Unavailable metadata never trusts.
+        if (not stat.S_ISREG(info.st_mode) or not _witnessable(info)
+                or info.st_size != row["size"]
                 or re.fullmatch(r"[0-9a-f]{64}", expected) is None or witness != value):
             raise ValueError("model witness changed")
         result[relative] = value

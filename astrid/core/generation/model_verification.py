@@ -15,17 +15,23 @@ to full hashing, the safe direction for integrity. A file without a matching wit
 is fully hashed. One preparation snapshots the choice; its model_verification
 step log counts full hashes and skips and gives a reason for each model check.
 
-Records live with the models and use relative paths, size, mtime_ns and inode, so
-new pods can reuse them on a warm volume. The key deliberately omits ctime and
-st_dev inside the same trusted same-user boundary. If inode is unstable on a
-filesystem, the fail-safe result is one re-hash per new pod.
+Records live with the models and use relative paths, size, high-resolution mtime
+and ctime, and inode, so new pods can reuse them on a warm volume. ctime is bound
+alongside mtime so a same-user rewrite that restores the mtime is still seen: the
+owner's 22 Dec 2026 fast-lane guardrail requires the resolved identity, size and
+high-resolution mtime/ctime to agree, and a record written before this binding
+re-hashes once. st_dev stays out of the key so a remounted volume reuses its
+records. Where inode, mtime_ns or ctime_ns is unavailable the record is never
+trusted, so the fail-safe result is one re-hash per new pod.
 
 A VibeComfy post-download receipt is accepted as the first witness when
 trust_unchanged is on, then promoted to an Astrid record. Its key also omits ctime
 and ignores st_dev by design for persistent-volume remounts. This is a slightly
 weaker witness inside the same trusted same-user boundary, and a remount does not
 force a re-hash wherever such a receipt exists. Both trade-offs were accepted by
-the orchestrator under the owner's 14 Nov ruling.
+the orchestrator under the owner's 14 Nov ruling; the 22 Dec 2026 fast-lane
+guardrail tightens the Astrid record above and leaves this receipt path as a
+remaining claim on Plan 54 SP-41.
 
 Model verification records optimize re-verification for trusted writers on reliable storage
 metadata. They are not tamper-proof evidence against code running as the engine's user (ComfyUI
@@ -50,7 +56,13 @@ _SCHEMA = "astrid.model-verification.v3"
 
 
 def _signature(info: os.stat_result) -> list[int]:
-    return [info.st_size, info.st_mtime_ns, info.st_ino]
+    """Identity, size and high-resolution mtime and ctime (owner guardrail, 22 Dec 2026)."""
+    return [info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino]
+
+
+def _witnessable(info: os.stat_result) -> bool:
+    """False when identity, mtime_ns or ctime_ns is unavailable, so a cache hit is unlicensed."""
+    return info.st_ino != 0 and info.st_mtime_ns > 0 and info.st_ctime_ns > 0
 
 
 @dataclass
@@ -132,8 +144,9 @@ class _VerificationRecord:
             return None
         value, existed = self._read(self.record_path)
         signature = value.get('stat') if value is not None else None
-        if (isinstance(signature, list) and len(signature) == 3
+        if (isinstance(signature, list) and len(signature) == 4
                 and all(type(part) is int for part in signature)
+                and _witnessable(info)
                 and value == self._value(info, self.declared_sha256)):
             self.verification.skipped += 1
             self._outcome('trusted_record')
