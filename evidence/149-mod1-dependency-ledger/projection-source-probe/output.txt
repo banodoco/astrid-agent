@@ -1,0 +1,75 @@
+=== astrid-agent: ../../../astrid/packs/h3_av/extensions/points/provider.schema.json ===
+input_binding branches: 5
+  branch 1: properties=['admitted_asset', 'expected_type', 'loader'] required=['admitted_asset', 'expected_type', 'loader']
+  branch 2: properties=['audio_occurrence'] required=['audio_occurrence']
+  branch 3: properties=['source'] required=['source']
+      source enum = ['model', 'conditioning', 'guider', 'sampler', 'latent', 'sigmas', 'noise', 'length']
+  branch 4: properties=['index', 'parameter'] required=['parameter']
+      index enum = [0, 1]
+  branch 5: properties=['value'] required=['value']
+
+  [ACCEPTED] value (constant scalar literal)
+             expected=accepted (ok)
+  [ACCEPTED] source=model (shipped enum member)
+             expected=accepted (ok)
+  [ACCEPTED] source=length (shipped enum member)
+             expected=accepted (ok)
+  [ACCEPTED] parameter (host parameter)
+             expected=accepted (ok)
+  [ACCEPTED] audio_occurrence
+             expected=accepted (ok)
+  [ACCEPTED] admitted_asset + loader
+             expected=accepted (ok)
+  [REJECTED] source=projection (the source MOD-5 must add)
+             -> {'source': 'projection'} is not valid under any of the given schemas
+             expected=rejected (ok)
+  [REJECTED] projection object (the shape the plan wants)
+             -> {'projection': {'signal': 'kick_events_v1'}} is not valid under any of the given schemas
+             expected=rejected (ok)
+  [REJECTED] source=signal (an alternative spelling)
+             -> {'source': 'signal'} is not valid under any of the given schemas
+             expected=rejected (ok)
+  [REJECTED] unknown source
+             -> {'source': 'wobble'} is not valid under any of the given schemas
+             expected=rejected (ok)
+
+=== steerable-motion: upstream/provider.schema.json ===
+input_binding branches: 5
+  branch 1: properties=['admitted_asset', 'expected_type', 'loader'] required=['admitted_asset', 'expected_type', 'loader']
+  branch 2: properties=['audio_occurrence'] required=['audio_occurrence']
+  branch 3: properties=['source'] required=['source']
+      source enum = ['model', 'conditioning', 'guider', 'sampler', 'latent', 'sigmas', 'noise', 'length']
+  branch 4: properties=['index', 'parameter'] required=['parameter']
+      index enum = [0, 1]
+  branch 5: properties=['value'] required=['value']
+
+  [ACCEPTED] value (constant scalar literal)
+             expected=accepted (ok)
+  [ACCEPTED] source=model (shipped enum member)
+             expected=accepted (ok)
+  [ACCEPTED] source=length (shipped enum member)
+             expected=accepted (ok)
+  [ACCEPTED] parameter (host parameter)
+             expected=accepted (ok)
+  [ACCEPTED] audio_occurrence
+             expected=accepted (ok)
+  [ACCEPTED] admitted_asset + loader
+             expected=accepted (ok)
+  [REJECTED] source=projection (the source MOD-5 must add)
+             -> {'source': 'projection'} is not valid under any of the given schemas
+             expected=rejected (ok)
+  [REJECTED] projection object (the shape the plan wants)
+             -> {'projection': {'signal': 'kick_events_v1'}} is not valid under any of the given schemas
+             expected=rejected (ok)
+  [REJECTED] source=signal (an alternative spelling)
+             -> {'source': 'signal'} is not valid under any of the given schemas
+             expected=rejected (ok)
+  [REJECTED] unknown source
+             -> {'source': 'wobble'} is not valid under any of the given schemas
+             expected=rejected (ok)
+
+Allowed sources today (both copies): model, conditioning, guider, sampler, latent, sigmas, noise, length
+`projection` is absent from both: the enum has no such member and no branch
+accepts a `projection` property, so a projection binding is rejected today.
+
+PROBE PASS: shipped branches accepted; `projection` and its spellings rejected

@@ -1,0 +1,17 @@
+# T22 — nested-counting bound (Plan 149 / MOD-1 dependency ledger)
+#
+# CPU-only. No GPU, no live rendering, no third-party packages: the harness is
+# Python standard library only and deterministic.
+#
+# From this directory:
+python3 t22_nested_counting.py | tee output.txt
+#
+# The last line must read "T22 PASS: ..." and the exit status must be 0.
+# Recorded output: output.txt
+#
+# Grounding for the counts is quoted in the harness docstring and re-derived in
+# ../ledger.md; the pinned upstream files were:
+#   Kentskooking/ComfyUI-MiniMaxH3-Experiment @ e5d518a8 sampling/audio_cfg.py    L113-L166
+#   Kentskooking/ComfyUI-MiniMaxH3-Experiment @ e5d518a8 sampling/audio_lora.py   L170-L188
+#   banodoco/Steerable-Motion        @ 6448b39b providers/contributions.py         L449-L474
+#   banodoco/Steerable-Motion        @ 6448b39b subpacks/ramp/ramp_paths.py        is_neutral

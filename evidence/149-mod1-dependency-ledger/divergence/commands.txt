@@ -1,0 +1,25 @@
+# Copy-divergence evidence (Plan 149 / MOD-1 dependency ledger)
+#
+# The two provider-contract copies compared by the ledger. Neither repository
+# needs to be mutated: the blobs below are read from the pinned revisions and
+# diffed. Run from this directory after fetching both blobs, e.g.
+#
+#   git -C <astrid-agent>  cat-file blob d2ab3e039c3200d12cf792971e1a13782c328b84 > /tmp/ag_provider.schema.json
+#   git -C <astrid-agent>  cat-file blob 2dff9469a8cc2e45a8ec1b78f86a4478011ce6a1 > /tmp/ag_contributions.py
+#   git -C <Steerable-Motion> cat-file blob b2ba1db186ccdb2f49423cbea8f3a81d2aeabf63 > /tmp/sm_provider.schema.json
+#   git -C <Steerable-Motion> cat-file blob ac8d4359f5285cf6350b42d561615494e81a2f75 > /tmp/sm_contributions.py
+#
+diff -u --label "astrid-agent@cd19cfe554:astrid/packs/h3_av/extensions/points/provider.schema.json (blob d2ab3e03)" \
+        --label "Steerable-Motion@6448b39b:extensions/points/provider.schema.json (blob b2ba1db1)" \
+        /tmp/ag_provider.schema.json /tmp/sm_provider.schema.json > provider.schema.json.diff
+
+diff -u --label "astrid-agent@cd19cfe554:astrid/packs/h3_av/shared/contributions.py (blob 2dff9469)" \
+        --label "Steerable-Motion@6448b39b:providers/contributions.py (blob ac8d4359)" \
+        /tmp/ag_contributions.py /tmp/sm_contributions.py > contributions.py.diff
+
+# Recorded results:
+#   provider.schema.json.diff   73 lines: Steerable Motion adds `occurrences` to the
+#                               properties and `$defs.occurrence`; nothing else differs.
+#   contributions.py.diff      119 lines: namespace (h3_av.* vs steerable_motion.*),
+#                               import roots, and the reference-contract/operations
+#                               additions on the Steerable Motion side.

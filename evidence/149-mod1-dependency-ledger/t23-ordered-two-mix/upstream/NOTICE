@@ -1,0 +1,37 @@
+Third-party notice — vendored fixture sources
+=============================================
+
+The files under this directory were copied verbatim from the Steerable Motion
+pack repository and are included here as read-only CPU fixture evidence for
+Plan 149 (Composable signals and modulation) · MOD-1 dependency ledger · case T23.
+
+Origin
+
+  Repository: https://github.com/banodoco/Steerable-Motion
+  Commit:     6448b39b84244ffc8f8f779a469cf3e960bf8ee0
+              ("Merge pull request #108 from banodoco/task/140/RS1.1-pack")
+
+  Source paths and blob ids at that commit:
+    subpacks/context_smashing/omni_blend.py            blob b311e20de05af577eea2dec49fbcc72bc60cbef9
+    subpacks/context_smashing/omni_pair.py             blob 4dbb275b0ee0887e05e57b491ec99a6398c2e121
+    subpacks/context_smashing/conftest.py              blob 107f89f3490e117710228eb934da00c7cbba2384
+    subpacks/context_smashing/tests/test_omni_blend.py blob d9ac266d1fb6e617664096e04c26748cf22b943d
+
+  sha256 of the copies in this directory:
+    omni_blend.py            d7542015751506ad1279bac818d302f48e64911b3b16092e25e984b452c948d2
+    omni_pair.py             5cf1ca89b3fcf465529ec7d5e03eb1ffec25ead6d7619c6a652db46cdbd9d0e7
+    conftest.py              5dd44194f8f4e613370765db5cbfd80cd9d7e3f724828e2d018da00467075730
+    tests/test_omni_blend.py 7d60fe6a928d92a9cbad0cacd8a57dc32515fa80fdd364b7b92dd9f99e34fcd7
+
+License
+
+  Apache License 2.0 (the repository's LICENSE.txt at the commit above).
+  Both repositories are owned by banodoco. No modification was made to these
+  files; they are unmodified copies. They are dependency-free CPU fixtures —
+  no torch, no comfy, no GPU, no rendering.
+
+Basis for inclusion
+
+  These files are the pinned arithmetic behind Plan 149's T23 case ("one reducer
+  behind two blend fields in order"). Vendoring them lets the T23 proof run the
+  real pinned code deterministically, offline, instead of re-implementing it.

@@ -1,0 +1,25 @@
+# T23 — ordered two-mix case (Plan 149 / MOD-1 dependency ledger)
+#
+# CPU-only. No GPU, no live rendering. The harness runs the *real* pinned
+# Steerable Motion fixture sources vendored verbatim under upstream/
+# (see upstream/NOTICE for provenance, blob ids and licence). Standard library
+# only; deterministic.
+#
+# From this directory:
+python3 t23_ordered_two_mix.py | tee output.txt
+#
+# The last line must read "T23 PASS: ..." and the exit status must be 0.
+# Recorded output: output.txt
+#
+# Corroboration — the upstream focused test file, verbatim, over the same
+# vendored sources. `-c /dev/null` keeps this checkout's own pytest config out
+# of the run (the enclosing astrid-agent pyproject declares markers this
+# fixture does not use). Needs pytest; recorded with pytest 9.2.0, Python 3.12.3:
+cd upstream && { echo '$ python3 -m pytest -q -c /dev/null -p no:cacheprovider tests/test_omni_blend.py'; python3 -m pytest -q -c /dev/null -p no:cacheprovider tests/test_omni_blend.py; } | tee ../upstream-test-output.txt ; cd ..
+#
+# Recorded output: upstream-test-output.txt   (21 passed)
+#
+# Pinned sources (banodoco/Steerable-Motion @ 6448b39b84244ffc8f8f779a469cf3e960bf8ee0):
+#   subpacks/context_smashing/omni_pair.py             blob 4dbb275b0ee0887e05e57b491ec99a6398c2e121
+#   subpacks/context_smashing/omni_blend.py            blob b311e20de05af577eea2dec49fbcc72bc60cbef9
+#   subpacks/context_smashing/tests/test_omni_blend.py blob d9ac266d1fb6e617664096e04c26748cf22b943d

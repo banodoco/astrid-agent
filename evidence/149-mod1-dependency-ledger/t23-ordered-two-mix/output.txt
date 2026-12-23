@@ -1,0 +1,78 @@
+T23 ordered two-mix case — Plan 149 MOD-1
+python 3.12.3
+upstream: upstream
+
+=== placements ===
+left  street/image -> {"branch": "left", "input_id": "street", "component": "image", "occurrence": "occ-street", "port": "ref_images.ref_image_0", "slot": "<image>"}
+right street/image -> {"branch": "right", "input_id": "street", "component": "image", "occurrence": "occ-street", "port": "ref_images.ref_image_0", "slot": "<image>"}
+placement count: 4 (branch-qualified, media never identifies a placement)
+
+=== encoder outputs (distinct identities) ===
+left.conditioning: identity=b5014a646c46
+right.conditioning: identity=b9d4b4fa7259
+
+=== the two public mixes ===
+mix fields on the reducer: ['context_mix', 'reference_latent_mix']
+context mix: A=0.750, B=0.250
+reference mix: A=0.250, B=0.750
+
+=== reduction plan (one reducer) ===
+{
+  "pair": "92e8dfd316ba",
+  "encode": [
+    {
+      "branch": "left",
+      "output": "left.conditioning",
+      "role": "A"
+    },
+    {
+      "branch": "right",
+      "output": "right.conditioning",
+      "role": "B"
+    }
+  ],
+  "reduce": {
+    "operation": "context_smashing.omni_reference_blend",
+    "inputs": [
+      "left.conditioning",
+      "right.conditioning"
+    ],
+    "output": "omni_reference_blend:92e8dfd316ba"
+  },
+  "guides": {
+    "inputs": [
+      "omni_reference_blend:92e8dfd316ba"
+    ]
+  }
+}
+
+=== reducer invocations ===
+blend calls for one reduce_pair: 1
+reduce_pair output equals a direct blend: True
+
+=== ordered A/B swap ===
+forward uses A: left.conditioning order A->B: right.conditioning
+forward reduce inputs: ['left.conditioning', 'right.conditioning']
+swapped reduce inputs: ['right.conditioning', 'left.conditioning']
+forward reduction identity: 92e8dfd316ba
+swapped reduction identity: 575376981158
+row reorder leaves output identities unchanged: True
+
+=== two independent mix fields (A-B coefficient weight) ===
+ context_mix |  reference_latent_mix | context weight | reference weight
+        0.00 |                  0.00 |           0.00 |             0.00
+        0.00 |                  1.00 |           0.00 |             1.00
+        1.00 |                  0.00 |           1.00 |             0.00
+        1.00 |                  1.00 |           1.00 |             1.00
+
+one shared conditioning value refused: one conditioning value was supplied for both outputs; the control would be ineffective
+
+=== raw reducer report ===
+Context mix: A=0.750, B=0.250; reference mix: A=0.250, B=0.750
+Tokens: A=4, B=4, output=4; B truncated=0, zero-padded=0
+A token layout retained; text=2, visual=2; B tag mismatches=0 (no alignment)
+Context RMS distance: A-B=4, output-A=1, output-B=3
+Reference 1 (video) [1, 24, 7, 2, 4] RMS distance: A-B=20, output-A=15, output-B=5
+One blended conditioning entry. References are not starting latents or pinned frames. RMS measures tensor mixing, not semantic quality.
+
+T23 PASS: one reducer, two public mixes, ordered A/B, distinct identities

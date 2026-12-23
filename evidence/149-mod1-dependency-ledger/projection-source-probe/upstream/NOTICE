@@ -1,0 +1,25 @@
+Third-party notice — vendored schema copy
+=========================================
+
+``provider.schema.json`` in this directory was copied verbatim from the
+Steerable Motion pack repository. It is included so the MOD-1 projection-source
+probe can run offline against both known copies of the schema.
+
+Origin
+
+  Repository: https://github.com/banodoco/Steerable-Motion
+  Commit:     6448b39b84244ffc8f8f779a469cf3e960bf8ee0
+  Path:       extensions/points/provider.schema.json
+  Blob id:    b2ba1db186ccdb2f49423cbea8f3a81d2aeabf63
+  sha256:     002d2feebc7ac386dfe2be1f953afe5eb79eede7fd89c8b2e8ad10f4ec4ad89c
+  Lines:      1125
+
+License
+
+  Apache License 2.0 (the repository's LICENSE.txt at the commit above).
+  Owned by banodoco. Unmodified copy.
+
+The other copy compared by the probe is the in-repo astrid-agent schema at
+``astrid/packs/h3_av/extensions/points/provider.schema.json`` (blob
+``d2ab3e039c3200d12cf792971e1a13782c328b84``, sha256 ``e4248493...``, 1068 lines),
+which is already part of this repository and is not duplicated here.

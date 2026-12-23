@@ -1,0 +1,119 @@
+--- astrid-agent@cd19cfe554:astrid/packs/h3_av/shared/contributions.py (blob 2dff9469)
++++ Steerable-Motion@6448b39b:providers/contributions.py (blob ac8d4359)
+@@ -20,6 +20,7 @@
+ import jsonschema
+ from referencing import Registry
+ from referencing.exceptions import NoSuchResource, Unresolvable
++from providers.reference_contract import operation_index, validate_provider_occurrences
+ 
+ API_VERSION = 1
+ SOCKETS = ('actions', 'conditioning', 'model', 'guider', 'sampler_wrap', 'loop', 'media')
+@@ -314,14 +315,14 @@
+     rows = thaw(freeze(limits))
+     schema = json.loads((Path(__file__).resolve().parents[1] / 'extensions/points/provider.schema.json').read_text())
+     inventory: dict[str, ProviderContribution] = {
+-        f'h3_av.{kind.lower()}': ProviderContribution(f'h3_av.{kind.lower()}', API_VERSION,
+-            {'pack': 'h3_av', 'version': '1', 'digest': hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()},
++        f'steerable_motion.{kind.lower()}': ProviderContribution(f'steerable_motion.{kind.lower()}', API_VERSION,
++            {'pack': 'steerable_motion', 'version': '1', 'digest': hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()},
+             {'sockets': [], 'footprint': {'writes': [], 'requirements': [], 'refuses': [], 'cost': 0},
+              'capabilities': {kind: row},
+              **({'models': native_models, 'runtime': native_runtime or {}, 'host_lock_identity': native_host_lock_identity or {}, 'workflow_sources': native_workflow_sources or {}} if kind == 'settings' else {})})
+         for kind, row in rows.items()
+     }
+-    kinds: dict[str, str] = {k: f'h3_av.{k.lower()}' for k in rows}
++    kinds: dict[str, str] = {k: f'steerable_motion.{k.lower()}' for k in rows}
+     seen = set(inventory)
+     for provider in sorted(providers, key=lambda value: value.id):
+         if provider.id in seen:
+@@ -348,6 +349,7 @@
+         except (jsonschema.ValidationError, jsonschema.SchemaError) as exc:
+             location = '.'.join(str(part) for part in exc.path)
+             raise ValueError(f'{p.id}: invalid H3 contribution at {location}: {exc.message}') from None
++        validate_provider_occurrences(p.id, thaw(p.fields))
+         sockets = p.fields.get('sockets', ())
+         if len(set(sockets)) != len(sockets) or any(s not in SOCKETS for s in sockets):
+             raise ValueError(f'{p.id}: invalid sockets')
+@@ -496,9 +498,12 @@
+                 validator.validate(thaw(library['fields']))
+             except jsonschema.ValidationError as exc:
+                 raise ValueError(f"{library['id']}: invalid library metadata: {exc.message}") from None
+-    document = freeze({'api': API_VERSION, 'capabilities': rows,
++    providers_document = [{'id': p.id, 'api': p.api, 'provenance': p.provenance, 'fields': p.fields}
++                          for p in sorted(inventory.values(), key=lambda p: p.id)]
++    operations = operation_index({'providers': providers_document, 'capabilities': rows})
++    document = freeze({'api': API_VERSION, 'capabilities': rows, 'operations': operations,
+         **({'libraries': sorted(libraries, key=lambda row: row['id'])} if libraries else {}),
+-        'providers': [{'id': p.id, 'api': p.api, 'provenance': p.provenance, 'fields': p.fields} for p in sorted(inventory.values(), key=lambda p: p.id)],
++        'providers': providers_document,
+         'selected': sorted(requested), 'used_kinds': sorted(set(used_kinds)),
+         'job_facts': facts, 'requirement_conditions': sorted(set(requirement_conditions)),
+         'requirements': sorted(requirements), 'node_requirements': sorted(nodes, key=lambda r: json.dumps(r, sort_keys=True)),
+@@ -513,7 +518,7 @@
+     """Explicit admitted host values; H3 performs no registry lookup.
+ 
+     The existing host can supply this value under
+-    ``engine.extension_facts['h3_av.provider']``. Installation/activation is
++    ``engine.extension_facts['steerable_motion.provider']``. Installation/activation is
+     intentionally outside H3 and belongs to the host's provider integration.
+     """
+     contributions: tuple[ProviderContribution, ...] = ()
+@@ -541,13 +546,13 @@
+     injected = getattr(engine, 'extension_facts', {})
+     if not isinstance(injected, Mapping):
+         raise ValueError('engine extension_facts must be a mapping')
+-    value = injected.get('h3_av.provider')
++    value = injected.get('steerable_motion.provider')
+     if value is not None:
+         # An explicit ProviderInputs value injected under the point id still wins.
+         # Hooks load their own pack namespace. Structural conversion avoids requiring
+         # the host and hook to have imported the identical Python module instance.
+         if not all(hasattr(value, field) for field in ProviderInputs.__dataclass_fields__):
+-            raise ValueError('h3_av.provider facts must be an explicit ProviderInputs value')
++            raise ValueError('steerable_motion.provider facts must be an explicit ProviderInputs value')
+         return ProviderInputs(**{field: getattr(value, field) for field in ProviderInputs.__dataclass_fields__})
+     metadata = getattr(engine, 'extension_metadata', {})
+     if not isinstance(metadata, Mapping):
+@@ -563,7 +568,7 @@
+     for identifier, row in sorted(facts.items()):
+         details = metadata.get(identifier)
+         if (not isinstance(identifier, str) or not isinstance(row, Mapping)
+-                or not isinstance(details, Mapping) or details.get('point') != 'h3_av.provider'):
++                or not isinstance(details, Mapping) or details.get('point') != 'steerable_motion.provider'):
+             continue
+         pack = row.get('pack_id')
+         identity = row.get('group_identity')
+@@ -611,7 +616,7 @@
+     for identifier in sorted(key for key in facts if isinstance(key, str)):
+         row, details = facts[identifier], metadata.get(identifier)
+         if (not isinstance(row, Mapping) or not isinstance(details, Mapping)
+-                or details.get('point') != 'h3_av.library'):
++                or details.get('point') != 'steerable_motion.library'):
+             continue
+         pack, identity, status = (row.get(name) for name in ('pack_id', 'group_identity', 'status'))
+         version, digest, api, fields = (details.get(name) for name in ('version', 'digest', 'api', 'fields'))
+@@ -650,7 +655,7 @@
+     prefix = (len(video) == 1 and video[0].get('modality') == 'video'
+               and video[0]['interval'][0] == 0 and video[0]['interval'][1] < job['canvas']['frames'])
+     continuation = prefix and not video_grants
+-    from .generation import _is_bridge_job
++    from h3.generation import _is_bridge_job
+     bridge = _is_bridge_job(job)
+     regional = any(not (row.get('region') or {}).get('full_frame') for row in video_grants)
+     source_latent = bool(video and (not job['model'].get('adapters') or regional or audio_grants)) and not continuation and not bridge
+@@ -658,13 +663,13 @@
+     conditions = (['captured_continuation'] if captured else ['continuation']) if continuation else ['generated_builder']
+     if bridge:
+         conditions.append('bridge')
+-    from .generation import _is_insert_job
++    from h3.generation import _is_insert_job
+     if _is_insert_job(job):
+         source_latent = False
+         conditions.append('insert')
+     if source_latent:
+         conditions.append('masked_edit')
+-        from .prepare import _remaining_ownership, _subtract_owned_interval
++        from generation.prepare import _remaining_ownership, _subtract_owned_interval
+         generated_audio = [[0, job['canvas']['frames'] * 2000]]
+         for owner, span in _remaining_ownership(job['placed'], job['grants']):
+             if owner['stream'] == 'audio':

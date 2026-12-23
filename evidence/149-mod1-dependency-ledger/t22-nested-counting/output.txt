@@ -1,0 +1,32 @@
+T22 nested-counting bound — Plan 149 MOD-1
+python 3.12.3
+
+H3 frame grouping (FRAME_PER_TOKEN): (1, 4, 4, 4, 4)
+group of visible frame 1: 1 | frame 4: 1 | frame 2: 1 -> frames 1 and 4 share one group
+
+=== worst-case nested counts ===
+ dial groups | audio-cfg off | audio-cfg on | additive off | additive on
+           0 |             1 |            2 |            1 |           2
+           1 |             2 |            4 |            2 |           3
+           2 |             3 |            6 |            3 |           4
+
+observed  off/on: [1, 2, 3] [2, 4, 6]
+expected  off/on: [1, 2, 3] [2, 4, 6]
+
+additive accounting misses: [{"groups": 1, "audio_cfg_active": true, "additive": 3, "nested": 4}, {"groups": 2, "audio_cfg_active": true, "additive": 4, "nested": 6}]
+
+=== fast paths ===
+one neutral Dial group, audio-cfg off -> 1 (skipped, stock only)
+one neutral Dial group, audio-cfg on  -> 2 (only the audio branch doubles)
+two active groups, audio-cfg inactive -> 3 (window closed: no second pass)
+
+=== raw trace, two active groups with both audio branches ===
+   1. dial:dial_a
+   2. dial:dial_b
+   3. cond
+   4. dial:dial_a
+   5. dial:dial_b
+   6. uncond
+total inner executor calls: 6
+
+T22 PASS: bounds 1,2,3 (off) and 2,4,6 (on); additive accounting under-counts

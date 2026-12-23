@@ -1,0 +1,18 @@
+# projection-source probe (Plan 149 / MOD-1 dependency ledger)
+#
+# CPU-only, deterministic. Needs jsonschema; recorded with jsonschema 4.26.0
+# and Python 3.12.3.
+#
+# From this directory (paths are relative to the repository root):
+python3 projection_source_probe.py \
+    ../../../astrid/packs/h3_av/extensions/points/provider.schema.json \
+    upstream/provider.schema.json | tee output.txt
+#
+# The last line must read "PROBE PASS: ..." and the exit status must be 0.
+# Recorded output: output.txt
+#
+# The two schemas compared:
+#   astrid-agent      astrid/packs/h3_av/extensions/points/provider.schema.json
+#                     blob d2ab3e039c3200d12cf792971e1a13782c328b84  (1068 lines)
+#   Steerable-Motion  extensions/points/provider.schema.json
+#                     blob b2ba1db186ccdb2f49423cbea8f3a81d2aeabf63  (1125 lines)
