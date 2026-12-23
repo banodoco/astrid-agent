@@ -638,7 +638,7 @@ def prepared_submission(discovery_objects, monkeypatch):
     definition = SimpleNamespace(id=CHILD, inputs=ports, metadata={"action_invocation": True})
     record = SimpleNamespace(id=CHILD, capability_digest=digest(b"child"), definition=definition)
     host = SimpleNamespace(capabilities={CHILD: record}, executor_id="worker",
-                           admit=lambda *args: (record, SimpleNamespace()))
+                           admit=lambda *args: (record, {"source_digest": digest(b"child-source")}))
     monkeypatch.setattr(module, "_verify_admitted_source", lambda admission: None)
     policy = f.parent["spec"]["child_delegation"]
     policy["limits"] = {"max_children": 4, "max_active_children": 2, "max_derived_objects": 4,
@@ -814,7 +814,7 @@ def iteration_video_wiring(prepared_submission):
     child = SimpleNamespace(id=render_id, capability_digest=digest(b"child"),
         definition=SimpleNamespace(id=render_id, inputs=ports, metadata={"action_invocation": True}))
     f.bridge.host.capabilities = {render_id: child}
-    f.bridge.host.admit = lambda *args: (child, SimpleNamespace())
+    f.bridge.host.admit = lambda *args: (child, {"source_digest": digest(b"child-source")})
     f.bridge._sequence = 0
     f.bridge._iteration_video_submit = None
     artifact = {"kind": "video", "object_id": f.row["object_id"], "sha256": f.row["digest"][7:],
@@ -3932,7 +3932,8 @@ def _f05_runtime_review_pair(world, *, timeout=0, runtime_limit=None, before_chi
         admitted = resource(world.client.admit_child(child={"child_id": review_wire_id, "capability_id": child_id,
             "capability_digest": child_digest}, inputs={"timeout": timeout}, ordered_inputs=[], derived_inputs=[],
             task_id=parent_claim["task_id"], attempt_id=parent_claim["attempt_id"], lease_id=parent_claim["lease_id"],
-            fence=parent_claim["fence"], runtime_epoch=1, run_id=parent_claim["run_id"], project_id=world.project))
+            fence=parent_claim["fence"], runtime_epoch=1, run_id=parent_claim["run_id"], project_id=world.project,
+            admitted_source_digest=host.admit("executor", child_id)[1]["source_digest"]))
     else:
         # Admission fixture only: carry an explicit child absolute cap through
         # the existing public authority/admission operations.
@@ -3941,7 +3942,8 @@ def _f05_runtime_review_pair(world, *, timeout=0, runtime_limit=None, before_chi
             child={"child_id": review_wire_id, "capability_id": child_id, "capability_digest": child_digest}, derived_inputs=[])
         admitted = resource(world.client.generated.admit_delegated_task(authority=receipt["authority"],
             task={"capability_id": child_id, "capability_digest": child_digest, "input_object_ids": [],
-                  "spec": {"capability_id": child_id, "kind": "action", "inputs": {"timeout": timeout}},
+                  "spec": {"capability_id": child_id, "kind": "action", "inputs": {"timeout": timeout},
+                           "admitted_source_digest": host.admit("executor", child_id)[1]["source_digest"]},
                   "execution_request": {"schema_version": 1, "target": target,
                                         "limits": {"max_runtime_seconds": runtime_limit}}}, idempotency_key=review_wire_id))
     # The child has its own worker actor on the same verified machine.
