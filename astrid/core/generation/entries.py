@@ -429,8 +429,13 @@ def _catalog_inputs(kind: str, spec: Any, mode: str | None = None) -> list[dict[
 
 
 def _ready_ids() -> set[str]:
-    """Read identities without building unrelated workflows."""
-    from vibecomfy import resources
+    """Read identities without building unrelated workflows; empty without the optional VibeComfy."""
+    try:
+        from vibecomfy import resources
+    except ModuleNotFoundError as exc:
+        if exc.name != 'vibecomfy':
+            raise
+        return set()
     return {item['id'] for item in resources.template_index()['templates']}
 
 
@@ -962,19 +967,41 @@ def _pinned_owners(row: Mapping[str, Any], mode: str | None, pins: Mapping[str, 
     return owners
 
 
+def _names_an_ordinary_entry(tool: str, *, discovery: _EntryDiscovery) -> bool:
+    """Whether an id other than a grouped tool already answers to ``tool``.
+
+    Every namespace an id can belong to is consulted: the saved, contributed and action entries
+    discovery reports, a catalog model through the request's own model registry, and a ready
+    template through its index. A grouped tool sharing an id with any of them would otherwise
+    answer an explicit ``entry=`` or ``model=`` request for that ordinary entry, so the request
+    refuses rather than silently choosing the tool (R1.3).
+    """
+    if any(row['id'] == tool for row in (*discovery.users(), *discovery.actions())):
+        return True
+    try:
+        discovery.registry.get(tool)
+    except KeyError:
+        pass
+    else:
+        return True
+    return tool in _ready_ids()
+
+
 def _own_tool(selector: str, *, kind: str, mode: str | None, registry: Any,
               pins: Mapping[str, Any], pack: str | None, discovery: _EntryDiscovery) -> dict[str, Any]:
     """The one declaration an explicit selector names.
 
     A pin that names an owner for the tool's own slot is kept exactly: another pack's tool with
     the same short id is never substituted for it, and a pin whose owner no longer offers the
-    tool refuses rather than falling back.
+    tool refuses rather than falling back. An id that already names a catalog model, a ready
+    template, a saved or contributed workflow entry or an action entry is never answered by a
+    grouped tool, whichever selector named it; the request refuses and says what collided.
     """
     tool, _ = split_grouped_selector(selector)
     rows = grouped_rows_for(selector, registry=registry)
     if not rows:
         raise _selection_refusal('generation_selection_unknown', f'unknown grouped entry {tool!r}')
-    if any(row['id'] == tool for row in (*discovery.users(), *discovery.actions())):
+    if _names_an_ordinary_entry(tool, discovery=discovery):
         raise _selection_refusal(
             'generation_selection_ambiguous',
             f'entry {tool!r} names both a grouped tool and an ordinary entry; nothing was chosen',

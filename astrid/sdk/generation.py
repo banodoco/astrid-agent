@@ -2861,12 +2861,14 @@ class GenerationFacade:
 
     @staticmethod
     def _select_grouped_tool(modality: str, *, selector: str | None, mode: str | None, engine: str | None,
-                             inputs: dict[str, Any], client: Any, expect: str | None):
+                             inputs: dict[str, Any], client: Any, expect: str | None, discovery: Any):
         """Resolve a grouped tool once: ``(selection, inputs for its implementation)``, or ``(None, inputs)``.
 
         An explicit selector (``TOOL`` or ``TOOL@IMPLEMENTATION``), else the slot's pin or pack default,
-        decides the tool by the same order as everywhere else. Nothing here touches a provider: an
-        ambiguous, conflicting or stale selection refuses before any is contacted.
+        decides the tool by the same order as everywhere else. ``discovery`` is the request's own entry
+        discovery, so an id that already names a catalog model or a ready template refuses there rather
+        than being answered by a tool that shares it. Nothing here touches a provider: an ambiguous,
+        conflicting or stale selection refuses before any is contacted.
         """
         from astrid.core.extensions.registry import ExtensionRegistry
         from astrid.core.generation import entries as workflow_entries
@@ -2882,12 +2884,14 @@ class GenerationFacade:
         pins = generation_settings.read_snapshot(client).content.get('defaults', {})
         if selector is not None:
             selection = workflow_entries.select_grouped(
-                selector, kind=modality, mode=mode, engine=engine, pins=pins, registry=registry, expect=expect)
+                selector, kind=modality, mode=mode, engine=engine, pins=pins, registry=registry,
+                expect=expect, _discovery=discovery)
         else:
             selection = None
             for slot_mode in workflow_entries.grouped_slot_modes(modality, inputs, mode):
                 selection = workflow_entries.select_grouped(
-                    None, kind=modality, mode=slot_mode, engine=engine, pins=pins, registry=registry, expect=expect)
+                    None, kind=modality, mode=slot_mode, engine=engine, pins=pins, registry=registry,
+                    expect=expect, _discovery=discovery)
                 if selection is not None:
                     break
             if selection is None:
@@ -3064,18 +3068,6 @@ class GenerationFacade:
             _reject_retired_generation_inputs(inputs)
         inputs.update({name: value for name, value in
                        (("request", request), ("asset_map", asset_map)) if value is not None})
-        selector = entry if entry is not None else model
-        selection, inputs = self._select_grouped_tool(
-            modality, selector=selector, mode=mode, engine=engine,
-            inputs=inputs, client=client, expect=expect_selection)
-        if selection is None and expect_selection is not None:
-            raise GenerationInputError('expect_selection names a grouped tool selection, and this request selects none')
-        if selection is not None:
-            # The qualified tool, owner and implementation are fixed here. From this point the
-            # request is the ordinary one for the implementation's own entry.
-            model = None if model == selector else model
-            entry, mode = selection['entry'], selection['mode']
-        kind.check_prompt(model=model, entry=entry, inputs=inputs)
         sdk_module = importlib.import_module(self.sdk_module_name)
         from astrid.core.generation.entries import _EntryDiscovery
 
@@ -3084,6 +3076,21 @@ class GenerationFacade:
                                 project_root=project_root, extra_pack_roots=extra_pack_roots)
         if discovery is None:
             discovery = _EntryDiscovery(load_registry=None if scoped else load_registry)
+        # The grouped selection names an ordinary entry or a tool by the same id, so it reads the
+        # request's own discovery: an id that already names a catalog entry or a ready template
+        # refuses there instead of being answered by a pack tool that shares it (R1.3).
+        selector = entry if entry is not None else model
+        selection, inputs = self._select_grouped_tool(
+            modality, selector=selector, mode=mode, engine=engine,
+            inputs=inputs, client=client, expect=expect_selection, discovery=discovery)
+        if selection is None and expect_selection is not None:
+            raise GenerationInputError('expect_selection names a grouped tool selection, and this request selects none')
+        if selection is not None:
+            # The qualified tool, owner and implementation are fixed here. From this point the
+            # request is the ordinary one for the implementation's own entry.
+            model = None if model == selector else model
+            entry, mode = selection['entry'], selection['mode']
+        kind.check_prompt(model=model, entry=entry, inputs=inputs)
 
         def command_registry():
             if scoped:
