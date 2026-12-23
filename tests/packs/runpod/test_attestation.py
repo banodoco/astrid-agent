@@ -504,3 +504,54 @@ def test_unavailable_witness_metadata_never_licenses_a_cache_hit(warm_case):
                     SimpleNamespace(st_ino=1, st_mtime_ns=1, st_ctime_ns=0)):
         assert a._witnessable(missing) is False
     assert mv._witnessable(SimpleNamespace(st_ino=1, st_mtime_ns=1, st_ctime_ns=1)) is True
+    # A whole-second timestamp carries no sub-second resolution on either side.
+    for coarse in (SimpleNamespace(st_ino=1, st_mtime_ns=10 ** 9, st_ctime_ns=1),
+                   SimpleNamespace(st_ino=1, st_mtime_ns=1, st_ctime_ns=2 * 10 ** 9)):
+        assert a._witnessable(coarse) is False
+        assert mv._witnessable(coarse) is False
+
+
+def test_models_public_path_refuses_low_resolution_or_missing_metadata(warm_case, monkeypatch):
+    """SP-41 finding 3: the pod's public ``_models`` entry re-verifies (rather than
+    reusing the record) when the witnessed metadata is resolution-less or unavailable."""
+    c = warm_case
+    row = {**c.manifest["models"][0], "subdir": ""}
+    manifest = {**c.manifest, "models": [row]}
+    relative = row["name"]
+    name = hashlib.sha256(relative.encode()).hexdigest() + ".json"
+    record = c.models / ".astrid/model-verification" / name
+
+    def witness(info):
+        a._write(record, {"schema": "astrid.model-verification.v3", "path": relative,
+                          "stat": a._witness_stat(info), "sha256": row["sha256"],
+                          "declared_sha256": row["sha256"]})
+
+    info = c.model.stat()
+    witness(info)
+    assert a._models(manifest)[relative]["sha256"] == row["sha256"]
+
+    # A whole-second mtime is resolution-less, so the witness is refused and re-verified.
+    whole_second = info.st_mtime_ns // 10 ** 9 * 10 ** 9
+    os.utime(c.model, ns=(whole_second, whole_second))
+    witness(c.model.stat())
+    with pytest.raises(ValueError, match="model witness changed"):
+        a._models(manifest)
+
+    # Identity missing from the stat is likewise unwitnessable.
+    restored = whole_second + 123456789
+    os.utime(c.model, ns=(restored, restored))
+    witness(c.model.stat())
+    assert a._models(manifest)[relative]["sha256"] == row["sha256"]
+    real_stat = os.stat
+
+    def no_identity(path, *args, **kwargs):
+        current = real_stat(path, *args, **kwargs)
+        if Path(path) == c.model:
+            return SimpleNamespace(st_mode=current.st_mode, st_dev=current.st_dev,
+                                   st_size=current.st_size, st_ino=0,
+                                   st_mtime_ns=current.st_mtime_ns, st_ctime_ns=current.st_ctime_ns)
+        return current
+
+    monkeypatch.setattr(a.os, "stat", no_identity)
+    with pytest.raises(ValueError, match="model witness changed"):
+        a._models(manifest)

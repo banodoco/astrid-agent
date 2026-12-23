@@ -53,6 +53,7 @@ from ._engine_target_files import _TargetFiles
 from .engine_contracts import RecipeValidationError
 
 _SCHEMA = "astrid.model-verification.v3"
+_SECOND_NS = 10 ** 9
 
 
 def _signature(info: os.stat_result) -> list[int]:
@@ -61,8 +62,14 @@ def _signature(info: os.stat_result) -> list[int]:
 
 
 def _witnessable(info: os.stat_result) -> bool:
-    """False when identity, mtime_ns or ctime_ns is unavailable, so a cache hit is unlicensed."""
-    return info.st_ino != 0 and info.st_mtime_ns > 0 and info.st_ctime_ns > 0
+    """False when identity, mtime_ns or ctime_ns is unavailable or resolution-less.
+
+    A whole-second timestamp is what a coarse filesystem reports for every write, so
+    it cannot witness a restored edit; only sub-second metadata licences a cache hit.
+    """
+    return (info.st_ino != 0
+            and info.st_mtime_ns > 0 and info.st_mtime_ns % _SECOND_NS != 0
+            and info.st_ctime_ns > 0 and info.st_ctime_ns % _SECOND_NS != 0)
 
 
 @dataclass
@@ -152,7 +159,10 @@ class _VerificationRecord:
             self._outcome('trusted_record')
             return self.declared_sha256
         matches, receipt_existed = self._vibecomfy_matches(info)
-        if matches:
+        # A VibeComfy receipt binds only (inode, size, mtime_ns), so it may supply a
+        # first witness but never overturn an existing record: a named in-place edit
+        # restores those fields while ctime moves, and a receipt has no ctime to check.
+        if matches and not existed:
             self.verification.skipped += 1
             self._outcome('trusted_vibecomfy_receipt')
             self._write(info, self.declared_sha256)

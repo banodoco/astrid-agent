@@ -107,8 +107,14 @@ def _witness_stat(info: os.stat_result) -> list[int]:
 
 
 def _witnessable(info: os.stat_result) -> bool:
-    """False when identity, mtime_ns or ctime_ns is unavailable, so a cache hit is unlicensed."""
-    return info.st_ino != 0 and info.st_mtime_ns > 0 and info.st_ctime_ns > 0
+    """False when identity, mtime_ns or ctime_ns is unavailable or resolution-less.
+
+    Kept in step with ``astrid.core.generation.model_verification._witnessable``: a
+    whole-second timestamp cannot witness a restored edit, so it never licenses a hit.
+    """
+    return (info.st_ino != 0
+            and info.st_mtime_ns > 0 and info.st_mtime_ns % 10 ** 9 != 0
+            and info.st_ctime_ns > 0 and info.st_ctime_ns % 10 ** 9 != 0)
 
 def _stat(path: Path) -> list[int] | None:
     _safe(path)

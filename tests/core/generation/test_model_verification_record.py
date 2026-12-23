@@ -264,7 +264,9 @@ def test_stdout_lists_all_five_outcomes_in_check_order(model):
                   ('hashed_new', 'trusted_record', 'trusted_vibecomfy_receipt', 'hashed_changed', 'hashed_opt_in')]}
 
 
-def test_receipt_promotes_after_mismatching_astrid_record(model):
+def test_receipt_never_overturns_a_mismatching_astrid_record(model):
+    """SP-41 finding 1: a VibeComfy receipt binds only inode/size/mtime_ns, so it may
+    supply a *first* witness but must never bless an existing record that mismatches."""
     model.verify()
     saved = record(model)
     value = json.loads(saved.read_text())
@@ -273,11 +275,32 @@ def test_receipt_promotes_after_mismatching_astrid_record(model):
     vibecomfy_receipt(model)
     model.reads.clear()
     model.verify()
-    assert model.reads == []
-    assert model.prep._model_verification.files[-1]['outcome'] == 'trusted_vibecomfy_receipt'
+    # The mismatching record re-verifies; the receipt cannot mask the edit it missed.
+    assert model.reads
+    assert model.prep._model_verification.files[-1]['outcome'] == 'hashed_changed'
+    # The genuine full hash repairs the record, so the next preparation reuses it.
     assert json.loads(saved.read_text())['declared_sha256'] == model.row['sha256']
+    model.reads.clear()
     model.verify()
+    assert model.reads == []
     assert model.prep._model_verification.files[-1]['outcome'] == 'trusted_record'
+
+
+def test_whole_second_timestamp_reverifies_instead_of_reusing_the_record(model):
+    """SP-41 finding 2: a whole-second mtime has no sub-second resolution and is what a
+    coarse filesystem reports for every write, so it never licences a cache hit."""
+    from astrid.core.generation import model_verification as mv
+
+    warm(model)
+    info = model.path.stat()
+    whole_second = info.st_mtime_ns // 10 ** 9 * 10 ** 9
+    os.utime(model.path, ns=(whole_second, whole_second))
+    assert model.path.stat().st_mtime_ns % 10 ** 9 == 0
+    assert mv._witnessable(model.path.stat()) is False
+    model.reads.clear()
+    model.verify()
+    assert model.reads
+    assert model.prep._model_verification.files[-1]['outcome'] == 'hashed_changed'
 
 
 def test_receipt_promotion_write_failure_remains_optional(model, monkeypatch):
