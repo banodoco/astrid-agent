@@ -1108,3 +1108,46 @@ def test_two_route_settlement(fail: bool, external_root: Path, monkeypatch: pyte
         assert route['manifest_digest'] and route['published_digest']
         assert route['manifest_digest'] == route['published_digest']
     assert wan['staging_removed']
+
+
+# --- Plan 17 R1.3: an explicit selector is never captured by a tool that shares its id ---------------
+#
+# ``_own_tool`` refuses when the id an explicit ``entry=``/``model=`` names already belongs to another
+# namespace: a catalog model or a ready template as much as a saved, contributed or action entry.
+# Without that check a pack tool declaring ``wan-2.2`` answers ``model="wan-2.2"``, and a request that
+# named another entry is silently redirected to the tool.
+
+
+@pytest.mark.timeout(600)
+def test_grouped_tool_does_not_capture_explicit_model_or_entry(pack: Path, provider: Provider) -> None:
+    """A tool id that already names a catalog model or a ready template never answers for it.
+
+    Both selectors refuse with the collision named, before any provider is contacted, and a tool id
+    that names nothing else still resolves through the documented order.
+    """
+    from astrid.core.generation import entries
+
+    catalog_id, template_id = 'wan-2.2', 'video/basic_video_enhance'
+    _write_owner(pack, 'pack_a', workflow='comfy_a', tool=catalog_id)
+    _write_owner(pack, 'pack_b', workflow='comfy_b', tool=template_id)
+    # Each id genuinely names another entry, and each pack genuinely offers a tool under that id.
+    discovery = entries._EntryDiscovery()
+    assert catalog_id in {model.id for model in discovery.registry.list_all(include_closed=True)}
+    assert template_id in entries._ready_ids()
+    assert [row['pack'] for row in entries.grouped_rows_for(catalog_id)] == ['pack_a']
+    assert [row['pack'] for row in entries.grouped_rows_for(template_id)] == ['pack_b']
+
+    for request, named in (({'model': catalog_id}, catalog_id), ({'entry': template_id}, template_id)):
+        with pytest.raises(Exception) as collision:
+            _sdk_dry_run(**request)
+        assert _code(collision) == 'generation_selection_ambiguous'
+        assert named in str(collision.value)
+    assert provider.targets == [] and provider.live == 0
+
+    # A tool id that names nothing else still resolves through the documented order, so the refusal
+    # above is the collision and not the tool.
+    _write_owner(pack, 'pack_c', workflow='comfy_c')
+    chosen = _sdk_dry_run(entry='portable_video')
+    assert chosen['entry']['model'] == 'comfy_c'
+    assert chosen['entry']['selection']['pack'] == 'pack_c'
+    assert provider.live == 0
