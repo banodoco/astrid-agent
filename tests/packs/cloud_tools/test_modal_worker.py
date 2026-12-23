@@ -34,6 +34,7 @@ from astrid.core.generation.baked_object_info import (
     read_baked_manifest,
     write_baked_manifest,
 )
+from astrid.core.generation.vibecomfy_dependency import VIBECOMFY_ENGINE_REVISION
 from astrid.packs.cloud_tools.transfer import DEFAULT_LIMITS, LimitError
 from astrid.packs.cloud_tools.worker import load_worker_manifest, verify_worker_bundle
 from tests.packs.cloud_tools.test_submit import (  # noqa: E402
@@ -583,7 +584,7 @@ def test_the_vibecomfy_checkout_is_the_pr_240_head_the_plan_names():
     pins = json.loads(
         (REPO_ROOT / "astrid/packs/vibecomfy/pins.json").read_text(encoding="utf-8"))
     vibecomfy = pins["sources"]["vibecomfy"]["revision"]
-    assert vibecomfy == "d9cdf4dd753df61619ce420feb77793715e5018b"
+    assert vibecomfy == VIBECOMFY_ENGINE_REVISION
     commands = modal_worker.astrid_commands()
     assert [command for command in commands if "VibeComfy" in command] == [
         f"git clone https://github.com/banodoco/VibeComfy {modal_worker.VIBECOMFY_ROOT}"
