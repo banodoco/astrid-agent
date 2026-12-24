@@ -115,6 +115,7 @@ class Contribution:
     status: Literal["active", "experimental", "deprecated"]
     deprecated: Deprecation | None
     path: Path
+    code_digest: str | None = None  # sha256(entry code bytes)[:12]; None = data-only
 
     @property
     def id(self) -> str:  # "<pack>.<key>"
@@ -143,6 +144,29 @@ def _fail(path: object, field: str, what: str, fix: str) -> ManifestError:
 
 def _bad(where: str, what: str, fix: str) -> ManifestError:
     return ManifestError(f"{where}: {one_line(what)}; {one_line(fix)}")
+
+
+def _digest12(data: bytes) -> str:
+    """``sha256`` of a byte string, first 12 hex chars — the contribution digest rule.
+
+    The manifest digest (:attr:`Contribution.digest`) and the code digest
+    (:attr:`Contribution.code_digest`) share this one rule, so an edited
+    contribution is a different identity whichever bytes changed.
+    """
+    return hashlib.sha256(data).hexdigest()[:12]
+
+
+def code_digest(entry: Path | str) -> str:
+    """``sha256`` of a contribution's **code bytes** — the implementation digest.
+
+    Reuses the pack-digest custody: the same ``sha256`` rule that names a pack
+    tree (``astrid.core.pack.identity.pack_digest``) and a manifest, applied to
+    the entry file, so a pack-owned ``operator``'s implementation — not only its
+    manifest — is a named contribution. One changed byte changes the digest and
+    every projection key it enters (RS1.10). No point id is involved, so every
+    executable contribution shares the rule.
+    """
+    return _digest12(Path(entry).read_bytes())
 
 
 def _dates_to_str(value: Any) -> Any:
@@ -596,12 +620,17 @@ def parse_contribution(
             )
 
     manifest_bytes = text.encode("utf-8") if text is not None else path.read_bytes()
+    # A file entry's code bytes name the implementation, so an edited operator
+    # is a different contribution even when its manifest is unchanged (RS1.10).
+    entry_code_digest = None
+    if entry is not None and entry.kind == "file":
+        entry_code_digest = code_digest(entry.target)
     return Contribution(
         key=key,
         pack=pack,
         point=point_id,
         version=str(raw.get("version", pack_version)),
-        digest=hashlib.sha256(manifest_bytes).hexdigest()[:12],
+        digest=_digest12(manifest_bytes),
         scope=scope,  # type: ignore[arg-type]
         api=api,
         compatibility=compatibility,
@@ -613,4 +642,5 @@ def parse_contribution(
         status=raw.get("status", "active"),  # type: ignore[arg-type]
         deprecated=deprecated,
         path=path,
+        code_digest=entry_code_digest,
     )
