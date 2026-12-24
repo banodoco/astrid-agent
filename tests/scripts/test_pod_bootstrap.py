@@ -160,11 +160,12 @@ def _site(venv: Path) -> Path:
 
 
 def _fake_venv(tmp_path: Path, copies: dict | None) -> Path:
-    """A venv whose interpreter reports its own site-packages, optionally holding astrid copies."""
+    """A real venv whose interpreter reports only its own site-packages, optionally holding astrid copies."""
     venv = tmp_path / "venv"
-    (venv / "bin").mkdir(parents=True, exist_ok=True)
-    (venv / "bin" / "python").symlink_to(sys.executable)
-    (venv / "pyvenv.cfg").write_text(f"home = {Path(sys.executable).resolve().parent}\n")
+    # A genuine `python -m venv`. A bare pyvenv.cfg over a symlinked interpreter is not enough: when
+    # the test runner's own interpreter is not a venv (as in CI), that hand-made directory leaks the
+    # runner's site-packages into `$VENV/bin/python`, so a deleted package still imports.
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True, capture_output=True)
     stub = venv / "bin" / "astrid-runtime"  # what the fake uv venv command writes, for setup_runtime
     stub.write_text(
         "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = --realm-root ] && { mkdir -p \"$2\"; : > \"$2/realm.sqlite3\"; }; shift; done\n"
@@ -214,9 +215,9 @@ def _tool_bin(tmp_path: Path, with_uv: bool) -> Path:
             '[ -z "${UV_LOG:-}" ] || echo "$*" >> "$UV_LOG"\n'
             'case "$1 $2" in\n'
             '  "pip list") if [ -n "${FAKE_UV_FREEZE:-}" ]; then cat "$FAKE_UV_FREEZE"; else exit 1; fi;;\n'
-            '  "venv "*) for a; do v="$a"; done; mkdir -p "$v/bin"; ln -sf "$PY" "$v/bin/python"\n'
+            '  "venv "*) for a; do v="$a"; done; "$PY" -m venv --without-pip "$v"\n'
             '    printf \'#!/bin/sh\\nwhile [ $# -gt 0 ]; do [ "$1" = --realm-root ] && { mkdir -p "$2"; : > "$2/realm.sqlite3"; }; shift; done\\n\' > "$v/bin/astrid-runtime"\n'
-            '    chmod +x "$v/bin/astrid-runtime"; printf "home = /tmp\\n" > "$v/pyvenv.cfg";;\n'
+            '    chmod +x "$v/bin/astrid-runtime";;\n'
             '  "pip install")\n'
             '    site="$("$ASTRID_VENV/bin/python" -c \'import sysconfig; print(sysconfig.get_paths()["purelib"])\')"\n'
             '    mkdir -p "$site"; prev=; stage=\n'
