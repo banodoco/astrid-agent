@@ -157,6 +157,8 @@ def discover(
         element_kinds,
         generation_features,
         generation_modes,
+        targets,
+        operators,
     ) = sdk_module._build_discovery_metadata(
         discovered_packs,
         element_registry=element_registry,
@@ -218,6 +220,8 @@ def discover(
         element_kinds=element_kinds,
         generation_features=generation_features,
         generation_modes=generation_modes,
+        targets=targets,
+        operators=operators,
     )
 
 

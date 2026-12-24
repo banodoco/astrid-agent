@@ -447,6 +447,8 @@ def test_discover_loads_registries_in_dependency_order_and_flattens_results(
             ({"canonical_kind": "effects"},),
             ({"id": "prompt"},),
             ({"id": "t2i"},),
+            ({"pack_id": "acme", "target": "acme.dial@1"},),
+            ({"pack_id": "acme", "name": "acme.envelope", "version": "1"},),
         ),
     )
     monkeypatch.setattr(
@@ -504,6 +506,8 @@ def test_discover_loads_registries_in_dependency_order_and_flattens_results(
     assert inventory.element_kinds == ({"canonical_kind": "effects"},)
     assert inventory.generation_features == ({"id": "prompt"},)
     assert inventory.generation_modes == ({"id": "t2i"},)
+    assert inventory.targets == ({"pack_id": "acme", "target": "acme.dial@1"},)
+    assert inventory.operators == ({"pack_id": "acme", "name": "acme.envelope", "version": "1"},)
 
 
 def test_get_capability_raises_typed_lookup_errors() -> None:

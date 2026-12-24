@@ -113,6 +113,8 @@ class DiscoveryResult:
     element_kinds: tuple[Mapping[str, Any], ...] = ()
     generation_features: tuple[Mapping[str, Any], ...] = ()
     generation_modes: tuple[Mapping[str, Any], ...] = ()
+    targets: tuple[Mapping[str, Any], ...] = ()
+    operators: tuple[Mapping[str, Any], ...] = ()
     actions: tuple[Capability, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -128,6 +130,8 @@ class DiscoveryResult:
                 "element_kinds": self.element_kinds,
                 "generation_features": self.generation_features,
                 "generation_modes": self.generation_modes,
+                "targets": self.targets,
+                "operators": self.operators,
             }
         )
 
