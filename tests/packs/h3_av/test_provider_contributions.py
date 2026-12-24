@@ -142,6 +142,7 @@ def test_cost_at_limit_and_past_limit_uses_job_steps_and_sum():
         admit([over], used_kinds=['fixture.tint'], job_facts={'steps': 2})
     f['capabilities'] = {}
     f['footprint']['cost'] = [1, 1]
+    f['footprint']['writes'][0]['surface'] = 'object_patch:other.tint'
     other = ProviderContribution('other.tint', 1, {**p.provenance, 'pack': 'other'}, {**f, 'actions': []})
     # A different contributor is outside this parent's aggregate limit.
     assert admit([at, other], used_kinds=['fixture.tint'], selected=[other.id], job_facts={'steps': 2}).document['cost'] == (2.0, 3.0)

@@ -18,6 +18,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from astrid.core.pack.provider_admission import observed_write_findings
+
 from .contributions import ContributionSnapshot
 
 PIN_FILE = Path(__file__).parents[1] / 'testkit/engine.json'
@@ -1009,8 +1011,10 @@ def _run(request):
         observer.findings.add(f'undeclared runtime hook: {hook}')
     for hook in sorted(hooks - observer.runtime):
         observer.findings.add(f'unobserved runtime hook: {hook}')
-    for surface in sorted(observed - declared):
-        observer.findings.add(f'undeclared surface: {surface}')
+    # The observer's own surfaces, compared with the sealed footprint by the
+    # admission module: one comparison for both the journal a host installs and
+    # the diff this harness performs, so a transient write is never excused.
+    observer.findings.update(observed_write_findings(snapshot, observed))
     for surface in sorted(declared - observed):
         observer.findings.add(f'unobserved declared surface: {surface}')
     # One native CFG=1 Euler evaluation; footprint costs are extra evaluations.

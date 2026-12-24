@@ -40,9 +40,11 @@ from astrid.packs.h3_av.shared.contributions import (
     assemble_snapshot,
     enforcement_plan,
     execution_counters,
+    job_snapshot_facts,
     resource_of,
     surfaces_overlap,
     thaw,
+    validate_snapshot_job,
     verify_core_function_identity,
 )
 
@@ -859,3 +861,255 @@ def test_point_schema_and_module_grammar_agree_exactly_once():
     assert SURFACE.fullmatch(EXACT_BLOCK)
     assert SURFACE.fullmatch(INNER_HOOK)
     assert not SURFACE.fullmatch('attention:')
+
+
+# --------------------------------------------------------------------------- #
+# Plan 151 `RS1` findings 1, 3, 4 and 7 on the consolidated module.
+#
+# Every case below fails on the RS1 review head: an empty footprint was trusted
+# without an observation, tied `chain` writes were admitted in pack-id order, one
+# pack could hold two shares on one row, and `may_skip_inner` reached neither the
+# sealed document nor the wrappers beside it.
+# --------------------------------------------------------------------------- #
+
+RAW_NODE = {'repository': 'https://example.org/fixture/comfy-nodes.git',
+            'commit': 'b' * 40, 'classes': ['FixtureConditioning']}
+PINNED_NODE = {'repository': 'https://example.org/fixture/comfy-nodes.git',
+               'commit': 'a' * 40, 'class': 'FixtureConditioning'}
+TIED_CHAIN = 'object_patch:fixture.tint'
+FORECAST_MODEL_WRAP = 'wrapper:diffusion_model/forecast'
+APPLY_MODEL_WRAP = 'wrapper:apply_model/outer'
+SAMPLER_CALL_OUTER = 'wrapper:sampler_sample/outer'
+SAMPLER_CALL_INNER = 'wrapper:sampler_sample/inner'
+EXCLUSIVE_MODEL = 'exclusive over the whole model'
+NO_DECLARED_ORDER = 'without a declared order'
+
+
+# --- Finding 1: an empty footprint is a claim, and nodes need no observation --
+
+@C7_ORDERS
+def test_a_node_pack_with_an_empty_footprint_refuses_beside_a_declared_write(reverse):
+    """RS1.1 — the `C7` input refuses with no observation supplied at all."""
+    silent = provider('fixture.silent', [], nodes=[RAW_NODE])
+    truthful = provider('fixture.truthful', [{'surface': TRUTHFUL_SLOT, 'mode': 'exclusive'}])
+    providers = [truthful, silent] if reverse else [silent, truthful]
+    with pytest.raises(ValueError) as caught:
+        admit(providers, selected=['fixture.silent', 'fixture.truthful'], job_facts={'steps': 1})
+    _assert_refused(caught, 'fixture.silent', 'fixture.truthful', EXCLUSIVE_MODEL)
+
+
+def test_a_node_pack_with_an_empty_footprint_refuses_beside_an_unrelated_write():
+    """The claim is over the whole model, not only over one resource."""
+    with pytest.raises(ValueError) as caught:
+        admit([provider('aa.raw', [], nodes=[RAW_NODE]),
+               provider('zz.key', [{'surface': WEIGHT_KEY, 'mode': 'additive'}])],
+              selected=['aa.raw', 'zz.key'], job_facts={'steps': 1})
+    _assert_refused(caught, 'aa.raw', 'zz.key', EXCLUSIVE_MODEL)
+
+
+def test_a_lone_node_pack_is_admitted_and_sealed_for_isolation():
+    """Or isolated: a pack alone in its pass is admitted and marked as such."""
+    snapshot = admit([provider('aa.raw', [], nodes=[RAW_NODE])], selected=['aa.raw'],
+                     job_facts={'steps': 1})
+    assert writes_of(snapshot, 'aa.raw') == []
+    assert thaw(snapshot.document['footprints']['aa.raw'])['raw_exclusive'] is True
+    assert enforcement_plan(snapshot)['isolated'] == ['aa.raw']
+
+
+def test_a_declarative_pack_with_an_empty_footprint_is_not_isolated():
+    """A pack with no code declares nothing, and is believed."""
+    snapshot = admit([provider('aa.plain', [], nodes=[])], selected=['aa.plain'],
+                     job_facts={'steps': 1})
+    assert enforcement_plan(snapshot)['isolated'] == []
+
+
+def _sealed_journal():
+    """The one write journal, bound to a sealed footprint declaring one wrapper."""
+    snapshot = admit([provider('aa.patch', [{'surface': SAMPLER_WRAP, 'mode': 'chain'}])],
+                     selected=['aa.patch'], job_facts={'steps': 1})
+    return snapshot, execution_counters(snapshot)
+
+
+def test_transient_mutate_restore_is_caught_against_the_sealed_footprint():
+    """RS1.1 / E14 — a real mutate and restore, compared with the sealed write."""
+    from astrid.core.pack.provider_admission import observed_write_findings
+
+    snapshot, journal = _sealed_journal()
+    slot = AttentionSlot()
+    isolated = journal.isolate(slot, TRUTHFUL_SLOT)
+    original = slot.optimized_attention_override
+    isolated.optimized_attention_override = lambda: 'patch'
+    isolated.optimized_attention_override = original
+    assert slot.optimized_attention_override == 'stock'
+    assert journal.restored == ((TRUTHFUL_SLOT, 'optimized_attention_override'),)
+    assert observed_write_findings(snapshot, journal.observed) == (
+        f'undeclared surface: {TRUTHFUL_SLOT}',)
+
+
+def test_persistent_mutation_is_caught_against_the_sealed_footprint():
+    """RS1.1 / E14 — the same journal catches the write that survives the scope."""
+    from astrid.core.pack.provider_admission import observed_write_findings
+
+    snapshot, journal = _sealed_journal()
+    journal.isolate(AttentionSlot(), TRUTHFUL_SLOT).optimized_attention_override = lambda: 'patch'
+    assert journal.mutated == ((TRUTHFUL_SLOT, 'optimized_attention_override'),)
+    assert observed_write_findings(snapshot, journal.observed) == (
+        f'undeclared surface: {TRUTHFUL_SLOT}',)
+
+
+def test_the_sealed_footprint_covers_the_write_it_declares():
+    """The comparison stays precise: the declared surface is not a finding."""
+    from astrid.core.pack.provider_admission import observed_write_findings
+
+    snapshot, _ = _sealed_journal()
+    assert observed_write_findings(snapshot, (SAMPLER_WRAP,)) == ()
+
+
+def _validation_limits():
+    row = {'status': 'compiles', 'node_requirements': [],
+           'footprint': {'writes': [], 'requirements': [], 'refuses': [], 'cost': 0}}
+    return {'prompt': dict(row), 'settings': dict(row)}
+
+
+def test_a_recorded_execution_observation_survives_job_validation():
+    """RS1.1 / P11 — the host's observation is a sealed fact, not a derived one."""
+    job = {'placed': [], 'grants': [], 'conditioning': [], 'model': {},
+           'sampling': {'steps': 1}, 'canvas': {'frames': 5}}
+    facts, kinds, conditions = job_snapshot_facts(job)
+    snapshot = assemble_snapshot(_validation_limits(),
+        [provider('aa.patch', [{'surface': SAMPLER_WRAP, 'mode': 'chain'}])],
+        selected=['aa.patch'], used_kinds=kinds, requirement_conditions=conditions,
+        available_requirements=[], admitted_actions=[],
+        job_facts={**facts, 'parameters': {}, 'observed_writes': {'aa.patch': [SAMPLER_WRAP]}})
+    validate_snapshot_job(snapshot, job)
+
+
+# --- Finding 3: one host-fixed order, and a declared order is honoured --------
+
+@C7_ORDERS
+@pytest.mark.parametrize('surface', [
+    pytest.param(EXACT_BLOCK, id='P2-block'),
+    pytest.param(TRUTHFUL_SLOT, id='P2-override-slot'),
+    pytest.param(TIED_CHAIN, id='P7-object-patch'),
+    pytest.param(WEIGHT_KEY, id='P7-weights'),
+])
+def test_tied_chains_on_one_resource_refuse(surface, reverse):
+    """RS1.3 — attention composes `pull`, `share` or `exclusive`, never a tie."""
+    first = provider('aa.pack', [{'surface': surface, 'mode': 'chain'}])
+    second = provider('zz.pack', [{'surface': surface, 'mode': 'chain'}])
+    providers = [second, first] if reverse else [first, second]
+    with pytest.raises(ValueError) as caught:
+        admit(providers, selected=['aa.pack', 'zz.pack'], job_facts={'steps': 1})
+    _assert_refused(caught, 'aa.pack', 'zz.pack', surface, NO_DECLARED_ORDER)
+
+
+def test_a_declared_dependency_orders_tied_chains():
+    """An explicitly ordered pair is admitted, and the plan reports that order."""
+    outer = provider('aa.outer', [{'surface': TIED_CHAIN, 'mode': 'chain'}], dependencies=['zz.inner'])
+    inner = provider('zz.inner', [{'surface': TIED_CHAIN, 'mode': 'chain'}])
+    snapshot = admit([outer, inner], selected=['aa.outer', 'zz.inner'], job_facts={'steps': 1})
+    assert [(row['owner'], row['surface']) for row in enforcement_plan(snapshot)['operations']] == [
+        ('zz.inner', TIED_CHAIN), ('aa.outer', TIED_CHAIN)]
+
+
+def test_a_declared_dependency_orders_two_wrappers_on_one_call():
+    outer = provider('aa.outer', [{'surface': SAMPLER_CALL_OUTER, 'mode': 'chain'}],
+                     dependencies=['zz.inner'])
+    inner = provider('zz.inner', [{'surface': SAMPLER_CALL_INNER, 'mode': 'chain'}])
+    snapshot = admit([outer, inner], selected=['aa.outer', 'zz.inner'], job_facts={'steps': 1})
+    assert operation_order(snapshot) == [SAMPLER_CALL_INNER, SAMPLER_CALL_OUTER]
+
+
+def _socket_provider(identifier, surface, dependencies=()):
+    """One provider that declares a write and one conditioning lowering."""
+    return provider(identifier, [{'surface': surface, 'mode': 'chain'}], dependencies=list(dependencies),
+        lowerings=[{'id': 'tint', 'socket': 'conditioning', 'stage': 'per_branch', 'node': PINNED_NODE,
+                    'inputs': {'conditioning': {'source': 'conditioning'}},
+                    'outputs': ['output'], 'output': 'output'}])
+
+
+def _compiled_order(providers, job):
+    """The provider order the compiler emits for one declared pass."""
+    from astrid.packs.h3_av.shared.generation import prepare_socket_assembly
+
+    snapshot = admit(providers, selected=[row.id for row in providers], job_facts={'steps': 1})
+    assembly = prepare_socket_assembly(snapshot, job, frame_map=(0,), arrangement='one branch')
+    return [row['provider'] for row in assembly['lowerings']]
+
+
+def test_renaming_a_pack_does_not_move_the_compiled_order(monkeypatch):
+    """RS1.3 / E17 — the compiler consumes the host-fixed order, never the pack id."""
+    from types import SimpleNamespace
+
+    from astrid.packs.h3_av.shared import engine_facts
+
+    monkeypatch.setattr(engine_facts, '_FACTS', SimpleNamespace(extension_facts={}))
+    job = {'canvas': {'frames': 5}}
+    beta = _socket_provider('mm.beta', 'wrapper:sampler_sample/beta')
+    before = _compiled_order([_socket_provider('aa.alpha', 'wrapper:apply_model/alpha'), beta], job)
+    after = _compiled_order([_socket_provider('zz.alpha', 'wrapper:apply_model/alpha'), beta], job)
+    assert before == ['aa.alpha', 'mm.beta']
+    assert after == ['zz.alpha', 'mm.beta']
+
+
+# --- Finding 4: one share per row applies within a pack too -------------------
+
+@pytest.mark.parametrize('first,second', [
+    pytest.param(EXACT_BLOCK, WILDCARD_BLOCK, id='P4-block-then-family'),
+    pytest.param(WILDCARD_BLOCK, EXACT_BLOCK, id='P4-family-then-block'),
+    pytest.param(TRUTHFUL_SLOT, INNER_HOOK, id='P4-slot-then-forward'),
+    pytest.param(INNER_HOOK, TRUTHFUL_SLOT, id='P4-forward-then-slot'),
+])
+def test_one_pack_cannot_declare_two_shares_on_the_same_rows(first, second):
+    """RS1.4 — the rule is the row's, whoever declares the second share."""
+    with pytest.raises(ValueError) as caught:
+        admit([provider('aa.share', [{'surface': first, 'mode': 'share'},
+                                     {'surface': second, 'mode': 'share'}])],
+              selected=['aa.share'], job_facts={'steps': 1})
+    _assert_refused(caught, first, second, 'declares two shares')
+
+
+def test_one_pack_may_hold_two_shares_on_disjoint_rows():
+    snapshot = admit([provider('aa.share', [{'surface': EXACT_BLOCK, 'mode': 'share'},
+                                            {'surface': OTHER_BLOCK, 'mode': 'share'}])],
+                     selected=['aa.share'], job_facts={'steps': 1})
+    assert writes_of(snapshot, 'aa.share') == [
+        {'surface': EXACT_BLOCK, 'mode': 'share', 'scope': 'global'},
+        {'surface': OTHER_BLOCK, 'mode': 'share', 'scope': 'global'}]
+
+
+# --- Finding 7: a forecasting wrapper, and the flag after admission ----------
+
+@pytest.mark.parametrize('surface,mode', [
+    pytest.param(EXACT_BLOCK, 'share', id='P8-block-share'),
+    pytest.param(INNER_HOOK, 'chain', id='P8-attn-forward'),
+    pytest.param(APPLY_MODEL_WRAP, 'chain', id='P8-apply-model-wrapper'),
+])
+def test_a_forecasting_wrapper_refuses_beside_any_other_per_step_write(surface, mode):
+    """RS1.7 / P8 — skipping a step is refused beside every other write, in both orders."""
+    forecast = provider('mmh3.forecast',
+        [{'surface': FORECAST_MODEL_WRAP, 'mode': 'chain', 'may_skip_inner': True}])
+    consumer = provider('turbo.steps', [{'surface': surface, 'mode': mode}])
+    for providers in ([forecast, consumer], [consumer, forecast]):
+        with pytest.raises(ValueError) as caught:
+            admit(providers, selected=['mmh3.forecast', 'turbo.steps'], job_facts={'steps': 1})
+        _assert_refused(caught, 'mmh3.forecast', 'turbo.steps', 'may_skip_inner')
+
+
+def test_the_forecasting_flag_survives_into_the_footprint_and_plan():
+    """RS1.7 — the host reads the flag from the sealed document, not the manifest."""
+    snapshot = admit([provider('mmh3.forecast',
+        [{'surface': FORECAST_WRAP, 'mode': 'chain', 'may_skip_inner': True}])],
+        selected=['mmh3.forecast'], job_facts={'steps': 1})
+    assert writes_of(snapshot, 'mmh3.forecast') == [
+        {'surface': FORECAST_WRAP, 'mode': 'chain', 'scope': 'global', 'may_skip_inner': True}]
+    assert [(row['surface'], row['may_skip_inner']) for row in enforcement_plan(snapshot)['operations']] == [
+        (FORECAST_WRAP, True)]
+
+
+def test_an_ordinary_write_carries_no_forecasting_flag():
+    snapshot = admit([provider('aa.patch', [{'surface': SAMPLER_WRAP, 'mode': 'chain'}])],
+                     selected=['aa.patch'], job_facts={'steps': 1})
+    assert writes_of(snapshot, 'aa.patch') == [
+        {'surface': SAMPLER_WRAP, 'mode': 'chain', 'scope': 'global'}]
+    assert [row['may_skip_inner'] for row in enforcement_plan(snapshot)['operations']] == [False]

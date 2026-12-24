@@ -257,11 +257,15 @@ def _competes(first: str, second: str) -> bool:
     return surfaces_overlap(first, second)
 
 
-def _conflict(writer: str, owner: str, first: tuple, second: tuple) -> None:
+def _conflict(writer: str, owner: str, first: tuple, second: tuple, ordered: bool = False) -> None:
     """Refuse two writes reaching the same rows without a provable order.
 
     A write is ``(origin, surface, mode, may_skip_inner)``. The host fixes the
-    order: exclusion first, then the pulls sum, then the one share applies.
+    order: exclusion first, then the pulls sum, then the one share applies, so
+    the composable verbs on the ``attention`` resource are ``pull``, ``share``
+    and ``exclusive``. A ``chain`` needs the manifest to say which writer sits
+    outside, so a tie refuses unless ``dependencies`` orders the two writers —
+    and when it does, that declared order is the one the host honours.
     """
     origin, surface, mode, skip_inner = first
     other_origin, other_surface, other_mode, other_skip = second
@@ -271,13 +275,17 @@ def _conflict(writer: str, owner: str, first: tuple, second: tuple) -> None:
         _refuse(writer, owner, f'{origin} and {other_origin} have incompatible writes to {surface} and {other_surface}')
     if mode == 'share':
         _refuse(writer, owner, f'{origin} and {other_origin} both share the {ATTENTION} rows')
-    if mode == 'chain' and _surface_parts(surface)[0] == 'wrapper':
+    if mode == 'chain':
         if skip_inner != other_skip:
             forecasting, every_step = (origin, other_origin) if skip_inner else (other_origin, origin)
             _refuse(writer, owner,
                     f'{forecasting} declares may_skip_inner, so it can skip evaluations inside {every_step}')
-        call = resource_of(surface).partition(':')[2]
-        _refuse(writer, owner, f'{origin} and {other_origin} wrap {call} without a declared order')
+        if ordered:
+            return  # The dependency decides which writer sits outside the other.
+        if _surface_parts(surface)[0] == 'wrapper':
+            call = resource_of(surface).partition(':')[2]
+            _refuse(writer, owner, f'{origin} and {other_origin} wrap {call} without a declared order')
+        _refuse(writer, owner, f'{origin} and {other_origin} chain {surface} without a declared order')
 
 
 def _cost(value: Any, steps: int, owner: str) -> tuple[float, ...]:
@@ -619,19 +627,25 @@ def assemble_snapshot(
                             f'{surface} labels the {ATTENTION} override slot as a model path')
                 if scope != 'global' and scope not in {branch['id'] for branch in facts.get('branches', ())}:
                     _refuse(origin, scope, 'footprint branch is absent from the job')
-                identity = (surface, mode, scope)
+                identity = (surface, mode, scope, skip_inner)
                 if identity in owned_writes:
                     continue
                 for other_surface, claims in writes.items():
                     if not _competes(surface, other_surface):
                         continue
                     for owner, other_origin, other_mode, other_scope, other_skip in claims:
-                        if owner == p.id:
-                            continue
                         if not (scope == 'global' or other_scope == 'global' or scope == other_scope):
                             continue
+                        if owner == p.id:
+                            # One share per row is the row's rule, not the pack's.
+                            if mode == other_mode == 'share':
+                                _refuse(surface, other_surface,
+                                        f'{p.id} declares two shares over the {ATTENTION} rows')
+                            continue
+                        ordered = (owner in f.get('dependencies', ())
+                                   or p.id in inventory[owner].fields.get('dependencies', ()))
                         _conflict(p.id, owner, (origin, surface, mode, skip_inner),
-                                  (other_origin, other_surface, other_mode, other_skip))
+                                  (other_origin, other_surface, other_mode, other_skip), ordered)
                 writes.setdefault(surface, []).append((p.id, origin, mode, scope, skip_inner))
                 owned_writes.add(identity)
             cost = _cost(footprint.get('cost', 0), steps, origin)
@@ -644,7 +658,7 @@ def assemble_snapshot(
             hooks.update(footprint.get('runtime_hooks', ()))
             classes.update(footprint.get('node_classes', ()))
             self_clocking = self_clocking or footprint.get('self_clocking', False)
-        declared = {surface for surface, _, _ in owned_writes}
+        declared = {write[0] for write in owned_writes}
         for surface in sorted(observed.get(p.id, ())):
             if not surface_pattern.fullmatch(surface):
                 raise ValueError(f'{p.id}: invalid observed write {surface}')
@@ -663,11 +677,32 @@ def assemble_snapshot(
             if reason is not None:
                 _refuse(p.id, 'job', f'admit refused: {reason}')
         total = [a + b for a, b in zip(total, provider_cost)]
-        effective[p.id] = {'writes': [{'surface': surface, 'mode': mode, 'scope': scope}
-                                     for surface, mode, scope in sorted(owned_writes)],
+        effective[p.id] = {'writes': [{'surface': surface, 'mode': mode, 'scope': scope,
+                                       **({'may_skip_inner': True} if skip_inner else {})}
+                                      for surface, mode, scope, skip_inner in sorted(owned_writes)],
                            'requirements': sorted(owned_requirements), 'refuses': sorted(owned_refusals),
                            'cost': provider_cost, 'runtime_hooks': sorted(hooks),
                            'node_classes': sorted(classes), 'self_clocking': self_clocking}
+    # The two claims no manifest can declare its way out of. A pack that ships
+    # raw node code and declares no write is not declaring nothing: nothing in
+    # its manifest bounds that code, so its claim is exclusive over the whole
+    # model — marked for isolation when it is alone in the pass, refused beside
+    # another writer. A wrapper that may skip its inner evaluations refuses
+    # beside any other per-step write, because no consumer can declare yet that
+    # it tolerates a skipped step.
+    for p in active:
+        if p.fields.get('nodes') and not effective[p.id]['writes']:
+            effective[p.id]['raw_exclusive'] = True
+    for owner in sorted(effective):
+        rival = next((other for other in sorted(effective)
+                      if other != owner and effective[other]['writes']), None)
+        if rival is None:
+            continue
+        if effective[owner].get('raw_exclusive'):
+            _refuse(owner, rival, f'{owner} declares raw node code with no write footprint, '
+                                  'which is exclusive over the whole model')
+        if any(write.get('may_skip_inner') for write in effective[owner]['writes']):
+            _refuse(owner, rival, f'{owner} declares may_skip_inner, so it can skip evaluations inside {rival}')
     # Native node rows retain pins and conditions, rather than conflating discovery
     # with requirements of an actual emitted graph.
     nodes = [thaw(node) for p in active for node in p.fields.get('nodes', ())]
@@ -728,18 +763,23 @@ def enforcement_plan(snapshot: ContributionSnapshot) -> dict[str, Any]:
     identity backstop.
     """
     document = snapshot.as_dict()
+    depths = _dependency_depths(document)
     operations, resources, protected = [], {}, []
     for owner in document['selected']:
         for write in document['footprints'][owner]['writes']:
             resource = resource_of(write['surface'])
             operations.append({'order': 0, 'owner': owner, 'surface': write['surface'],
-                               'resource': resource, 'mode': write['mode'], 'scope': write['scope']})
+                               'resource': resource, 'mode': write['mode'], 'scope': write['scope'],
+                               'may_skip_inner': bool(write.get('may_skip_inner'))})
             entry = resources.setdefault(resource, {'resource': resource, 'owners': [], 'surfaces': []})
             entry['owners'].append(owner)
             entry['surfaces'].append(write['surface'])
             protected.append({'owner': owner, 'surface': write['surface'], 'resource': resource})
-    # Host-fixed order by resource type, never alphabetical by pack id.
-    ordered = sorted(operations, key=lambda row: (_resource_rank(row['surface']), row['surface'], row['owner']))
+    # Host-fixed order by resource type, never alphabetical by pack id; within one
+    # type the declared dependency chain decides, so the host instruments the
+    # nesting the manifest asked for.
+    ordered = sorted(operations, key=lambda row: (_resource_rank(row['surface']), depths.get(row['owner'], 0),
+                                                  row['surface'], row['owner']))
     for position, row in enumerate(ordered):
         row['order'] = position
     for entry in resources.values():
@@ -752,7 +792,27 @@ def enforcement_plan(snapshot: ContributionSnapshot) -> dict[str, Any]:
     return {'operations': ordered, 'resources': resources,
             'protected': sorted(protected, key=lambda row: (row['surface'], row['owner'])),
             'raw_nodes': sorted(raw_nodes, key=lambda row: (row['repository'], row['commit'], row['classes'])),
+            'isolated': sorted(owner for owner in document['selected']
+                               if document['footprints'][owner].get('raw_exclusive')),
             'identity': dict(core_function_identity(snapshot))}
+
+
+def _dependency_depths(document: Mapping[str, Any]) -> dict[str, int]:
+    """Longest declared dependency chain per provider: the manifest's own order.
+
+    Only pairs ``dependencies`` already separates reach this; an ordered pair is
+    admitted, so the plan must report the order the manifest declared rather than
+    falling back to the pack name. A cycle is bounded here instead of followed.
+    """
+    required = {row['id']: tuple(row['fields'].get('dependencies', ())) for row in document['providers']}
+    depths = dict.fromkeys(required, 0)
+    for _ in range(len(required)):
+        grown = {owner: max((depths[name] + 1 for name in names if name in depths), default=0)
+                 for owner, names in required.items()}
+        if grown == depths:
+            break
+        depths = grown
+    return depths
 
 
 def resource_rank(surface: str) -> int:
@@ -949,3 +1009,19 @@ class IsolatedTarget:
         self._journal.record_write(self._surface, name, getattr(self._target, name, _ABSENT))
         delattr(self._target, name)
         self._journal.settle(self._surface, name, _ABSENT)
+
+
+def observed_write_findings(snapshot: ContributionSnapshot, observed: Iterable[str]) -> tuple[str, ...]:
+    """Undeclared writes: the host's observation against the sealed footprint.
+
+    A host that watches execution (``pack_testkit._Observer`` records the real
+    surfaces a pack touches, transient writes included) reports them here rather
+    than re-deciding what a declaration covers, so the comparison has one home
+    and the sealed document, not the manifest's claim, is what it is read from.
+    """
+    declared = tuple(sorted({write['surface'] for owner in snapshot.document['selected']
+                             for write in snapshot.document['footprints'][owner]['writes']}))
+    journal = ProtectedWrites(declared)
+    for surface in observed:
+        journal.record_write(surface, surface)
+    return journal.findings()
