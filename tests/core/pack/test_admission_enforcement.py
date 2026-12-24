@@ -16,7 +16,8 @@ import pytest
 import yaml
 
 from astrid.packs.h3_av.shared.contributions import (
-    ProviderContribution, assemble_snapshot,
+    ProviderContribution,
+    assemble_snapshot,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -31,13 +32,14 @@ OVERRIDE_NODE = [{'repository': 'https://example.org/fixture/comfy-nodes.git',
                   'commit': 'a' * 40, 'classes': ['MiniMaxH3AttentionOverride']}]
 
 
-def _raw():
+def _raw(capability: str | None = None):
     raw = yaml.safe_load(FIXTURE.read_text())
     for key in ('api', 'summary', 'example', 'version', 'effects'):
         raw.pop(key)
-    # Capabilities are per-provider and would collide between fixtures; these
-    # cases are about declared writes.
-    raw['capabilities'] = {}
+    # Capability keys are per-provider: a shared key would collide between
+    # fixtures for reasons these cases are not about.
+    rows = raw['capabilities']
+    raw['capabilities'] = {} if capability is None else {capability: next(iter(rows.values()))}
     return raw
 
 
@@ -59,8 +61,7 @@ def _admit(providers, **kwargs):
 
 def _silent_empty_footprint():
     """Omits every prohibition key and declares ``writes: []`` while patching attention."""
-    raw = _raw()
-    raw['nodes'] = OVERRIDE_NODE
+    raw = _raw('fixture.silent')
     raw['footprint']['writes'] = []
     raw['footprint']['node_classes'] = ['MiniMaxH3AttentionOverride']
     assert not (set(PROHIBITIONS) & set(raw['footprint'])), 'the fixture must omit the keys, not deny them'
@@ -69,8 +70,7 @@ def _silent_empty_footprint():
 
 def _truthful_attention_write():
     """Declares the slot it really writes, under its real name."""
-    raw = _raw()
-    raw['nodes'] = OVERRIDE_NODE
+    raw = _raw('fixture.truthful')
     raw['footprint']['writes'] = [{'surface': 'optimized_attention_override', 'mode': 'exclusive'}]
     raw['footprint']['node_classes'] = ['MiniMaxH3AttentionOverride']
     return _contribution('fixture.truthful', raw)
@@ -139,3 +139,89 @@ def test_two_distinct_blocks_do_not_collide(reverse):
     providers = [fourth, third] if reverse else [third, fourth]
     snapshot = _admit(providers, selected=['fixture.block-3', 'fixture.block-4'])
     assert {'fixture.block-3', 'fixture.block-4'}.issubset(set(snapshot.document['selected']))
+
+
+# --------------------------------------------------------------------- observed
+# The bans are observed, not claimed: a transient patch is undone before the
+# scope closes, so the value diff sees nothing, while the write journal records
+# the write itself. These exercise the single admission module directly.
+
+
+class AttentionSlot:
+    """A host-owned attention slot, as a raw node would find it."""
+
+    optimized_attention_override = 'stock'
+
+
+def _journal():
+    from astrid.core.pack.provider_admission import ProtectedWrites
+    return ProtectedWrites(('attention',))
+
+
+def test_transient_mutate_restore_is_caught_although_the_value_is_unchanged():
+    """E14 half one: the patch is real even though the identity diff is blind."""
+    journal = _journal()
+    slot = AttentionSlot()
+    isolated = journal.isolate(slot, 'attention')
+    original = slot.optimized_attention_override
+    isolated.optimized_attention_override = lambda: 'patch'
+    isolated.optimized_attention_override = original
+    assert slot.optimized_attention_override == 'stock'
+    assert journal.observed == ('attention',)
+    assert journal.restored == (('attention', 'optimized_attention_override'),)
+    assert journal.write_count('attention') == 2
+    assert journal.findings(()) == ('undeclared surface: attention',)
+
+
+def test_persistent_mutation_is_caught():
+    """E14 half two: a write that survives the scope is reported as a mutation."""
+    journal = _journal()
+    isolated = journal.isolate(AttentionSlot(), 'attention')
+    isolated.optimized_attention_override = lambda: 'patch'
+    assert journal.restored == ()
+    assert journal.mutated == (('attention', 'optimized_attention_override'),)
+    assert journal.findings(()) == ('undeclared surface: attention',)
+
+
+def test_a_declared_surface_is_not_a_finding():
+    """Observed enforcement stays precise: a declared write is admissible."""
+    journal = _journal()
+    journal.isolate(AttentionSlot(), 'attention').optimized_attention_override = lambda: 'patch'
+    assert journal.findings(('attention',)) == ()
+    assert journal.findings(('patch_replace:dit/blocks.3.attn',)) == ()
+
+
+def test_patch_installed_but_never_ran_reports_a_zero_fire_count():
+    """E20: an inert declaration is separated from a live one by its count."""
+    never_ran = _journal()
+    never_ran.install('attention', lambda: 'patched')
+    assert never_ran.fire_count('attention') == 0
+    assert never_ran.findings() == ('patch installed but never ran: attention',)
+    ran = _journal()
+    ran.install('attention', lambda: 'patched')()
+    assert ran.fire_count('attention') == 1
+    assert ran.findings() == ()
+
+
+def test_wrapper_order_is_fixed_by_resource_type_not_by_pack_id():
+    """E17: renaming a pack cannot move a wrapper past another resource type."""
+    from astrid.core.pack.provider_admission import wrapper_order
+
+    claimed = {'fixture.a-weights': ['weights:*'], 'fixture.z-attention': ['attention']}
+    assert wrapper_order(claimed) == ('fixture.z-attention', 'fixture.a-weights')
+    renamed = {'fixture.a-weights': ['weights:*'], 'fixture.000-attention': ['attention']}
+    assert wrapper_order(renamed) == ('fixture.000-attention', 'fixture.a-weights')
+
+
+def test_the_point_schema_carries_the_admission_grammar_exactly_once():
+    """One grammar: the point's schema pattern and the module cannot diverge."""
+    from astrid.core.pack.provider_admission import SURFACE, load_provider_schema
+    from astrid.packs.h3_av.shared.contributions import POINT_DIR
+
+    schema = load_provider_schema(POINT_DIR / 'provider.schema.json')
+    declared = schema['properties']['footprint']['properties']['writes']['items']['properties']['surface']
+    assert declared['pattern'] == SURFACE.pattern
+    assert SURFACE.fullmatch('attention')
+    assert SURFACE.fullmatch('optimized_attention_override')
+    assert SURFACE.fullmatch('patch_replace:dit/double_block/3')
+    assert not SURFACE.fullmatch('optimized_attention_overrides')

@@ -6,7 +6,9 @@ import yaml
 
 from astrid.core.extensions.model import parse_contribution, parse_point
 from astrid.packs.h3_av.shared.contributions import (
-    ProviderContribution, assemble_snapshot, thaw,
+    ProviderContribution,
+    assemble_snapshot,
+    thaw,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -360,9 +362,10 @@ def test_local_fragment_parameter_reference_still_admits_and_checks_values(monke
 
 def test_validator_cannot_retrieve_even_if_reference_keyword_guard_is_bypassed(monkeypatch):
     import urllib.request
-    from astrid.packs.h3_av.shared import contributions
 
-    monkeypatch.setattr(contributions, '_local_schema', lambda *args: None)
+    from astrid.core.pack import provider_admission
+
+    monkeypatch.setattr(provider_admission, '_local_schema', lambda *args: None)
     monkeypatch.setattr(urllib.request, 'urlopen', lambda *a, **k: pytest.fail('validator fetched a schema'))
     provider = fixture(parameters_schema={'$dynamicRef': 'https://example.org/provider-schema.json'})
     with pytest.raises(ValueError) as error:

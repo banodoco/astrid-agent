@@ -110,7 +110,7 @@
             "properties": {
               "surface": {
                 "type": "string",
-                "pattern": "^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$"
+                "pattern": "^(?:wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|forward_hook:.+|attention(?::.+)?|optimized_attention_override|denoise_mask_fn)$"
               },
               "mode": {
                 "enum": [
@@ -407,7 +407,7 @@
                   "properties": {
                     "surface": {
                       "type": "string",
-                      "pattern": "^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$"
+                      "pattern": "^(?:wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|forward_hook:.+|attention(?::.+)?|optimized_attention_override|denoise_mask_fn)$"
                     },
                     "mode": {
                       "enum": [
