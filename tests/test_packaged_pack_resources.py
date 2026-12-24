@@ -70,3 +70,20 @@ def test_every_pack_yaml_resource_is_in_package_data() -> None:
                 missing.append(f"{manifest.relative_to(ASTRID)} -> {rel}")
     assert checked > 0, "no pack resources were checked; the test is not seeing the manifests"
     assert not missing, "pack resources referenced but not in package-data:\n" + "\n".join(missing)
+
+
+def test_lantern_valley_world_build_tooling_is_in_package_data() -> None:
+    # The worlds guide sends installed-package users to
+    # packs/rendering/worlds/lantern-valley/build.mjs (with deps.mjs/compress.mjs
+    # and the harness). Those .mjs files must ship in the wheel, or the
+    # documented build route is absent from an installed Astrid.
+    packaged = _packaged_files()
+    world = ASTRID / "packs" / "rendering" / "worlds" / "lantern-valley"
+    tooling = sorted(world.rglob("*.mjs"))
+    assert tooling, "no lantern-valley .mjs tooling found; the test is not seeing the world folder"
+    missing = [
+        str(path.relative_to(ASTRID))
+        for path in tooling
+        if path.resolve() not in packaged
+    ]
+    assert not missing, "lantern-valley build tooling not in package-data:\n" + "\n".join(missing)

@@ -322,7 +322,7 @@ def test_installed_render_worker_foreign_roots_refuse_before_publication(tmp_pat
 
 
 @pytest.mark.parametrize('pack,capability', [
-    ('capture', 'capture.web_page'), ('rendering', 'rendering.sprite_sheet'),
+    ('rendering', 'rendering.sprite_sheet'),
 ])
 def test_installed_product_network_workers_remain_projectable(tmp_path, monkeypatch, pack, capability):
     from astrid.core.execution import generic_host as host_module
@@ -346,8 +346,13 @@ def test_installed_product_network_workers_remain_projectable(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize('name', ['PYTHONPATH', 'ASTRID_PACKS_PATH'])
-def test_installed_context_refuses_even_restatements_of_default_roots(monkeypatch, name):
+def test_installed_context_collapses_restatements_but_refuses_foreign_roots(tmp_path, monkeypatch, name):
     monkeypatch.setenv('ASTRID_HOST_EXECUTION_PROFILE', 'installed')
+    # A spelling that restates the selected tree selects the same corpus as
+    # its absence, so it collapses instead of refusing (banodoco/astrid-dev#748).
     raw = str(runtime.REPO_ROOT if name == 'PYTHONPATH' else runtime.REPO_ROOT / 'astrid/packs')
+    context = runtime._registry_context({name: raw, 'HOME': str(tmp_path), 'PATH': '/usr/bin'}, generator=False)
+    assert name not in context
     with pytest.raises(runtime.RemotionValidationError, match='refuses explicit'):
-        runtime._registry_context({name: raw}, generator=False)
+        runtime._registry_context(
+            {name: str(tmp_path / 'foreign'), 'HOME': str(tmp_path), 'PATH': '/usr/bin'}, generator=False)

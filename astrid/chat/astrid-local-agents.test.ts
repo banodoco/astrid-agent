@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
-import { formatAstridSignInLine, localAgentSteps, localAgentCatalogSchema, agentCommand, EXTERNAL_AGENT_IDS, LOCAL_AGENT_TABLE } from './localAgents.ts';
+import { astridSignInLine, formatAstridSignInLine, localAgentSteps, localAgentCatalogSchema, agentCommand, EXTERNAL_AGENT_IDS, LOCAL_AGENT_TABLE } from './localAgents.ts';
 import { LOCAL_AGENT_ADAPTERS } from './astrid-local-agent-adapters.ts';
 import { processHasExited } from './testProcess.ts';
 import { defaultShellFromPasswd, discoverLocalAgents, executableNames, localAgentLaunch, windowsLoginPath } from './astrid-local-agents.ts';
@@ -36,6 +36,31 @@ test('Astrid sign-in line uses absolute OS-specific launcher syntax and quotes c
     "Run `'/tmp/Owner'\"'\"'s $HOME/run-astrid'`, then enter `/login` in Astrid.");
   assert.equal(formatAstridSignInLine("C:\\Program Files\\Owner's Astrid", 'win32'),
     "Run `& 'C:\\Program Files\\Owner''s Astrid\\run-astrid.cmd'`, then enter `/login` in Astrid.");
+});
+
+test('source-setup sign-in line names the source launcher instead of a missing installed one', () => {
+  const home = mkdtempSync(join(tmpdir(), 'astrid-source-signin-'));
+  try {
+    // Run-from-source (docs/setup/run-from-source.md): a venv interpreter serves chat and
+    // ASTRID_INSTALL_PROGRAM_ROOT is unset, so no run-astrid launcher exists; the source
+    // form of the launcher is `python -m astrid`.
+    const fromVenv = astridSignInLine({ HOME: home, ASTRID_SERVICE_PYTHON: join(home, 'astrid-venv', 'bin', 'python') }, 'linux');
+    assert.equal(fromVenv, 'Run `python -m astrid`, then enter `/login` in Astrid.');
+    assert.equal(agentCommand(fromVenv), 'python -m astrid');
+    assert.equal(
+      astridSignInLine({ ASTRID_CHECKOUT: join(home, 'astrid-agent') }, 'linux'),
+      'Run `python -m astrid`, then enter `/login` in Astrid.');
+    assert.equal(
+      astridSignInLine({ ASTRID_SERVICE_PYTHON: 'C:\\Users\\astrid\\astrid-venv\\Scripts\\python.exe' }, 'win32'),
+      'Run `python -m astrid`, then enter `/login` in Astrid.');
+    // An installed-layout service python still derives the program root (shim record honoured elsewhere).
+    assert.equal(
+      astridSignInLine({ ASTRID_SERVICE_PYTHON: join(home, 'versions', 'v1', 'py', 'bin', 'python') }, 'linux'),
+      formatAstridSignInLine(home, 'linux'));
+    assert.equal(
+      astridSignInLine({ ASTRID_INSTALL_PROGRAM_ROOT: home }, 'linux'),
+      formatAstridSignInLine(home, 'linux'));
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 test('reports Not installed when external CLIs are absent and has no adapter fields', async () => {

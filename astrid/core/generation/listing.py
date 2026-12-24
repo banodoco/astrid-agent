@@ -222,6 +222,22 @@ class _InventoryClient(ComfyTargetClient):
         return self._inventory
 
 
+def _readiness_fix(exc: BaseException, fallback: str) -> str:
+    """The refusal's own install guidance, when it carries readiness issues.
+
+    Attached refusals already name the pack and commands for a missing node,
+    or the file and folder for a missing model; the listing row must not
+    flatten that to generic advice.
+    """
+    readiness = getattr(exc, "readiness", None)
+    if isinstance(readiness, dict):
+        messages = [issue["message"] for issue in readiness.get("issues", [])
+                    if isinstance(issue, dict) and issue.get("message")]
+        if messages:
+            return " ".join(messages)
+    return fallback
+
+
 def _local_readiness(row: dict[str, Any], registry: ModelRegistry,
                      target: ComfyTarget | None, schema: dict[str, Any] | None,
                      client: _InventoryClient | None = None) -> dict[str, Any]:
@@ -245,9 +261,10 @@ def _local_readiness(row: dict[str, Any], registry: ModelRegistry,
         if row["source"] == "ready-template" and row.get("registry_id"):
             try:
                 plan = resolve_comfy_models(client, registry, row["registry_id"], row["mode"])
-            except (ComfyModelMissing, KeyError, ValueError):
+            except (ComfyModelMissing, KeyError, ValueError) as exc:
                 return {**result, "reason": "required models missing or ambiguous",
-                        "fix": "Provide the catalog-declared model roles on the attached ComfyUI."}
+                        "fix": _readiness_fix(
+                            exc, "Provide the catalog-declared model roles on the attached ComfyUI.")}
             return {**result, "ready": True, "reason": "required model roles present (model bytes unverified)",
                     "fix": "", "models_present": sorted(plan["roles"].values()),
                     "model_roles": plan["roles"], "model_bytes": plan["model_bytes"]}
@@ -260,7 +277,8 @@ def _local_readiness(row: dict[str, Any], registry: ModelRegistry,
                 loaded = load_workflow_path(entries.bundle_path(entry), scratch, comfy_url=target.url)
                 entries.target_schema(entry, loaded.resolved.workflow, client)
         except (OSError, ValueError, KeyError, ProductionEngineError) as exc:
-            return {**result, "reason": str(exc), "fix": "Provide the workflow's required nodes and models on the attached ComfyUI."}
+            return {**result, "reason": str(exc), "fix": _readiness_fix(
+                exc, "Provide the workflow's required nodes and models on the attached ComfyUI.")}
         return {**result, "ready": True, "reason": "workflow nodes and model references present (model bytes unverified)",
                 "fix": "", "models_present": sorted({need["value"] for need in entry["needs"] if need.get("value")}),
                 "model_bytes": "unverified_target_inventory"}
@@ -279,7 +297,8 @@ def _local_readiness(row: dict[str, Any], registry: ModelRegistry,
         roles = sorted(exc.failures)
         requirements = [f"{role} ({' or '.join(spec.model_roles[role].names)})" for role in roles]
         return {**result, "reason": "required models missing or ambiguous", "missing_roles": roles,
-                "fix": "Provide exactly one declared choice per role in the attached ComfyUI: " + "; ".join(requirements) + "."}
+                "fix": _readiness_fix(exc, "Provide exactly one declared choice per role in the "
+                    "attached ComfyUI: " + "; ".join(requirements) + ".")}
     except Exception:  # Do not expose endpoint or resolver exception contents.
         return {**result, "reason": "target model probe unavailable",
                 "fix": "Check the attached ComfyUI /object_info model inventory."}

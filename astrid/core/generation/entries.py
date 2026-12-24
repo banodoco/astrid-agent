@@ -330,7 +330,20 @@ def find_entry(entry_id: str, *, owner: str | None = None,
 
     Two packs may contribute one short id. Without ``owner`` that is ambiguous and refused;
     with it, only that pack's row matches, so the pin's owner is never swapped for another.
+
+    Packs are admitted once for this lookup: the nested scope is a no-op inside a
+    caller-owned scope, so a scoped generation request keeps its single walk and
+    observable edits; a standalone lookup gains the same one-walk bound without
+    retaining the inventory after it returns.
     """
+    from astrid.core.pack.discovery import pack_discovery_scope
+
+    with pack_discovery_scope():
+        return _find_entry(entry_id, owner=owner, _discovery=_discovery)
+
+
+def _find_entry(entry_id: str, *, owner: str | None = None,
+                _discovery: _EntryDiscovery | None = None) -> dict[str, Any] | None:
     users = _discovery.users() if _discovery is not None else user_entries()
     declared = _discovery.actions() if _discovery is not None else action_entries()
     matches = [entry for entry in users if entry['id'] == entry_id

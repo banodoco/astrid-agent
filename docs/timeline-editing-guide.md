@@ -113,12 +113,14 @@ verified file; an existing track of the wrong kind refuses.
 
 ## Helpers
 
-- **`t.add(path, at=, hold=, track=, id=)`**: image, video or audio, at `at`
+- **`t.add(path, at=, hold=, track=, id=, label=)`**: image, video or audio, at `at`
   timeline seconds. With `hold=N` a still lasts N seconds and a video or
   audio file plays source seconds 0 to N (read it back);
   without `hold` a video or audio file plays its verified duration.
-  `.trim(in, out)` then sets the source window.
-- **`t.add_text(text, at=, hold=, track="titles", id=)`**: plain text at `at`
+  `.trim(in, out)` then sets the source window. `label=` names the clip;
+  without it the editor generates a name. It is not supported for still
+  images inside a shot.
+- **`t.add_text(text, at=, hold=, track="titles", id=, subtitle=)`**: plain text at `at`
   timeline seconds for `hold` seconds. A missing track is created above
   the top picture track, so the text paints over the picture; an existing
   track is used where it is, never moved. It takes no position or style
