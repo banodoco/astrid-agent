@@ -11520,16 +11520,11 @@ class GenericPackHost:
         Only a job whose own admission names a generation session is served by
         the retained interpreter; every other job keeps today's verified
         per-task route, so an absent tuple is not an error. A definition that
-        launches its own process for every job (a manifest ``command``) cannot
-        be served by a retained interpreter, so it is refused here and stays on
-        the verified route rather than being half-served.
+        declares its own per-job ``command`` is served here too: the retained
+        child executes the admitted definition in-process, so the definition's
+        argv — not a second interpreter — is the only process the job adds.
         """
         if self._admitted_generation_session(task_data) is None:
-            return None
-        if record.definition.command is not None:
-            _LOGGER.info(
-                "capability %s declares a per-job command; keeping the verified route", record.id
-            )
             return None
         return self.prepare_generation_session(
             capability_id=record.id, **self._generation_session_context(task_data)

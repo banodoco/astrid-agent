@@ -112,12 +112,12 @@ def _production_pack(tmp_path: Path):
 
 
 def _production_task(*, task_id: str, attempt_id: str, value: str,
-                     generation_session: dict | None) -> dict:
+                     generation_session: dict | None, capability: str = "sp3prod.render") -> dict:
     """One Runtime task envelope, as the pod host admits it."""
     outer = {"spec": {"inputs": {"value": value}}}
     if generation_session is not None:
         outer["generation_session"] = generation_session
-    return {"task": {"id": task_id, "capability": "sp3prod.render", "project_id": "demo",
+    return {"task": {"id": task_id, "capability": capability, "project_id": "demo",
                      "attempt_id": attempt_id, "fence": 1, "spec": outer}}
 
 
@@ -355,5 +355,125 @@ def test_sp3_run_task_serves_a_named_generation_session_without_a_second_python(
         assert len(child_launches) == 1
         assert len(job_launches) == 1
         assert "astrid.core.execution.generic_host_worker" in job_launches[0]
+    finally:
+        host.shutdown()
+
+
+#: A command-declaring action: the definition launches its own argv for every
+#: job (the shape ``vibecomfy.run`` carries). A per-job worker would start one
+#: interpreter for the definition; the retained child runs it in-process, so
+#: the definition's own argv is the only process the job adds. One line, because
+#: a manifest ``argv`` item is a single line (the v3 schema's ``non_blank``).
+COMMAND_ACTION = (
+    "import hashlib, sys; from pathlib import Path; "
+    "value = sys.argv[1]; payload = ('command:' + value).encode(); "
+    "target = Path(sys.argv[2]); target.parent.mkdir(parents=True, exist_ok=True); "
+    "target.write_bytes(payload); print('command stdout ' + value)"
+)
+
+
+def _command_pack(tmp_path: Path):
+    """One pack whose action declares its own per-job ``command`` argv."""
+    root = tmp_path / "packs" / "sp3cmd"
+    declaration = {
+        "description": "A command action that launches its own argv per job.",
+        "invocation": {"kind": "command", "command": {"argv": [
+            "{python_exec}", "-c", COMMAND_ACTION, "{value}", "{out}/answer.txt"]}},
+        "inputs": [{"name": "value", "type": "string", "required": False, "default": "default"}],
+        "outputs": [{"name": "answer", "type": "file", "mode": "create",
+                     "path_template": "{out}/answer.txt", "artifact_type": "text/plain"}],
+        "metadata": {"adapter_family": "cpu", "resource_keys": ["cpu"], "project_scope": "optional"},
+    }
+    root.mkdir(parents=True)
+    (root / "pack.yaml").write_text(yaml.safe_dump({
+        "schema_version": 3, "id": "sp3cmd", "name": "Sp3 Command", "version": "1.0.0",
+        "pack_api": "2.0", "permissions": [{"id": "subprocess", "reason": "Runs its own argv."}],
+        "actions": {"render": declaration}}))
+    from tests.test_generic_host import FakeRuntime
+
+    runtime = FakeRuntime()
+    host = GenericPackHost(pack_roots=[root], client=runtime, executor_id="sp3-owner")
+    assert host.discover()
+    host.admit(capability_kind="executor", capability_id="sp3cmd.render")
+    return root, host, runtime
+
+
+def test_sp3_a_command_declaring_definition_is_served_by_the_retained_child(tmp_path, monkeypatch):
+    """A definition with its own per-job ``command`` is admitted to the retained child.
+
+    ``_open_generation_session`` used to refuse any definition whose manifest
+    declared a ``command``. The retained child executes the admitted definition
+    in-process, so the command describes the job's argv, not a second
+    interpreter: two ``run_task`` jobs naming one session are served by that one
+    child (one ``popen_owned_group``), and the command's declared output is
+    custodied. A job whose admission names no session is refused nothing — it
+    keeps today's verified cold route — and an incomplete tuple still fails closed.
+    """
+    root, host, runtime = _command_pack(tmp_path)
+    record = host.capabilities["sp3cmd.render"]
+    assert record.definition.command is not None
+    session = {
+        "root": str(Path(generic_host.__file__).resolve().parents[3]),
+        "python": sys.executable,
+        "owner_dir": str(tmp_path / "generation-owner"),
+        "source_digest": "source-1",
+        "config_digest": "config-1",
+        "readiness_timeout": 60.0,
+        "release_timeout": 30.0,
+    }
+    # A job whose admission names no session keeps today's verified cold route.
+    assert host._open_generation_session(task_data={"id": "sp3-cold"}, record=record) is None
+    # A tuple that is present but incomplete fails closed rather than running cold.
+    with pytest.raises(generic_host.HostError, match="missing explicit fields"):
+        host._open_generation_session(
+            task_data={"generation_session": {**session, "root": ""}}, record=record)
+
+    child_launches: list[list[str]] = []
+    job_launches: list[list[str]] = []
+    launch_child = generic_host.popen_owned_group
+    launch_job = generic_host.spawn_task_scope
+
+    def counting_child(argv, **kwargs):
+        child_launches.append(list(argv))
+        return launch_child(argv, **kwargs)
+
+    def counting_job(argv, **kwargs):
+        job_launches.append(list(argv))
+        return launch_job(argv, **kwargs)
+
+    monkeypatch.setattr(generic_host, "popen_owned_group", counting_child)
+    monkeypatch.setattr(generic_host, "spawn_task_scope", counting_job)
+    host.register()
+
+    def run(ordinal: int, value: str, *, named: bool) -> dict:
+        task = _production_task(task_id=f"sp3-cmd-{ordinal}", attempt_id=f"sp3-cmd-attempt-{ordinal}",
+                                value=value, generation_session=session if named else None,
+                                capability="sp3cmd.render")
+        runtime.tasks[task["task"]["id"]] = task
+        assert host.run_task(task, lease_token="lease")["task"]["status"] == "completed"
+        return runtime.settlements[-1][2]["result"]
+
+    try:
+        first = run(1, "one", named=True)
+        second = run(2, "two", named=True)
+
+        # One retained interpreter served both jobs; neither started a worker.
+        assert len(child_launches) == 1, child_launches
+        assert child_launches[0][4:6] == ["astrid.core.execution.generic_host_worker", "--generation-session"]
+        assert job_launches == []
+        assert first["process_evidence"]["process_id"] == second["process_evidence"]["process_id"]
+        assert first["process_evidence"]["process_id"] == host.managed_tool_session.current_adapter.process.pid
+        assert host.managed_tool_session.current_adapter.jobs == 2
+        # Each job's own command produced its declared output, and it was custodied.
+        assert {row["data"] for row in runtime.uploaded_objects.values()} >= {b"command:one", b"command:two"}
+        assert [row.get("name") for row in runtime.settlements[0][2]["outputs"]] == ["answer"]
+
+        # A job that names no session keeps the verified per-job route: it starts
+        # a worker, while the retained child stays the only session process.
+        run(3, "three", named=False)
+        assert len(child_launches) == 1
+        assert len(job_launches) == 1
+        assert any("astrid.core.execution.generic_host_worker" in part for part in job_launches[0])
+        assert any(row["data"] == b"command:three" for row in runtime.uploaded_objects.values())
     finally:
         host.shutdown()
