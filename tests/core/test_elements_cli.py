@@ -126,6 +126,60 @@ class ElementsCliTest(unittest.TestCase):
         )
         return pack_root
 
+    def write_legacy_v2_pack(self, root: Path) -> Path:
+        """A ``schema_version: 2`` pack whose element source lives at ``elements/<kind>/<id>/``.
+
+        Mirrors :meth:`write_custom_pack`'s element bodies in the v1/v2 folder
+        layout that ``_cmd_new``'s non-v3 branch and
+        ``astrid.core.pack.walkers.iter_element_roots`` discover: no ``rendering``
+        declaration, and the pack-declared ``widgets`` kind under
+        ``extensions.elements.kinds``.
+        """
+        pack_root = root / "demo"
+        pack_root.mkdir(parents=True)
+        (pack_root / "pack.yaml").write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "id": "demo",
+                    "name": "Demo Pack",
+                    "version": "0.1.0",
+                    "documentation": {"kind": "none", "reason": "element CLI test pack"},
+                    "extensions": {
+                        "elements": {
+                            "kinds": [
+                                {"id": "widgets", "singular": "widget"},
+                            ]
+                        }
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        element_root = pack_root / "elements" / "widgets" / "glow"
+        element_root.mkdir(parents=True)
+        (element_root / "component.tsx").write_text(
+            "export default function Glow() { return null; }\n",
+            encoding="utf-8",
+        )
+        (element_root / "element.yaml").write_text(
+            json.dumps(
+                {
+                    "id": "glow",
+                    "kind": "widget",
+                    "pack_id": "demo",
+                    "metadata": {"label": "Glow"},
+                    "schema": {"type": "object"},
+                    "defaults": {"enabled": True},
+                    "dependencies": {"js_packages": [], "python_requirements": []},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return root
+
     def test_compile_emits_the_module_admit_would_publish(self) -> None:
         module = b"export default function Glow() { return null; }\n"
         with tempfile.TemporaryDirectory() as tmp:
@@ -383,6 +437,47 @@ class ElementsCliTest(unittest.TestCase):
         self.assertEqual(result, 2)
         self.assertEqual(stdout, "")
         self.assertIn("element kind must be one of [effects, animations, transitions, widgets]", stderr)
+
+    def test_non_v3_pack_is_quarantined_before_non_v3_element_roots(self) -> None:
+        """The non-v3 element CLI path is unreachable: discovery drops the pack.
+
+        Documents the RS1.2 coverage gap around
+        ``astrid.core.pack.walkers.iter_element_roots``' non-v3 branch. A
+        ``schema_version: 2`` pack root is refused by discovery
+        (``discover_packs`` -> ``loader._isolate_incompatible_packs``), so the
+        pack-declared ``widgets`` kind never registers and no element CLI
+        invocation ever loads ``<pack-root>/elements/<kind>/<id>/``. Loading the
+        same pack directly (``load_pack_manifest`` +
+        ``_load_pack_elements_with_diagnostics``) does yield ``widgets/glow``, so
+        the gap is discovery's v2 quarantine, not the walker.
+
+        The gap is asserted here as the current contract because a skipped or
+        expected-failure test would hide it (``tests/lanes.py`` rejects both).
+        Restoring v2 discovery is therefore a deliberate change: this test goes
+        red and the non-v3 CLI coverage belongs beside it.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            pack_root = self.write_legacy_v2_pack(Path(tmp))
+
+            with self.assertLogs("astrid.core.pack.loader", level="WARNING") as logs:
+                result, stdout, stderr = self.capture(
+                    ["--refresh", "--pack-root", str(pack_root), "list", "--json"]
+                )
+            self.assertEqual(result, 0, stderr)
+            demo_ids = [
+                item["id"] for item in json.loads(stdout)["elements"] if item.get("pack_id") == "demo"
+            ]
+            self.assertEqual(demo_ids, [])
+            self.assertTrue(
+                any("quarantined" in line and "demo" in line for line in logs.output),
+                logs.output,
+            )
+
+            result, stdout, stderr = self.capture(
+                ["--refresh", "--pack-root", str(pack_root), "validate", "widget", "glow"]
+            )
+            self.assertEqual(result, 2)
+            self.assertIn("element kind must be one of", stderr)
 
 if __name__ == "__main__":
     unittest.main()
