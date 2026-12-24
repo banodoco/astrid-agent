@@ -1271,6 +1271,59 @@ class OperatorDeclaration:
     def ref(self) -> str:
         return f"{self.name}@{self.version}"
 
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"name": self.name, "version": self.version}
+        if self.inputs:
+            out["inputs"] = list(self.inputs)
+        if self.io:
+            out["io"] = self.io
+        if self.randomness is not None:
+            out["randomness"] = self.randomness
+        if self.digest is not None:
+            out["digest"] = self.digest
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "OperatorDeclaration":
+        """Parse an operator declaration, refusing unknown fields by name.
+
+        Purity is enforced by :func:`validate_operator` through
+        ``__post_init__``, so a manifest that declares I/O or undeclared
+        randomness is refused here rather than at first use.
+        """
+        _require_exact_fields(
+            data, ("name", "version", "inputs", "io", "randomness", "digest"),
+            where="operator", required=("name",),
+        )
+        inputs = data.get("inputs", ())
+        if isinstance(inputs, (str, bytes)) or not isinstance(inputs, Sequence):
+            raise _refuse(
+                MALFORMED_FIELD,
+                f"operator.inputs must be an array of names, got {type(inputs).__name__}",
+                controls=("inputs",),
+                fix="declare the operator's named inputs as a list",
+            )
+        io = data.get("io", False)
+        if not isinstance(io, bool):
+            raise _refuse(
+                COERCION_REFUSED,
+                f"operator.io must be a boolean, got {type(io).__name__} ({io!r})",
+                controls=("io",),
+                fix="declare io as true or false",
+            )
+        randomness = data.get("randomness")
+        return cls(
+            name=_require_str(data["name"], field="operator.name"),
+            version=_require_str(data.get("version", "1"), field="operator.version"),
+            inputs=tuple(_require_str(item, field=f"operator.inputs[{index}]")
+                         for index, item in enumerate(inputs)),
+            io=io,
+            randomness=(_require_str(randomness, field="operator.randomness")
+                        if randomness is not None else None),
+            digest=(_require_str(data["digest"], field="operator.digest")
+                    if data.get("digest") is not None else None),
+        )
+
 
 def operator(
     *,
@@ -1566,6 +1619,23 @@ class SamplingSpec:
             "outside": self.outside,
         }
 
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "SamplingSpec":
+        """Parse a sampling spec, refusing unknown fields and never coercing.
+
+        ``cells`` is required: the grouping is host data, so a parse never
+        invents one. Every other field keeps its declared default when absent.
+        """
+        fields = (
+            "stage", "axis", "origin", "cells", "reduction", "interpolation",
+            "event_assignment", "precision", "held", "kept", "padded", "outside",
+        )
+        _require_exact_fields(data, fields, where="sampling", required=("cells",))
+        return cls(
+            **{name: _require_str(data[name], field=f"sampling.{name}")
+               for name in fields if name in data}
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class Lowering:
@@ -1622,6 +1692,18 @@ class Lowering:
             out["custom_ref"] = self.custom_ref
         return out
 
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "Lowering":
+        """Parse a lowering, refusing unknown fields and never coercing."""
+        _require_exact_fields(data, ("preset", "custom_ref"), where="lowering", required=("preset",))
+        return cls(
+            preset=_require_str(data["preset"], field="lowering.preset"),
+            custom_ref=(
+                _require_str(data["custom_ref"], field="lowering.custom_ref")
+                if data.get("custom_ref") is not None else None
+            ),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class TargetDescriptor:
@@ -1645,3 +1727,37 @@ class TargetDescriptor:
             "sampling": self.sampling.to_dict(),
             "lowering": self.lowering.to_dict(),
         }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "TargetDescriptor":
+        """Parse a pack target descriptor; unknown fields refuse **by name**.
+
+        ``target`` and ``sampling`` are both required — a target is a namespaced,
+        versioned reference and its grouping is host data — so a manifest cannot
+        declare a target the SDK would have to complete on the host's behalf.
+        """
+        _require_exact_fields(
+            data, ("target", "sampling", "lowering"),
+            where="target_descriptor", required=("target", "sampling"),
+        )
+        sampling = data["sampling"]
+        if not isinstance(sampling, Mapping):
+            raise _refuse(
+                MALFORMED_FIELD,
+                f"target_descriptor.sampling must be an object, got {type(sampling).__name__}",
+                controls=("sampling",),
+                fix="declare the sampling spec as an object",
+            )
+        lowering = data.get("lowering")
+        if lowering is not None and not isinstance(lowering, Mapping):
+            raise _refuse(
+                MALFORMED_FIELD,
+                f"target_descriptor.lowering must be an object, got {type(lowering).__name__}",
+                controls=("lowering",),
+                fix="declare the lowering as an object",
+            )
+        return cls(
+            target=_require_str(data["target"], field="target_descriptor.target"),
+            sampling=SamplingSpec.from_dict(sampling),
+            lowering=Lowering.from_dict(lowering) if lowering is not None else Lowering(),
+        )

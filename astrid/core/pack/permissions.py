@@ -137,6 +137,8 @@ def _optional_pack_extensions(
         "schemas",
         "artifact_types",
         "astrid",
+        "target",
+        "operator",
     }
     unknown_keys = sorted(set(data) - allowed_keys)
     if unknown_keys:
@@ -177,6 +179,16 @@ def _optional_pack_extensions(
         normalized["artifact_types"] = _normalize_artifact_types(
             data["artifact_types"],
             path=f"{path}.artifact_types",
+        )
+    if "target" in data:
+        normalized["target"] = _normalize_target_extensions(
+            data["target"],
+            path=f"{path}.target",
+        )
+    if "operator" in data:
+        normalized["operator"] = _normalize_operator_extensions(
+            data["operator"],
+            path=f"{path}.operator",
         )
     if "astrid" in data:
         normalized["astrid"] = _normalize_json_object(
@@ -452,6 +464,85 @@ def _normalize_timeline_extensions(value: Any, *, path: str) -> dict[str, Any]:
             data["kinds"],
             path=f"{path}.kinds",
         )
+    return normalized
+
+
+def _normalize_target_extensions(value: Any, *, path: str) -> dict[str, Any]:
+    """Normalize ``extensions.target`` — the pack-owned ``target`` extension point.
+
+    The descriptors are the SDK's :class:`astrid.sdk.signals.TargetDescriptor`: a
+    namespaced, versioned target id with its sampling spec and lowering. Declaring
+    them here lets a pack surface targets through agent discovery with no core
+    target kind and no new core adapter.
+    """
+    data = _require_mapping(value, path)
+    allowed_keys = {"targets"}
+    unknown_keys = sorted(set(data) - allowed_keys)
+    if unknown_keys:
+        raise PackValidationError(f"{path} has unknown field(s): {', '.join(unknown_keys)}")
+
+    normalized: dict[str, Any] = {}
+    if "targets" in data:
+        normalized["targets"] = _normalize_target_descriptors(
+            data["targets"],
+            path=f"{path}.targets",
+        )
+    return normalized
+
+
+def _normalize_target_descriptors(value: Any, *, path: str) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        raise PackValidationError(f"{path} must be an array")
+
+    from astrid.sdk.signals import SignalContractError, TargetDescriptor
+
+    normalized: list[dict[str, Any]] = []
+    for index, raw_target in enumerate(value):
+        target_path = f"{path}[{index}]"
+        target = _require_mapping(raw_target, target_path)
+        try:
+            normalized.append(TargetDescriptor.from_dict(target).to_dict())
+        except SignalContractError as exc:
+            raise PackValidationError(f"{target_path}: {exc}") from exc
+    return normalized
+
+
+def _normalize_operator_extensions(value: Any, *, path: str) -> dict[str, Any]:
+    """Normalize ``extensions.operator`` — the pack-owned ``operator`` extension point.
+
+    The declarations are the SDK's :class:`astrid.sdk.signals.OperatorDeclaration`,
+    so a pack can name its pure operators in ``pack.yaml`` and discovery reports
+    them without the core gaining a kind.
+    """
+    data = _require_mapping(value, path)
+    allowed_keys = {"operators"}
+    unknown_keys = sorted(set(data) - allowed_keys)
+    if unknown_keys:
+        raise PackValidationError(f"{path} has unknown field(s): {', '.join(unknown_keys)}")
+
+    normalized: dict[str, Any] = {}
+    if "operators" in data:
+        normalized["operators"] = _normalize_operator_declarations(
+            data["operators"],
+            path=f"{path}.operators",
+        )
+    return normalized
+
+
+def _normalize_operator_declarations(value: Any, *, path: str) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        raise PackValidationError(f"{path} must be an array")
+
+    from astrid.sdk.signals import OperatorDeclaration, SignalContractError
+
+    normalized: list[dict[str, Any]] = []
+    for index, raw_operator in enumerate(value):
+        operator_path = f"{path}[{index}]"
+        declaration = _require_mapping(raw_operator, operator_path)
+        try:
+            normalized.append(OperatorDeclaration.from_dict(declaration).to_dict())
+        except SignalContractError as exc:
+            raise PackValidationError(f"{operator_path}: {exc}") from exc
     return normalized
 
 

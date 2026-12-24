@@ -260,11 +260,38 @@ def _generation_mode_record(descriptor: Any) -> dict[str, Any]:
     )
 
 
+def _pack_signal_records(
+    discovered_packs: tuple[Any, ...], key: str, item_key: str,
+) -> tuple[dict[str, Any], ...]:
+    """Collect one pack-declared ``extensions`` list, keeping the pack namespace.
+
+    Every record carries ``pack_id`` beside its own id, so a pack-namespaced
+    target or operator is never attributed to the wrong pack and two packs can
+    declare the same local name. It reads the normalized ``pack.extensions``
+    mapping generically, so a new extension point needs no core adapter.
+    """
+    records: list[dict[str, Any]] = []
+    for discovered_pack in discovered_packs:
+        pack = discovered_pack.pack
+        section = pack.extensions.get(key)
+        if not isinstance(section, dict):
+            continue
+        declared = section.get(item_key)
+        if not isinstance(declared, list):
+            continue
+        for descriptor in declared:
+            if isinstance(descriptor, dict):
+                records.append(_json_safe_mapping({"pack_id": pack.id, **descriptor}))
+    return tuple(records)
+
+
 def _build_discovery_metadata(
     discovered_packs: tuple[Any, ...],
     *,
     element_registry: Any,
 ) -> tuple[
+    tuple[dict[str, Any], ...],
+    tuple[dict[str, Any], ...],
     tuple[dict[str, Any], ...],
     tuple[dict[str, Any], ...],
     tuple[dict[str, Any], ...],
@@ -322,12 +349,17 @@ def _build_discovery_metadata(
     generation_modes = tuple(
         _generation_mode_record(descriptor) for descriptor in taxonomy_registry.mode_descriptors()
     )
+
+    targets = _pack_signal_records(discovered_packs, "target", "targets")
+    operators = _pack_signal_records(discovered_packs, "operator", "operators")
     return (
         packs,
         generation_backends,
         element_kinds,
         generation_features,
         generation_modes,
+        targets,
+        operators,
     )
 
 

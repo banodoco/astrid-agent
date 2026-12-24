@@ -77,6 +77,8 @@ from astrid.core.pack.permissions import (
     _normalize_rendering_extensions,
     _normalize_rendering_manifest_paths,
     _normalize_timeline_extensions,
+    _normalize_target_extensions,
+    _normalize_operator_extensions,
     _normalize_timeline_kinds,
     _optional_pack_aliases,
     _optional_pack_extensions,
