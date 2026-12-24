@@ -13,6 +13,9 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Mapping, TypedDict
 
+from astrid.core.pack.provider_admission import resource_rank
+
+
 from .engine_facts import facts
 from .timing import ContinuationTiming, frame_index, plan_continuation, smallest_h3_run_at_least
 
@@ -1000,14 +1003,24 @@ def _branch_specs(branches: Any) -> tuple[Mapping[str, Any], ...]:
 
 
 def _ordered_socket_providers(document: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Dependencies first, then the host-fixed resource order — never the pack id.
+
+    The rank comes from the sealed footprint (:mod:`provider_admission` owns
+    ``RESOURCE_ORDER``), so renaming a pack cannot move its lowering past another
+    resource type, and two writers that tie on one resource were refused at
+    admission unless their manifest declared which sits outside.
+    """
     pending = {row['id']: row for row in document['providers'] if row['id'] in document['selected']}
+    rank = {owner: min((resource_rank(write['surface']), write['surface'])
+                       for write in footprint['writes']) if footprint['writes'] else None
+            for owner, footprint in document['footprints'].items()}
     result = []
     while pending:
         ready = [key for key, row in pending.items()
                  if not set(row['fields'].get('dependencies', ())).intersection(pending)]
         if not ready:
             raise ValueError(f"provider dependency cycle: {', '.join(sorted(pending))}")
-        for key in sorted(ready):
+        for key in sorted(ready, key=lambda key: (rank.get(key) is None, rank.get(key), key)):
             result.append(pending.pop(key))
     return result
 

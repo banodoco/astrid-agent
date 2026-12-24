@@ -453,9 +453,18 @@ def snapshot_from_job(job: Mapping[str, Any], *, validate_facts: bool = True) ->
 
 
 def validate_snapshot_job(snapshot: ContributionSnapshot, job: Mapping[str, Any]) -> None:
-    """Check facts after malformed-binding diagnostics, before graph emission."""
+    """Check facts after malformed-binding diagnostics, before graph emission.
+
+    Everything the request determines is re-derived and compared. The host's own
+    execution observation is not derived from a request, so the facts recorded at
+    admission are the ones compared, rather than the observation being dropped
+    the moment the admitted snapshot is read back.
+    """
     facts, kinds, conditions = job_snapshot_facts(job)
-    facts['parameters'] = snapshot.document['job_facts'].get('parameters', {})
+    recorded = thaw(snapshot.document['job_facts'])
+    facts['parameters'] = recorded.get('parameters', {})
+    if 'observed_writes' in recorded:
+        facts['observed_writes'] = recorded['observed_writes']
     if freeze(facts) != snapshot.document['job_facts'] or set(conditions) != set(snapshot.document['requirement_conditions']):
         raise ValueError('resolved job does not match its admitted contribution snapshot')
     if not set(kinds).issubset(snapshot.document['used_kinds']):
