@@ -1,0 +1,25 @@
+module: /home/ec2-user/work/oh3.2/astrid/packs/h3_av/shared/references.py
+  ok      E08 three projections share one identity
+  ok      E08 the tokenizer projection runs before encode
+  ok      E08 a projection cannot claim another mechanism coordinate system  [ReferenceContractError: tokenizer projection: declares coordinate system 'frame'; declare the 'clip_time' coordinate system this mechanism speaks]
+  ok      E09 the same asset declared twice is two identities
+  ok      E10 a duplicate declaration is a retained take, not a truncation
+  ok      E10 removal and retry keep every take
+  ok      E11 equal timestamps in unrelated domains are not collapsed
+  ok      E12 a multi-output lowering is admitted all-or-nothing
+  ok      E12 a missing declared slot refuses the whole lowering  [ReferenceContractError: mmh3.reference: declared slot(s) ['latents'] were not produced; produce every declared slot or refuse the lowering]
+  ok      E12 an undeclared output is refused as arbitrary latents  [ReferenceContractError: mmh3.reference: undeclared output(s) ['latents'] were produced; declare every output slot; undeclared latent outputs are refused]
+  ok      E13 an asset on a non-model lowering is admitted
+  ok      E13 (legacy) the wire format refuses an asset on a non-model lowering  [ValueError: fixture.pack.fixture.asset_in: asset input requires a declared model socket parameter]
+  ok      CLIP, VAE and VIDEO are admitted as read-only sources
+  ok      a read-only source cannot be a declared output  [ReferenceContractError: pack.writeback: read-only source 'clip' is declared as an output; a read-only source may be read, never written]
+  ok      a handle read before its stage is refused  [ReferenceContractError: source: 'clip' is not valid at stage 'collect'; read it at stage 'encode' or later]
+  ok      holds combine with an elementwise min
+  ok      a hard zero stays zero
+  ok      no claim can un-hold another region
+  ok      video and audio are held separately
+  ok      a claim of the wrong length is refused  [ReferenceContractError: video hold: covers 6 ticks, not 4; hold exactly the sampler tick count, one value per tick]
+  ok      declaring after the pack is refused  [ReferenceContractError: registry: the layout is packed and frozen; declare before packing; nothing rebuilds the layout later]
+  ok      declaration order does not change the packed layout
+
+22/22 scenarios behave as the card requires

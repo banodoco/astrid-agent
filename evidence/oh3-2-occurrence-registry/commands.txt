@@ -1,0 +1,41 @@
+# Exact commands for this evidence bundle. Run from a worktree root.
+# Python env: bash scripts/worker-env/agent-setup.sh builds <worktree>.env (Python 3.13, `-e .[dev]`).
+
+# 1. Green: the card's focused proof.
+bash scripts/worker-env/agent-pytest.sh -q tests/core/pack/test_reference_occurrence_registry.py
+#    -> 35 passed in 4.33s              (pytest-green.txt)
+
+bash scripts/worker-env/agent-pytest.sh -q --collect-only tests/core/pack/test_reference_occurrence_registry.py
+#    -> 35 tests collected              (collect-only.txt)
+
+# 2. Red: the same conditions on the base revision, in a scratch worktree.
+git worktree add --detach /tmp/oh32-red 0433af4a6c75182a312a0c647170286ef8f3c175
+cp tests/core/pack/test_reference_occurrence_registry.py /tmp/oh32-red/tests/core/pack/
+cp evidence/oh3-2-occurrence-registry/red-green-scenarios.py /tmp/oh32-red/
+cd /tmp/oh32-red
+E=/home/ec2-user/work/oh3.2.env
+PYTHONPATH=/tmp/oh32-red:$E/vibecomfy $E/venv/bin/python -m pytest -q \
+  tests/core/pack/test_reference_occurrence_registry.py
+#    -> collection error: No module named 'astrid.packs.h3_av.shared.references'   (pytest-red.txt)
+
+# 3. Red/green: the card's cases as one list, on both revisions.
+#    PYTHONPATH wins over the env's editable install, so each run tests its own checkout.
+PYTHONPATH=/tmp/oh32-red:$E/vibecomfy $E/venv/bin/python red-green-scenarios.py
+#    -> 0/22 scenarios behave as the card requires; the contract module is absent  (scenarios-red.txt)
+cd /home/ec2-user/work/oh3.2
+PYTHONPATH=/home/ec2-user/work/oh3.2:$E/vibecomfy $E/venv/bin/python \
+  evidence/oh3-2-occurrence-registry/red-green-scenarios.py
+#    -> 22/22 scenarios behave as the card requires                                (scenarios-green.txt)
+
+# 4. The wire-format rule this card replaces, unchanged on both revisions.
+PYTHONPATH=<worktree>:$E/vibecomfy $E/venv/bin/python evidence/oh3-2-occurrence-registry/legacy-rule.py
+#    -> fixture.pack.fixture.asset_in: asset input requires a declared model socket parameter
+#       (legacy-rule.txt)
+
+# 5. Ruff on the changed Python files (repo config: line-length 100, select E4/E7/E9/F/I/BLE).
+$E/venv/bin/python -m ruff check astrid/packs/h3_av/shared/references.py \
+  tests/core/pack/test_reference_occurrence_registry.py
+#    -> All checks passed!
+
+# 6. Cleanup.
+git worktree remove --force /tmp/oh32-red
