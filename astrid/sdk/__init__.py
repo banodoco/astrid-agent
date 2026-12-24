@@ -111,6 +111,11 @@ _EXPORTS = {
     "require_targeted_execution_binding_support": ("execution_request", "require_targeted_execution_binding_support"),
 }
 
+# Submodules exported as modules rather than as one attribute of themselves.
+# ``signals`` is the Plan 149 authoring surface: a pack writes
+# ``from astrid.sdk import signals`` and receives the module itself.
+_MODULE_EXPORTS = frozenset({"signals"})
+
 _PRIVATE_EXPORTS = {
     "_apply_pack_permission_ids": ("discovery", "_apply_pack_permission_ids"),
     "_build_discovery_metadata": ("discovery", "_build_discovery_metadata"),
@@ -153,10 +158,12 @@ _PRIVATE_EXPORTS = {
     "_sdk_error_from_exception": ("exceptions", "_sdk_error_from_exception"),
 }
 
-__all__ = sorted(_EXPORTS)
+__all__ = sorted(set(_EXPORTS) | _MODULE_EXPORTS)
 
 
 def __getattr__(name: str):
+    if name in _MODULE_EXPORTS:
+        return importlib.import_module(f".{name}", __name__)
     target = _EXPORTS.get(name) or _PRIVATE_EXPORTS.get(name)
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

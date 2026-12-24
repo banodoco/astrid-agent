@@ -5,8 +5,8 @@ About ten lines of authoring code. It declares its time authority
 onset-accuracy claim: it reports the sample index of every peak above
 ``THRESHOLD``, at most one per 10 ms refractory window.
 
-See ``docs/packs/authoring-signals.md`` for why this import is the published
-spelling and why the pack import policy refuses it today.
+See ``docs/packs/authoring-signals.md`` for the published spelling of this
+import; ``astrid.sdk.signals`` is part of the frozen public surface.
 """
 
 from __future__ import annotations

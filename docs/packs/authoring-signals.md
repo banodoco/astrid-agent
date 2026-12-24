@@ -99,19 +99,12 @@ measured them. Your source declares `quantity` (`kick_onset`), `unit`
 (`normalized`) and `normalization` as distinct facts, so no consumer has to guess
 what a value means.
 
-> **Current state — your source cannot install yet.** The pack import policy
-> admits only the frozen `astrid.sdk` surface
-> (`frozenset(astrid.sdk.__all__)`), and the authoring module
-> `astrid.sdk.signals` is **not in it**, so `from astrid.sdk import signals` is
-> refused as a `deep_import`. Exposing it is a **core** change — one name in
-> `astrid/sdk/__init__.py` — which is out of scope for this card. The
-> documentation shows the correct authoring spelling; the fix is owned by the
-> SDK-polish work on Plan 149 (`MOD-2b` / `RS1`).
-> `tests/packs/test_author_docs_scenarios.py` pins the exact refusal
-> (`actions/peaks.py`, `astrid.sdk.signals`, `deep_import`) so the fix is
-> verifiable.
->
-> Everything else in this guide installs and validates today.
+> **Current state.** The pack import policy admits only the frozen `astrid.sdk`
+> surface (`frozenset(astrid.sdk.__all__)`), and the authoring module
+> `astrid.sdk.signals` is part of it: the SDK exposes `signals` as a whole
+> submodule, so `from astrid.sdk import signals` installs under the policy.
+> `tests/packs/test_author_docs_scenarios.py` pins that
+> (`actions/peaks.py`, `astrid.sdk.signals`) as import-clean.
 
 ## 2. A multi-input custom operator that survives a song swap
 
