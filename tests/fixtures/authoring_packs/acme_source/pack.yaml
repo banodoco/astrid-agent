@@ -1,0 +1,47 @@
+schema_version: 3
+id: acme_source
+name: Acme Signal Source
+version: 0.1.0
+pack_api: "2.0"
+status: experimental
+domain: media
+stability: experimental
+support: community
+visibility: visible
+description: >-
+  Author fixture for the "Author a signal pack" guide. Declares one short
+  custom signal source that turns decoded audio into kick events, and nothing
+  else. It touches no host or core file.
+documentation:
+  kind: none
+  reason: Author fixture; the published guide is docs/packs/authoring-signals.md.
+agent:
+  purpose: >-
+    Demonstrate the smallest honest routine a pack author writes to publish an
+    events signal: a pure function over decoded audio with a declared time
+    authority.
+actions:
+  peaks:
+    name: Peaks
+    version: "1.0"
+    description: Emit the sample index of every 16-bit peak above the detection threshold.
+    invocation:
+      kind: python
+      path: actions/peaks.py
+      function: peaks
+    inputs:
+      - name: pcm
+        type: string
+        required: true
+        description: Raw little-endian 16-bit mono PCM bytes to scan.
+      - name: sample_rate
+        type: integer
+        required: true
+        description: Sample rate of the decoded audio, in Hz.
+    outputs:
+      type: object
+      properties:
+        events: {type: array, items: {type: integer}}
+resources:
+  - kind: implementation
+    path: actions/peaks.py

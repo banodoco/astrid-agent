@@ -1,0 +1,33 @@
+schema_version: 3
+id: acme_ops
+name: Acme Operators
+version: 0.1.0
+pack_api: "2.0"
+status: experimental
+domain: media
+stability: experimental
+support: community
+visibility: visible
+description: >-
+  Author fixture for the "Author a signal pack" guide. Declares one multi-input
+  pure operator, registering it through the pack-owned ``operator`` extension
+  point so it reaches agent discovery with no core edit.
+documentation:
+  kind: none
+  reason: Author fixture; the published guide is docs/packs/authoring-signals.md.
+agent:
+  purpose: >-
+    Demonstrate a pure, multi-input operator that a creator composes inside a
+    binding's shape and that is recomputed against the current source after a
+    song swap.
+extensions:
+  operator:
+    operators:
+      - name: acme_ops.swell
+        version: "1"
+        inputs:
+          - primary
+          - sidechain
+resources:
+  - kind: implementation
+    path: shared/swell.py

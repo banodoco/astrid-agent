@@ -17,3 +17,6 @@ All pack authoring and reference docs live in this directory:
   populate, and validate packs.
 - **[pack-taxonomy.md](pack-taxonomy.md)** — Machine-readable pack
   classification fields (maturity, domain, origin, stability).
+- **[authoring-signals.md](authoring-signals.md)** — Authoring guide: publish a
+  custom signal source, a multi-input pure operator, and a pack-namespaced
+  target with zero core edits.

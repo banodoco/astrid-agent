@@ -1,0 +1,32 @@
+schema_version: 3
+id: acme_camrig
+name: Acme CamRig Target
+version: 0.1.0
+pack_api: "2.0"
+status: experimental
+domain: media
+stability: experimental
+support: community
+visibility: visible
+description: >-
+  Author fixture for the "Author a signal pack" guide. Registers one
+  pack-namespaced target through the pack-owned ``target`` extension point so
+  it appears in agent discovery (and, out of lane, the App inspector) from its
+  descriptor alone, with no core edit.
+documentation:
+  kind: none
+  reason: Author fixture; the published guide is docs/packs/authoring-signals.md.
+agent:
+  purpose: >-
+    Demonstrate a pack-namespaced, versioned target that owns its sampling spec
+    and lowering preset, so one signal projects onto it without the creator
+    choosing a reduction.
+extensions:
+  target:
+    targets:
+      - target: camrig.orbit@1
+        sampling:
+          cells: shots
+          reduction: center
+        lowering:
+          preset: scalar_per_frame
