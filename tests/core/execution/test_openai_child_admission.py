@@ -21,9 +21,9 @@ from astrid.core.contracts.binding import expand_command
 from astrid.core.execution._child_bridge import ChildBridgeError, task_resource
 from astrid.core.execution.generic_host import GenericPackHost, HostError, _admitted_task_spec
 from astrid.core.generation.storage_policy import OPENAI_IMAGE_STORAGE_POLICY
-from astrid.pack_api import VERSION as PACK_API_VERSION
 from tests.core.execution.test_generic_host_child_bridge_d18 import (
     PARENT,
+    V3_FIXTURE_HEADER,
     _claim_snapshot_task,
     _snapshot_task,
     bridge,
@@ -60,7 +60,7 @@ def _setup(world, *, root_object_ids=(), limits=None, allow_openai=True):
     (world.root / "actions").mkdir()
     (world.root / "actions/parent.py").write_text("def run():\n    return {}\n")
     (world.root / "pack.yaml").write_text(yaml.safe_dump({
-        "schema_version": 3, "pack_api": "%d.%d" % PACK_API_VERSION,
+        "schema_version": 3, **V3_FIXTURE_HEADER,
         "id": "bridge", "name": "G07 parent", "version": "1.0.0",
         "actions": {"parent": {"description": "Offline delegating parent", "inputs": [],
             "outputs": [], "invocation": {"kind": "python", "path": "actions/parent.py", "function": "run"}}},
