@@ -80,6 +80,7 @@ import colorsys
 import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any
 
 from astrid.core.receipts.canonical import canonical_json
@@ -135,7 +136,14 @@ LIVE_OSC_TIME_AUTHORITY = "live_osc_time_authority"
 NON_CONSTANT_SPEED = "non_constant_speed"
 MULTIPLE_PASSES = "multiple_passes"
 MALFORMED_FRAME_MAP = "malformed_frame_map"
-ONE_TO_MANY_FRAME_MAP = "one_to_many_canvas_to_sampled_map"
+ONE_TO_MANY_FRAME_MAP = "frame_map_not_one_to_one"
+"""The **one** code a canvas-to-sampled map is refused with — the exact spelling
+``CORE_GRAMMAR['refusal_code']`` carries in the host-neutral resource contract, so
+one condition never answers to two codes. A canvas frame that reads more than one
+sampled frame is refused with it unless the repeat is a declared hold; many canvas
+frames may read one sampled frame (the 48-to-24 fps map T04 needs), and a map that
+skips a visible canvas frame is refused, separately, as ``malformed_frame_map``."""
+UNKNOWN_EVENT_ASSIGNMENT = "unknown_event_assignment"
 
 # ---------------------------------------------------------------------------
 # Time authorities: the two v1 admits, the four names it refuses, and the
@@ -151,6 +159,11 @@ its own authority — but a value outside this tuple is refused by name."""
 
 EXACT_SYNC = "exact_sync"
 MOVEMENT_CURVE_NO_ONSET_CLAIM = "movement_curve_no_onset_claim"
+
+EVENT_ASSIGNMENTS: tuple[str, ...] = ("floor", "half_up")
+"""How a fractional canvas frame is assigned. The **target** owns this, never the
+producer: the pack declares the sampling spec (contract §5), so the consumer reads
+`event_assignment` from its own target descriptor. `floor` is the v1 default."""
 
 ADMISSION_BY_AUTHORITY: Mapping[str, str] = {
     DECODED_AUDIO: EXACT_SYNC,
@@ -213,11 +226,14 @@ class ColourTarget:
 
     ``reduction`` is required, so a caller can never fall back to an implicit
     reduction, and it is read from this descriptor alone — never from the signal.
+    ``event_assignment`` is **target-owned** too (contract §5): the pack declares
+    the sampling spec, so it is read here and never from the producer's declaration.
     """
 
     target: str
     reduction: str
     lowering: str = "events_per_frame"
+    event_assignment: str = "floor"
 
     def __post_init__(self) -> None:
         validate_target(self)
@@ -227,11 +243,12 @@ class ColourTarget:
             "target": self.target,
             "reduction": self.reduction,
             "lowering": self.lowering,
+            "event_assignment": self.event_assignment,
         }
 
 
 def validate_target(target: ColourTarget) -> None:
-    """The reducer belongs to the target, and the target must declare one."""
+    """The reducer and the event assignment belong to the target descriptor."""
     if target.reduction not in REDUCERS:
         raise _refuse(
             UNKNOWN_REDUCER,
@@ -246,6 +263,14 @@ def validate_target(target: ColourTarget) -> None:
             controls=(target.lowering, *LOWERING_PRESETS),
             fix="colour lowers to events_per_frame, or declares 'custom'",
         )
+    if target.event_assignment not in EVENT_ASSIGNMENTS:
+        raise _refuse(
+            UNKNOWN_EVENT_ASSIGNMENT,
+            f"target {target.target!r} declares event_assignment "
+            f"{target.event_assignment!r}",
+            controls=(target.event_assignment, *EVENT_ASSIGNMENTS),
+            fix="declare one of the permitted event assignments in the target descriptor",
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,13 +278,18 @@ class SourceClock:
     """The host's declared clock facts v1 exact sync is limited to.
 
     ``canvas_fps`` is the decoded output rate the colour is emitted at and
-    ``sampled_fps`` is the rate of the cells the host frame map names. A host that
-    knows the speed varies declares ``constant_speed=False`` rather than letting
-    the consumer assume a constant one.
+    ``sampled_fps`` is the rate of the cells the host frame map names. Both are
+    **rational**: a rate like ``24000/1001`` is expressed exactly as
+    ``Fraction(24000, 1001)``, never approximated by a float, because
+    ``_frame_of`` places a tick with exact rational arithmetic. A host that knows
+    the speed varies declares ``constant_speed=False`` rather than letting the
+    consumer assume a constant one. ``speed`` is a positive rational **playback
+    rate**: a clip played ``s`` times faster reaches a frame sooner, so placement
+    divides by it — the same direction the Steerable Motion timing fixture uses.
     """
 
-    canvas_fps: int
-    sampled_fps: int
+    canvas_fps: int | Fraction
+    sampled_fps: int | Fraction
     speed: RationalRate = RationalRate(1, 1)
     constant_speed: bool = True
     passes: int = 1
@@ -295,12 +325,20 @@ class SourceClock:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "canvas_fps": self.canvas_fps,
-            "sampled_fps": self.sampled_fps,
+            "canvas_fps": _rate_out(self.canvas_fps),
+            "sampled_fps": _rate_out(self.sampled_fps),
             "speed": list(self.speed.as_pair()),
             "constant_speed": self.constant_speed,
             "passes": self.passes,
         }
+
+
+def _rate_out(rate: int | Fraction) -> Any:
+    """A frame rate as a JSON scalar: an int, or an exact ``[numerator, denominator]``."""
+
+    if isinstance(rate, Fraction):
+        return [rate.numerator, rate.denominator]
+    return rate
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,26 +347,38 @@ class FrameMap:
 
     ``entries`` are ``(canvas_frame, sampled_frame)`` pairs and ``group_sizes`` is
     the host's own repeating grouping of the sampled frames. The map is **host
-    data**, so the consumer validates it — and refuses a one-to-many map by name —
-    before it samples anything: see :func:`validate_frame_map`.
+    data**, so the consumer validates it — and refuses a map that is not a function
+    of the canvas frame by name — before it samples anything: see
+    :func:`validate_frame_map`. ``holds`` names canvas frames whose repeat is
+    **declared** (the HP-4 form the plan admits): such a frame reads its first
+    sampled frame and the repeat is not an error.
     """
 
     entries: tuple[tuple[int, int], ...]
     group_sizes: tuple[int, ...] = H3_GROUP_SIZES
+    holds: tuple[int, ...] = ()
 
     @classmethod
     def each_canvas_frame(
-        cls, count: int, *, canvas_fps: int, sampled_fps: int
+        cls, count: int, *, canvas_fps: int | Fraction, sampled_fps: int | Fraction
     ) -> "FrameMap":
-        """The natural one-to-one map: every canvas frame reads its own sampled frame."""
+        """The natural map: every canvas frame reads the sampled frame it falls in.
+
+        Exact rational arithmetic, so a rational rate such as ``sampled_fps =
+        Fraction(24000, 1001)`` is expressed exactly rather than by a float.
+        """
+        canvas = Fraction(canvas_fps)
+        sampled = Fraction(sampled_fps)
         return cls(
             entries=tuple(
-                (frame, frame * sampled_fps // canvas_fps) for frame in range(count)
+                (frame, int(frame * sampled // canvas)) for frame in range(count)
             )
         )
 
     def canvas_frames(self) -> tuple[int, ...]:
-        return tuple(canvas for canvas, _ in self.entries)
+        """Every canvas frame the map covers, once each, in canvas order."""
+
+        return tuple(sorted({canvas for canvas, _ in self.entries}))
 
     def sampled_for(self, canvas_frame: int) -> int:
         for canvas, sampled in self.entries:
@@ -340,15 +390,21 @@ class FrameMap:
         return {
             "entries": [[canvas, sampled] for canvas, sampled in self.entries],
             "group_sizes": list(self.group_sizes),
+            "holds": list(self.holds),
         }
 
 
 def validate_frame_map(frame_map: FrameMap) -> None:
-    """Refuse a canvas-to-sampled map that is not a one-to-one function (T33).
+    """Refuse a canvas-to-sampled map that is not a function of the canvas frame.
 
-    The host supplies the map, and a **one-to-many** canvas-to-sampled map is
-    refused **by name** before any sampling happens. A well-formed one-to-one map
-    is accepted; many canvas frames may share one sampled cell.
+    One consistent rule (T33), shared with the Steerable Motion timing fixture and
+    the host-neutral resource contract: each canvas frame reads **exactly one**
+    sampled frame, and **many canvas frames may read one sampled frame** — that is
+    the 48-to-24 fps map T04 needs, and the direction a hold runs in, so it is
+    accepted. What is refused, with the one code :data:`ONE_TO_MANY_FRAME_MAP`, is a
+    canvas frame that reads more than one sampled frame **unless** the repeat is a
+    **declared** hold (:attr:`FrameMap.holds`), or a map that skips a visible canvas
+    frame. Runs before any sampling, so a malformed map never reaches the sampler.
     """
     if not frame_map.entries:
         raise _refuse(
@@ -367,7 +423,7 @@ def validate_frame_map(frame_map: FrameMap) -> None:
             controls=("group_sizes",),
             fix="supply the host's repeating group sizes as positive integers",
         )
-    sampled_by_canvas: dict[int, int] = {}
+    sampled_by_canvas: dict[int, list[int]] = {}
     for index, entry in enumerate(frame_map.entries):
         if len(tuple(entry)) != 2:
             raise _refuse(
@@ -391,22 +447,35 @@ def validate_frame_map(frame_map: FrameMap) -> None:
                 controls=(f"frame_map.entries[{index}]",),
                 fix="supply (canvas_frame, sampled_frame) integer pairs",
             )
-        previous = sampled_by_canvas.get(canvas)
-        if previous is not None and previous != sampled:
+        targets = sampled_by_canvas.setdefault(canvas, [])
+        if sampled not in targets:
+            targets.append(sampled)
+
+    # One canvas frame reads one sampled frame. A declared hold may read more.
+    for canvas in sorted(sampled_by_canvas):
+        targets = sampled_by_canvas[canvas]
+        if len(targets) > 1 and canvas not in frame_map.holds:
             raise _refuse(
                 ONE_TO_MANY_FRAME_MAP,
-                f"canvas frame {canvas} maps to both sampled frame {previous} and "
-                f"sampled frame {sampled}",
+                f"canvas frame {canvas} maps to sampled frames {targets}",
                 controls=(
                     f"canvas_frame={canvas}",
-                    f"sampled_frame={previous}",
-                    f"sampled_frame={sampled}",
+                    *(f"sampled_frame={sampled}" for sampled in targets),
                 ),
-                fix="give each canvas frame exactly one sampled frame: a one-to-many "
-                "canvas-to-sampled map has no single colour to emit",
+                fix="give each canvas frame exactly one sampled frame, or declare the "
+                "repeat as a hold: a one-to-many canvas-to-sampled map has no single "
+                "colour to emit",
             )
-        if previous is None:
-            sampled_by_canvas[canvas] = sampled
+
+    # Every canvas frame from 0 to the last one is covered, with no gap.
+    canvas_frames = sorted(sampled_by_canvas)
+    if canvas_frames != list(range(canvas_frames[-1] + 1)):
+        raise _refuse(
+            MALFORMED_FRAME_MAP,
+            f"frame map skips canvas frames; covered={canvas_frames}",
+            controls=("frame_map",),
+            fix="sweep every canvas frame; an unsampled frame has no cue to place",
+        )
 
 
 def validate_time_authority(authority: str, *, supported: Sequence[str] | None = None) -> None:
@@ -550,28 +619,57 @@ def _samples(envelope: SignalEnvelope) -> tuple[_Sample, ...]:
     )
 
 
-def _frame_of(tick: int, fps: int, clock: SourceClock, rate: RationalRate) -> int:
-    """Place a tick on a frame rate exactly, with ``event_assignment: floor``.
+def _frame_of(
+    tick: int,
+    fps: int | Fraction,
+    clock: SourceClock,
+    rate: RationalRate,
+    assignment: str,
+) -> int:
+    """Place a tick on a frame rate exactly, with the target's ``event_assignment``.
 
-    Exact integer arithmetic: the constant speed is applied as a rational, so a
-    half-frame lands on its floor rather than on a rounded millisecond.
+    The tick is on the signal's declared rational ``timebase`` (``rate``) — never on
+    ``observation_resolution`` — and the rate is applied as a **full rational**, its
+    denominator included, so ``[30000, 1001]`` places tick 30 on frame 30 rather
+    than on frame 0. ``speed`` is a positive rational playback rate, so a faster
+    clip reaches a frame sooner and the placement divides by it. Exact rational
+    arithmetic throughout: a half-frame lands on its floor rather than on a rounded
+    millisecond.
     """
     numerator, denominator = clock.speed.as_pair()
-    return (tick * denominator * fps) // (rate.numerator * numerator)
+    frame = (
+        Fraction(tick)
+        * Fraction(fps)
+        * rate.denominator
+        * denominator
+        / (rate.numerator * numerator)
+    )
+    if assignment == "floor":
+        return frame.numerator // frame.denominator
+    half_up = (2 * frame.numerator + frame.denominator) // (2 * frame.denominator)
+    return half_up
 
 
 def _cell_of(sampled_frame: int, group_sizes: Sequence[int]) -> int:
-    """The repeating group index that contains a sampled frame."""
-    position = sampled_frame % sum(group_sizes)
+    """The **global** group number that contains a sampled frame.
+
+    A position within the repeating pattern is not a group identity: under the
+    host's ``1,4,4,4,4`` grouping sampled frames 1 and 18 share pattern position 1,
+    so a pattern-local index would let one contaminate the other. The number is
+    ``block * len(group_sizes) + position`` — unique across the clip, and the same
+    blocks :func:`_group_frames` builds the cell's frames from.
+    """
+    period = sum(group_sizes)
+    block, position = divmod(sampled_frame, period)
     for cell, size in enumerate(group_sizes):
         if position < size:
-            return cell
+            return block * len(group_sizes) + cell
         position -= size
     raise AssertionError("group sizes must cover the sampled period")
 
 
 def _assign_samples(
-    samples: Sequence[_Sample], clock: SourceClock, rate: RationalRate
+    samples: Sequence[_Sample], clock: SourceClock, rate: RationalRate, assignment: str
 ) -> dict[int, tuple[_Sample, ...]]:
     """Assign every sample to its canvas frame, in (tick, lineage) order.
 
@@ -580,7 +678,7 @@ def _assign_samples(
     by_frame: dict[int, list[_Sample]] = {}
     for sample in sorted(samples, key=lambda item: (item.tick, item.lineage)):
         by_frame.setdefault(
-            _frame_of(sample.tick, clock.canvas_fps, clock, rate), []
+            _frame_of(sample.tick, clock.canvas_fps, clock, rate, assignment), []
         ).append(sample)
     return {frame: tuple(items) for frame, items in by_frame.items()}
 
@@ -660,32 +758,40 @@ def project_colour(
 
     The same envelope, target descriptor and frame map always produce the same
     bytes. The declared time authority is refused first, then the target's reducer
-    is read and validated, then the host frame map is refused if it is one-to-many —
-    and only then does any sampling happen.
+    and event assignment are read and validated, then the host frame map is refused
+    if it is not a function of the canvas frame — and only then does any sampling
+    happen. A sample that lands past the map's last visible canvas frame is honoured
+    under ``outside: clamp``: it joins the last visible frame exactly once, so no cue
+    is silently dropped and no padding frame is fired.
     """
     validate_time_authority(envelope.time_authority, supported=SUPPORTED_TIME_AUTHORITIES)
     validate_target(target)
     validate_frame_map(frame_map)
 
     rate = envelope.timebase.rate
-    by_frame = _assign_samples(_samples(envelope), clock, rate)
+    canvas_frames = frame_map.canvas_frames()
+    last_canvas = canvas_frames[-1]
+    # `outside: clamp` — a sample past the last visible canvas frame lands on the
+    # last visible frame, never in a padding cell beyond it.
+    placed: dict[int, list[_Sample]] = {}
+    for sample in sorted(_samples(envelope), key=lambda item: (item.tick, item.lineage)):
+        raw = _frame_of(
+            sample.tick, clock.canvas_fps, clock, rate, target.event_assignment
+        )
+        placed.setdefault(min(raw, last_canvas), []).append(sample)
 
     frames: list[ResolvedColourFrame] = []
     fired = 0
     held_value = 0.0
     fired_by_frame: dict[int, list[_Sample]] = {}
-    pending = sorted(by_frame)
-    pending_index = 0
-    for canvas_frame in sorted(canvas for canvas, _ in frame_map.entries):
-        # Every sample that has already fired joins its own sampled frame, so the
-        # projection is causal: a later event never changes an earlier frame.
-        while pending_index < len(pending) and pending[pending_index] <= canvas_frame:
-            for sample in by_frame[pending[pending_index]]:
-                fired_by_frame.setdefault(
-                    _frame_of(sample.tick, clock.sampled_fps, clock, rate), []
-                ).append(sample)
-            pending_index += 1
+    for canvas_frame in canvas_frames:
         sampled_frame = frame_map.sampled_for(canvas_frame)
+        # Every sample on this canvas frame joins its own sampled frame, so the
+        # projection is causal: a later event never changes an earlier frame.
+        lineage: list[str] = []
+        for sample in placed.get(canvas_frame, ()):
+            fired_by_frame.setdefault(sampled_frame, []).append(sample)
+            lineage.append(sample.lineage)
         cell = _cell_of(sampled_frame, frame_map.group_sizes)
         cell_frames = _group_frames(sampled_frame, frame_map.group_sizes)
         # The cell's coefficient is the target's reduction over one value per
@@ -697,7 +803,6 @@ def project_colour(
                 _cell_values(fired_by_frame, cell_frames, target.reduction),
                 target.reduction,
             )
-        lineage = tuple(sample.lineage for sample in by_frame.get(canvas_frame, ()))
         # Every event advances the state once, then the frame emits the final
         # colour: a cue is never deferred, and a collision still emits one colour.
         fired += len(lineage)
@@ -708,17 +813,18 @@ def project_colour(
                 cell=cell,
                 value=held_value,
                 color=_colour_hex(fired * _HUE_STEP_DEGREES, held_value),
-                lineage=lineage,
+                lineage=tuple(lineage),
             )
         )
 
+    admission = ADMISSION_BY_AUTHORITY[envelope.time_authority]
     return ColourProjection(
         target=target.target,
         reduction=target.reduction,
         lowering=target.lowering,
         time_authority=envelope.time_authority,
-        admission=ADMISSION_BY_AUTHORITY[envelope.time_authority],
-        onset_accuracy_claimed=False,
+        admission=admission,
+        onset_accuracy_claimed=admission == EXACT_SYNC,
         canvas_fps=clock.canvas_fps,
         sampled_fps=clock.sampled_fps,
         frames=tuple(frames),

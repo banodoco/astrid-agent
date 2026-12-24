@@ -48,6 +48,7 @@ from astrid.sdk.resource_contract import (
     resolve_target,
     run_steps,
     validate_dependency_graph,
+    validate_frame_map,
     validate_input_ref,
     validate_occurrence_id,
     validate_override,
@@ -172,13 +173,40 @@ def test_t33_one_to_many_map_is_refused_by_name_before_sampling():
     assert sampler.calls == 0
 
 
-def test_t33_many_to_one_map_is_refused_by_the_same_rule():
+def test_t33_many_to_one_map_is_accepted_when_each_canvas_frame_reads_one_frame():
+    # The 48-to-24 fps map T04 needs: many canvas frames read one sampled frame.
+    # The old probe refused this, which rejected the map the colour consumer needs.
     sampler = _Sampler()
-    verdict, _ = project_frames(
-        "host.canvas_to_sampled", {"0": [0], "1": [1], "2": [1], "3": [3]}, sampler)
-    assert verdict["status"] == "refused"
-    assert verdict["code"] == "frame_map_not_one_to_one"
-    assert sampler.calls == 0
+    verdict, coefficients = project_frames(
+        "host.canvas_to_sampled", {"0": [0], "1": [0], "2": [1], "3": [1]}, sampler)
+    assert verdict["status"] == "accepted"
+    assert verdict["sampled"] == [0, 0, 1, 1]
+    assert coefficients == [0, 1, 2, 3]
+    assert sampler.calls == 4
+
+
+def test_t33_declared_hold_is_accepted_but_an_undeclared_repeat_is_refused():
+    # The HP-4 form: canvas frame 1 holds sampled frames 1 and 2. Declared, it is
+    # accepted; undeclared, it is refused — with the one stable code, never two.
+    declared = validate_frame_map(
+        "host.canvas_to_sampled", {"0": [0], "1": [1, 2], "2": [3]}, holds=(1,))
+    assert declared["status"] == "accepted"
+    assert declared["sampled"] == [0, 1, 3]
+
+    undeclared = validate_frame_map(
+        "host.canvas_to_sampled", {"0": [0], "1": [1, 2], "2": [3]})
+    assert undeclared["status"] == "refused"
+    assert undeclared["code"] == "frame_map_not_one_to_one"
+    assert "canvas frame 1" in undeclared["detail"]
+    assert undeclared["remedy"]
+
+
+def test_t33_a_map_that_skips_a_canvas_frame_is_refused_by_the_same_code():
+    skipped = validate_frame_map("host.canvas_to_sampled", {"0": [0], "2": [1]})
+    assert skipped["status"] == "refused"
+    assert skipped["code"] == "malformed_frame_map"
+    # The refusal carries exactly one code: no second spelling for one condition.
+    assert set(skipped) == {"status", "code", "detail", "remedy"}
 
 
 # ===========================================================================
@@ -680,13 +708,18 @@ def test_rs11_projection_identity_validates_its_reducer_and_occurrence():
     positional = ProjectionIdentity("2", "axis_a", "canvas", {}, "mean")
     assert positional.validate()["code"] == "positional_occurrence_id"
 
-
-def test_rs11_projection_identity_refuses_a_non_one_to_one_frame_map():
+def test_rs11_projection_identity_refuses_a_one_to_many_frame_map():
+    # One canvas frame that reads two sampled frames has no single colour to emit.
+    # A *many*-to-one map (the 48-to-24 fps case) is accepted by the same rule.
     identity = ProjectionIdentity("occ:clip-3", "axis_a", "canvas",
-                                  {"0": [0], "1": [1], "2": [1]}, "mean")
+                                  {"0": [0], "1": [1, 2], "2": [3]}, "mean")
     verdict = identity.validate()
     assert verdict["status"] == "refused"
     assert verdict["code"] == "frame_map_not_one_to_one"
+
+    many_to_one = ProjectionIdentity("occ:clip-3", "axis_a", "canvas",
+                                     {"0": [0], "1": [0], "2": [1]}, "mean")
+    assert many_to_one.validate()["status"] == "accepted"
 
 
 def test_rs11_core_grammar_carries_the_six_rs11_refusal_classes():

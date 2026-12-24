@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from fractions import Fraction
 from pathlib import Path
 from unittest.mock import patch
 
@@ -291,11 +292,10 @@ def _v1_frame_map() -> signal_colour.FrameMap:
         V1_CANVAS_FRAMES, canvas_fps=V1_CANVAS_FPS, sampled_fps=V1_SAMPLED_FPS
     )
 
-
 def _v1_clock(**overrides: object) -> signal_colour.SourceClock:
-    return signal_colour.SourceClock(
-        canvas_fps=V1_CANVAS_FPS, sampled_fps=V1_SAMPLED_FPS, **overrides  # type: ignore[arg-type]
-    )
+    fields: dict[str, object] = {"canvas_fps": V1_CANVAS_FPS, "sampled_fps": V1_SAMPLED_FPS}
+    fields.update(overrides)
+    return signal_colour.SourceClock(**fields)  # type: ignore[arg-type]
 
 
 def _target(reduction: str) -> signal_colour.ColourTarget:
@@ -579,3 +579,241 @@ def test_v1_exact_sync_needs_a_constant_positive_speed_and_a_single_pass() -> No
 def test_a_constant_speed_other_than_one_scales_the_frame_placement() -> None:
     projection = _project(_v1_envelope(), clock=_v1_clock(speed=sig.RationalRate(2, 1)))
     assert [marker.frame for marker in projection.markers()] == [1, 4, 8]
+
+
+# ---------------------------------------------------------------------------
+# RS1.4 — the two consumers read one contract; RS1.5 — rational frame rates;
+# RS1.6 — one frame-map rule; RS1.7 — unique cells across the clip.
+#
+# The shared vector file is the same bytes Steerable Motion commits beside
+# `tests/packs/steerable_motion/test_timing_fixtures.py`; both consumers read it
+# unchanged and must report the same groups, lineage and onset claim.
+# ---------------------------------------------------------------------------
+
+VECTORS_PATH = Path(__file__).with_name("fixtures") / "plan149-timing-vectors.json"
+
+
+def _vectors() -> dict:
+    return json.loads(VECTORS_PATH.read_text())
+
+
+def _rate(pair: list[int]) -> Fraction:
+    return Fraction(pair[0], pair[1])
+
+
+def _clock_from(data: dict) -> signal_colour.SourceClock:
+    speed = data["speed"]
+    return signal_colour.SourceClock(
+        canvas_fps=_rate(data["canvas_fps"]),
+        sampled_fps=_rate(data["sampled_fps"]),
+        speed=sig.RationalRate(speed[0], speed[1]),
+    )
+
+
+def _target_from(data: dict) -> signal_colour.ColourTarget:
+    """The target descriptor: the contract fields are shared, the name and lowering
+    are the consumer's own."""
+
+    return signal_colour.ColourTarget(
+        target=data["colour"]["target"],
+        reduction=data["reduction"],
+        lowering=data["colour"]["lowering"],
+        event_assignment=data["event_assignment"],
+    )
+
+
+def _map_from(data: dict) -> signal_colour.FrameMap:
+    frame_map = signal_colour.FrameMap.each_canvas_frame(
+        data["count"], canvas_fps=_rate(data["canvas_fps"]), sampled_fps=_rate(data["sampled_fps"])
+    )
+    return signal_colour.FrameMap(
+        entries=frame_map.entries,
+        group_sizes=tuple(data["group_sizes"]),
+        holds=tuple(data.get("holds", ())),
+    )
+
+
+def _fired_cells(projection: signal_colour.ColourProjection) -> list[tuple]:
+    """Each cell the projection fired: ``(cell, lineage, value)``, the join the
+    Steerable Motion fixture reports as ``projection.fired()``."""
+
+    by_cell: dict[int, list[signal_colour.ResolvedColourFrame]] = {}
+    for frame in projection.frames:
+        by_cell.setdefault(frame.cell, []).append(frame)
+    fired = []
+    for cell, frames in sorted(by_cell.items()):
+        lineage = [name for frame in frames for name in frame.lineage]
+        if lineage:
+            fired.append((cell, lineage, frames[-1].value))
+    return fired
+
+
+@pytest.mark.parametrize("vector", _vectors()["vectors"], ids=lambda v: v["name"])
+def test_shared_vector_set_places_the_same_groups_lineage_and_values(vector: dict) -> None:
+    envelope = sig.SignalEnvelope.from_dict(_vectors()["envelopes"][vector["envelope"]])
+    projection = signal_colour.project_colour(
+        envelope,
+        target=_target_from(vector["target"]),
+        frame_map=_map_from(vector["colour"]["frame_map"]),
+        clock=_clock_from(vector["colour"]["clock"]),
+    )
+    expected = [(cell, list(lineage), pytest.approx(value))
+                for cell, lineage, value in vector["expect"]["groups"]]
+    assert _fired_cells(projection) == expected
+    assert projection.onset_accuracy_claimed is vector["expect"]["onset_accuracy_claimed"]
+    # The same sample lands on the same H3 frame in both consumers (RS1.4).
+    canvas = signal_colour._frame_of(17000, 48, _clock_from(vector["colour"]["clock"]),
+                                     envelope.timebase.rate, "floor")
+    assert _map_from(vector["colour"]["frame_map"]).sampled_for(canvas) \
+        == vector["expect"]["h3_frame_of_17000"]
+
+
+def test_speed_scales_the_placement_the_way_steerable_motion_does() -> None:
+    # Sample 17,000 of 48 kHz at 2x speed reaches H3 frame 4 in both consumers
+    # (colour canvas 8 -> sampled 4). The old colour path halved the frame while the
+    # Steerable Motion fixture doubled it, so the two suites disagreed on one
+    # contract. A slow 1/2 reaches H3 frame 17 (colour canvas 34 -> sampled 17).
+    rate = _v1_envelope().timebase.rate
+    frame_map = signal_colour.FrameMap.each_canvas_frame(48, canvas_fps=48, sampled_fps=24)
+    fast = _project(_v1_envelope(), clock=_v1_clock(speed=sig.RationalRate(2, 1)),
+                    frame_map=frame_map)
+    assert signal_colour._frame_of(
+        17000, 48, _v1_clock(speed=sig.RationalRate(2, 1)), rate, "floor") == 8
+    assert _frame(fast, 8).sampled_frame == 4
+    half = _project(_v1_envelope(), clock=_v1_clock(speed=sig.RationalRate(1, 2)),
+                    frame_map=frame_map)
+    assert [marker.frame for marker in half.markers()] == [6, 16, 34]
+    assert _frame(half, 34).sampled_frame == 17
+
+
+def test_event_assignment_is_read_from_the_target_not_the_producer() -> None:
+    # The producer declares no assignment; the target's `floor` puts 17,000 on H3
+    # frame 8.5 -> 8, while the same target declared `half_up` reaches 9.
+    envelope = _v1_envelope()
+    assert "event_assignment" not in envelope.to_dict()
+    clock = _v1_clock(canvas_fps=24, sampled_fps=24)
+    rate = envelope.timebase.rate
+    assert signal_colour._frame_of(17000, 24, clock, rate, "floor") == 8
+    assert signal_colour._frame_of(17000, 24, clock, rate, "half_up") == 9
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        signal_colour.ColourTarget(
+            target="ffmpeg.audio-reactive-colour@1", reduction="mean",
+            event_assignment="nearest")
+    assert excinfo.value.code == signal_colour.UNKNOWN_EVENT_ASSIGNMENT
+
+
+def test_onset_accuracy_is_claimed_exactly_when_the_admission_is_exact_sync() -> None:
+    exact = _project(_v1_envelope())
+    assert exact.admission == signal_colour.EXACT_SYNC
+    assert exact.onset_accuracy_claimed is True
+    movement = _project(_v1_envelope(authority="cfr_video_frames", kind="curve"))
+    assert movement.admission == signal_colour.MOVEMENT_CURVE_NO_ONSET_CLAIM
+    assert movement.onset_accuracy_claimed is False
+
+
+def test_frame_of_honours_the_timebase_rate_denominator() -> None:
+    # A frame-index event at tick 30 on a 30000/1001 fps clock is frame 30. Ignoring
+    # the denominator made 30 * canvas_fps / 30000 fall to frame 0.
+    rate = sig.RationalRate(30000, 1001)
+    clock = _v1_clock(canvas_fps=Fraction(30000, 1001), sampled_fps=Fraction(30000, 1001))
+    assert signal_colour._frame_of(30, Fraction(30000, 1001), clock, rate, "floor") == 30
+
+
+@pytest.mark.parametrize("vector", _vectors()["rational_rates"], ids=lambda v: v["name"])
+def test_rational_frame_rates_are_exact_in_the_colour_clock(vector: dict) -> None:
+    rate = sig.RationalRate(*vector["rate"])
+    clock = _v1_clock(canvas_fps=_rate(vector["canvas_fps"]),
+                      sampled_fps=_rate(vector["canvas_fps"]))
+    frame = signal_colour._frame_of(vector["tick"], _rate(vector["canvas_fps"]), clock, rate,
+                                    "floor")
+    assert frame == vector["expect_frame"]
+
+
+def test_t05_44100_at_24000_1001_places_boundary_events_without_rounding() -> None:
+    # 24 000/1001 fps is 1839.3375 ticks per frame at 44.1 kHz, so ticks 1839 and
+    # 1840 fall either side of the first frame boundary — frame 0 and frame 1.
+    rate = sig.RationalRate(44100, 1)
+    clock = _v1_clock(canvas_fps=Fraction(24000, 1001), sampled_fps=Fraction(24000, 1001))
+    f = lambda tick: signal_colour._frame_of(tick, Fraction(24000, 1001), clock, rate, "floor")
+    assert (f(1839), f(1840)) == (0, 1)
+
+
+@pytest.mark.parametrize("vector", _vectors()["frame_maps"], ids=lambda v: v["name"])
+def test_shared_frame_map_vectors_agree_on_one_rule_and_one_code(vector: dict) -> None:
+    frame_map = signal_colour.FrameMap(
+        entries=tuple(
+            (int(canvas), int(sampled))
+            for canvas, sampled_frames in vector["colour"]["canvas_to_sampled"].items()
+            for sampled in sampled_frames
+        ),
+        holds=tuple(vector["holds"]),
+    )
+    try:
+        signal_colour.validate_frame_map(frame_map)
+    except sig.SignalContractError as excinfo:
+        assert vector["expect"]["status"] == "refused"
+        assert excinfo.code == vector["expect"]["code"]
+        assert excinfo.code in (signal_colour.ONE_TO_MANY_FRAME_MAP,
+                                signal_colour.MALFORMED_FRAME_MAP)
+    else:
+        assert vector["expect"]["status"] == "accepted"
+
+
+def test_48_to_24_map_is_accepted_and_carries_the_colour_grid() -> None:
+    frame_map = signal_colour.FrameMap.each_canvas_frame(
+        24, canvas_fps=48, sampled_fps=24)
+    signal_colour.validate_frame_map(frame_map)  # many canvas frames read one sampled
+    assert [frame_map.sampled_for(canvas) for canvas in (3, 8, 17)] == [1, 4, 8]
+
+
+def test_a_declared_hold_map_is_accepted_and_reads_its_first_sampled_frame() -> None:
+    held = signal_colour.FrameMap(
+        entries=((0, 0), (1, 1), (1, 2), (2, 3)), holds=(1,))
+    signal_colour.validate_frame_map(held)
+    assert held.canvas_frames() == (0, 1, 2)
+    assert held.sampled_for(1) == 1
+    assert held.sampled_for(2) == 3
+
+
+def test_an_event_past_the_last_canvas_frame_is_clamped_not_refused() -> None:
+    # `outside: clamp` — the descriptor says a past-end sample clamps. The cue must
+    # still sit inside the declared timebase ([0, 240000) ticks here: RS1.11 refuses
+    # a cue outside it by name), but it is past the 24-frame clip, so it joins the
+    # last canvas frame and advances state exactly once — never refused as a
+    # malformed map and never firing a frame beyond the map.
+    envelope = _v1_envelope(samples=(("late", 100_000, 1.0),))
+    projection = _project(envelope, reduction="peak")
+    late = projection.frames[-1]
+    assert late.frame == 23
+    assert late.lineage == ("late",)
+    assert all(frame.lineage == () for frame in projection.frames[:-1])
+    assert late.value == pytest.approx(1.0)
+
+
+def test_a_map_with_a_gap_is_refused_by_name_rather_than_dropping_events() -> None:
+    with pytest.raises(sig.SignalContractError) as excinfo:
+        _project(frame_map=signal_colour.FrameMap(entries=((0, 0), (2, 1))))
+    assert excinfo.value.code == signal_colour.MALFORMED_FRAME_MAP
+
+
+def test_cells_are_unique_across_the_repeating_pattern() -> None:
+    # Sampled frames 1 and 18 share pattern position 1 in the 1,4,4,4,4 grouping;
+    # only a global group number keeps them apart.
+    sizes = (1, 4, 4, 4, 4)
+    assert signal_colour._cell_of(1, sizes) == 1
+    assert signal_colour._cell_of(18, sizes) == 6
+    assert signal_colour._cell_of(1, sizes) != signal_colour._cell_of(18, sizes)
+
+
+def test_an_event_in_one_period_does_not_contaminate_the_same_pattern_position() -> None:
+    # A 1.0 event at sampled frame 1 and a 0.2 event at sampled frame 18: with a
+    # pattern-local group number both reported cell 1, so the 0.2 read 1.0. They are
+    # separate groups (cell 1 and cell 6) and each keeps its own value.
+    envelope = _v1_envelope(samples=(("a", 3000, 1.0), ("b", 36000, 0.2)))
+    frame_map = signal_colour.FrameMap.each_canvas_frame(48, canvas_fps=48, sampled_fps=24)
+    projection = _project(envelope, reduction="peak", frame_map=frame_map)
+    assert _frame(projection, 3).cell == 1
+    assert _frame(projection, 36).cell == 6
+    by_cell = {cell: value for cell, _lineage, value in _fired_cells(projection)}
+    assert by_cell[1] == pytest.approx(1.0)
+    assert by_cell[6] == pytest.approx(0.2)

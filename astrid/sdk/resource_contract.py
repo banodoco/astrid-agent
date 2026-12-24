@@ -248,35 +248,52 @@ def run_steps(skip_unchanged):
     return rows
 
 
-def validate_frame_map(fm_id, mapping):
+def validate_frame_map(fm_id, mapping, *, holds=()):
     """Validate a host-supplied canvas-to-sampled map *before* any sampling.
 
-    v1 requires a one-to-one map: exactly one sampled frame per covered canvas
-    frame, and distinct sampled frames. Anything else is refused by name.
+    One consistent rule (T33), shared with the two consumers — ``signal_colour`` in
+    ``astrid-agent`` and ``h3.timing_fixture`` in ``Steerable-Motion``: a canvas
+    frame reads **exactly one** sampled frame, and **many canvas frames may read one
+    sampled frame** — the 48-to-24 fps map T04 needs, and the direction a hold runs
+    in — so that is accepted. What is refused, by the single code
+    ``frame_map_not_one_to_one``, is a canvas frame that reads more than one sampled
+    frame **unless** it is a **declared** hold (the HP-4 form), or a map that skips a
+    canvas frame.
     """
+    held = {int(frame) for frame in holds}
+    covered: dict[int, list[int]] = {}
     for canvas in sorted(mapping, key=int):
-        sampled = mapping[canvas]
-        if len(sampled) != 1:
+        sampled = [int(entry) for entry in mapping[canvas]]
+        if not sampled:
+            return refuse(
+                "frame_map_not_one_to_one",
+                f"map {fm_id}: canvas frame {canvas} maps to no sampled frame",
+                "supply exactly one sampled frame per canvas frame",
+            )
+        if len(sampled) > 1 and int(canvas) not in held:
             return refuse(
                 "frame_map_not_one_to_one",
                 f"map {fm_id}: canvas frame {canvas} maps to {len(sampled)} "
                 f"sampled frames {sampled}",
-                "supply a one-to-one canvas-to-sampled map (exactly one sampled "
-                "frame per canvas frame)",
+                "supply one sampled frame per canvas frame, or declare the repeat "
+                "as a hold",
             )
-    seen = {}
-    for canvas in sorted(mapping, key=int):
-        sampled = mapping[canvas][0]
-        if sampled in seen:
-            return refuse(
-                "frame_map_not_one_to_one",
-                f"map {fm_id}: canvas frames {seen[sampled]} and {canvas} both "
-                f"map to sampled frame {sampled}",
-                "supply a one-to-one canvas-to-sampled map (distinct sampled frames)",
-            )
-        seen[sampled] = canvas
+        covered[int(canvas)] = sampled
+    frames = sorted(covered)
+    if not frames:
+        return refuse(
+            "malformed_frame_map",
+            f"map {fm_id}: no canvas frames are covered",
+            "supply one sampled frame per canvas frame",
+        )
+    if frames != list(range(frames[-1] + 1)):
+        return refuse(
+            "malformed_frame_map",
+            f"map {fm_id}: skips canvas frames; covered={frames}",
+            "sweep every canvas frame from 0 to the last one",
+        )
     return {"status": "accepted", "map": fm_id,
-            "sampled": [mapping[c][0] for c in sorted(mapping, key=int)]}
+            "sampled": [covered[canvas][0] for canvas in frames]}
 
 
 def project_frames(fm_id, mapping, sampler):
