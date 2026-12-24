@@ -4,6 +4,58 @@ This is deliberately a CPU substitute for the generator backend.  It keeps the
 real Runtime daemon, GenericPackHost command boundary, HC-04 parameter binding,
 lease/fence path, output harvesting, and CAS settlement.  It does not claim
 native VibeComfy or provider readiness; those remain separate acceptance gates.
+
+AG-B15d diagnosis for the Release 18 integration shard 3/4 card (25 ids over
+this module and ``tests/packs/test_vibecomfy_import_generic_host.py``).  Both
+causes were reproduced in this workspace against the Runtime the
+``runtime.lock.json`` ``source_commit`` pins; the messages quoted below are the
+card's.
+
+1. Stale fixture - a CPU substitute pack reuses a shipped pack id (14 ids).
+   ``_write_action_pack`` (line 93) writes ``pack.yaml`` under ``<tmp>/generation``
+   for ``_fixture_pack`` (line 127) and ``_registered_image_executor_fixture``
+   (line 227); ``_write_fake_vibecomfy_package`` writes ``<tmp>/packs/vibecomfy``.
+   Discovery always reserves the bundled core root
+   (``astrid/core/pack/discovery.py:491``: ``provisional_roots =
+   [*extra_pack_roots, loader.packs_root()]``) and refuses a second pack whose
+   directory name matches a core pack (``astrid/core/pack/discovery.py:522``),
+   so ``host.discover()`` raises ``PackValidationError: duplicate pack id
+   'generation'`` (or ``'vibecomfy'``) before any task is admitted.  The card's
+   remedy applies: build the host from the real pack roots rather than a
+   substitute ``generation`` entry.  Ids:
+   ``test_typed_image_admission_crosses_runtime_host_and_cas``,
+   ``test_typed_video_enhance_admission_settles_variant_and_readback``,
+   ``test_typed_character_animation_admission_consumes_ordered_cas_and_readback``,
+   ``test_production_i2i_rejects_extra_or_misordered_single_cas_inputs``,
+   ``test_registered_image_executor_consumes_cas_image_and_cleans_attempt``
+   (5 params), ``test_registered_qwen_edit_failure_is_terminal_and_does_not_settle``
+   (4 params), and
+   ``tests/packs/test_vibecomfy_import_generic_host.py::test_import_edit_capture_history_runs_as_runtime_tasks_and_settles_lineage``.
+
+2. Product bug - the shipped generation pack never declares its action secrets
+   canonically (11 ids).  A pack action's credential contract is its top-level
+   ``secrets`` key (``astrid/core/execution/executor/actions.py:106`` projects it
+   into ``metadata.declared_secrets``), and ``_required_secret_names``
+   deliberately ignores the capability matrix and legacy metadata fields
+   (``astrid/core/execution/generic_host.py:1927-1938``); the refusal is
+   ``HostError: undeclared secret environment variable 'FAL_KEY'``
+   (``astrid/core/execution/generic_host.py:1991``).  ``astrid/packs/generation/
+   pack.yaml`` declares ``FAL_KEY`` only under ``actions.<id>.metadata.env`` and
+   ``actions.<id>.metadata.secrets_required``, so every cloud generation action
+   refuses the credential these tests supply through ``credential_source``.  This
+   is #1254's failure ("FAL_KEY is not declared for the action"), whose fix
+   (``fdef7ee7b``) declared the secret in the pack: the pack, not this test, is
+   wrong.  ``tests/core/execution/test_declared_action_secrets.py`` pins the
+   canonical action-level form while ``tests/test_generate_audio_required_secret.py``
+   pins the metadata form - the two disagree about where a shipped pack declares
+   its secret.  Ids:
+   ``test_production_t2i_command_runs_through_host_broker_http_substitute``,
+   ``test_production_t2i_command_uses_https_connect_and_auth`` (3 params),
+   ``test_production_i2i_command_uses_ordered_cas_through_https_connect_and_auth``
+   (2 params),
+   ``test_production_qwen_edit_command_uses_ordered_cas_through_https_connect_and_auth``
+   (2 params), ``test_production_unified_edit_profiles_settle_variant_and_readback``
+   (3 params).
 """
 
 from __future__ import annotations

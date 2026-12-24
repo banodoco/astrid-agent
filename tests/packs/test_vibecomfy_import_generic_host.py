@@ -1,3 +1,16 @@
+"""AG-B15d diagnosis for this module's one id on the Release 18 integration card.
+
+Stale fixture: ``_write_fake_vibecomfy_package`` (line 29) writes a substitute
+pack at ``<tmp>/packs/vibecomfy``.  Discovery always reserves the bundled core
+root (``astrid/core/pack/discovery.py:491``) and refuses a second pack whose
+directory name matches a core pack (``astrid/core/pack/discovery.py:522``), so
+``host.discover()`` raises ``PackValidationError: duplicate pack id
+'vibecomfy'`` before any task is admitted.  The card's remedy applies: build the
+host from the real pack roots rather than a substitute ``vibecomfy`` entry.  The
+other 24 ids and the full diagnosis are in
+``tests/integrations/test_generation_runtime_composition.py``.
+"""
+
 from __future__ import annotations
 
 import hashlib
