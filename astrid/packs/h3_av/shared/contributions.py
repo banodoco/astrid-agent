@@ -11,7 +11,7 @@ import math
 import re
 import shutil
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from types import MappingProxyType
@@ -24,8 +24,31 @@ from referencing.exceptions import NoSuchResource, Unresolvable
 API_VERSION = 1
 SOCKETS = ('actions', 'conditioning', 'model', 'guider', 'sampler_wrap', 'loop', 'media')
 EXCLUSIVE_SOCKETS = ('guider', 'loop')
-SURFACE = re.compile(r'^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$')
 QUALIFIED = re.compile(r'^[a-z][a-z0-9_-]*\.[a-z][a-z0-9_-]*$')
+# One admission module, one copy of the grammar: the surface pattern and the
+# declared verbs are read from the generated point schema, never re-spelled
+# here. ``test_the_generated_agent_copy_is_the_canonical_bytes_plus_the_declared_vocabulary``
+# proves that copy is R18's canonical source plus this card's declared
+# vocabulary, so the two can never diverge.
+SCHEMA_PATH = Path(__file__).resolve().parents[1] / 'extensions/points/provider.schema.json'
+_SCHEMA = json.loads(SCHEMA_PATH.read_text())
+_WRITE_ITEM = _SCHEMA['properties']['footprint']['properties']['writes']['items']
+SURFACE = re.compile(_WRITE_ITEM['properties']['surface']['pattern'])
+WRITE_MODES = tuple(_WRITE_ITEM['properties']['mode']['enum'])
+# The two verbs the canonical vocabulary does not have: ``pull`` adds to the
+# logits and may be stacked, ``share`` redistributes probability mass, so at
+# most one share reaches a set of rows. The schema names them; the module owns
+# their algebra.
+ATTENTION_MODES = ('pull', 'share')
+# One canonical ``attention`` resource: the override slot (the host's own
+# setter), block replacements and ``attn.forward`` all bias the same rows.
+ATTENTION = 'attention'
+ATTENTION_SURFACE = 'optimized_attention_override'
+# Host-fixed operation order by resource type, never alphabetical by pack id, so
+# renaming a pack cannot move which wrapper sits outside. A remaining tie is
+# refused rather than guessed.
+RESOURCE_ORDER = (ATTENTION, 'conditioning', 'model', 'weights', 'denoise_mask_fn',
+                  'patch_replace', 'forward_hook', 'object_patch', 'wrapper', 'raw_node')
 
 
 def freeze(value: Any) -> Any:
@@ -90,11 +113,55 @@ class ContributionSnapshot:
         return self.document['capabilities']
 
 
+def _surface_parts(surface: str) -> tuple[str, tuple[str, ...]]:
+    """``(kind, path segments)`` for one declared surface."""
+    kind, _, rest = surface.partition(':')
+    return (ATTENTION if kind == ATTENTION_SURFACE else kind,
+            tuple(part for part in re.split(r'[./]', rest) if part))
+
+
+def resource_of(surface: str) -> str:
+    """The single canonical resource a write reaches.
+
+    ``attention`` covers the override slot (the host's own setter), block
+    replacements and ``attn.forward``: they bias the same softmax rows, so one
+    resource owns them rather than four aliases that could be held at once.
+    """
+    kind, path = _surface_parts(surface)
+    if kind == ATTENTION:
+        return ATTENTION
+    if kind == 'patch_replace' and path[:2] == ('dit', 'double_block'):
+        return ATTENTION
+    if kind == 'forward_hook' and 'attn' in path:
+        return ATTENTION
+    if kind == 'wrapper' and path:
+        # Two wrappers on one call share the call: the wrapper key names the
+        # wrapper, never the resource.
+        return f'wrapper:{path[0]}'
+    return surface
+
+
+def _resource_rank(surface: str) -> int:
+    kind = resource_of(surface).partition(':')[0]
+    return RESOURCE_ORDER.index(kind) if kind in RESOURCE_ORDER else len(RESOURCE_ORDER)
+
+
+def _path_overlap(first: tuple[str, ...], second: tuple[str, ...]) -> bool:
+    """Semantic path overlap: ``*`` matches one segment, a prefix nests inside."""
+    return all(left == right or '*' in (left, right) for left, right in zip(first, second))
+
+
 def surfaces_overlap(first: str, second: str) -> bool:
-    """weights:* is a conservative declaration, not an actual Patcher key."""
-    return first == second or (
-        first.startswith('weights:') and second.startswith('weights:')
-        and (first == 'weights:*' or second == 'weights:*'))
+    """Structured overlap, so a wildcard or a nesting prefix is a conflict.
+
+    ``weights:*`` is a conservative declaration, not an actual Patcher key, and
+    the same reading admits ``double_block/*`` beside ``double_block/3``.
+    """
+    if first == second:
+        return True
+    first_kind, first_path = _surface_parts(first)
+    second_kind, second_path = _surface_parts(second)
+    return first_kind == second_kind and _path_overlap(first_path, second_path)
 
 
 def _deny_schema_retrieval(uri: str) -> Any:
@@ -119,6 +186,56 @@ def _local_schema(value: Any, owner: str) -> None:
 
 def _refuse(first: str, second: str, reason: str) -> None:
     raise ValueError(f'{first} and {second}: {reason}; remove one contribution or change the request.')
+
+
+def _attention_rows(surface: str) -> tuple[str, ...]:
+    """The softmax rows an ``attention`` surface reaches; empty means all of them."""
+    kind, path = _surface_parts(surface)
+    if kind == ATTENTION:
+        return ()  # the host's own override setter owns the whole resource
+    block = ''
+    for marker in ('double_block', 'blocks'):
+        if marker in path:
+            block = path[path.index(marker) + 1:path.index(marker) + 2][0] if path.index(marker) + 1 < len(path) else ''
+            break
+    if block == '*':
+        return ()
+    if block:
+        return (block,)
+    return (surface,)  # a named path is its own row set, never the whole resource
+
+
+def _competes(first: str, second: str) -> bool:
+    """Two declared writes reach the same rows."""
+    if resource_of(first) == ATTENTION and resource_of(second) == ATTENTION:
+        rows, other_rows = _attention_rows(first), _attention_rows(second)
+        return not rows or not other_rows or rows == other_rows
+    if resource_of(first) == resource_of(second):
+        return True  # one call, one key, one override slot: the resource decides
+    return surfaces_overlap(first, second)
+
+
+def _conflict(writer: str, owner: str, first: tuple, second: tuple) -> None:
+    """Refuse two writes reaching the same rows without a provable order.
+
+    A write is ``(origin, surface, mode, may_skip_inner)``. The host fixes the
+    order: exclusion first, then the pulls sum, then the one share applies.
+    """
+    origin, surface, mode, skip_inner = first
+    other_origin, other_surface, other_mode, other_skip = second
+    if {mode, other_mode} == {'pull', 'share'} or mode == other_mode == 'pull':
+        return  # Sum the pulls, then apply the one share; nothing is guessed.
+    if mode != other_mode or mode in ('exclusive', 'single'):
+        _refuse(writer, owner, f'{origin} and {other_origin} have incompatible writes to {surface} and {other_surface}')
+    if mode == 'share':
+        _refuse(writer, owner, f'{origin} and {other_origin} both share the {ATTENTION} rows')
+    if mode == 'chain' and _surface_parts(surface)[0] == 'wrapper':
+        if skip_inner != other_skip:
+            forecasting, every_step = (origin, other_origin) if skip_inner else (other_origin, origin)
+            _refuse(writer, owner,
+                    f'{forecasting} declares may_skip_inner, so it can skip evaluations inside {every_step}')
+        call = resource_of(surface).partition(':')[2]
+        _refuse(writer, owner, f'{origin} and {other_origin} wrap {call} without a declared order')
 
 
 def _cost(value: Any, steps: int, owner: str) -> tuple[float, ...]:
@@ -311,8 +428,15 @@ def assemble_snapshot(
     steps = facts.get('steps', 1)
     if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
         raise ValueError('job.steps must be a positive integer')
+    for name, fingerprint in facts.get('core_functions', {}).items():
+        if not isinstance(name, str) or not name or not isinstance(fingerprint, str) or not fingerprint:
+            raise ValueError('job.core_functions must name each boundary function and its fingerprint')
+    for identifier, surfaces in (facts.get('observed_writes') or {}).items():
+        if (not isinstance(identifier, str) or not identifier or isinstance(surfaces, (str, bytes))
+                or any(not isinstance(surface, str) or not surface for surface in surfaces)):
+            raise ValueError('job.observed_writes must name each contribution and the surfaces it touched')
     rows = thaw(freeze(limits))
-    schema = json.loads((Path(__file__).resolve().parents[1] / 'extensions/points/provider.schema.json').read_text())
+    schema = _SCHEMA
     inventory: dict[str, ProviderContribution] = {
         f'h3_av.{kind.lower()}': ProviderContribution(f'h3_av.{kind.lower()}', API_VERSION,
             {'pack': 'h3_av', 'version': '1', 'digest': hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()},
@@ -377,7 +501,16 @@ def assemble_snapshot(
         if identifier not in inventory:
             _refuse(identifier, 'provider inventory', 'provider is absent')
     active = [inventory[i] for i in sorted(requested)]
-    writes: dict[str, list[tuple[str, str, str, str]]] = {}
+    writes: dict[str, list[tuple[str, str, str, str, bool]]] = {}
+    # The host's own observation of what executed, never the manifest's claim.
+    observed: dict[str, set[str]] = {}
+    for identifier, surfaces in (facts.get('observed_writes') or {}).items():
+        owner = kinds.get(identifier, identifier)
+        if owner not in inventory:
+            _refuse(identifier, 'provider inventory', 'observed writes name an absent contribution')
+        if owner not in requested:
+            _refuse(identifier, 'job', 'observed writes come from outside this pass')
+        observed.setdefault(owner, set()).update(surfaces)
     sockets_used: dict[str, str] = {}
     requirements: set[str] = set()
     total = [0.0] * steps
@@ -427,22 +560,36 @@ def assemble_snapshot(
                 owned_requirements.add(requirement)
             for write in footprint.get('writes', ()):
                 surface, mode, scope = write['surface'], write['mode'], write.get('scope', 'global')
-                if not SURFACE.fullmatch(surface) or mode not in ('exclusive', 'additive', 'chain', 'single'):
+                if not SURFACE.fullmatch(surface) or mode not in WRITE_MODES:
                     raise ValueError(f'{origin}: invalid footprint write {surface}')
+                skip_inner = write.get('may_skip_inner', False)
+                if not isinstance(skip_inner, bool):
+                    raise ValueError(f'{origin}: may_skip_inner must be a boolean')
+                if skip_inner and mode != 'chain':
+                    raise ValueError(f'{origin}: may_skip_inner requires a chain wrapper')
+                if mode in ATTENTION_MODES and resource_of(surface) != ATTENTION:
+                    raise ValueError(f'{origin}: {mode} requires the canonical {ATTENTION} resource')
+                if surface == f'object_patch:{ATTENTION_SURFACE}':
+                    # ``object_patch:`` names a dotted model path; the override
+                    # slot is a transformer_options key with a truthful name.
+                    _refuse(origin, ATTENTION_SURFACE,
+                            f'{surface} labels the {ATTENTION} override slot as a model path')
                 if scope != 'global' and scope not in {branch['id'] for branch in facts.get('branches', ())}:
                     _refuse(origin, scope, 'footprint branch is absent from the job')
                 identity = (surface, mode, scope)
                 if identity in owned_writes:
                     continue
                 for other_surface, claims in writes.items():
-                    if not surfaces_overlap(surface, other_surface):
+                    if not _competes(surface, other_surface):
                         continue
-                    for owner, other_origin, other_mode, other_scope in claims:
+                    for owner, other_origin, other_mode, other_scope, other_skip in claims:
                         if owner == p.id:
                             continue
-                        if (scope == 'global' or other_scope == 'global' or scope == other_scope) and (mode != other_mode or mode in ('exclusive', 'single')):
-                            _refuse(p.id, owner, f'{origin} and {other_origin} have incompatible writes to {surface} and {other_surface}')
-                writes.setdefault(surface, []).append((p.id, origin, mode, scope))
+                        if not (scope == 'global' or other_scope == 'global' or scope == other_scope):
+                            continue
+                        _conflict(p.id, owner, (origin, surface, mode, skip_inner),
+                                  (other_origin, other_surface, other_mode, other_skip))
+                writes.setdefault(surface, []).append((p.id, origin, mode, scope, skip_inner))
                 owned_writes.add(identity)
             cost = _cost(footprint.get('cost', 0), steps, origin)
             own_limit = footprint.get('cost_limit')
@@ -454,6 +601,14 @@ def assemble_snapshot(
             hooks.update(footprint.get('runtime_hooks', ()))
             classes.update(footprint.get('node_classes', ()))
             self_clocking = self_clocking or footprint.get('self_clocking', False)
+        declared = {surface for surface, _, _ in owned_writes}
+        for surface in sorted(observed.get(p.id, ())):
+            if not SURFACE.fullmatch(surface):
+                raise ValueError(f'{p.id}: invalid observed write {surface}')
+            if not any(surfaces_overlap(surface, claim) for claim in declared):
+                # A transient ``mutate -> restore`` patch and a persistent
+                # mutation are both writes the host saw, so both are caught.
+                _refuse(p.id, surface, 'undeclared mutating capability observed at execution')
         for origin, ceiling in aggregate_limits:
             if any(a > b for a, b in zip(provider_cost, ceiling)):
                 _refuse(p.id, f'{origin}.footprint.aggregate_cost_limit', 'evaluations per step exceed aggregate cost limit')
@@ -506,6 +661,83 @@ def assemble_snapshot(
         'cost': total, 'footprints': effective, 'combination_status': 'untested'})
     encoded = json.dumps(thaw(document), sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
     return ContributionSnapshot(document, hashlib.sha256(encoded).hexdigest())
+
+
+def core_function_identity(snapshot: ContributionSnapshot) -> Mapping[str, str]:
+    """Boundary core-function fingerprints the host recorded at admission."""
+    return freeze(snapshot.document['job_facts'].get('core_functions', {}))
+
+
+def verify_core_function_identity(snapshot: ContributionSnapshot, observed: Mapping[str, Any]) -> None:
+    """Backstop: a boundary core function that moved under a live job refuses."""
+    for name, fingerprint in core_function_identity(snapshot).items():
+        if observed.get(name) != fingerprint:
+            raise ValueError(f'{name}: boundary core function changed under the admitted job; '
+                             'remove one contribution or change the request.')
+
+
+def enforcement_plan(snapshot: ContributionSnapshot) -> dict[str, Any]:
+    """What admission decided, for a host that must instrument it.
+
+    A pure projection of the frozen document, never of the manifest's claims:
+    one canonical entry per resource, the host-fixed operation order by resource
+    type, every protected surface, the isolated raw nodes and the boundary
+    identity backstop.
+    """
+    document = snapshot.as_dict()
+    operations, resources, protected = [], {}, []
+    for owner in document['selected']:
+        for write in document['footprints'][owner]['writes']:
+            resource = resource_of(write['surface'])
+            operations.append({'order': 0, 'owner': owner, 'surface': write['surface'],
+                               'resource': resource, 'mode': write['mode'], 'scope': write['scope']})
+            entry = resources.setdefault(resource, {'resource': resource, 'owners': [], 'surfaces': []})
+            entry['owners'].append(owner)
+            entry['surfaces'].append(write['surface'])
+            protected.append({'owner': owner, 'surface': write['surface'], 'resource': resource})
+    # Host-fixed order by resource type, never alphabetical by pack id.
+    ordered = sorted(operations, key=lambda row: (_resource_rank(row['surface']), row['surface'], row['owner']))
+    for position, row in enumerate(ordered):
+        row['order'] = position
+    for entry in resources.values():
+        entry['owners'] = sorted(set(entry['owners']))
+        entry['surfaces'] = sorted(set(entry['surfaces']))
+    raw_nodes = [{'owner': row['id'], 'repository': node['repository'], 'commit': node['commit'],
+                  'classes': list(node['classes'])}
+                 for row in document['providers'] if row['id'] in document['selected']
+                 for node in row['fields'].get('nodes', ())]
+    return {'operations': ordered, 'resources': resources,
+            'protected': sorted(protected, key=lambda row: (row['surface'], row['owner'])),
+            'raw_nodes': sorted(raw_nodes, key=lambda row: (row['repository'], row['commit'], row['classes'])),
+            'identity': dict(core_function_identity(snapshot))}
+
+
+@dataclass
+class ExecutionCounters:
+    """Counts the protected writes that actually ran during execution.
+
+    A patch that installed but never ran reports zero fires against a surface
+    admission already knew about, so a silent no-op is visible rather than
+    trusted.
+    """
+    installed: tuple[str, ...]
+    fires: dict[str, int] = field(default_factory=dict)
+
+    def record(self, surface: str) -> None:
+        if surface not in self.installed:
+            raise ValueError(f'{surface}: admission did not instrument this surface')
+        self.fires[surface] = self.fires.get(surface, 0) + 1
+
+    def report(self) -> dict[str, Any]:
+        fired = {surface: count for surface, count in sorted(self.fires.items()) if count}
+        never_ran = [surface for surface in self.installed if surface not in fired]
+        return {'installed': list(self.installed), 'fired': fired, 'never_ran': never_ran,
+                'findings': [f'{surface}: installed but never ran' for surface in never_ran]}
+
+
+def execution_counters(snapshot: ContributionSnapshot) -> ExecutionCounters:
+    """Instrument every protected surface the admitted document names."""
+    return ExecutionCounters(tuple(sorted({row['surface'] for row in enforcement_plan(snapshot)['protected']})))
 
 
 @dataclass(frozen=True)
