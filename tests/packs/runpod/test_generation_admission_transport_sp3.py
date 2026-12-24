@@ -76,6 +76,56 @@ def test_an_incomplete_session_fails_closed_instead_of_running_cold(missing):
         rm.retained_generation_session({"kind": "runpod", rm.GENERATION_SESSION_KEY: "sp3warm"})
 
 
+# ---------------------------------------------------- the job's own admission
+
+
+def _admitted_job(task_data, *, policy=None):
+    """The machine job the host builds from one Runtime task envelope.
+
+    ``machine_host._admit_machine_job`` is the one production site that both
+    reads the admitted task and builds the document ``Machine.start`` ships; the
+    owner and the machine selection are the smallest objects that site binds.
+    """
+    from types import SimpleNamespace
+
+    from astrid.core.execution import machine_host
+
+    provider = SimpleNamespace(provider_account_ref="acct")
+    owner = SimpleNamespace(provider_account_ref="acct", get=lambda **kwargs: provider)
+    selected = SimpleNamespace(paid=False, lifecycle=None, contribution=None)
+    _provider, job = machine_host._admit_machine_job(
+        owner, selected, task_data, policy or {"kind": "runpod", "engine": "comfyui"}, {},
+        root=Path("/tmp/sp3-claim"), task_id="task", attempt_id="attempt", fence=1, terminal={})
+    return job
+
+
+def test_a_job_whose_own_admission_names_a_session_carries_it_into_its_policy():
+    job = _admitted_job({"project_id": "demo", "spec": {"generation_session": dict(SESSION)}})
+    # The tuple lands on the one policy ``Machine.start`` reads, so this job
+    # ships the pod host's frame instead of running the generation itself.
+    assert job.policy[rm.GENERATION_SESSION_KEY] == SESSION
+    assert rm.retained_generation_session(job.policy) == {
+        **SESSION, "readiness_timeout": 30.0, "release_timeout": 45.0}
+
+
+def test_a_job_whose_admission_names_no_session_keeps_today_s_policy():
+    job = _admitted_job({"project_id": "demo", "spec": {"inputs": {"value": "one"}}})
+    assert job.policy == {"kind": "runpod", "engine": "comfyui"}
+    assert rm.GENERATION_SESSION_KEY not in job.policy
+    assert rm.retained_generation_session(job.policy) is None
+
+
+def test_a_job_whose_admission_names_a_session_ships_the_frame_not_a_per_job_run(machine_case, monkeypatch):
+    c = machine_case
+    job = _admitted_job({"project_id": "demo", "spec": {"generation_session": dict(SESSION)}})
+    run, command, body = _start(c, monkeypatch, replace(c.job(), policy=job.policy))
+    # No cold run, no entry re-audit, no per-job interpreter: one frame.
+    assert " generate cpu-image " not in command and "--placement local" not in command
+    assert "generate list --json" not in command and "attestation entry" not in command
+    assert f"{admitted_job.INBOX_DIRNAME}/{run.job_id}{admitted_job.FRAME_SUFFIX}" in command
+    assert body[rm.GENERATION_SESSION_KEY] == {**SESSION, "readiness_timeout": 30.0, "release_timeout": 45.0}
+
+
 # ---------------------------------------------------------------- the pod command
 
 

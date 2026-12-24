@@ -6,6 +6,7 @@ A retained machine can leave one deferred finalizer for the host to run after pu
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from types import SimpleNamespace
 
 from runtime_protocol.dirfd import filesystem
@@ -147,12 +148,40 @@ class _PaidCallJournal(SQLiteMachineAttemptJournal):
         return winner
 
 
+def admitted_generation_session(task_data):
+    """The retained generation session this job's own admission names, if any.
+
+    The one production reader of the tuple: the pod host applies the identical
+    rule to the task it admits (``GenericPackHost._admitted_generation_session``),
+    so the Runtime task envelope names the tuple either at the top level or
+    inside its admitted ``spec``. ``None`` — every job whose admission names no
+    session — keeps today's verified cold route.
+    """
+    raw = task_data.get("generation_session")
+    spec = task_data.get("spec")
+    if raw is None and isinstance(spec, Mapping):
+        raw = spec.get("generation_session")
+    return raw
+
+
 def _admit_machine_job(owner, selected, task_data, policy, inputs, *, root, task_id, attempt_id, fence, terminal):
     """Bind the job to the same provider account before any machine work."""
     from . import phase_timing
     from .generic_host import _machine_align_mode, _task_generation_intent
     from .machine_attempts import admit_job
     from .machine_run import WORKFLOW_FILE_ENTRY, MachineJob
+
+    session = admitted_generation_session(task_data)
+    if session is not None:
+        # Carry the session the job's own admission names into the job's policy:
+        # this is the one site that both reads the admitted task and builds the
+        # document ``Machine.start`` ships, so the pod command publishes the
+        # job's frame instead of running the generation in its own process. A
+        # job whose admission names no session is untouched: the cold route
+        # stays the default, and an incomplete tuple fails closed on the machine.
+        from astrid.packs.runpod.admitted_job import SESSION_KEY
+
+        policy = {**policy, SESSION_KEY: session}
 
     if selected.paid and (selected.lifecycle != "per_call" or not isinstance(policy.get("approval_ref"), str)):
         # A manifest declaration and code approval grant no spending authority.
