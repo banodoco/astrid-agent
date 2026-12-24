@@ -441,6 +441,24 @@ def parse_point(path: Path, *, owner: str, text: str | None = None) -> Extension
 # ---------------------------------------------------------------- contributions
 
 
+def contribution_code_digest(entry: Ref | None, pack_root: Path) -> str | None:
+    """The digest of a contribution's *code*, through the pack-digest custody.
+
+    A contribution's ``digest`` covers its manifest bytes alone; its code must be
+    covered too, or an edited entry could reuse a stale result. File code is
+    digest-covered by the pack tree it ships in, so the pack digest
+    (:func:`astrid.core.pack.identity.pack_digest`, the one custody that already
+    pins a ``generation.machine`` driver) *is* the code digest. A data-only
+    contribution, or code that lives outside its pack tree (an importable
+    module), has none.
+    """
+    if entry is None or entry.kind != "file":
+        return None
+    from astrid.core.pack.identity import pack_digest
+
+    return pack_digest(pack_root)
+
+
 def parse_contribution(
     path: Path,
     *,

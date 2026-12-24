@@ -23,8 +23,17 @@ and nothing else:
   fields the **author** declares. ``timing_uncertainty`` is always
   ``unknown`` and is never inferred from resolution or time authority.
 * :func:`operator` / :class:`OperatorDeclaration` — the agent-owned, pure
-  ``operator`` extension point: named inputs, no I/O, no undeclared
-  randomness, recomputed under ``follow``.
+  ``operator`` extension point: a pack's **contribution** to it, whose entry is
+  a pure action with named inputs, no I/O, no undeclared randomness and a
+  **code** digest (host-filled from the pack-digest custody), recomputed under
+  ``follow``.
+* :class:`OperatorInput` / :class:`ProjectionKey` — the typed input references
+  (``{signal, follow}`` or ``{pinned}``, never a bare name) and the projection
+  key: the RS1.1 ``ProjectionIdentity`` plus the operator's code digest and its
+  inputs, so one byte of changed operator code is a different key. ``resolve_operator_inputs``
+  (T27) recomputes the inputs after a song swap; ``freeze_operator_output`` /
+  ``retry_from_frozen`` / ``regenerate_operator_output`` keep a retry on the
+  frozen output and refuse a regenerate by operator name (T28).
 * :class:`TargetDescriptor` — the pack-owned sampling spec and lowering
   preset, including the target-owned ``reduction`` (``mean`` / ``peak`` /
   ``center``) that retargeting must not carry wrongly. The target id is a
@@ -52,6 +61,7 @@ Authority: ``plans/149-composable-signals-and-modulation/plan.md``
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
@@ -59,6 +69,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, TypeVar, cast
 
 from astrid.core.receipts.canonical import canonical_json, parse_json
+from astrid.sdk.resource_contract import ProjectionIdentity, validate_input_ref
 
 __all__ = [
     "BINDING_VERSION",
@@ -69,11 +80,14 @@ __all__ = [
     "SIGNAL_SCHEMA",
     "TIMING_UNCERTAINTY_UNKNOWN",
     "CurveKey",
+    "FrozenOperatorOutput",
     "HostFill",
     "Lowering",
     "Normalization",
     "OperatorDeclaration",
+    "OperatorInput",
     "ParameterControl",
+    "ProjectionKey",
     "Provenance",
     "RationalRate",
     "SamplingSpec",
@@ -85,13 +99,19 @@ __all__ = [
     "TargetDescriptor",
     "Timebase",
     "build_envelope",
+    "freeze_operator_output",
     "operator",
+    "regenerate_operator_output",
+    "resolve_operator_inputs",
+    "retry_from_frozen",
     "signal",
     "validate_curve",
     "validate_declaration",
     "validate_envelope",
     "validate_events",
     "validate_operator",
+    "validate_operator_input",
+    "validate_projection_key",
     "validate_scalar_operation",
     "validate_target_id",
     "validate_time_authority",
@@ -157,6 +177,12 @@ SCALAR_OPERATION_OUT_OF_RANGE = "scalar_operation_out_of_range"
 DYNAMIC_BINDING_ON_SCALAR = "dynamic_binding_on_scalar"
 OPERATOR_IO_DECLARED = "operator_io_declared"
 OPERATOR_UNDECLARED_RANDOMNESS = "operator_undeclared_randomness"
+OPERATOR_INPUT_AMBIGUOUS = "operator_input_ambiguous"
+OPERATOR_INPUT_MALFORMED_DIGEST = "operator_input_malformed_digest"
+OPERATOR_CODE_DIGEST_MALFORMED = "operator_code_digest_malformed"
+OPERATOR_CODE_DIGEST_MISSING = "operator_code_digest_missing"
+OPERATOR_NOT_INSTALLED = "operator_not_installed"
+UNRESOLVED_OPERATOR_INPUT = "unresolved_operator_input"
 UNKNOWN_LOWERING_PRESET = "unknown_lowering_preset"
 UNKNOWN_REDUCER = "unknown_reducer"
 EMPTY_CELLS = "empty_cells"
@@ -1115,19 +1141,120 @@ def require_static_binding(operation: str, *, is_dynamic: bool) -> None:
         )
 
 
-# ---------------------------------------------------------------------------
-# Operator extension point (agent-owned, pure)
-# ---------------------------------------------------------------------------
+_CODE_DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
+"""A sha256 hex digest: what an operator's code digest and a pinned input are."""
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorInput:
+    """One typed signal reference an operator binds — **never** a bare name.
+
+    Exactly one of the two spellings is used:
+
+    * ``{signal, follow}`` — recompute the input against the *current* source
+      of the named occurrence, so a song swap resolves the current source
+      rather than a stale grid (T27);
+    * ``{pinned}`` — freeze the input at the digest it was measured against.
+
+    A bare name is refused by name (``bare_name_input``): a name carries no
+    resolution, so it would make the projection key both too broad and too
+    narrow.
+    """
+
+    signal: str | None = None
+    follow: str | None = None
+    pinned: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_operator_input(self)
+
+    @classmethod
+    def following(cls, signal: str, occurrence: str) -> "OperatorInput":
+        """An input recomputed under ``follow`` after a song swap (T27)."""
+        return cls(signal=signal, follow=occurrence)
+
+    @classmethod
+    def pinned_to(cls, digest: str) -> "OperatorInput":
+        """An input frozen at ``digest``, resolved without the source."""
+        return cls(pinned=digest)
+
+    def to_dict(self) -> dict[str, Any]:
+        if self.pinned is not None:
+            return {"pinned": self.pinned}
+        return {"signal": self.signal, "follow": self.follow}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "OperatorInput":
+        _require_exact_fields(data, ("signal", "follow", "pinned"), where="operator input")
+
+        def optional(field: str) -> str | None:
+            if field not in data:
+                return None
+            return _require_str(data[field], field=f"operator input.{field}")
+
+        return cls(signal=optional("signal"), follow=optional("follow"), pinned=optional("pinned"))
+
+
+def validate_operator_input(ref: OperatorInput) -> None:
+    """An operator input is a full typed reference: ``{signal, follow}`` or ``{pinned}``."""
+    if ref.pinned is not None:
+        if ref.signal is not None or ref.follow is not None:
+            raise _refuse(
+                OPERATOR_INPUT_AMBIGUOUS,
+                f"operator input pins {ref.pinned!r} and also names signal {ref.signal!r}",
+                controls=("pinned", "signal"),
+                fix="bind it as {signal, follow} (recomputed) or as {pinned} (frozen), not both",
+            )
+        if _CODE_DIGEST_RE.fullmatch(ref.pinned) is None:
+            raise _refuse(
+                OPERATOR_INPUT_MALFORMED_DIGEST,
+                f"operator input is pinned to {ref.pinned!r}, which is not a sha256 hex digest",
+                controls=("pinned",),
+                fix="pin the input to the sha256 hex digest it was measured against",
+            )
+        return
+    if ref.signal is None or ref.follow is None:
+        raise _refuse(
+            OPERATOR_INPUT_AMBIGUOUS,
+            "operator input names neither {signal, follow} nor {pinned}",
+            controls=("signal", "follow", "pinned"),
+            fix="bind it as {signal: <id>, follow: <occurrence>} or as {pinned: <digest>}",
+        )
+    verdict = validate_input_ref(ref.signal)
+    if verdict["status"] == "refused":
+        # One vocabulary for a bare name: the resource contract's own refusal.
+        raise _refuse(
+            verdict["code"], verdict["detail"], controls=(ref.signal,), fix=verdict["remedy"]
+        )
+    if not ref.follow.strip():
+        raise _refuse(
+            OPERATOR_INPUT_AMBIGUOUS,
+            f"operator input follows {ref.follow!r}, which names no occurrence",
+            controls=("follow",),
+            fix="name the occurrence to follow, e.g. follow='occ:clip-3#layer-2'",
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class OperatorDeclaration:
-    """The ``operator`` extension point: a *pure* action over Signals.
+    """The ``operator`` extension point: a pack's *pure contribution* to it.
+
+    The plan's table calls a modulation operator "a pure action" and MOD-2 calls
+    it an extension point; the contract settles both here — an operator **is** a
+    contribution to the agent-owned, host-neutral ``operator`` point, discovered
+    from a manifest like any other contribution, whose ``entry`` is a **pure
+    action** over Signals.
 
     Authored inside ``shape`` as ``{use: <pack>.<op>@<version>, with: {...},
     inputs: {...}}``. An operator declares named inputs, no I/O and no
     undeclared randomness, and is recomputed under ``follow``. One that needs
-    I/O, models or hidden state is not an operator — it becomes an action.
+    I/O, models or hidden state is not an operator — it becomes an action with
+    the same recompute rule.
+
+    ``digest`` is the digest of the operator's **code**, not just its manifest:
+    the host fills it from the pack-digest custody of the pack that supplies the
+    operator, and carries it into the projection key, so an edited operator can
+    never reuse a stale result.
     """
 
     name: str
@@ -1135,6 +1262,7 @@ class OperatorDeclaration:
     inputs: tuple[str, ...] = ()
     io: bool = False
     randomness: str | None = None
+    digest: str | None = None
 
     def __post_init__(self) -> None:
         validate_operator(self)
@@ -1151,6 +1279,7 @@ def operator(
     inputs: Sequence[str] = (),
     io: bool = False,
     randomness: str | None = None,
+    digest: str | None = None,
 ) -> Callable[[_F], _F]:
     """Declare a pure ``operator`` extension point, validated at decoration time."""
 
@@ -1159,7 +1288,12 @@ def operator(
             fn,
             "astrid_operator_declaration",
             OperatorDeclaration(
-                name=name, version=version, inputs=tuple(inputs), io=io, randomness=randomness
+                name=name,
+                version=version,
+                inputs=tuple(inputs),
+                io=io,
+                randomness=randomness,
+                digest=digest,
             ),
         )
         return fn
@@ -1168,7 +1302,7 @@ def operator(
 
 
 def validate_operator(declaration: OperatorDeclaration) -> None:
-    """An operator is pure: no I/O and no undeclared randomness."""
+    """An operator is pure: no I/O, no undeclared randomness, and a real code digest."""
     if declaration.io:
         raise _refuse(
             OPERATOR_IO_DECLARED,
@@ -1183,6 +1317,158 @@ def validate_operator(declaration: OperatorDeclaration) -> None:
             controls=(declaration.ref,),
             fix="remove the randomness, or declare it as an input so it enters the projection key",
         )
+    if declaration.digest is not None and _CODE_DIGEST_RE.fullmatch(declaration.digest) is None:
+        raise _refuse(
+            OPERATOR_CODE_DIGEST_MALFORMED,
+            f"operator {declaration.ref} carries {declaration.digest!r} as its code digest",
+            controls=(declaration.ref,),
+            fix="carry the sha256 hex digest of the operator's code, from the pack-digest custody",
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectionKey:
+    """The **projection key**: the projection identity *plus* the operator's code.
+
+    The plan keeps five identities apart because "one projection digest is both
+    too broad and too narrow". This is the projection key: it names *what is
+    projected* (the RS1.1 :class:`~astrid.sdk.resource_contract.ProjectionIdentity`
+    — occurrence, axis, origin, frame map, target-owned reducer) and *which code
+    and which inputs produced it* (the operator contribution's code digest and
+    every typed input). One changed byte of operator code, or one re-bound input,
+    is therefore a different key, so an edited operator can never reuse a stale
+    result.
+    """
+
+    identity: ProjectionIdentity
+    operator: str | None = None
+    operator_digest: str | None = None
+    inputs: tuple[OperatorInput, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "inputs", tuple(self.inputs))
+        validate_projection_key(self)
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"identity": self.identity.to_mapping()}
+        if self.operator is not None:
+            out["operator"] = self.operator
+        if self.operator_digest is not None:
+            out["operator_digest"] = self.operator_digest
+        if self.inputs:
+            out["inputs"] = [ref.to_dict() for ref in self.inputs]
+        return out
+
+    def digest(self) -> str:
+        """The key's content digest: code, inputs or identity changing all change it."""
+        return hashlib.sha256(canonical_json(self.to_dict()).encode("utf-8")).hexdigest()
+
+
+def validate_projection_key(key: ProjectionKey) -> None:
+    """An operator-backed key names the code digest it was built from, and vice versa."""
+    if key.operator_digest is None:
+        if key.operator is not None:
+            raise _refuse(
+                OPERATOR_CODE_DIGEST_MISSING,
+                f"projection key names operator {key.operator} but carries no code digest",
+                controls=(key.operator,),
+                fix="carry the operator contribution's pack-digest code digest into the key",
+            )
+        return
+    if key.operator is None:
+        raise _refuse(
+            OPERATOR_CODE_DIGEST_MISSING,
+            "projection key carries a code digest but names no operator",
+            controls=("operator_digest",),
+            fix="name the operator the code digest belongs to",
+        )
+    if _CODE_DIGEST_RE.fullmatch(key.operator_digest) is None:
+        raise _refuse(
+            OPERATOR_CODE_DIGEST_MALFORMED,
+            f"operator code digest {key.operator_digest!r} is not a sha256 hex digest",
+            controls=(key.operator,),
+            fix="carry the sha256 hex digest of the operator's code, from the pack-digest custody",
+        )
+
+
+def resolve_operator_inputs(
+    inputs: Mapping[str, OperatorInput], *, sources: Mapping[str, str]
+) -> dict[str, str]:
+    """Resolve every bound input against the *current* sources (T27).
+
+    A ``{signal, follow}`` input resolves to the digest the **current** source
+    carries, so after a song swap the auxiliary input is the new source, never
+    the stale grid. A ``{pinned}`` input resolves to its pin. A followed signal
+    the current source set does not carry is refused by name rather than
+    silently dropped.
+    """
+    resolved: dict[str, str] = {}
+    for name, ref in inputs.items():
+        if ref.pinned is not None:
+            resolved[name] = ref.pinned
+            continue
+        assert ref.signal is not None
+        digest = sources.get(ref.signal)
+        if digest is None:
+            raise _refuse(
+                UNRESOLVED_OPERATOR_INPUT,
+                f"operator input {name!r} follows {ref.signal!r}, which the current sources do not carry",
+                controls=(name, ref.signal),
+                fix="bind the input to a signal the current source set carries, or pin it",
+            )
+        resolved[name] = digest
+    return resolved
+
+
+@dataclass(frozen=True, slots=True)
+class FrozenOperatorOutput:
+    """An operator's evaluated output, frozen with the take.
+
+    It carries the :class:`ProjectionKey` it was produced under, so a retry
+    replays the frozen resolution without resolving the operator again: the pack
+    may be uninstalled and the retry still succeeds (T28).
+    """
+
+    key: ProjectionKey
+    values: tuple[float, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "values", tuple(float(value) for value in self.values))
+
+
+def freeze_operator_output(key: ProjectionKey, values: Iterable[float]) -> FrozenOperatorOutput:
+    """Freeze an operator's evaluated output with the key it was produced under."""
+    return FrozenOperatorOutput(key=key, values=tuple(values))
+
+
+def retry_from_frozen(frozen: FrozenOperatorOutput) -> tuple[float, ...]:
+    """Replay a frozen output. The operator is never resolved, so removing it cannot break a retry."""
+    return frozen.values
+
+
+def regenerate_operator_output(key: ProjectionKey, *, installed: Iterable[str]) -> str:
+    """Resolve the current project for a regenerate, and name the operator that is gone.
+
+    A regenerate resolves the project *now*, so it needs the operator installed
+    and needs fresh approval; when the pack that supplied it is uninstalled the
+    operator is refused **by name**. A retry never comes here — it replays
+    :func:`retry_from_frozen` instead (T28).
+    """
+    if key.operator is None:
+        raise _refuse(
+            OPERATOR_CODE_DIGEST_MISSING,
+            "cannot regenerate a projection key that names no operator",
+            controls=("operator_digest",),
+            fix="name the operator the projection was built from",
+        )
+    if key.operator not in set(installed):
+        raise _refuse(
+            OPERATOR_NOT_INSTALLED,
+            f"operator {key.operator} is not installed, so it cannot be regenerated",
+            controls=(key.operator,),
+            fix=f"install the pack that supplies {key.operator}, or retry the frozen output",
+        )
+    return key.operator
 
 
 # ---------------------------------------------------------------------------
