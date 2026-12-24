@@ -35,6 +35,8 @@ import os
 import re
 import secrets
 import shlex
+import shutil
+import tarfile
 import time
 import uuid
 from collections.abc import Iterable
@@ -50,7 +52,9 @@ from .remote_placement import (
     MANIFEST_MARK,
     MANIFEST_NAME,
     POD_VENV,
+    REPORT_NAME,
     RESULT_MARK,
+    RETURN_ARCHIVE_NAME,
     RUNS_ROOT,
     Claim,
     DigestMismatch,
@@ -60,6 +64,7 @@ from .remote_placement import (
     count_ops,
     input_cache_command,
     manifest_command,
+    return_archive_command,
     sha256_file,
 )
 
@@ -507,9 +512,14 @@ def generation_command(entry: str | None, remote_root: str, *, mode: str | None,
     job_file = shlex.quote(f"{remote_root}/{JOB_NAME}")
     selection_file = shlex.quote(f"{remote_root}/selection/{SELECTION_MANIFEST}")
     finish = finish_command(remote_root)
+    report = shlex.quote(f"{remote_root}/{REPORT_NAME}")
     return (
         "set -u\n"
         f"finish_logs() {{ {finish}; }}\n"
+        # Every line the job prints is also its report inside the one return
+        # archive, so the controller reads the marks back from the archive.
+        f"report={report}\n"
+        'pod_mark() { tee -a "$report"; }\n'
         f"exec 9>>{p['lock']}\n"
         "flock -s 9 || exit 75\n"
         f"if [ ! -f {p['ready']} ] || [ ! -f {p['prepared']} ] || [ -e {p['active']} ]; then "
@@ -530,13 +540,17 @@ def generation_command(entry: str | None, remote_root: str, *, mode: str | None,
         "fi\n"
         f"{line} > {result}\n"
         "rc=$?\n"
-        f"{attestation} timing {job_file}\n"
-        "finish_logs\n"
+        f": > {report}\n"
+        f"{attestation} timing {job_file} | pod_mark\n"
+        "finish_logs | pod_mark\n"
         f"if [ $rc -ne 0 ]; then {POD_VENV}/bin/python -c "
         f"{shlex.quote(Path(__file__).with_name('failure_diagnostics.py').read_text(encoding='utf-8'))} "
-        f"{result} {shlex.quote(f'{remote_root}/{JOB_NAME}')}; exit $rc; fi\n"
-        f"printf '%s' {shlex.quote(RESULT_MARK)}; tr -d '\\n' < {result}; echo\n"
-        f"{manifest_command(f'{remote_root}/out')}\n"
+        f"{result} {job_file} | pod_mark; fi\n"
+        f"if [ $rc -eq 0 ]; then {{ printf '%s' {shlex.quote(RESULT_MARK)}; "
+        f"tr -d '\\n' < {result}; echo; }} | pod_mark; "
+        f"{manifest_command(f'{remote_root}/out')} | pod_mark; fi\n"
+        f"{return_archive_command(remote_root)} || rc=3\n"
+        "exit $rc\n"
     )
 
 
@@ -663,9 +677,14 @@ def generation_admission_command(remote_root: str, *, active_job: Mapping[str, A
         sort_keys=True)
     polls = max(1, int(float(timeout) / _FRAME_POLL_SECONDS))
     finish = finish_command(remote_root)
+    report = shlex.quote(f"{remote_root}/{REPORT_NAME}")
     return (
         "set -u\n"
         f"finish_logs() {{ {finish}; }}\n"
+        # Every line the job prints is also its report inside the one return
+        # archive, so the controller reads the marks back from the archive.
+        f"report={report}\n"
+        'pod_mark() { tee -a "$report"; }\n'
         f"exec 9>>{p['lock']}\n"
         "flock -s 9 || exit 75\n"
         f"if [ ! -f {p['ready']} ] || [ ! -f {p['prepared']} ] || [ -e {p['active']} ]; then "
@@ -687,12 +706,16 @@ def generation_admission_command(remote_root: str, *, active_job: Mapping[str, A
         "done\n"
         f"if [ \"$rc\" -ne 0 ]; then printf '%s' {shlex.quote(unreached)} > {partial_result} && "
         f"mv -f {partial_result} {result}; fi\n"
-        "finish_logs\n"
+        f": > {report}\n"
+        "finish_logs | pod_mark\n"
         f"if [ \"$rc\" -ne 0 ]; then {POD_VENV}/bin/python -c "
         f"{shlex.quote(Path(__file__).with_name('failure_diagnostics.py').read_text(encoding='utf-8'))} "
-        f"{result} {job_file}; exit $rc; fi\n"
-        f"printf '%s' {shlex.quote(RESULT_MARK)}; tr -d '\\n' < {result}; echo\n"
-        f"{manifest_command(f'{remote_root}/out')}\n"
+        f"{result} {job_file} | pod_mark; fi\n"
+        f"if [ \"$rc\" -eq 0 ]; then {{ printf '%s' {shlex.quote(RESULT_MARK)}; "
+        f"tr -d '\\n' < {result}; echo; }} | pod_mark; "
+        f"{manifest_command(f'{remote_root}/out')} | pod_mark; fi\n"
+        f"{return_archive_command(remote_root)} || rc=3\n"
+        "exit $rc\n"
     )
 
 
@@ -846,6 +869,42 @@ def _cancellable(
         raise
     finally:
         lease.claim.ops = original_ops
+
+
+class _ReturnArchive:
+    """The job's unpacked return archive, addressed exactly like the pod transport.
+
+    ``_fetch_verified`` and the failure-log reader ask for the pod's remote
+    paths; the bytes come from the one archive the job built, so the controller's
+    custody checks are unchanged and a completed job costs one exchange.
+    """
+
+    def __init__(self, root: Path, remote_root: str, meter: Any = None) -> None:
+        self.root = Path(root)
+        self.remote_root = remote_root.rstrip("/")
+        self.meter = meter
+
+    def _count(self, name: str, n: int = 1) -> None:
+        """Keep the job's one meter: the archive served these bytes."""
+        if self.meter is not None:
+            try:
+                self.meter.count(name, n)
+            except Exception:  # noqa: BLE001 - a count must never fail a read
+                pass
+
+    def get(self, remote: str, local: Path) -> None:
+        name = str(remote)
+        if not name.startswith(self.remote_root + "/"):
+            raise MachineError(f"the return archive cannot serve {name!r}")
+        relative = Path(name[len(self.remote_root) + 1:])
+        if relative.is_absolute() or ".." in relative.parts:
+            raise MachineError(f"the return archive cannot serve {name!r}")
+        source = self.root / relative
+        if not source.is_file():
+            raise MachineError(f"the return archive does not carry {name!r}")
+        target = Path(local)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
 
 
 def _job_manifest_rows(entry: str | None, values: Any, *, mode: str | None = None,
@@ -1237,7 +1296,6 @@ class RunPodMachine:
         # pod-side run resolves its entry from them only.
         archive, selection = build_selection(job.entry, staging)
         members.append((SELECTION_NAME, archive))
-        import tarfile
 
         handoff = staging / "job-inputs.tar"
         remote_handoff = f"{remote_root}/{handoff.name}"
@@ -1397,18 +1455,19 @@ class RunPodMachine:
         timing = getattr(run.lease, "timing", None)
         _stamp(timing, "job_ended_at", first=True)
         _stamp(timing, "collection_started_at")
-        from .failure_diagnostics import MAX_FRAME_BYTES, parse_frame
+        from .failure_diagnostics import parse_frame
         failed = type(record.get("exit_code")) is not int or record["exit_code"] != 0
-        stdout = ""
-        if run.directory:
-            command = (f"tail -c {MAX_FRAME_BYTES + 1}" if failed else "cat")
-            try:
-                _c, stdout, _e = ops.exec(f"{command} {shlex.quote(run.directory)}/stdout", 120)
-            except Exception:  # noqa: BLE001 - diagnostics: any transport failure must retain the job-error translation
-                _logger.debug("Could not read remote job diagnostics", exc_info=True)
-                if failed:
-                    raise MachineError("remote failure diagnostic unavailable") from None
-                raise
+        # The job's one return exchange: the archive the pod built at the end of
+        # the run carries its report, its result document, the wrapped inventory
+        # and the files the result manifest declares. Every read below is local.
+        archive = self._read_return_archive(ops, run)
+        try:
+            stdout = (archive.root / REPORT_NAME).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            _logger.debug("Could not read the remote job's report", exc_info=True)
+            if failed:
+                raise MachineError("remote failure diagnostic unavailable") from None
+            raise
         if failed:
             diagnostic = parse_frame(stdout, node_ids=getattr(run.lease, "node_ids", frozenset()),
                                      node_names=getattr(run.lease, "node_names", frozenset()))
@@ -1416,7 +1475,7 @@ class RunPodMachine:
             exit_code = record.get("exit_code")
             safe_exit = exit_code if type(exit_code) is int and -255 <= exit_code <= 255 else "unknown"
             run.lease.failure_exit_code = safe_exit if type(safe_exit) is int else None
-            run.lease.failure_logs = self._fetch_failure_logs(ops, run, stdout, destination)
+            run.lease.failure_logs = self._fetch_failure_logs(archive, run, stdout, destination)
             _stamp(timing, "collection_ended_at")
             from astrid.core.generation.model_storage import storage_refusal_message
             needed, free = diagnostic.get("needed_bytes"), diagnostic.get("free_bytes")
@@ -1446,7 +1505,7 @@ class RunPodMachine:
         placement._check_deadline("fetch")
         logs_unavailable: dict[str, str] = {}
         not_fetched: list[dict[str, Any]] = []
-        files = self._fetch_verified(ops, f"{run.remote_root}/out", destination, run.scratch,
+        files = self._fetch_verified(archive, f"{run.remote_root}/out", destination, run.scratch,
                                      manifest_line[len(MANIFEST_MARK):].strip(),
                                      logs_unavailable=logs_unavailable, not_fetched=not_fetched)
         self._checkpoint_installed(run, files)
@@ -1461,6 +1520,37 @@ class RunPodMachine:
                 "progress": list(run.progress),
                 # The remote detached job's own process evidence (its pid on the pod).
                 "process_id": int(pid) if pid.isdigit() else None, "returncode": 0}
+
+    @staticmethod
+    def _read_return_archive(ops: Any, run: MachineRun) -> _ReturnArchive:
+        """The job's whole return path: one ``get`` of its archive, then unpack it.
+
+        The archive is the one exchange the pod built at the end of the run; a
+        member the pod could not build is absent, and a read of it fails closed
+        exactly as the per-file transport did.
+        """
+        scratch = Path(run.scratch) / "return"
+        scratch.mkdir(parents=True, exist_ok=True)
+        archive = scratch / RETURN_ARCHIVE_NAME
+        ops.get(f"{run.remote_root}/{RETURN_ARCHIVE_NAME}", archive)
+        unpacked = scratch / "unpacked"
+        unpacked.mkdir(exist_ok=True)
+        try:
+            with tarfile.open(archive) as payload:
+                for member in payload.getmembers():
+                    name = Path(member.name)
+                    if not member.isfile() or name.is_absolute() or ".." in name.parts:
+                        continue
+                    source = payload.extractfile(member)
+                    if source is None:
+                        continue
+                    target = unpacked / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with source, target.open("wb") as stream:
+                        shutil.copyfileobj(source, stream)
+        finally:
+            archive.unlink(missing_ok=True)
+        return _ReturnArchive(unpacked, run.remote_root, getattr(ops, "meter", None))
 
     def _collect_fetch_failure_logs(self, run: MachineRun, destination: Path) -> dict[str, Any]:
         """Collect host-refusal evidence before reset, within cancellable paid time."""

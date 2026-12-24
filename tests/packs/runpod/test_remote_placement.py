@@ -110,6 +110,11 @@ class FakePod:
         self.corrupt_put = False
         self.corrupt_get: str | None = None
         self.corrupt_manifest = False
+        #: A test's own rewrite of the bytes the pod reports, applied when the
+        #: pod builds the job's one return archive (SP-4).
+        self.report_filter = None
+        #: A pod whose report the controller cannot read at all.
+        self.drop_report = False
         self.cancelled: list[str] = []
         self.listed: list[str] = ["cpu-image"]  # entries the pod's runtime lists as ready
         # The pod's one Runtime (T5f): container-disk state, not the volume.
@@ -187,6 +192,58 @@ class FakePod:
             data = data + b"tampered"
         Path(local).write_bytes(data)
 
+    def _return_archive(self, command: str, stdout: str) -> None:
+        """The job's own command ends by building its one return archive (SP-4)."""
+        import re
+
+        if "pod_reset" in command or "pod-state:" in command:
+            return
+        match = re.search(r"(/[^\s\"']*/runs/[0-9a-f]{32})\b", command)
+        if match is not None:
+            self.publish_return_archive(match.group(1), stdout)
+
+    def publish_return_archive(self, root: str, stdout: str = "") -> None:
+        """SP-4: the job's one archive out — its report, result and declared files.
+
+        A pod builds this at the end of the run, so the controller reads the
+        whole job back with one request. ``corrupt_get`` here models a pod whose
+        archived bytes disagree with the inventory it wrapped.
+        """
+        import io
+        import tarfile
+
+        out = f"{root}/out"
+        text = self.report_filter(stdout) if self.report_filter is not None else stdout
+        members = ({} if self.drop_report else {rp.REPORT_NAME: text.encode()})
+        members["result.json"] = self.files.get(f"{root}/result.json", b"")
+        try:
+            inventory = json.loads(self.files[f"{out}/{rp.MANIFEST_NAME}"])["files"]
+            selected = {rp.MANIFEST_NAME, "manifest.json"}
+            for output in json.loads(self.files[f"{out}/manifest.json"])["outputs"]:
+                parent = output["path"]
+                children = output.get("entries")
+                if children is None:
+                    selected.add(parent)
+                else:
+                    selected.update(f"{parent}/{child['path']}" for child in children)
+        except (KeyError, ValueError, TypeError):
+            # A failed or unreadable run has no result manifest: ship every file.
+            selected = {name[len(out) + 1:] for name in self.files if name.startswith(out + "/")}
+        for name in sorted(selected):
+            data = self.files.get(f"{out}/{name}")
+            if data is None:
+                continue
+            if self.corrupt_get and name.endswith(self.corrupt_get):
+                data = data + b"tampered"
+            members[f"out/{name}"] = data
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w") as archive:
+            for name, data in members.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        self.files[f"{root}/{rp.RETURN_ARCHIVE_NAME}"] = buffer.getvalue()
+
     def job_start(self, command):
         self.job_log.append(command)
         job_id = f"{len(self.job_log):032x}"
@@ -209,6 +266,7 @@ class FakePod:
         self.files[f"{directory}/stdout"] = stdout.encode()
         self.files[f"{directory}/stderr"] = stderr.encode()
         self.jobs[job_id] = rc
+        self._return_archive(command, stdout)
         return {"id": job_id, "dir": directory}
 
     def job_poll(self, job_id):

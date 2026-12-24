@@ -335,6 +335,38 @@ def test_a_warm_second_job_reports_one_meter_and_a_complete_clock(machine_case):
     assert [row["phase"] for row in pod["phases"]] == [row["phase"] for row in block["pod_phases"]]
 
 
+def test_one_job_is_three_remote_operations_before_its_result(machine_case, monkeypatch):
+    """SP-4: one archive in, one detached start, one archive out — nothing per file.
+
+    The job's whole cost, as the pod served it: the handoff archive is one
+    request, the detached start is one, and the result arrives inside the one
+    return archive the job built. No per-file request and no read-back exec.
+    """
+    c = machine_case
+    _claim_machine(c)
+    job = c.job()
+    marks: list[tuple[int, int, int, int]] = []
+    original_get = c.pod.get
+
+    def counted_get(remote, local):
+        if remote.endswith("/" + rm.RETURN_ARCHIVE_NAME):
+            marks.append((len(c.pod.put_log), len(c.pod.get_log), len(c.pod.exec_log), len(c.pod.job_log)))
+        return original_get(remote, local)
+
+    monkeypatch.setattr(c.pod, "get", counted_get)
+    fetched = run_on_machine(c.machine, job, destination=job.scratch / "outputs",
+                             cancelled=lambda: False, sleep=lambda s: None,
+                             on_claim=lambda _lease: marks.append(
+                                 (len(c.pod.put_log), len(c.pod.get_log),
+                                  len(c.pod.exec_log), len(c.pod.job_log))))
+    assert [later - earlier for earlier, later in zip(*marks)] == [1, 1, 0, 1]
+    assert [name for name in c.pod.get_log if name.endswith("cpu.png")] == []
+    assert set(fetched["files"]) == {"artifacts/cpu.png", "manifest.json"}
+    assert (job.scratch / "outputs" / "artifacts" / "cpu.png").read_bytes() == b"png-bytes"
+    # Every file the pod kept is either delivered or reported with its digest.
+    assert fetched["not_fetched"] == []
+
+
 def test_job_cannot_change_claim_idle_timeout(machine_case):
     c = machine_case
     _claim_machine(c)
@@ -368,24 +400,18 @@ def test_a_failing_runtime_check_keeps_the_verified_machine_for_retry(machine_ca
     assert c.creates == 1 and c.read()["lease"]["last_job"]["outcome"] == "success"
 
 
-def test_diagnostic_read_failure_still_settles_and_never_records_secret(machine_case, monkeypatch):
+def test_diagnostic_read_failure_still_settles_and_never_records_secret(machine_case):
     c = machine_case
     _claim_machine(c)
     c.pod.listed = []
-    secret = "SENTINEL_TOKEN https://private.example/secret"
-    original = c.pod.exec
-
-    def unreadable(command, timeout=600):
-        if command.startswith("tail -c") and command.endswith("/stdout"):
-            raise RuntimeError(secret)
-        return original(command, timeout)
-
-    monkeypatch.setattr(c.pod, "exec", unreadable)
+    # The job's one archive carries its report; a pod that built none leaves the
+    # controller with no diagnostic to read (SP-4).
+    c.pod.drop_report = True
     job = c.job()
     with pytest.raises(rm.MachineError, match="remote failure diagnostic unavailable") as caught:
         run_on_machine(c.machine, job, destination=job.scratch / "outputs", cancelled=lambda: False,
                        sleep=lambda s: None)
-    assert secret not in str(caught.value) and secret not in json.dumps(c.read())
+    assert "private.example" not in str(caught.value) and "private.example" not in json.dumps(c.read())
     assert c.read()["lease"]["state"] == "idle" and c.creates == 1 and c.deletes == []
 
 
@@ -797,18 +823,18 @@ def test_exact_cleanup_shares_one_deadline_across_both_job_cancels(machine_case)
     assert c.read()["state"] == "cleanup_complete" and c.deletes == ["pod-1"]
 
 
-def test_paid_expiry_during_failure_reset_stdout_read_prevents_settlement(machine_case, monkeypatch):
+def test_paid_expiry_during_failure_reset_report_read_prevents_settlement(machine_case, monkeypatch):
     c = machine_case
     _claim_machine(c)
     c.pod.listed = []
-    original = c.pod.exec
+    original = c.pod.get
 
-    def expiry_at_stdout(command, timeout=600):
-        if command.startswith("cat ") and "/stdout" in command and len(c.pod.resets) >= 2:
+    def expiry_at_report(remote, local):
+        if remote.endswith("/" + rm.RETURN_ARCHIVE_NAME) and len(c.pod.resets) >= 2:
             c.clock.now = c.read()["lease"]["paid_expires_at"]
-        return original(command, timeout)
+        return original(remote, local)
 
-    monkeypatch.setattr(c.pod, "exec", expiry_at_stdout)
+    monkeypatch.setattr(c.pod, "get", expiry_at_report)
     job = c.job()
     with pytest.raises(rm.MachineError, match="remote generation failed"):
         run_on_machine(c.machine, job, destination=job.scratch / "outputs", cancelled=lambda: False,
@@ -1205,7 +1231,7 @@ def test_an_unsafe_manifest_path_is_refused(machine_case, tmp_path):
     c.pod.files[f"{out}/{rm.MANIFEST_NAME}"] = body.encode()
     import hashlib
     stdout = f"{rm.RESULT_MARK}{{}}\n{rm.MANIFEST_MARK}{hashlib.sha256(body.encode()).hexdigest()}\n"
-    c.pod.files[run.directory + "/stdout"] = stdout.encode()
+    c.pod.publish_return_archive(run.remote_root, stdout)
     with pytest.raises(rm.DigestMismatch, match="unsafe path"):
         c.machine.fetch(run, tmp_path / "dest")
     c.machine.release(lease, False)

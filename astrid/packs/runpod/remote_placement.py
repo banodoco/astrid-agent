@@ -70,6 +70,10 @@ POLL_SECONDS = 5.0
 MANIFEST_NAME = "wrapper-manifest.json"
 MANIFEST_MARK = "WRAPPER_MANIFEST_SHA256="
 RESULT_MARK = "WRAPPER_RESULT_JSON="
+#: The job's one return exchange (SP-4): the archive the pod builds at the end of
+#: the run and the plain report of the lines it printed, both inside it.
+RETURN_ARCHIVE_NAME = "return.tar"
+REPORT_NAME = "report.txt"
 FIXED_OUTPUTS = ("08-final-receipt.json", "operation-state.json")
 # Engine environment snapshot on the pinned network volume (engine_snapshot.py). The engine root
 # stays on container disk; restore copies the inert environment back and the install re-verifies.
@@ -501,6 +505,67 @@ print("%(mark)s" + hashlib.sha256(body.encode()).hexdigest())
 def manifest_command(out_dir: str, python: str = f"{POD_VENV}/bin/python") -> str:
     encoded = base64.b64encode(_MANIFEST_SCRIPT.encode()).decode()
     return f"echo {encoded} | base64 -d | {python} - {shlex.quote(out_dir)}"
+
+
+# Runs on the pod at the end of a job (SP-4): one archive carrying the pod's own
+# report, the result document, the wrapped inventory and exactly the files the
+# result manifest declares. The controller reads the job back with one request
+# and keeps its custody checks: the report carries the manifest digest the pod
+# printed, and every file is still checked against the fetched inventory.
+_RETURN_ARCHIVE_SCRIPT = r'''
+import json, os, sys, tarfile
+
+root = sys.argv[1]
+out = os.path.join(root, "out")
+archive = os.path.join(root, "%(archive)s")
+
+
+def safe(value):
+    if (not isinstance(value, str) or not value or os.path.isabs(value)
+            or ".." in value.split("/") or value != os.path.normpath(value)):
+        raise ValueError("unsafe path")
+    return value
+
+
+members = ["%(report)s", "result.json"]
+try:
+    with open(os.path.join(out, "%(manifest)s")) as stream:
+        recorded = set(json.load(stream)["files"])
+    with open(os.path.join(out, "manifest.json")) as stream:
+        payload = json.load(stream)
+    declared = []
+    for output in payload["outputs"]:
+        parent = safe(output.get("path"))
+        children = output.get("entries")
+        if children is None:
+            declared.append(parent)
+            continue
+        declared.extend(parent + "/" + safe(child.get("path")) for child in children)
+    if not recorded.issuperset(declared):
+        raise ValueError("the result manifest names an unrecorded file")
+    selected = {"manifest.json", "%(manifest)s", *declared}
+    selected.update(name for name in recorded if name.split("/", 1)[0] == "logs")
+    members.extend("out/" + name for name in sorted(selected))
+except (OSError, ValueError, KeyError, TypeError):
+    # A failed or unreadable run has no result manifest: ship every file it left.
+    for dirpath, _dirs, names in os.walk(out):
+        for name in names:
+            path = os.path.join(dirpath, name)
+            if not os.path.islink(path):
+                members.append(os.path.relpath(path, root))
+with tarfile.open(archive, "w") as payload:
+    for name in members:
+        path = os.path.join(root, name)
+        if os.path.isfile(path) and not os.path.islink(path):
+            payload.add(path, arcname=name)
+''' % {"archive": RETURN_ARCHIVE_NAME, "report": REPORT_NAME, "manifest": MANIFEST_NAME}
+
+
+def return_archive_command(remote_root: str) -> str:
+    """The job's last step: build the one archive the controller reads back."""
+    encoded = base64.b64encode(_RETURN_ARCHIVE_SCRIPT.encode()).decode()
+    script = f"import base64;exec(base64.b64decode({encoded!r}))"
+    return f"python3 -c {shlex.quote(script)} {shlex.quote(remote_root)}"
 
 
 # Runs with the pod's existing Python; no pod-agent change or source re-pin.
