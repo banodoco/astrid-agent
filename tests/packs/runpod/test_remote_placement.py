@@ -229,6 +229,11 @@ class FakePod:
                     selected.add(parent)
                 else:
                     selected.update(f"{parent}/{child['path']}" for child in children)
+            # The pod collects its logs before it builds its own ``out`` inventory,
+            # so the declared log files travel in the same one archive (production's
+            # ``_RETURN_ARCHIVE_SCRIPT`` adds every ``logs/`` row it recorded).
+            selected.update(name[len(out) + 1:] for name in self.files
+                            if name.startswith(f"{out}/logs/"))
         except (KeyError, ValueError, TypeError):
             # A failed or unreadable run has no result manifest: ship every file.
             selected = {name[len(out) + 1:] for name in self.files if name.startswith(out + "/")}
