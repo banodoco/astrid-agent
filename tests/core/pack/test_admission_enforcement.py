@@ -1,0 +1,532 @@
+"""One admission module and observed enforcement — Plan 151 `OH3-1`.
+
+Evidence class: **before the wire freeze** — Plan 151 `tasks.md` -> RS1 evidence
+bar, cases `E14`-`E20` and `E25`. Every case runs the shared admission authority
+on a synthetic manifest: CPU only, no GPU, no browser, no ComfyUI, no install.
+
+`OH3-1` retires the second admission copy and makes the bans **observed, not
+claimed**. The `C7` failure is reproduced in both declaration orders and then
+caught: a pack that omits the bans and declares ``writes: []`` is admitted while
+the truthful ``optimized_attention_override`` slot name fails validation, two
+surfaces that genuinely overlap are admitted as non-overlapping, and the admitted
+order follows pack id. Each of those is a refusal here, and every refusal names
+the control and one remedy.
+
+Consolidation half. R18 owns canonical schema generation: it publishes
+``Steerable-Motion`` ``extensions/points/provider.schema.json`` at
+``release/18/main@0a9f98e5`` (``sha256 002d2fee…``), kept here as the canonical
+fixture with its provenance. The Agent's one admission module consumes the
+generated copy of exactly those bytes plus the write vocabulary this card
+declares — the two verbs (``pull`` adds, one ``share`` per row), ``may_skip_inner``
+and the truthful override-slot name —
+``test_the_generated_agent_copy_is_the_canonical_bytes_plus_the_declared_vocabulary``
+proves the derivation byte for byte, so the copy cannot silently re-diverge, and
+``test_both_schemas_admit_identical_canonical_fixtures`` runs identical admission
+fixtures through both paths.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from pathlib import Path
+
+import jsonschema
+import pytest
+import yaml
+
+from astrid.packs.h3_av.shared.contributions import (
+    ProviderContribution,
+    assemble_snapshot,
+    enforcement_plan,
+    execution_counters,
+    resource_of,
+    surfaces_overlap,
+    thaw,
+    verify_core_function_identity,
+)
+
+ROOT = Path(__file__).resolve().parents[3]
+FIXTURE = ROOT / 'tests/fixtures/h3_provider/conditioning.yaml'
+GENERATED = ROOT / 'astrid/packs/h3_av/extensions/points/provider.schema.json'
+CANONICAL = ROOT / 'tests/packs/h3_av/fixtures/canonical_provider.schema.json'
+PROVENANCE = ROOT / 'tests/packs/h3_av/fixtures/canonical_provider.provenance.json'
+
+WILDCARD_BLOCK = 'patch_replace:dit/double_block/*'
+EXACT_BLOCK = 'patch_replace:dit/double_block/3'
+OTHER_BLOCK = 'patch_replace:dit/double_block/7'
+OUTER_HOOK = 'forward_hook:dit.blocks.3.attn'
+INNER_HOOK = 'forward_hook:dit.blocks.3.attn.forward'
+OTHER_HOOK = 'forward_hook:dit.blocks.4.attn'
+TRUTHFUL_SLOT = 'optimized_attention_override'
+MISLABELLED_SLOT = 'object_patch:optimized_attention_override'
+WEIGHT_KEY = 'weights:diffusion_model.condition_proj.bias'
+SAMPLER_WRAP = 'wrapper:sampler_sample/runtime'
+FORECAST_WRAP = 'wrapper:sampler_sample/mmh3_forecast'
+
+
+# --- Fixtures ----------------------------------------------------------------
+
+def _bare_fixture(**overrides):
+    raw = yaml.safe_load(FIXTURE.read_text())
+    for key in ('api', 'summary', 'example', 'version', 'effects'):
+        raw.pop(key)
+    raw.update(overrides)
+    return raw
+
+
+def provider(identifier, writes, **overrides):
+    """An ordinary external provider that declares exactly ``writes``."""
+    raw = _bare_fixture(**{'actions': [], 'capabilities': {}, 'dependencies': [],
+        'footprint': {'writes': list(writes), 'requirements': [], 'refuses': [], 'cost': 0,
+            'runtime_hooks': [], 'self_clocking': False, 'node_classes': []}, **overrides})
+    return ProviderContribution(identifier, 1,
+        {'pack': identifier.split('.', 1)[0], 'version': '1.0.0', 'digest': 'a' * 64}, raw)
+
+
+def base():
+    return {'prompt': {'status': 'compiles', 'node_requirements': [],
+        'footprint': {'writes': [], 'requirements': [], 'refuses': [], 'cost': 0}}}
+
+
+def admit(providers, **kwargs):
+    return assemble_snapshot(base(), providers, admitted_actions=[],
+        available_requirements=[], **kwargs)
+
+
+def writes_of(snapshot, identifier):
+    return thaw(snapshot.document['footprints'][identifier])['writes']
+
+
+def operation_order(snapshot):
+    """The admitted order of the external declarations, named by their surface."""
+    external = {row['id'] for row in snapshot.as_dict()['providers'] if not row['id'].startswith('h3_av.')}
+    return [row['surface'] for row in enforcement_plan(snapshot)['operations'] if row['owner'] in external]
+
+
+def declared_pair(first, second):
+    """One pair of declarations under ids that sort opposite to declaration order.
+
+    ``aa.pack`` declares ``first`` in one snapshot and ``second`` in the other, so
+    anything the result reports in pack-id order swaps between the two.
+    """
+    return (admit([provider('aa.pack', [first]), provider('zz.pack', [second])],
+                  selected=['aa.pack', 'zz.pack'], job_facts={'steps': 1}),
+            admit([provider('zz.pack', [first]), provider('aa.pack', [second])],
+                  selected=['aa.pack', 'zz.pack'], job_facts={'steps': 1}))
+
+
+def observed_pair(mutation, first):
+    """The empty-footprint pack declared first and declared last."""
+    honest = provider('zz.honest', [{'surface': EXACT_BLOCK, 'mode': 'chain'}])
+    offender = provider('aa.ramp', [])
+    facts = {'steps': 1, 'observed_writes': {'aa.ramp': [mutation]}}
+    return ([offender, honest] if first else [honest, offender]), facts
+
+
+def _assert_refused(caught, *phrases):
+    """The refusal names both controls, the hazard and one remedy, in either order."""
+    message = str(caught.value)
+    for phrase in phrases:
+        assert phrase in message, message
+    assert 'remove one contribution or change the request.' in message
+
+
+# --- Controls: the assertions the flips landed on ----------------------------
+
+def test_a_declaration_matching_the_observation_is_admitted():
+    surface = 'patch_replace:dit/double_block/0'
+    snapshot = admit([provider('ramp.patch', [{'surface': surface, 'mode': 'exclusive'}])],
+        selected=['ramp.patch'],
+        job_facts={'steps': 1, 'observed_writes': {'ramp.patch': [surface]}})
+    assert writes_of(snapshot, 'ramp.patch') == [
+        {'surface': surface, 'mode': 'exclusive', 'scope': 'global'}]
+
+
+def test_no_declaration_and_no_observation_is_still_admitted():
+    """Enforcement observes; it does not refuse an honest empty footprint."""
+    snapshot = admit([provider('ramp.patch', [])], selected=['ramp.patch'],
+        job_facts={'steps': 1})
+    assert writes_of(snapshot, 'ramp.patch') == []
+
+
+@pytest.mark.parametrize('first,second', [('aa.pack', 'zz.pack'), ('zz.pack', 'aa.pack')])
+def test_a_genuine_collision_is_refused_in_either_declaration_order(first, second):
+    """No ordering can rescue a genuine collision."""
+    with pytest.raises(ValueError) as caught:
+        admit([provider(first, [{'surface': EXACT_BLOCK, 'mode': 'exclusive'}]),
+               provider(second, [{'surface': EXACT_BLOCK, 'mode': 'exclusive'}])],
+              selected=[first, second], job_facts={'steps': 1})
+    _assert_refused(caught, 'incompatible writes to ' + EXACT_BLOCK)
+
+
+# --- C7 ¶1: an empty declaration is a claim, not an observation (E14) --------
+
+@pytest.mark.parametrize('mutation', ['transient', 'persistent'])
+@pytest.mark.parametrize('first', [True, False], ids=['declared-first', 'declared-last'])
+def test_an_empty_declaration_is_caught_in_either_declaration_order(mutation, first):
+    """A transient ``mutate -> restore`` patch and a persistent mutation are both writes."""
+    surface = {'transient': 'patch_replace:dit/double_block/0',
+               'persistent': TRUTHFUL_SLOT}[mutation]
+    providers, facts = observed_pair(surface, first)
+    with pytest.raises(ValueError) as caught:
+        admit(providers, selected=['aa.ramp', 'zz.honest'], job_facts=facts)
+    _assert_refused(caught, 'aa.ramp and ' + surface,
+                    'undeclared mutating capability observed at execution')
+
+
+def test_a_wildcard_declaration_covers_the_observed_mutation():
+    """A declaration that reaches the observed rows is an honest one."""
+    snapshot = admit([provider('aa.patch', [{'surface': WILDCARD_BLOCK, 'mode': 'chain'}])],
+        selected=['aa.patch'],
+        job_facts={'steps': 1, 'observed_writes': {'aa.patch': ['patch_replace:dit/double_block/0']}})
+    assert writes_of(snapshot, 'aa.patch') == [
+        {'surface': WILDCARD_BLOCK, 'mode': 'chain', 'scope': 'global'}]
+
+
+def test_an_observation_from_outside_the_pass_is_refused():
+    with pytest.raises(ValueError, match='aa.ramp and job: observed writes come from outside this pass'):
+        admit([provider('aa.ramp', []), provider('zz.honest', [])], selected=['zz.honest'],
+              job_facts={'steps': 1, 'observed_writes': {'aa.ramp': [TRUTHFUL_SLOT]}})
+
+
+def test_an_observation_naming_an_absent_contribution_is_refused():
+    with pytest.raises(ValueError, match='absent.pack and provider inventory: '
+                                         'observed writes name an absent contribution'):
+        admit([provider('aa.patch', [])], selected=['aa.patch'],
+              job_facts={'steps': 1, 'observed_writes': {'absent.pack': [TRUTHFUL_SLOT]}})
+
+
+# --- C7 ¶2: the truthful slot name has a home (probe: RAMP) -----------------
+
+def test_the_truthful_slot_name_is_admitted_verbatim():
+    snapshot = admit([provider('ramp.patch', [{'surface': TRUTHFUL_SLOT, 'mode': 'exclusive'}])],
+        selected=['ramp.patch'], job_facts={'steps': 1})
+    assert writes_of(snapshot, 'ramp.patch') == [
+        {'surface': TRUTHFUL_SLOT, 'mode': 'exclusive', 'scope': 'global'}]
+    assert resource_of(TRUTHFUL_SLOT) == 'attention'
+
+
+def test_the_slot_name_under_a_false_object_patch_label_is_refused():
+    """``object_patch:`` names a dotted model path; the override slot is not one."""
+    with pytest.raises(ValueError) as caught:
+        admit([provider('ramp.patch', [{'surface': MISLABELLED_SLOT, 'mode': 'exclusive'}])],
+            selected=['ramp.patch'], job_facts={'steps': 1})
+    _assert_refused(caught, MISLABELLED_SLOT, TRUTHFUL_SLOT,
+                    'labels the attention override slot as a model path')
+
+
+def test_a_mislabelled_surface_is_also_caught_by_observation():
+    """The declaration names a model path, so the real write stays undeclared."""
+    with pytest.raises(ValueError, match='undeclared mutating capability observed at execution'):
+        admit([provider('ramp.patch', [{'surface': 'object_patch:other.path', 'mode': 'exclusive'}])],
+            selected=['ramp.patch'],
+            job_facts={'steps': 1, 'observed_writes': {'ramp.patch': [TRUTHFUL_SLOT]}})
+
+
+# --- C7 ¶3: structured overlap, in both declaration orders (E15, E16) -------
+
+def _assert_incompatible(message, first, second):
+    assert 'incompatible writes to ' in message
+    assert first in message and second in message
+    assert 'remove one contribution or change the request.' in message
+
+
+@pytest.mark.parametrize('first,second', [(WILDCARD_BLOCK, EXACT_BLOCK), (EXACT_BLOCK, WILDCARD_BLOCK)])
+def test_a_block_wildcard_and_a_named_block_refuse_in_either_declaration_order(first, second):
+    with pytest.raises(ValueError) as caught:
+        admit([provider('aa.pack', [{'surface': first, 'mode': 'exclusive'}]),
+               provider('zz.pack', [{'surface': second, 'mode': 'exclusive'}])],
+              selected=['aa.pack', 'zz.pack'], job_facts={'steps': 1})
+    _assert_incompatible(str(caught.value), first, second)
+
+
+@pytest.mark.parametrize('first,second', [(OUTER_HOOK, INNER_HOOK), (INNER_HOOK, OUTER_HOOK)])
+def test_a_nested_hook_and_its_outer_hook_refuse_in_either_declaration_order(first, second):
+    with pytest.raises(ValueError) as caught:
+        admit([provider('aa.pack', [{'surface': first, 'mode': 'exclusive'}]),
+               provider('zz.pack', [{'surface': second, 'mode': 'exclusive'}])],
+              selected=['aa.pack', 'zz.pack'], job_facts={'steps': 1})
+    _assert_incompatible(str(caught.value), first, second)
+
+
+def test_two_disjoint_blocks_of_one_kind_are_admitted():
+    """Structure, not string equality: unrelated blocks do not collide."""
+    assert not surfaces_overlap(OUTER_HOOK, OTHER_HOOK)
+    snapshot = admit([provider('aa.pack', [{'surface': OUTER_HOOK, 'mode': 'exclusive'}]),
+                      provider('zz.pack', [{'surface': OTHER_HOOK, 'mode': 'exclusive'}])],
+                     selected=['aa.pack', 'zz.pack'], job_facts={'steps': 1})
+    assert operation_order(snapshot) == [OUTER_HOOK, OTHER_HOOK]
+
+
+def test_a_weight_wildcard_beside_a_named_additive_key_refuses():
+    with pytest.raises(ValueError) as caught:
+        admit([provider('turbo.stack', [{'surface': 'weights:*', 'mode': 'chain'}]),
+            provider('dials.rack', [{'surface': WEIGHT_KEY, 'mode': 'additive'}])],
+            selected=['turbo.stack', 'dials.rack'], job_facts={'steps': 1})
+    _assert_refused(caught, 'weights:*', WEIGHT_KEY, 'incompatible writes to ')
+
+
+# --- E17: operations are ordered by resource type, never by pack id ---------
+
+def test_renaming_a_pack_does_not_move_the_operation_order():
+    """Probe: "Renaming a pack changes which wrapper sits outside." """
+    weight = {'surface': WEIGHT_KEY, 'mode': 'additive'}
+    wrapper = {'surface': SAMPLER_WRAP, 'mode': 'chain'}
+    forward, swapped = declared_pair(weight, wrapper)
+    assert operation_order(forward) == [WEIGHT_KEY, SAMPLER_WRAP]
+    assert operation_order(swapped) == [WEIGHT_KEY, SAMPLER_WRAP]
+    resources = {row['owner']: row['resource'] for row in enforcement_plan(forward)['operations']}
+    assert resources == {'aa.pack': 'weights:' + WEIGHT_KEY.split(':', 1)[1],
+                         'zz.pack': 'wrapper:sampler_sample'}
+
+
+def test_the_operation_order_is_a_function_of_the_declared_resources():
+    plan = enforcement_plan(admit([provider('aa.pack', [{'surface': SAMPLER_WRAP, 'mode': 'chain'}])],
+        selected=['aa.pack'], job_facts={'steps': 1}))
+    assert [(row['order'], row['resource'], row['surface'], row['mode']) for row in plan['operations']
+            if row['owner'] == 'aa.pack'] == [(0, 'wrapper:sampler_sample', SAMPLER_WRAP, 'chain')]
+
+
+# --- E18: two wrappers on one call without a declared order -----------------
+
+def test_two_wrappers_on_one_call_without_a_declared_order_refuse():
+    with pytest.raises(ValueError) as caught:
+        admit([provider('aa.outer', [{'surface': SAMPLER_WRAP, 'mode': 'chain'}]),
+               provider('zz.outer', [{'surface': SAMPLER_WRAP, 'mode': 'chain'}])],
+              selected=['aa.outer', 'zz.outer'], job_facts={'steps': 1})
+    _assert_refused(caught, 'aa.outer', 'zz.outer', 'wrap sampler_sample without a declared order')
+
+
+def test_two_wrappers_on_different_calls_are_admitted():
+    snapshot = admit([provider('aa.outer', [{'surface': SAMPLER_WRAP, 'mode': 'chain'}]),
+                      provider('zz.outer', [{'surface': 'wrapper:apply_model/outer', 'mode': 'chain'}])],
+                     selected=['aa.outer', 'zz.outer'], job_facts={'steps': 1})
+    assert operation_order(snapshot) == ['wrapper:apply_model/outer', SAMPLER_WRAP]
+
+
+# --- E19: a forecasting wrapper beside an every-step consumer ---------------
+
+def test_a_forecasting_wrapper_beside_an_every_step_consumer_refuses():
+    forecasting = provider('mmh3.forecast',
+        [{'surface': FORECAST_WRAP, 'mode': 'chain', 'may_skip_inner': True}])
+    every_step = provider('turbo.steps', [{'surface': SAMPLER_WRAP, 'mode': 'chain'}])
+    with pytest.raises(ValueError) as caught:
+        admit([forecasting, every_step], selected=['mmh3.forecast', 'turbo.steps'],
+            job_facts={'steps': 1})
+    _assert_refused(caught, 'mmh3.forecast', 'turbo.steps', 'mmh3.forecast declares may_skip_inner')
+
+
+def test_may_skip_inner_requires_a_chain_wrapper():
+    with pytest.raises(ValueError, match='may_skip_inner requires a chain wrapper'):
+        admit([provider('mmh3.forecast',
+            [{'surface': FORECAST_WRAP, 'mode': 'single', 'may_skip_inner': True}])],
+            selected=['mmh3.forecast'], job_facts={'steps': 1})
+
+
+# --- E20: protected writes are instrumented during execution ----------------
+
+def test_a_fire_counter_reports_a_patch_that_installed_but_never_ran():
+    snapshot = admit([provider('turbo.steps', [{'surface': SAMPLER_WRAP, 'mode': 'chain'}])],
+        selected=['turbo.steps'], job_facts={'steps': 1})
+    counters = execution_counters(snapshot)
+    assert counters.installed == (SAMPLER_WRAP,)
+    report = counters.report()
+    assert report['fired'] == {}
+    assert report['never_ran'] == [SAMPLER_WRAP]
+    assert report['findings'] == [f'{SAMPLER_WRAP}: installed but never ran']
+
+
+def test_a_recorded_fire_reports_the_surface_as_run():
+    snapshot = admit([provider('turbo.steps', [{'surface': SAMPLER_WRAP, 'mode': 'chain'}])],
+        selected=['turbo.steps'], job_facts={'steps': 1})
+    counters = execution_counters(snapshot)
+    counters.record(SAMPLER_WRAP)
+    counters.record(SAMPLER_WRAP)
+    assert counters.report() == {'installed': [SAMPLER_WRAP], 'fired': {SAMPLER_WRAP: 2},
+                                 'never_ran': [], 'findings': []}
+    with pytest.raises(ValueError, match='admission did not instrument this surface'):
+        counters.record('object_patch:never.declared')
+
+
+def test_every_admitted_write_is_instrumented():
+    plan = enforcement_plan(admit([provider('aa.share', [{'surface': EXACT_BLOCK, 'mode': 'share'}])],
+        selected=['aa.share'], job_facts={'steps': 1}))
+    assert plan['protected'] == [{'owner': 'aa.share', 'surface': EXACT_BLOCK, 'resource': 'attention'}]
+
+
+# --- E25 / C7: one canonical attention resource, one share per row ----------
+
+@pytest.mark.parametrize('first,second', [(WILDCARD_BLOCK, EXACT_BLOCK), (EXACT_BLOCK, WILDCARD_BLOCK)])
+def test_two_shares_on_intersecting_rows_refuse_in_either_declaration_order(first, second):
+    with pytest.raises(ValueError) as caught:
+        admit([provider('aa.share', [{'surface': first, 'mode': 'share'}]),
+               provider('zz.share', [{'surface': second, 'mode': 'share'}])],
+              selected=['aa.share', 'zz.share'], job_facts={'steps': 1})
+    _assert_refused(caught, 'aa.share', 'zz.share', 'both share the attention rows')
+
+
+def test_two_shares_on_disjoint_blocks_are_admitted():
+    snapshot = admit([provider('aa.share', [{'surface': EXACT_BLOCK, 'mode': 'share'}]),
+                      provider('zz.share', [{'surface': OTHER_BLOCK, 'mode': 'share'}])],
+                     selected=['aa.share', 'zz.share'], job_facts={'steps': 1})
+    assert operation_order(snapshot) == [EXACT_BLOCK, OTHER_BLOCK]
+
+
+def test_a_pull_composes_with_one_share_on_the_same_rows():
+    snapshot = admit([provider('aa.share', [{'surface': EXACT_BLOCK, 'mode': 'share'}]),
+                      provider('zz.pull', [{'surface': EXACT_BLOCK, 'mode': 'pull'}])],
+                     selected=['aa.share', 'zz.pull'], job_facts={'steps': 1})
+    assert [(row['owner'], row['mode']) for row in enforcement_plan(snapshot)['operations']] == [
+        ('aa.share', 'share'), ('zz.pull', 'pull')]
+
+
+def test_an_attention_verb_outside_the_canonical_resource_is_refused():
+    with pytest.raises(ValueError, match='share requires the canonical attention resource'):
+        admit([provider('aa.share', [{'surface': WEIGHT_KEY, 'mode': 'share'}])],
+              selected=['aa.share'], job_facts={'steps': 1})
+
+
+def test_one_canonical_attention_resource_covers_every_attention_home():
+    """The override slot, block replacements, ``attn.forward`` and the host setter."""
+    assert {resource_of(surface) for surface in
+            (TRUTHFUL_SLOT, WILDCARD_BLOCK, OUTER_HOOK, INNER_HOOK)} == {'attention'}
+    snapshot = admit([provider('aa.pull', [{'surface': TRUTHFUL_SLOT, 'mode': 'pull'}]),
+                      provider('zz.pull', [{'surface': INNER_HOOK, 'mode': 'pull'}]),
+                      provider('yy.pull', [{'surface': OTHER_HOOK, 'mode': 'pull'}])],
+                     selected=['aa.pull', 'zz.pull', 'yy.pull'], job_facts={'steps': 1})
+    resources = enforcement_plan(snapshot)['resources']
+    assert set(resources) == {'attention'}
+    assert resources['attention']['surfaces'] == sorted([TRUTHFUL_SLOT, INNER_HOOK, OTHER_HOOK])
+    assert resources['attention']['owners'] == ['aa.pull', 'yy.pull', 'zz.pull']
+
+
+def test_a_share_on_the_override_slot_claims_the_whole_resource():
+    with pytest.raises(ValueError, match='both share the attention rows'):
+        admit([provider('aa.share', [{'surface': TRUTHFUL_SLOT, 'mode': 'share'}]),
+               provider('zz.share', [{'surface': INNER_HOOK, 'mode': 'share'}])],
+              selected=['aa.share', 'zz.share'], job_facts={'steps': 1})
+
+
+# --- The remaining bans, observed -------------------------------------------
+
+def test_raw_nodes_are_isolated_from_the_declarative_resources():
+    node = {'repository': 'https://example.org/fixture/comfy-nodes.git',
+            'commit': 'a' * 40, 'classes': ['FixtureConditioning']}
+    snapshot = admit([provider('aa.patch', [{'surface': SAMPLER_WRAP, 'mode': 'chain'}], nodes=[node])],
+        selected=['aa.patch'], job_facts={'steps': 1})
+    plan = enforcement_plan(snapshot)
+    assert plan['raw_nodes'] == [{'owner': 'aa.patch', **node}]
+    assert set(plan['resources']) == {'wrapper:sampler_sample'}
+    assert all(row['surface'] != 'FixtureConditioning' for row in plan['operations'])
+
+
+def test_a_changed_boundary_core_function_is_refused_by_the_backstop():
+    snapshot = admit([provider('aa.patch', [{'surface': SAMPLER_WRAP, 'mode': 'chain'}])],
+        selected=['aa.patch'],
+        job_facts={'steps': 1, 'core_functions': {'comfy.samplers.sample': 'deadbeef'}})
+    assert enforcement_plan(snapshot)['identity'] == {'comfy.samplers.sample': 'deadbeef'}
+    verify_core_function_identity(snapshot, {'comfy.samplers.sample': 'deadbeef'})
+    with pytest.raises(ValueError) as caught:
+        verify_core_function_identity(snapshot, {'comfy.samplers.sample': 'cafebabe'})
+    _assert_refused(caught, 'comfy.samplers.sample: boundary core function changed under the admitted job')
+
+
+@pytest.mark.parametrize('fact,message', [
+    ({'core_functions': {'': 'x'}},
+     'job.core_functions must name each boundary function and its fingerprint'),
+    ({'observed_writes': {'aa.patch': TRUTHFUL_SLOT}},
+     'job.observed_writes must name each contribution and the surfaces it touched'),
+])
+def test_enforcement_facts_fail_closed(fact, message):
+    with pytest.raises(ValueError) as caught:
+        admit([provider('aa.patch', [])], selected=['aa.patch'], job_facts={'steps': 1, **fact})
+    assert str(caught.value) == message
+
+
+# --- Consolidation: one admission module, one canonical generated schema ----
+
+def _declared_vocabulary(canonical_text: str) -> str:
+    """The write vocabulary this card declares, applied to the canonical bytes."""
+    pattern = ('"pattern": "^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+'
+               '|denoise_mask_fn|forward_hook:.+)$"')
+    declared = ('"pattern": "^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+'
+                '|denoise_mask_fn|forward_hook:.+|optimized_attention_override)$"')
+    assert canonical_text.count(pattern) == 2
+    text = canonical_text.replace(pattern, declared)
+
+    def add_verbs(match):
+        closer = match.group(1)
+        return f'"single",\n{closer}  "pull",\n{closer}  "share"\n{closer}]'
+    text, verbs = re.subn(r'"single"\n(\s*)\]', add_verbs, text)
+    assert verbs == 2
+
+    description = ('A chain wrapper that may skip inner evaluations on a forecast step; '
+                   'it refuses beside an every-step consumer on the same call.')
+    for indent in (14, 20):
+        pad = ' ' * indent
+        body = f'{pad}"scope": {{\n{pad}  "type": "string",\n{pad}  "minLength": 1\n{pad}}}'
+        assert text.count(body) == 1
+        text = text.replace(body, f'{body},\n{pad}"may_skip_inner": {{\n{pad}  "type": "boolean",\n'
+                                  f'{pad}  "description": "{description}"\n{pad}}}')
+    return text
+
+
+def test_the_generated_agent_copy_is_the_canonical_bytes_plus_the_declared_vocabulary():
+    provenance = json.loads(PROVENANCE.read_text())
+    canonical_bytes = CANONICAL.read_bytes()
+    assert hashlib.sha256(canonical_bytes).hexdigest() == provenance['sha256'], (
+        'the canonical fixture drifted from the recorded provenance sha256'
+    )
+    assert GENERATED.read_text() == _declared_vocabulary(canonical_bytes.decode()), (
+        f"the Agent h3_av copy must be generated from {provenance['repository']}"
+        f"@{provenance['revision']}:{provenance['path']} plus this card's declared vocabulary"
+    )
+
+
+def test_both_schemas_are_valid_draft_2020_12():
+    jsonschema.Draft202012Validator.check_schema(json.loads(CANONICAL.read_text()))
+    jsonschema.Draft202012Validator.check_schema(json.loads(GENERATED.read_text()))
+
+def _errors(schema, instance):
+    validator = jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker())
+    return sorted((list(error.path), error.message) for error in validator.iter_errors(instance))
+
+
+def _canonical_fixtures():
+    """Declarations in the canonical vocabulary only, through both schemas."""
+    honest = _bare_fixture(**{'actions': [], 'capabilities': {}, 'dependencies': [],
+        'footprint': {'writes': [{'surface': WILDCARD_BLOCK, 'mode': 'chain'}],
+            'requirements': [], 'refuses': [], 'cost': 0}})
+    unknown_property = json.loads(json.dumps(honest))
+    unknown_property['footprint']['writes'][0]['may_skip_outer'] = True
+    missing_mode = json.loads(json.dumps(honest))
+    missing_mode['footprint']['writes'][0].pop('mode')
+    return [('valid_declared_write', honest, True),
+            ('invalid_unknown_property', unknown_property, False),
+            ('invalid_missing_mode', missing_mode, False)]
+
+
+@pytest.mark.parametrize('name,fixture,valid', _canonical_fixtures(),
+                         ids=lambda value: value if isinstance(value, str) else '')
+def test_both_schemas_admit_identical_canonical_fixtures(name, fixture, valid):
+    """Identical admission fixtures, through the canonical and the generated copy."""
+    canonical = json.loads(CANONICAL.read_text())
+    generated = json.loads(GENERATED.read_text())
+    assert _errors(generated, fixture) == _errors(canonical, fixture), (
+        f'{name}: the generated copy and the canonical source disagree on admission'
+    )
+    assert (not _errors(canonical, fixture)) is valid, f'{name}: the canonical expectation is wrong'
+
+
+def test_the_declared_vocabulary_is_the_only_divergence():
+    """The new verbs and the skip property are admitted by the Agent copy alone."""
+    canonical = json.loads(CANONICAL.read_text())
+    generated = json.loads(GENERATED.read_text())
+    declared = _bare_fixture(**{'actions': [], 'capabilities': {}, 'dependencies': [],
+        'footprint': {'writes': [{'surface': FORECAST_WRAP, 'mode': 'share', 'may_skip_inner': True}],
+            'requirements': [], 'refuses': [], 'cost': 0}})
+    assert _errors(generated, declared) == [], 'the generated copy must admit the declared vocabulary'
+    assert sorted(message for _, message in _errors(canonical, declared)) == [
+        "'share' is not one of ['exclusive', 'additive', 'chain', 'single']",
+        "Additional properties are not allowed ('may_skip_inner' was unexpected)"]
