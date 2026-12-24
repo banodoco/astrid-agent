@@ -60,6 +60,7 @@ Exact blob ids of every artifact named below:
 | D9 | astrid-agent `tests/packs/rendering/test_audio_reactive_colour.py` (colour consumer) | `b02291b3` @ `cd19cfe554`, identical to `4b85af52` | **passes** — 8 passed, 1 deselected (`-m "not ffmpeg"`; the live render test is ffmpeg-marked and was not run) | Plan 128/Plan 141 lineage | MOD-4/MOD-8 colour consumer | `shipped` |
 | D10 | Release 19 links in `plan.md` "Interfaces and handoff" | astrid-dev `f3e3998de` and `b1f99d07` — all resolve, all members of Release 19 | **passes** — see §5 | astrid-dev Release 19 Lead | Plan 149 integration | `shipped` |
 | D11 | Release 20 links in `plan.md` "Interfaces and handoff" | astrid-dev `f3e3998de` and `b1f99d07` — files resolve, **three are not Release 20 members** | **fails** — see §5 | astrid-dev Release 20 Lead (not yet appointed) | Plan 149 integration | `rejected` |
+| D12 | **Two pre-RS1 rules the v1 contract reverses, still live in the provider schema copy** — (a) the removed clocks `reference_media_time` / `out_of_canvas_position` are still advertised, and (b) `$defs.mask_claim` still says "claims multiply" where v1 combines holds by elementwise `min` (both quoted in §11) | astrid-agent `astrid/packs/h3_av/extensions/points/provider.schema.json` blob `d2ab3e03` @ `cd19cfe554` (enum lines 75–76; `mask_claims` 769–773; `mask_claim` 1032–1035) **and** Steerable-Motion `extensions/points/provider.schema.json` blob `b2ba1db1` (`6448b39b`; enum 75–76; `mask_claims` 769–773; `mask_claim` 1038–1041) — both rules are byte-identical in both copies | **fails** against the v1 contract — `evidence/149-mod2-contract/contract.md` §37/§191 item 6 ("No removed clocks") and `evidence/149-rs1-resource-contract/report.md` L156 (`test_rp2_*`, holds combine by elementwise `min`) | Plan 149 **MOD-5** (extends the canonical contract; R18 owns generation), with copy consolidation/retirement owned by Plan 151 **`OH3-1`**/**`OH3-2`** | the `h3_av` provider admission path that loads this copy — first Plan 149 **MOD-5**, then Plan 151 **`OH3-1`**/**`OH3-2`** | `rejected` |
 
 Writers and consumers above are the plan's own assignments; where the plan names them
 (`tasks.md` MOD-2/MOD-5/MOD-6, `plan.md` "One writer per artifact") the plan's wording is used verbatim.
@@ -412,3 +413,66 @@ cd evidence/149-mod1-dependency-ledger/divergence    # see commands.txt
 
 Each directory carries its own `commands.txt` with the exact invocation and the recorded interpreter
 and package versions.
+
+---
+
+## 11. D12 — two pre-RS1 rules MOD-5 and Plan 151 `OH3-1`/`OH3-2` must not inherit
+
+Both rules below predate the RS1 range and are **still live in both copies** of the provider schema,
+so a consumer built from the schema is told the opposite of what the v1 contract decides. They are
+recorded as **one** handoff row (D12) so neither rule is re-derived from the schema: the
+canonical-contract change is **MOD-5**'s (Plan 149 — "MOD-5 here extends the canonical contract rather
+than regenerating or forking it", §4.2) and the copy consolidation/retirement is Plan 151's
+**`OH3-1`**/**`OH3-2`**.
+
+### 11.1 The removed clocks are still advertised
+
+`astrid/packs/h3_av/extensions/points/provider.schema.json` (blob `d2ab3e03`, 1068 lines) still lists
+both removed clocks in the `clocks.*.clock` enum (lines 75–76):
+
+```json
+"clock": {
+  "enum": [
+    "clip_time",
+    "frame_range",
+    "mask_time",
+    "audio_time",
+    "denoising_progress",
+    "block_depth",
+    "reference_media_time",
+    "out_of_canvas_position"
+  ]
+}
+```
+
+The Steerable-Motion copy (blob `b2ba1db1`, 1125 lines) carries the identical enum at the same lines
+75–76 (`diff` of both regions → identical). The v1 contract says the opposite: v1 "advertises neither
+`reference_media_time` nor `out_of_canvas_position`; anything needing one MUST bring its own time
+authority instead of inheriting a clock v1 never offered" — `evidence/149-mod2-contract/contract.md`
+§37 and §191 item 6 ("No removed clocks"), citing `plan.md` §Pre-RS1 → "Removed clocks".
+
+### 11.2 `mask_claim` says claims multiply; v1 combines holds by elementwise `min`
+
+Both copies define `$defs.mask_claim` (astrid-agent line 1032, Steerable-Motion line 1038), reachable
+from the root `mask_claims` array (both copies, lines 769–773, `"items": {"$ref": "#/$defs/mask_claim"}`),
+with this description:
+
+> "A multiplicative restriction of H3-owned sampler strength. during names a mask_time parameter in
+> frame space. Values outside the interval stay 1; **claims multiply** and cannot grant permission.
+> H3 applies the result before its mask writer."
+>
+> — astrid-agent line 1035; Steerable-Motion line 1041 (byte-identical wording)
+
+The v1 resource contract combines the same claims the other way: `test_rp2_*` prove "holds combine by
+elementwise **`min`** (a hard zero stays zero)" (`evidence/149-rs1-resource-contract/report.md` L156),
+and the T31 probes arbitrate with `policy=elementwise.min`
+(`evidence/149-t31-t34-resource-contract-probes/probes.md` L44/L52/L53). Two `0.5` claims give
+**0.25** under the schema's rule and **0.5** under v1's rule.
+
+### 11.3 Why one row, and what it hands off
+
+The two rules are recorded together because they are the same class of defect — a pre-RS1 schema rule
+that v1 reverses — and they share both owners. Nothing here licenses a wire change inside Plan 149
+beyond MOD-5's canonical-contract extension; and the copies diverge (D2/D3, §4.1: `occurrences` only),
+so a change applied to one copy is invisible to the other until Plan 151 `OH3-1`/`OH3-2` consolidate
+them.
