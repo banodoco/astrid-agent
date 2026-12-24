@@ -121,6 +121,14 @@ def build_parser() -> argparse.ArgumentParser:
     compile_parser.add_argument("--json", action="store_true", help="Emit the compiled module path and digest as JSON.")
     compile_parser.set_defaults(handler=_cmd_compile)
 
+    deps_parser = subparsers.add_parser("deps", help="Report declared element dependency versions against the importable environment and propose tested repairs.")
+    deps_parser.add_argument("kind", nargs="?", help="Element kind, singular or plural.")
+    deps_parser.add_argument("element_id", nargs="?", help="One declared element id to check.")
+    deps_parser.add_argument("--pack-root", action="append", default=argparse.SUPPRESS, metavar="PATH", help="Pack root to read; same as the global --pack-root.")
+    deps_parser.add_argument("--pack", help="Filter elements by pack id.")
+    deps_parser.add_argument("--json", action="store_true", help="Emit per-dependency status and repair as JSON.")
+    deps_parser.set_defaults(handler=_cmd_deps)
+
     project_pack = subparsers.add_parser('project-pack',help='Explicitly create, inspect or admit a durable project drafts source pack.')
     actions=project_pack.add_subparsers(dest='project_pack_action',required=True)
     for action in ('init','inspect','admit','materialize','resolve'):
@@ -414,6 +422,54 @@ def _cmd_compile(args: argparse.Namespace, registry: Any) -> int:
         return 0
     print(f"compiled {target.kind}/{target.id}: {result['compiled_path']} ({len(module)} bytes, sha256 {digest})")
     return 0
+
+
+def _cmd_deps(args: argparse.Namespace, registry: Any) -> int:
+    """Report declared element dependency versions and propose the smallest repair.
+
+    Read-only: it never installs a dependency, edits a manifest or mutates the
+    environment. Exit status is non-zero when any declared dependency is not
+    satisfied, so a caller can gate on it.
+    """
+    from .dependencies import all_satisfied, dependency_reports
+
+    if args.element_id and not args.kind:
+        raise ValueError("elements deps needs a kind when an element id is given")
+    if args.kind and args.element_id:
+        resolver = registry.alias_resolver
+        resolved = resolver.resolve(args.element_id) if resolver else args.element_id
+        elements = [registry.get(args.kind, resolved)]
+    else:
+        elements = registry.list(kind=args.kind)
+    elements = _filter_by_pack(elements, getattr(args, "pack", None))
+
+    records: list[dict[str, Any]] = []
+    ok = True
+    for element in elements:
+        reports = dependency_reports(element.dependencies)
+        satisfied = all_satisfied(reports)
+        ok = ok and satisfied
+        records.append({
+            "kind": element.kind,
+            "id": element.id,
+            "pack_id": _element_pack_id(element),
+            "satisfied": satisfied,
+            "dependencies": [report.to_dict() for report in reports],
+        })
+    if args.json:
+        print(json.dumps({"elements": records, "satisfied": ok}, indent=2, sort_keys=True))
+        return 0 if ok else 1
+    for record in records:
+        state = "ok" if record["satisfied"] else "UNSATISFIED"
+        print(f"{record['kind']}/{record['id']} (pack {record['pack_id'] or 'unknown'}): {state}")
+        for dependency in record["dependencies"]:
+            installed = dependency["installed"] or "-"
+            print(f"  {dependency['ecosystem']}\t{dependency['declared']}\t{dependency['status']}\tinstalled {installed}")
+            if dependency["repair"]:
+                print(f"      repair: {dependency['repair']}")
+            elif not dependency["satisfied"]:
+                print(f"      unfixable: {dependency['reason']}")
+    return 0 if ok else 1
 
 
 def _single_pack_root(args: argparse.Namespace) -> Path:
