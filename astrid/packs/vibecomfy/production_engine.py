@@ -272,6 +272,37 @@ def saved_ui_seed_controls(raw_workflow: Mapping[str, Any], object_info: Mapping
     return found
 
 
+# The canonical conversion of one admitted UI workflow. VibeComfy's import is
+# deterministic for one (workflow bytes, target schema) pair, and this is the
+# stage that compiles a job's graph five times before approval. Keyed on that
+# exact identity, a second job on the same workflow reuses the conversion
+# instead of converting and compiling the same graph again; changed workflow
+# bytes or a changed schema is a different identity, so an earlier job's
+# projection is never served. Process-resident and bounded, newest first.
+_CONVERTED_UI_LIMIT = 4
+_converted_ui_workflows: dict[str, tuple[bytes, bytes, Mapping[str, Any]]] = {}
+
+
+def _ui_conversion_identity(source_bytes: bytes, schema_digest: str | None, schema_url: str) -> str:
+    """Name the exact (workflow, schema) pair one canonical UI conversion answers."""
+    from astrid.core.foundation.hash import canonical_json_digest
+
+    return canonical_json_digest({
+        "schema": "astrid.vibecomfy.ui-conversion.v1",
+        "workflow_source": "sha256:" + hashlib.sha256(source_bytes).hexdigest(),
+        "object_info": schema_digest,
+        "schema_url": schema_url,
+    })
+
+
+def _remember_ui_conversion(identity: str, members: tuple[bytes, bytes, Mapping[str, Any]]) -> None:
+    """Keep one converted projection for this process, newest first, bounded."""
+    _converted_ui_workflows.pop(identity, None)
+    _converted_ui_workflows[identity] = members
+    while len(_converted_ui_workflows) > _CONVERTED_UI_LIMIT:
+        _converted_ui_workflows.pop(next(iter(_converted_ui_workflows)))
+
+
 def _canonicalize_ui_workflow(
     source: Path,
     raw_workflow: Mapping[str, Any],
@@ -279,15 +310,17 @@ def _canonicalize_ui_workflow(
     *,
     schema_url: str = "",
 ) -> tuple[Any, str | None, dict[str, dict[str, Any]]]:
-    """Convert UI JSON through VibeComfy's canonical import service.
+    """Convert UI JSON through VibeComfy's canonical import service, reusing one conversion.
 
     With ``schema_url`` (the run's own ComfyUI), widget values map to input names
     from that server's live node schema. The newer ComfyUI frontend no longer
-    lists every widget as a node input, so without it they stay widget_N.
+    lists every widget as a node input, so without it they stay widget_N. The
+    schema is read for every job, because it is what names the identity a
+    conversion is reused under.
     """
+    artifacts = None
     try:
         source_bytes = source.read_bytes()
-        from vibecomfy.porting.import_service import import_workflow_bytes
 
         schema_provider = None
         schema_digest = None
@@ -303,12 +336,17 @@ def _canonicalize_ui_workflow(
             schema_digest = "sha256:" + hashlib.sha256(canonical_object_info).hexdigest()
             # Read from the one schema fetch and returned with this workflow only.
             seed_controls = saved_ui_seed_controls(raw_workflow, object_info)
-        artifacts = import_workflow_bytes(
-            source_bytes,
-            workflow_id=_ui_workflow_identity(raw_workflow, source_bytes),
-            schema_provider=schema_provider,
-            infer_inputs=True,
-        )
+        identity = _ui_conversion_identity(source_bytes, schema_digest, schema_url)
+        converted = _converted_ui_workflows.get(identity)
+        if converted is None:
+            from vibecomfy.porting.import_service import import_workflow_bytes
+
+            artifacts = import_workflow_bytes(
+                source_bytes,
+                workflow_id=_ui_workflow_identity(raw_workflow, source_bytes),
+                schema_provider=schema_provider,
+                infer_inputs=True,
+            )
     except ImportError as exc:
         raise ProductionEngineError(
             "VibeComfy canonical UI workflow conversion is unavailable"
@@ -320,19 +358,30 @@ def _canonicalize_ui_workflow(
             f"VibeComfy canonical UI workflow conversion failed: {exc}"
         ) from exc
 
-    python_bytes = getattr(artifacts, "python_bytes", None)
-    companion_bytes = getattr(artifacts, "companion_bytes", None)
-    returned_source = getattr(artifacts, "source_bytes", None)
-    if (
-        not isinstance(python_bytes, bytes)
-        or not python_bytes
-        or not isinstance(companion_bytes, bytes)
-        or not companion_bytes
-        or returned_source != source_bytes
-    ):
-        raise ProductionEngineError(
-            "VibeComfy canonical UI workflow conversion returned invalid members"
-        )
+    if converted is None:
+        python_bytes = getattr(artifacts, "python_bytes", None)
+        companion_bytes = getattr(artifacts, "companion_bytes", None)
+        returned_source = getattr(artifacts, "source_bytes", None)
+        if (
+            not isinstance(python_bytes, bytes)
+            or not python_bytes
+            or not isinstance(companion_bytes, bytes)
+            or not companion_bytes
+            or returned_source != source_bytes
+        ):
+            raise ProductionEngineError(
+                "VibeComfy canonical UI workflow conversion returned invalid members"
+            )
+        # The report is observation, not a second graph authority. Retain it on
+        # the run's in-memory workflow for controller readiness and later
+        # lookup; do not change the sealed bundle's metadata, provenance or
+        # revision.
+        report = artifacts.report
+        if not isinstance(report, Mapping) or not isinstance(report.get("diagnostics"), list):
+            raise ProductionEngineError("VibeComfy import did not report diagnostics")
+        converted = (python_bytes, companion_bytes, report)
+        _remember_ui_conversion(identity, converted)
+    python_bytes, companion_bytes, report = converted
     staging = Path(tempfile.mkdtemp(prefix="canonical-ui-", dir=scratch))
     python_path = staging / "workflow.py"
     python_path.write_bytes(python_bytes)
@@ -347,12 +396,6 @@ def _canonicalize_ui_workflow(
         raise ProductionEngineError(
             f"VibeComfy canonical UI workflow bundle could not be loaded: {exc}"
         ) from exc
-    # The report is observation, not a second graph authority. Retain it on
-    # this in-memory workflow for controller readiness and later lookup; do
-    # not change the sealed bundle's metadata, provenance or revision.
-    report = artifacts.report
-    if not isinstance(report, Mapping) or not isinstance(report.get("diagnostics"), list):
-        raise ProductionEngineError("VibeComfy import did not report diagnostics")
     bundle.workflow._astrid_import_report = report
     return bundle, schema_digest, seed_controls
 
