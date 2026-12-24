@@ -1,4 +1,4 @@
-"""The thin H3 conformance runner — Plan 151 ``OH3-5``, early slice.
+"""The H3 conformance runner — Plan 151 ``OH3-5``, CPU contributor kit.
 
 Two outside authors must be able to drop a pack beside ours, run one command and
 either see it accepted or read a refusal that names what collided and what to do
@@ -20,11 +20,21 @@ pack, the shape the single admission module already reads (``id`` plus
 this thin slice deliberately does not re-spell it; when ``RS1`` freezes that
 vocabulary the desugaring gets one home and this runner reads it there.
 
-The full ``OH3-5`` kit — selector-resolution previews, the stub *and* sampling
-diagnostic observer, ``pack from-node`` and the H3 layer on the generic ``draft``
-lifecycle — is not here. ``pack from-node`` and the ``draft`` tier belong to the
-generic lifecycle Plan 149 ``MOD-2b`` owns, which does not exist in this tree
-yet; nothing here invents a second one.
+On top of the refusal explanation this module now resolves each declared write
+selector to the canonical resource admission keys a conflict on
+(:class:`SelectorPreview`) — the resolution preview an author needs, produced
+**without rendering** — so one command shows both what the host will do with a
+file and, on a refusal, which two writers collided. The numeric per-step cost
+each selector resolves to travels with the preview, so a conflict is legible
+from numbers rather than a render.
+
+The rest of the ``OH3-5`` kit lives beside this module and reads it back:
+``shared.observer`` runs the stub *and* sampling diagnostic observer and reports
+declared / observed / unexercised; ``shared.from_node`` drafts a manifest from an
+external node's sample ``INPUT_TYPES``. ``pack from-node`` and the ``draft`` tier
+belong to the generic lifecycle Plan 149 ``MOD-2b`` owns, which does not exist in
+this tree yet; ``from_node`` names the exact seam it assumes and invents no
+second lifecycle.
 
 CPU only: no GPU, no renderer, no browser, nothing installed.
 """
@@ -56,6 +66,9 @@ __all__ = [
     'Finding',
     'PackInput',
     'Report',
+    'SelectorPreview',
+    'admit',
+    'as_contribution',
     'conform',
     'load_pack',
     'load_packs',
@@ -194,8 +207,38 @@ class Finding:
 
 
 @dataclass(frozen=True)
+class SelectorPreview:
+    """One declared selector resolved to the canonical resource it reaches.
+
+    The author's own write row — the ``surface`` string and the ``mode`` — sits
+    beside the canonical ``resource`` admission keys a conflict on, the write
+    ``scope``, and the numeric per-step ``cost`` the admitted plan resolved.
+    Every field is read back from the single admission module, so a preview is
+    the resolution admission is about to run: nothing here renders, loads a
+    model or re-decides a rule.
+    """
+
+    pack: str
+    surface: str
+    mode: str
+    resource: str
+    scope: str = 'global'
+    cost: tuple[float, ...] = ()
+
+    def line(self) -> str:
+        """``<pack> <surface> (<mode>[ <scope>]) -> <resource>``, on one line."""
+        scope = '' if self.scope == 'global' else f' in {self.scope}'
+        return f'{self.pack} {self.surface} ({self.mode}{scope}) -> {self.resource}'
+
+
+@dataclass(frozen=True)
 class Report:
-    """The outcome of one conformance run: accepted, or every finding."""
+    """The outcome of one conformance run: accepted, or every finding.
+
+    ``previews`` is the resolution each declared selector reaches, sorted, so an
+    author reads *what the host will do with their file* before a renderer is
+    ever involved.
+    """
 
     accepted: bool
     findings: tuple[Finding, ...]
@@ -203,6 +246,7 @@ class Report:
     digest: str | None
     references: tuple[str, ...] = ()
     projections: int = 0
+    previews: tuple[SelectorPreview, ...] = ()
 
     def __bool__(self) -> bool:
         return self.accepted
@@ -217,6 +261,9 @@ class Report:
             head = f'refused: {len(self.findings)} problem(s) across {len(self.selected)} pack(s) [{packs}]'
         lines = [head]
         lines.extend(f'- {finding.line()}' for finding in self.findings)
+        if self.previews:
+            lines.append(f'previews: {len(self.previews)} selector(s) resolved, nothing rendered')
+            lines.extend(f'- {preview.line()}' for preview in self.previews)
         return '\n'.join(lines)
 
 
@@ -269,7 +316,8 @@ def _provenance(identifier: str, given: Mapping[str, Any] | None) -> Mapping[str
     return {'pack': identifier.split('.', 1)[0], 'version': '1.0.0', 'digest': 'a' * 64}
 
 
-def _as_contribution(pack: Mapping[str, Any]) -> ProviderContribution:
+def as_contribution(pack: Mapping[str, Any]) -> ProviderContribution:
+    """One loaded pack as the admission module's own contribution record."""
     identifier = pack['id']
     return ProviderContribution(identifier, 1, _provenance(identifier, pack.get('provenance')),
                                 pack['manifest'])
@@ -283,6 +331,29 @@ def _declared_surfaces(packs: Sequence[Mapping[str, Any]]) -> dict[str, tuple[st
         surfaces[pack['id']] = tuple(row['surface'] for row in writes
                                      if isinstance(row, Mapping) and 'surface' in row)
     return surfaces
+
+
+def _previews(packs: Sequence[Mapping[str, Any]],
+              snapshot: ContributionSnapshot | None) -> tuple[SelectorPreview, ...]:
+    """Resolve each declared selector to its canonical resource, unrendered.
+
+    ``resource_of`` is admission's own reading of a surface, so the resource a
+    preview names is the resource admission will key a conflict on. The numeric
+    ``cost`` comes from the admitted plan when it was admitted, and is empty on a
+    refusal — the preview never guesses.
+    """
+    costs: dict[str, tuple[float, ...]] = {}
+    if snapshot is not None:
+        for owner, footprint in snapshot.document['footprints'].items():
+            costs[owner] = tuple(footprint.get('cost', ()))
+    previews = [
+        SelectorPreview(pack['id'], row['surface'], row.get('mode', ''),
+                        resource_of(row['surface']), row.get('scope', 'global'),
+                        costs.get(pack['id'], ()))
+        for pack in packs
+        for row in ((pack['manifest'].get('footprint') or {}).get('writes') or ())
+        if isinstance(row, Mapping) and isinstance(row.get('surface'), str)]
+    return tuple(sorted(previews, key=lambda preview: (preview.pack, preview.surface, preview.mode)))
 
 
 def _collision(declared: Mapping[str, tuple[str, ...]], writers: Sequence[str]) -> tuple[str, ...]:
@@ -321,6 +392,31 @@ def _occurrence(raw: Mapping[str, Any]) -> ReferenceOccurrence:
                                raw.get('at_seconds'))
 
 
+def admit(packs: Sequence[Mapping[str, Any]], *, limits: Mapping[str, Any] | None = None,
+          selected: Sequence[str] | None = None, job_facts: Mapping[str, Any] | None = None,
+          available_requirements: Sequence[str] | None = None,
+          admitted_actions: Sequence[str] | None = None) -> ContributionSnapshot:
+    """Admit one loaded pack set through the single admission module.
+
+    The one call site for admission in this package, shared by :func:`conform`
+    and the diagnostic observer so neither spells the rule twice. Defaults let an
+    outside author check a pack with nothing but their files: the whole set is
+    selected, its own requirements and actions are taken as available, and the
+    job is a single step.
+    """
+    contributions = [as_contribution(pack) for pack in packs]
+    wanted = list(selected) if selected is not None else [contribution.id for contribution in contributions]
+    facts = dict(job_facts) if job_facts is not None else {'steps': 1}
+    requirements = (list(available_requirements) if available_requirements is not None
+                    else sorted({requirement for pack in packs
+                                 for requirement in (pack['manifest'].get('footprint') or {}).get('requirements', ())}))
+    actions = (list(admitted_actions) if admitted_actions is not None
+               else sorted({action for pack in packs for action in pack['manifest'].get('actions', ())}))
+    return assemble_snapshot(limits if limits is not None else DEFAULT_LIMITS, contributions,
+                             selected=wanted, job_facts=facts,
+                             available_requirements=requirements, admitted_actions=actions)
+
+
 def conform(packs: Sequence[PackInput] = (), *, references: Sequence[Mapping[str, Any]] = (),
             limits: Mapping[str, Any] | None = None,
             selected: Sequence[str] | None = None,
@@ -333,7 +429,9 @@ def conform(packs: Sequence[PackInput] = (), *, references: Sequence[Mapping[str
     Packs are admitted through the single admission module (so a rule is never
     spelled here), and every reference declaration is declared on the occurrence
     registry. Each refusal becomes one :class:`Finding` naming the surface and
-    resource, the two writers (or the offending declaration) and one remedy.
+    resource, the two writers (or the offending declaration) and one remedy. The
+    report also carries a :class:`SelectorPreview` for every declared write, so an
+    author sees how each selector resolves before anything is rendered.
 
     Defaults are set so an outside author needs nothing but their pack files: the
     whole set is selected, its own requirements and actions are taken as
@@ -342,23 +440,14 @@ def conform(packs: Sequence[PackInput] = (), *, references: Sequence[Mapping[str
     offer.
     """
     loaded = [load_pack(pack) for pack in packs]
-    contributions = [_as_contribution(pack) for pack in loaded]
     declared = _declared_surfaces(loaded)
-    identifiers = [contribution.id for contribution in contributions]
-    wanted = list(selected) if selected is not None else identifiers
-    facts = dict(job_facts) if job_facts is not None else {'steps': 1}
-    requirements = (list(available_requirements) if available_requirements is not None
-                    else sorted({requirement for pack in loaded
-                                 for requirement in (pack['manifest'].get('footprint') or {}).get('requirements', ())}))
-    actions = (list(admitted_actions) if admitted_actions is not None
-               else sorted({action for pack in loaded for action in pack['manifest'].get('actions', ())}))
 
     findings: list[Finding] = []
     snapshot: ContributionSnapshot | None = None
     try:
-        snapshot = assemble_snapshot(limits if limits is not None else DEFAULT_LIMITS, contributions,
-                                     selected=wanted, job_facts=facts,
-                                     available_requirements=requirements, admitted_actions=actions)
+        snapshot = admit(loaded, limits=limits, selected=selected, job_facts=job_facts,
+                         available_requirements=available_requirements,
+                         admitted_actions=admitted_actions)
     except (ValueError, ReferenceContractError) as refusal:
         findings.append(_finding('conflict', str(refusal), declared))
 
@@ -374,10 +463,13 @@ def conform(packs: Sequence[PackInput] = (), *, references: Sequence[Mapping[str
         except (ValueError, ReferenceContractError, KeyError, TypeError) as refusal:
             findings.append(_finding('reference', str(refusal), declared))
 
+    chosen = (tuple(sorted(snapshot.document['selected'])) if snapshot is not None
+              else tuple(sorted(selected if selected is not None else [pack['id'] for pack in loaded])))
     findings.sort(key=lambda finding: (finding.code, finding.writers, finding.surfaces, finding.detail))
-    return Report(accepted=not findings, findings=tuple(findings),
-                  selected=tuple(sorted(wanted)), digest=None if snapshot is None else snapshot.digest,
-                  references=tuple(sorted(set(identities))), projections=projections)
+    return Report(accepted=not findings, findings=tuple(findings), selected=chosen,
+                  digest=None if snapshot is None else snapshot.digest,
+                  references=tuple(sorted(set(identities))), projections=projections,
+                  previews=_previews(loaded, snapshot))
 
 
 def main(argv: Sequence[str] | None = None) -> int:

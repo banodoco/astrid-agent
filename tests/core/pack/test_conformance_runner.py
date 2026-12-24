@@ -1,12 +1,11 @@
-"""The thin H3 conformance runner — Plan 151 ``OH3-5`` (early slice).
+"""The H3 conformance runner, diagnostic observer and ``pack from-node`` — Plan 151 ``OH3-5``.
 
 Evidence class: **before the wire freeze**. Every case here runs the existing
 admission authority and the occurrence registry over CPU fixtures: no GPU, no
 renderer, no browser, nothing installed and nothing rendered.
 
-The card's early slice is one paragraph long — *just enough validation and
-conflict explanation for two outside authors to try it unaided* — so this file
-proves exactly three things:
+The card's early slice — *just enough validation and conflict explanation for two
+outside authors to try it unaided* — is proved here first:
 
 * the two worked examples in ``tests/fixtures/h3_provider/conformance`` are
   **accepted** as written, one screen each and zero Python;
@@ -16,24 +15,49 @@ proves exactly three things:
 * the answer is a function of the **pack set**, not of declaration order: the
   same two packs refused in either order produce the *same* finding.
 
-The runner owns no rule of its own, so these tests never re-spell admission:
-they assert the runner *reports* what the single admission module decided.
+The full CPU kit this file also proves:
+
+* **selector-resolution previews** — each declared selector resolves to its
+  canonical resource and numeric cost with no render;
+* the **diagnostic observer** runs a stub *and* a sampling step and reports
+  declared / observed / unexercised, and a clean run never raises trust;
+* **``pack from-node``** drafts pins, ports and parameters from a sample
+  ``INPUT_TYPES`` and refuses a malformed source precisely.
+
+The runner, observer and drafter own no rule of their own, so these tests never
+re-spell admission: they assert they *report* what the single admission module
+decided.
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
+import yaml
 
 from astrid.packs.h3_av.shared.conformance import (
     CONTRACT_REMEDY,
     Finding,
     Report,
+    SelectorPreview,
     conform,
     load_pack,
     load_packs,
     parse_refusal,
     remedy_for,
+)
+from astrid.packs.h3_av.shared.from_node import (
+    DraftError,
+    DraftPromotionError as NodeDraftPromotionError,
+    draft_from_node,
+    parse_spec,
+)
+from astrid.packs.h3_av.shared.observer import (
+    STEPS as ObserverSTEPS,
+    DraftPromotionError as ObserverDraftPromotionError,
+    observe,
+    observe_snapshot,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -46,6 +70,15 @@ RAMP = 'acme.ramp'
 BLOCK = 'patch_replace:dit/double_block/{}'
 SAMPLER_WRAP = 'wrapper:sampler_sample/runtime'
 FORECAST_WRAP = 'wrapper:sampler_sample/mmh3_forecast'
+
+FROM_NODE_INPUT_TYPES = ROOT / 'tests/fixtures/h3_provider/from_node/carry-attention.input-types.json'
+FROM_NODE_REPO = 'https://github.com/ckinpdx/ComfyUI-MMH3Tools'
+FROM_NODE_COMMIT = 'b' * 40
+
+
+def sample_input_types() -> dict:
+    """The sample ``INPUT_TYPES`` a Tier 2 author hands ``pack from-node``."""
+    return json.loads(FROM_NODE_INPUT_TYPES.read_text())['input_types']
 
 
 # --- Fixtures ----------------------------------------------------------------
@@ -293,3 +326,188 @@ def test_the_one_command_an_outside_author_runs_gates_on_the_same_answer(capsys)
     assert main([str(FIXTURES)]) == 1
     refusal = capsys.readouterr().out
     assert refusal.startswith('refused:') and 'keep one writer' in refusal
+
+
+# --- Selector-resolution previews: what the host will do, without rendering ---
+
+def test_the_report_resolves_each_declared_selector_to_its_canonical_resource():
+    report = conform([pack('aa.phrase', [write(BLOCK.format(12), 'pull'),
+                                         write(SAMPLER_WRAP, 'chain')])])
+    assert report.accepted
+    resource = {preview.surface: preview.resource for preview in report.previews}
+    assert resource[BLOCK.format(12)] == 'attention'
+    assert resource[SAMPLER_WRAP] == 'wrapper:sampler_sample'
+    assert {preview.pack for preview in report.previews} == {'aa.phrase'}
+    assert all(isinstance(preview, SelectorPreview) for preview in report.previews)
+
+
+def test_a_preview_is_still_produced_when_the_pack_set_is_refused():
+    report = conform([pack('aa.share', [write(BLOCK.format(4), 'share')]),
+                      pack('zz.share', [write(BLOCK.format(4), 'share')])])
+    assert not report.accepted
+    assert {preview.surface for preview in report.previews} == {BLOCK.format(4)}
+
+
+def test_each_preview_carries_the_numeric_cost_the_admitted_plan_resolved():
+    report = conform([pack('aa.phrase', [write(BLOCK.format(12), 'pull')])], job_facts={'steps': 3})
+    preview, = report.previews
+    assert preview.cost == (1.0, 1.0, 1.0)
+
+
+def test_a_preview_reads_a_resource_admission_cannot_collapse():
+    report = conform([pack('aa.weights', [write('weights:transformer.block.0', 'additive')])])
+    preview, = report.previews
+    assert preview.resource == 'weights:transformer.block.0'
+
+
+def test_the_report_prints_the_previews_and_says_nothing_was_rendered():
+    rendered = conform(worked_examples()).render()
+    assert 'previews:' in rendered and 'nothing rendered' in rendered
+    assert f'{PHRASE_PULL} {BLOCK.format(12)} (pull) -> attention' in rendered
+
+
+def test_the_one_command_shows_the_previews_for_the_worked_examples(capsys):
+    from astrid.packs.h3_av.shared.conformance import main
+
+    assert main([str(FIXTURES / 'phrase-pull.yaml')]) == 0
+    assert 'previews: 2 selector(s) resolved' in capsys.readouterr().out
+
+
+# --- The diagnostic observer: declared / observed / unexercised, CPU only -----
+
+def test_the_observer_reports_declared_observed_and_unexercised():
+    observation = observe([pack('aa.phrase', [write(BLOCK.format(12), 'pull'),
+                                              write(BLOCK.format(40), 'pull')])],
+                          fires={'stub': [('aa.phrase', BLOCK.format(12))], 'sample': []})
+    assert observation.declared == (('aa.phrase', BLOCK.format(12)), ('aa.phrase', BLOCK.format(40)))
+    assert observation.observed == (('aa.phrase', BLOCK.format(12)),)
+    assert observation.unexercised == (('aa.phrase', BLOCK.format(40)),)
+
+
+def test_the_observer_names_the_unexercised_declaration_in_plain_words():
+    observation = observe([pack('aa.phrase', [write(BLOCK.format(12), 'pull'),
+                                              write(BLOCK.format(40), 'pull')])],
+                          fires={'sample': [('aa.phrase', BLOCK.format(12))]})
+    assert f'- unexercised aa.phrase {BLOCK.format(40)}' in observation.render()
+    assert observation.clean is False
+
+
+def test_a_clean_observer_run_does_not_raise_trust():
+    observation = observe([pack('aa.phrase', [write(BLOCK.format(12), 'pull')])],
+                          fires={'stub': [('aa.phrase', BLOCK.format(12))]})
+    assert observation.clean is True and observation.unexercised == ()
+    assert observation.trust == 'unverified' and observation.raises_trust is False
+
+
+def test_the_observer_runs_a_stub_step_and_a_sampling_step():
+    observation = observe([pack('aa.phrase', [write(BLOCK.format(12), 'pull')])],
+                          fires={'sample': [('aa.phrase', BLOCK.format(12))]})
+    assert observation.steps == ('stub', 'sample') == ObserverSTEPS
+
+
+def test_the_observer_never_promotes_a_draft():
+    observation = observe([pack('aa.phrase', [write(BLOCK.format(12), 'pull')])],
+                          fires={'stub': [('aa.phrase', BLOCK.format(12))]})
+    assert observation.status == 'draft'
+    with pytest.raises(ObserverDraftPromotionError):
+        observation.promote()
+
+
+def test_the_observer_refuses_a_surface_admission_never_instrumented():
+    with pytest.raises(ValueError, match='did not instrument'):
+        observe([pack('aa.phrase', [write(BLOCK.format(12), 'pull')])],
+                fires={'stub': [('aa.phrase', BLOCK.format(99))]})
+
+
+def test_the_observer_is_deterministic_across_runs():
+    packs = [pack('aa.phrase', [write(BLOCK.format(12), 'pull'), write(BLOCK.format(40), 'pull')])]
+    fires = {'stub': [('aa.phrase', BLOCK.format(12))]}
+    assert observe(packs, fires=fires) == observe(packs, fires=fires)
+
+
+def test_the_observer_names_a_raw_node_with_no_write_footprint_as_isolated():
+    raw = pack('aa.raw', [], nodes=[{'repository': 'https://example.org/nodes.git',
+                                     'commit': 'a' * 40, 'classes': ['RawNode']}])
+    observation = observe([raw])
+    assert observation.isolated == ('aa.raw',) and observation.declared == ()
+
+
+def test_the_observer_diagnoses_a_drafted_node_without_promoting_it():
+    record = draft_from_node(f'{FROM_NODE_REPO}@{FROM_NODE_COMMIT}', 'MMH3CarryAttention',
+                             sample_input_types(), return_types=['CONDITIONING'],
+                             return_names=['conditioning'])
+    observation = observe_snapshot(record.snapshot())
+    assert observation.isolated == (record.pack_id,)
+    assert observation.status == record.status == 'draft'
+    with pytest.raises(NodeDraftPromotionError):
+        record.promote()
+
+
+# --- pack from-node: pins, ports and parameters from a sample INPUT_TYPES -----
+
+def test_from_node_drafts_pins_ports_and_parameters():
+    record = draft_from_node(f'{FROM_NODE_REPO}@{FROM_NODE_COMMIT}', 'MMH3CarryAttention',
+                             sample_input_types(), return_types=['CONDITIONING'],
+                             return_names=['conditioning'])
+    manifest = record.manifest
+    assert manifest['nodes'] == [{'repository': FROM_NODE_REPO, 'commit': FROM_NODE_COMMIT,
+                                  'classes': ['MMH3CarryAttention']}]
+    assert manifest['ports'] == {'MODEL': 'MODEL', 'CONDITIONING': 'CONDITIONING'}
+    assert manifest['sockets'] == ['conditioning', 'model']
+    assert set(manifest['parameters_schema']['properties']) == {'PHRASE', 'PULL', 'BLOCKS', 'MODE', 'ENABLED'}
+    assert manifest['parameters_schema']['properties']['PULL']['default'] == 0.5
+    assert record.status == 'draft' and record.verified is False and record.publishable is False
+
+
+def test_a_drafted_manifest_admits_and_is_marked_raw_exclusive():
+    record = draft_from_node(f'{FROM_NODE_REPO}@{FROM_NODE_COMMIT}', 'MMH3CarryAttention',
+                             sample_input_types(), return_types=['CONDITIONING'],
+                             return_names=['conditioning'])
+    footprint = record.snapshot().as_dict()['footprints'][record.pack_id]
+    assert footprint['writes'] == [] and footprint['raw_exclusive'] is True
+
+
+def test_from_node_refuses_a_spec_without_a_full_commit():
+    with pytest.raises(DraftError, match='full 40-hex'):
+        parse_spec(f'{FROM_NODE_REPO}@b37370ac')
+
+
+@pytest.mark.parametrize('spec', ['no-at-sign', '@' + 'a' * 40, FROM_NODE_REPO + '@'])
+def test_from_node_refuses_a_spec_it_cannot_read(spec):
+    with pytest.raises(DraftError):
+        parse_spec(spec)
+
+
+def test_from_node_refuses_an_input_type_it_does_not_know():
+    with pytest.raises(DraftError, match='unknown ComfyUI input type'):
+        draft_from_node(f'{FROM_NODE_REPO}@{FROM_NODE_COMMIT}', 'Odd',
+                        {'required': {'weird': ('FUTURE_THING',)}})
+
+
+def test_a_drafted_node_is_never_promoted_by_h3():
+    record = draft_from_node(f'{FROM_NODE_REPO}@{FROM_NODE_COMMIT}', 'Odd',
+                             {'required': {'model': ('MODEL',)}})
+    with pytest.raises(NodeDraftPromotionError, match='MOD-2b'):
+        record.promote()
+
+
+def test_the_pack_cli_drafts_a_manifest_from_a_sample_input_types(tmp_path):
+    from astrid.core.pack.cli import main
+
+    out = tmp_path / 'draft.yaml'
+    rc = main(['from-node', f'{FROM_NODE_REPO}@{FROM_NODE_COMMIT}', 'MMH3CarryAttention',
+               '--input-types', str(FROM_NODE_INPUT_TYPES), '--out', str(out)])
+    assert rc == 0
+    drafted = yaml.safe_load(out.read_text())
+    assert drafted['nodes'] == [{'repository': FROM_NODE_REPO, 'commit': FROM_NODE_COMMIT,
+                                 'classes': ['MMH3CarryAttention']}]
+    assert drafted['ports']['MODEL'] == 'MODEL'
+
+
+def test_the_pack_cli_refuses_a_malformed_spec(capsys):
+    from astrid.core.pack.cli import main
+
+    rc = main(['from-node', f'{FROM_NODE_REPO}@short', 'MMH3CarryAttention',
+               '--input-types', str(FROM_NODE_INPUT_TYPES)])
+    assert rc == 2
+    assert 'full 40-hex' in capsys.readouterr().err
