@@ -830,7 +830,7 @@ def test_paid_expiry_during_failure_reset_report_read_prevents_settlement(machin
     original = c.pod.get
 
     def expiry_at_report(remote, local):
-        if remote.endswith("/" + rm.RETURN_ARCHIVE_NAME) and len(c.pod.resets) >= 2:
+        if remote.endswith("/" + rm.RETURN_ARCHIVE_NAME):
             c.clock.now = c.read()["lease"]["paid_expires_at"]
         return original(remote, local)
 

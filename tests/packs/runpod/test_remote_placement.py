@@ -194,13 +194,16 @@ class FakePod:
 
     def _return_archive(self, command: str, stdout: str) -> None:
         """The job's own command ends by building its one return archive (SP-4)."""
+        import os
         import re
 
         if "pod_reset" in command or "pod-state:" in command:
             return
-        match = re.search(r"(/[^\s\"']*/runs/[0-9a-f]{32})\b", command)
+        # The job's run folder, as the command names it (``--job <root>/job.json``,
+        # the ``ASTRID_JOB=...`` export or the admitted frame's own path).
+        match = re.search(r"([^\s\"';]*/job\.json)", command)
         if match is not None:
-            self.publish_return_archive(match.group(1), stdout)
+            self.publish_return_archive(os.path.dirname(match.group(1).rsplit("=", 1)[-1]), stdout)
 
     def publish_return_archive(self, root: str, stdout: str = "") -> None:
         """SP-4: the job's one archive out — its report, result and declared files.
