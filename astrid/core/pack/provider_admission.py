@@ -967,33 +967,46 @@ class ProtectedWrites:
 
 
 class ExecutionCounters(ProtectedWrites):
-    """The admitted plan's protected surfaces, counted by the one write journal.
+    """Every write the admitted plan protects, counted per owner and surface.
 
-    :func:`enforcement_plan` names every surface admission protected and the host
-    reports each execution back here, so a patch that installed and never ran
-    keeps a zero count against a surface admission already knew about.
+    :func:`enforcement_plan` names each protected write with its owner, and the
+    host reports each execution back through :meth:`record`. Keying by owner and
+    surface keeps two owners' writes on one surface apart, so a write that
+    installed and never ran keeps a zero count even when its neighbour fired —
+    which is what a per-control receipt has to name.
     """
 
-    @property
-    def installed(self) -> tuple[str, ...]:
-        """Every surface the admitted plan protects."""
-        return tuple(sorted(self._declared))
+    def __init__(self, protected: Iterable[tuple[str, str]] = ()):
+        pairs = tuple(sorted({(owner, surface) for owner, surface in protected}))
+        super().__init__(tuple(sorted({surface for _, surface in pairs})))
+        self._protected = pairs
+        self._runs = Counter()
 
-    def record(self, surface: str) -> None:
-        if surface not in self._declared:
-            raise ValueError(f'{surface}: admission did not instrument this surface')
-        self._fire[surface] += 1
+    @property
+    def installed(self) -> tuple[tuple[str, str], ...]:
+        """Every ``(owner, surface)`` write the admitted plan protects."""
+        return self._protected
+
+    def record(self, owner: str, surface: str) -> None:
+        """Report one execution of ``owner``'s protected write to ``surface``."""
+        if (owner, surface) not in self._protected:
+            raise ValueError(f'{owner} {surface}: admission did not instrument this surface')
+        self._runs[(owner, surface)] += 1
 
     def report(self) -> dict[str, Any]:
-        fired = {surface: count for surface, count in sorted(self._fire.items()) if count}
-        never_ran = [surface for surface in self.installed if surface not in fired]
-        return {'installed': list(self.installed), 'fired': fired, 'never_ran': never_ran,
-                'findings': [f'{surface}: installed but never ran' for surface in never_ran]}
+        fired = [{'owner': owner, 'surface': surface, 'count': self._runs[(owner, surface)]}
+                 for owner, surface in self._protected if self._runs[(owner, surface)]]
+        never_ran = [{'owner': owner, 'surface': surface}
+                      for owner, surface in self._protected if not self._runs[(owner, surface)]]
+        return {'installed': [{'owner': owner, 'surface': surface} for owner, surface in self._protected],
+                'fired': fired, 'never_ran': never_ran,
+                'findings': [f"{row['owner']} {row['surface']}: installed but never ran" for row in never_ran]}
 
 
 def execution_counters(snapshot: ContributionSnapshot) -> ExecutionCounters:
-    """Instrument every protected surface the admitted document names."""
-    return ExecutionCounters(tuple(sorted({row['surface'] for row in enforcement_plan(snapshot)['protected']})))
+    """Instrument every protected write the admitted document names, by owner."""
+    return ExecutionCounters((row['owner'], row['surface'])
+                             for row in enforcement_plan(snapshot)['protected'])
 
 
 class IsolatedTarget:

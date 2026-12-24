@@ -332,23 +332,25 @@ def test_a_fire_counter_reports_a_patch_that_installed_but_never_ran():
     snapshot = admit([provider('turbo.steps', [{'surface': SAMPLER_WRAP, 'mode': 'chain'}])],
         selected=['turbo.steps'], job_facts={'steps': 1})
     counters = execution_counters(snapshot)
-    assert counters.installed == (SAMPLER_WRAP,)
+    assert counters.installed == (('turbo.steps', SAMPLER_WRAP),)
     report = counters.report()
-    assert report['fired'] == {}
-    assert report['never_ran'] == [SAMPLER_WRAP]
-    assert report['findings'] == [f'{SAMPLER_WRAP}: installed but never ran']
+    assert report['fired'] == []
+    assert report['never_ran'] == [{'owner': 'turbo.steps', 'surface': SAMPLER_WRAP}]
+    assert report['findings'] == [f'turbo.steps {SAMPLER_WRAP}: installed but never ran']
 
 
 def test_a_recorded_fire_reports_the_surface_as_run():
     snapshot = admit([provider('turbo.steps', [{'surface': SAMPLER_WRAP, 'mode': 'chain'}])],
         selected=['turbo.steps'], job_facts={'steps': 1})
     counters = execution_counters(snapshot)
-    counters.record(SAMPLER_WRAP)
-    counters.record(SAMPLER_WRAP)
-    assert counters.report() == {'installed': [SAMPLER_WRAP], 'fired': {SAMPLER_WRAP: 2},
-                                 'never_ran': [], 'findings': []}
+    counters.record('turbo.steps', SAMPLER_WRAP)
+    counters.record('turbo.steps', SAMPLER_WRAP)
+    assert counters.report() == {
+        'installed': [{'owner': 'turbo.steps', 'surface': SAMPLER_WRAP}],
+        'fired': [{'owner': 'turbo.steps', 'surface': SAMPLER_WRAP, 'count': 2}],
+        'never_ran': [], 'findings': []}
     with pytest.raises(ValueError, match='admission did not instrument this surface'):
-        counters.record('object_patch:never.declared')
+        counters.record('turbo.steps', 'object_patch:never.declared')
 
 
 def test_every_admitted_write_is_instrumented():
@@ -1185,3 +1187,25 @@ def test_e13_an_asset_binding_still_needs_a_declared_parameter():
                 'asset_in': {'admitted_asset': 'ref', 'expected_type': 'CONDITIONING',
                              'loader': dict(LOADER)}})])],
             selected=['mmh3.reference'], job_facts={'steps': 1})
+
+
+# --------------------------------------------------------------------------- #
+# Plan 151 `RS1` finding 10: the report names each owner and surface that never
+# ran, which the per-control receipt needs. Two owners on one surface with one
+# recorded fire must both be reported, the non-firing one as never-ran.
+# --------------------------------------------------------------------------- #
+
+def test_rs110_the_report_names_each_owner_that_never_ran():
+    """RS1.10 / P9 — one fire on a shared surface must not hide the other owner."""
+    snapshot = admit([provider('aa.pull', [{'surface': EXACT_BLOCK, 'mode': 'pull'}]),
+                      provider('zz.pull', [{'surface': EXACT_BLOCK, 'mode': 'pull'}])],
+                     selected=['aa.pull', 'zz.pull'], job_facts={'steps': 1})
+    counters = execution_counters(snapshot)
+    assert counters.installed == (('aa.pull', EXACT_BLOCK), ('zz.pull', EXACT_BLOCK))
+    counters.record('aa.pull', EXACT_BLOCK)
+    report = counters.report()
+    assert report['fired'] == [{'owner': 'aa.pull', 'surface': EXACT_BLOCK, 'count': 1}]
+    assert report['never_ran'] == [{'owner': 'zz.pull', 'surface': EXACT_BLOCK}]
+    assert report['findings'] == [f'zz.pull {EXACT_BLOCK}: installed but never ran']
+    with pytest.raises(ValueError, match='admission did not instrument this surface'):
+        counters.record('aa.pull', 'patch_replace:dit/double_block/9')
