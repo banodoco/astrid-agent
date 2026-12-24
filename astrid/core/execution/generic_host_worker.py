@@ -15,6 +15,7 @@ import runpy
 import socket
 import stat
 import sys
+from contextlib import contextmanager
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from types import ModuleType
@@ -216,6 +217,11 @@ def _request_object(raw: Mapping[str, Any], *, kind: str, capability_id: str) ->
 
 def run(payload_path: str | Path, *, captured=None) -> int:
     payload = json.loads(Path(payload_path).read_text(encoding="utf-8"))
+    return _run_payload(payload, captured=captured)
+
+
+def _run_payload(payload: Mapping[str, Any], *, captured=None) -> int:
+    """Execute one admitted capability request and write its result file."""
     if not isinstance(payload, Mapping):
         raise ValueError("capability worker payload must be an object")
     kind = str(payload.get("capability_kind") or "")
@@ -313,6 +319,105 @@ def run(payload_path: str | Path, *, captured=None) -> int:
     return 0 if bool(getattr(result, "ok", False)) else 1
 
 
+_GENERATION_SESSION_FRAME_BYTES = 1048576
+
+
+def _write_generation_frame(stream: Any, frame: Mapping[str, Any]) -> None:
+    data = json.dumps(_json_value(frame), sort_keys=True).encode() + b"\n"
+    if len(data) > _GENERATION_SESSION_FRAME_BYTES:
+        raise ValueError("generation session frame exceeds its bound")
+    stream.write(data)
+    stream.flush()
+
+
+@contextmanager
+def _job_streams(log_dir: str | os.PathLike[str] | None):
+    """Send one job's fd 1/2 to its own log files; the frame stream is separate."""
+    directory = Path(log_dir) if log_dir is not None else Path.cwd()
+    directory.mkdir(parents=True, exist_ok=True)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved = (os.dup(1), os.dup(2))
+    stdout = (directory / ".astrid-job-stdout.log").open("ab", buffering=0)
+    stderr = (directory / ".astrid-job-stderr.log").open("ab", buffering=0)
+    try:
+        os.dup2(stdout.fileno(), 1)
+        os.dup2(stderr.fileno(), 2)
+        yield stdout, stderr
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        stdout.close()
+        stderr.close()
+        os.dup2(saved[0], 1)
+        os.dup2(saved[1], 2)
+        os.close(saved[0])
+        os.close(saved[1])
+
+
+def _run_generation_session() -> int:
+    """Serve generation jobs on this retained interpreter until the host closes it.
+
+    The host starts this process once, before admission. Each job arrives as one
+    frame and is executed in-process, so a warm job starts no Python and no
+    executor process; ``frames`` is a duplicate of the real stdout, so job
+    output cannot corrupt the control stream.
+    """
+    frames = os.fdopen(os.dup(1), "wb", 0)
+    cancelled = False
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return 0
+        try:
+            frame = json.loads(line)
+        except ValueError:
+            _write_generation_frame(frames, {"kind": "error", "error": "generation frame is not JSON"})
+            continue
+        if not isinstance(frame, Mapping):
+            _write_generation_frame(frames, {"kind": "error", "error": "generation frame is not an object"})
+            continue
+        birth, op = frame.get("birth"), frame.get("op")
+        if op is None:
+            _write_generation_frame(frames, {"kind": "ready", "pid": os.getpid(), "birth": birth})
+            continue
+        if op == "close":
+            return 0
+        if op == "cancel":
+            cancelled = True
+            _write_generation_frame(frames, {"kind": "cancel_requested", "identity": frame.get("identity"),
+                                             "birth": birth})
+            continue
+        if op != "run":
+            _write_generation_frame(frames, {"kind": "error", "birth": birth,
+                                             "error": f"unknown generation session op {op!r}"})
+            continue
+        identity = frame.get("identity")
+        if cancelled:
+            _write_generation_frame(frames, {"kind": "error", "identity": identity, "birth": birth,
+                                             "error": "generation job was cancelled before it started"})
+            continue
+        payload = frame.get("payload")
+        if not isinstance(payload, Mapping):
+            _write_generation_frame(frames, {"kind": "error", "identity": identity, "birth": birth,
+                                             "error": "generation job payload is not an object"})
+            continue
+        try:
+            with _job_streams(payload.get("log_dir")):
+                returncode = _run_payload(payload)
+        except BaseException:
+            import traceback
+
+            detail = traceback.format_exc()
+            traceback.print_exc()
+            _write_generation_frame(frames, {"kind": "error", "identity": identity, "birth": birth,
+                                             "error": "generation job failed: " + detail[-2000:]})
+            continue
+        _write_generation_frame(frames, {"kind": "result", "identity": identity, "birth": birth,
+                                         "returncode": returncode,
+                                         "result_path": payload.get("result_path")})
+
+
 if __name__ == "__main__":
     try:
         captured = None
@@ -324,6 +429,8 @@ if __name__ == "__main__":
                 raise ValueError("invalid selected pack bridge controls")
             raise SystemExit(_run_pack_command(sys.argv[2], selected=captured[0] if captured else None,
                                                bridge_fd=sys.argv[4] if len(sys.argv) == 5 else None))
+        if len(sys.argv) == 2 and sys.argv[1] == "--generation-session":
+            raise SystemExit(_run_generation_session())
         if len(sys.argv) == 3 and sys.argv[1] == "--python-command" and captured is None:
             raise SystemExit(_run_child_command(None, sys.argv[2]))
         if len(sys.argv) == 4 and sys.argv[1] in {"--child-command", "--renderer-command"}:

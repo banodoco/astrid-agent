@@ -1,0 +1,230 @@
+"""Plan 54 SP-3: one retained child serves generation jobs, across a real reset.
+
+The host, ManagedToolSession, the real worker process and the production
+per-job reset all run. Only the Runtime's HTTP surface is doubled: backup,
+restore and replace belong to the Runtime daemon, which is not on this CPU.
+The reset itself is ``astrid.packs.runpod.pod_reset.reset`` — its lock, catalog
+lookup, realm replacement, sweep and ready write — so the assertion "a second
+job starts no Python process" is made around the real reset, not a stub.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import sqlite3
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+from astrid.core.execution import generic_host
+from astrid.core.execution.generic_host import GenericPackHost
+from astrid.packs.runpod import pod_reset
+
+#: The generation action: writes its output file, prints to both streams, and
+#: reports the interpreter that ran it so the test can see one retained child.
+ACTION = (
+    "import hashlib, os, sys\n"
+    "from pathlib import Path\n"
+    "def run(value='default', out=''):\n"
+    "    print('job stdout ' + str(value))\n"
+    "    sys.stderr.write('job stderr ' + str(value) + '\\n')\n"
+    "    payload = ('answer:' + str(value)).encode()\n"
+    "    target = Path(out) / 'answer.txt'\n"
+    "    target.parent.mkdir(parents=True, exist_ok=True)\n"
+    "    target.write_bytes(payload)\n"
+    "    return {'value': value, 'sha256': hashlib.sha256(payload).hexdigest(), 'pid': os.getpid()}\n"
+)
+
+
+@pytest.fixture(autouse=True)
+def isolated(monkeypatch, tmp_path):
+    monkeypatch.setenv("ASTRID_SOURCE_STATE", str(tmp_path / "absent-state.json"))
+    monkeypatch.delenv("ASTRID_PACKS_PATH", raising=False)
+
+
+def _pack(tmp_path: Path):
+    root = tmp_path / "packs" / "sp3warm"
+    source = root / "actions" / "render.py"
+    source.parent.mkdir(parents=True)
+    source.write_text(ACTION)
+    declaration = {
+        "description": "A generation action that writes one output file.",
+        "invocation": {"kind": "python", "path": "actions/render.py", "function": "run"},
+        "inputs": [
+            {"name": "value", "type": "string", "required": False, "default": "default"},
+            {"name": "out", "type": "string", "required": False, "default": ""},
+        ],
+        "outputs": {},
+        "metadata": {"adapter_family": "cpu", "resource_keys": ["cpu"], "project_scope": "optional"},
+    }
+    (root / "pack.yaml").write_text(yaml.safe_dump({
+        "schema_version": 3, "id": "sp3warm", "name": "Sp3 Warm", "version": "1.0.0",
+        "pack_api": "2.0", "actions": {"render": declaration}}))
+    host = GenericPackHost(pack_roots=[root], executor_id="sp3-owner")
+    assert [record.id for record in host.discover()] == ["sp3warm.render"]
+    definition, admission = host.admit(capability_kind="executor", capability_id="sp3warm.render")
+    return root, host, definition, admission
+
+
+def _job(definition, admission, attempt: Path, value: str) -> dict:
+    """The per-invocation worker payload, as ``invoke_capability`` builds it."""
+    return {
+        "remotion_host_fd": None,
+        "capability_kind": "executor",
+        "capability_id": "sp3warm.render",
+        "request": {"inputs": {"value": value, "out": str(attempt / "outputs")},
+                    "out": str(attempt / "outputs"), "project": "demo",
+                    "project_was_auto_resolved": True, "python_exec": sys.executable,
+                    "verbose": True, "dry_run": False, "invocation": "runtime"},
+        "definition": definition,
+        "admission": admission,
+        "result_path": str(attempt / ".astrid-capability-result.json"),
+        "log_dir": str(attempt),
+    }
+
+
+def _run_job(host, definition, admission, attempt: Path, value: str, invocation_id: str):
+    manager = host.managed_tool_session
+    token = manager.admit(capability_id="vibecomfy.run", invocation_id=invocation_id)
+    result = host.invoke_generation_session(token, _job(definition, admission, attempt, value), timeout=120)
+    manager.settle(token, result_evidence={
+        "generation": token.generation, "binding_identity": list(token.binding_identity),
+        "token_id": token.token_id, "invocation_id": token.invocation_id})
+    return result
+
+
+def _real_reset(tmp_path: Path, monkeypatch, *, run_dir: Path, job_dir: Path) -> dict:
+    """Run the production reset; only its Runtime HTTP calls are doubled."""
+    data_root = tmp_path / "runtime-data"
+    realm = data_root / "realm"
+    realm.mkdir(parents=True)
+    store = sqlite3.connect(realm / "realm.sqlite3")
+    with store:
+        for table in pod_reset.JOB_TABLES:
+            store.execute(f'CREATE TABLE "{table}" (id TEXT PRIMARY KEY)')
+    store.close()
+    (data_root / "runtime").mkdir(parents=True, exist_ok=True)
+    (data_root / "runtime" / "catalog.json").write_text(json.dumps(
+        {"realms": [{"realm_id": "sp3-realm", "data_root": str(realm)}]}), encoding="utf-8")
+    credentials = data_root / "runtime" / "credentials"
+    credentials.mkdir(parents=True)
+    (credentials / "owner.token").write_text("sp3-owner-token", encoding="utf-8")
+    template = tmp_path / "realm-template"
+    template.mkdir()
+    (template / "realm.sqlite3").write_bytes(b"")
+
+    calls: list[str] = []
+
+    def post(endpoint, token, path, body, *, timeout=600):
+        calls.append(path)
+        if path == "/v1/restore":
+            Path(body["destination"]).mkdir(parents=True)
+            return {}
+        assert path == "/v1/replace", path
+        candidate = Path(body["candidate"])
+        superseded = realm.parent / "superseded"
+        shutil.rmtree(realm)
+        candidate.rename(realm)
+        return {"state": "complete", "superseded_root": str(superseded)}
+
+    monkeypatch.setattr(pod_reset, "_post", post)
+    connection = {"endpoint": "http://127.0.0.1:1", "realm_id": "sp3-realm",
+                  "credential_file": str(credentials / "owner.token"), "actor_id": "owner"}
+    steps = pod_reset.reset(
+        run_dir=run_dir, job_dir=job_dir, ensure=lambda: connection, data_root=data_root,
+        template=template, lock=tmp_path / "reset.lock", prepared=tmp_path / "prepared.json",
+        ready=tmp_path / "ready.json", active=tmp_path / "active-job.json",
+        runs_root=run_dir.parent)
+    assert calls == ["/v1/restore", "/v1/replace"]
+    return steps
+
+
+def test_sp3_second_job_after_a_real_reset_starts_no_python_process(tmp_path, monkeypatch):
+    root, host, definition, admission = _pack(tmp_path)
+    starts: list[list[str]] = []
+    launched = generic_host.popen_owned_group
+
+    def counting_popen(argv, **kwargs):
+        starts.append(list(argv))
+        return launched(argv, **kwargs)
+
+    monkeypatch.setattr(generic_host, "popen_owned_group", counting_popen)
+    binding = host.prepare_generation_session(
+        owner_dir=tmp_path / "owner", root=root, python=sys.executable,
+        source_digest="source-1", config_digest="config-1",
+        readiness_timeout=60.0, release_timeout=30.0)
+    # Registered and resolved exactly as the Wan warm session is today.
+    assert host._warm_session() == ("vibecomfy.run", "child process ended")
+    try:
+        first = _run_job(host, definition, admission, tmp_path / "attempts" / "one", "one", "job-1")
+        assert first.payload["action_result"] == {
+            "value": "one", "sha256": hashlib.sha256(b"answer:one").hexdigest(), "pid": first.process_id}
+        assert (tmp_path / "attempts" / "one" / "outputs" / "answer.txt").read_bytes() == b"answer:one"
+
+        run_dir = tmp_path / "runs" / "run-1"
+        (run_dir / "out.bin").parent.mkdir(parents=True)
+        (run_dir / "out.bin").write_bytes(b"stale")
+        job_dir = tmp_path / "pod-jobs" / "job-1"
+        job_dir.mkdir(parents=True)
+        (job_dir / "command.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        steps = _real_reset(tmp_path, monkeypatch, run_dir=run_dir, job_dir=job_dir)
+        assert sorted(Path(removed).name for removed in steps["removed"]) == ["job-1", "run-1"]
+        assert not run_dir.exists() and not job_dir.exists()
+        assert host.managed_tool_session.current_binding == binding
+
+        second = _run_job(host, definition, admission, tmp_path / "attempts" / "two", "two", "job-2")
+
+        # No Python process started for the second job, and the same child ran both.
+        assert len(starts) == 1
+        assert starts[0][4:6] == ["astrid.core.execution.generic_host_worker", "--generation-session"]
+        assert (first.process_id, first.session_birth) == (second.process_id, second.session_birth)
+        assert first.session_birth == binding.process_birth_id
+        assert first.jobs == 1 and second.jobs == 2
+        assert second.payload["action_result"]["pid"] == first.process_id
+        assert (tmp_path / "attempts" / "two" / "outputs" / "answer.txt").read_bytes() == b"answer:two"
+        # Job output went to the job's own files, never into the control stream.
+        assert (tmp_path / "attempts" / "two" / ".astrid-job-stdout.log").read_text(
+            encoding="utf-8").strip() == "job stdout two"
+        assert (tmp_path / "attempts" / "one" / ".astrid-job-stderr.log").read_text(
+            encoding="utf-8").strip() == "job stderr one"
+
+        # The same admitted tuple re-prepares to the retained child, not a new one.
+        assert host.prepare_generation_session(
+            owner_dir=tmp_path / "owner", root=root, python=sys.executable,
+            source_digest="source-1", config_digest="config-1",
+            readiness_timeout=60.0, release_timeout=30.0) == binding
+        assert len(starts) == 1
+    finally:
+        host.shutdown()
+
+
+def test_sp3_a_changed_requirement_replaces_the_retained_child(tmp_path, monkeypatch):
+    root, host, definition, admission = _pack(tmp_path)
+    starts = []
+    launched = generic_host.popen_owned_group
+
+    def counting_popen(argv, **kwargs):
+        starts.append(list(argv))
+        return launched(argv, **kwargs)
+
+    monkeypatch.setattr(generic_host, "popen_owned_group", counting_popen)
+    params = {"owner_dir": tmp_path / "owner", "root": root, "python": sys.executable,
+              "source_digest": "source-1", "readiness_timeout": 60.0, "release_timeout": 30.0}
+    try:
+        first = host.prepare_generation_session(config_digest="config-1", **params)
+        job = _run_job(host, definition, admission, tmp_path / "attempts" / "one", "one", "job-1")
+        replacement = host.prepare_generation_session(config_digest="config-2", **params)
+        assert replacement.execution_identity != first.execution_identity
+        assert replacement.process_birth_id != first.process_birth_id
+        assert host.managed_tool_session.current_binding == replacement
+        assert len(starts) == 2
+
+        second = _run_job(host, definition, admission, tmp_path / "attempts" / "two", "two", "job-2")
+        assert second.process_id != job.process_id
+        assert second.payload["action_result"]["pid"] == second.process_id
+        assert (tmp_path / "attempts" / "two" / "outputs" / "answer.txt").read_bytes() == b"answer:two"
+    finally:
+        host.shutdown()

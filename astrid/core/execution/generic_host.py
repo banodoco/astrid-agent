@@ -1083,10 +1083,270 @@ class _ManagedWanChildAdapter:
         return {"ok": True, "released": True, "exit_code": process.returncode if process else None}
 
 
+class _ManagedGenerationChildAdapter:
+    """One MTS-owned interpreter that serves generation jobs with no per-job start.
+
+    The mirror of :class:`_ManagedWanChildAdapter` for the generation path: the
+    interpreter is started once by ``start()`` under the host's managed session
+    slot, and every later job is one control frame to that retained child —
+    ``invoke_capability`` starts a dedicated interpreter for each job, and this
+    adapter is the resident alternative SP-3 puts beside it. The child is the
+    existing owned-process/JSONL worker; only its launch mode differs
+    (``--generation-session``).
+
+    The retained child runs each job in-process and writes the same result file
+    the per-invocation worker writes, so the host reads one result contract
+    whichever route ran. Custody is the host's: the child's lock is the
+    deployment's stable ``owner_dir`` lock and is inherited, so a host crash
+    cannot unlock a live orphan.
+    """
+
+    MAX_FRAME_BYTES = 1048576
+
+    def __init__(self, *, spec: Mapping[str, Any], binding: SessionBinding,
+                 readiness_timeout: float, release_timeout: float,
+                 track: Callable[[subprocess.Popen], None],
+                 untrack: Callable[[subprocess.Popen], None]) -> None:
+        self.spec = dict(spec)
+        self.binding = binding
+        self.readiness_timeout = readiness_timeout
+        self.release_timeout = release_timeout
+        self.track = track
+        self.untrack = untrack
+        self.process: subprocess.Popen | None = None
+        self.ready = False
+        self.jobs = 0
+        self.fenced = threading.Event()
+        self._buffer = bytearray()
+        self._command_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._active_identity: dict[str, Any] | None = None
+        self._cancel_requested = False
+        self._terminal_frame: dict[str, Any] | None = None
+        self._owner_lock: Any = None
+        self._diagnostic: Any = None
+        self._pipe_reader: PipeReader | None = None
+        self._pipe_writer: PipeWriter | None = None
+
+    def start(self) -> None:
+        owner_dir = Path(self.spec["owner_dir"])
+        owner_dir.mkdir(parents=True, exist_ok=True)
+        # Inherited by the child: a host crash cannot unlock a live orphan.
+        # Never read a PID file, adopt an orphan, or terminate a foreign child.
+        fd = filesystem.open(owner_dir / "generation-child.lock",
+                             filesystem.O_CREAT | filesystem.O_RDWR | getattr(filesystem, "O_NOFOLLOW", 0), 0o600)
+        self._owner_lock = filesystem.fdopen(fd, "a+b")
+        try:
+            platform.lock_file(fd, blocking=False)
+        except BlockingIOError as exc:
+            self._owner_lock.close()
+            self._owner_lock = None
+            raise HostError("generation child ownership is occupied; reconcile the prior host") from exc
+        self._diagnostic = (owner_dir / f"generation-{self.binding.process_birth_id}.stderr").open("xb")
+        from astrid.core.generation._engine_python_bootstrap import engine_process_env
+
+        environment = {key: filesystem.environ[key] for key in ("PATH", "LANG", "LC_ALL", "SYSTEMROOT") if key in filesystem.environ}
+        environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[3])
+        # The worker keeps marking itself an internal invocation for every
+        # retained job; the flag is fixed at start, as the cold worker's is.
+        environment[ASTRID_INTERNAL_INVOCATION] = "1"
+        environment = engine_process_env(environment, str(owner_dir))
+        self.process = popen_owned_group(
+            [self.spec["python"], "-X", "utf8", "-m", "astrid.core.execution.generic_host_worker", "--generation-session"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._diagnostic,
+            env=environment, pass_fds=(fd,), cwd=owner_dir,
+        )
+        self.track(self.process)
+        self._pipe_reader = PipeReader(self.process.stdout)
+        self._pipe_writer = PipeWriter(self.process.stdin)
+        deadline = time.monotonic() + self.readiness_timeout
+        self._write({"birth": self.binding.process_birth_id}, deadline)
+        frame = self._read(deadline)
+        if frame.get("kind") != "ready" or frame.get("pid") != self.process.pid:
+            raise HostError(f"generation child readiness failed: {frame.get('error', 'invalid readiness')}")
+        self.ready = True
+
+    def _write(self, frame: Mapping[str, Any], deadline: float) -> None:
+        data = json.dumps(frame, sort_keys=True).encode() + b"\n"
+        if len(data) > self.MAX_FRAME_BYTES:
+            raise HostError("generation control frame exceeds bound")
+        if self.process is None or self.process.stdin is None:
+            raise HostError("generation child is absent")
+        with self._write_lock:
+            def guard():
+                if self.process.poll() is not None:
+                    raise HostError("generation child exited before job")
+            if self._pipe_writer is None:
+                self._pipe_writer = PipeWriter(self.process.stdin)
+            try:
+                self._pipe_writer.write(data, deadline=deadline, guard=guard)
+            except TimeoutError as error:
+                raise TimeoutError("generation child write timed out") from error
+
+    def _read(self, deadline: float) -> dict[str, Any]:
+        if self.process is None or self.process.stdout is None:
+            raise HostError("generation child is absent")
+        if self._pipe_reader is None:
+            self._pipe_reader = PipeReader(self.process.stdout)
+        def guard():
+            if self.fenced.is_set():
+                raise HostError("generation job cancelled or fenced")
+        while b"\n" not in self._buffer:
+            guard()
+            try:
+                data = self._pipe_reader.read(deadline=deadline, guard=guard)
+            except TimeoutError as error:
+                raise TimeoutError("generation child observation timed out") from error
+            if not data:
+                raise HostError("generation child exited without terminal evidence")
+            self._buffer.extend(data)
+            if len(self._buffer) > self.MAX_FRAME_BYTES:
+                raise HostError("generation child frame exceeds bound")
+        line, _, remainder = self._buffer.partition(b"\n")
+        self._buffer = bytearray(remainder)
+        frame = json.loads(line)
+        if not isinstance(frame, dict) or frame.get("birth") != self.binding.process_birth_id:
+            raise HostError("stale generation child session frame")
+        return frame
+
+    @staticmethod
+    def identity(token: AdmissionToken) -> dict[str, Any]:
+        return {"token_id": token.token_id, "invocation_id": token.invocation_id,
+                "session_id": token.session_id,
+                "generation": token.generation, "binding_identity": list(token.binding_identity)}
+
+    def invoke(self, token: AdmissionToken, payload: Mapping[str, Any], *, timeout: float,
+               cancelled: Callable[[], bool]) -> dict[str, Any]:
+        """Send one job to the retained child; return its terminal frame.
+
+        No process is started here: the job is one frame to the interpreter
+        ``start()`` already owns, which writes the result file named by the
+        payload. A cancellation observed between frames is sent to the child as
+        ``op=cancel`` and stops the *next* job; a job already executing owns the
+        interpreter until it finishes (SP-5 owns the fenced-cancel proof).
+        """
+        if not self._command_lock.acquire(blocking=False):
+            raise HostError("generation child already has an executing job")
+        try:
+            if cancelled() or self.observe(binding=self.binding).get("ok") is not True:
+                raise HostError("generation child is not admissible")
+            identity = self.identity(token)
+            self._active_identity = identity
+            self._cancel_requested = False
+            self._terminal_frame = None
+            deadline = time.monotonic() + timeout
+            self._write({"birth": self.binding.process_birth_id, "op": "run",
+                         "identity": identity, "payload": _json_safe(payload)}, deadline)
+            while True:
+                if cancelled() and not self._cancel_requested:
+                    self._write({"birth": self.binding.process_birth_id, "op": "cancel",
+                                 "identity": identity}, deadline)
+                    self._cancel_requested = True
+                read_deadline = min(deadline, time.monotonic() + 0.1)
+                try:
+                    frame = self._read(read_deadline)
+                except TimeoutError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    continue
+                if frame.get("identity") != identity or frame.get("kind") not in {"result", "error"}:
+                    raise HostError("stale or unexpected generation invocation frame")
+                self._terminal_frame = frame
+                self.jobs += 1
+                return {**identity, "native_job_id": f"{identity['invocation_id']}#{self.jobs}",
+                        "birth": self.binding.process_birth_id, "process_id": self.process.pid,
+                        "jobs": self.jobs, "returncode": frame.get("returncode"),
+                        "terminal": frame.get("kind") == "result",
+                        "result_path": frame.get("result_path"),
+                        "native_error": frame.get("error")}
+        finally:
+            self._active_identity = None
+            self._command_lock.release()
+
+    def observe(self, *, binding: SessionBinding) -> dict[str, Any]:
+        return {"ok": self.ready and not self.fenced.is_set()
+                and binding == self.binding and self.process is not None and self.process.poll() is None}
+
+    def fence(self, *, reason: str) -> dict[str, Any]:
+        self.fenced.set()
+        return {"ok": True, "fenced": True, "reason": reason}
+
+    def cancel(self, *, reason: str) -> dict[str, Any]:
+        identity = self._active_identity
+        if identity is None:
+            terminal = self._terminal_frame
+            return {"ok": bool(terminal is not None and terminal.get("kind") == "error"),
+                    "cancelled": bool(terminal is not None and terminal.get("kind") == "error"),
+                    "reason": reason}
+        try:
+            self._write({"birth": self.binding.process_birth_id, "op": "cancel",
+                         "identity": dict(identity)}, time.monotonic() + self.release_timeout)
+            self._cancel_requested = True
+            # The host stays fenced until the invocation reader observes the
+            # child's terminal frame, exactly as the Wan child does.
+            return {"ok": False, "cancelled": False, "cancel_requested": True, "reason": reason}
+        except (HostError, OSError, TimeoutError):
+            self.fence(reason=reason)
+            return {"ok": False, "cancelled": False, "reason": reason}
+
+    def release(self, *, reason: str) -> dict[str, Any]:
+        self.fence(reason=reason)
+        process = self.process
+        if process is not None:
+            try:
+                if process.poll() is None:
+                    try:
+                        self._write({"birth": self.binding.process_birth_id, "op": "close"},
+                                    time.monotonic() + self.release_timeout)
+                        process.wait(timeout=self.release_timeout)
+                    except (OSError, ValueError, HostError, TimeoutError, subprocess.TimeoutExpired):
+                        _terminate_process_group(process, grace_seconds=self.release_timeout)
+                _release_owned_group(process)
+            finally:
+                if process.poll() is not None:
+                    close_pipe_workers(self._pipe_reader, self._pipe_writer, timeout=self.release_timeout)
+            # Close() or a clean leader exit alone cannot prove group release.
+            if sys.platform == "win32":
+                verify_tree_absent(process)
+            else:
+                snapshot = _process_snapshot()
+                if not snapshot:
+                    raise HostError("generation child release census unavailable")
+                if sys.platform == "darwin":
+                    group_live = any(info.pgid == process.pid for info in snapshot.values())
+                else:
+                    ps = subprocess.run(["/bin/ps", "-axo", "pid=,pgid="], stdin=subprocess.DEVNULL,
+                                        capture_output=True, timeout=1, check=False)
+                    if ps.returncode != 0:
+                        raise HostError("generation child release census failed")
+                    members = [row.split() for row in ps.stdout.decode().splitlines()]
+                    group_live = any(len(row) == 2 and row[1] == str(process.pid) for row in members)
+                if process.poll() is None or group_live or any(info.pgid == process.pid for info in snapshot.values()):
+                    return {"ok": False, "released": False, "reason": reason}
+            if not self._command_lock.acquire(timeout=self.release_timeout):
+                return {"ok": False, "released": False, "reason": reason}
+            try:
+                self._pipe_reader = self._pipe_writer = None
+                self.untrack(process)
+                for pipe in (process.stdin, process.stdout):
+                    if pipe is not None:
+                        pipe.close()
+            finally:
+                self._command_lock.release()
+        if self._diagnostic is not None:
+            self._diagnostic.close()
+        if self._owner_lock is not None:
+            self._owner_lock.close()
+            self._owner_lock = None
+        self.ready = False
+        return {"ok": True, "released": True, "exit_code": process.returncode if process else None}
+
+
 # The sessions the slot keeps warm after a settled task, and exactly what idle
 # release does to each; every other session is released when its task ends.
 _WARM_SESSION_ADAPTERS = {
     _ManagedWanChildAdapter: "child process ended",
+    _ManagedGenerationChildAdapter: "child process ended",
 }
 
 
@@ -7146,6 +7406,122 @@ class GenericPackHost:
             except StaleAdmissionError:
                 pass
             raise
+
+
+    def prepare_generation_session(
+        self, *, owner_dir: str | Path, root: str | Path, python: str | Path,
+        source_digest: str, config_digest: str, readiness_timeout: float,
+        release_timeout: float,
+    ) -> SessionBinding:
+        """Prepare one retained generation child in the host, before admission.
+
+        The seam ``prepare_wan_session`` provides for the Wan path, for a
+        generation job: the child starts once here and every later job is one
+        control frame to it, so a warm job starts no Python process. ``owner_dir``
+        must be the deployment's stable host-local custody directory across host
+        restarts (not an attempt directory). No source discovery, orphan
+        adoption or native install here; re-preparing the same admitted tuple
+        returns the retained child unchanged.
+        """
+        if self._shutdown.is_set():
+            raise HostError("generation child requires an active host")
+        if readiness_timeout <= 0 or release_timeout <= 0:
+            raise ValueError("generation lifecycle deadlines must be positive")
+        owner = Path(owner_dir).expanduser().resolve()
+        source_root = Path(root).expanduser().resolve()
+        # Preserve the venv executable path: resolving its symlink would select
+        # the base interpreter and lose the independently installed environment.
+        interpreter = Path(python).expanduser().absolute()
+        if not source_root.is_dir() or not interpreter.is_file():
+            raise HostError("generation child requires explicit source and interpreter paths")
+        spec = {"owner_dir": str(owner), "root": str(source_root), "python": str(interpreter),
+                "source_digest": source_digest, "config_digest": config_digest,
+                "runtime_instance_id": str(self.runtime_state.get("runtime_instance_id") or self.executor_id)}
+        spec = json.loads(json.dumps(spec, sort_keys=True))
+        identity = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+        manager = self.managed_tool_session
+        current = manager.current_adapter
+        if (manager.active and isinstance(current, _ManagedGenerationChildAdapter)
+                and current.binding.execution_identity == identity):
+            manager.observe(current.binding)
+            return current.binding
+        birth = secrets_module.token_hex(16)
+        binding = SessionBinding(
+            session_id=str(owner), runtime_instance_id=spec["runtime_instance_id"],
+            process_birth_id=birth, endpoint="pipe:" + birth,
+            source_digest=source_digest, config_digest=config_digest,
+            execution_identity=identity, launch_generation=birth, engine_birth_id=birth,
+        )
+        # Construction is inert. MTS releases the previous slot before start()
+        # can allocate any native state, and retains failed startup custody.
+        adapter = _ManagedGenerationChildAdapter(
+            spec=spec, binding=binding, readiness_timeout=readiness_timeout,
+            release_timeout=release_timeout, track=self._track_process,
+            untrack=self._untrack_process,
+        )
+        manager.open(capability=CapabilityDescriptor("vibecomfy.run", warm_reuse_expected=True),
+                     binding=binding, adapter=adapter, start=adapter.start)
+        manager.observe(binding)
+        return binding
+
+    def invoke_generation_session(
+        self, token: AdmissionToken, payload: Mapping[str, Any], *, timeout: float,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> Any:
+        """Run one generation job on the retained child; no Python start per job.
+
+        ``payload`` is the request the per-invocation worker is launched with:
+        ``capability_kind``, ``capability_id``, ``request``, ``definition``,
+        ``admission`` and ``result_path``, plus the job's ``attempt`` directory.
+        The retained child executes it in-process and writes ``result_path``, so
+        the host reads the same result contract ``invoke_capability`` returns.
+        This does not claim, publish, settle or release Runtime work; failure or
+        cancellation fences the current session for reconciliation.
+        """
+        if timeout <= 0:
+            raise ValueError("generation invocation deadline must be positive")
+        manager = self.managed_tool_session
+        adapter = manager.adapter_for(token, begin=True)
+        if not isinstance(adapter, _ManagedGenerationChildAdapter):
+            raise HostError("invocation does not own a generation child")
+        try:
+            evidence = adapter.invoke(token, payload, timeout=timeout,
+                                      cancelled=cancelled or (lambda: False))
+            manager.adapter_for(token)
+        except BaseException:
+            # A late failure from an old generation cannot poison its successor.
+            try:
+                manager.fence_admission(token, reason="generation_invocation_failed_or_cancelled")
+            except StaleAdmissionError:
+                pass
+            raise
+        result_path = Path(str(payload.get("result_path") or ""))
+        if evidence.get("terminal") is not True:
+            raise HostError(
+                f"generation job {evidence['invocation_id']!r} did not complete: "
+                f"{evidence.get('native_error') or 'child reported no result'}"
+            )
+        try:
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise HostError(f"generation child returned no result: {result_path}") from exc
+        if not isinstance(result, Mapping):
+            raise HostError("generation child result is not an object")
+        if not result.get("ok", False):
+            raise HostError(str(result.get("error") or "generation job failed"))
+        returncode = result.get("returncode")
+        child_payload = dict(result.get("payload") or {})
+        child_payload.setdefault("process_id", evidence["process_id"])
+        child_payload.setdefault("returncode", returncode)
+        return SimpleNamespace(
+            ok=True,
+            returncode=returncode,
+            outputs=result.get("outputs") or [],
+            payload=child_payload,
+            process_id=evidence["process_id"],
+            session_birth=evidence["birth"],
+            jobs=evidence["jobs"],
+        )
 
 
     def _begin_shutdown(self) -> None:
