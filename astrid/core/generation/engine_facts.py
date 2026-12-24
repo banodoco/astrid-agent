@@ -391,5 +391,6 @@ def comfyui_facts(registry: Any = None) -> EngineFacts:
                        probe_streams=probe_streams, fill_filter=fill_filter,
                        invocation_error=CapabilityInvocationError, build_transport=BuildTransport,
                        remote_build_transport=RemoteBuildTransport, extension_facts=extension_facts,
+                       extension_metadata=extension_metadata,
                        read_extension_member=partial(_read_extension_member, registry),
                        provider_admission=provider_admission)
