@@ -20,6 +20,8 @@ Two kinds of case live in this file, and the report says which is which:
 """
 from __future__ import annotations
 
+import math
+
 import pytest
 
 from astrid.packs.h3_av.shared.references import (
@@ -235,6 +237,28 @@ def test_e11_equal_timestamps_in_one_domain_do_group_together():
     first = registry.declare(occurrence('asset-a', 'one', at_seconds=1.0))
     second = registry.declare(occurrence('asset-b', 'two', at_seconds=1.0))
     assert registry.groups() == (('video', 1.0, (first, second)),)
+
+
+# --- RS1.13 a reference time is a finite float --------------------------------
+
+@pytest.mark.parametrize('value', [math.nan, math.inf, -math.inf],
+                         ids=['nan', 'positive-infinity', 'negative-infinity'])
+def test_rs113_a_reference_time_must_be_finite(value):
+    with pytest.raises(ReferenceContractError) as caught:
+        occurrence('asset-a', 'one', at_seconds=value)
+    assert 'declare a finite float' in str(caught.value)
+
+
+def test_rs113_a_non_numeric_reference_time_is_still_refused():
+    with pytest.raises(ReferenceContractError) as caught:
+        occurrence('asset-a', 'one', at_seconds='1.0')
+    assert 'declare a finite float' in str(caught.value)
+
+
+def test_rs113_a_finite_reference_time_is_admitted_and_kept():
+    declared = occurrence('asset-a', 'one', at_seconds=3.2)
+    assert declared.at_seconds == 3.2
+    assert occurrence('asset-a', 'two', at_seconds=None).at_seconds is None
 
 
 # --- E12 a multi-output lowering is admitted all-or-nothing -------------------
