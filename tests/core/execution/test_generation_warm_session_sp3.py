@@ -69,6 +69,58 @@ def _pack(tmp_path: Path):
     return root, host, definition, admission
 
 
+#: The production action: a v3 python action writing its declared output
+#: relative to the attempt directory, exactly as the per-job worker does.
+PRODUCTION_ACTION = (
+    "import hashlib, os, sys\n"
+    "from pathlib import Path\n"
+    "def run(value='default'):\n"
+    "    print('job stdout ' + str(value))\n"
+    "    sys.stderr.write('job stderr ' + str(value) + '\\n')\n"
+    "    payload = ('answer:' + str(value)).encode()\n"
+    "    target = Path('outputs') / 'answer.txt'\n"
+    "    target.parent.mkdir(parents=True, exist_ok=True)\n"
+    "    target.write_bytes(payload)\n"
+    "    return {'value': value, 'sha256': hashlib.sha256(payload).hexdigest(), 'pid': os.getpid()}\n"
+)
+
+
+def _production_pack(tmp_path: Path):
+    """One pack whose action a ``run_task`` job can reach on CPU."""
+    root = tmp_path / "packs" / "sp3prod"
+    source = root / "actions" / "render.py"
+    source.parent.mkdir(parents=True)
+    source.write_text(PRODUCTION_ACTION)
+    declaration = {
+        "description": "A generation action that writes one declared output file.",
+        "invocation": {"kind": "python", "path": "actions/render.py", "function": "run"},
+        "inputs": [{"name": "value", "type": "string", "required": False, "default": "default"}],
+        "outputs": [{"name": "answer", "type": "file", "mode": "create",
+                     "path_template": "{out}/answer.txt", "artifact_type": "text/plain"}],
+        "metadata": {"adapter_family": "cpu", "resource_keys": ["cpu"], "project_scope": "optional"},
+    }
+    (root / "pack.yaml").write_text(yaml.safe_dump({
+        "schema_version": 3, "id": "sp3prod", "name": "Sp3 Prod", "version": "1.0.0",
+        "pack_api": "2.0", "actions": {"render": declaration}}))
+    from tests.test_generic_host import FakeRuntime
+
+    runtime = FakeRuntime()
+    host = GenericPackHost(pack_roots=[root], client=runtime, executor_id="sp3-owner")
+    assert host.discover()
+    host.admit(capability_kind="executor", capability_id="sp3prod.render")
+    return root, host, runtime
+
+
+def _production_task(*, task_id: str, attempt_id: str, value: str,
+                     generation_session: dict | None) -> dict:
+    """One Runtime task envelope, as the pod host admits it."""
+    outer = {"spec": {"inputs": {"value": value}}}
+    if generation_session is not None:
+        outer["generation_session"] = generation_session
+    return {"task": {"id": task_id, "capability": "sp3prod.render", "project_id": "demo",
+                     "attempt_id": attempt_id, "fence": 1, "spec": outer}}
+
+
 def _job(definition, admission, attempt: Path, value: str) -> dict:
     """The per-invocation worker payload, as ``invoke_capability`` builds it."""
     return {
@@ -226,5 +278,82 @@ def test_sp3_a_changed_requirement_replaces_the_retained_child(tmp_path, monkeyp
         assert second.process_id != job.process_id
         assert second.payload["action_result"]["pid"] == second.process_id
         assert (tmp_path / "attempts" / "two" / "outputs" / "answer.txt").read_bytes() == b"answer:two"
+    finally:
+        host.shutdown()
+
+
+def test_sp3_run_task_serves_a_named_generation_session_without_a_second_python(tmp_path, monkeypatch):
+    """The production task route itself selects the retained child.
+
+    Two Runtime tasks whose admission names one generation session complete
+    through ``run_task``; the first starts the retained interpreter (one
+    ``popen_owned_group``) and the second reuses it — no per-job worker
+    (``spawn_task_scope``) is launched for either. A third task that names no
+    session keeps today's verified per-job route, so the selection is
+    fail-closed rather than a global change of route.
+    """
+    root, host, runtime = _production_pack(tmp_path)
+    child_launches: list[list[str]] = []
+    job_launches: list[list[str]] = []
+    launch_child = generic_host.popen_owned_group
+    launch_job = generic_host.spawn_task_scope
+
+    def counting_child(argv, **kwargs):
+        child_launches.append(list(argv))
+        return launch_child(argv, **kwargs)
+
+    def counting_job(argv, **kwargs):
+        job_launches.append(list(argv))
+        return launch_job(argv, **kwargs)
+
+    monkeypatch.setattr(generic_host, "popen_owned_group", counting_child)
+    monkeypatch.setattr(generic_host, "spawn_task_scope", counting_job)
+    session = {
+        "root": str(Path(generic_host.__file__).resolve().parents[3]),
+        "python": sys.executable,
+        "owner_dir": str(tmp_path / "generation-owner"),
+        "source_digest": "source-1",
+        "config_digest": "config-1",
+        "readiness_timeout": 60.0,
+        "release_timeout": 30.0,
+    }
+    host.register()
+
+    def run(ordinal: int, value: str, *, named: bool) -> dict:
+        task = _production_task(task_id=f"sp3-task-{ordinal}", attempt_id=f"sp3-attempt-{ordinal}",
+                                value=value, generation_session=session if named else None)
+        runtime.tasks[task["task"]["id"]] = task
+        assert host.run_task(task, lease_token="lease")["task"]["status"] == "completed"
+        return runtime.settlements[-1][2]["result"]
+
+    try:
+        first = run(1, "one", named=True)
+        second = run(2, "two", named=True)
+
+        # One retained interpreter served both jobs; neither started a worker.
+        assert len(child_launches) == 1, child_launches
+        assert child_launches[0][4:6] == ["astrid.core.execution.generic_host_worker", "--generation-session"]
+        assert job_launches == []
+        birth = host.managed_tool_session.current_binding.process_birth_id
+        assert first["process_evidence"]["process_id"] == second["process_evidence"]["process_id"]
+        assert first["process_evidence"]["process_id"] == host.managed_tool_session.current_adapter.process.pid
+        assert first["process_evidence"]["returncode"] == 0
+        # The production job's own action ran in the retained child, not a new one.
+        assert first["action_result"]["pid"] == first["process_evidence"]["process_id"]
+        assert second["action_result"]["value"] == "two"
+        assert first["action_result"]["sha256"] == hashlib.sha256(b"answer:one").hexdigest()
+        # Each job's declared output was harvested and published.
+        assert {row["data"] for row in runtime.uploaded_objects.values()} >= {b"answer:one", b"answer:two"}
+        assert [row.get("name") for row in runtime.settlements[0][2]["outputs"]] == ["answer"]
+        # The retained child is the warm session this host would keep warm.
+        assert host._warm_session() == ("sp3prod.render", "child process ended")
+        assert host.managed_tool_session.current_binding.process_birth_id == birth
+        assert host.managed_tool_session.current_adapter.jobs == 2
+
+        # A job that names no session keeps the verified per-job route.
+        run(3, "three", named=False)
+        assert len(child_launches) == 1
+        assert len(job_launches) == 1
+        assert "astrid.core.execution.generic_host_worker" in job_launches[0]
     finally:
         host.shutdown()

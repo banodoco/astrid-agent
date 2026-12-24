@@ -332,19 +332,28 @@ def _write_generation_frame(stream: Any, frame: Mapping[str, Any]) -> None:
 
 @contextmanager
 def _job_streams(log_dir: str | os.PathLike[str] | None):
-    """Send one job's fd 1/2 to its own log files; the frame stream is separate."""
+    """Run one job under its own fd 1/2 and working directory.
+
+    The frame stream is a separate descriptor, and the job's working directory
+    is its attempt directory — the same one the per-invocation worker is
+    launched in — so a relative declared output lands where the cold route puts
+    it. Both are restored before the next job's frame is served.
+    """
     directory = Path(log_dir) if log_dir is not None else Path.cwd()
     directory.mkdir(parents=True, exist_ok=True)
     sys.stdout.flush()
     sys.stderr.flush()
     saved = (os.dup(1), os.dup(2))
+    previous_cwd = os.getcwd()
     stdout = (directory / ".astrid-job-stdout.log").open("ab", buffering=0)
     stderr = (directory / ".astrid-job-stderr.log").open("ab", buffering=0)
     try:
         os.dup2(stdout.fileno(), 1)
         os.dup2(stderr.fileno(), 2)
+        os.chdir(directory)
         yield stdout, stderr
     finally:
+        os.chdir(previous_cwd)
         sys.stdout.flush()
         sys.stderr.flush()
         stdout.close()

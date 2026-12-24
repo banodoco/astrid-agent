@@ -7411,7 +7411,7 @@ class GenericPackHost:
     def prepare_generation_session(
         self, *, owner_dir: str | Path, root: str | Path, python: str | Path,
         source_digest: str, config_digest: str, readiness_timeout: float,
-        release_timeout: float,
+        release_timeout: float, capability_id: str = "vibecomfy.run",
     ) -> SessionBinding:
         """Prepare one retained generation child in the host, before admission.
 
@@ -7421,8 +7421,12 @@ class GenericPackHost:
         must be the deployment's stable host-local custody directory across host
         restarts (not an attempt directory). No source discovery, orphan
         adoption or native install here; re-preparing the same admitted tuple
-        returns the retained child unchanged.
+        returns the retained child unchanged. ``capability_id`` is the admitted
+        capability the session serves, and is part of its identity: a different
+        capability replaces the child rather than sharing the slot.
         """
+        if not isinstance(capability_id, str) or not capability_id.strip():
+            raise ValueError("generation session capability must be a non-empty string")
         if self._shutdown.is_set():
             raise HostError("generation child requires an active host")
         if readiness_timeout <= 0 or release_timeout <= 0:
@@ -7435,7 +7439,7 @@ class GenericPackHost:
         if not source_root.is_dir() or not interpreter.is_file():
             raise HostError("generation child requires explicit source and interpreter paths")
         spec = {"owner_dir": str(owner), "root": str(source_root), "python": str(interpreter),
-                "source_digest": source_digest, "config_digest": config_digest,
+                "source_digest": source_digest, "config_digest": config_digest, "capability_id": capability_id,
                 "runtime_instance_id": str(self.runtime_state.get("runtime_instance_id") or self.executor_id)}
         spec = json.loads(json.dumps(spec, sort_keys=True))
         identity = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
@@ -7459,7 +7463,7 @@ class GenericPackHost:
             release_timeout=release_timeout, track=self._track_process,
             untrack=self._untrack_process,
         )
-        manager.open(capability=CapabilityDescriptor("vibecomfy.run", warm_reuse_expected=True),
+        manager.open(capability=CapabilityDescriptor(capability_id, warm_reuse_expected=True),
                      binding=binding, adapter=adapter, start=adapter.start)
         manager.observe(binding)
         return binding
@@ -11425,6 +11429,73 @@ class GenericPackHost:
             "init_options": options,
         }
 
+    def _admitted_generation_session(self, task_data: Mapping[str, Any]) -> Any:
+        """The generation-session tuple this job's own admission names, if any."""
+        raw = task_data.get("generation_session")
+        if raw is None and isinstance(task_data.get("spec"), Mapping):
+            raw = task_data["spec"].get("generation_session")
+        return raw
+
+    def _generation_session_context(self, task_data: Mapping[str, Any]) -> dict[str, Any]:
+        """Read the explicitly admitted retained-generation-session tuple.
+
+        Mirrors :meth:`_wan_session_context`: the job's admission names the
+        interpreter, source and custody directory once, and nothing is
+        discovered from the host or adopted from an orphan. A tuple that is
+        present but incomplete fails closed rather than falling back silently.
+        """
+        raw = self._admitted_generation_session(task_data)
+        required = ("root", "python", "owner_dir", "source_digest", "config_digest")
+        missing = [key for key in required if not isinstance(raw.get(key), str) or not str(raw[key]).strip()] \
+            if isinstance(raw, Mapping) else [*required, "readiness_timeout", "release_timeout"]
+        for key in ("readiness_timeout", "release_timeout"):
+            value = raw.get(key) if isinstance(raw, Mapping) else None
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+                missing.append(key)
+        if missing:
+            raise HostError(
+                "generation session admission is missing explicit fields: " + ", ".join(missing)
+            )
+        root = Path(str(raw["root"])).expanduser().resolve()
+        python = Path(str(raw["python"])).expanduser().absolute()
+        owner = Path(str(raw["owner_dir"])).expanduser().resolve()
+        if root.is_symlink() or not root.is_dir():
+            raise HostError("generation session root is not an explicit source directory")
+        if not python.is_file():
+            raise HostError("generation session python is not an explicit interpreter file")
+        return {
+            "owner_dir": owner,
+            "root": root,
+            "python": python,
+            "source_digest": str(raw["source_digest"]),
+            "config_digest": str(raw["config_digest"]),
+            "readiness_timeout": float(raw["readiness_timeout"]),
+            "release_timeout": float(raw["release_timeout"]),
+        }
+
+    def _open_generation_session(
+        self, *, task_data: Mapping[str, Any], record: CapabilityRecord,
+    ) -> SessionBinding | None:
+        """Select and retain the generation child for an admitted job, or ``None``.
+
+        Only a job whose own admission names a generation session is served by
+        the retained interpreter; every other job keeps today's verified
+        per-task route, so an absent tuple is not an error. A definition that
+        launches its own process for every job (a manifest ``command``) cannot
+        be served by a retained interpreter, so it is refused here and stays on
+        the verified route rather than being half-served.
+        """
+        if self._admitted_generation_session(task_data) is None:
+            return None
+        if record.definition.command is not None:
+            _LOGGER.info(
+                "capability %s declares a per-job command; keeping the verified route", record.id
+            )
+            return None
+        return self.prepare_generation_session(
+            capability_id=record.id, **self._generation_session_context(task_data)
+        )
+
     def _run_wan_session(
         self,
         *,
@@ -11469,6 +11540,48 @@ class GenericPackHost:
             process_id=evidence.get("process_id"),
             returncode=evidence.get("returncode"),
             output_root=output_root,
+        )
+
+    def _run_generation_session(
+        self, *, record: CapabilityRecord, task_id: str, task_data: Mapping[str, Any],
+        inputs: Mapping[str, Any], output_root: Path, attempt: Path, managed_token: AdmissionToken,
+        admission: Mapping[str, Any], execution_deadline: float, cancelled: Callable[[], bool],
+    ) -> Any:
+        """Run one admitted job on the retained generation child.
+
+        The payload is the one ``invoke_capability`` writes for a per-job worker
+        — the same admitted definition, admission and result file — plus the
+        job's own log directory. The retained interpreter executes the admitted
+        definition in-process and writes that result file, so the host reads one
+        result contract whichever route ran and no interpreter is started for
+        this job.
+        """
+        attempt_path = Path(attempt).expanduser().resolve()
+        attempt_path.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "remotion_host_fd": None,
+            "capability_kind": "executor",
+            "capability_id": record.id,
+            "request": _json_safe({
+                "out": str(output_root),
+                "inputs": inputs,
+                "project": task_data.get("project_id"),
+                "project_was_auto_resolved": True,
+                "python_exec": sys.executable,
+                "run_id": task_data.get("run_id"),
+                "run_root": str(attempt_path),
+                "invocation": "runtime",
+            }),
+            "definition": _json_safe(record.definition.to_dict()),
+            "admission": _json_safe(admission),
+            "result_path": str(attempt_path / ".astrid-capability-result.json"),
+            "log_dir": str(attempt_path),
+        }
+        return self.invoke_generation_session(
+            managed_token,
+            payload,
+            timeout=max(0.1, execution_deadline - time.monotonic()),
+            cancelled=cancelled,
         )
 
     def _open_managed_task_session(
@@ -12930,6 +13043,7 @@ class GenericPackHost:
         managed_token = None
         managed_settled = False
         managed_opened = False
+        managed_generation_binding: SessionBinding | None = None
         self._requested_idle_seconds = ((execution_contract or {}).get("lifecycle") or {}).get("idle_timeout_seconds")
         execution_identity = ""
         model_id = "vibecomfy.run"
@@ -13568,7 +13682,20 @@ class GenericPackHost:
                     # workflow switch stays in the same owned session.
                     execution_identity=stable_session_identity,
                 )
-            if capability_id == "wan2gp.generate_video":
+            # An admitted job that names a retained generation session is served
+            # by that one owned interpreter; a job without one keeps today's
+            # verified per-task route (``None`` here is not a failure).
+            managed_generation_binding = self._open_generation_session(task_data=task_data, record=record)
+            if managed_generation_binding is not None:
+                managed_binding = managed_generation_binding
+                managed_adapter = self.managed_tool_session.current_adapter
+                managed_capability = CapabilityDescriptor(
+                    capability_id=capability_id,
+                    residency_support="unknown",
+                    resources_claimed=tuple(record.resource_keys),
+                    warm_reuse_expected=True,
+                )
+            elif capability_id == "wan2gp.generate_video":
                 managed_binding = self.prepare_wan_session(**self._wan_session_context(task_data))
                 managed_adapter = self.managed_tool_session.current_adapter
                 managed_capability = CapabilityDescriptor(
@@ -13635,14 +13762,33 @@ class GenericPackHost:
                         job_evidence.start_execution()
                 _terminal["publish_stage"]("execution")
                 render_child_pending = True
-                if capability_id != "wan2gp.generate_video":
+                # A retained Wan or generation child begins its own admission on
+                # the invocation; every other route dispatches it here.
+                if capability_id != "wan2gp.generate_video" and managed_generation_binding is None:
                     managed_adapter = self.managed_tool_session.adapter_for(managed_token, begin=True)
                 if machine_policy is None and capability_id == "vibecomfy.run":
                     _terminal["machine"] = _local_machine(inputs)
                     if engine_preparation is not None:
                         _terminal["machine"].update(placement="managed", machine="local",
                             id=engine_preparation.root, device=engine_preparation.visibility if engine_preparation.visibility is not None else "auto")
-                if capability_id == "wan2gp.generate_video":
+                worker_admission = network_admission
+                if private_runtime_context:
+                    worker_admission = {key: value for key, value in network_admission.items()
+                                        if key not in {"task_id", "attempt_id", "fence", "network_nonce", "allowed_routes"}}
+                if managed_generation_binding is not None:
+                    result = self._run_generation_session(
+                        record=record,
+                        task_id=task_id,
+                        task_data=task_data,
+                        inputs=inputs,
+                        output_root=output_root,
+                        attempt=root,
+                        managed_token=managed_token,
+                        admission=worker_admission,
+                        execution_deadline=execution_deadline,
+                        cancelled=cancelled,
+                    )
+                elif capability_id == "wan2gp.generate_video":
                     result = self._run_wan_session(
                         inputs=inputs,
                         output_root=output_root,
@@ -13712,10 +13858,6 @@ class GenericPackHost:
                     # Dispatch through the process boundary.  The immutable
                     # admitted definition is serialized for the child so a
                     # registry reload cannot silently select a different pack.
-                    worker_admission = network_admission
-                    if private_runtime_context:
-                        worker_admission = {key: value for key, value in network_admission.items()
-                                            if key not in {"task_id", "attempt_id", "fence", "network_nonce", "allowed_routes"}}
                     deferred_readiness = []
                     worker_env, worker_secrets = self._child_environment(
                         record, root, admission=network_admission, network_broker=network_broker, **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
