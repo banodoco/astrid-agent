@@ -1,0 +1,14 @@
+# One outside author's pack, accepted as written: two phrase-pull rows.
+id: acme.phrase_pull
+sockets: []
+nodes: []
+ports: {}
+parameters_schema: {type: object, additionalProperties: false, properties: {}}
+clocks: {}
+dependencies: []
+capabilities: {}
+actions: []
+templates: [acme.phrase_pull-example]
+skill_section: docs/tier1.md
+intent: {line: Pull a phrase on two blocks., choose_when: One screen of YAML., gives_up: No quality claim.}
+footprint: {writes: [{surface: 'patch_replace:dit/double_block/12', mode: pull}, {surface: 'patch_replace:dit/double_block/40', mode: pull}], requirements: [], refuses: [], cost: 1}

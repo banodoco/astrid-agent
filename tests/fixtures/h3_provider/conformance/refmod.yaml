@@ -1,0 +1,15 @@
+# A second outside author: one pull on a disjoint block and one occurrence.
+id: acme.refmod
+sockets: []
+nodes: []
+ports: {}
+parameters_schema: {type: object, additionalProperties: false, properties: {}}
+clocks: {}
+dependencies: []
+capabilities: {}
+actions: []
+templates: [acme.refmod-example]
+skill_section: docs/tier1.md
+intent: {line: Pull a reference on one block., choose_when: One screen of YAML., gives_up: No quality claim.}
+footprint: {writes: [{surface: 'patch_replace:dit/double_block/3', mode: pull}], requirements: [], refuses: [], cost: 1}
+references: [{pack: acme.refmod, asset: refmod, occurrence: subject-a, source: video, projections: [{mechanism: conditioning, placement: 'per_branch:latents'}]}]
