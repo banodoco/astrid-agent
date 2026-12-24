@@ -1969,13 +1969,83 @@ def _required_env_names(record: "CapabilityRecord") -> tuple[str, ...]:
     return tuple(dict.fromkeys(values))
 
 
+def _selected_managed_backend(inputs: Mapping[str, Any] | None) -> str | None:
+    """The managed backend one request selected, when it named one.
+
+    ``execution`` is a manifest input, so a request that names a managed
+    backend has already chosen its provider; a request that names none (or
+    names a local or Codex route) keeps the capability's own declaration.
+    """
+    value = (inputs or {}).get("execution")
+    if not isinstance(value, str) or not value:
+        return None
+    from astrid.core.generation.backends.registry import backend_operation_policy
+
+    return value if backend_operation_policy(value) is not None else None
+
+
+def _unbound_backend_credentials(execution: str | None) -> frozenset[str]:
+    """Every managed credential that belongs to a backend other than the selected one.
+
+    A managed operation needs its own provider's credential and no other, so a
+    request that selected ``execution`` never receives a sibling provider's key.
+    """
+    if execution is None:
+        return frozenset()
+    from astrid.core.generation.backends.registry import (
+        backend_operation_policy,
+        default_generation_backend_descriptors,
+    )
+
+    selected = backend_operation_policy(execution)
+    if selected is None:
+        return frozenset()
+    return frozenset(
+        descriptor.operations.credential
+        for descriptor in default_generation_backend_descriptors().values()
+        if descriptor.operations is not None and descriptor.operations.credential != selected.credential
+    )
+
+
+def _bind_routes_to_backend(record: "CapabilityRecord", policy: dict[str, Any],
+                            execution: str) -> dict[str, Any]:
+    """Narrow one declared network policy to the selected backend's own routes.
+
+    The declared policy is the action's union across the managed backends it
+    serves. The selected backend may reach exactly its own submit, poll and
+    media destinations, and an action that declares no route for it is refused
+    rather than run against another provider's allowlist.
+    """
+    from astrid.core.generation.backends.registry import backend_operation_policy
+
+    backend = backend_operation_policy(execution)
+    if backend is None:
+        return policy
+    key = "allowed_routes" if policy.get("allowed_routes") is not None else "allowed_destinations"
+    declared = [str(route) for route in (policy.get(key) or ())]
+    bound = [route for route in declared if route in backend.destinations]
+    if not bound:
+        raise HostError(
+            f"capability {record.id!r} declares no {backend.provider} route for execution "
+            f"{execution!r}; declared routes: {', '.join(declared) or '(none)'}"
+        )
+    return {**policy, key: bound, "execution": execution, "provider": backend.provider}
+
+
 def _fixed_worker_environment(record: "CapabilityRecord", explicit_env: Mapping[str, str],
-                              configuration: Mapping[str, str]) -> dict[str, str]:
-    """Pure fixed configuration projection shared by launch and execution."""
+                              configuration: Mapping[str, str],
+                              *, execution: str | None = None) -> dict[str, str]:
+    """Pure fixed configuration projection shared by launch and execution.
+
+    ``execution`` binds the projection to one selected managed backend, so only
+    that backend's own credential is read from ``configuration``.
+    """
     declared = _required_secret_names(record)
+    unbound = _unbound_backend_credentials(execution)
     explicit = dict(explicit_env)
     explicit.update({name: value for name in _required_env_names(record)
-                     if name not in declared and (value := configuration.get(name))})
+                     if name not in declared and name not in unbound
+                     and (value := configuration.get(name))})
     for name in tuple(explicit):
         if name in declared:
             explicit.pop(name, None)
@@ -2272,6 +2342,10 @@ def _network_policy(record: "CapabilityRecord", inputs: Mapping[str, Any] | None
     if not isinstance(raw, Mapping):
         raise HostError(f"network_policy for {record.id!r} must be an object")
     policy = {str(key): value for key, value in raw.items()}
+    execution = _selected_managed_backend(inputs)
+    if execution is not None and (policy.get("allowed_destinations") is not None
+                                  or policy.get("allowed_routes") is not None):
+        policy = _bind_routes_to_backend(record, policy, execution)
     if record.id == "vibecomfy.run" and inputs and inputs.get("comfy_url"):
         from astrid.core.generation.backends.vibecomfy_local_server import validate_comfy_url
         url = validate_comfy_url(inputs["comfy_url"])
@@ -2283,7 +2357,7 @@ def _network_policy(record: "CapabilityRecord", inputs: Mapping[str, Any] | None
 
 def _provider_routes(record: "CapabilityRecord", inputs: Mapping[str, Any] | None = None) -> tuple[str, ...]:
     """Resolve the exact upstream routes admitted for one provider task."""
-    policy = _network_policy(record) or {}
+    policy = _network_policy(record, inputs) or {}
     routes = policy.get("allowed_routes", policy.get("allowed_destinations", ()))
     if isinstance(routes, str):
         routes = (routes,)
@@ -9077,7 +9151,7 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
         listener, binds the exact admission/route set, and supplies its
         endpoint only through the child environment.
         """
-        policy = _network_policy(record)
+        policy = _network_policy(record, inputs)
         descriptor = policy.get("broker") if isinstance(policy, Mapping) else None
         if not isinstance(descriptor, Mapping):
             return None
@@ -9619,6 +9693,7 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
         align: str | None = None,
         generation_entry: str | None = None,
         managed_preparation: Mapping[str, Any] | None = None, remotion_selected: bool | None = None, deferred_readiness: list | None = None,
+        execution: str | None = None,
     ) -> tuple[dict[str, str], dict[str, str]]:
         """Build a redacted, manifest-scoped child environment.
 
@@ -9633,7 +9708,11 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
             from astrid.core.rendering.remotion_runtime import ensure_remotion_validation
 
             ensure_remotion_validation()
-        declared = _required_secret_names(record)
+        # A request that selected a managed backend needs that backend's own
+        # credential and no sibling provider's: the action's env allowlist and
+        # the injected secrets are both bound to the selection.
+        unbound = _unbound_backend_credentials(execution)
+        declared = tuple(name for name in _required_secret_names(record) if name not in unbound)
         secrets = {
             name: value
             for name in declared
@@ -9691,7 +9770,8 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
                     explicit["ASTRID_VIBECOMFY_CANDIDATE_KIND"] = "local_snapshot"
                     explicit["ASTRID_VIBECOMFY_CANDIDATE_REVISION"] = revision
                     explicit["ASTRID_VIBECOMFY_CANDIDATE_CONTENT_DIGEST"] = content_digest
-        explicit = _fixed_worker_environment(record, explicit, self.credential_source)
+        explicit = _fixed_worker_environment(record, explicit, self.credential_source,
+                                             execution=execution)
         # Runtime-backed pack executors (notably timeline visualization) read
         # workspace facts from their isolated child process.  The host already
         # holds the explicit endpoint/worker credential used for task
@@ -10278,6 +10358,7 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
         env, secrets = self._child_environment(
             record,
             attempt, **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
+            execution=_selected_managed_backend(inputs),
             authority_context=authority_context,
             admission=admission,
             network_broker=network_broker,
@@ -13237,6 +13318,7 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
                     deferred_readiness = []
                     worker_env, worker_secrets = self._child_environment(
                         record, root, admission=network_admission, network_broker=network_broker, **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
+                        execution=_selected_managed_backend(inputs),
                         allow_runtime_connection=not private_runtime_context)
                     try:
                         result = self.invoke_capability(

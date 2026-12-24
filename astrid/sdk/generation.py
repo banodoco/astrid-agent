@@ -1087,8 +1087,14 @@ def _resolve_execution(
     explicit_execution: str | None,
     *,
     model: str,
+    engine: str | None = None,
 ) -> str:
-    """Validate or infer the execution backend for *(model, mode)*."""
+    """Validate or infer the execution backend for *(model, mode)*.
+
+    ``engine`` names a local ComfyUI engine, so it is only meaningful for the
+    ``local`` route: a managed operation runs on its provider and is refused
+    here rather than silently dropping the selection.
+    """
     mode_spec = model_entry.modes.get(mode)
     if mode_spec is None:
         available_modes = ", ".join(sorted(model_entry.modes))
@@ -1110,7 +1116,8 @@ def _resolve_execution(
                 f"model {model!r} mode {mode!r}. "
                 f"Available: {', '.join(sorted(backend_ids))}"
             )
-        return explicit_execution
+        resolved = explicit_execution
+        return _refuse_engine_for_managed(resolved, model=model, mode=mode, engine=engine)
 
     inference_backend_ids = [
         backend_id for backend_id in backend_ids if backend_id != "codex"
@@ -1118,12 +1125,33 @@ def _resolve_execution(
     if "local" in inference_backend_ids:
         return "local"
     if len(inference_backend_ids) == 1:
-        return inference_backend_ids[0]
+        return _refuse_engine_for_managed(
+            inference_backend_ids[0], model=model, mode=mode, engine=engine,
+        )
 
     raise CapabilityValidationError(
         f"Ambiguous execution for model {model!r} mode {mode!r}. "
         f"Available backends: {', '.join(sorted(backend_ids))}. "
         f"Please specify one explicitly via the 'execution' parameter."
+    )
+
+
+def _refuse_engine_for_managed(
+    execution: str, *, model: str, mode: str, engine: str | None,
+) -> str:
+    """Return *execution*, refusing an engine selection that names another route.
+
+    An engine selects the local ComfyUI engine that runs a workflow. A managed
+    operation (or Codex) runs on its provider instead, so an engine flag cannot
+    be honoured there: it is refused before any contact rather than dropped.
+    """
+    if engine is None or execution == "local":
+        return execution
+    raise CapabilityValidationError(
+        f"entry {model!r} mode {mode!r} declares execution {execution!r}; "
+        "an engine selects the local ComfyUI route",
+        details={"entry": model, "mode": mode, "execution": execution, "engine": engine,
+                 "valid_executions": ["local"]},
     )
 
 
@@ -2935,6 +2963,64 @@ class GenerationFacade:
                 selection['tool'], selection['mode'], registry=registry, pins=pins, _native=True)) from exc
 
     @staticmethod
+    def _resolve_managed_operation(*, execution: str, model: str | None, mode: str | None,
+                                   modality: str, expect: str | None, registry: Any,
+                                   project_root: Any, extra_pack_roots: tuple[str, ...]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Bind one explicitly selected managed operation: ``(operation, compatible operations)``.
+
+        The selected backend's own declaration supplies its provider credential
+        and its submit, poll and media destinations. A slot that backend does
+        not serve, a credential the caller has not provided for it, and a model
+        whose bound operation has changed since the preview are each refused
+        here, naming what would work, before the provider or the workspace is
+        contacted.
+        """
+        from astrid.core.contracts.errors import AstridError
+        from astrid.core.generation import listing
+        from astrid.core.generation.backends.registry import load_default_generation_backend_registry
+        from astrid.core.util.credentials_scope import CredentialsScope
+
+        from astrid.sdk.exceptions import CapabilityPreconditionError
+
+        discovery_kwargs: dict[str, Any] = {"extra_pack_roots": tuple(extra_pack_roots)}
+        if project_root is not None:
+            discovery_kwargs["project_root"] = project_root
+        backends = load_default_generation_backend_registry(**discovery_kwargs)
+        operations = listing.compatible_operations(
+            execution, modality=modality, registry=registry, backends=backends,
+        )
+        if model is None or mode is None:
+            raise CapabilityValidationError(
+                f"{execution} runs one advertised operation; name the model and mode to preview "
+                f"or submit it. Available: "
+                + ", ".join(f"{item['model']}@{item['mode']}" for item in operations)
+            )
+        try:
+            operation = listing.managed_operation(
+                execution, model=model, mode=mode, modality=modality,
+                registry=registry, backends=backends,
+            )
+        except AstridError as exc:
+            raise CapabilityValidationError(
+                f"{exc.cause} " + (f"Available: {', '.join(exc.valid_options)}." if exc.valid_options else ""),
+                details={"entry": model, "mode": mode, "execution": execution,
+                         "valid_options": list(exc.valid_options)},
+            ) from exc
+        if expect is not None and expect != operation["digest"]:
+            raise GenerationInputError(
+                f"the {execution} operation for model {model!r} mode {mode!r} changed after this "
+                f"preview (previewed {expect}, now {operation['digest']}); re-run the preview"
+            )
+        try:
+            CredentialsScope.get_local(operation["provider"])
+        except AstridError as exc:
+            raise CapabilityPreconditionError(
+                f"{execution} operation {operation['model']}@{operation['mode']} needs "
+                f"{operation['credential']}; set it and retry. Nothing was sent."
+            ) from exc
+        return operation, operations
+
+    @staticmethod
     def _resolve_public_entry(*, entry: str, model: str | None,
                               mode: str | None, modality: str,
                               inputs: Mapping[str, Any], registry: Any, discovery: Any):
@@ -3090,6 +3176,9 @@ class GenerationFacade:
         kind = _MEDIA_KINDS[modality]
         # The digest a dry run returned for a grouped tool; a different selection now refuses before any provider.
         expect_selection = inputs.pop('expect_selection', None)
+        # The digest a preview returned for one explicit managed operation; a
+        # changed model, endpoint or route refuses before any provider.
+        expect_operation = inputs.pop('expect_operation', None)
         if kind.retire_inputs_first:
             _reject_retired_generation_inputs(inputs)
         _reject_claim_controls(inputs)
@@ -3182,7 +3271,7 @@ class GenerationFacade:
                 resolved_mode=resolved_mode, explicit_openai=explicit_openai,
             )
             resolved_execution = sdk_module._resolve_execution(
-                declared_entry, resolved_mode, execution, model=model,
+                declared_entry, resolved_mode, execution, model=model, engine=engine,
             )
             if resolved_execution != "local":
                 if placement not in (None, "auto"):
@@ -3257,6 +3346,19 @@ class GenerationFacade:
                 resolved_mode,
                 execution,
                 model=model,
+                engine=engine,
+            )
+        # An explicitly selected managed backend is admitted as one advertised
+        # operation: its own credential and its own submit, poll and media
+        # routes are bound here, and everything the operation cannot serve is
+        # refused before any contact with the provider or the workspace.
+        managed_operation = None
+        managed_operations: list[dict[str, Any]] = []
+        if execution is not None and resolved_execution not in ("local", CODEX_EXECUTION):
+            managed_operation, managed_operations = self._resolve_managed_operation(
+                execution=resolved_execution, model=model, mode=resolved_mode, modality=modality,
+                expect=expect_operation, registry=registry,
+                project_root=project_root, extra_pack_roots=extra_pack_roots,
             )
         if resolved_execution == "codex":
             if inputs.get("image_ref") is not None:
@@ -3345,6 +3447,12 @@ class GenerationFacade:
             **({'wait': False} if not wait else {}),
             **({'recovery_path': recovery_path} if recovery_path is not None else {}),
         )
+        if managed_operation is not None and dry_run and isinstance(result, Mapping):
+            # The preview names the operation it bound: the provider, the one
+            # credential it needs, the submit, poll and media destinations it may
+            # reach, and every other operation this backend serves.
+            result = {**result, "operation": managed_operation,
+                      "compatible_operations": managed_operations}
         if dry_run or not wait:
             return result
         return _reconstruct_generation_result(result)
