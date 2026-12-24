@@ -52,7 +52,8 @@ def main(argv: list[str] | None = None) -> int:
                 materialize_project_pack,
             )
             operation = {'init':init_project_pack,'inspect':inspect_project_pack,'admit':admit_project_pack,'materialize':materialize_project_pack}[args.project_pack_action]
-            print(json.dumps(operation(args.realm,args.project,collection=args.collection),indent=2,sort_keys=True))
+            preview = {'dry_run':args.dry_run} if args.project_pack_action=='admit' else {}
+            print(json.dumps(operation(args.realm,args.project,collection=args.collection,**preview),indent=2,sort_keys=True))
             return 0
         project_root = _project_root_from_args(args)
         if getattr(args,'project',None) and getattr(args,'realm',None):
@@ -132,6 +133,8 @@ def build_parser() -> argparse.ArgumentParser:
             item.add_argument('--element',required=True)
             add_kind_arg(item,'--kind',catalog='element',required=True)
             item.add_argument('--revision',required=True)
+        if action=='admit':
+            item.add_argument('--dry-run',action='store_true',help='Validate and compile the declared elements, then report the pending descriptors and closure digest without writing a Runtime document, snapshot, manifest or index.')
     for item in (list_parser,inspect_parser):
         item.add_argument('--realm',help='Current canonical realm for project source selection.')
         item.add_argument('--project',help='Current canonical project ID; includes its configured draft pack.')

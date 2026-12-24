@@ -1,5 +1,7 @@
+import copy
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -152,6 +154,50 @@ class ElementsCliTest(unittest.TestCase):
             self.assertNotEqual(result, 0)
             self.assertIn("declares no effects/missing", stderr)
             self.assertIn("effects/glow", stderr)
+
+    def test_project_pack_admit_dry_run_previews_without_writing(self) -> None:
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+
+        from tests.core.test_project_packs import FakeDocuments, FakeMedia, seed
+
+        module = b"export default function Reveal() { return null; }\n"
+        documents = FakeDocuments()
+        media = FakeMedia()
+        client = SimpleNamespace(documents=documents, media=media)
+
+        @contextmanager
+        def connected():
+            yield client
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                packs.ROOT_ENV: str(Path(tmp) / "user-data"),
+                packs.ARTIFACT_ENV: str(Path(tmp) / "build-cache"),
+            }
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(packs, "_open_client", connected),
+                mock.patch.object(packs, "_renderer_compiler", lambda: (Path("/usr/bin/node"), Path("/dev/null"))),
+                mock.patch("astrid.pack_build.compile_element_module", return_value=module),
+            ):
+                seed()
+                manifest_path = Path(packs.project_location("realm", "project")["manifestPath"])
+                rows_before = copy.deepcopy(documents.rows)
+                manifest_before = manifest_path.read_bytes()
+                result, stdout, stderr = self.capture(
+                    ["project-pack", "admit", "--realm", "realm", "--project", "project", "--dry-run"]
+                )
+            self.assertEqual(result, 0, stderr)
+            payload = json.loads(stdout)
+            self.assertTrue(payload["dryRun"])
+            self.assertEqual([item["id"] for item in payload["elements"]], ["reveal"])
+            # The preview writes neither the Runtime document store, media imports nor the manifest.
+            self.assertEqual(documents.rows, rows_before)
+            self.assertEqual(media.imports, [])
+            self.assertEqual(manifest_path.read_bytes(), manifest_before)
+            snapshots = Path(env[packs.ARTIFACT_ENV]) / "realm" / "project" / payload["packId"] / "snapshots"
+            self.assertFalse(snapshots.exists())
 
     def test_list_inspect_and_validate(self) -> None:
         result, stdout, stderr = self.capture(["list", "--json", "--kind", "effects"])
