@@ -22,6 +22,11 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Mapping
 
+# The child runs under the host-selected Runtime. Import it here so every pack
+# action it launches resolves ``sys.modules['runtime_protocol']`` to the host's
+# copy (via the launch path the host already selected), never an ambient one.
+import runtime_protocol  # noqa: F401
+
 from .worker_admission import _capability_digest, _source_digest_for_roots, _verify_action_admission
 
 

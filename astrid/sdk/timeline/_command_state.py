@@ -170,6 +170,15 @@ class State:
         mirror = config.get('clips') if isinstance(config, dict) else None
         self.parent_clip_path = ('clips',) if isinstance(primary, list) and (
             primary or not isinstance(mirror, list) or not mirror) else ('config', 'clips')
+        if isinstance(config, dict):
+            own_tracks = parent.get('tracks')
+            config_tracks = config.get('tracks')
+            if (isinstance(own_tracks, list) and isinstance(config_tracks, list)
+                    and own_tracks is not config_tracks and equal(own_tracks, config_tracks)):
+                # The parent may mirror config.tracks at top level (the App
+                # writes both). Share the canonical config list object so a
+                # track create/set/delete updates both keys together.
+                parent['tracks'] = config_tracks
 
     def occurrence(self, owner):
         return one(self.bundle["placements"], "occurrence_id", owner.removeprefix("occurrence:"))

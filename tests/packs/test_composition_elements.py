@@ -108,7 +108,7 @@ class CompositionElementTest(unittest.TestCase):
             "'text-card': selectOwnedEffect('text-card', TextCard, {'rendering': TextCard}),",
             effects,
         )
-        self.assertNotIn("@pack-rendering-elements-effects/text-card/component", effects)
+        self.assertIn("@pack-rendering-elements-effects/text-card/component", effects)
         self.assertNotIn("@pack-rendering-elements-animations/fade-up/component", animations)
         self.assertNotIn("@pack-rendering-elements-transitions/cross-fade/component", transitions)
         self.assertIn("'audio-reactive-colour'", effects)

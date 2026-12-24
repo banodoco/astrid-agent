@@ -337,6 +337,58 @@ def test_partial_output_with_complete_override_is_refused_before_normalization(o
     assert config == before
 
 
+@pytest.mark.parametrize('authored,expected', [
+    ({'width': 1280}, {'resolution': '1280x1080', 'fps': 30, 'file': 'output.mp4'}),
+    ({'fps': 24}, {'resolution': '1920x1080', 'fps': 24, 'file': 'output.mp4'}),
+    ({'height': 720}, {'resolution': '1920x720', 'fps': 30, 'file': 'output.mp4'}),
+])
+def test_guarded_edit_materializes_partial_authored_canvas(authored, expected):
+    bundle = initial_bundle()
+    bundle['parent']['config'].pop('output', None)
+    bundle['parent']['config']['theme_overrides'] = {'visual': {'canvas': authored}}
+    bundle['parent']['clips'][0]['clipType'] = 'image'
+    ctx = Recording(bundle, {}, 0)
+    findings = normalize_owner(ctx, 'parent/clip:a')
+    assert ctx.state.config('parent')['output'] == expected
+    assert any(w['ref'] == 'parent' and w['path'] == ['config', 'output']
+               and w['after'].get('value') == expected for w in ctx.record['writes'])
+    canvas_findings = [f for f in findings if f.get('kind') == 'canvas']
+    assert len(canvas_findings) == 1
+    assert canvas_findings[0]['after'] == expected
+
+
+def test_guarded_edit_refuses_partial_canvas_disagreeing_with_output_fps():
+    bundle = initial_bundle()
+    bundle['parent']['config']['output'] = {'fps': 30}
+    bundle['parent']['config']['theme_overrides'] = {'visual': {'canvas': {'fps': 24}}}
+    bundle['parent']['clips'][0]['clipType'] = 'image'
+    before = copy.deepcopy(bundle)
+    ctx = Recording(bundle, {}, 0)
+    with pytest.raises(ValueError, match='fps'):
+        normalize_owner(ctx, 'parent/clip:a')
+    assert ctx.state.bundle == before
+    assert not ctx.record['writes']
+
+
+def test_closure_child_materializes_partial_authored_canvas():
+    from astrid.sdk.timeline._appearance import normalize_revision_closure
+    parent = {'payload': {'config': {'output': {'resolution': '1920x1080', 'fps': 30, 'file': 'output.mp4'},
+                                    'tracks': [], 'clips': []}, 'clips': []}}
+    child = {'revision_id': 'kid', 'payload': {
+        'theme_overrides': {'visual': {'canvas': {'width': 640}}},
+        'tracks': [{'id': 'v', 'kind': 'visual', 'scale': 2}],
+        'clips': [{'id': 'im', 'track': 'v', 'clipType': 'image', 'x': 0}]}}
+    original = copy.deepcopy(child)
+    _, children, findings = normalize_revision_closure(parent, [child])
+    payload = children[0]['payload']
+    assert payload['output'] == {'resolution': '640x1080', 'fps': 30, 'file': 'output.mp4'}
+    clip = payload['clips'][0]
+    assert clip['fit'] == 'cover'
+    assert (clip['x'], clip['width']) == (160, 320)
+    assert any(item.get('kind') == 'canvas' and item['owner'] == 'kid' for item in findings)
+    assert child == original
+
+
 def test_render_manifest_warns_for_authored_canvas_override_without_output(tmp_path):
     import json
     from astrid.packs.rendering.actions.render.run import _write_render_manifest
