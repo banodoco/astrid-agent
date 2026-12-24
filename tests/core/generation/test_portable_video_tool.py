@@ -501,6 +501,30 @@ def test_two_owners_of_one_short_id_are_both_kept(pack: Path) -> None:
     assert entries.entry_owner(entries.find_entry('shared', owner='pack_b')) == 'pack_b'
 
 
+def test_pinned_pack_after_outputs_hook_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two packs share an entry id: the job's qualified owner picks that pack's own after_outputs hook."""
+    import importlib
+
+    run = importlib.import_module('astrid.packs.vibecomfy.actions.run.run')
+    ran: list[str] = []
+
+    def hook(owner: str):
+        def finish(out, inputs, files, outputs, *, execution_context=None):
+            ran.append(owner)
+            return outputs
+        return finish
+
+    rows = [{'id': 'shared', 'hooks_declared': True, 'contribution': f'{owner}.workflows'}
+            for owner in ('pack_a', 'pack_b')]
+    monkeypatch.setattr(entries, 'user_entries', lambda: rows)
+    monkeypatch.setattr(entries, 'entry_hooks',
+                        lambda row: {'after_outputs': hook(entries.entry_owner(row))})
+    outputs = [tmp_path / 'output.mp4']
+    run._after_outputs(json.dumps({'entry': 'shared', 'owner': 'pack_b', 'job_dir': str(tmp_path)}))(outputs)
+    run._after_outputs(json.dumps({'entry': 'shared', 'owner': 'pack_a', 'job_dir': str(tmp_path)}))(outputs)
+    assert ran == ['pack_b', 'pack_a']
+
+
 # --- Plan 17 PG17-3: an independent author's portable pack, discovered as an installed pack -----------
 #
 # The pack under ``tests/fixtures/portable_generation/short_video`` was authored by a separate author

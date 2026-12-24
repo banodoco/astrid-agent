@@ -2831,8 +2831,12 @@ class GenerationFacade:
                     # On a rented machine the pod-side `astrid generate` rebuilds and runs it from the shipped inputs;
                     # this controller's job directory is not shipped.
                     job = workflow_entries.entry_job(candidate, inputs, plan['job_dir'], hooks={})
+                    # The qualified owner rides with the id: two packs may share one short id, and the
+                    # hook that runs must be the pinned pack's own.
+                    owner = workflow_entries.entry_owner(candidate)
                     hook_job = json.dumps({'entry': candidate['id'], 'job_dir': plan['job_dir'],
-                                           'inputs': job['inputs'], 'files': job['files']}, sort_keys=True)
+                                           'inputs': job['inputs'], 'files': job['files'],
+                                           **({'owner': owner} if owner is not None else {})}, sort_keys=True)
             files = {"python": import_member(root / "workflow.py"),
                      "companion": import_member(root / "workflow.vibe.json"),
                      "source": source_ref, **asset_arguments}
