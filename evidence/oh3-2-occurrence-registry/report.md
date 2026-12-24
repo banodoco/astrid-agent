@@ -3,6 +3,9 @@
 **Repository** `banodoco/astrid-agent` · **branch** `task/151/OH3-2-occurrence-registry` ·
 **base** `0433af4a6` (`release/19/plan-151`)
 
+**Pull request** https://github.com/banodoco/astrid-agent/pull/1031
+(`banodoco/astrid-agent`, base `release/19/plan-151`)
+
 **Scope** Provider contract and pack fixtures: admit any host handle valid at its stage, return
 several declared slots all-or-nothing, add `CLIP`/`VAE`/`VIDEO` as read-only sources, build the
 occurrence registry with typed projections, and own the `hold` rule. CPU-only contract fixtures,
