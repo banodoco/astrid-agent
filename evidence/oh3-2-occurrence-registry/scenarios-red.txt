@@ -1,0 +1,4 @@
+module: absent — astrid/packs/h3_av/shared/references.py
+absent public API: ['ReferenceOccurrenceRegistry', 'ReferenceOccurrence', 'Projection', 'Lowering', 'MaskClaim', 'admit_source', 'admit_lowering', 'combine_holds', 'region']
+
+0/22 scenarios behave as the card requires; the contract module is absent
