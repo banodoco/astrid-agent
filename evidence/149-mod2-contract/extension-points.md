@@ -1,10 +1,10 @@
 # Plan 149 MOD-2 — where pack-owned `operator` / `target` extension points live today
 
-Checkout: `/tmp/astrid-agent` @ `release/19/plan-149`, HEAD `6ad208bee`. Read-only; no code edited.
+Checkout: `/tmp/astrid-agent` @ `release/19/plan-149`, HEAD `6ad208bee`. Read-only; no code edited. Revised 24 Dec 2026: the §4 code-digest `[GAP]` is cleared against `release/19/plan-149@d68b50fe67` (`149/RS1.10`, #1027).
 
 ## Verdict
 
-**needs new `generation.mapping`: no** — extension points are discovered by directory scan and `_check_protocol` dispatches generically; its only id-specific branch is `generation.machine` (`astrid/core/extensions/registry.py:535-539`), which a pack-owned `operator`/`target` point never hits. The plan never uses the term `generation.mapping`; the card says “no new `generation.machine`-style branch” (tasks.md MOD-2 row; `plans/149-.../plan.md:57`). `[GAP]` code-digest custody is a real, separate gap (item 4).
+**needs new `generation.mapping`: no** — extension points are discovered by directory scan and `_check_protocol` dispatches generically; its only id-specific branch is `generation.machine` (`astrid/core/extensions/registry.py:535-539`), which a pack-owned `operator`/`target` point never hits. The plan never uses the term `generation.mapping`; the card says “no new `generation.machine`-style branch” (tasks.md MOD-2 row; `plans/149-.../plan.md:57`). Code-digest custody (item 4), previously a `[GAP]`, was **closed by `149/RS1.10`** at `d68b50fe67` (#1027); the only residual note is the ownership-tuple condition in §4.
 
 ## 1. Discovery — `sidecar.py` (directory scan; no entry points, no manifest list)
 
@@ -51,5 +51,5 @@ Quoted (registry.py:527-539):
 - Discovery/parse/registry: **nothing**. Points are generic.
 - Ownership rule: a contribution may target a point owned by its own pack, by the SDK owner `timeline`, or by a core point — `astrid/pack_validation.py:553-566`; the core exemption tuple is hardcoded to `("generation", "vibecomfy")` — pack_validation.py:533-537 (docstring 518-522); `core_points` is built from core packs with `extensions/points/` — `astrid/core/pack/transaction.py:762-768`. Declaring the host-neutral `operator`/`target` points under the built-in `generation` pack (or the SDK) needs **zero code edits**; a new core owner id would require editing that tuple `[GAP]`. Otherwise a contributing pack needs `dependencies.packs`.
 - Reserved owners: a pack literally named `timeline`/`astrid` cannot declare points — pack_validation.py:336-337, 408-419.
-- `[GAP]` **code digest.** A contribution's `digest = sha256(manifest bytes)[:12]` — model.py:603-604 — covers only its manifest; only `generation.machine` pins executable bytes (`pack_digest` + `_require_digest_covered_path`) — registry.py:456-500, `astrid/core/pack/imports.py:17-24`. The plan requires the operator digest to cover its code entering the projection key (plan.md:57; tasks.md MOD-2), so that `generation.machine`-style machinery must be reused/extended — the one place the “no new branch” claim is at risk.
+- **Code digest — closed by `149/RS1.10` (24 Dec 2026, astrid-agent `release/19/plan-149` @ `d68b50fe67`, #1027).** A contribution's manifest `digest = sha256(manifest bytes)[:12]` — model.py:603-604 — covers only its manifest, so the operator digest now also covers the contribution's **code** and enters the projection key through the existing pack-digest custody (`pack_digest` + `_require_digest_covered_path`) — registry.py:456-500, `astrid/core/pack/imports.py:17-24`; `model.contribution_code_digest`, `registry.ExtensionRegistry.code_digest`, `OperatorDeclaration.digest` and `ProjectionKey` (T27/T28). No new extension-point branch was needed.
 - Plan/table discrepancy: plan.md:54 calls the modulation operator “a pure action”, while the MOD-2 card calls it an extension point — two different surfaces; RS1 should pin one.
