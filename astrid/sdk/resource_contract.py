@@ -14,6 +14,9 @@ grammar, and nothing host-specific:
   :func:`blocked_hits` proves it carries no host term.
 * :func:`arbitrate` / :func:`compose` — named-policy arbitration over one span
   and target-declared composition of stacked controls.
+* :func:`resolve_target` — resolve a requirement's target against the host
+  *footprint* (data), refusing an unknown target by name and admitting a plural
+  footprint (one target lowering to several host entries).
 * :func:`run_steps` — ``scheduled`` versus ``fired`` receipts for a control on a
   step the engine may skip.
 * :func:`validate_frame_map` / :func:`project_frames` — the host-supplied
@@ -69,6 +72,7 @@ __all__ = [
     "make_hold_claim",
     "project_frames",
     "refuse",
+    "resolve_target",
     "run_steps",
     "validate_dependency_graph",
     "validate_frame_map",
@@ -102,6 +106,8 @@ CORE_GRAMMAR = {
     "grouping": ("group_size", "group_mode"),
     "projection": ("occurrence", "axis", "origin", "frame_map", "reducer"),
     "reducer": ("mean", "peak", "center"),
+    "footprint": ("target", "entries"),
+    "composition": ("op", "order", "reducers", "neutral", "bound", "in", "out"),
     "refusal_code": (
         "unknown_target", "unknown_policy", "conflicting_writers",
         "frame_map_not_one_to_one", "composition_not_declared",
@@ -284,46 +290,105 @@ def project_frames(fm_id, mapping, sampler):
 def compose(target, bindings):
     """Apply the target's declared composition to its bound parameters.
 
-    ``bindings``: one dynamic axis per binding, ``{"binding", "axis", "value"}``.
-    A single binding needs no composition; two or more require the target to
-    declare how they combine, else the stack is refused by name.
+    ``bindings``: at most one writer per dynamic axis, ``{"binding", "axis",
+    "value"}``. Two writers on one axis are the silent last-writer-wins the
+    contract forbids, and are refused by name rather than collapsed; a binding
+    on an axis the target's composition does not declare is likewise refused,
+    naming both controls. A partial binding is accepted only where the target
+    declares a neutral value for every unbound axis — the core never invents a
+    value — and each run records which axes were bound.
     """
+    name = target.get("target")
+
+    # One writer per axis: a duplicate is exactly the silent last-writer-wins
+    # the contract forbids, so it is refused by name rather than collapsed.
+    first_writer: dict[str, Mapping[str, Any]] = {}
+    for binding in bindings:
+        axis = binding["axis"]
+        if axis in first_writer:
+            return refuse(
+                "duplicate_writers",
+                f"target {name} has two writers on {axis}: "
+                f"{first_writer[axis]['binding']} and {binding['binding']}",
+                "bind one writer per axis, or arbitrate the writers under one "
+                "named policy",
+            )
+        first_writer[axis] = binding
+
     declaration = target.get("composition")
     if declaration is None:
         if len(bindings) > 1:
-            axes = sorted(b["axis"] for b in bindings)
+            axes = sorted(first_writer)
             return refuse(
                 "composition_not_declared",
-                f"target {target['target']} does not declare a composition for "
-                f"params {axes}",
-                "bind one dynamic axis, or use a target that declares the combination",
+                f"target {name} does not declare a composition for params {axes}",
+                "bind one dynamic axis, or use a target that declares the "
+                "combination",
             )
-        return {"status": "accepted", "target": target["target"],
+        return {"status": "accepted", "target": name,
                 "order": [bindings[0]["axis"]], "op": None,
                 "effective": bindings[0]["value"], "steps": []}
 
     order = list(declaration["order"])
-    by_axis = {b["axis"]: b for b in bindings}
-    missing = [axis for axis in order if axis not in by_axis]
-    if missing:
+
+    # A binding the target's composition does not cover is refused by name,
+    # never silently dropped.
+    undeclared = sorted(axis for axis in first_writer if axis not in order)
+    if undeclared:
+        axis = undeclared[0]
         return refuse(
             "composition_not_declared",
-            f"target {target['target']} declares composition over {order} but no "
-            f"binding supplies {missing}",
-            "bind every declared axis, or use a target whose composition covers "
-            "the bound axes",
+            f"target {name} declares composition over {order}, but writer "
+            f"{first_writer[axis]['binding']} binds undeclared axis {axis}",
+            "bind only the axes the target declares, or extend the declaration",
+        )
+
+    # A partial binding needs the target's declared neutral for every unbound
+    # axis; the core never invents a value.
+    neutral = declaration.get("neutral", {})
+    unbound = [axis for axis in order if axis not in first_writer]
+    unneutral = [axis for axis in unbound if axis not in neutral]
+    if unneutral:
+        return refuse(
+            "composition_not_declared",
+            f"target {name} declares composition over {order} but supplies no "
+            f"binding or neutral value for {unneutral}",
+            "bind every declared axis, or declare a neutral value for each "
+            "unbound axis",
         )
 
     effective = 1.0
     steps = []
     for axis in order:
-        inbound = by_axis[axis]["value"]
+        bound = axis in first_writer
+        inbound = first_writer[axis]["value"] if bound else neutral[axis]
         effective = effective * inbound if declaration["op"] == "product" else inbound
         steps.append({"axis": axis, "op": declaration["op"],
                       "reducer": declaration["reducers"].get(axis),
-                      "in": inbound, "out": effective})
-    return {"status": "accepted", "target": target["target"], "order": order,
+                      "bound": bound, "in": inbound, "out": effective})
+    return {"status": "accepted", "target": name, "order": order,
             "op": declaration["op"], "effective": effective, "steps": steps}
+
+
+def resolve_target(requirement, footprint):
+    """Resolve a requirement's target against the host *footprint* (data).
+
+    ``requirement``: ``{"target", ...}``. ``footprint`` maps a target id to the
+    host entries that implement it — one or more, because a single core target
+    may lower to several host entries. An unknown target is refused by name,
+    never resolved to nothing; a known target resolves to *every* entry, so a
+    plural footprint is carried as data with no core wire-format edit.
+    """
+    target_id = requirement.get("target")
+    entries = footprint.get(target_id)
+    if not entries:
+        return refuse(
+            "unknown_target",
+            f"required resource {target_id!r} is not in the host footprint",
+            "register the target in the host footprint, or require a registered "
+            "target",
+        )
+    return {"status": "accepted", "target": target_id, "entries": list(entries)}
 
 
 SUPPORTED_GROUP_MODES = ("contiguous",)

@@ -45,6 +45,7 @@ from astrid.sdk.resource_contract import (
     hold_vector,
     make_hold_claim,
     project_frames,
+    resolve_target,
     run_steps,
     validate_dependency_graph,
     validate_input_ref,
@@ -227,6 +228,116 @@ def test_t34_single_binding_needs_no_composition():
     assert result["order"] == ["axis_a"]
     assert result["effective"] == 0.50
 
+
+
+# ===========================================================================
+# RS1.8 — composition resolves duplicates, undeclared axes, neutrals and the
+# footprint; an unknown required target is refused by name
+# ===========================================================================
+
+# A composing target that declares a neutral value for its unbound axis.
+TARGET_NEUTRAL = {
+    "target": "acme.motion_neutral@1",
+    "composition": {
+        "op": "product",
+        "order": ["axis_a", "axis_b"],
+        "reducers": {"axis_a": "mean", "axis_b": "peak"},
+        "neutral": {"axis_b": 1.0},
+    },
+}
+
+# The host *footprint* (data): one core target may lower to several host entries.
+FOOTPRINT = {
+    "acme.motion@1": [
+        {"entry": "node:motion.a", "axis": "axis_a"},
+        {"entry": "node:motion.b", "axis": "axis_b"},
+    ],
+}
+
+# A target whose declared composition covers exactly one axis: two writers on
+# that axis were collapsed by the old fixture (0.10 winning) — the silent
+# last-writer-wins the contract forbids.
+TARGET_SINGLE_AXIS = {
+    "target": "acme.dial@1",
+    "composition": {
+        "op": "product",
+        "order": ["axis_a"],
+        "reducers": {"axis_a": "mean"},
+    },
+}
+
+
+def test_rs18_duplicate_axis_is_refused_naming_both_controls():
+    verdict = compose(TARGET_SINGLE_AXIS, [
+        {"binding": "binding:b1", "axis": "axis_a", "value": 0.50},
+        {"binding": "binding:b2", "axis": "axis_a", "value": 0.10},
+    ])
+    assert verdict["status"] == "refused"
+    assert verdict["code"] == "duplicate_writers"
+    assert "binding:b1" in verdict["detail"] and "binding:b2" in verdict["detail"]
+    assert "axis_a" in verdict["detail"]
+    assert "acme.dial@1" in verdict["detail"]
+    assert verdict["remedy"]
+
+
+def test_rs18_undeclared_axis_is_refused_naming_both_controls():
+    verdict = compose(TARGET_COMPOSING, [
+        {"binding": "binding:b1", "axis": "axis_a", "value": 0.50},
+        {"binding": "binding:b2", "axis": "axis_b", "value": 2.00},
+        {"binding": "binding:b3", "axis": "axis_z", "value": 0.30},
+    ])
+    assert verdict["status"] == "refused"
+    assert verdict["code"] == "composition_not_declared"
+    assert "binding:b3" in verdict["detail"] and "axis_z" in verdict["detail"]
+    assert "acme.motion@1" in verdict["detail"]
+    assert verdict["remedy"]
+
+
+def test_rs18_partial_binding_uses_the_declared_neutral_value():
+    result = compose(TARGET_NEUTRAL, [
+        {"binding": "binding:b1", "axis": "axis_a", "value": 0.50},
+    ])
+    assert result["status"] == "accepted"
+    assert result["order"] == ["axis_a", "axis_b"]
+    assert [s["axis"] for s in result["steps"]] == ["axis_a", "axis_b"]
+    assert [s["bound"] for s in result["steps"]] == [True, False]
+    assert result["effective"] == 0.50          # 0.50 * neutral(axis_b = 1.0)
+    unbound = result["steps"][1]
+    assert unbound["in"] == 1.0 and unbound["reducer"] == "peak"
+
+
+def test_rs18_partial_binding_without_a_declared_neutral_is_refused():
+    verdict = compose(TARGET_COMPOSING, [
+        {"binding": "binding:b1", "axis": "axis_a", "value": 0.50},
+    ])
+    assert verdict["status"] == "refused"
+    assert verdict["code"] == "composition_not_declared"
+    assert "axis_b" in verdict["detail"]
+    assert verdict["remedy"]
+
+
+def test_rs18_unknown_required_target_is_refused_by_name():
+    verdict = resolve_target({"target": "acme.ghost@1"}, FOOTPRINT)
+    assert verdict["status"] == "refused"
+    assert verdict["code"] == "unknown_target"
+    assert "acme.ghost@1" in verdict["detail"]
+    assert verdict["remedy"]
+
+
+def test_rs18_one_target_resolves_to_two_footprint_entries():
+    verdict = resolve_target({"target": "acme.motion@1"}, FOOTPRINT)
+    assert verdict["status"] == "accepted"
+    assert verdict["target"] == "acme.motion@1"
+    assert [e["entry"] for e in verdict["entries"]] == ["node:motion.a", "node:motion.b"]
+    # a target absent from the footprint is refused, never resolved to nothing.
+    assert resolve_target({"target": "acme.absent@1"}, FOOTPRINT)["code"] == "unknown_target"
+
+
+def test_rs18_core_grammar_carries_the_footprint_vocabulary():
+    assert "footprint" in CORE_GRAMMAR
+    assert "unknown_target" in CORE_GRAMMAR["refusal_code"]
+    assert "duplicate_writers" in CORE_GRAMMAR["refusal_code"]
+    assert "composition_not_declared" in CORE_GRAMMAR["refusal_code"]
 
 # ===========================================================================
 # RP-1  Wan temporal grouping — a non-H3 resource groups with grouping as data
