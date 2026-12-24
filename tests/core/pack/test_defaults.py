@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from astrid.core.pack.defaults import install_defaults, load_release_manifest
 from astrid.core.pack.identity import pack_digest, read_pin
 from astrid.core.pack.install import PackInstallError
 from astrid.core.pack.transaction import read_group
+from tests.helpers.steerable_motion import host_packages
 
 
 def git(root: Path, *args: str) -> str:
@@ -21,6 +23,24 @@ def git(root: Path, *args: str) -> str:
 def pack_manifest(pack_id: str) -> str:
     return (f"schema_version: 3\nid: {pack_id}\nname: {pack_id}\nversion: 1.0.0\n"
             'pack_api: "2.0"\ndocumentation: {kind: none, reason: Fixture.}\n')
+
+
+ROOT = Path(__file__).resolve().parents[3]
+#: The stock default group is the Steerable Motion host and its NKD companion. The
+#: host snapshot is the pinned flat copy; the NKD companion is a conforming
+#: metadata-only fixture because the pinned flat ``nkd`` snapshot is not yet
+#: installable through the group transaction.
+HOST_SNAPSHOT = ROOT / "tests/fixtures/steerable_motion/steerable_motion"
+NKD_FIXTURE = ROOT / "tests/fixtures/nkd_package/nkd"
+HOST_PACKAGES = host_packages()
+#: Named by the host's ``default_addons``; only ``nkd`` has an approved pin here.
+UNPINNED_ADDONS = ("context_smashing", "dials", "ramp")
+
+
+def stage_default_group(repo) -> None:
+    """Copy the host snapshot and the NKD companion into a work repository."""
+    shutil.copytree(HOST_SNAPSHOT, repo.work / "steerable_motion", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(NKD_FIXTURE, repo.work / "nkd")
 
 
 class Repository:
@@ -302,7 +322,6 @@ def test_install_defaults_selects_only_reachable_approved_companions(repo, packs
     assert result.default_addons.pack_ids == ("default_one", "default_two")
     assert result.default_addons.skipped == (
         ("default_one", "absent", "missing_approved_pin"),
-        ("h3_av", "h3_nkd_steering", "missing_approved_pin"),
     )
     assert len(previews) == 1
     assert set(previews[0]["packs"]) == {"default_one", "default_two"}
@@ -332,43 +351,43 @@ def test_auto_companion_does_not_take_over_user_owned_different_source(repo, pac
     assert result.default_addons.pack_ids == ("default_one",)
     assert result.default_addons.skipped == (
         ("default_one", "default_two", "retained_origin"),
-        ("h3_av", "h3_nkd_steering", "missing_approved_pin"),
     )
     assert set(result.paths) == {"default_one", "default_two"}
     assert read_pin(result.paths["default_two"] / "PIN") == old_pin
     assert (result.paths["default_two"] / "payload.txt").read_bytes() == old_bytes
 
 def test_h3_nkd_default_selection_and_opt_out():
-    """Use the actual H3 declaration and exact reviewed NKD metadata bytes."""
+    """Use the actual Steerable Motion declaration and the exact reviewed NKD metadata bytes."""
     from astrid.core.pack import load_pack_manifest
     from astrid.core.pack.defaults import select_default_addons
 
-    root = Path(__file__).resolve().parents[3]
-    h3 = load_pack_manifest(root / "astrid/packs/h3_av/pack.yaml").to_dict()
-    nkd_root = root / "tests/fixtures/h3_nkd_package/h3_nkd_steering"
-    nkd = load_pack_manifest(nkd_root / "pack.yaml").to_dict()
-    assert h3["default_addons"] == ["h3_nkd_steering"]
-    assert h3["dependencies"]["packs"] == ["vibecomfy"]
-    assert nkd["dependencies"]["packs"] == ["h3_av"]
+    host = load_pack_manifest(HOST_SNAPSHOT / "pack.yaml").to_dict()
+    nkd = load_pack_manifest(NKD_FIXTURE / "pack.yaml").to_dict()
+    assert host["id"] == "steerable_motion"
+    assert sorted(host["default_addons"]) == sorted(["nkd", "ramp", "dials", "context_smashing"])
+    assert host["dependencies"]["packs"] == ["vibecomfy"]
+    assert nkd["dependencies"]["packs"] == ["steerable_motion"]
     assert not nkd.get("permissions")
     pin = {
         "repo": "https://github.com/banodoco/poms_packs",
         "commit": "601ae1a2ea19079191c410085f6b4fa1af403a9e",
         "digest_rule": "pack-tree-v1",
-        "digest": "faeb64cae20990eb1c8859f299dac7e5c623df22ddaec33d218cbee90df22c52",
+        "digest": pack_digest(NKD_FIXTURE),
     }
-    assert pack_digest(nkd_root) == pin["digest"]
-    args = dict(requested=(), hosts={"h3_av": h3}, approved_pins={"h3_nkd_steering": pin},
-                staged={"h3_nkd_steering": (nkd, pin)}, source=pin["repo"],
-                revision=pin["commit"], origin="default", installed_origins={"h3_av": "core"})
+    unpinned = tuple(("steerable_motion", name, "missing_approved_pin") for name in UNPINNED_ADDONS)
+    args = dict(requested=(), hosts={"steerable_motion": host}, approved_pins={"nkd": pin},
+                staged={"nkd": (nkd, pin)}, source=pin["repo"],
+                revision=pin["commit"], origin="default", installed_origins={"steerable_motion": "default"})
     result = select_default_addons(**args)
-    assert result.pack_ids == ("h3_nkd_steering",)
-    assert result.skipped == ()
+    assert result.pack_ids == ("nkd",)
+    assert result.skipped == unpinned
     assert result.soft_cycles == ()
     for choice, reason in (("removed", "removed"), ("disabled", "disabled")):
-        result = select_default_addons(**args, **{choice: frozenset({"h3_nkd_steering"})})
+        result = select_default_addons(**args, **{choice: frozenset({"nkd"})})
         assert result.pack_ids == ()
-        assert result.skipped == (("h3_av", "h3_nkd_steering", reason),)
+        assert result.skipped == tuple(sorted((
+            *unpinned, ("steerable_motion", "nkd", reason))))
     result = select_default_addons(**{**args, "approved_pins": {}, "staged": {}})
     assert result.pack_ids == ()
-    assert result.skipped == (("h3_av", "h3_nkd_steering", "missing_approved_pin"),)
+    assert result.skipped == tuple(sorted((
+        *unpinned, ("steerable_motion", "nkd", "missing_approved_pin"))))

@@ -700,8 +700,13 @@ def _t9_child_dispatch(
     task_identity: str,
     attempt_identity: str,
     execution_identity: str,
+    entry: str | None = None,
 ):
-    """Select the pinned, explicit synthetic fixture in this action child only."""
+    """Select the pinned, explicit synthetic fixture in this action child only.
+
+    The fixture's checks run on the admitted generator's own modules, found
+    through the entry this child executes.
+    """
     selected = os.environ.get("ASTRID_H3_T9_MODEL_SUBSTITUTE_PROFILE")
     if selected is None:
         return None
@@ -718,10 +723,19 @@ def _t9_child_dispatch(
     if (profile_hash != "sha256:" + hashlib.sha256(profile_bytes).hexdigest()
             or json.loads(profile_bytes) != readiness_profile):
         raise AstridValueError("T9 child readiness profile differs from the paired Worker bytes")
+    from astrid.core.generation import entries
     from astrid.core.generation.engine_facts import comfyui_facts
-    from astrid.packs.h3_av.shared import engine_facts, generation
+    from astrid.packs.vibecomfy.local_job import JobInputError, pack_module
 
-    # h3_av imports nothing from Astrid; this child is its host, so it installs the engine facts.
+    described = entries.find_entry(entry) if entry else None
+    if not described or not described.get("pack_root"):
+        raise AstridValueError("T9 child requires the admitted generator entry")
+    try:
+        engine_facts = pack_module(Path(described["pack_root"]), "h3.engine_facts")
+        generation = pack_module(Path(described["pack_root"]), "h3.generation")
+    except (ImportError, JobInputError) as exc:
+        raise AstridValueError(f"T9 child cannot load the admitted generator: {exc}") from exc
+    # The generator imports nothing from Astrid; this child is its host, so it installs the engine facts.
     engine_facts.install(comfyui_facts())
 
     # Reuse the strict synthetic model/candidate/fixture inventory checks;
@@ -983,6 +997,7 @@ def _run_and_settle(
     synthetic = _t9_child_dispatch(
         readiness_profile, profile_path=readiness_profile_path, profile_hash=readiness_profile_hash,
         task_identity=task_identity, attempt_identity=attempt_identity, execution_identity=execution_identity,
+        entry=entry,
     )
 
     from astrid.core.generation.managed_preparation import read_preparation

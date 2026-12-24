@@ -159,11 +159,20 @@ from astrid.core.generation.model_root import (  # noqa: E402
     validate_model_root_binding,
 )
 from astrid.core.pack.source_setup import active_source_inventory  # noqa: E402
-from astrid.packs.h3_av.shared.request import normalize_request  # noqa: E402
 from astrid.packs.vibecomfy.asset_manifest import read_archive  # noqa: E402
 from astrid.sdk.client import AstridClient  # noqa: E402
 from astrid.sdk.host_bootstrap import PACK_HOST_ACTOR, PACK_HOST_SCOPES, ensure_pack_host  # noqa: E402
 from astrid.sdk.workspace_client import SCHEMA_DIGEST  # noqa: E402
+
+
+def _generator_module(name: str):
+    """A module of the stock generator, which the active test made discoverable (``steerable_motion_host``)."""
+    from tests.helpers.steerable_motion import import_module
+
+    collection = os.environ.get("ASTRID_PACKS_PATH")
+    if not collection:
+        raise RuntimeError("the steerable_motion_host fixture must be active to load the stock generator")
+    return import_module(Path(collection), name)
 
 
 def _load_public_workspace_fixture():
@@ -214,15 +223,15 @@ def _selected_execution_roots(selected: Any, *, python: Path | None = None) -> t
 
 
 def _verify_installed_candidate_actions(candidate: Path) -> None:
-    """Bind the installed executable H3/Vibe actions to the source fixture."""
+    """Bind the installed executable Vibe actions to the source fixture.
+
+    The stock H3 generator is an installed pack with its own PIN, not part of the wheel.
+    """
     if _HOST_EXECUTION_PROFILE != "installed":
         return
     manifest = json.loads(candidate.read_text(encoding="utf-8"))
     files = manifest.get("source_files", {})
     for relative in (
-        "astrid/packs/h3_av/pack.yaml",
-        "astrid/packs/h3_av/extensions/vibecomfy.workflows/hooks.py",
-        "astrid/packs/h3_av/shared/compile.py",
         "astrid/packs/vibecomfy/pack.yaml",
         "astrid/packs/vibecomfy/actions/run/run.py",
     ):
@@ -1872,7 +1881,8 @@ class H3CpuRuntime:
         return value
 
     def run_public_transform(self, request_path: Path, bundle_path: Path, *, out: Path, key: str):
-        request = normalize_request(json.loads(request_path.read_text(encoding="utf-8"))).value
+        request = _generator_module("generation.request").normalize_request(
+            json.loads(request_path.read_text(encoding="utf-8"))).value
         archive = read_archive(bundle_path)
         request_assets = archive.manifest["assets"]
         if int(request.get("version", 0)) == 1:
@@ -1911,7 +1921,7 @@ class H3CpuRuntime:
             ),
         }
         if isinstance(request.get("settings"), Mapping) and isinstance(request["settings"].get("adapter"), Mapping):
-            from astrid.packs.h3_av.shared.generation import generation_timing
+            generation_timing = _generator_module("h3.generation").generation_timing
 
             media = request.get("media") if isinstance(request.get("media"), list) else []
             video_refs = [row for row in media if isinstance(row, Mapping) and row.get("role") == "reference" and row.get("modality") == "video"]

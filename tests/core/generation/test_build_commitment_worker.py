@@ -17,12 +17,11 @@ import pytest
 from astrid.core.execution.build_commitment import retain_context, verify_output_commitments
 from astrid.core.generation import entries, managed_preparation
 from astrid.core.generation.local_job import JobInputError, run_job
-from tests.packs.h3_av import test_rs1_custody
+from tests.helpers.admitted_build import admitted_build  # noqa: F401  (fixture)
 from tests.test_producer_evidence_f06 import _managed_payload, _write_production
 
-admitted_build = test_rs1_custody.admitted_build
 
-
+@pytest.mark.timeout(900)
 @pytest.mark.parametrize("mutation", ["none", "seed", "attempt"])
 def test_machine_job_binds_rebuilt_h3_and_returned_output_to_current_admission(
         admitted_build, tmp_path, monkeypatch, mutation):

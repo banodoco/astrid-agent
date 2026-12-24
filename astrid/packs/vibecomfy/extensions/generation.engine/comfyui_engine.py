@@ -18,7 +18,10 @@ class _ComfyUIValidationError(ValueError):
     unpinned: bool
 
 
-_WORKFLOWS: dict[Any, list[Any]] = {}
+# Loaded workflows by logical entry key, each with the bundle revision stamp
+# it was loaded at. A bundle rewritten at the same path (new mtime/size)
+# drains its stale row before reuse instead of serving the old graph.
+_WORKFLOWS: dict[Any, tuple[Any, list[Any]]] = {}
 
 
 def _call_hook(hook: Any, *args: Any, check_runtime: bool | None = None, publish_source: Any = None,
@@ -53,9 +56,42 @@ def _workflows(entry: Any, inputs: Any = None) -> list[Any]:
     if build is not None:  # requirements() reads the built graph's rows; build is deterministic, so not cached
         return [_call_hook(build, inputs or {}, entry.get("files") or {}, _job_dir(entry))["workflow"]]
     key = (entry.get("action"), entry.get("bundle"), tuple(entry.get("requirements") or ()) if entry.get("action") else ())
-    if key not in _WORKFLOWS:
-        _WORKFLOWS[key] = _load_workflows(entry)
-    return _WORKFLOWS[key]
+    stamp = _bundle_revision(entry)
+    cached = _WORKFLOWS.get(key)
+    if cached is None or cached[0] != stamp:
+        _WORKFLOWS[key] = (stamp, _load_workflows(entry))
+    return _WORKFLOWS[key][1]
+
+
+def _bundle_revision(entry: Any) -> Any:
+    """The (path, mtime_ns, size) stamps of the files ``_load_workflows`` reads."""
+    from astrid.core.generation import entries
+
+    paths: list[Path] = []
+    if entry.get("action"):
+        import yaml
+
+        from astrid.core.pack.loader import packs_root
+
+        pack = packs_root() / entry["action"].split(".")[0]
+        for ref in entry.get("requirements") or ():
+            try:
+                paths.append(pack / yaml.safe_load((pack / ref).read_text(encoding="utf-8"))["workflow"])
+            except Exception:  # noqa: BLE001 - the load itself reports the real error
+                paths.append(pack / str(ref))
+    else:
+        try:
+            paths.append(entries.bundle_path(entry))
+        except Exception:  # noqa: BLE001 - the load itself reports the real error
+            paths.append(Path(str(entry.get("bundle") or "")))
+    stamps = []
+    for path in paths:
+        try:
+            stat = path.stat()
+            stamps.append((str(path), stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            stamps.append((str(path), None, None))
+    return tuple(stamps)
 
 
 def _load_workflows(entry: Any) -> list[Any]:

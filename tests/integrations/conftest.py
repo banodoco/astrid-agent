@@ -22,6 +22,20 @@ def _generation_case_reader_cache(request):
         reader.reset_cache()
 
 
+#: Files that drive the stock H3 generator (the ``h3`` entry) through the real host.
+_H3_GENERATOR_FILES = {
+    "test_runpod_slot_path_cpu.py", "test_dry_run_equals_live_run.py", "test_runpod_host_endpoint_r5.py",
+    "test_h3_runtime_handle_receipt_cpu.py", "test_h3_runtime_qualified_handle_cpu.py",
+}
+
+
+@pytest.fixture(autouse=True)
+def _h3_generator(request):
+    """The stock generator is the external steerable_motion pack: make it discoverable and importable."""
+    if request.path.name in _H3_GENERATOR_FILES:
+        request.getfixturevalue("steerable_motion_host")
+
+
 def pytest_terminal_summary(terminalreporter):
     support = sys.modules.get("tests.integrations._pinned_source")
     if support is not None:

@@ -86,7 +86,7 @@ SLOTS: tuple[Slot, ...] = (
     # tests/core/generation/test_h3_action_entry.py:9d3bb248:120-123
     # (test_public_h3_cli_and_sdk_preserve_the_same_producer_local_inputs).
     # --entry cli.py:9d3bb248:143, --inputs-json :144, --project :154.
-    # Action id: test_h3_action_entry.py:9d3bb248:15 (entry["action"] == "h3_av.transform").
+    # Action id: test_h3_action_entry.py:9d3bb248:15 (entry["action"] == "h3_av.transform"; the action id is the retired donor's).
     Slot("video-references", "h3", "h3", "video",
          ("--entry", "h3", "--inputs-json", H3_INPUTS, "--project", "project"), None, False),
     # ("audio", "tts") -> audio/qwen3_tts_custom_voice (generation.py:9d3bb248:1017).
@@ -142,7 +142,8 @@ def _minimal_env(root: Path) -> dict[str, str]:
         pytest.fail("PATH is empty; the CLI-GOLD subprocesses need the test interpreter's PATH")
     env = {"PATH": path, "HOME": str(home), "TMPDIR": str(temporary),
            "XDG_CACHE_HOME": str(cache), "PYTHONNOUSERSITE": "1"}
-    for name in ("PYTHONPATH", "ASTRID_RUNTIME_CHECKOUT"):
+    # The stock H3 generator is the external steerable_motion pack; the subprocess finds it here.
+    for name in ("PYTHONPATH", "ASTRID_RUNTIME_CHECKOUT", "ASTRID_PACKS_PATH"):
         value = os.environ.get(name)
         if value:
             env[name] = value
@@ -524,6 +525,11 @@ class StandInComfy:
         self.server.server_close()
         self.thread.join(timeout=5)
         assert not self.thread.is_alive()
+
+
+@pytest.fixture(autouse=True)
+def _stock_generator(steerable_motion_host):
+    """Every subprocess below discovers the pinned Steerable Motion snapshot as the H3 generator."""
 
 
 @pytest.fixture

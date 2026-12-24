@@ -2,16 +2,17 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
 
-from astrid.core.pack.identity import read_pin
+from astrid.core.pack.identity import pack_digest, read_pin
 from astrid.core.pack.install import PackInstallError
 from astrid.core.pack.release_manifest import install_release_manifest, verify_release_default
 from astrid.core.pack.transaction import install_group, read_group
 from astrid.installer import default_packs as delivery
-from tests.core.pack.test_defaults import Repository
+from tests.core.pack.test_defaults import HOST_PACKAGES, HOST_SNAPSHOT, NKD_FIXTURE, Repository
 
 
 @pytest.fixture
@@ -176,27 +177,26 @@ def test_conflicting_user_pin_and_newer_group_are_preserved(venue):
 
 def test_h3_nkd_candidate_reconcile_and_explicit_readd(venue):
     """Adapter unit control with exact NKD metadata; real staged venv proof is separate."""
-    import shutil
     from tests.core.pack.test_transaction import tree_snapshot
 
     repo, root, candidate = venue
     repo.write_pack("astrid_motion", "synthetic retained motion\n")
+    shutil.copytree(HOST_SNAPSHOT, repo.work / "steerable_motion",
+                    ignore=shutil.ignore_patterns("__pycache__"))
     repo.publish()
-    old_manifest = repo.defaults_manifest(("astrid_motion",))
+    old_manifest = repo.defaults_manifest(("astrid_motion", "steerable_motion"))
     old = candidate("old-h3", old_manifest)
     delivery.prepare()
     delivery.apply()
     install_group(source=repo.bare.as_uri(), revision=repo.commit, packs={"user_owned": "user_owned"},
-                  packs_root=root, python_packages={}, origin="user")
+                  packs_root=root, python_packages=HOST_PACKAGES, origin="user")
     old_motion = read_pin(root / "astrid_motion/PIN")
     user_before = tree_snapshot(root / "user_owned")
-    checkout = Path(__file__).resolve().parents[1]
-    shutil.copytree(checkout / "tests/fixtures/h3_nkd_package/h3_nkd_steering",
-                    repo.work / "h3_nkd_steering")
+    shutil.copytree(NKD_FIXTURE, repo.work / "nkd")
     repo.publish()
-    data = repo.defaults_manifest(("astrid_motion", "h3_nkd_steering"))
-    bad = {**data, "packs": {**data["packs"], "h3_nkd_steering": {
-        **data["packs"]["h3_nkd_steering"], "digest": "0" * 64}}}
+    data = repo.defaults_manifest(("astrid_motion", "steerable_motion", "nkd"))
+    bad = {**data, "packs": {**data["packs"], "nkd": {
+        **data["packs"]["nkd"], "digest": "0" * 64}}}
     candidate("bad-h3", bad)
     before = tree_snapshot(root)
     with pytest.raises(PackInstallError) as failure:
@@ -207,31 +207,31 @@ def test_h3_nkd_candidate_reconcile_and_explicit_readd(venue):
     new = candidate("new-h3", data)
     prepared = delivery.prepare()
     assert tree_snapshot(root) == before
-    assert prepared["proofs"]["h3_nkd_steering"]["permissions"]["permissions"] == []
+    assert prepared["proofs"]["nkd"]["permissions"]["permissions"] == []
     applied = delivery.apply(previous=old)
     assert applied["status"] == "applied"
     assert set(applied["publication"]["pack_ids"]) == set(data["packs"])
-    assert applied["proofs"]["h3_nkd_steering"]["permissions"]["digest"] == data["packs"]["h3_nkd_steering"]["digest"]
-    assert verify_release_default(root / "h3_nkd_steering", data["packs"]["h3_nkd_steering"])["origin"] == "default"
+    assert applied["proofs"]["nkd"]["permissions"]["digest"] == data["packs"]["nkd"]["digest"]
+    assert verify_release_default(root / "nkd", data["packs"]["nkd"])["origin"] == "default"
     assert read_pin(root / "astrid_motion/PIN")["digest"] == old_motion["digest"]
     assert tree_snapshot(root / "user_owned") == user_before
     delivery.rollback(previous=old)
-    assert not (root / "h3_nkd_steering").exists()
+    assert not (root / "nkd").exists()
     assert read_pin(root / "astrid_motion/PIN") == old_motion
     assert tree_snapshot(root / "user_owned") == user_before
 
     delivery.apply(previous=old)
-    install_group(source="", packs={}, packs_root=root, python_packages={},
-                  remove=("h3_nkd_steering",))
+    install_group(source="", packs={}, packs_root=root, python_packages=HOST_PACKAGES,
+                  remove=("nkd",))
     assert delivery.needs_repair() == {"needed": False}
     before = tree_snapshot(root)
     assert delivery.apply(previous=new)["status"] == "unchanged"
     assert tree_snapshot(root) == before
-    assert read_group(root).removals == ("h3_nkd_steering",)
-    install_group(source=repo.bare.as_uri(), revision=repo.commit, packs={"h3_nkd_steering": "h3_nkd_steering"},
-                  packs_root=root, python_packages={}, origin="user")
+    assert read_group(root).removals == ("nkd",)
+    install_group(source=repo.bare.as_uri(), revision=repo.commit, packs={"nkd": "nkd"},
+                  packs_root=root, python_packages=HOST_PACKAGES, origin="user")
     assert read_group(root).removals == ()
-    assert read_pin(root / "h3_nkd_steering/PIN")["origin"] == "user"
+    assert read_pin(root / "nkd/PIN")["origin"] == "user"
     # Same-ID explicit user ownership is not permission for defaults to take
     # it over; the existing frozen-list policy safely refuses reconciliation.
     before = tree_snapshot(root)
@@ -240,3 +240,58 @@ def test_h3_nkd_candidate_reconcile_and_explicit_readd(venue):
     assert failure.value.code == "default_pin_conflict"
     assert tree_snapshot(root) == before
     assert tree_snapshot(root / "user_owned") == user_before
+
+
+def test_stock_group_candidate_delivers_the_published_baseline_and_rolls_back(venue):
+    """The adapter delivers host, nkd and dials at the published pins; rollback returns the prior pair."""
+    from tests.core.pack.test_transaction import tree_snapshot
+    from tests.packs.h3_av import stock_bundle as sb
+
+    repo, root, candidate = venue
+    repo.write_pack("astrid_motion", "synthetic retained motion\n")
+    repo.publish()
+    old = candidate("old-stock", repo.defaults_manifest(("astrid_motion",)))
+    delivery.prepare()
+    delivery.apply()
+    install_group(source=repo.bare.as_uri(), revision=repo.commit, packs={"user_owned": "user_owned"},
+                  packs_root=root, python_packages=HOST_PACKAGES, origin="user")
+    old_motion = read_pin(root / "astrid_motion/PIN")
+    user_before = tree_snapshot(root / "user_owned")
+
+    sb.stage(repo.work)
+    repo.publish()
+    stock = sb.pinned_manifest(repo, sb.CONSUMERS[0])
+    data = {**repo.defaults_manifest(("astrid_motion",)), "packs": {
+        **repo.defaults_manifest(("astrid_motion",))["packs"], **stock["packs"]}}
+    new = candidate("new-stock", data)
+    before = tree_snapshot(root)
+    prepared = delivery.prepare()
+    assert tree_snapshot(root) == before
+    assert set(prepared["proofs"]) >= set(sb.STOCK)
+
+    applied = delivery.apply(previous=old)
+    assert applied["status"] == "applied"
+    assert set(applied["publication"]["pack_ids"]) == set(data["packs"])
+    published = sb.baseline()["packs"]
+    for pack_id in sb.STOCK:
+        assert applied["proofs"][pack_id]["permissions"]["digest"] == published[pack_id]["digest"]
+        assert verify_release_default(root / pack_id, data["packs"][pack_id])["origin"] == "default"
+        assert pack_digest(root / pack_id) == published[pack_id]["digest"]
+    assert {pin["commit"] for pin in (read_pin(root / p / "PIN") for p in sb.STOCK)} == {repo.commit}
+    assert read_pin(root / "astrid_motion/PIN")["digest"] == old_motion["digest"]
+    assert tree_snapshot(root / "user_owned") == user_before
+
+    delivery.rollback(previous=old)
+    assert not any((root / pack_id).exists() for pack_id in sb.STOCK)
+    assert read_pin(root / "astrid_motion/PIN") == old_motion
+    assert tree_snapshot(root / "user_owned") == user_before
+
+    # Forward again, then a recorded opt-out of the children survives a repeated delivery.
+    delivery.apply(previous=old)
+    install_group(source="", packs={}, packs_root=root, python_packages=HOST_PACKAGES, remove=("dials", "nkd"))
+    assert delivery.needs_repair() == {"needed": False}
+    kept = tree_snapshot(root)
+    assert delivery.apply(previous=new)["status"] == "unchanged"
+    assert tree_snapshot(root) == kept
+    assert read_group(root).removals == ("dials", "nkd")
+    assert pack_digest(root / sb.HOST) == published[sb.HOST]["digest"]

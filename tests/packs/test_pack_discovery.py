@@ -129,8 +129,9 @@ class PackDiscoveryTest(unittest.TestCase):
 
         self.assertGreaterEqual(len(executor_registry.list()), 51)
         # Orchestrators were folded into pack.yaml actions (schema_version 3):
-        # only actions opted in with metadata.local_orchestrator remain.
-        self.assertIn("h3_av.transform", orchestrator_registry.as_mapping())
+        # only actions opted in with metadata.local_orchestrator remain, and
+        # h3_av.transform, the last one, left with the steerable_motion pack.
+        self.assertEqual(orchestrator_registry.as_mapping(), {})
         self.assertIn("video_editing.cut", executor_registry.as_mapping())
         self.assertIn("moirae.moirae", executor_registry.as_mapping())
         self.assertIn("media.clip_extract", executor_registry.as_mapping())

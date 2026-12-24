@@ -11,7 +11,7 @@ from astrid.core.generation import entries
 from astrid.core.generation.preflight import GenerationReadinessError, require_generation_target_readiness
 
 
-def test_beta_matrix_covers_every_discovered_capability_and_declaration():
+def test_beta_matrix_covers_every_discovered_capability_and_declaration(steerable_motion_host):
     import yaml
 
     host = GenericPackHost(pack_roots=[Path("astrid/packs")])
@@ -24,11 +24,11 @@ def test_beta_matrix_covers_every_discovered_capability_and_declaration():
         if row.get("external_pack")
     }
     declaration = yaml.safe_load(
-        Path("astrid/packs/h3_av/extensions/vibecomfy.workflows/h3.yaml").read_text(encoding="utf-8")
+        (steerable_motion_host / "steerable_motion" / "extensions" / "vibecomfy.workflows" / "h3.yaml").read_text(encoding="utf-8")
     )["entries"][0]
     h3 = entries.find_entry("h3")
     assert h3 is not None
-    assert h3["contribution"] == "h3_av.h3"
+    assert h3["contribution"] == "steerable_motion.h3"
     assert h3["id"] == declaration["id"] == "h3"
     assert h3["kind"] == declaration["kind"] == "video"
     assert h3["modes"] == declaration["modes"] == ["i2v", "v2v", "video-edit"]
@@ -63,7 +63,7 @@ def test_music_duck_matrix_declares_its_runtime_dependencies():
     assert row["required_packages"] == ["numpy"]
 
 
-def test_beta_reference_family_preflight_is_truthful_on_this_machine():
+def test_beta_reference_family_preflight_is_truthful_on_this_machine(steerable_motion_host):
     host = GenericPackHost(pack_roots=[Path("astrid/packs")])
     host.discover()
     host.preflight()

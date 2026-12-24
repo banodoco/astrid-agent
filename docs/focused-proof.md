@@ -14,9 +14,9 @@ Push to `task/**`, or dispatch the workflow on a selected ref. The optional `ref
 
 ```bash
 gh workflow run focused-proof.yml --ref task/example \
-  -f selectors='tests/packs/h3_av/test_generation.py::test_unsupported_generation_requests_fail_at_admission[updates0-H3RequestError-request contains unsupported field(s): source]
-tests/packs/h3_av/test_generation.py tests/packs/h3_av/test_native_v2_contract.py' \
-  -f deselect='tests/packs/h3_av/test_generation.py::test_generation_assets_use_recipe_lock_revisions'
+  -f selectors='tests/core/generation/test_h3_local_job.py::test_job_runs_h3_build_and_after_outputs_once_each[public-job]
+tests/test_external_h3_upgrade.py tests/test_steerable_motion_migration.py' \
+  -f deselect='tests/test_external_h3_upgrade.py::test_a_reused_worker_drops_the_graph_of_the_replaced_bundle'
 ```
 
 The run uploads JUnit XML per selector, including failures when a report is produced. Ordinary file selectors keep the default marker exclusions. An explicit ordinary node (`::`) clears those exclusions for that selector only. Explicit deselections still apply.
