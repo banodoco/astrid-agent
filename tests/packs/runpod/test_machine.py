@@ -840,9 +840,10 @@ def test_paid_expiry_during_failure_reset_report_read_prevents_settlement(machin
         run_on_machine(c.machine, job, destination=job.scratch / "outputs", cancelled=lambda: False,
                        sleep=lambda s: None)
     assert c.read()["state"] == "cleanup_complete" and c.deletes == ["pod-1"]
-    # The expiry lands on the job's one report read, before the reset: the
-    # expired paid limit changed custody, so the pod is released, never settled.
-    assert c.read()["lease"]["ended"] == "custody_changed"
+    # The expiry lands on the job's one report read, before the reset: the exact
+    # lease's paid limit is exhausted, so the pod is released and deleted, never
+    # settled warm (the classification `machine.py` reserves for that case).
+    assert c.read()["lease"]["ended"] == "paid_limit_exhausted"
 
 
 def test_lost_reset_start_ack_keeps_exact_job_for_release_reconciliation(machine_case, monkeypatch):
