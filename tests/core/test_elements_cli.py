@@ -276,7 +276,13 @@ class ElementsCliTest(unittest.TestCase):
             pack_manifest = yaml.safe_load((pack_root / "demo" / "pack.yaml").read_text(encoding="utf-8"))
             self.assertEqual(
                 pack_manifest["rendering"]["widgets/spark"],
-                {"type": "element", "path": "rendering/elements/widgets/spark/element.yaml"},
+                {
+                    "type": "element",
+                    "path": "rendering/elements/widgets/spark/element.yaml",
+                    "resources": [
+                        {"kind": "implementation", "path": "rendering/elements/widgets/spark/component.tsx"}
+                    ],
+                },
             )
 
             # The scaffold is a real source: with the shared cache refreshed it
@@ -293,6 +299,39 @@ class ElementsCliTest(unittest.TestCase):
             )
             self.assertEqual(result, 0, stderr)
             self.assertIn("widgets/spark: ok", stdout)
+
+    def test_new_declares_the_component_as_a_pack_resource(self) -> None:
+        """A v3 scaffold must declare its implementation resource, or it cannot be admitted."""
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+
+        from tests.core.test_project_packs import FakeDocuments, FakeMedia
+
+        client = SimpleNamespace(documents=FakeDocuments(), media=FakeMedia())
+
+        @contextmanager
+        def connected():
+            yield client
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                packs.ROOT_ENV: str(Path(tmp) / "user-data"),
+                packs.ARTIFACT_ENV: str(Path(tmp) / "build-cache"),
+            }
+            with mock.patch.dict(os.environ, env), mock.patch.object(packs, "_open_client", connected):
+                context = packs.init_project_pack("realm", "project")
+                root = Path(context["packRoot"])
+
+                result, stdout, stderr = self.capture(["--pack-root", str(root), "new", "effect", "spark"])
+                self.assertEqual(result, 0, stderr)
+
+                pack_manifest = yaml.safe_load((root / "pack.yaml").read_text(encoding="utf-8"))
+                declaration = pack_manifest["rendering"]["effects/spark"]
+                self.assertIn(
+                    {"kind": "implementation", "path": "rendering/elements/effects/spark/component.tsx"},
+                    declaration.get("resources", []),
+                )
+                self.assertIn("rendering/elements/effects/spark/component.tsx", packs._resources(root)[1])
 
     def test_new_accepts_pack_root_after_the_subcommand(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

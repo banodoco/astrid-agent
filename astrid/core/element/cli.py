@@ -295,7 +295,7 @@ def _cmd_new(args: argparse.Namespace, registry: Any) -> int:
     _validate_element_id(element_id)
     kind = args.kind
     schema_version = payload.get("schema_version")
-    declaration: dict[str, str] | None = None
+    declaration: dict[str, Any] | None = None
     if schema_version == 3:
         # v3 packs project only declared descriptors: element files live under
         # rendering/ and pack.yaml names each one.
@@ -306,7 +306,11 @@ def _cmd_new(args: argparse.Namespace, registry: Any) -> int:
             raise ValueError(f"{manifest_path}: rendering must be an object")
         if declaration_key in rendering:
             raise ValueError(f"element {declaration_key!r} is already declared in {manifest_path}")
-        declaration = {"type": "element", "path": (relative / "element.yaml").as_posix()}
+        declaration = {
+            "type": "element",
+            "path": (relative / "element.yaml").as_posix(),
+            "resources": [{"kind": "implementation", "path": (relative / "component.tsx").as_posix()}],
+        }
         rendering[declaration_key] = declaration
         payload["rendering"] = rendering
     else:
