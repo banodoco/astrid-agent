@@ -271,3 +271,14 @@ def test_target_pack_is_import_clean_and_adds_no_capability_kind() -> None:
     # A target is data discovered from a manifest, not a fourth capability kind.
     assert CapabilityType is not None
     assert "target" not in str(CapabilityType).lower()
+
+
+def test_removing_one_pack_removes_exactly_its_own_discovery_index() -> None:
+    """Remove each pack and reopen prior takes: the indexes stay independent."""
+    operator_only = discover(extra_pack_roots=(str(OPERATOR_PACK),))
+    assert {record["pack_id"] for record in operator_only.operators} >= {"acme_ops"}
+    assert not [record for record in operator_only.targets if record["pack_id"] == "acme_camrig"]
+
+    target_only = discover(extra_pack_roots=(str(TARGET_PACK),))
+    assert {record["pack_id"] for record in target_only.targets} >= {"acme_camrig"}
+    assert not [record for record in target_only.operators if record["pack_id"] == "acme_ops"]
