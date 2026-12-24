@@ -2,6 +2,126 @@
 
 Explicit native requests and the public helper share the normal commit provider.
 Helper recovery uses the existing session/outbox and accepted Runtime history.
+
+Diagnosis (AG-B16d, the 19 ids below, at c878b2ed9; 19 failed, 0 passed in this
+workspace). The card's premise - that every id is the Runtime's "project pack
+compiled element descriptor is invalid" refusal - holds for the 11 C11 ids
+below, whose setup write that guard refuses. The other 8 are four different
+causes on the SDK/Runtime boundary; three of the five causes are product or
+Runtime side, and only C26 and C52 are the test's own fault. No assertion is
+changed here: C11, C53 and C54 need a Runtime or product fix, and C26 and C52
+would need one pinned expectation re-pinned each.
+
+C11 - 11 ids - RUNTIME SIDE (its write path refuses a shape the product resolves).
+  test_raw_element_only_refusal_is_atomic[legacy];
+  test_legacy_reselection_refuses_while_original_pin_params_succeed[None|params1];
+  test_legacy_same_selected_hold_reload_inverse_retry[False-{None,params1}-{None,existing1,existing2}];
+  test_legacy_unchanged_params_noop_needs_no_snapshot[params0|params1].
+  Each test drops `snapshot_object` from the admitted element (the legacy
+  admission: no portable snapshot) and asserts the element still resolves and
+  that the helper serves it without a snapshot, local disk or re-admission. The
+  product resolves that shape: astrid/core/element/project_packs.py:660 requires
+  `compiled` and reads the snapshot from the CAS by `snapshot_digest`
+  (:661-663), and resolve_admitted_element (:866-877) never reads the inline
+  snapshot. The Runtime refuses it at document write -
+  runtime_protocol/timeline_commit_inputs.py:313-318, "Refuse at document write
+  any compiled admission the Runtime would later list and serve", through
+  _compiled_descriptor (:280-295), which requires `snapshot_object` whenever
+  `compiled` is present - and again at commit (_project_pack_admission, :243).
+  Yet the Runtime's own reader calls that missing snapshot the legacy admission
+  (pack_snapshot_objects, :322: "missing means legacy admission"), so its write
+  path refuses what its model supports. The product's own legacy refusal is a
+  different shape - no `compiled` at all (project_packs.py:660, pinned by
+  tests/core/test_project_packs.py:361, whose _make_legacy writes the manifest
+  below the Runtime write). Verified by experiment: dropping `compiled` as well
+  (the faithful legacy admission, as the sibling proof does at
+  tests/sdk/test_timeline_selected_schema_runtime.py:946) lets the write through
+  and moves the failure to that product refusal ("Admitted element predates
+  compiled modules; re-admit the pack") - 1 id passes, 10 fail there - so the
+  tests must keep `compiled`, and the Runtime is the side to fix (or the tests
+  must build the document below the validated write, as _make_legacy does for
+  the manifest). A Runtime fix goes as a Runtime PR.
+
+C26 - 4 ids - TEST SIDE (stale expectation; deliberate product change 21 Nov).
+  test_public_helper_restart_exact_retry_later_head_inverse_redo[False|True-{None,public-element}].
+  For a differing intent ({'duration': 7}, another key, clip or head) the helper
+  now sends the held flight before refusing, so client.calls is 2, not 1, and the
+  flight is settled rather than untouched. The refusal itself is unchanged
+  (DomainResult code 'validation_error', "Acknowledged request identity has
+  different original intent"). The replay is deliberate:
+  astrid/sdk/timeline_elements.py:148-153 (_settle_held_flight, called at :282)
+  arrived with f2aed5993 (21 Nov, "Settle a lost-ack element flight before the
+  timeline head check"), whose own test pins it
+  (tests/core/test_timeline_element_placement.py::
+  test_lost_ack_flight_settles_before_a_fresh_edit_on_the_runtime_head asserts the
+  extra commit). This file's test predates that commit and still pins the
+  pre-change call count. Re-pinning the loop changes assertions, so it is the
+  orchestrator's call, not this card's.
+
+C51 - 1 id - PRODUCT SIDE (sync.py classification; the AG-B7 area).
+  test_public_helper_native_refusal_preserves_error_and_flight. The Runtime
+  answered a definite refusal (ForbiddenError, details={'reason':
+  'helper_authorization'}), but the helper reports code 'timeline_outcome_unknown'
+  and keeps the Runtime's code/message/details only under error.details['cause'].
+  astrid/sdk/timeline/sync.py:1631 counts an error as a definite refusal only when
+  details['status'] is in {conflict, refused, invalid}; a Runtime ForbiddenError
+  carries no status, so it falls through to CommitOutcomeUnknown (sync.py:1743),
+  whose comment keeps the flight "byte-for-byte retryable". Runtime evidence:
+  CommitRejected carries details.status, ForbiddenError
+  (runtime_protocol/errors.py:44, raised from the commit path at
+  runtime_protocol/timeline_commit_execution.py:556-561) does not. Same class as
+  AG-B7's "Opening a commit is refused with 'No reply could be verified'"; Plan
+  121 owns the overlapping sync.py failure handling, so this selector joins that
+  work rather than forking it.
+
+C52 - 1 id - TEST SIDE (stale message pin).
+  test_preexisting_element_hold_flight_retries_exact_body. pytest.raises(
+  WorkspaceClientError, match='lost acknowledgement') at line 866 meets
+  CommitOutcomeUnknown's presentation ("No reply could be verified; ...").
+  CommitOutcomeUnknown is a WorkspaceClientError subclass and the flight is still
+  retained and retried byte-for-byte, so the test's intent holds; only the message
+  it matches is stale. The wording is deliberate and pinned by f31564fd0 (27 Oct,
+  "structure commit outcomes and recover conflicts"), which added
+  tests/sdk/test_timeline_commit_wording.py and updated test_timeline_sync.py and
+  test_timeline_open_commit_v2.py without updating this file; the fixture's
+  ConnectionError message is the fixture's own, so the match pins the fixture, not
+  the product.
+
+C53 - 1 id - RUNTIME SIDE (a rebase refuses a capture prepared before the move).
+  test_acknowledged_rebased_lost_ack_restart_pagination_and_typed_intent. The
+  outbox flight is None because the helper's commit was refused, not lost: the
+  Runtime answered validation_error / invalid_records / "sequential command
+  metadata differs from the prepared candidate"
+  (runtime_protocol/timeline_commit_auth.py:3043, from
+  validate_sequential_capture at :3124). The fixture moves the head inside the
+  submit (client.before_submit, line 901), so the client's authenticated
+  sequential records were prepared against the pre-move head while the Runtime
+  re-prepares against the head it sees. The fixture wraps the refusal into
+  ApiError(409, details.status='refused') and the product then does what a
+  definite refusal requires - clears the flight and saves a pending record
+  (sync.py:1631-1700; the saved failure is in the outbox's pending_changes) -
+  while the test expects the Runtime to accept the batch as 'rebased'. The same
+  fixture pattern without a PARAM command is accepted as 'merged'
+  (test_public_helper_optional_session_rebases_over_disjoint_edit, line 634,
+  passes), so the refusal is specific to a PARAM-carrying rebase. A Runtime fix
+  goes as a Runtime PR; the deciding artifact is the Runtime's prepared records
+  against the capture's.
+
+C54 - 1 id - PRODUCT SIDE (the retained P1 declaration cannot be re-proved).
+  test_attached_selected_param_p1_survives_lost_ack_restart_and_undo. The
+  checkout refuses with TimelineEditError('selected pack params require exact
+  schema inputs (retained declaration): selected PARAM authority is unavailable')
+  where the test expects the retained bound ('10|16').
+  astrid/sdk/timeline/native_checkout.py:475 -> astrid/sdk/timeline_elements.py:91
+  -> _selected_param_authority.py:219 raises CommandError('selected PARAM
+  authority is unavailable') because the accepted-history walk cannot re-prove the
+  record's association (_association, :22-58: the bindings must equal the v1 shape
+  exactly unless physical_context (:150) detected v2). The same feature passes
+  through the helper path
+  (test_helper_retains_max10_after_max20_restart_and_explicit_revision_reselection,
+  line 979, asserts '10' in the message), so the accepted PARAM record this
+  checkout wrote is the one that cannot be re-proved - a product side fix, not a
+  re-pinned assertion.
 """
 from __future__ import annotations
 
