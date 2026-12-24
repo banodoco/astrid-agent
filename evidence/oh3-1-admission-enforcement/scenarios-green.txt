@@ -1,0 +1,19 @@
+module: /home/ec2-user/work/w3-agent/astrid/packs/h3_av/shared/contributions.py
+  ok      E14 empty footprint beside an observed transient mutate->restore patch  [ValueError: aa.ramp and patch_replace:dit/double_block/0: undeclared mutating capability observed at execution; remove one contribution or change the request.]
+  ok      E14 empty footprint beside an observed persistent mutation  [ValueError: aa.ramp and optimized_attention_override: undeclared mutating capability observed at execution; remove one contribution or change the request.]
+  ok      C7 the truthful override-slot name is admitted verbatim
+  ok      C7 a false object_patch label on the override slot is refused  [ValueError: ramp.patch and optimized_attention_override: object_patch:optimized_attention_override labels the attention override slot as a model path; remove one contribution or change the request.]
+  ok      E15 double_block/* beside double_block/3, both orders  [ValueError: zz.pack and aa.pack: zz.pack and aa.pack have incompatible writes to patch_replace:dit/double_block/3 and patch_replace:dit/double_block/*; remove one contribution or change the request.]
+  ok      E16 blocks.3.attn beside blocks.3.attn.forward, both orders  [ValueError: zz.pack and aa.pack: zz.pack and aa.pack have incompatible writes to forward_hook:dit.blocks.3.attn.forward and forward_hook:dit.blocks.3.attn; remove one contribution or change the request.]
+  ok      E18 two wrappers on one call without a declared order  [ValueError: zz.outer and aa.outer: zz.outer and aa.outer wrap sampler_sample without a declared order; remove one contribution or change the request.]
+  ok      E19 a forecasting wrapper beside an every-step consumer  [ValueError: turbo.steps and mmh3.forecast: mmh3.forecast declares may_skip_inner, so it can skip evaluations inside turbo.steps; remove one contribution or change the request.]
+  ok      E25 two shares on intersecting rows, both orders  [ValueError: zz.pack and aa.pack: zz.pack and aa.pack both share the attention rows; remove one contribution or change the request.]
+  ok      E25 two shares on disjoint blocks are admitted
+  ok      E17 the wrapper order is a function of the resources, not the pack id
+  ok      E20 a patch that installed but never ran reports zero fires
+  ok      E20 every admitted write is instrumented during execution
+  ok      E20 a moved boundary core function is refused by the backstop  [ValueError: comfy.samplers.sample: boundary core function changed under the admitted job; remove one contribution or change the request.]
+  ok      one canonical attention resource covers every attention home
+  ok      raw nodes are isolated from the declarative resources
+
+16/16 scenarios behave as the card requires

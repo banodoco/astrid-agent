@@ -1,0 +1,16 @@
+
+==================================== ERRORS ====================================
+________ ERROR collecting tests/core/pack/test_admission_enforcement.py ________
+ImportError while importing test module '/home/ec2-user/work/w3-red/tests/core/pack/test_admission_enforcement.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+../../.local/share/uv/python/cpython-3.13.18-linux-x86_64-gnu/lib/python3.13/importlib/__init__.py:88: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/core/pack/test_admission_enforcement.py:38: in <module>
+    from astrid.packs.h3_av.shared.contributions import (
+E   ImportError: cannot import name 'enforcement_plan' from 'astrid.packs.h3_av.shared.contributions' (/home/ec2-user/work/w3-red/astrid/packs/h3_av/shared/contributions.py)
+=========================== short test summary info ============================
+ERROR tests/core/pack/test_admission_enforcement.py
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+1 error in 1.04s

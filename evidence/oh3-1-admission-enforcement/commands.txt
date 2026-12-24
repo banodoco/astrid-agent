@@ -1,0 +1,36 @@
+# Exact commands for this evidence bundle. Run from a worktree root.
+# Python env: bash scripts/worker-env/agent-pytest.sh wraps <worktree>.env (Python 3.13).
+
+# 1. Green: the card's focused proof plus the module's own contract suite.
+bash scripts/worker-env/agent-pytest.sh -q tests/core/pack/test_admission_enforcement.py \
+                                           tests/packs/h3_av/test_provider_contributions.py
+#    -> 124 passed in 12.97s           (pytest-green.txt)
+
+bash scripts/worker-env/agent-pytest.sh -q --collect-only tests/core/pack/test_admission_enforcement.py
+#    -> 46 tests collected              (collect-only.txt)
+
+# 2. Red: same conditions on the base revision, in a scratch worktree.
+git worktree add --detach /tmp/oh31-red cd19cfe55
+ln -sfn "$PWD.env" /tmp/oh31-red.env
+cp tests/core/pack/test_admission_enforcement.py /tmp/oh31-red/tests/core/pack/
+mkdir -p /tmp/oh31-red/tests/packs/h3_av/fixtures
+cp tests/packs/h3_av/fixtures/canonical_provider.*.json /tmp/oh31-red/tests/packs/h3_av/fixtures/
+cp evidence/oh3-1-admission-enforcement/red-green-scenarios.py /tmp/oh31-red/
+cd /tmp/oh31-red
+bash scripts/worker-env/agent-pytest.sh -q tests/core/pack/test_admission_enforcement.py
+#    -> collection error: cannot import name 'enforcement_plan'   (pytest-red.txt)
+
+# 3. Red/green: the card's cases as one list, on both revisions.
+#    Each run needs only PYTHONPATH=<worktree> with the env's venv python.
+python red-green-scenarios.py                                # base revision
+#    -> 3/16 scenarios behave as the card requires; 4 API symbols absent   (scenarios-red.txt)
+python red-green-scenarios.py                                # this branch
+#    -> 16/16 scenarios behave as the card requires                        (scenarios-green.txt)
+
+# 4. Ruff on the changed Python files (repo config: line-length 100, select E4/E7/E9/F/I/BLE).
+python -m ruff check astrid/packs/h3_av/shared/contributions.py \
+                     tests/core/pack/test_admission_enforcement.py
+#    -> All checks passed!
+
+# 5. Cleanup.
+git worktree remove --force /tmp/oh31-red && rm -f /tmp/oh31-red.env

@@ -1,0 +1,20 @@
+module: /home/ec2-user/work/w3-red/astrid/packs/h3_av/shared/contributions.py
+absent public API: ['enforcement_plan', 'execution_counters', 'resource_of', 'verify_core_function_identity']
+  WRONG   E14 empty footprint beside an observed transient mutate->restore patch: wanted refuse, got hold
+  WRONG   E14 empty footprint beside an observed persistent mutation: wanted refuse, got hold
+  WRONG   C7 the truthful override-slot name is admitted verbatim: wanted hold, got refuse  [AttributeError: module 'astrid.packs.h3_av.shared.contributions' has no attribute 'resource_of']
+  WRONG   C7 a false object_patch label on the override slot is refused: wanted refuse, got hold
+  WRONG   E15 double_block/* beside double_block/3, both orders: wanted refuse, got hold
+  WRONG   E16 blocks.3.attn beside blocks.3.attn.forward, both orders: wanted refuse, got hold
+  WRONG   E18 two wrappers on one call without a declared order: wanted refuse, got hold
+  ok      E19 a forecasting wrapper beside an every-step consumer  [ValueError: mmh3.forecast: invalid H3 contribution at footprint.writes.0: Additional properties are not allowed ('may_skip_inner' was unexpected)]
+  ok      E25 two shares on intersecting rows, both orders  [ValueError: aa.pack: invalid H3 contribution at footprint.writes.0.mode: 'share' is not one of ['exclusive', 'additive', 'chain', 'single']]
+  WRONG   E25 two shares on disjoint blocks are admitted: wanted hold, got refuse  [ValueError: aa.pack: invalid H3 contribution at footprint.writes.0.mode: 'share' is not one of ['exclusive', 'additive', 'chain', 'single']]
+  WRONG   E17 the wrapper order is a function of the resources, not the pack id: wanted hold, got refuse  [AttributeError: module 'astrid.packs.h3_av.shared.contributions' has no attribute 'enforcement_plan']
+  WRONG   E20 a patch that installed but never ran reports zero fires: wanted hold, got refuse  [AttributeError: module 'astrid.packs.h3_av.shared.contributions' has no attribute 'execution_counters']
+  WRONG   E20 every admitted write is instrumented during execution: wanted hold, got refuse  [AttributeError: module 'astrid.packs.h3_av.shared.contributions' has no attribute 'enforcement_plan']
+  ok      E20 a moved boundary core function is refused by the backstop  [AttributeError: module 'astrid.packs.h3_av.shared.contributions' has no attribute 'verify_core_function_identity']
+  WRONG   one canonical attention resource covers every attention home: wanted hold, got refuse  [AttributeError: module 'astrid.packs.h3_av.shared.contributions' has no attribute 'resource_of']
+  WRONG   raw nodes are isolated from the declarative resources: wanted hold, got refuse  [AttributeError: module 'astrid.packs.h3_av.shared.contributions' has no attribute 'enforcement_plan']
+
+3/16 scenarios behave as the card requires; 4 API symbols absent
