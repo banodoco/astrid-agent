@@ -99,6 +99,15 @@ def known_entries(registry: Any = None, *, discovery: Any = None,
             rows.append({"pack": pack, "entry": row["id"], "kind": row["kind"], "modes": set(row["modes"])})
     except Exception:  # noqa: BLE001 - best-effort fallback; diagnostic at debug, never a user-facing traceback
         _logger.debug("Could not discover contributed workflow entries for generation defaults", exc_info=True)
+    try:
+        from astrid.core.extensions.registry import ExtensionRegistry
+        from astrid.core.generation import entries as workflow_entries
+
+        # A grouped author entry is a tool a pin can name, owned by the pack that declares it.
+        for row in workflow_entries.grouped_entries(registry=registry or ExtensionRegistry().load()):
+            rows.append({"pack": row["pack"], "entry": row["id"], "kind": row["kind"], "modes": set(row["modes"])})
+    except Exception:  # noqa: BLE001 - best-effort fallback; diagnostic at debug, never a user-facing traceback
+        _logger.debug("Could not discover grouped entries for generation defaults", exc_info=True)
     return rows
 
 
@@ -171,24 +180,43 @@ _DEFAULT_ORDERED_IDS = ordered_ids
 _DEFAULT_PINNED_ENTRY = pinned_entry
 
 
+# An entry id together with the pack that owns it. ``None`` for the pack means an owner the
+# caller could not qualify (a replaced ``ordered_ids``), which matches any pack.
+Owner = tuple[str | None, str]
+
+
+def _owners(kind: str, mode: str, pin: Owner | None, candidates: Iterable[Candidate]) -> tuple[Owner, ...]:
+    """The preference order of qualified owners for a slot: the pin, then pack defaults by priority."""
+    owners = [pin] if pin is not None else []
+    owners += [owner for owner in dict.fromkeys(
+        (c.pack, c.entry) for c in sorted((c for c in candidates if (c.kind, c.mode) == (kind, mode)),
+                                          key=lambda c: (-c.priority, c.pack, c.entry))) if owner not in owners]
+    return tuple(owners)
+
+
 def dispatch_ids(kind: str, mode: str, snapshot: settings.Snapshot, *, discovery: Any,
-                 automatic: bool) -> tuple[str | None, tuple[str, ...]]:
-    """Validate the slot pin and rank its defaults using this command's declarations."""
+                 automatic: bool) -> tuple[Owner | None, tuple[Owner, ...]]:
+    """Validate the slot pin and rank its defaults, each as ``(pack, entry)``, using this command's declarations.
+
+    The owner a pin names travels with its id, so two packs that offer one short id are never
+    confused between here and the submission that follows.
+    """
     if ordered_ids is not _DEFAULT_ORDERED_IDS or pinned_entry is not _DEFAULT_PINNED_ENTRY:
         pin = pinned_entry(kind, mode, snapshot) if automatic else None
-        return pin, ordered_ids(kind, mode, snapshot)
+        return (None, pin) if pin is not None else None, tuple((None, i) for i in ordered_ids(kind, mode, snapshot))
 
     slot = f"{kind}.{mode}"
     pin = snapshot.content.get("defaults", {}).get(slot)
     if pin is None:
-        return None, _order(kind, mode, None, pack_candidates())
+        return None, _owners(kind, mode, None, pack_candidates())
 
     from astrid.core.extensions.registry import ExtensionRegistry
 
     registry = ExtensionRegistry().load()
     candidates = pack_candidates(registry)
-    identifier = check_pin(slot, pin, known_entries(registry, discovery=discovery, candidates=candidates))["entry"]
-    return identifier if automatic else None, _order(kind, mode, identifier, candidates)
+    checked = check_pin(slot, pin, known_entries(registry, discovery=discovery, candidates=candidates))
+    owner = (checked["pack"], checked["entry"])
+    return (owner if automatic else None), _owners(kind, mode, owner, candidates)
 
 
 def _placement_name(placement: Mapping[str, Any], client: Any = None) -> tuple[str, str | None]:
@@ -211,7 +239,8 @@ def _readiness(resolved: Resolved, listed: list[dict[str, Any]],
     if resolved.entry is None:
         return {"ready": False, "reason": "no entry is resolved for this slot"}
     matches = [row for row in listed
-               if (row["id"], row["kind"], row["mode"]) == (resolved.entry, resolved.kind, resolved.mode)]
+               if (row["id"], row["kind"], row["mode"]) == (resolved.entry, resolved.kind, resolved.mode)
+               and row.get("pack") in (None, resolved.pack)]
     if not matches:
         return {"ready": False, "reason": "generate list has no row for this entry in this slot"}
     # A row for a scanned ComfyUI names its URL; the one a row gets when nothing was scanned names none.
