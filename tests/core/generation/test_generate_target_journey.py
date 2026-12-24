@@ -3,6 +3,59 @@
 Only ComfyUI is fake: the image fixture publishes a tiny PNG over HTTP;
 the H3 fixture uses the existing managed owner-session and synthetic AV server.
 The catalog, compiler, Runtime, host, receipt and publication are production code.
+
+AG-B17d diagnosis for the Release 18 process-control card (L12).  The card
+carries this module's remaining red id under AG-B17's process-control leak; it is
+a different cause, and the two are told apart by where the test stops.
+
+The id is
+``test_public_image_command_registers_view_bytes_and_canonical_receipt[catalog]``
+(14 of the 15 ids in this module pass).  It stops at line 234
+(``assert code == 0``) on a ``blocked`` envelope:
+
+    {"status": "blocked", "issues": [{"code": "input_rejected", "message":
+     "canonical workflow bundle could not be read: <vibecomfy>/ready_templates/
+     image/z_image_turbo.py: staged Python identity differs from intended
+     bundle"}]}
+
+Cause - a VibeComfy bundle identity mismatch on the staged snapshot:
+
+- ``astrid/sdk/generation.py:293`` ``_snapshot_generation_workflow`` copies the
+  canonical bundle to ``<scratch>/<name>.py`` (line 315), so
+  ``ready_templates/image/z_image_turbo.py`` becomes
+  ``<scratch>/z_image_turbo.py`` and the ``ready_templates/<category>/`` prefix
+  is gone; it then publishes the pair with ``_atomic_publish_pair(snapshot, ...)``
+  (line 341).
+- VibeComfy derives a workflow id from the source path
+  (``vibecomfy/templates.py:499`` ``_category_qualified_template_id``, which
+  needs ``path.parent.parent.name == "ready_templates"``).  Its staged-snapshot
+  fallback ``_declared_template_id`` (``vibecomfy/templates.py:508``) requires
+  ``provenance.ready_id``, and ``ready_templates/image/z_image_turbo.py``
+  declares only ``provenance={'source_workflow': ...}`` (43 of the 53 shipped
+  templates declare ``ready_id``; this is one of the 10 that do not).
+- So ``load_bundle(original).workflow.id`` is ``image/z_image_turbo`` while the
+  staged reload's is ``z_image_turbo``: the publisher validates the staged bytes
+  with ``load_scratchpad(staged, logical_path=snapshot)``
+  (``vibecomfy/workflow_bundle.py:3713``), and
+  ``vibecomfy/workflow_bundle.py:3716`` raises ``WorkflowBundleError("staged
+  Python identity differs from intended bundle")``, which
+  ``astrid/sdk/generation.py:346`` reports as the envelope above.
+
+The process-control leak stops elsewhere, so it is not this id's cause.  Forcing
+``platform.configure_process_control("sandbox")`` before the session moves the id
+to line 176 (``daemon = real_runtime()`` -> ``runtime_protocol/daemon.py:329``
+-> ``process_control.py:83`` -> ``platform.py:1210`` ``RuntimeError: process
+control is already sandbox; refusing to change it to strict``) and never to line
+234.  AG-B17's conftest fixture covers that failure; this id needs the identity
+fix instead - stage the snapshot under ``<scratch>/<category>/<name>.py``, give
+the pair the original as its logical path, or declare ``ready_id`` for
+``z_image_turbo``.
+
+Reproduced in this workspace against the pinned VibeComfy checkout: 1 failed
+(this id), 14 passed (238 s).  Under heavy machine load the sibling ``[saved]``
+id can also fail, but with ``Failed: Timeout (>120.0s) from pytest-timeout``
+rather than this envelope; it passed when the machine was idle.  No assertion
+changed.
 """
 from __future__ import annotations
 
