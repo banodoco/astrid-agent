@@ -96,6 +96,29 @@ class Source:
                       "digest": pack_digest(self.work / pack_id)} for pack_id in ids}}
 
 
+_HOST_MODULES = {"h3", "providers", "generation"}
+
+
+@pytest.fixture(autouse=True)
+def _no_host_on_the_import_path(monkeypatch):
+    """Install each collection as a fresh interpreter would: no earlier test's host on the path.
+
+    The consumer suite puts a snapshot host's root on ``sys.path`` and loads its ``h3``,
+    ``providers`` and ``generation`` modules; with those importable, the pack-import scan
+    rightly refuses the next host as a shadow. Monkeypatch restores both afterwards.
+    """
+    def hosts(entry: str) -> bool:
+        base = Path(entry or ".")
+        return (base / "h3").is_dir() and (base / "providers").is_dir() and (base / "generation").is_dir()
+
+    monkeypatch.setattr(sys, "path", [entry for entry in sys.path if not hosts(entry)])
+    for name in [n for n in sys.modules if n.split(".")[0] in _HOST_MODULES]:
+        monkeypatch.delitem(sys.modules, name)
+    yield
+    for name in [n for n in sys.modules if n.split(".")[0] in _HOST_MODULES]:
+        del sys.modules[name]
+
+
 @pytest.fixture
 def venue(tmp_path):
     source = Source(tmp_path / "repository")
