@@ -326,15 +326,25 @@ def _normalize_secrets(manifest: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _normalize_dependencies(manifest: dict[str, Any]) -> dict[str, list[str]]:
-    """Return structured dependencies as ``{python:[...], npm:[...], system:[...]}``."""
+    """Return structured dependencies as ``{packs:[...], python:[...], npm:[...], system:[...]}``."""
     deps_raw = manifest.get("dependencies")
     result: dict[str, list[str]] = {}
     if isinstance(deps_raw, dict):
-        for eco in ("python", "npm", "system"):
+        for eco in ("packs", "python", "npm", "system"):
             eco_deps = deps_raw.get(eco)
             if isinstance(eco_deps, list):
                 result[eco] = [str(d) for d in eco_deps if d]
     return result
+
+
+def _normalize_default_addons(manifest: dict[str, Any]) -> list[str]:
+    """Return the soft companion IDs, or an empty list when they are not declared."""
+    from astrid.pack_validation import default_addon_ids
+
+    try:
+        return list(default_addon_ids(manifest))
+    except ValueError:
+        return []
 
 
 def build_agent_index(*, pack_id: str | None = None) -> dict[str, Any]:
@@ -435,6 +445,9 @@ def _assemble_pack_entry(
     # Dependencies
     dependencies = _normalize_dependencies(manifest)
 
+    # Soft companions (offered together; never a reverse requirement)
+    default_addons = _normalize_default_addons(manifest)
+
     # Keywords
     kw_raw = manifest.get("keywords")
     keywords: list[str] = []
@@ -504,6 +517,7 @@ def _assemble_pack_entry(
         "required_context": required_context,
         "secrets": secrets,
         "dependencies": dependencies,
+        "default_addons": default_addons,
         "keywords": keywords,
         "capabilities": capabilities,
         "component_counts": component_counts,

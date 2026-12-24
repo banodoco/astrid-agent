@@ -16,7 +16,7 @@ import shutil
 import stat
 import sys
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -32,6 +32,7 @@ from astrid.core.pack.identity import _validate_pin, pack_digest, read_pin
 from astrid.core.pack.install import (
     _ID,
     _SHA,
+    BundleLayout,
     LockedPythonEnvironment,
     PackInstallError,
     _copy_folder,
@@ -43,6 +44,8 @@ from astrid.core.pack.install import (
     _sync_tree,
     _tree,
     install_pack,
+    projected_digest,
+    resolve_bundle,
 )
 from astrid.installer._pack_cleanup import remove_pack_tree
 from astrid.pack_build import build_pack_assets
@@ -1295,11 +1298,12 @@ def _same_tree_bytes(left: Path, right: Path) -> bool:
 
 def _plan_group_companions(*, hosts, paths, core_root, selected, selected_roots,
                            approved_pins, source, source_text, commit, origin,
-                           removed, include_bundled, stage_source):
+                           removed, include_bundled, stage_source, bundle=None):
     """Prepare a bounded approved-pin snapshot for the pure soft selector.
 
     Only the explicitly approved same-source ID list is staged, never a
     directory search for installable packs. The caller holds group custody.
+    An approved companion of a bundle is staged from its own source subpath.
     """
     from astrid.core.pack.defaults import _exact_pin, select_default_addons
 
@@ -1370,7 +1374,7 @@ def _plan_group_companions(*, hosts, paths, core_root, selected, selected_roots,
                     or (pack_id in installed_origins and not (
                         origin == "default" and installed_origins[pack_id] == "default"))):
                 continue
-            manifest, facts, _ = stage_source(pack_id, pack_id)
+            manifest, facts, _ = stage_source(pack_id, bundle.subpath(pack_id) if bundle is not None else pack_id)
             staged[pack_id] = (manifest, {
                 "repo": source_text, "commit": facts["commit"],
                 "digest_rule": "pack-tree-v1", "digest": facts["observed_digest"],
@@ -1398,6 +1402,7 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
                   toolchain: Mapping[str, Any] | None = None, remove: tuple[str, ...] = (),
                   intent: Literal["explicit", "defaults", "update", "rollback"] = "explicit",
                   reconcile_defaults: bool = False,
+                  bundle: BundleLayout | None = None,
                   refresh: Refresh | None = None,
                   consent: Callable[[Mapping[str, Any]], bool] | None = None,
                   on_prepared: Callable[[Mapping[str, Any]], None] | None = None,
@@ -1411,6 +1416,9 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
     are facts from this candidate collection plus explicitly selected host/core facts;
     installation never fetches an undeclared dependency or pack update.
     ``boundary`` is a trusted host observability hook, never pack code.
+    ``bundle`` is one resolved one-level source layout: every root must name
+    the subpath that layout resolved for its approved ID, and the host is
+    staged without the source collection that carries its children.
     All mutation callers must use this orchestration rather than composing
     multiple calls to the single-pack primitive against a live collection.
     """
@@ -1424,6 +1432,16 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
         raise PackInstallError("invalid_request", "Use disjoint valid install/removal ids and an explicit default origin.")
     for subpath in packs.values():
         _relative(subpath, root_ok=True)
+    if bundle is not None:
+        if not isinstance(bundle, BundleLayout):
+            raise PackInstallError("invalid_request", "A bundle install needs one resolved bundle layout.")
+        for pack_id, subpath in packs.items():
+            if pack_id not in bundle.pack_ids():
+                raise PackInstallError("invalid_request", f"Bundle {bundle.source} has no approved pack {pack_id}.")
+            if subpath != bundle.subpath(pack_id):
+                raise PackInstallError(
+                    "path_mismatch",
+                    f"Pack {pack_id} must be staged from {bundle.subpath(pack_id)!r}, the bundle subpath of its approved ID.")
     origin = origin or ("folder" if revision is None else "user")
     # Freeze caller-owned inputs before any external operation.
     builds = json.loads(_json(dict(builds or {})))
@@ -1489,6 +1507,9 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
             companion_selection = None
             companion_host_seals = {}
 
+            def source_omissions(pack_id):
+                return bundle.omissions(pack_id) if bundle is not None else ()
+
             def stage_source(pack_id, subpath):
                 nonlocal commit
                 if pack_id in staged_sources:
@@ -1498,14 +1519,18 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
                 prepared.mkdir()
                 payload = prepared / pack_id
                 payload.mkdir()
+                # A bundle host is staged without its source collection; an
+                # ordinary install passes no omission at all.
+                omissions = source_omissions(pack_id)
+                options = {"omit": omissions} if omissions else {}
                 if revision is None:
                     folder = _directory(Path(source) / subpath)
                     if candidate.is_relative_to(folder) or root.is_relative_to(folder):
                         raise PackInstallError("unsafe_path", "Source folder cannot contain the collection or staging directory.")
-                    _copy_folder(folder, payload)
+                    _copy_folder(folder, payload, **options)
                 else:
                     tree_info: dict[str, str] = {}
-                    observed = _fetch_tree(prepared, source_text, commit, subpath, payload, tree_info)
+                    observed = _fetch_tree(prepared, source_text, commit, subpath, payload, tree_info, **options)
                     provenance[pack_id] = {"repository": source_text, "revision": observed,
                                            "tree": tree_info.get("tree"), "subpath": subpath}
                     if index and observed != commit:
@@ -1532,7 +1557,7 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
                     selected_roots=tuple(Path(p).expanduser().resolve() for p in selected_roots),
                     approved_pins=approved_pins, source=source, source_text=source_text,
                     commit=commit, origin=origin, removed=tombstones | set(remove),
-                    include_bundled=intent == "defaults", stage_source=stage_source)
+                    include_bundled=intent == "defaults", stage_source=stage_source, bundle=bundle)
                 extra_ids = set(companion_selection.pack_ids) - set(packs)
                 for pack_id in sorted(extra_ids):
                     pin = approved_pins[pack_id]
@@ -1632,6 +1657,7 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
                             remove_pack_tree(target)
                     private_options["before_swap"] = discard_private_previous
                 install_pack(source=source, pack_id=pack_id, revision=commit, subpath=subpath, origin=origin,
+                             omit=source_omissions(pack_id),
                              expected_digest=expected_digests.get(pack_id), packs_root=candidate,
                              selected=facts, release_pins=release_pins, import_contract=contract,
                              python_environment=_running_interpreter_environment(packages), **private_options)
@@ -1692,7 +1718,8 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
                     raise PackInstallError("user_cancelled", "The pack update was not committed because consent was not given.")
                 if revision is None:
                     for pack_id, subpath in packs.items():
-                        if pack_digest(_directory(Path(source) / subpath)) != identities[pack_id][0]:
+                        if projected_digest(_directory(Path(source) / subpath),
+                                            omit=source_omissions(pack_id)) != identities[pack_id][0]:
                             raise PackInstallError("pin_mismatch", "Local source changed after consent; retry the group transaction.")
             for pack_id in sorted(packs):
                 # install_pack may retain an identical source/PIN. Every named
@@ -1789,7 +1816,7 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
             if consent is not None and revision is None:
                 for pack_id, subpath in packs.items():
                     source_pack = _directory(Path(source) / subpath)
-                    if pack_digest(source_pack) != identities[pack_id][0]:
+                    if projected_digest(source_pack, omit=source_omissions(pack_id)) != identities[pack_id][0]:
                         raise PackInstallError("pin_mismatch", "Local source changed after consent; retry the group transaction.")
             for request, result, admitted_revision in build_records:
                 _verify_artifacts(request, result, committed_revision=admitted_revision)
@@ -1841,6 +1868,20 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
     pending = _refresh(root, state["refresh"], refresh)
     mark("refreshed")
     return GroupResult(tx, state["revision"], changed_ids, committed_paths, pending, candidate, companion_selection)
+
+
+def install_bundle(*, source: str | Path, packs_root: str | Path, revision: str | None = None,
+                   pack_ids: Iterable[str] = (), **group_options: Any) -> GroupResult:
+    """Install one reviewed bundle: its host, plus only the approved children named.
+
+    The one-level source layout is resolved from the bundle itself, so an
+    approved ID is never assumed to be a source path. A direct checkout without
+    approved pins offers the host alone; naming a child installs it beside the
+    host. Everything else is the ordinary group transaction.
+    """
+    layout = resolve_bundle(source, revision=revision)
+    return install_group(source=layout.source, revision=layout.revision, packs=layout.roots(pack_ids),
+                         bundle=layout, packs_root=packs_root, **group_options)
 
 
 def rollback_group(*, packs_root: str | Path, pack_ids: tuple[str, ...] | list[str] | None = None,
@@ -2117,6 +2158,7 @@ def rollback_group(*, packs_root: str | Path, pack_ids: tuple[str, ...] | list[s
     return GroupResult(tx, new_state["revision"], changed_ids, committed_paths, pending, candidate)
 
 
-__all__ = ["install_group", "rollback_group", "read_group", "read_retired_group", "retry_refresh", "refresh_pending", "group_read_lock",
+__all__ = ["install_group", "install_bundle", "rollback_group", "read_group", "read_retired_group", "retry_refresh",
+           "refresh_pending", "group_read_lock",
            "collection_write_custody",
            "GroupResult", "GroupSnapshot", "GroupCommitError"]

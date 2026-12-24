@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from astrid.core.pack.defaults import _requested_pack_ids
-from astrid.core.pack.install import PackInstallError
+from astrid.core.pack.install import BundleLayout, PackInstallError
 from astrid.core.pack.manifest import load_manifest_mapping
 from astrid.core.pack.transaction import GroupResult, install_group
 
@@ -26,6 +26,26 @@ def release_pins(manifest: Mapping[str, Any]) -> dict[str, dict[str, str]]:
     """The compatibility snapshot of the manifest's validated default list."""
     _source, revision, packs, digests = _default_pins(manifest)
     return {pack_id: {"commit": revision, "digest": digests[pack_id]} for pack_id in packs}
+
+
+def bundle_release_pins(layout: BundleLayout, *, repo: str, commit: str) -> dict[str, dict[str, str]]:
+    """The flat release pins for one bundle's generated release tree.
+
+    A bundle is flattened before release, so every approved pack is pinned at
+    its own top-level path and the release pin schema is unchanged: one
+    repository and revision, with each pack's projected digest. The layout
+    stays the authority for which packs are approved.
+    """
+    if (not isinstance(repo, str) or not repo.strip()
+            or not isinstance(commit, str) or not _SHA.fullmatch(commit)):
+        raise PackInstallError("invalid_release_manifest", "Flat release pins need one repository and a full commit.")
+    missing = sorted(pack_id for pack_id in layout.pack_ids() if pack_id not in layout.digests)
+    if missing:
+        raise PackInstallError("invalid_release_manifest",
+                               f"Bundle layout has no projected digest for: {', '.join(missing)}.")
+    return {pack_id: {"repo": repo.strip(), "commit": commit, "digest_rule": "pack-tree-v1",
+                      "digest": layout.digests[pack_id]}
+            for pack_id in layout.pack_ids()}
 
 
 def installed_release_manifest(*, selected: bool = True) -> tuple[Path, dict[str, Any]] | None:
@@ -256,5 +276,5 @@ def install_release_manifest(*, manifest: str | Path | Mapping[str, Any], packs_
     )
 
 
-__all__ = ["load_release_manifest", "install_release_manifest", "release_pins",
+__all__ = ["load_release_manifest", "install_release_manifest", "release_pins", "bundle_release_pins",
            "installed_release_manifest", "installed_release_pins"]

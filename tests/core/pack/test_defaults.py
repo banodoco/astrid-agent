@@ -391,3 +391,83 @@ def test_h3_nkd_default_selection_and_opt_out():
     assert result.pack_ids == ()
     assert result.skipped == tuple(sorted((
         *unpinned, ("steerable_motion", "nkd", "missing_approved_pin"))))
+
+
+def _index_from(root: Path, *pack_ids: str) -> dict:
+    """The agent-index facts the relationship view reads, derived from the fixture manifests."""
+    from astrid.core.pack import load_pack_manifest
+
+    rows = []
+    for pack_id in pack_ids:
+        data = load_pack_manifest(root / pack_id / "pack.yaml").to_dict()
+        agent = data.get("agent", {})
+        rows.append({"pack_id": pack_id, "dependencies": data.get("dependencies", {}),
+                     "default_addons": data.get("default_addons", []),
+                     "normal_entrypoints": agent.get("normal_entrypoints", [])})
+    return {"packs": rows}
+
+
+def _empty_registry(tmp_path: Path, monkeypatch):
+    """A registry with no points and no contributions; the real config is never read."""
+    from astrid.core.extensions import registry as reg
+    from astrid.core.extensions.registry import ExtensionRegistry
+
+    monkeypatch.setattr(reg, "disabled_ids", lambda: frozenset())
+    return ExtensionRegistry(roots=[], sdk_root=tmp_path / "no-sdk" / "extensions",
+                             discover=lambda **_: [])
+
+
+def test_relationship_view_projects_the_admitted_group(repo, packs_root, tmp_path, monkeypatch):
+    from astrid.core.pack.relationships import build_relationship_view
+
+    manifest_path = repo.work / "default_one" / "pack.yaml"
+    manifest_path.write_text(
+        manifest_path.read_text() + "default_addons: [default_two]\n"
+        "agent: {normal_entrypoints: [default_one.run]}\n", encoding="utf-8")
+    repo.publish()
+    data = repo.defaults_manifest(("default_one", "default_two"))
+    data["requested_packs"] = ["default_one"]
+    install_defaults(data, packs_root=packs_root, python_packages={})
+
+    view = build_relationship_view(
+        packs_root=packs_root, registry=_empty_registry(tmp_path, monkeypatch),
+        index=_index_from(repo.work, "default_one", "default_two"))
+    packs = {row["pack_id"]: row for row in view["packs"]}
+
+    assert view["revision"] == 1 and view["transaction_id"]
+    assert {pid for pid, row in packs.items() if row["installed"]} == {"default_one", "default_two"}
+    assert packs["default_one"]["recommends"] == ["default_two"]
+    assert packs["default_two"]["recommended_by"] == ["default_one"]
+    assert packs["default_one"]["public_entries"] == [{"id": "default_one.run", "active": True}]
+    assert packs["default_two"]["public_entries"] == []
+    for pack_id in ("default_one", "default_two"):
+        pin = read_pin(packs_root / pack_id / "PIN")
+        assert packs[pack_id]["origin"] == pin["origin"] == "default"
+        assert packs[pack_id]["commit"] == repo.commit
+        assert packs[pack_id]["digest"] == pin["digest"]
+    assert view["problems"] == []
+
+
+def test_two_hosts_share_one_installed_companion_identity(repo, packs_root, tmp_path, monkeypatch):
+    from astrid.core.pack.relationships import build_relationship_view
+
+    repo.write_pack("shared_toolkit", "shared toolkit\n")
+    for pack_id in ("default_one", "default_two"):
+        path = repo.work / pack_id / "pack.yaml"
+        path.write_text(path.read_text() + "default_addons: [shared_toolkit]\n", encoding="utf-8")
+    repo.publish()
+    data = repo.defaults_manifest(("default_one", "default_two", "shared_toolkit"))
+    data["requested_packs"] = ["default_one", "default_two"]
+    result = install_defaults(data, packs_root=packs_root, python_packages={})
+    assert set(result.paths) == {"default_one", "default_two", "shared_toolkit"}
+
+    view = build_relationship_view(
+        packs_root=packs_root, registry=_empty_registry(tmp_path, monkeypatch),
+        index=_index_from(repo.work, "default_one", "default_two", "shared_toolkit"))
+    rows = view["packs"]
+    assert [row["pack_id"] for row in rows].count("shared_toolkit") == 1
+    toolkit = next(row for row in rows if row["pack_id"] == "shared_toolkit")
+    assert toolkit["installed"] is True
+    assert toolkit["recommended_by"] == ["default_one", "default_two"]
+    assert toolkit["requires"] == [] and toolkit["required_by"] == []
+    assert set(read_group(packs_root).paths) == {"default_one", "default_two", "shared_toolkit"}
