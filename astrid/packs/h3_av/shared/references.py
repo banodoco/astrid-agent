@@ -17,10 +17,11 @@ Four things live here, and nothing else:
   an undeclared slot is refused as an arbitrary latent output. An asset may be
   bound to **any** lowering kind, not only ``model``.
 * **The occurrence registry with typed projections.** Identity and
-  representation are separate. One occurrence has one stable identity and
-  projects into the tokenizer, conditioning, packed layout and host continuation;
-  each projection declares its coordinate system, placement, ordering, token cost
-  and collision domain. Timed edits run **before encode**, the layout is packed
+  representation are separate. One occurrence has one stable identity, owned by
+  the pack that declares it, and projects into the tokenizer, conditioning,
+  packed layout and host continuation; each projection declares its coordinate
+  system, placement, ordering, token cost and collision domain. Timed edits run
+  **before encode**, the layout is packed
   **once and frozen**, and nothing rebuilds it later. Equal timestamps in
   unrelated collision domains are never collapsed, and duplicate declarations are
   retained as takes rather than silently truncated.
@@ -267,12 +268,15 @@ class Projection:
 
 @dataclass(frozen=True)
 class ReferenceOccurrence:
-    """One declared reference occurrence: an asset, an occurrence label and its projections.
+    """One declared reference occurrence: its declaring pack, asset, label and projections.
 
     The occurrence label is the author's name for *this* use of the asset, so the
-    same asset declared under two labels is two identities and never one.
+    same asset declared under two labels is two identities and never one. The
+    name is the declaring pack's own: two packs using the same asset and label
+    are two identities as well.
     """
 
+    pack: str
     asset: str
     occurrence: str
     source: str
@@ -280,6 +284,7 @@ class ReferenceOccurrence:
     at_seconds: float | None = None
 
     def __post_init__(self) -> None:
+        _name(self.pack, 'occurrence pack')
         _name(self.asset, 'occurrence asset')
         _name(self.occurrence, 'occurrence label')
         object.__setattr__(self, 'projections', tuple(self.projections))
@@ -397,10 +402,11 @@ class ReferenceOccurrenceRegistry:
     """The occurrence registry: identity, typed projections and holds.
 
     Identity and representation are separate. An occurrence's identity is derived
-    from its asset, its occurrence label and nothing else — never from its
-    position — so it survives declaration reorder, removal and retry. Each
-    projection carries its own representation. The layout is packed once and
-    frozen; a declaration after that is refused rather than silently rebuilt.
+    from its declaring pack, its asset and its occurrence label and nothing else
+    — never from its position — so it survives declaration reorder, removal and
+    retry. Each projection carries its own representation. The layout is packed
+    once and frozen; a declaration after that is refused rather than silently
+    rebuilt.
     """
 
     def __init__(self, *, stage: str = 'pack', hold_ticks: int | None = None) -> None:
@@ -415,11 +421,12 @@ class ReferenceOccurrenceRegistry:
     # -- identity --
 
     @staticmethod
-    def identity(asset: str, occurrence: str) -> str:
-        """The stable occurrence id: asset plus occurrence label, never an index."""
+    def identity(pack: str, asset: str, occurrence: str) -> str:
+        """The stable occurrence id: pack, asset and occurrence label, never an index."""
+        _name(pack, 'occurrence pack')
         _name(asset, 'occurrence asset')
         _name(occurrence, 'occurrence label')
-        return f'{asset}~{occurrence}'
+        return f'{pack}/{asset}~{occurrence}'
 
     @property
     def stage(self) -> str:
@@ -433,12 +440,13 @@ class ReferenceOccurrenceRegistry:
     def declare(self, occurrence: ReferenceOccurrence) -> str:
         """Declare an occurrence and return its stable identity.
 
-        Declaring the same occurrence again is a **retry**: the identity is
-        unchanged and the prior take is retained rather than truncated.
+        The same pack declaring the same asset and label again is a **retry**: the
+        identity is unchanged and the prior take is retained rather than
+        truncated. Another pack's declaration is a separate identity.
         """
         self._frozen()
         admit_source(occurrence.source, self._stage)
-        identity = self.identity(occurrence.asset, occurrence.occurrence)
+        identity = self.identity(occurrence.pack, occurrence.asset, occurrence.occurrence)
         takes = self._takes.setdefault(identity, [])
         takes.append(Take(identity, len(takes) + 1, occurrence))
         if identity not in self._order:

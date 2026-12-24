@@ -48,8 +48,8 @@ def projection(mechanism, *, placement=None, order=0, token_cost=0, domain='vide
                       coordinate_system)
 
 
-def occurrence(asset, label, *, source='video', at_seconds=None, projections=None):
-    return ReferenceOccurrence(asset, label, source,
+def occurrence(asset, label, *, pack='pack-a', source='video', at_seconds=None, projections=None):
+    return ReferenceOccurrence(pack, asset, label, source,
                                tuple(projections) if projections is not None
                                else (projection('conditioning'),),
                                at_seconds)
@@ -128,6 +128,45 @@ def test_e09_two_occurrences_of_one_asset_do_not_collide_in_the_packed_layout():
     layout = registry.pack()
     assert {row.occurrence_id for row in layout.references} == set(registry.identities())
     assert len(layout.references) == 2
+
+
+# --- two packs, one asset and label -- two identities, order-independent -------
+
+def q3_declarations():
+    """RS1.8 Q3: two packs name the same asset and label, at different costs."""
+    return (
+        occurrence('shared-asset', 'subject-a', pack='pack-a',
+                   projections=[projection('tokenizer', token_cost=5, domain='text')]),
+        occurrence('shared-asset', 'subject-a', pack='pack-b',
+                   projections=[projection('tokenizer', token_cost=9, domain='text')]),
+    )
+
+
+@pytest.mark.parametrize('order', [(0, 1), (1, 0)], ids=['a-then-b', 'b-then-a'])
+def test_two_packs_using_one_asset_and_label_both_pack(order):
+    declarations = q3_declarations()
+    registry = ReferenceOccurrenceRegistry()
+    identities = [registry.declare(declarations[index]) for index in order]
+
+    assert len(set(identities)) == 2
+    assert [len(registry.takes(identity)) for identity in identities] == [1, 1]
+    layout = registry.pack()
+    assert [(row.occurrence_id, row.token_cost) for row in layout.references] == [
+        ('pack-a/shared-asset~subject-a', 5),
+        ('pack-b/shared-asset~subject-a', 9),
+    ]
+    assert layout.packed_tokens == 14
+
+
+def test_two_packs_using_one_asset_and_label_pack_identically_in_both_orders():
+    first, second = q3_declarations()
+    forward, backward = ReferenceOccurrenceRegistry(), ReferenceOccurrenceRegistry()
+    for entry in (first, second):
+        forward.declare(entry)
+    for entry in (second, first):
+        backward.declare(entry)
+
+    assert forward.pack() == backward.pack()
 
 
 # --- E10 duplicate assets, removal and retry ----------------------------------
