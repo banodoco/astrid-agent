@@ -64,9 +64,11 @@ SOURCE_AVAILABILITY = {
     'conditioning': 'encode',
 }
 
-# A lowering may carry any of these kinds. The wire format admits an asset only
-# on a ``model`` lowering; this contract admits one on every kind, because a
-# reference is bound where it is consumed rather than where it is loaded.
+# A lowering may carry any of these kinds, and an asset binds to a lowering of
+# any of them: this is the one admission rule for a lowering's asset and its
+# slots, frozen by ``RS1.9``. The wire format's ``model``-only asset rule was
+# deleted rather than kept beside it, so a reference is bound where it is
+# consumed rather than where it is loaded.
 LOWERING_KINDS = ('model', 'conditioning', 'reference', 'clip', 'vae', 'video')
 
 # The four mechanisms one occurrence projects into, in the host-fixed order the

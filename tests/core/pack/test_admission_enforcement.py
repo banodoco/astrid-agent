@@ -332,23 +332,25 @@ def test_a_fire_counter_reports_a_patch_that_installed_but_never_ran():
     snapshot = admit([provider('turbo.steps', [{'surface': SAMPLER_WRAP, 'mode': 'chain'}])],
         selected=['turbo.steps'], job_facts={'steps': 1})
     counters = execution_counters(snapshot)
-    assert counters.installed == (SAMPLER_WRAP,)
+    assert counters.installed == (('turbo.steps', SAMPLER_WRAP),)
     report = counters.report()
-    assert report['fired'] == {}
-    assert report['never_ran'] == [SAMPLER_WRAP]
-    assert report['findings'] == [f'{SAMPLER_WRAP}: installed but never ran']
+    assert report['fired'] == []
+    assert report['never_ran'] == [{'owner': 'turbo.steps', 'surface': SAMPLER_WRAP}]
+    assert report['findings'] == [f'turbo.steps {SAMPLER_WRAP}: installed but never ran']
 
 
 def test_a_recorded_fire_reports_the_surface_as_run():
     snapshot = admit([provider('turbo.steps', [{'surface': SAMPLER_WRAP, 'mode': 'chain'}])],
         selected=['turbo.steps'], job_facts={'steps': 1})
     counters = execution_counters(snapshot)
-    counters.record(SAMPLER_WRAP)
-    counters.record(SAMPLER_WRAP)
-    assert counters.report() == {'installed': [SAMPLER_WRAP], 'fired': {SAMPLER_WRAP: 2},
-                                 'never_ran': [], 'findings': []}
+    counters.record('turbo.steps', SAMPLER_WRAP)
+    counters.record('turbo.steps', SAMPLER_WRAP)
+    assert counters.report() == {
+        'installed': [{'owner': 'turbo.steps', 'surface': SAMPLER_WRAP}],
+        'fired': [{'owner': 'turbo.steps', 'surface': SAMPLER_WRAP, 'count': 2}],
+        'never_ran': [], 'findings': []}
     with pytest.raises(ValueError, match='admission did not instrument this surface'):
-        counters.record('object_patch:never.declared')
+        counters.record('turbo.steps', 'object_patch:never.declared')
 
 
 def test_every_admitted_write_is_instrumented():
@@ -1113,3 +1115,130 @@ def test_an_ordinary_write_carries_no_forecasting_flag():
     assert writes_of(snapshot, 'aa.patch') == [
         {'surface': SAMPLER_WRAP, 'mode': 'chain', 'scope': 'global'}]
     assert [row['may_skip_inner'] for row in enforcement_plan(snapshot)['operations']] == [False]
+
+
+# --------------------------------------------------------------------------- #
+# Plan 151 `RS1` finding 9: one admission rule for a lowering, and it admits
+# `E12` and `E13` through `assemble_snapshot`. The wire format's `model`-only
+# asset rule is deleted rather than kept beside `references.admit_lowering`.
+# --------------------------------------------------------------------------- #
+
+NODES = [{'repository': 'https://example.org/fixture/comfy-nodes.git', 'commit': 'a' * 40,
+          'classes': ['FixtureConditioning']}]
+LOADER = {'repository': NODES[0]['repository'], 'commit': NODES[0]['commit'],
+          'class': 'FixtureConditioning', 'input': 'asset', 'output': 'IMAGE'}
+MULTI_OUTPUT_PORTS = {'conditioning': 'CONDITIONING', 'output': 'CONDITIONING',
+                      'latents': 'LATENT', 'mask': 'MASK'}
+ASSET_PORTS = {'conditioning': 'CONDITIONING', 'asset_in': 'CONDITIONING', 'output': 'CONDITIONING'}
+
+
+def lowering_of(snapshot, identifier):
+    """The sealed lowering of ``identifier``, read from the frozen document."""
+    return next(row for row in snapshot.as_dict()['providers']
+                if row['id'] == identifier)['fields']['lowerings'][0]
+
+
+def conditioning_lowering(**overrides):
+    """One data-only conditioning lowering on the fixture node."""
+    return {'id': 'fixture', 'socket': 'conditioning',
+            'node': {'repository': NODES[0]['repository'], 'commit': NODES[0]['commit'],
+                     'class': 'FixtureConditioning'},
+            'inputs': {'conditioning': {'source': 'conditioning'}},
+            'outputs': ['output'], 'output': 'output', 'stage': 'per_branch', **overrides}
+
+
+def test_e12_a_multi_output_lowering_is_admitted_all_or_nothing():
+    """RS1.9 / E12 — the lowering returns exactly its declared slots, nothing else."""
+    snapshot = admit([provider('mmh3.reference', [], nodes=NODES, ports=MULTI_OUTPUT_PORTS,
+        lowerings=[conditioning_lowering(outputs=['output', 'latents', 'mask'])])],
+        selected=['mmh3.reference'], job_facts={'steps': 1})
+    sealed = lowering_of(snapshot, 'mmh3.reference')
+    assert sealed['outputs'] == ['output', 'latents', 'mask']
+    assert sealed['output'] == 'output'
+
+
+def test_e12_a_selected_output_the_lowering_did_not_declare_refuses_it():
+    """RS1.9 / E12 — a partial result is refused: only a declared slot may be selected."""
+    with pytest.raises(ValueError, match='selected output does not match the conditioning socket'):
+        admit([provider('mmh3.reference', [], nodes=NODES, ports=MULTI_OUTPUT_PORTS,
+            lowerings=[conditioning_lowering(outputs=['output'], output='latents')])],
+            selected=['mmh3.reference'], job_facts={'steps': 1})
+
+
+def test_e13_an_asset_on_a_non_model_lowering_is_admitted():
+    """RS1.9 / E13 / P12 — the `model`-only asset rule is deleted, not kept beside the contract."""
+    snapshot = admit([provider('mmh3.reference', [], nodes=NODES, ports=ASSET_PORTS,
+        parameters_schema={'type': 'object', 'additionalProperties': False,
+                           'properties': {'ref': {'type': 'string'}}},
+        lowerings=[conditioning_lowering(inputs={'conditioning': {'source': 'conditioning'},
+            'asset_in': {'admitted_asset': 'ref', 'expected_type': 'CONDITIONING',
+                         'loader': dict(LOADER)}})])],
+        selected=['mmh3.reference'], job_facts={'steps': 1})
+    sealed = lowering_of(snapshot, 'mmh3.reference')
+    assert sealed['socket'] == 'conditioning'
+    assert sealed['inputs']['asset_in']['admitted_asset'] == 'ref'
+
+
+def test_e13_an_asset_binding_still_needs_a_declared_parameter():
+    """RS1.9 — one rule, not none: an asset binds to a declared parameter or it refuses."""
+    with pytest.raises(ValueError, match='asset input requires a declared parameter'):
+        admit([provider('mmh3.reference', [], nodes=NODES, ports=ASSET_PORTS,
+            lowerings=[conditioning_lowering(inputs={'conditioning': {'source': 'conditioning'},
+                'asset_in': {'admitted_asset': 'ref', 'expected_type': 'CONDITIONING',
+                             'loader': dict(LOADER)}})])],
+            selected=['mmh3.reference'], job_facts={'steps': 1})
+
+
+# --------------------------------------------------------------------------- #
+# Plan 151 `RS1` finding 10: the report names each owner and surface that never
+# ran, which the per-control receipt needs. Two owners on one surface with one
+# recorded fire must both be reported, the non-firing one as never-ran.
+# --------------------------------------------------------------------------- #
+
+def test_rs110_the_report_names_each_owner_that_never_ran():
+    """RS1.10 / P9 — one fire on a shared surface must not hide the other owner."""
+    snapshot = admit([provider('aa.pull', [{'surface': EXACT_BLOCK, 'mode': 'pull'}]),
+                      provider('zz.pull', [{'surface': EXACT_BLOCK, 'mode': 'pull'}])],
+                     selected=['aa.pull', 'zz.pull'], job_facts={'steps': 1})
+    counters = execution_counters(snapshot)
+    assert counters.installed == (('aa.pull', EXACT_BLOCK), ('zz.pull', EXACT_BLOCK))
+    counters.record('aa.pull', EXACT_BLOCK)
+    report = counters.report()
+    assert report['fired'] == [{'owner': 'aa.pull', 'surface': EXACT_BLOCK, 'count': 1}]
+    assert report['never_ran'] == [{'owner': 'zz.pull', 'surface': EXACT_BLOCK}]
+    assert report['findings'] == [f'zz.pull {EXACT_BLOCK}: installed but never ran']
+    with pytest.raises(ValueError, match='admission did not instrument this surface'):
+        counters.record('aa.pull', 'patch_replace:dit/double_block/9')
+
+
+# --------------------------------------------------------------------------- #
+# Plan 151 `RS1` finding 11: an observed write is accepted only when a
+# declaration fully contains it. The comparison was symmetric, so a narrow
+# declaration vouched for a broader write (P10).
+# --------------------------------------------------------------------------- #
+
+BROADER_BLOCK = 'patch_replace:dit'
+BROADER_WEIGHT = 'weights:diffusion_model'
+
+
+@pytest.mark.parametrize('declared,mode,observed', [
+    pytest.param(EXACT_BLOCK, 'exclusive', BROADER_BLOCK, id='P10-narrow-block'),
+    pytest.param(WEIGHT_KEY, 'additive', BROADER_WEIGHT, id='P10-narrow-weight'),
+])
+def test_rs111_a_narrow_declaration_does_not_cover_a_broader_observation(declared, mode, observed):
+    """RS1.11 / P10 — one-way containment: the declaration must reach every observed row."""
+    with pytest.raises(ValueError) as caught:
+        admit([provider('aa.patch', [{'surface': declared, 'mode': mode}])],
+              selected=['aa.patch'],
+              job_facts={'steps': 1, 'observed_writes': {'aa.patch': [observed]}})
+    _assert_refused(caught, 'aa.patch', observed,
+                    'undeclared mutating capability observed at execution')
+
+
+def test_rs111_a_wildcard_declaration_fully_contains_the_observation():
+    """RS1.11 — the rule stays precise: a declaration that reaches the rows is honest."""
+    snapshot = admit([provider('turbo.stack', [{'surface': 'weights:*', 'mode': 'chain'}])],
+        selected=['turbo.stack'],
+        job_facts={'steps': 1, 'observed_writes': {'turbo.stack': [WEIGHT_KEY]}})
+    assert writes_of(snapshot, 'turbo.stack') == [
+        {'surface': 'weights:*', 'mode': 'chain', 'scope': 'global'}]

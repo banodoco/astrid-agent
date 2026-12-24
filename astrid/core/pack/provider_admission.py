@@ -210,6 +210,26 @@ def surfaces_overlap(first: str, second: str) -> bool:
     return first_kind == second_kind and _path_overlap(first_path, second_path)
 
 
+def _path_contains(declared: tuple[str, ...], observed: tuple[str, ...]) -> bool:
+    """``declared`` reaches every row ``observed`` names: a prefix, ``*`` a whole level."""
+    return len(declared) <= len(observed) and all(
+        left == right or left == '*' for left, right in zip(declared, observed))
+
+
+def declaration_contains(declared: str, observed: str) -> bool:
+    """One-way containment: every row ``observed`` reaches, ``declared`` reaches too.
+
+    An observed write is accepted only when a declaration fully contains it, so
+    a narrow declaration (``double_block/3``) never vouches for a broader write
+    (``dit``). Conflicts keep the symmetric :func:`surfaces_overlap`.
+    """
+    if declared == observed:
+        return True
+    declared_kind, _, declared_path = _surface_parts(declared)
+    observed_kind, _, observed_path = _surface_parts(observed)
+    return declared_kind == observed_kind and _path_contains(declared_path, observed_path)
+
+
 def _deny_schema_retrieval(uri: str) -> Any:
     raise NoSuchResource(ref=uri)
 
@@ -355,7 +375,14 @@ def validate_socket_value(value: Any, wire: str, label: str) -> None:
 
 
 def validate_lowering_records(owner: str, fields: Mapping[str, Any]) -> None:
-    """Reconcile data-only node calls with the provider's pinned typed surface."""
+    """Reconcile data-only node calls with the provider's pinned typed surface.
+
+    One rule, stated once: a lowering declares its output slots and returns
+    exactly those, all-or-nothing, and an asset binds to a lowering of **any**
+    declared kind. ``RS1.9`` deletes the wire format's ``model``-only asset rule
+    rather than keeping it beside ``references.admit_lowering``, which is the
+    contract of record for both halves.
+    """
     validate_socket_data(fields.get('lowerings', ()), owner)
     validate_socket_data(fields.get('mask_claims', ()), owner)
     ports = fields.get('ports', {})
@@ -402,8 +429,8 @@ def validate_lowering_records(owner: str, fields: Mapping[str, Any]) -> None:
                     raise ValueError(f'{label}.{port}: compiler source {source} has a different wire type')
             elif 'admitted_asset' in binding or 'audio_occurrence' in binding:
                 parameter = binding.get('admitted_asset', binding.get('audio_occurrence'))
-                if parameter not in parameters or socket != 'model':
-                    raise ValueError(f'{label}.{port}: asset input requires a declared model socket parameter')
+                if parameter not in parameters:
+                    raise ValueError(f'{label}.{port}: asset input requires a declared parameter')
                 if 'admitted_asset' in binding:
                     loader = binding['loader']
                     if (loader['repository'], loader['commit'], loader['class']) not in identities:
@@ -662,8 +689,9 @@ def assemble_snapshot(
         for surface in sorted(observed.get(p.id, ())):
             if not surface_pattern.fullmatch(surface):
                 raise ValueError(f'{p.id}: invalid observed write {surface}')
-            if not any(surfaces_overlap(surface, claim) for claim in declared):
-                # A transient ``mutate -> restore`` patch and a persistent
+            if not any(declaration_contains(claim, surface) for claim in declared):
+                # A narrowing declaration does not vouch for a broader write;
+                # a transient ``mutate -> restore`` patch and a persistent
                 # mutation are both writes the host saw, so both are caught.
                 _refuse(p.id, surface, 'undeclared mutating capability observed at execution')
         for origin, ceiling in aggregate_limits:
@@ -960,33 +988,46 @@ class ProtectedWrites:
 
 
 class ExecutionCounters(ProtectedWrites):
-    """The admitted plan's protected surfaces, counted by the one write journal.
+    """Every write the admitted plan protects, counted per owner and surface.
 
-    :func:`enforcement_plan` names every surface admission protected and the host
-    reports each execution back here, so a patch that installed and never ran
-    keeps a zero count against a surface admission already knew about.
+    :func:`enforcement_plan` names each protected write with its owner, and the
+    host reports each execution back through :meth:`record`. Keying by owner and
+    surface keeps two owners' writes on one surface apart, so a write that
+    installed and never ran keeps a zero count even when its neighbour fired —
+    which is what a per-control receipt has to name.
     """
 
-    @property
-    def installed(self) -> tuple[str, ...]:
-        """Every surface the admitted plan protects."""
-        return tuple(sorted(self._declared))
+    def __init__(self, protected: Iterable[tuple[str, str]] = ()):
+        pairs = tuple(sorted({(owner, surface) for owner, surface in protected}))
+        super().__init__(tuple(sorted({surface for _, surface in pairs})))
+        self._protected = pairs
+        self._runs = Counter()
 
-    def record(self, surface: str) -> None:
-        if surface not in self._declared:
-            raise ValueError(f'{surface}: admission did not instrument this surface')
-        self._fire[surface] += 1
+    @property
+    def installed(self) -> tuple[tuple[str, str], ...]:
+        """Every ``(owner, surface)`` write the admitted plan protects."""
+        return self._protected
+
+    def record(self, owner: str, surface: str) -> None:
+        """Report one execution of ``owner``'s protected write to ``surface``."""
+        if (owner, surface) not in self._protected:
+            raise ValueError(f'{owner} {surface}: admission did not instrument this surface')
+        self._runs[(owner, surface)] += 1
 
     def report(self) -> dict[str, Any]:
-        fired = {surface: count for surface, count in sorted(self._fire.items()) if count}
-        never_ran = [surface for surface in self.installed if surface not in fired]
-        return {'installed': list(self.installed), 'fired': fired, 'never_ran': never_ran,
-                'findings': [f'{surface}: installed but never ran' for surface in never_ran]}
+        fired = [{'owner': owner, 'surface': surface, 'count': self._runs[(owner, surface)]}
+                 for owner, surface in self._protected if self._runs[(owner, surface)]]
+        never_ran = [{'owner': owner, 'surface': surface}
+                      for owner, surface in self._protected if not self._runs[(owner, surface)]]
+        return {'installed': [{'owner': owner, 'surface': surface} for owner, surface in self._protected],
+                'fired': fired, 'never_ran': never_ran,
+                'findings': [f"{row['owner']} {row['surface']}: installed but never ran" for row in never_ran]}
 
 
 def execution_counters(snapshot: ContributionSnapshot) -> ExecutionCounters:
-    """Instrument every protected surface the admitted document names."""
-    return ExecutionCounters(tuple(sorted({row['surface'] for row in enforcement_plan(snapshot)['protected']})))
+    """Instrument every protected write the admitted document names, by owner."""
+    return ExecutionCounters((row['owner'], row['surface'])
+                             for row in enforcement_plan(snapshot)['protected'])
 
 
 class IsolatedTarget:
