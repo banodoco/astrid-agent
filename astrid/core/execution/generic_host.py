@@ -5705,6 +5705,37 @@ class RuntimeProtocolClient:
             self._attempt_runtime_epochs[attempt_id] = int(raw_epoch if raw_epoch is not None else claim_epoch)
         return claim
 
+    def supports_task_waits(self) -> bool:
+        """Whether this Runtime waits for work itself, instead of the host polling.
+
+        The generated client only provides ``wait_for_work`` after the SP-15
+        re-pin; the capability is negotiated in the worker handshake so an older
+        or rented Runtime keeps the host's existing one-second claim poll.
+        """
+        if not callable(getattr(self.generated, "wait_for_work", None)):
+            return False
+        info = self.generated.handshake_info
+        if info is None:
+            if self.executor_id is None:
+                return False
+            self._authenticate_worker(str(self.executor_id))
+            info = self.generated.handshake_info
+        capabilities = (info.get("capabilities", ()) if isinstance(info, Mapping)
+                        else getattr(info, "capabilities", ()))
+        return "task_waits.v1" in capabilities
+
+    def wait_for_work(self, *, executor_id: str, capability_ids: list[str],
+                      timeout_seconds: float, target: Mapping[str, Any] | None = None):
+        """Block on this Runtime until one of ``capability_ids`` may be claimable.
+
+        One committed observation replaces the host's empty-claim poll; the host
+        still claims that work separately, so custody never moves.
+        """
+        return self.generated.wait_for_work(
+            executor_id=executor_id, capability_ids=capability_ids,
+            runtime_epoch=self._current_runtime_epoch(), target=target,
+            timeout_seconds=timeout_seconds)
+
     def claim_delegated_child(self, task_id: str, *, executor_id: str,
                               capability_ids: list[str], target: Mapping[str, Any],
                               parent: Mapping[str, Any], idempotency_key: str):
@@ -6871,6 +6902,14 @@ class GenericPackHost:
         self._reconciliation_owners: dict[str, threading.Thread] = {}
         self._claim_slots: tuple[GenericPackHost, ...] = ()
         self._claim_loop_lock = threading.Lock()
+        # SP-15: with a Runtime that waits for work, each serving slot blocks in
+        # ``wait_for_work`` instead of sleeping between empty claims. The
+        # coordinator parks on this event until a slot reports its observation.
+        self._claim_loop_wake = threading.Event()
+        self._waiting_for_work = False
+        # Last machine-liveness pass, so a coordinator parked on
+        # ``_claim_loop_wake`` still wakes to observe retained leases.
+        self._machines_observed_at: float = float("-inf")
 
     @staticmethod
     def _check_attempt_directory(path: Path, metadata: filesystem.stat_result, *, private: bool,
@@ -7740,6 +7779,7 @@ class GenericPackHost:
     def _observe_machines(self, now: float) -> None:
         """Throttle each retained owner independently, across all serving slots."""
         owner = self._handoff_accounting_owner
+        owner._machines_observed_at = now
         if not hasattr(owner, "_target_owners"):  # single-owner poll callers
             targets = ((owner, owner._target_bindings),)
         else:
@@ -14646,6 +14686,52 @@ class GenericPackHost:
             return None
         return self._execute_claimed_task(claim)
 
+    def _uses_task_waits(self) -> bool:
+        """Whether this Runtime delivers work and results itself (SP-15)."""
+        supported = getattr(self.client, "supports_task_waits", None)
+        return bool(callable(supported) and supported())
+
+    def _wait_for_ready_work(self, timeout_seconds: float, *, capability_ids=None):
+        """Block on the Runtime for work instead of sleeping between empty claims.
+
+        Eligibility is observed outside claim/attempt custody and rechecked at
+        claim; this never claims, so no attempt fence or lease is touched.
+        """
+        if not self._uses_task_waits():
+            return None
+        if self._shutdown.is_set():
+            return False
+        if capability_ids is None:
+            if not self.capabilities:
+                self.discover()
+            capability_ids = sorted(r.id for r in self._preflight(full_remotion=False)
+                                    if r.ready and not _is_withdrawn(r))
+        # An empty list means all capabilities to Runtime, never no authority.
+        if not capability_ids:
+            self._shutdown.wait(max(0.0, timeout_seconds))
+            return False
+        self._waiting_for_work = True
+        wake = self._handoff_accounting_owner._claim_loop_wake
+        wake.set()
+        try:
+            result = self.client.wait_for_work(executor_id=self.executor_id, capability_ids=capability_ids,
+                target=_configured_claim_target(), timeout_seconds=max(0.0, min(25.0, timeout_seconds)))
+            if self._shutdown.is_set() or _claim_field(result, "reason") == "shutdown":
+                return False
+            hints = _claim_field(result, "capability_ids")
+            if hints is None:
+                hints = capability_ids
+            if not isinstance(hints, list) or any(cap not in capability_ids for cap in hints):
+                raise HostError("malformed eligible-work capability hint")
+            return _claim_field(result, "available") is True
+        except Exception:
+            if self._shutdown.is_set():
+                return False
+            raise
+        finally:
+            self._waiting_for_work = False
+            wake.set()
+
     def _execute_claimed_task(self, claim: Any, *, delegated_child: bool = False) -> Mapping[str, Any] | None:
         """Validate and execute the canonical immutable claim handoff."""
         claim_data = dict(claim) if isinstance(claim, Mapping) else {
@@ -15195,6 +15281,12 @@ class GenericPackHost:
             try:
                 if time.monotonic() >= self._registration_refresh_deadline:
                     self._renew_executor_registration()
+                if not once and self._uses_task_waits():
+                    # Park on the Runtime's own wait between claims instead of
+                    # waking every poll_seconds to ask for absent work.
+                    maintenance = min(self._registration_refresh_deadline, pack_ack_at)
+                    if not self._wait_for_ready_work(min(25.0, max(0.0, maintenance - time.monotonic()))):
+                        continue
                 result = self.claim_once()
             except Exception as exc:
                 # ``--once`` is a diagnostic/test surface and must preserve the
@@ -15231,6 +15323,8 @@ class GenericPackHost:
                 break
             if self._shutdown.is_set():
                 break
+            if self._uses_task_waits():
+                continue
             self._shutdown.wait(max(0.0, float(poll_seconds)))
         return results
 
@@ -15340,6 +15434,7 @@ class GenericPackHost:
             raise HostError("parallel serving requires attempt_base or ephemeral attempt roots")
         if not self._claim_loop_lock.acquire(blocking=False):
             raise HostError("generic host claim loop is already running")
+        event_wait = self._uses_task_waits()
         completed: queue.SimpleQueue = queue.SimpleQueue()
         active: dict[int, threading.Thread] = {}
         results: list[Mapping[str, Any]] = []
@@ -15353,11 +15448,14 @@ class GenericPackHost:
 
         def serve(index: int) -> None:
             try:
-                result = slots[index].claim_once()
+                available = slots[index]._wait_for_ready_work(25.0) if event_wait else None
+                result = slots[index].claim_once() if available is not False else None
             except BaseException as exc:
                 completed.put((index, None, exc))
             else:
                 completed.put((index, result, None))
+            finally:
+                self._claim_loop_wake.set()
 
         def backoff(count: int) -> float:
             return min(30.0, max(0.05, float(poll_seconds)) * (2 ** min(count - 1, 10)))
@@ -15375,6 +15473,7 @@ class GenericPackHost:
             slots = tuple(self._new_claim_slot() for _ in range(count))
             self._claim_slots = slots
             while not self._shutdown.is_set():
+                self._claim_loop_wake.clear()
                 # A rented job's shell command publishes its one job frame here.
                 self._serve_job_inbox()
                 now = time.monotonic()
@@ -15393,10 +15492,11 @@ class GenericPackHost:
                         failures[index] = 0
                         if result is not None:
                             results.append(result)
-                        retry_at[index] = now if result is not None else now + poll_delay
+                        retry_at[index] = now if event_wait or result is not None else now + poll_delay
                 if max_tasks is not None and len(results) >= max_tasks:
                     break
-                if now >= pack_ack_at and not active:
+                idle = not any(not slots[i]._waiting_for_work for i in active)
+                if now >= pack_ack_at and idle:
                     try:
                         self.acknowledge_pack_refresh()
                     except Exception as exc:  # noqa: BLE001 - the outbox stays pending and is retried
@@ -15404,7 +15504,7 @@ class GenericPackHost:
                     pack_ack_at = time.monotonic() + self._pack_refresh_delay()
                 if now >= max(self._registration_refresh_deadline, refresh_retry_at):
                     try:
-                        self._renew_executor_registration(idle=not active)
+                        self._renew_executor_registration(idle=idle)
                     except Exception as exc:
                         refresh_failures += 1
                         report_failure(exc, refresh_failures)
@@ -15440,7 +15540,24 @@ class GenericPackHost:
                                                   name=f"astrid-claim-slot-{index}", daemon=True)
                         active[index] = worker
                         worker.start()
-                self._shutdown.wait(min(0.05, poll_delay))
+                if event_wait:
+                    # Park until the earliest maintenance deadline or a slot's
+                    # own Runtime wait returns; no fixed poll and no busy spin.
+                    deadlines = [max(self._registration_refresh_deadline, refresh_retry_at)]
+                    if idle:
+                        deadlines.append(pack_ack_at)
+                    deadlines.extend(value for index, value in retry_at.items() if index not in active and value > now)
+                    # No observer means no machine-maintenance deadline. Its
+                    # initial -inf timestamp otherwise turns every idle park
+                    # into wait(0), starving unrelated host work.
+                    if callable(getattr(self._target_bindings, "observe", None)):
+                        deadlines.append(self._machines_observed_at
+                                         + float(os.environ.get("ASTRID_MACHINE_LIVENESS_SECONDS") or 60.0))
+                    next_wake = min(deadlines)
+                    self._claim_loop_wake.wait(
+                        None if next_wake == float("inf") else max(0.0, next_wake - time.monotonic()))
+                else:
+                    self._shutdown.wait(min(0.05, poll_delay))
             return results
         finally:
             # Shutdown fences each slot's bridge/session/process census, then
