@@ -100,9 +100,12 @@ def local(tmp_path):
 def test_edit_parses_to_its_handler(argv):
     from astrid.core.cli import domain_timelines
 
-    # `edit` is composed through `_as_timeline_verb`/`_guarded`; the wrapper names the verb it runs.
+    # `edit` is composed through `_as_timeline_verb`/`_guarded`, so the bound handler is that
+    # composed wrapper rather than the module's `_provided()` instance; the wrapper propagates the
+    # wrapped verb's name, and that name resolves to the verb the command runs.
     handler = _parse(*argv).handler
-    assert handler.__name__ == "_cmd_edit"
+    assert handler is not domain_timelines._cmd_edit
+    assert handler.__name__ == domain_timelines._cmd_edit.__name__ == "_cmd_edit"
     assert domain_timelines._lookup(handler.__name__) is cli._cmd_edit
 
 

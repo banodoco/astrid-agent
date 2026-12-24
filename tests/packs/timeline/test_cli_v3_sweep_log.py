@@ -22,7 +22,12 @@ def test_timeline_cli_binds_check_log_and_sweep_to_the_shared_client() -> None:
     edit = parser.parse_args(["edit", "--project", "project-1", "main", "--sweep"])
     assert edit.client is client
     assert edit.sweep is True
-    assert edit.handler.__name__ == "_cmd_edit"
+    # `edit` is composed through `_as_timeline_verb`/`_guarded`: the bound handler is that composed
+    # wrapper, not the module's `_provided()` instance, and the name it propagates resolves to the
+    # verb the command runs.
+    assert edit.handler is not domain_timelines._cmd_edit
+    assert edit.handler.__name__ == domain_timelines._cmd_edit.__name__ == "_cmd_edit"
+    assert domain_timelines._lookup(edit.handler.__name__) is timeline_cli._cmd_edit
 
     no_sweep = parser.parse_args(["edit", "--project", "project-1", "main", "--no-sweep"])
     assert no_sweep.client is client
@@ -31,7 +36,9 @@ def test_timeline_cli_binds_check_log_and_sweep_to_the_shared_client() -> None:
     check = parser.parse_args(["check", "main", "--project", "project-1", "--sweep"])
     assert check.client is client
     assert check.sweep is True
-    assert check.handler.__name__ == "_cmd_check"
+    assert check.handler is not domain_timelines._cmd_check
+    assert check.handler.__name__ == domain_timelines._cmd_check.__name__ == "_cmd_check"
+    assert domain_timelines._lookup(check.handler.__name__) is timeline_cli._cmd_check
 
     log = parser.parse_args(["log", "main", "--project", "project-1", "--verify", "--json"])
     assert log.client is client
