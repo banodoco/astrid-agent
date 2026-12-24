@@ -36,8 +36,9 @@ def write_pack(root: Path, pack_id: str, *, folder: str | None = None) -> Path:
     pack_root = root / (folder or pack_id)
     pack_root.mkdir(parents=True)
     (pack_root / "pack.yaml").write_text(
-        f"schema_version: 2\nid: {pack_id}\nname: {pack_id.title()} Pack\n"
-        "version: 1.0.0\ncapabilities: [testing]\n",
+        f"schema_version: 3\npack_api: '2.3'\nid: {pack_id}\nname: {pack_id.title()} Pack\n"
+        "version: 1.0.0\ncapabilities: [testing]\n"
+        "documentation: {kind: none, reason: 'Fixture pack.'}\n",
         encoding="utf-8",
     )
     return pack_root
@@ -138,8 +139,9 @@ class PackDiscoveryMetadataTest(unittest.TestCase):
             (element_root / "element.yaml").write_text("id: stamp\n", encoding="utf-8")
             local_manifest = local_pack / "pack.yaml"
             local_manifest.write_text(
-                "schema_version: 2\nid: not_local\nname: Broken\nversion: 1.0.0\n"
-                "capabilities: [testing]\n",
+                "schema_version: 3\npack_api: '2.3'\nid: not_local\nname: Broken\nversion: 1.0.0\n"
+                "capabilities: [testing]\n"
+                "documentation: {kind: none, reason: 'Fixture pack.'}\n",
                 encoding="utf-8",
             )
 
@@ -292,20 +294,26 @@ class PackDiscoveryMetadataTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             packs_root = Path(tmp) / "packs"
             pack_root = write_pack(packs_root, "builtin")
-            with (pack_root / "pack.yaml").open("a", encoding="utf-8") as manifest:
-                manifest.write("documentation:\n  kind: skill\n  path: skill/SKILL.md\n")
-            (pack_root / "skill").mkdir()
-            (pack_root / "skill" / "SKILL.md").write_text("---\nname: builtin\n---\n", encoding="utf-8")
+            # v3 pins the declared pack skill to ``docs/SKILL.md``; the v2
+            # ``skill/SKILL.md`` root is refused by the canonical schema.
+            (pack_root / "pack.yaml").write_text(
+                f"schema_version: 3\npack_api: '2.3'\nid: builtin\nname: Builtin Pack\n"
+                "version: 1.0.0\ncapabilities: [testing]\n"
+                "documentation:\n  kind: skill\n  path: docs/SKILL.md\n",
+                encoding="utf-8",
+            )
+            (pack_root / "docs").mkdir()
+            (pack_root / "docs" / "SKILL.md").write_text("---\nname: builtin\n---\n", encoding="utf-8")
             executor_root = write_executor(pack_root, "sample_executor", "builtin.sample_executor")
             orchestrator_root = write_orchestrator(pack_root, "sample_orchestrator", "builtin.sample_orchestrator")
             for nested in (executor_root, orchestrator_root):
-                (nested / "skill").mkdir()
-                (nested / "skill" / "SKILL.md").write_text("---\nname: nested\n---\n", encoding="utf-8")
+                (nested / "docs").mkdir()
+                (nested / "docs" / "SKILL.md").write_text("---\nname: nested\n---\n", encoding="utf-8")
             packs = discover_packs(packs_root)
             discovered = DiscoveredPack(pack=packs[0], source_kind="source", priority_index=0)
 
             skill_roots = discovered.skill_roots()
-            declared_root = (pack_root / "skill").resolve()
+            declared_root = (pack_root / "docs").resolve()
 
         # Nested component guides are never exported as extra skills.
         self.assertEqual(tuple(p.resolve() for p in skill_roots), (declared_root,))

@@ -161,14 +161,16 @@ class PackDiscoveryTest(unittest.TestCase):
             (pack_root / "pack.yaml").write_text(
                 "\n".join(
                     [
-                        "schema_version: 2",
+                        "schema_version: 3",
+                        f"pack_api: '{PACK_API_VERSION[0]}.{PACK_API_VERSION[1]}'",
                         "id: builtin",
                         "name: Builtin Pack",
                         "version: 1.0.0",
-                        "content:",
-                        "  executors: executors",
-                        "  orchestrators: orchestrators",
-                        "  elements: ui_elements",
+                        "documentation: {kind: none, reason: 'Fixture pack.'}",
+                        "rendering:",
+                        "  effects/stamp:",
+                        "    type: element",
+                        "    path: rendering/elements/effects/stamp/element.yaml",
                     ]
                 )
                 + "\n",
@@ -178,7 +180,7 @@ class PackDiscoveryTest(unittest.TestCase):
             (pack_root / "orchestrators").mkdir()
             write_executor(pack_root / "executors", "sample_executor", "builtin.sample_executor")
             write_orchestrator(pack_root / "orchestrators", "sample_orchestrator", "builtin.sample_orchestrator")
-            element_root = pack_root / "ui_elements" / "effects" / "stamp"
+            element_root = pack_root / "rendering" / "elements" / "effects" / "stamp"
             element_root.mkdir(parents=True)
             (element_root / "component.tsx").write_text("export default function Element() { return null; }\n")
             (element_root / "element.yaml").write_text(
@@ -201,6 +203,13 @@ class PackDiscoveryTest(unittest.TestCase):
                 orchestrators = load_pack_orchestrators()
             with mock.patch("astrid.core.element.registry.discover_packs", return_value=packs):
                 elements = load_pack_elements()
+            self.assertEqual([executor.id for executor in executors], ["builtin.sample_executor"])
+            self.assertEqual([orchestrator.id for orchestrator in orchestrators], ["builtin.sample_orchestrator"])
+            self.assertEqual([(element.kind, element.id) for element in elements], [("effects", "stamp")])
+
+    def test_hidden_pack_is_excluded_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            packs_root = Path(tmp) / "packs"
             write_pack(packs_root, "builtin")
             hidden_root = write_pack(packs_root, "external")
             hidden_root.joinpath("pack.yaml").write_text(

@@ -18,21 +18,33 @@ def _write_pack(parent: Path, pack_id: str, *, duplicate: bool = False, **fields
     root = parent / pack_id
     root.mkdir(parents=True)
     names = ["a.yaml", "b.yaml"] if duplicate else ["a.yaml"]
+    # v3 declares renderers as exact ``rendering`` descriptors beneath
+    # ``rendering/``; the v2 ``extensions.rendering.renderers`` list is retired.
     manifest = {
-        "schema_version": 2,
+        "schema_version": 3,
+        "pack_api": "2.3",
         "id": pack_id,
         "name": pack_id,
         "version": "1.0.0",
-        "extensions": {"rendering": {"renderers": names}},
+        "documentation": {"kind": "none", "reason": "Fixture pack."},
+        "rendering": {
+            (f"renderer{index}" if index else "renderer"): {
+                "type": "renderer",
+                "path": f"rendering/{name}",
+            }
+            for index, name in enumerate(names)
+        },
         "aliases": [{"kind": "renderer", "alias": f"{pack_id}.alias",
                      "canonical_id": f"{pack_id}.renderer"}],
         **fields,
     }
     (root / "pack.yaml").write_text(json.dumps(manifest), encoding="utf-8")
-    for name in names:
-        (root / name).write_text(json.dumps({
+    for index, name in enumerate(names):
+        path = root / "rendering" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
             "schema_version": 1,
-            "id": f"{pack_id}.renderer",
+            "id": f"{pack_id}.renderer" if index == 0 else f"{pack_id}.renderer{index}",
             "name": name,
             "version": "1.0.0",
             "protocol_version": 1,
