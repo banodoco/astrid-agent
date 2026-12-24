@@ -121,9 +121,23 @@ class _NonEmptyRef(_Once):
         super().__call__(parser, namespace, value, option_string)
 
 
+# The boundary B report link is a help-only detail. The requirements subparser
+# carries this placeholder and resolves it while rendering, so building the
+# parser — and the gateway's own census of its subcommands — never imports the
+# admission stack (Plan 54 SP-17).
+_REPORT_LINK = '__ASTRID_REPORT_LINK__'
+
+
 class _GenerationParser(argparse.ArgumentParser):
     json_errors = False
     requirements_errors = False
+
+    def format_help(self) -> str:
+        text = super().format_help()
+        if _REPORT_LINK in text:
+            from astrid.core.generation.requirements_admission import BETA_ISSUE_URL
+            text = text.replace(_REPORT_LINK, BETA_ISSUE_URL)
+        return text
 
     def error(self, message):
         if self.requirements_errors:
@@ -394,9 +408,9 @@ def _parser(
     command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[])
     command.add_argument('--json', action='store_true')
     if include_requirements:
-        # The one boundary B label's report link (RS1.5 boundary_status).
-        from .requirements_admission import BETA_ISSUE_URL as BETA_REPORT_URL
-        # Raw epilog: the report link must reach the reader unbroken.
+        # Raw epilog: the report link must reach the reader unbroken. It is the
+        # one boundary B label's report link (RS1.5 boundary_status), resolved
+        # when this help renders rather than when a request is parsed.
         command = sub.add_parser('requirements', help='Preview the exact requirements of a JSON workflow file '
                                  '(read-only), or apply an approved plan with --apply DIGEST.',
                                  formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -407,7 +421,7 @@ def _parser(
                                         'A failed, restarted or interrupted apply continues with --resume;\n'
                                         'a retry is never a new start.\n'
                                         'On macOS and Windows apply is a beta: the approval protection is not '
-                                        'yet proven there.\nReport problems at ' + BETA_REPORT_URL)
+                                        'yet proven there.\nReport problems at ' + _REPORT_LINK)
         command.add_argument('source', metavar='FILE', help='JSON workflow file (ENTRY and Python are not supported).')
         command.add_argument('--placement', action=_Once, default='auto')
         command.add_argument('--add', action='append', default=[], metavar='URL[@REF]')
