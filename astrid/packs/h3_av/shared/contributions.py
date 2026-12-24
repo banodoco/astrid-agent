@@ -1,7 +1,11 @@
 """H3-owned contribution admission. Inputs are explicit host values, never discovery.
 
-This module imports neither Astrid nor provider code. The extension host supplies
-metadata and, when present, an already resolved pure admission function.
+This module imports neither Astrid nor any contributed provider's code. The one
+sibling it reads is the pack's own host-neutral occurrence contract
+(``providers/reference_contract.py``), so the ``projection`` input-binding
+source the provider schema admits is admitted here from the same vocabulary. The
+extension host supplies metadata and, when present, an already resolved pure
+admission function.
 """
 from __future__ import annotations
 
@@ -20,6 +24,10 @@ from typing import Any, Callable, Mapping, Sequence
 import jsonschema
 from referencing import Registry
 from referencing.exceptions import NoSuchResource, Unresolvable
+
+from ..providers.reference_contract import (
+    admit_projection_binding, mismatched_projection_port as mismatched_projection_port_wire,
+)
 
 API_VERSION = 1
 SOCKETS = ('actions', 'conditioning', 'model', 'guider', 'sampler_wrap', 'loop', 'media')
@@ -250,6 +258,9 @@ def validate_lowering_records(owner: str, fields: Mapping[str, Any]) -> None:
                 raise ValueError(f'{label}.{port}: parameter is not declared in parameters_schema.properties')
             elif 'value' in binding:
                 validate_socket_value(binding['value'], ports[port], f'{label}.{port}')
+            elif 'projection' in binding:
+                admitted = admit_projection_binding(f'{label}.{port}', binding)
+                mismatched_projection_port_wire(f'{label}.{port}', admitted['binding']['projection'], ports[port])
         if (not SOCKET_INPUTS[socket].issubset(supplied)
                 or supplied - SOCKET_INPUTS[socket] - ({'length'} if socket == 'loop' else set())):
             raise ValueError(f'{label}: {socket} requires exactly compiler inputs {sorted(SOCKET_INPUTS[socket])}')
