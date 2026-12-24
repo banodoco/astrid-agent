@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -121,6 +122,8 @@ def _text(value: Any, what: str) -> str:
 def _finite(value: Any, what: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         _refuse(what, f'{value!r} is not a number', 'declare a finite float')
+    if not math.isfinite(value):
+        _refuse(what, f'{value!r} is not finite', 'declare a finite float')
     return float(value)
 
 
