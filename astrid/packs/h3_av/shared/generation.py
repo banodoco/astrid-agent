@@ -13,10 +13,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Mapping, TypedDict
 
-from astrid.core.pack.provider_admission import resource_rank
-
-
-from .engine_facts import facts
+from .engine_facts import admission, facts
 from .timing import ContinuationTiming, frame_index, plan_continuation, smallest_h3_run_at_least
 
 
@@ -1011,7 +1008,7 @@ def _ordered_socket_providers(document: Mapping[str, Any]) -> list[Mapping[str, 
     admission unless their manifest declared which sits outside.
     """
     pending = {row['id']: row for row in document['providers'] if row['id'] in document['selected']}
-    rank = {owner: min((resource_rank(write['surface']), write['surface'])
+    rank = {owner: min((admission().resource_rank(write['surface']), write['surface'])
                        for write in footprint['writes']) if footprint['writes'] else None
             for owner, footprint in document['footprints'].items()}
     result = []

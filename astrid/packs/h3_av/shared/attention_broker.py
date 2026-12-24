@@ -29,7 +29,11 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Mapping, NoReturn, Sequence
 
-from astrid.core.pack.provider_admission import ATTENTION, ATTENTION_MODES
+from .engine_facts import admission
+
+#: The one ``attention`` resource and the two verbs the canonical vocabulary does not
+#: have, read from the single admission authority the host handed over.
+ATTENTION, ATTENTION_MODES = admission().ATTENTION, admission().ATTENTION_MODES
 
 from .errors import PreparationError
 from .request import H3RequestError
