@@ -43,6 +43,9 @@ from .model import (
     Quarantined,
 )
 from .model import (
+    contribution_code_digest as contribution_code_digest,
+)
+from .model import (
     parse_contribution as parse_contribution,
 )
 from .model import (
@@ -184,6 +187,28 @@ def _protocol_members(proto: Any) -> list[tuple[str, list[str]]]:
         ]
         out.append((name, names))
     return out
+
+
+def _pin_code(entry: Ref, root: Path, *, source_digest: str | None) -> tuple[str, bytes]:
+    """Measure a contribution's code digest through the pack-digest custody.
+
+    The entry bytes are held across the measurement. Neither the YAML snapshot
+    nor timestamp-based bytecode identifies an in-place replacement, so the
+    digest is only trustworthy when the same bytes were read either side of it.
+    """
+    from astrid.core.pack.imports import _require_digest_covered_path
+
+    path = Path(entry.target)
+    _require_digest_covered_path(path, root)
+    source = path.read_bytes()
+    digest = contribution_code_digest(entry, root)
+    if digest is None:  # pragma: no cover - callers pin file entries only
+        raise ValueError(f"{path} carries no digest-covered code")
+    if source_digest is not None and digest != source_digest:
+        raise ValueError("machine source changed after admission")
+    if path.read_bytes() != source:
+        raise ValueError("machine source changed during verification")
+    return digest, source
 
 
 class ExtensionRegistry:
@@ -449,29 +474,21 @@ class ExtensionRegistry:
         return current
 
     def entry(self, c: Contribution, *, source_digest: str | None = None) -> Any:
-        """Import and check an entry lazily. Pin file machines to the caller's admitted pack digest."""
+        """Import and check an entry lazily. Pin a *code* point's entry to its admitted pack digest."""
         c = self._require_current(c)
         if c.entry is None:
             return None
         cache_key = c.ref
         machine_source = None
-        if c.point == "generation.machine":
+        point = self._points.get(c.point)
+        # A point that carries a protocol is code, so its contribution digest covers
+        # its code and not just its manifest. Reuse the one pack-digest custody for
+        # every such point; no point is special-cased by id.
+        if point is not None and point.protocol is not None:
             try:
                 root = c.path.parents[2]
                 if c.entry.kind == "file":
-                    from astrid.core.pack.identity import pack_digest
-                    from astrid.core.pack.imports import _require_digest_covered_path
-
-                    path = Path(c.entry.target)
-                    _require_digest_covered_path(path, root)
-                    # Hold the driver bytes across verification. Neither the YAML snapshot
-                    # nor timestamp-based bytecode identifies an in-place replacement.
-                    source = path.read_bytes()
-                    digest = pack_digest(root)
-                    if source_digest is not None and digest != source_digest:
-                        raise ValueError("machine source changed after admission")
-                    if path.read_bytes() != source:
-                        raise ValueError("machine source changed during verification")
+                    digest, source = _pin_code(c.entry, root, source_digest=source_digest)
                     cache_key = f"{c.ref}:{digest}"
                     machine_source = digest, source
 
@@ -509,7 +526,6 @@ class ExtensionRegistry:
             return self._loaded[cache_key]
         try:
             obj = _import_ref(c.entry, machine_source=machine_source)
-            point = self._points.get(c.point)
             if point is not None and point.protocol is not None:
                 adapted = self._check_protocol(point, obj, contribution=c)
                 if adapted is not None:
@@ -523,6 +539,28 @@ class ExtensionRegistry:
             ) from None
         self._loaded[cache_key] = obj
         return obj
+
+    def code_digest(self, c: Contribution) -> str | None:
+        """The digest of a contribution's *code*, through the pack-digest custody.
+
+        A contribution's ``digest`` covers its manifest bytes alone, so a code
+        contribution's identity MUST cover its code too. This is the digest a
+        projection key carries, so an edited operator can never reuse a stale
+        result. ``None`` for a data-only contribution, or one whose code lives
+        outside its pack tree; the entry bytes are held across the measurement.
+        """
+        c = self._require_current(c)
+        if c.entry is None or c.entry.kind != "file":
+            return None
+        try:
+            digest, _ = _pin_code(c.entry, c.path.parents[2], source_digest=None)
+        except (OSError, ValueError) as exc:
+            raise ExtensionUnavailable(
+                f"cannot digest the code of {c.id}: {one_line(exc)}",
+                reason="custody",
+                fix="remove the link or special file from the pack, so its code can be pinned",
+            ) from None
+        return digest
 
     def _check_protocol(
         self, point: ExtensionPoint, obj: Any, *, contribution: Contribution | None = None
