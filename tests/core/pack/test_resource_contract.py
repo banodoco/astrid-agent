@@ -728,3 +728,125 @@ def test_rs11_core_grammar_carries_the_six_rs11_refusal_classes():
                  "bare_name_input", "positional_occurrence_id",
                  "unexposed_override"):
         assert code in codes
+
+
+# ===========================================================================
+# T01–T03 — one asset placed twice, two rows over one target, two assets
+# lowered through one target: the identity, occurrence and materialization
+# cases the pre-freeze bar names (RS1.2)
+# ===========================================================================
+
+
+def test_t01_two_occurrences_of_one_asset_are_two_distinct_projections():
+    # One asset placed twice is two occurrences, and the projection identity names
+    # the occurrence — so selecting the same asset a second time never collapses to
+    # asset-only resolution.
+    asset = "clip:song.wav"
+    first = ProjectionIdentity(f"{asset}#occ-1", "axis_a", "decoded_audio",
+                               {"0": [0]}, "peak")
+    second = ProjectionIdentity(f"{asset}#occ-2", "axis_a", "decoded_audio",
+                                {"0": [0]}, "peak")
+    assert first != second
+    assert first.validate()["status"] == "accepted"
+    assert second.validate()["status"] == "accepted"
+
+    # An asset-only (positional) identity is refused by name, so the second
+    # placement can never be resolved as the first.
+    asset_only = ProjectionIdentity("0", "axis_a", "decoded_audio", {"0": [0]}, "peak")
+    assert asset_only.validate()["code"] == "positional_occurrence_id"
+
+
+def test_t02_two_rows_over_one_target_keep_two_authored_identities():
+    # Two independent rows over one target are two authored binding identities, each
+    # with its own effective application; a repeated claim on one identity is the
+    # silent collapse the contract forbids, and is refused by name.
+    rows = [{"binding": "binding:row-a", "axis": "axis_a", "value": 0.50},
+            {"binding": "binding:row-b", "axis": "axis_b", "value": 2.00}]
+    verdict = compose(TARGET_COMPOSING, rows)
+    assert verdict["status"] == "accepted"
+    assert [(s["axis"], s["out"]) for s in verdict["steps"]] == [
+        ("axis_a", 0.50), ("axis_b", 1.00)]
+
+    collapsed = check_duplicate_writers([
+        {"binding": "binding:row-a", "writer": "row-a"},
+        {"binding": "binding:row-a", "writer": "row-b"},
+    ])
+    assert collapsed["status"] == "refused"
+    assert collapsed["code"] == "duplicate_writers"
+
+
+def test_t03_two_assets_keep_two_materializations():
+    # A repeated lowering must not write two assets into one materialization slot:
+    # the host footprint carries one entry per occurrence, and the identity naming
+    # each entry is durable, never positional.
+    footprint = {"acme.motion@1": ["mat:occ:clip-a#layer-1", "mat:occ:clip-b#layer-1"]}
+    verdict = resolve_target({"target": "acme.motion@1"}, footprint)
+    assert verdict["status"] == "accepted"
+    assert verdict["entries"] == ["mat:occ:clip-a#layer-1", "mat:occ:clip-b#layer-1"]
+    assert len(set(verdict["entries"])) == 2
+    for entry in verdict["entries"]:
+        assert validate_occurrence_id(entry.split("mat:", 1)[1])["status"] == "accepted"
+
+    # An asset the host has never seen is refused by name, never silently mapped
+    # onto another asset's materialization.
+    assert resolve_target({"target": "acme.motion@9"}, footprint)["code"] == "unknown_target"
+
+
+# ===========================================================================
+# T13 — a constant scalar against an equivalent constant signal
+# ===========================================================================
+
+
+class _ConstantSignal:
+    """A constant signal: every cell reduces to the same value."""
+
+    def sample(self, canvas_frame: int) -> float:
+        return 0.25
+
+
+def test_t13_a_constant_signal_and_a_constant_scalar_agree_on_the_coefficient():
+    # A constant signal lowers to the same coefficient through the host frame map
+    # that a constant scalar binding carries directly; both are supported forms of
+    # the same effective coefficient.
+    verdict, coefficients = project_frames(
+        "host.canvas_to_sampled", {0: [0], 1: [1], 2: [2]}, _ConstantSignal())
+    assert verdict["status"] == "accepted"
+    assert coefficients == [0.25, 0.25, 0.25]
+
+    scalar = compose(TARGET_STRICT, [{"binding": "binding:scalar",
+                                      "axis": "axis_a", "value": 0.25}])
+    assert scalar["status"] == "accepted"
+    assert scalar["effective"] == 0.25
+
+
+# ===========================================================================
+# T23 — two blend fields with an ordered A/B swap
+# ===========================================================================
+
+# Two blend fields under **one** reducer, and the target (never arrival order)
+# fixes the order in which they apply.
+TARGET_TWO_BLEND = {
+    "target": "acme.blend@1",
+    "composition": {
+        "op": "product",
+        "order": ["axis_a", "axis_b"],
+        "reducers": {"axis_a": "mean", "axis_b": "mean"},
+    },
+}
+
+
+def test_t23_two_blend_fields_keep_one_reducer_and_distinct_identities():
+    fields = [{"binding": "binding:mix", "axis": "axis_a", "value": 0.50},
+              {"binding": "binding:latent", "axis": "axis_b", "value": 0.80}]
+
+    a_then_b = compose(TARGET_TWO_BLEND, fields)
+    b_then_a = compose(TARGET_TWO_BLEND, list(reversed(fields)))
+
+    assert a_then_b["status"] == "accepted"
+    # One reducer over both blend fields, and each field keeps its own axis identity.
+    assert {step["reducer"] for step in a_then_b["steps"]} == {"mean"}
+    assert [step["axis"] for step in a_then_b["steps"]] == ["axis_a", "axis_b"]
+    # The A/B swap changes arrival order only: the target's declared order and the
+    # effective coefficient are the same, and the report is byte-identical.
+    assert a_then_b == b_then_a
+    assert a_then_b["effective"] == 0.40
