@@ -8,11 +8,9 @@ from unittest.mock import patch
 
 import pytest
 
-
 from astrid.core.timeline.validators.timeline import validate_timeline
 from astrid.packs.rendering.actions.render import audio_reactive_colour
 from astrid.packs.rendering.actions.render import run as render_run
-
 from astrid.packs.rendering.rendering.renderers.ffmpeg import signal_colour
 from astrid.sdk import signals as sig
 
@@ -734,8 +732,11 @@ def test_t05_44100_at_24000_1001_places_boundary_events_without_rounding() -> No
     # 1840 fall either side of the first frame boundary — frame 0 and frame 1.
     rate = sig.RationalRate(44100, 1)
     clock = _v1_clock(canvas_fps=Fraction(24000, 1001), sampled_fps=Fraction(24000, 1001))
-    f = lambda tick: signal_colour._frame_of(tick, Fraction(24000, 1001), clock, rate, "floor")
-    assert (f(1839), f(1840)) == (0, 1)
+
+    def frame_of(tick: int) -> int:
+        return signal_colour._frame_of(tick, Fraction(24000, 1001), clock, rate, "floor")
+
+    assert (frame_of(1839), frame_of(1840)) == (0, 1)
 
 
 @pytest.mark.parametrize("vector", _vectors()["frame_maps"], ids=lambda v: v["name"])

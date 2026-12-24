@@ -46,10 +46,12 @@ The consumer's own :class:`ColourTarget` descriptor supplies the ``reduction``
 (``peak``, ``mean`` or ``center``). It is a **required** field: it is never
 defaulted and it is never inferred from the signal, so retargeting one signal
 cannot carry the wrong reduction. The **host** supplies the canvas-to-sampled
-:class:`FrameMap`, and a one-to-many canvas-to-sampled map is refused by name
-before any sampling happens (T33), while a well-formed one-to-one map is
-accepted. The map's sampled frames, grouped by the host's own group sizes, are what
-name each output frame's cell.
+:class:`FrameMap`, and one frame-map rule decides it before any sampling happens
+(T33): each canvas frame reads exactly one sampled frame, so **many canvas frames
+may read one sampled frame** (the 48-to-24 fps map T04 needs), and a canvas frame
+that reads more than one sampled frame is refused by name unless the repeat is a
+declared hold. The map's sampled frames, grouped by the host's own group sizes, are
+what name each output frame's cell.
 
 Reduction over a cell's sampled frames
 --------------------------------------
@@ -283,9 +285,9 @@ class SourceClock:
     ``Fraction(24000, 1001)``, never approximated by a float, because
     ``_frame_of`` places a tick with exact rational arithmetic. A host that knows
     the speed varies declares ``constant_speed=False`` rather than letting the
-    consumer assume a constant one. ``speed`` is a positive rational **playback
-    rate**: a clip played ``s`` times faster reaches a frame sooner, so placement
-    divides by it — the same direction the Steerable Motion timing fixture uses.
+    consumer assume a constant one. ``speed`` is a positive rational **divisor**
+    shared with the Steerable Motion timing fixture: at ``s`` one canvas frame spans
+    ``s`` units of the source's own time, so placement divides by it.
     """
 
     canvas_fps: int | Fraction
@@ -631,10 +633,10 @@ def _frame_of(
     The tick is on the signal's declared rational ``timebase`` (``rate``) — never on
     ``observation_resolution`` — and the rate is applied as a **full rational**, its
     denominator included, so ``[30000, 1001]`` places tick 30 on frame 30 rather
-    than on frame 0. ``speed`` is a positive rational playback rate, so a faster
-    clip reaches a frame sooner and the placement divides by it. Exact rational
-    arithmetic throughout: a half-frame lands on its floor rather than on a rounded
-    millisecond.
+    than on frame 0. ``speed`` is a positive rational divisor, so one canvas frame
+    spans ``speed`` units of the source's own time and the placement divides by it.
+    Exact rational arithmetic throughout: a half-frame lands on its floor rather than
+    on a rounded millisecond.
     """
     numerator, denominator = clock.speed.as_pair()
     frame = (
