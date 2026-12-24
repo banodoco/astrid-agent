@@ -408,6 +408,69 @@ def test_a_share_on_the_override_slot_claims_the_whole_resource():
               selected=['aa.share', 'zz.share'], job_facts={'steps': 1})
 
 
+# --- RS1.2: every spelling of an attention write is one resource -------------
+
+PATCHED_FORWARD = 'object_patch:diffusion_model.blocks.3.attn.forward'
+HOOKED_FORWARD = 'forward_hook:diffusion_model.blocks.3.attn.forward'
+ENGINE_BLOCK = "patch_replace:dit/('double_block', 3)"
+NESTED_SLOT = 'object_patch:model_options.transformer_options.optimized_attention_override'
+INCOMPATIBLE = 'incompatible writes to '
+MISLABELLED = 'labels the attention override slot as a model path'
+
+
+@pytest.mark.parametrize('swapped', [False, True], ids=['as-written', 'swapped'])
+@pytest.mark.parametrize('one,other,refusal', [
+    pytest.param((PATCHED_FORWARD, 'exclusive'), (EXACT_BLOCK, 'share'), INCOMPATIBLE, id='P3-block-share'),
+    pytest.param((PATCHED_FORWARD, 'exclusive'), (TRUTHFUL_SLOT, 'share'), INCOMPATIBLE, id='P3-slot-share'),
+    pytest.param((PATCHED_FORWARD, 'exclusive'), (HOOKED_FORWARD, 'exclusive'), INCOMPATIBLE, id='P3-hook'),
+    pytest.param(('forward_hook:dit.layers.3.attn', 'exclusive'),
+                 ('forward_hook:dit.layers.3.attn.forward', 'exclusive'), INCOMPATIBLE, id='P5-layers'),
+    pytest.param(('patch_replace:dit/double_block', 'exclusive'), (EXACT_BLOCK, 'exclusive'),
+                 INCOMPATIBLE, id='P5-every-block'),
+    pytest.param((NESTED_SLOT, 'exclusive'), (TRUTHFUL_SLOT, 'share'), MISLABELLED, id='P6-slot-share'),
+    pytest.param((NESTED_SLOT, 'exclusive'), (EXACT_BLOCK, 'share'), MISLABELLED, id='P6-block-share'),
+    pytest.param((ENGINE_BLOCK, 'exclusive'), (EXACT_BLOCK, 'share'), INCOMPATIBLE, id='Q1-engine-key'),
+])
+def test_every_spelling_of_an_attention_write_refuses_a_competitor(one, other, refusal, swapped):
+    first, second = (other, one) if swapped else (one, other)
+    assert resource_of(one[0]) == resource_of(other[0]) == 'attention'
+    with pytest.raises(ValueError) as caught:
+        admit([provider('aa.pack', [{'surface': first[0], 'mode': first[1]}]),
+               provider('zz.pack', [{'surface': second[0], 'mode': second[1]}])],
+              selected=['aa.pack', 'zz.pack'], job_facts={'steps': 1})
+    _assert_refused(caught, refusal, one[0])
+
+
+def test_the_nested_slot_name_under_an_object_patch_label_is_refused_alone():
+    with pytest.raises(ValueError) as caught:
+        admit([provider('aa.pack', [{'surface': NESTED_SLOT, 'mode': 'exclusive'}])],
+              selected=['aa.pack'], job_facts={'steps': 1})
+    _assert_refused(caught, NESTED_SLOT, TRUTHFUL_SLOT, MISLABELLED)
+
+
+@pytest.mark.parametrize('declared', [EXACT_BLOCK, WILDCARD_BLOCK])
+def test_the_engine_key_spelling_is_covered_by_an_honest_block_declaration(declared):
+    snapshot = admit([provider('aa.share', [{'surface': declared, 'mode': 'share'}])],
+        selected=['aa.share'], job_facts={'steps': 1, 'observed_writes': {'aa.share': [ENGINE_BLOCK]}})
+    assert writes_of(snapshot, 'aa.share') == [{'surface': declared, 'mode': 'share', 'scope': 'global'}]
+
+
+@pytest.mark.parametrize('first,second', [
+    pytest.param((PATCHED_FORWARD, 'exclusive'), (OTHER_BLOCK, 'share'), id='other-block'),
+    pytest.param((ENGINE_BLOCK, 'share'), (OTHER_BLOCK, 'share'), id='engine-key-other-block'),
+    pytest.param(('forward_hook:dit.layers.3.attn', 'exclusive'),
+                 ('forward_hook:dit.layers.4.attn.forward', 'exclusive'), id='other-layer'),
+    pytest.param(('weights:diffusion_model.blocks.3.attn.q_proj.weight', 'additive'),
+                 (EXACT_BLOCK, 'share'), id='weights-are-not-rows'),
+])
+def test_attention_writes_on_disjoint_targets_are_admitted(first, second):
+    snapshot = admit([provider('aa.pack', [{'surface': first[0], 'mode': first[1]}]),
+                      provider('zz.pack', [{'surface': second[0], 'mode': second[1]}])],
+                     selected=['aa.pack', 'zz.pack'], job_facts={'steps': 1})
+    assert writes_of(snapshot, 'aa.pack')[0]['surface'] == first[0]
+    assert writes_of(snapshot, 'zz.pack')[0]['surface'] == second[0]
+
+
 # --- The remaining bans, observed -------------------------------------------
 
 def test_raw_nodes_are_isolated_from_the_declarative_resources():
