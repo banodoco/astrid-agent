@@ -355,7 +355,14 @@ def validate_socket_value(value: Any, wire: str, label: str) -> None:
 
 
 def validate_lowering_records(owner: str, fields: Mapping[str, Any]) -> None:
-    """Reconcile data-only node calls with the provider's pinned typed surface."""
+    """Reconcile data-only node calls with the provider's pinned typed surface.
+
+    One rule, stated once: a lowering declares its output slots and returns
+    exactly those, all-or-nothing, and an asset binds to a lowering of **any**
+    declared kind. ``RS1.9`` deletes the wire format's ``model``-only asset rule
+    rather than keeping it beside ``references.admit_lowering``, which is the
+    contract of record for both halves.
+    """
     validate_socket_data(fields.get('lowerings', ()), owner)
     validate_socket_data(fields.get('mask_claims', ()), owner)
     ports = fields.get('ports', {})
@@ -402,8 +409,8 @@ def validate_lowering_records(owner: str, fields: Mapping[str, Any]) -> None:
                     raise ValueError(f'{label}.{port}: compiler source {source} has a different wire type')
             elif 'admitted_asset' in binding or 'audio_occurrence' in binding:
                 parameter = binding.get('admitted_asset', binding.get('audio_occurrence'))
-                if parameter not in parameters or socket != 'model':
-                    raise ValueError(f'{label}.{port}: asset input requires a declared model socket parameter')
+                if parameter not in parameters:
+                    raise ValueError(f'{label}.{port}: asset input requires a declared parameter')
                 if 'admitted_asset' in binding:
                     loader = binding['loader']
                     if (loader['repository'], loader['commit'], loader['class']) not in identities:

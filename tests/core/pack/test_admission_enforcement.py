@@ -1113,3 +1113,75 @@ def test_an_ordinary_write_carries_no_forecasting_flag():
     assert writes_of(snapshot, 'aa.patch') == [
         {'surface': SAMPLER_WRAP, 'mode': 'chain', 'scope': 'global'}]
     assert [row['may_skip_inner'] for row in enforcement_plan(snapshot)['operations']] == [False]
+
+
+# --------------------------------------------------------------------------- #
+# Plan 151 `RS1` finding 9: one admission rule for a lowering, and it admits
+# `E12` and `E13` through `assemble_snapshot`. The wire format's `model`-only
+# asset rule is deleted rather than kept beside `references.admit_lowering`.
+# --------------------------------------------------------------------------- #
+
+NODES = [{'repository': 'https://example.org/fixture/comfy-nodes.git', 'commit': 'a' * 40,
+          'classes': ['FixtureConditioning']}]
+LOADER = {'repository': NODES[0]['repository'], 'commit': NODES[0]['commit'],
+          'class': 'FixtureConditioning', 'input': 'asset', 'output': 'IMAGE'}
+MULTI_OUTPUT_PORTS = {'conditioning': 'CONDITIONING', 'output': 'CONDITIONING',
+                      'latents': 'LATENT', 'mask': 'MASK'}
+ASSET_PORTS = {'conditioning': 'CONDITIONING', 'asset_in': 'CONDITIONING', 'output': 'CONDITIONING'}
+
+
+def lowering_of(snapshot, identifier):
+    """The sealed lowering of ``identifier``, read from the frozen document."""
+    return next(row for row in snapshot.as_dict()['providers']
+                if row['id'] == identifier)['fields']['lowerings'][0]
+
+
+def conditioning_lowering(**overrides):
+    """One data-only conditioning lowering on the fixture node."""
+    return {'id': 'fixture', 'socket': 'conditioning',
+            'node': {'repository': NODES[0]['repository'], 'commit': NODES[0]['commit'],
+                     'class': 'FixtureConditioning'},
+            'inputs': {'conditioning': {'source': 'conditioning'}},
+            'outputs': ['output'], 'output': 'output', 'stage': 'per_branch', **overrides}
+
+
+def test_e12_a_multi_output_lowering_is_admitted_all_or_nothing():
+    """RS1.9 / E12 — the lowering returns exactly its declared slots, nothing else."""
+    snapshot = admit([provider('mmh3.reference', [], nodes=NODES, ports=MULTI_OUTPUT_PORTS,
+        lowerings=[conditioning_lowering(outputs=['output', 'latents', 'mask'])])],
+        selected=['mmh3.reference'], job_facts={'steps': 1})
+    sealed = lowering_of(snapshot, 'mmh3.reference')
+    assert sealed['outputs'] == ['output', 'latents', 'mask']
+    assert sealed['output'] == 'output'
+
+
+def test_e12_a_selected_output_the_lowering_did_not_declare_refuses_it():
+    """RS1.9 / E12 — a partial result is refused: only a declared slot may be selected."""
+    with pytest.raises(ValueError, match='selected output does not match the conditioning socket'):
+        admit([provider('mmh3.reference', [], nodes=NODES, ports=MULTI_OUTPUT_PORTS,
+            lowerings=[conditioning_lowering(outputs=['output'], output='latents')])],
+            selected=['mmh3.reference'], job_facts={'steps': 1})
+
+
+def test_e13_an_asset_on_a_non_model_lowering_is_admitted():
+    """RS1.9 / E13 / P12 — the `model`-only asset rule is deleted, not kept beside the contract."""
+    snapshot = admit([provider('mmh3.reference', [], nodes=NODES, ports=ASSET_PORTS,
+        parameters_schema={'type': 'object', 'additionalProperties': False,
+                           'properties': {'ref': {'type': 'string'}}},
+        lowerings=[conditioning_lowering(inputs={'conditioning': {'source': 'conditioning'},
+            'asset_in': {'admitted_asset': 'ref', 'expected_type': 'CONDITIONING',
+                         'loader': dict(LOADER)}})])],
+        selected=['mmh3.reference'], job_facts={'steps': 1})
+    sealed = lowering_of(snapshot, 'mmh3.reference')
+    assert sealed['socket'] == 'conditioning'
+    assert sealed['inputs']['asset_in']['admitted_asset'] == 'ref'
+
+
+def test_e13_an_asset_binding_still_needs_a_declared_parameter():
+    """RS1.9 — one rule, not none: an asset binds to a declared parameter or it refuses."""
+    with pytest.raises(ValueError, match='asset input requires a declared parameter'):
+        admit([provider('mmh3.reference', [], nodes=NODES, ports=ASSET_PORTS,
+            lowerings=[conditioning_lowering(inputs={'conditioning': {'source': 'conditioning'},
+                'asset_in': {'admitted_asset': 'ref', 'expected_type': 'CONDITIONING',
+                             'loader': dict(LOADER)}})])],
+            selected=['mmh3.reference'], job_facts={'steps': 1})
