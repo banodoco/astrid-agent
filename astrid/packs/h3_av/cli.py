@@ -9,6 +9,15 @@ from pathlib import Path
 from typing import Any
 
 
+def install_engine_facts() -> None:
+    """This pack's host role: hand its modules the engine facts they read, never import."""
+    from astrid.core.generation.engine_facts import comfyui_facts
+
+    from .shared import engine_facts
+
+    engine_facts.install(comfyui_facts())
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="astrid h3", description="Plan and create H3 audiovisual work.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -104,10 +113,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         assets = _asset_map(args.asset_map)
         if args.command == "plan":
-            from astrid.core.generation.engine_facts import comfyui_facts
-
-            from .shared import engine_facts
-            engine_facts.install(comfyui_facts())
+            install_engine_facts()
             from .shared.planner import plan_request
             plan = plan_request(request, asset_map=assets, out_dir=args.out)
             print(json.dumps(plan, indent=2, sort_keys=True))

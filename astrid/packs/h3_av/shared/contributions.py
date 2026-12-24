@@ -21,42 +21,45 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from astrid.core.pack.provider_admission import (
-    API_VERSION,
-    COMPILER_PORTS,
-    EXCLUSIVE_SOCKETS,
-    QUALIFIED,
-    SOCKET_INPUTS,
-    SOCKET_OUTPUTS,
-    SOCKETS,
-    ContributionSnapshot,
-    ExecutionCounters,
-    IsolatedTarget,
-    ProtectedWrites,
-    ProviderContribution,
-    WriteEvent,
-    core_function_findings,
-    core_function_identity,
-    enforcement_plan,
-    execution_counters,
-    freeze,
-    load_provider_schema,
-    resource_of,
-    resource_rank,
-    resolve_provider_parameters,
-    surfaces_overlap,
-    thaw,
-    validate_lowering_records,
-    validate_pair_provenance,
-    validate_socket_data,
-    validate_socket_value,
-    verify_core_function_identity,
-    wrapper_order,
-    write_grammar,
-)
-from astrid.core.pack.provider_admission import (
-    assemble_snapshot as admit_snapshot,
-)
+from .engine_facts import admission
+
+#: The admission authority, handed over by the host rather than imported (see
+#: ``engine_facts``), re-published here as this adapter's surface: every caller keeps
+#: its module-level name and there is still exactly one implementation of the rule.
+_API = admission()
+
+API_VERSION = _API.API_VERSION
+COMPILER_PORTS = _API.COMPILER_PORTS
+EXCLUSIVE_SOCKETS = _API.EXCLUSIVE_SOCKETS
+QUALIFIED = _API.QUALIFIED
+SOCKET_INPUTS = _API.SOCKET_INPUTS
+SOCKET_OUTPUTS = _API.SOCKET_OUTPUTS
+SOCKETS = _API.SOCKETS
+ContributionSnapshot = _API.ContributionSnapshot
+ExecutionCounters = _API.ExecutionCounters
+IsolatedTarget = _API.IsolatedTarget
+ProtectedWrites = _API.ProtectedWrites
+ProviderContribution = _API.ProviderContribution
+WriteEvent = _API.WriteEvent
+core_function_findings = _API.core_function_findings
+core_function_identity = _API.core_function_identity
+enforcement_plan = _API.enforcement_plan
+execution_counters = _API.execution_counters
+freeze = _API.freeze
+load_provider_schema = _API.load_provider_schema
+resource_of = _API.resource_of
+resource_rank = _API.resource_rank
+resolve_provider_parameters = _API.resolve_provider_parameters
+surfaces_overlap = _API.surfaces_overlap
+thaw = _API.thaw
+validate_lowering_records = _API.validate_lowering_records
+validate_pair_provenance = _API.validate_pair_provenance
+validate_socket_data = _API.validate_socket_data
+validate_socket_value = _API.validate_socket_value
+verify_core_function_identity = _API.verify_core_function_identity
+wrapper_order = _API.wrapper_order
+write_grammar = _API.write_grammar
+admit_snapshot = _API.assemble_snapshot
 
 __all__ = [
     'API_VERSION', 'ArchivedBindings', 'COMPILER_PORTS', 'ContributionSnapshot',
