@@ -595,35 +595,73 @@ def retained_generation_session(policy: Mapping[str, Any]) -> dict[str, Any] | N
     return session
 
 
+#: The here-document delimiter the job's frame is published under. The frame is one
+#: JSON document, and ``generation_admission_command`` refuses to publish one that
+#: contains this token, so the delimiter can never end the document early.
+_FRAME_HEREDOC = "ASTRID_HOST_JOB_FRAME_EOF"
+#: How often the waiting job rechecks the result the resident host writes.
+_FRAME_POLL_SECONDS = 0.2
+#: A job directory JSON cannot carry: a quote, a backslash or a non-printable byte.
+#: The pod agent's own directory never holds one; a path that does fails closed
+#: rather than recording a document the next reset cannot parse.
+_JOB_DIR_GUARD = r'''
+case "$job_dir" in
+  *[\"]*|*[\\]*|*[![:print:]]*) echo 'the pod job directory cannot be recorded' >&2; exit 75 ;;
+esac
+'''
+
+
 def generation_admission_command(remote_root: str, *, active_job: Mapping[str, Any] | None = None,
-                                 timeout: float = GENERATION_ADMISSION_SECONDS) -> str:
-    """The retained job's one pod command: admit it once, then observe. Never run it.
+                                 timeout: float = GENERATION_ADMISSION_SECONDS,
+                                 job_id: str | None = None) -> str:
+    """The retained job's one pod command: publish one frame, then wait. It starts nothing.
 
     RS1.6: this replaces ``generation_argv``'s ``astrid generate … --placement
-    local`` — the process that ran the generation in itself — with one thin
-    admission client (``astrid.packs.runpod.admitted_job``). It opens the
-    prepared connection the reset published and calls ``admit_task`` once with
-    the job's stored ``idempotency_key``, so the pod host's Runtime admits the
-    job and hands it to the retained generation child it already keeps warm.
+    local`` — the process that ran the generation in itself — and the thin
+    admission client that replaced it. The job's admission is one frame
+    (``astrid.packs.runpod.admitted_job``) published into the inbox of the pod's
+    already-resident pack host: the host calls ``admit_task`` once with the job's
+    stored ``idempotency_key`` over the prepared connection the frame names,
+    observes the task and writes ``result.json`` here. No interpreter starts for
+    this job, and nothing in the cold command that only guarded the local run is
+    here: no entry attestation, no ``generate list`` and no entry check.
 
-    Everything in the cold command that only guarded the local run is gone: no
-    entry attestation, no ``generate list`` and no entry check, because the host
-    admits and attests the task itself. The reset lock, ``ready.json`` gate,
-    ``active-job.json`` write, prepared-connection environment, selection
-    extraction, result marker and log manifest are unchanged, so the controller
-    reads the same ``result.json`` and manifest on either route.
+    The reset lock, ``ready.json`` gate, ``active-job.json`` record, result marker
+    and log manifest are unchanged, so the controller reads the same
+    ``result.json`` and manifest on either route. ``active-job.json`` is written by
+    the shell here because only the job knows its own agent folder; the bytes are
+    the ones the cold route's ``_ACTIVE_WRITE`` writes.
     """
-    p = {key: shlex.quote(value) for key, value in pod_paths().items()}
-    client = " ".join(shlex.quote(part) for part in (
-        f"{POD_VENV}/bin/python", "-m", "astrid.packs.runpod.admitted_job",
-        "--job", f"{remote_root}/{JOB_NAME}", "--out", f"{remote_root}/result.json",
-        "--timeout", str(float(timeout))))
-    result = shlex.quote(f"{remote_root}/result.json")
-    active = json.dumps({**dict(active_job or {"run_id": remote_root.rsplit("/", 1)[-1]}), "run_dir": remote_root},
-                        sort_keys=True)
-    from .attestation import JOB_ENV
+    from . import admitted_job
 
+    paths = pod_paths()
+    p = {key: shlex.quote(value) for key, value in paths.items()}
+    token = job_id or uuid.uuid4().hex
+    result = shlex.quote(f"{remote_root}/result.json")
     job_file = shlex.quote(f"{remote_root}/{JOB_NAME}")
+    inbox = admitted_job.inbox_dir(paths["data_root"])
+    frame_path = inbox / f"{token}{admitted_job.FRAME_SUFFIX}"
+    frame = admitted_job.frame_text(admitted_job.job_frame(
+        job=f"{remote_root}/{JOB_NAME}", run_root=remote_root, result_path=f"{remote_root}/result.json",
+        prepared=paths["prepared"], timeout=timeout))
+    if _FRAME_HEREDOC in frame:
+        raise MachineError("the job frame cannot be published under its here-document delimiter")
+    # The job's own record. The job directory is inserted as a JSON string between
+    # two literal halves, and _JOB_DIR_GUARD has refused anything JSON cannot carry.
+    holder = "@@ASTRID_JOB_DIR@@"
+    document = json.dumps({**dict(active_job or {"run_id": remote_root.rsplit("/", 1)[-1]}),
+                           "run_dir": remote_root, "job_dir": holder}, sort_keys=True)
+    head, tail = document.split(holder)
+    partial_active = shlex.quote(f"{paths['active']}.partial")
+    partial_frame = shlex.quote(f"{frame_path}.partial")
+    partial_result = shlex.quote(f"{remote_root}/result.json.partial")
+    # A host that never answered leaves the outcome unknown: the frame may have been
+    # admitted by a host that then died, so the job is reported unsettled (SP-42) and
+    # never resubmitted here.
+    unreached = json.dumps(admitted_job.failed_result(
+        None, "the resident pack host did not answer within the transport deadline", status="unknown"),
+        sort_keys=True)
+    polls = max(1, int(float(timeout) / _FRAME_POLL_SECONDS))
     finish = finish_command(remote_root)
     return (
         "set -u\n"
@@ -632,22 +670,27 @@ def generation_admission_command(remote_root: str, *, active_job: Mapping[str, A
         "flock -s 9 || exit 75\n"
         f"if [ ! -f {p['ready']} ] || [ ! -f {p['prepared']} ] || [ -e {p['active']} ]; then "
         "echo 'the pod is not ready: a reset is pending' >&2; exit 75; fi\n"
-        # active-job.json names this job's run folder and its own agent job folder
-        # (the agent runs `bash "$d/command.sh"`), so a redone reset can remove both.
-        f"{POD_VENV}/bin/python -c {shlex.quote(_ACTIVE_WRITE)} {shlex.quote(active)} \"$(dirname \"$0\")\" "
-        f"{p['active']} || exit 75\n"
-        f"export {p['prepared_env']}={p['prepared']} ASTRID_RUNTIME_DATA_ROOT={p['data_root']} "
-        f"ASTRID_RUNTIME_SOURCE_MANIFEST={p['source_manifest']} ASTRID_RUNTIME_DOOR_PORT=0\n"
-        f"export ASTRID_PROGRESS_PATH={shlex.quote(f'{remote_root}/{PROGRESS_NAME}')}\n"
-        f"export {selection_env(remote_root)}\n"
-        f"{extract_selection_command(remote_root)} || {{ finish_logs; exit 3; }}\n"
-        f"export {JOB_ENV}={job_file}\n"
-        f"{client} > {result}\n"
-        "rc=$?\n"
+        "job_dir=$(cd -- \"$(dirname -- \"$0\")\" && pwd -P) || exit 75\n"
+        f"{_JOB_DIR_GUARD}"
+        "umask 077\n"
+        f"printf '%s%s%s' {shlex.quote(head)} \"$job_dir\" {shlex.quote(tail)} > {partial_active} && "
+        f"mv -f {partial_active} {p['active']} || exit 75\n"
+        f"mkdir -p {shlex.quote(str(inbox))} || exit 75\n"
+        f"cat > {partial_frame} <<'{_FRAME_HEREDOC}'\n{frame}{_FRAME_HEREDOC}\n"
+        f"mv -f {partial_frame} {shlex.quote(str(frame_path))} || exit 75\n"
+        "rc=0\n"
+        "polls=0\n"
+        f"while [ ! -s {result} ]; do\n"
+        "  polls=$((polls + 1))\n"
+        f"  if [ \"$polls\" -ge {polls} ]; then echo 'the resident pack host did not answer' >&2; rc=1; break; fi\n"
+        f"  sleep {_FRAME_POLL_SECONDS}\n"
+        "done\n"
+        f"if [ \"$rc\" -ne 0 ]; then printf '%s' {shlex.quote(unreached)} > {partial_result} && "
+        f"mv -f {partial_result} {result}; fi\n"
         "finish_logs\n"
-        f"if [ $rc -ne 0 ]; then {POD_VENV}/bin/python -c "
+        f"if [ \"$rc\" -ne 0 ]; then {POD_VENV}/bin/python -c "
         f"{shlex.quote(Path(__file__).with_name('failure_diagnostics.py').read_text(encoding='utf-8'))} "
-        f"{result} {shlex.quote(f'{remote_root}/{JOB_NAME}')}; exit $rc; fi\n"
+        f"{result} {job_file}; exit $rc; fi\n"
         f"printf '%s' {shlex.quote(RESULT_MARK)}; tr -d '\\n' < {result}; echo\n"
         f"{manifest_command(f'{remote_root}/out')}\n"
     )
@@ -1234,13 +1277,15 @@ class RunPodMachine:
         if store_rows:
             command += input_cache_command("store", remote_root, cache_root, store_rows) + " || exit 3\n"
         active_job = {"run_id": run_id, "task": job.task_id, "attempt": job.attempt_id}
+        # The checkpointed identity is durable before the command is built, so the
+        # warm route's one frame is named for the exact detached job it belongs to.
+        job_id = uuid.uuid4().hex
         if session is not None:
-            command += generation_admission_command(remote_root, active_job=active_job)
+            command += generation_admission_command(remote_root, active_job=active_job, job_id=job_id)
         else:
             command += generation_command(job.entry, remote_root, mode=job.mode, active_job=active_job)
         command = f"export {job.WORKER_DIGEST_ENV}={expected_digest}\n{command}"
         lease.run_dir = remote_root
-        job_id = uuid.uuid4().hex
         check_cancelled()
         # The exact detached identity is durable before launch; a lost ACK never
         # invents or retries another job, and recover() can cancel this one.

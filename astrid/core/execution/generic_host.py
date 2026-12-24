@@ -6738,6 +6738,11 @@ class GenericPackHost:
         self._admitted_pack_ids: set[str] = set()
         self._pack_refresh_failures = 0
         self._pack_refresh_reason = ""
+        # SP-3 claim 1: the support root whose job inbox a caller that cannot start
+        # an interpreter hands this host one frame through. ``None`` — every host
+        # without a pod support root — keeps the host exactly as it is.
+        self.job_inbox_support_root: Path | None = None
+        self._job_inbox_consumer: Any = None
         self.client = client
         self.executor_id = executor_id
         self.recovery_blocked: list[dict[str, str]] = []
@@ -15127,6 +15132,49 @@ class GenericPackHost:
                     self._record_recovery_blocked(path, message)
         self._publish_ready_registration(self._ready_marker_context.get("registration"))
 
+    def _job_inbox(self) -> Any:
+        """This host's job inbox, built once the pod publishes its directory (SP-3).
+
+        The protocol and its consumer live with the rented job's transport
+        (``astrid/packs/runpod/admitted_job.py``): the frame is what a job that
+        cannot start an interpreter hands over, and the host is the process that
+        performs the one admission. Hosts without a support root — and every host
+        whose inbox directory does not exist — have none.
+        """
+        consumer = self._job_inbox_consumer
+        if consumer is not None:
+            return consumer
+        support_root = self.job_inbox_support_root
+        if support_root is None:
+            return None
+        from astrid.packs.runpod.admitted_job import INBOX_DIRNAME, HostJobInbox
+
+        root = Path(support_root) / INBOX_DIRNAME
+        if not root.is_dir():
+            return None
+        self._job_inbox_consumer = consumer = HostJobInbox(root)
+        return consumer
+
+    def _serve_job_inbox(self) -> None:
+        """Admit at most one job frame a caller published to this host (SP-3 claim 1).
+
+        Called at an idle point of the claim loop: the admission is one
+        ``admit_task`` call over the prepared connection the frame names, and the
+        observation of that task runs on the consumer's own thread, so this loop
+        stays free to claim and serve what it just admitted. A frame that cannot be
+        read or admitted is reported and dropped, never retried here.
+        """
+        consumer = self._job_inbox()
+        if consumer is None:
+            return
+        try:
+            admitted = consumer.serve_once()
+        except Exception as exc:  # noqa: BLE001 - a bad frame never stops the claim loop
+            print(f"generic host job inbox: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            return
+        if admitted:
+            print("generic host admitted one published job frame", file=sys.stderr, flush=True)
+
     def run(self, *, once: bool = False, poll_seconds: float = 1.0, max_tasks: int | None = None) -> list[Mapping[str, Any]]:
         """Run the bounded worker claim loop; ``once`` is the test-friendly form."""
         self._recover_terminal_requests()
@@ -15136,6 +15184,8 @@ class GenericPackHost:
         consecutive_claim_failures = 0
         pack_ack_at = 0.0
         while not self._shutdown.is_set() and (max_tasks is None or len(results) < max_tasks):
+            # A rented job's shell command publishes its one job frame here.
+            self._serve_job_inbox()
             # Idle point: no claim is in flight. Attempt the pack-refresh ack here, before
             # the claim, so a claim that keeps failing (blocked or fenced registration)
             # cannot skip the deliberate re-registration that clears the fence. `once`
@@ -15330,6 +15380,8 @@ class GenericPackHost:
             slots = tuple(self._new_claim_slot() for _ in range(count))
             self._claim_slots = slots
             while not self._shutdown.is_set():
+                # A rented job's shell command publishes its one job frame here.
+                self._serve_job_inbox()
                 now = time.monotonic()
                 self._observe_machines(now)
                 while not completed.empty():
@@ -19047,6 +19099,9 @@ def _cli_impl(managed_shutdowns: list[Any]) -> int:
     if support_root is not None:
         host.cleanup_latch_path = support_root / CLEANUP_LATCH_NAME
         host.busy_path = support_root / BUSY_NAME
+        # A rented job's command starts no interpreter: it publishes one frame into
+        # the inbox beside this host's support root and waits (Plan 54 SP-3 claim 1).
+        host.job_inbox_support_root = support_root
         _publish_busy(host.busy_path, 0)
         # A host killed mid-render leaves its task groups running: end them now.
         _scope_journal = support_root / "generic-host.task-scopes.json"
