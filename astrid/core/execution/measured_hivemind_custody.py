@@ -56,6 +56,10 @@ class MeasuredHivemindCustody:
     """``_RuntimeSourceCustody`` surface for the measured builtin-hivemind exemption."""
 
     _measured_hivemind_root = staticmethod(root_for)
+    # Declared here so mypy sees the host attributes this mixin reads; the concrete
+    # ``_RuntimeSourceCustody.bind`` sets both before ``select`` calls ``_is_builtin_source``.
+    _launch_roots: list[Any]
+    _builtin_hivemind_root: Path | None = None
 
     def _retain_measured_hivemind(self, profile: Mapping[str, Any]) -> None:
         self._builtin_hivemind_root = self._measured_hivemind_root(profile)
