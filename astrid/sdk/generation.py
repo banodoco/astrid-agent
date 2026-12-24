@@ -3174,6 +3174,11 @@ class GenerationFacade:
         **inputs: Any,
     ) -> Any:
         kind = _MEDIA_KINDS[modality]
+        # The backend the caller named, captured before its entry's catalog
+        # declaration replaces ``execution`` below. Only a backend the caller
+        # selected explicitly is admitted as one advertised managed operation;
+        # a catalog-declared execution keeps the ordinary provider route.
+        requested_execution = execution
         # The digest a dry run returned for a grouped tool; a different selection now refuses before any provider.
         expect_selection = inputs.pop('expect_selection', None)
         # The digest a preview returned for one explicit managed operation; a
@@ -3351,10 +3356,12 @@ class GenerationFacade:
         # An explicitly selected managed backend is admitted as one advertised
         # operation: its own credential and its own submit, poll and media
         # routes are bound here, and everything the operation cannot serve is
-        # refused before any contact with the provider or the workspace.
+        # refused before any contact with the provider or the workspace. A
+        # catalog-declared execution is not an explicit selection, so it is
+        # never bound to a provider credential at preview.
         managed_operation = None
         managed_operations: list[dict[str, Any]] = []
-        if execution is not None and resolved_execution not in ("local", CODEX_EXECUTION):
+        if requested_execution is not None and resolved_execution not in ("local", CODEX_EXECUTION):
             managed_operation, managed_operations = self._resolve_managed_operation(
                 execution=resolved_execution, model=model, mode=resolved_mode, modality=modality,
                 expect=expect_operation, registry=registry,
