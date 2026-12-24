@@ -832,7 +832,9 @@ def _after_outputs(spec: Any) -> Any:
         return None
     from astrid.core.generation import entries
 
-    row = next((r for r in entries.user_entries() if r["id"] == job["entry"] and r.get("hooks_declared")), None)
+    owner = job.get("owner")
+    row = next((r for r in entries.user_entries() if r["id"] == job["entry"] and r.get("hooks_declared")
+                and (owner is None or entries.owned_by(r, owner))), None)
     hooks = entries.entry_hooks(row) if row else {}
     if "after_outputs" not in hooks:
         raise AstridValueError(f"entry {job['entry']!r} declares no after_outputs hook")
