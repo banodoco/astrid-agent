@@ -153,6 +153,30 @@ def real_live_probe():
     return None
 
 
+@pytest.fixture(autouse=True)
+def _process_control_mode_resets_between_tests():
+    """Runtime's process-control mode is per-test state, not per-process (L12).
+
+    ``platform.configure_process_control`` fixes the mode once per process and
+    refuses every later change, so a test that records one in this process — an
+    installer ``Backend(process_control=...)``, or an in-process host
+    configuring from its support root — hands it to every later test: the next
+    daemon start or host boot then raises "process control is already ...;
+    refusing to change it to ..." instead of reading its own support root.
+    Restore what the test started with, so a recording stays inside its test.
+    """
+    from astrid.core.execution import platform_helpers
+    from runtime_protocol import platform
+
+    mode = platform._process_control
+    support_root = platform_helpers._support_root
+    try:
+        yield
+    finally:
+        platform._process_control = mode
+        platform_helpers._support_root = support_root
+
+
 @pytest.fixture
 def restore_generic_host_stop_handlers(monkeypatch, request):
     """In-process CLI tests must leave the pytest process able to receive interrupts."""
