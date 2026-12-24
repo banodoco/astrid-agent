@@ -46,8 +46,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Callable, Iterator, Mapping, NamedTuple
 
-from .failure_reason import Reason, installation_reason
-from .failure_receipt import checkpoint_refusal, failure_stage, verification_observation
+from . import control_plane
+from .failure_reason import Reason
+from .failure_receipt import failure_stage
 from .remote_placement import (
     MANIFEST_MARK,
     MANIFEST_NAME,
@@ -99,34 +100,6 @@ class MachineCancelled(MachineError):
 
 class CustodyChanged(MachineError):
     """The warm machine's custody differs from this job's; warm reuse is refused."""
-
-
-def _installation_claim(owner: Any, lease: Any) -> dict[str, Any]:
-    """Keep the owner's exact fence and explain which checkpoint fence refused."""
-    from .worker_owner import RunPodWorkerOwnerError
-
-    try:
-        return owner.preparation_claim(lease.lease)
-    except RunPodWorkerOwnerError as error:
-        try:
-            record = owner._read() or {}
-        except (RunPodWorkerOwnerError, OSError, ValueError, KeyError, TypeError):
-            raise checkpoint_refusal(error, "checkpoint_custody_changed") from None
-        info = record.get("lease") or {}
-        if not record or not info:
-            reason = "checkpoint_custody_changed"
-        elif owner.clock() >= info.get("paid_expires_at", float("inf")):
-            reason = "checkpoint_paid_expired"
-        elif (owner.epoch != lease.lease.owner_epoch
-              or info.get("owner_epoch") != lease.lease.owner_epoch):
-            reason = "checkpoint_epoch_changed"
-        elif (record.get("operation_id") != lease.lease.operation_id
-              or info.get("generation") != lease.lease.generation
-              or info.get("invocation_id") != lease.lease.invocation_id):
-            reason = "checkpoint_invocation_changed"
-        else:
-            reason = "checkpoint_custody_changed"
-        raise checkpoint_refusal(error, reason)
 
 
 # ----------------------------------------------------------------------------
@@ -506,9 +479,9 @@ def generation_command(entry: str | None, remote_root: str, *, mode: str | None,
     active = json.dumps({**dict(active_job or {"run_id": remote_root.rsplit("/", 1)[-1]}), "run_dir": remote_root},
                         sort_keys=True)
     check_entry = entry if entry is not None and entry != WORKFLOW_FILE_ENTRY else ""
-    from .attestation import JOB_ENV
+    JOB_ENV = control_plane.JOB_ENV
 
-    attestation = f"{POD_VENV}/bin/python -m astrid.packs.runpod.attestation"
+    attestation = control_plane.attestation_command()
     job_file = shlex.quote(f"{remote_root}/{JOB_NAME}")
     selection_file = shlex.quote(f"{remote_root}/selection/{SELECTION_MANIFEST}")
     finish = finish_command(remote_root)
@@ -764,16 +737,6 @@ def _last_marked(text: str, mark: str) -> str | None:
 def _stamp(timing: Any, name: str, **kw: Any) -> None:
     from astrid.core.execution.phase_timing import stamp
     stamp(timing, name, **kw)
-
-
-def _attestation_timing(timing: Any, decision: str, reason: str) -> None:
-    from .attestation import REASONS
-
-    if timing is not None and decision in {"check", "full"} and reason in REASONS:
-        try:
-            timing.pod_phase(f"attestation:{decision}:{reason}")
-        except Exception:  # noqa: BLE001 - optional telemetry cannot change the job outcome
-            pass
 
 
 # ----------------------------------------------------------------------------
@@ -1110,7 +1073,7 @@ class RunPodMachine:
                 _stamp(timing, "preparation_ended_at")
                 for step in prepared.state.steps:
                     if step.get("step") == "attestation":
-                        _attestation_timing(timing, step["status"], step.get("reason", "unavailable"))
+                        control_plane.attestation_timing(timing, step["status"], step.get("reason", "unavailable"))
                 if timing is not None:
                     try:
                         timing.paid_started_at = float(prepared.lease.claim["lease"]["started_at"])
@@ -1492,14 +1455,14 @@ class RunPodMachine:
             raise MachineError(f"remote generation failed (exit {safe_exit}; "
                                f"category={diagnostic['category']}; code={diagnostic['code']})")
         lines = stdout.splitlines()
-        from .attestation import MARK
         for line in lines:
-            if line.startswith(MARK) and len(line) <= 512:
-                try:
-                    observed = json.loads(line[len(MARK):])
-                    _attestation_timing(timing, observed["decision"], observed["reason"])
-                except (ValueError, KeyError, TypeError):
-                    pass
+            observed = control_plane.parse_decision(line)
+            if observed is None:
+                continue
+            try:
+                control_plane.attestation_timing(timing, observed["decision"], observed["reason"])
+            except (ValueError, KeyError, TypeError):
+                pass
         result_line = next((line for line in lines if line.startswith(RESULT_MARK)), None)
         manifest_line = next((line for line in lines if line.startswith(MANIFEST_MARK)), None)
         if result_line is None or manifest_line is None:
@@ -1824,141 +1787,18 @@ class RunPodMachine:
 
     @staticmethod
     def _save_installation(owner, lease, preparation, installed, *, job=None):
-        """Save an observed installation only while the exact invocation still owns it."""
-        with owner.lock:
-            observed = _installation_claim(owner, lease)
-            reason = None
-            if observed["lease"].get("preparation") != preparation:
-                reason = "checkpoint_installation_changed"
-            elif job is not None and observed["lease"].get("job") != job:
-                reason = "checkpoint_job_changed"
-            elif owner.clock() >= observed["lease"]["paid_expires_at"]:
-                reason = "checkpoint_paid_expired"
-            elif observed.get("pod_id") != lease.claim.pod_id or owner.closed:
-                reason = "checkpoint_custody_changed"
-            if reason is not None:
-                raise checkpoint_refusal(CustodyChanged("retained installation changed during verification"), reason)
-            owner._save(observed, {**observed["lease"],
-                                  "preparation": {**preparation, **installed}})
+        """Ask the control plane to save observed facts for this exact invocation."""
+        control_plane.save_job_facts(owner, lease, preparation, installed, job=job)
 
     def _checkpoint_installed(self, run: MachineRun, files: Mapping[str, str]) -> None:
-        """Retain only the canonical receipt attested by this successful job.
+        """This job's one acknowledged control-plane update (``control_plane`` owns it).
 
-        Managed alignment legitimately refreshes launch/health receipt bytes.
-        Revalidate them before the reset removes the producer evidence; the next
-        claim still compares the complete snapshot, including its receipt hash.
+        The comparison, the observer bound and the retained facts are the control
+        plane's; the job path only reads the facts it already holds in memory and
+        sends this one update, which must be acknowledged before success.
         """
-        from astrid.core.generation.engine_contracts import EngineError
-
-        from .worker_owner import RunPodWorkerOwnerError
-
         adapter = self._require()
-        owner, placement, state = adapter.lease_owner, adapter.placement, run.lease.state
-        with owner.lock:
-            current = _installation_claim(owner, run.lease)
-            preparation = current["lease"]["preparation"]
-            previous = dict(preparation["installed"])
-            if previous != state.installed or preparation["state"] != "prepared":
-                raise checkpoint_refusal(MachineError("retained installation checkpoint changed during generation"),
-                                         "checkpoint_installation_changed")
-            if owner.closed or current.get("pod_id") != run.lease.claim.pod_id:
-                raise checkpoint_refusal(CustodyChanged("retained installation custody changed"),
-                                         "checkpoint_custody_changed")
-            job = {"id": run.job_id, "state": "exited"}
-            if current["lease"].get("job") != job:
-                raise checkpoint_refusal(CustodyChanged("retained installation checkpoint job changed during generation"),
-                                         "checkpoint_job_changed")
-            # Sample monotonic time first so translating the paid wall-clock
-            # expiry cannot grant observation any extra time.
-            started = time.monotonic()
-            remaining = current["lease"]["paid_expires_at"] - owner.clock()
-            deadline = started + min(120, remaining)
-            try:
-                observer_key, abort_event = owner.begin_failure_observation(run.lease.lease, run.lease.claim.pod_id)
-            except RunPodWorkerOwnerError as registration_error:
-                # Registration uses the same exact lease fence. Explain an
-                # expiry that races the entry checks through that same path.
-                _installation_claim(owner, run.lease)
-                raise checkpoint_refusal(registration_error, "checkpoint_custody_changed")
-        original_ops = run.lease.claim.ops
-        try:
-            bounded = getattr(original_ops, "bounded", None)
-            if bounded is None:
-                raise checkpoint_refusal(MachineError("checkpoint transport cannot be bounded"),
-                                         "checkpoint_observer_unavailable")
-            transport_deadline = getattr(original_ops, "deadline", None)
-            if transport_deadline is not None:
-                deadline = min(deadline, transport_deadline)
-            run.lease.claim.ops = bounded(deadline, abort_event=abort_event)
-            try:
-                comparison_start = len(state.steps)
-                verified = (placement._attested_installed(
-                    state, previous, verification_seconds=max(0, deadline - time.monotonic()))
-                    or placement._canonical_installed(
-                        state, verification_seconds=max(0, deadline - time.monotonic())))
-                for step in state.steps[comparison_start:]:
-                    if step.get("step") == "attestation":
-                        _attestation_timing(run.lease.timing, step["status"], step.get("reason", "unavailable"))
-                # Release verifies again; keep this observation on this attempt
-                # before that later read can replace install_unverified.
-                run.lease.failure_verification = verification_observation(
-                    None if verified else installation_reason(state.install_unverified or "unclassified"))
-            except (RemotePlacementError, EngineError, ValueError, TypeError, KeyError, OSError) as observation_error:
-                why = getattr(observation_error, "install_unverified", None)
-                if why is None:
-                    transport_reason = getattr(observation_error, "reason", None)
-                    why = ("checkpoint_observation_interrupted" if abort_event.is_set()
-                           else "status_deadline_exhausted" if time.monotonic() >= deadline
-                           or getattr(transport_reason, "code", None) == "deadline_exceeded"
-                           else "checkpoint_observation_failed")
-                checkpoint_refusal(observation_error, why)
-                run.lease.failure_verification = verification_observation(getattr(observation_error, "reason"))
-                raise
-        finally:
-            try:
-                unreaped = getattr(run.lease.claim.ops, "unreaped_child", None)
-                if unreaped is not None:
-                    from .worker_preparation import AcquisitionUnresolvedError
-                    owner.fence_unreaped_observer(run.lease.lease, run.lease.claim.pod_id, unreaped)
-                    # The owner now holds the handle; failure release must not
-                    # discover and transfer it a second time.
-                    run.lease.claim.ops = original_ops
-                    raise checkpoint_refusal(AcquisitionUnresolvedError("bounded pod observer remains alive"),
-                                             "checkpoint_observer_unreaped")
-                run.lease.claim.ops = original_ops
-            finally:
-                owner.end_failure_observation(observer_key)
-
-        if not verified:
-            why = state.install_unverified or "unclassified"
-            raise checkpoint_refusal(MachineError("completed job has no verified canonical installation"), why)
-        expected = previous
-        if state.installed != previous:
-            try:
-                manifest = json.loads(Path(files["manifest.json"]).read_text(encoding="utf-8"))
-                payload = manifest["managed_generation_result"]
-                report = payload["evidence"]["producer"]["attempt"]["record"]["managed_engine_preparation"]
-                installed = report["installation"]
-                if (report["schema"] != "astrid.managed-engine-preparation.v1"
-                        or any(value.get("task_id") != run.task_id or value.get("attempt_id") != run.attempt_id
-                               for value in (payload, report))
-                        or not run.task_id or not run.attempt_id
-                        or installed["root"] != previous["root"]
-                        or "sha256:" + installed["recipe_sha256"] != previous["compatibility"]["recipe_digest"]):
-                    raise ValueError
-                expected = {**previous, "receipt_sha256": "sha256:" + installed["receipt_sha256"]}
-            except (KeyError, TypeError, ValueError, OSError):
-                raise checkpoint_refusal(InstallationUnverified("changed installation has no matching completed-job attestation"),
-                                         "checkpoint_attestation_missing") from None
-            if state.installed != expected:
-                raise checkpoint_refusal(InstallationUnverified("live installation differs from completed-job attestation"),
-                                         "checkpoint_attestation_mismatch")
-        # Recheck the same owner, generation and invocation after observation.
-        if time.monotonic() >= deadline:
-            run.lease.failure_verification = verification_observation(installation_reason("status_deadline_exhausted"))
-            raise checkpoint_refusal(MachineError("checkpoint observation deadline expired"),
-                                     "status_deadline_exhausted")
-        self._save_installation(owner, run.lease, preparation, {"installed": dict(expected)}, job=job)
+        control_plane.acknowledge_job(adapter.lease_owner, adapter.placement, run, files)
 
     # -- release -------------------------------------------------------------
 
@@ -2140,8 +1980,8 @@ class RunPodMachine:
                         reason = "verification_timeout"
                 else:
                     try:
-                        verified = adapter.placement._canonical_installed(
-                            lease.state, verification_seconds=remaining)
+                        verified = control_plane.verify_canonical_installation(
+                            adapter.placement, lease.state, seconds=remaining)
                     except Exception as exc:  # noqa: BLE001 - custody: any other verification failure must reach the release classifier
                         _logger.debug("Installation verification raised an error", exc_info=True)
                         from .remote_placement import InstallationReceiptChanged
@@ -2281,68 +2121,9 @@ class RunPodMachine:
 
     def _reset(self, lease: MachineLease, *, verify_deadline: float | None = None,
                paid_expiry: float | None = None) -> dict[str, Any]:
-        """The detached in-place reset of the pod's one Runtime, checkpointed like a job."""
-        import time
-
-        ops = lease.claim.ops
-        if (verify_deadline is not None and time.monotonic() >= verify_deadline) or (
-                paid_expiry is not None and self._require().lease_owner.clock() >= paid_expiry):
-            raise MachineError("failure verification exceeded the original paid limit")
-        job_id = uuid.uuid4().hex
-        self._checkpoint(lease, {"id": job_id, "state": "starting"})
-        started = ops.job_start(reset_command(run_dir=lease.run_dir, job_dir=lease.job_dir), job_id=job_id)
-        if started.get("id") != job_id:
-            raise MachineError("reset job differs from the checkpointed job custody")
-        self._checkpoint(lease, {"id": job_id, "state": "running"})
-        limit = time.monotonic() + RESET_SECONDS
-        poll = min(POLL_SECONDS, float(os.environ.get("ASTRID_MACHINE_POLL_SECONDS") or 1.0))
-        while True:
-            if (verify_deadline is not None and time.monotonic() >= verify_deadline) or (
-                    paid_expiry is not None and self._require().lease_owner.clock() >= paid_expiry):
-                raise MachineError("failure reset exceeded the original paid limit")
-            record = ops.job_poll(job_id)
-            if record.get("id") != job_id:
-                if record.get("id") is not None:
-                    raise MachineError("reset poll differs from the checkpointed job custody")
-                # An incomplete poll cannot confirm completion. Still collect
-                # fixed reset reasons from the exact folder returned at start.
-                break
-            if record.get("state") == "exited":
-                break
-            if record.get("state") in {"missing", "cancelled"}:
-                raise MachineError(f"reset job is {record.get('state')}")
-            if time.monotonic() > limit:
-                stopped = ops.job_cancel(job_id)
-                if stopped.get("id") != job_id or stopped.get("state") not in {"exited", "cancelled"}:
-                    raise MachineError("exact reset job stop could not be verified")
-                self._checkpoint(lease, {"id": job_id, "state": stopped["state"]})
-                raise MachineError(f"reset did not finish in {RESET_SECONDS:.0f}s")
-            sleep_for = poll
-            if verify_deadline is not None:
-                sleep_for = min(sleep_for, max(0, verify_deadline - time.monotonic()))
-            if paid_expiry is not None:
-                sleep_for = min(sleep_for, max(0, paid_expiry - self._require().lease_owner.clock()))
-            if sleep_for <= 0:
-                raise MachineError("failure reset exceeded the original paid limit")
-            time.sleep(sleep_for)
-        if record.get("id") == job_id:
-            self._checkpoint(lease, {"id": job_id, "state": "exited"})
-        directory = str(started.get("dir") or "")
-        stdout = ""
-        if directory:
-            _c, stdout, _e = ops.exec(f"cat {shlex.quote(directory)}/stdout", 120)
-        result = parse_reset(stdout)
-        exit_code = record.get("exit_code")
-        if (record.get("id") != job_id or type(exit_code) is not int
-                or exit_code != 0 or result.get("reset") != "ok"):
-            from .pod_reset import reset_failure_reason
-
-            safe_code = exit_code if type(exit_code) is int and 0 <= exit_code <= 255 else "unknown"
-            raise MachineError(f"pod reset failed (exit {safe_code}): {reset_failure_reason(result)}")
-        if directory:
-            ops.exec(f"rm -rf {shlex.quote(directory)}", 120)  # the agent keeps at most 128 job folders
-        lease.state.note("reset", "done", removed=result.get("removed"))
-        return result
+        """The per-job reset; ``control_plane`` owns it and its two deadlines."""
+        return control_plane.reset(self, lease, verify_deadline=verify_deadline,
+                                   paid_expiry=paid_expiry)
 
     # -- helpers -------------------------------------------------------------
 

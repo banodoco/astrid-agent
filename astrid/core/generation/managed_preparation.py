@@ -712,12 +712,12 @@ class ManagedEnginePreparation:
         self._warm_attestation = self._attestation_context = None
         if self.placement_class != "runpod":
             return None
-        from astrid.packs.runpod import attestation
+        from astrid.packs.runpod import control_plane
         from vibecomfy.runtime.dependencies import runtime_requirements_from_workflow
 
         from .settings import model_trust_unchanged
 
-        context = attestation.job_context(self.root)
+        context = control_plane.warm_context(self.root)
         if context is None:
             return None
         requirements = runtime_requirements_from_workflow(workflow)
@@ -727,19 +727,21 @@ class ManagedEnginePreparation:
             "approvals": self.code_approvals, "classes": self._workflow_classes,
             "input_labels": self._workflow_input_labels})
         self._attestation_context = context
-        warm, reason = attestation.compare(self.root, scope=context["scope"], installed=context["installed"],
+        warm, reason = control_plane.compare_warm(self.root, scope=context["scope"], installed=context["installed"],
             entry_sha256=context["entry_sha256"], preparation_sha256=self._attestation_key)
         if self.mode == "trust" or not model_trust_unchanged():
             warm, reason = None, "full_verification"
         self._warm_attestation = warm
-        attestation.event(Path(os.environ[attestation.JOB_ENV]), "check" if warm is not None else "full", reason)
+        control_plane.note_decision("check" if warm is not None else "full", reason)
         return warm
 
     def _retain_warm_preparation(self, manifest, receipt_sha256, owner, health):
         context = getattr(self, "_attestation_context", None)
         if context is not None and self.mode == "align":
-            from astrid.packs.runpod import attestation
-            attestation.retain(self.root, context, manifest=manifest,
+            from astrid.packs.runpod import control_plane
+            # The control plane's one update per engine start: the durable stamp.
+            control_plane.record_engine_start(
+                self.root, context, manifest=manifest,
                 preparation_sha256=self._attestation_key, receipt_sha256=receipt_sha256,
                 engine_owner_id=owner, health=health)
 
@@ -814,12 +816,12 @@ class ManagedEnginePreparation:
                for path, expected in staged_digests.items()):
             raise IntegrityError("managed alignment changed the canonical workflow bytes")
         if getattr(self, "_warm_attestation", None) is not None:
-            from astrid.packs.runpod import attestation
+            from astrid.packs.runpod import control_plane
             context = self._attestation_context
-            current, reason = attestation.compare(self.root, scope=context["scope"], installed=context["installed"],
+            current, reason = control_plane.compare_warm(self.root, scope=context["scope"], installed=context["installed"],
                 entry_sha256=context["entry_sha256"], preparation_sha256=self._attestation_key)
             if current != self._warm_attestation:
-                attestation.event(Path(os.environ[attestation.JOB_ENV]), "full", reason)
+                control_plane.note_decision("full", reason)
                 raise IntegrityError("warm managed attestation changed during preparation: " + reason)
             self.check()
             return
@@ -1157,10 +1159,9 @@ print(json.dumps(compare_runtime(requirements,target=actual)))
                 return
             self._mark_nodes_receipt_dirty()
         if argv[0] in {"nodes", "prepare"}:
-            from astrid.packs.runpod import attestation
-            stamp = attestation._path(self.root, attestation.STAMP)
-            if stamp.exists() or stamp.is_symlink():
-                attestation.invalidate(self.root, "node_install")
+            from astrid.packs.runpod import control_plane
+            if control_plane.install_stamp_exists(self.root):
+                control_plane.invalidate_install(self.root, "node_install")
                 # Packages/nodes can change under a live supervisor. Retire it
                 # through its authenticated client before the mutation starts.
                 self.context.service_client.stop_owned(deadline=min(self.deadline, time.monotonic() + _ENGINE_STOP_TIMEOUT_SECONDS))
