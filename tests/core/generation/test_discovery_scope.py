@@ -17,7 +17,8 @@ from astrid.core.pack import discovery, source_setup
 def _pack(root, pack_id, *, entry_id=None, backend_id=None):
     directory = root / pack_id
     directory.mkdir(parents=True, exist_ok=True)
-    payload = {"schema_version": 3, "id": pack_id, "name": "Before", "version": "1.0.0",
+    payload = {"schema_version": 3, "pack_api": "2.3", "id": pack_id, "name": "Before",
+               "version": "1.0.0",
                "documentation": {"kind": "none", "reason": "Metadata fixture."}}
     if entry_id:
         payload["actions"] = {"paint": {

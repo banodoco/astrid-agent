@@ -12,6 +12,7 @@ from astrid.core.execution.executor.registry import ExecutorRegistry, load_defau
 from astrid.core.execution.orchestrator.registry import load_default_registry as load_orchestrator_registry, load_pack_orchestrators
 from astrid.core.pack import PackValidationError, discover_packs, qualified_id_pack_id
 from astrid.core.pack.discovery import ASTRID_PACKS_PATH_ENV, discover_packs_ordered
+from astrid.pack_api import VERSION as PACK_API_VERSION
 
 
 def write_pack(root: Path, pack_id: str, *, folder: str | None = None) -> Path:
@@ -20,11 +21,13 @@ def write_pack(root: Path, pack_id: str, *, folder: str | None = None) -> Path:
     (pack_root / "pack.yaml").write_text(
         "\n".join(
             [
-                "schema_version: 2",
+                "schema_version: 3",
+                f"pack_api: '{PACK_API_VERSION[0]}.{PACK_API_VERSION[1]}'",
                 f"id: {pack_id}",
                 f"name: {pack_id.title()} Pack",
                 "version: 1.0.0",
                 "capabilities: [test]",
+                "documentation: {kind: none, reason: 'Fixture pack.'}",
             ]
         )
         + "\n",
@@ -75,7 +78,10 @@ def write_orchestrator(root: Path, folder: str, orchestrator_id: str) -> Path:
 
 
 def write_element(root: Path, kind: str, element_id: str, *, pack_id: str) -> Path:
-    element_root = root / "elements" / kind / element_id
+    # v3 projects elements from exact ``rendering`` descriptors beneath
+    # ``rendering/`` (canonical.py:_role_path, walkers.py:iter_element_manifest_paths);
+    # the v2 ``elements/`` folder walk is retired.
+    element_root = root / "rendering" / "elements" / kind / element_id
     element_root.mkdir(parents=True)
     (element_root / "component.tsx").write_text("export default function Element() { return null; }\n", encoding="utf-8")
     singular = {"effects": "effect", "animations": "animation", "transitions": "transition"}[kind]
@@ -94,6 +100,13 @@ def write_element(root: Path, kind: str, element_id: str, *, pack_id: str) -> Pa
         + "\n",
         encoding="utf-8",
     )
+    with (root / "pack.yaml").open("a", encoding="utf-8") as manifest:
+        manifest.write(
+            "rendering:\n"
+            f"  {kind}/{element_id}:\n"
+            "    type: element\n"
+            f"    path: rendering/elements/{kind}/{element_id}/element.yaml\n"
+        )
     return element_root
 
 
@@ -145,17 +158,22 @@ class PackDiscoveryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             packs_root = Path(tmp) / "packs"
             pack_root = write_pack(packs_root, "builtin")
+            # v3 drops the v2 ``content:`` roots; executors/orchestrators come
+            # from the canonical folder walk and elements from a ``rendering``
+            # descriptor beneath ``rendering/``.
             (pack_root / "pack.yaml").write_text(
                 "\n".join(
                     [
-                        "schema_version: 2",
+                        "schema_version: 3",
+                        f"pack_api: '{PACK_API_VERSION[0]}.{PACK_API_VERSION[1]}'",
                         "id: builtin",
                         "name: Builtin Pack",
                         "version: 1.0.0",
-                        "content:",
-                        "  executors: executors",
-                        "  orchestrators: orchestrators",
-                        "  elements: ui_elements",
+                        "documentation: {kind: none, reason: 'Fixture pack.'}",
+                        "rendering:",
+                        "  effects/stamp:",
+                        "    type: element",
+                        "    path: rendering/elements/effects/stamp/element.yaml",
                     ]
                 )
                 + "\n",
@@ -165,7 +183,7 @@ class PackDiscoveryTest(unittest.TestCase):
             (pack_root / "orchestrators").mkdir()
             write_executor(pack_root / "executors", "sample_executor", "builtin.sample_executor")
             write_orchestrator(pack_root / "orchestrators", "sample_orchestrator", "builtin.sample_orchestrator")
-            element_root = pack_root / "ui_elements" / "effects" / "stamp"
+            element_root = pack_root / "rendering" / "elements" / "effects" / "stamp"
             element_root.mkdir(parents=True)
             (element_root / "component.tsx").write_text("export default function Element() { return null; }\n")
             (element_root / "element.yaml").write_text(
@@ -198,7 +216,19 @@ class PackDiscoveryTest(unittest.TestCase):
             write_pack(packs_root, "builtin")
             hidden_root = write_pack(packs_root, "external")
             hidden_root.joinpath("pack.yaml").write_text(
-                "schema_version: 2\nid: external\nname: External\nversion: 1.0.0\nvisibility: hidden\ncapabilities: [hidden]\n",
+                "\n".join(
+                    [
+                        "schema_version: 3",
+                        f"pack_api: '{PACK_API_VERSION[0]}.{PACK_API_VERSION[1]}'",
+                        "id: external",
+                        "name: External",
+                        "version: 1.0.0",
+                        "visibility: hidden",
+                        "capabilities: [hidden]",
+                        "documentation: {kind: none, reason: 'Fixture pack.'}",
+                    ]
+                )
+                + "\n",
                 encoding="utf-8",
             )
             self.assertEqual([pack.id for pack in discover_packs(packs_root)], ["builtin"])

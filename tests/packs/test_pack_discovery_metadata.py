@@ -36,8 +36,9 @@ def write_pack(root: Path, pack_id: str, *, folder: str | None = None) -> Path:
     pack_root = root / (folder or pack_id)
     pack_root.mkdir(parents=True)
     (pack_root / "pack.yaml").write_text(
-        f"schema_version: 2\nid: {pack_id}\nname: {pack_id.title()} Pack\n"
-        "version: 1.0.0\ncapabilities: [testing]\n",
+        f"schema_version: 3\npack_api: '2.3'\nid: {pack_id}\nname: {pack_id.title()} Pack\n"
+        "version: 1.0.0\ncapabilities: [testing]\n"
+        "documentation: {kind: none, reason: 'Fixture pack.'}\n",
         encoding="utf-8",
     )
     return pack_root
@@ -138,8 +139,9 @@ class PackDiscoveryMetadataTest(unittest.TestCase):
             (element_root / "element.yaml").write_text("id: stamp\n", encoding="utf-8")
             local_manifest = local_pack / "pack.yaml"
             local_manifest.write_text(
-                "schema_version: 2\nid: not_local\nname: Broken\nversion: 1.0.0\n"
-                "capabilities: [testing]\n",
+                "schema_version: 3\npack_api: '2.3'\nid: not_local\nname: Broken\nversion: 1.0.0\n"
+                "capabilities: [testing]\n"
+                "documentation: {kind: none, reason: 'Fixture pack.'}\n",
                 encoding="utf-8",
             )
 

@@ -29,7 +29,8 @@ def write_pack(parent: Path, pack_id: str = "demo", *, version: int = 3,
         path.write_text(text, encoding="utf-8")
     manifest = {"schema_version": version, "id": pack_id, "name": "Demo", "version": "1.0.0",
                 **({"capabilities": ["testing"]} if version == 2 else
-                   {"documents": {"note": {"format_version": 1, "schema": {"type": "object"}}}}),
+                   {"pack_api": "2.3",
+                    "documents": {"note": {"format_version": 1, "schema": {"type": "object"}}}}),
                 **sections}
     (root / "pack.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
     return root
