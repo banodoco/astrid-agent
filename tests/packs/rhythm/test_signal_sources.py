@@ -311,3 +311,48 @@ def test_a_selection_declaring_another_source_is_refused_before_analysis() -> No
     assert observation.envelope.source.digest == rh.source_digest(loaded)
     assert _onsets(observation) == [50, 1_000, 4_000]
     assert (matching.analyses, matching.cache_hits) == (1, 0)
+
+
+# ---------------------------------------------------------------------------
+# T08 — a slip (moved source region, unchanged duration) reprojects
+# ---------------------------------------------------------------------------
+
+
+def test_t08_a_slipped_source_region_reprojects_without_a_duration_change() -> None:
+    fixture = _fixture(onsets=(3_000, 8_000, 17_000, 24_000))
+    session = _session(fixture)
+    before = rh.analyze(session, _selection(fixture, start=0, end=24_000))
+    # A slip moves the region; the duration is unchanged, so only the projection moves.
+    slipped_selection = _selection(fixture, start=5_000, end=29_000)
+    after = rh.analyze(session, slipped_selection)
+
+    assert (slipped_selection.end - slipped_selection.start) == (24_000 - 0)
+    assert _onsets(before) == [3_000, 8_000, 17_000]
+    assert _onsets(after) == [8_000, 17_000, 24_000]  # reprojected against the moved region
+    assert after.analysis_key != before.analysis_key
+    assert (session.analyses, session.cache_hits) == (2, 0)
+
+    # Coverage-aware reuse: the *same* slipped region is served from its frozen key.
+    assert rh.analyze(session, slipped_selection) is after
+    assert (session.analyses, session.cache_hits) == (2, 1)
+
+
+# ---------------------------------------------------------------------------
+# T18 — a producer removed after measurement leaves the observation inspectable
+# ---------------------------------------------------------------------------
+
+
+def test_t18_the_retained_observation_outlives_the_producer(monkeypatch) -> None:
+    fixture = _fixture()
+    observation = rh.analyze(_session(fixture), _selection(fixture))
+
+    # Remove the producer's entry points; the retained observation must not depend on
+    # them, and must stay fully inspectable.
+    monkeypatch.delattr(rh, "analyze")
+    monkeypatch.delattr(rh, "detect_kick_events")
+
+    assert _onsets(observation) == list(ONSETS)
+    assert observation.envelope.made_by.action == "rhythm.detect"
+    assert observation.envelope.source.digest == rh.source_digest(fixture)
+    assert observation.observation_digest.startswith("sha256:")
+    assert observation.envelope.to_json()
