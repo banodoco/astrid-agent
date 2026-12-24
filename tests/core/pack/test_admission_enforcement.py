@@ -593,3 +593,269 @@ def test_the_declared_vocabulary_is_the_only_divergence():
     assert sorted(message for _, message in _errors(canonical, declared)) == [
         "'share' is not one of ['exclusive', 'additive', 'chain', 'single']",
         "Additional properties are not allowed ('may_skip_inner' was unexpected)"]
+
+
+# --------------------------------------------------------------------------- #
+# Folded from the PR's own suite (`task/151/OH3-1`): the same contracts, carried
+# onto the RS1-frozen entry point. Every case the PR shipped is here under its
+# own name; where the PR's draft spelling had not yet been frozen, the case
+# asserts the frozen one — the resource name `attention` is not itself a
+# declarable surface, rows are named by the block path that reaches them rather
+# than a `rows:a-b` scope, and the two attention verbs are `pull` and `share`.
+# --------------------------------------------------------------------------- #
+
+C7_ORDERS = pytest.mark.parametrize('reverse', [False, True], ids=['declared-first', 'declared-last'])
+
+
+def test_honest_empty_footprint_pack_is_admitted():
+    """Control — an honest empty footprint with no declared mutation is admitted."""
+    snapshot = admit([provider('fixture.honest', [])], selected=['fixture.honest'],
+                     job_facts={'steps': 1})
+    assert 'fixture.honest' in snapshot.document['selected']
+    assert writes_of(snapshot, 'fixture.honest') == []
+
+
+def test_c7_truthful_attention_slot_declaration_is_admitted():
+    """C7 — the truthful declaration of the protected slot must be admittable.
+
+    OH3-1 owns one canonical ``attention`` resource covering the override slot,
+    block replacements, ``attn.forward`` and the host setter, so an author who
+    declares what they really write is never refused for telling the truth.
+    """
+    snapshot = admit([provider('fixture.truthful', [{'surface': TRUTHFUL_SLOT, 'mode': 'exclusive'}])],
+                     selected=['fixture.truthful'], job_facts={'steps': 1})
+    assert 'fixture.truthful' in snapshot.document['selected']
+
+
+@C7_ORDERS
+def test_c7_empty_footprint_self_attestation_is_refused(reverse):
+    """C7 — the omission is not an assertion: an undeclared mutating capability refuses."""
+    silent = provider('fixture.silent', [])
+    truthful = provider('fixture.truthful', [{'surface': TRUTHFUL_SLOT, 'mode': 'exclusive'}])
+    providers = [truthful, silent] if reverse else [silent, truthful]
+    with pytest.raises(ValueError) as error:
+        admit(providers, selected=['fixture.silent', 'fixture.truthful'],
+              job_facts={'steps': 1, 'observed_writes': {'fixture.silent': [TRUTHFUL_SLOT]}})
+    assert 'fixture.silent' in str(error.value)
+
+
+@C7_ORDERS
+def test_c7_collision_is_refused_in_both_declaration_orders(reverse):
+    """C7 — no declaration order may rescue the genuine collision.
+
+    The liar and the truthful pack end up writing the one override slot, so the
+    refusal must name the liar and stay an enforcement refusal, whichever way
+    round they were declared.
+    """
+    silent = provider('fixture.silent', [])
+    truthful = provider('fixture.truthful', [{'surface': TRUTHFUL_SLOT, 'mode': 'exclusive'}])
+    providers = [truthful, silent] if reverse else [silent, truthful]
+    with pytest.raises(ValueError) as error:
+        admit(providers, selected=['fixture.silent', 'fixture.truthful'],
+              job_facts={'steps': 1, 'observed_writes': {'fixture.silent': [TRUTHFUL_SLOT]}})
+    message = str(error.value)
+    assert 'fixture.silent' in message
+    assert 'invalid H3 contribution' not in message
+
+
+def test_wildcard_prefix_overlaps_instance():
+    """E15 — `double_block/*` and `double_block/3` are the same region."""
+    assert surfaces_overlap(WILDCARD_BLOCK, EXACT_BLOCK) is True
+
+
+@C7_ORDERS
+def test_wildcard_pair_refuses_in_both_orders(reverse):
+    """E15 — two exclusive writes to one block family refuse, not admitted as disjoint."""
+    wildcard = provider('fixture.wildcard', [{'surface': WILDCARD_BLOCK, 'mode': 'exclusive'}])
+    specific = provider('fixture.specific', [{'surface': EXACT_BLOCK, 'mode': 'exclusive'}])
+    providers = [specific, wildcard] if reverse else [wildcard, specific]
+    with pytest.raises(ValueError) as error:
+        admit(providers, selected=['fixture.wildcard', 'fixture.specific'], job_facts={'steps': 1})
+    assert 'double_block' in str(error.value)
+
+
+def test_nested_attention_path_overlaps_descendant():
+    """E16 — `blocks.3.attn` and `blocks.3.attn.forward` are the same region."""
+    assert surfaces_overlap(OUTER_HOOK, INNER_HOOK) is True
+
+
+@C7_ORDERS
+def test_nested_path_pair_refuses_in_both_orders(reverse):
+    """E16 — a node path and its descendant refuse, in either declaration order."""
+    outer = provider('fixture.attn', [{'surface': OUTER_HOOK, 'mode': 'exclusive'}])
+    inner = provider('fixture.attn-forward', [{'surface': INNER_HOOK, 'mode': 'exclusive'}])
+    providers = [inner, outer] if reverse else [outer, inner]
+    with pytest.raises(ValueError) as error:
+        admit(providers, selected=['fixture.attn', 'fixture.attn-forward'], job_facts={'steps': 1})
+    assert 'attn' in str(error.value)
+
+
+def test_sibling_blocks_do_not_collide():
+    """Structured overlap stays precise: sibling paths remain admissible."""
+    third = provider('fixture.block-3', [{'surface': EXACT_BLOCK, 'mode': 'exclusive'}])
+    fourth = provider('fixture.block-4', [{'surface': OTHER_BLOCK, 'mode': 'exclusive'}])
+    snapshot = admit([third, fourth], selected=['fixture.block-3', 'fixture.block-4'],
+                     job_facts={'steps': 1})
+    assert {'fixture.block-3', 'fixture.block-4'}.issubset(set(snapshot.document['selected']))
+
+
+@C7_ORDERS
+def test_two_shares_on_intersecting_rows_refuse_before_loading(reverse):
+    """E25 — two `share` claims on intersecting rows refuse before loading.
+
+    ``ramp.share`` declares the ``double_block`` family and ``tara.share`` one
+    block inside it over one attention resource. Both orders must produce one
+    refusal naming both controls and one remedy, declared before anything is
+    loaded.
+    """
+    ramp = provider('ramp.share', [{'surface': WILDCARD_BLOCK, 'mode': 'share'}])
+    tara = provider('tara.share', [{'surface': EXACT_BLOCK, 'mode': 'share'}])
+    providers = [tara, ramp] if reverse else [ramp, tara]
+    with pytest.raises(ValueError) as error:
+        admit(providers, selected=['ramp.share', 'tara.share'], job_facts={'steps': 1})
+    message = str(error.value)
+    assert 'ramp.share' in message and 'tara.share' in message
+    assert 'invalid footprint write' not in message
+
+
+def test_two_shares_on_disjoint_rows_are_admissible():
+    """The rule stays precise: shares on disjoint rows compose."""
+    first = provider('ramp.share', [{'surface': EXACT_BLOCK, 'mode': 'share'}])
+    second = provider('tara.share', [{'surface': OTHER_BLOCK, 'mode': 'share'}])
+    snapshot = admit([first, second], selected=['ramp.share', 'tara.share'], job_facts={'steps': 1})
+    assert {'ramp.share', 'tara.share'}.issubset(set(snapshot.document['selected']))
+
+
+def test_share_beside_a_competing_redistribution_refuses():
+    """E03 — a `share` beside a competing redistribution needs a joint definition.
+
+    The frozen vocabulary carries exactly the two attention verbs — `pull` adds,
+    one `share` per row — so a third redistribution verb is refused by name
+    rather than silently composed with the share beside it.
+    """
+    ramp = provider('ramp.share', [{'surface': WILDCARD_BLOCK, 'mode': 'share'}])
+    tara = provider('tara.redistribute', [{'surface': EXACT_BLOCK, 'mode': 'redistribute'}])
+    with pytest.raises(ValueError) as error:
+        admit([ramp, tara], selected=['ramp.share', 'tara.redistribute'], job_facts={'steps': 1})
+    message = str(error.value)
+    assert 'redistribute' in message and 'tara.redistribute' in message
+
+
+def test_forecasting_wrapper_beside_every_step_consumer_refuses():
+    """A wrapper that may skip its inner call must not sit beside an every-step consumer."""
+    forecast = provider('forecast.skip',
+                        [{'surface': FORECAST_WRAP, 'mode': 'chain', 'may_skip_inner': True}])
+    consumer = provider('steady.consumer', [{'surface': FORECAST_WRAP, 'mode': 'chain'}])
+    with pytest.raises(ValueError) as error:
+        admit([forecast, consumer], selected=['forecast.skip', 'steady.consumer'],
+              job_facts={'steps': 1})
+    message = str(error.value)
+    assert 'forecast.skip' in message and 'steady.consumer' in message
+
+
+class AttentionSlot:
+    """A host-owned attention slot, as a raw node would find it."""
+
+    optimized_attention_override = 'stock'
+
+
+def _journal():
+    from astrid.core.pack.provider_admission import ProtectedWrites
+    return ProtectedWrites(('attention',))
+
+
+def test_transient_mutate_restore_is_caught():
+    """E14 half one — a `mutate → restore` patch is real though the value diff is blind."""
+    journal = _journal()
+    slot = AttentionSlot()
+    isolated = journal.isolate(slot, 'attention')
+    original = slot.optimized_attention_override
+    isolated.optimized_attention_override = lambda: 'patch'
+    isolated.optimized_attention_override = original
+    assert slot.optimized_attention_override == 'stock'
+    assert journal.observed == ('attention',)
+    assert journal.restored == (('attention', 'optimized_attention_override'),)
+    assert journal.write_count('attention') == 2
+    assert journal.findings(()) == ('undeclared surface: attention',)
+
+
+def test_persistent_mutation_is_caught():
+    """E14 half two — a write that survives the scope is reported as a mutation."""
+    journal = _journal()
+    isolated = journal.isolate(AttentionSlot(), 'attention')
+    isolated.optimized_attention_override = lambda: 'patch'
+    assert journal.restored == ()
+    assert journal.mutated == (('attention', 'optimized_attention_override'),)
+    assert journal.findings(()) == ('undeclared surface: attention',)
+
+
+def test_declared_surface_is_not_a_finding():
+    """Observed enforcement stays precise: a declared write is admissible."""
+    journal = _journal()
+    journal.isolate(AttentionSlot(), 'attention').optimized_attention_override = lambda: 'patch'
+    assert journal.findings(('attention',)) == ()
+    assert journal.findings((EXACT_BLOCK,)) == ()
+
+
+def test_patch_installed_but_never_ran_reports_zero_fire_count():
+    """E20 — an inert declaration is separated from a live one by its count."""
+    never_ran = _journal()
+    never_ran.install('attention', lambda: 'patched')
+    assert never_ran.fire_count('attention') == 0
+    assert never_ran.findings() == ('patch installed but never ran: attention',)
+    ran = _journal()
+    ran.install('attention', lambda: 'patched')()
+    assert ran.fire_count('attention') == 1
+    assert ran.findings() == ()
+
+
+def test_rename_does_not_move_wrapper_order():
+    """E17 — renaming a pack cannot move its wrapper past another resource type."""
+    from astrid.core.pack.provider_admission import wrapper_order
+
+    claimed = {'fixture.a-weights': ['weights:*'], 'fixture.z-attention': ['attention']}
+    assert wrapper_order(claimed) == ('fixture.z-attention', 'fixture.a-weights')
+    renamed = {'fixture.a-weights': ['weights:*'], 'fixture.000-attention': ['attention']}
+    assert wrapper_order(renamed) == ('fixture.000-attention', 'fixture.a-weights')
+    # The outer wrapper is decided by the resource type; the rename changed only
+    # the pack's name, so the attention wrapper still sits outside weights.
+    assert wrapper_order(renamed)[0] == 'fixture.000-attention'
+    assert wrapper_order(claimed)[0] == 'fixture.z-attention'
+
+
+def test_boundary_core_function_identity_is_a_backstop():
+    """A swapped core function is reported even outside the write journal's reach."""
+    from astrid.core.pack.provider_admission import core_function_findings
+
+    def attention_override():
+        return 'stock'
+
+    def replacement():
+        return 'patched'
+
+    assert core_function_findings({'attention_override': attention_override},
+                                  {'attention_override': attention_override}) == ()
+    assert core_function_findings({'attention_override': attention_override},
+                                  {'attention_override': replacement}) == ('core function replaced: attention_override',)
+    assert core_function_findings({'attention_override': attention_override}, {}) == ('core function missing: attention_override',)
+
+
+def test_point_schema_and_module_grammar_agree_exactly_once():
+    """One grammar: the point's schema pattern and the module cannot diverge.
+
+    The resource name is not itself a declarable surface — an author declares the
+    writer they really install — so the grammar admits the truthful slot, a block
+    path and an ``attn.forward`` hook, and refuses the bare resource.
+    """
+    from astrid.core.pack.provider_admission import load_provider_schema, write_grammar
+    from astrid.packs.h3_av.shared.contributions import POINT_DIR, SURFACE, WRITE_MODES
+
+    schema = load_provider_schema(POINT_DIR / 'provider.schema.json')
+    writes = schema['properties']['footprint']['properties']['writes']
+    assert writes['items']['properties']['surface']['pattern'] == SURFACE.pattern
+    assert writes['items']['properties']['mode']['enum'] == list(WRITE_MODES)
+    assert write_grammar(schema) == (SURFACE, WRITE_MODES)
+    assert SURFACE.fullmatch(TRUTHFUL_SLOT)
+    assert SURFACE.fullmatch(EXACT_BLOCK)
+    assert SURFACE.fullmatch(INNER_HOOK)
+    assert not SURFACE.fullmatch('attention:')

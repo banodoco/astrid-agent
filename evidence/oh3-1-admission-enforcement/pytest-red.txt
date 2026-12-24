@@ -1,16 +1,422 @@
+.FFFFFFFFFFF.FFFFF                                                       [100%]
+=================================== FAILURES ===================================
+___________ test_c7_truthful_attention_slot_declaration_is_admitted ____________
 
-==================================== ERRORS ====================================
-________ ERROR collecting tests/core/pack/test_admission_enforcement.py ________
-ImportError while importing test module '/home/ec2-user/work/w3-red/tests/core/pack/test_admission_enforcement.py'.
-Hint: make sure your test modules/packages have valid Python names.
-Traceback:
-../../.local/share/uv/python/cpython-3.13.18-linux-x86_64-gnu/lib/python3.13/importlib/__init__.py:88: in import_module
-    return _bootstrap._gcd_import(name[level:], package, level)
-           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-tests/core/pack/test_admission_enforcement.py:38: in <module>
-    from astrid.packs.h3_av.shared.contributions import (
-E   ImportError: cannot import name 'enforcement_plan' from 'astrid.packs.h3_av.shared.contributions' (/home/ec2-user/work/w3-red/astrid/packs/h3_av/shared/contributions.py)
+    def test_c7_truthful_attention_slot_declaration_is_admitted():
+        """C7 — the truthful declaration of the protected slot must be admittable.
+    
+        OH3-1 owns one canonical ``attention`` resource covering the override slot,
+        block replacements, ``attn.forward`` and the host setter, so an author who
+        declares what they really write is never refused for telling the truth.
+        """
+>       snapshot = admit([_truthful_attention_write()], selected=['fixture.truthful'])
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/core/pack/test_admission_enforcement.py:123: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/core/pack/test_admission_enforcement.py:65: in admit
+    return assemble_snapshot(_base(), providers, admitted_actions=['fixture.palette'],
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+limits = {'prompt': {'status': 'compiles', 'node_requirements': [], 'footprint': {'writes': [], 'requirements': [], 'refuses': [], 'cost': 0}}}
+providers = [ProviderContribution(id='fixture.truthful', api=1, provenance=mappingproxy({'digest': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..._section': 'docs/fixture.md#tint', 'sockets': ('conditioning',), 'templates': ('fixture.tint-example',)}), admit=None)]
+selected = ['fixture.truthful'], used_kinds = ['prompt'], job_facts = None
+available_requirements = ['fixture.palette']
+admitted_actions = ['fixture.palette'], requirement_conditions = ()
+native_models = (), native_host_lock_identity = None, native_runtime = None
+native_workflow_sources = None, libraries = ()
+
+    def assemble_snapshot(
+        limits: Mapping[str, Any], providers: Sequence[ProviderContribution] = (), *,
+        selected: Sequence[str] = (), used_kinds: Sequence[str] = (),
+        job_facts: Mapping[str, Any] | None = None,
+        available_requirements: Sequence[str] = (), admitted_actions: Sequence[str] = (),
+        requirement_conditions: Sequence[str] = (), native_models: Sequence[Mapping[str, Any]] = (),
+        native_host_lock_identity: Mapping[str, Any] | None = None,
+        native_runtime: Mapping[str, Any] | None = None, native_workflow_sources: Mapping[str, str] | None = None,
+        libraries: Sequence[Mapping[str, Any]] = (),
+    ) -> ContributionSnapshot:
+        """Admit once before claim; unused providers add no job requirements or cost.
+    
+        ``selected`` identifies requested providers, while discovery retains all
+        admitted metadata. Requirement conditions are explicit facts from H3's
+        existing arrangement analysis, not inferred from a kind's mere presence.
+        """
+        facts = freeze(job_facts or {})
+        steps = facts.get('steps', 1)
+        if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
+            raise ValueError('job.steps must be a positive integer')
+        rows = thaw(freeze(limits))
+        schema = json.loads((Path(__file__).resolve().parents[1] / 'extensions/points/provider.schema.json').read_text())
+        inventory: dict[str, ProviderContribution] = {
+            f'h3_av.{kind.lower()}': ProviderContribution(f'h3_av.{kind.lower()}', API_VERSION,
+                {'pack': 'h3_av', 'version': '1', 'digest': hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()},
+                {'sockets': [], 'footprint': {'writes': [], 'requirements': [], 'refuses': [], 'cost': 0},
+                 'capabilities': {kind: row},
+                 **({'models': native_models, 'runtime': native_runtime or {}, 'host_lock_identity': native_host_lock_identity or {}, 'workflow_sources': native_workflow_sources or {}} if kind == 'settings' else {})})
+            for kind, row in rows.items()
+        }
+        kinds: dict[str, str] = {k: f'h3_av.{k.lower()}' for k in rows}
+        seen = set(inventory)
+        for provider in sorted(providers, key=lambda value: value.id):
+            if provider.id in seen:
+                _refuse(provider.id, provider.id, 'duplicate contribution id')
+            seen.add(provider.id)
+        for p in sorted(providers, key=lambda p: p.id):
+            if not QUALIFIED.fullmatch(p.id):
+                raise ValueError(f'{p.id}: expected a qualified provider id')
+            if p.id in inventory or p.id in kinds.values():
+                _refuse(p.id, p.id, 'duplicate contribution id')
+            if type(p.api) is not int or p.api != API_VERSION:
+                raise ValueError(f'{p.id}: unsupported H3 contribution API {p.api}; use {API_VERSION}')
+            provenance = p.provenance
+            if (not isinstance(provenance, Mapping)
+                    or provenance.get('pack') != p.id.split('.', 1)[0]
+                    or not isinstance(provenance.get('version'), str) or not provenance['version'].strip()
+                    or not isinstance(provenance.get('digest'), str)
+                    or re.fullmatch(r'(?:[0-9a-f]{12}|[0-9a-f]{64})', provenance['digest']) is None):
+                raise ValueError(f'{p.id}: provenance must match its pack and carry a string version and SHA256 digest (registry 12 hex or full 64 hex)')
+            try:
+                jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker()).validate(thaw(p.fields))
+                _local_schema(p.fields['parameters_schema'], p.id)
+                jsonschema.Draft202012Validator.check_schema(thaw(p.fields['parameters_schema']))
+            except (jsonschema.ValidationError, jsonschema.SchemaError) as exc:
+                location = '.'.join(str(part) for part in exc.path)
+>               raise ValueError(f'{p.id}: invalid H3 contribution at {location}: {exc.message}') from None
+E               ValueError: fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_override' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'
+
+astrid/packs/h3_av/shared/contributions.py:350: ValueError
+_____ test_c7_empty_footprint_self_attestation_is_refused[declared-first] ______
+
+reverse = False
+
+    @ORDERS
+    def test_c7_empty_footprint_self_attestation_is_refused(reverse):
+        """C7 — the omission is not an assertion: an undeclared mutating capability refuses."""
+        silent, truthful = _silent_attention_patch(), _truthful_attention_write()
+        providers = [truthful, silent] if reverse else [silent, truthful]
+        with pytest.raises(ValueError) as error:
+            admit(providers, selected=['fixture.silent', 'fixture.truthful'])
+>       assert 'fixture.silent' in str(error.value)
+E       assert 'fixture.silent' in "fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_override' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'"
+E        +  where "fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_override' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'" = str(ValueError("fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_ov...de' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'"))
+E        +    where ValueError("fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_ov...de' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'") = <ExceptionInfo ValueError("fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimiz...not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'") tblen=3>.value
+
+tests/core/pack/test_admission_enforcement.py:134: AssertionError
+______ test_c7_empty_footprint_self_attestation_is_refused[declared-last] ______
+
+reverse = True
+
+    @ORDERS
+    def test_c7_empty_footprint_self_attestation_is_refused(reverse):
+        """C7 — the omission is not an assertion: an undeclared mutating capability refuses."""
+        silent, truthful = _silent_attention_patch(), _truthful_attention_write()
+        providers = [truthful, silent] if reverse else [silent, truthful]
+        with pytest.raises(ValueError) as error:
+            admit(providers, selected=['fixture.silent', 'fixture.truthful'])
+>       assert 'fixture.silent' in str(error.value)
+E       assert 'fixture.silent' in "fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_override' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'"
+E        +  where "fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_override' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'" = str(ValueError("fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_ov...de' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'"))
+E        +    where ValueError("fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_ov...de' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'") = <ExceptionInfo ValueError("fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimiz...not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'") tblen=3>.value
+
+tests/core/pack/test_admission_enforcement.py:134: AssertionError
+___ test_c7_collision_is_refused_in_both_declaration_orders[declared-first] ____
+
+reverse = False
+
+    @ORDERS
+    def test_c7_collision_is_refused_in_both_declaration_orders(reverse):
+        """C7 — no declaration order may rescue the genuine collision.
+    
+        The liar and the truthful pack end up writing the one override slot, so the
+        refusal must name both controls and one remedy, whichever way round they
+        were declared.
+        """
+        silent, truthful = _silent_attention_patch(), _truthful_attention_write()
+        providers = [truthful, silent] if reverse else [silent, truthful]
+        with pytest.raises(ValueError) as error:
+            admit(providers, selected=['fixture.silent', 'fixture.truthful'])
+        message = str(error.value)
+>       assert 'fixture.silent' in message
+E       assert 'fixture.silent' in "fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_override' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'"
+
+tests/core/pack/test_admission_enforcement.py:150: AssertionError
+____ test_c7_collision_is_refused_in_both_declaration_orders[declared-last] ____
+
+reverse = True
+
+    @ORDERS
+    def test_c7_collision_is_refused_in_both_declaration_orders(reverse):
+        """C7 — no declaration order may rescue the genuine collision.
+    
+        The liar and the truthful pack end up writing the one override slot, so the
+        refusal must name both controls and one remedy, whichever way round they
+        were declared.
+        """
+        silent, truthful = _silent_attention_patch(), _truthful_attention_write()
+        providers = [truthful, silent] if reverse else [silent, truthful]
+        with pytest.raises(ValueError) as error:
+            admit(providers, selected=['fixture.silent', 'fixture.truthful'])
+        message = str(error.value)
+>       assert 'fixture.silent' in message
+E       assert 'fixture.silent' in "fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_override' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'"
+
+tests/core/pack/test_admission_enforcement.py:150: AssertionError
+____________________ test_wildcard_prefix_overlaps_instance ____________________
+
+    def test_wildcard_prefix_overlaps_instance():
+        """E15 — `double_block/*` and `double_block/3` are the same region."""
+>       assert surfaces_overlap('patch_replace:dit/double_block/*', 'patch_replace:dit/double_block/3') is True
+E       AssertionError: assert False is True
+E        +  where False = surfaces_overlap('patch_replace:dit/double_block/*', 'patch_replace:dit/double_block/3')
+
+tests/core/pack/test_admission_enforcement.py:159: AssertionError
+__________ test_wildcard_pair_refuses_in_both_orders[declared-first] ___________
+
+reverse = False
+
+    @ORDERS
+    def test_wildcard_pair_refuses_in_both_orders(reverse):
+        """E15 — two exclusive writes to one block family refuse, not admitted as disjoint."""
+        wildcard = _write('fixture.wildcard', 'patch_replace:dit/double_block/*')
+        specific = _write('fixture.specific', 'patch_replace:dit/double_block/3')
+        providers = [specific, wildcard] if reverse else [wildcard, specific]
+>       with pytest.raises(ValueError) as error:
+E       Failed: DID NOT RAISE ValueError
+
+tests/core/pack/test_admission_enforcement.py:168: Failed
+___________ test_wildcard_pair_refuses_in_both_orders[declared-last] ___________
+
+reverse = True
+
+    @ORDERS
+    def test_wildcard_pair_refuses_in_both_orders(reverse):
+        """E15 — two exclusive writes to one block family refuse, not admitted as disjoint."""
+        wildcard = _write('fixture.wildcard', 'patch_replace:dit/double_block/*')
+        specific = _write('fixture.specific', 'patch_replace:dit/double_block/3')
+        providers = [specific, wildcard] if reverse else [wildcard, specific]
+>       with pytest.raises(ValueError) as error:
+E       Failed: DID NOT RAISE ValueError
+
+tests/core/pack/test_admission_enforcement.py:168: Failed
+________________ test_nested_attention_path_overlaps_descendant ________________
+
+    def test_nested_attention_path_overlaps_descendant():
+        """E16 — `blocks.3.attn` and `blocks.3.attn.forward` are the same region."""
+>       assert surfaces_overlap('patch_replace:dit/blocks.3.attn', 'patch_replace:dit/blocks.3.attn.forward') is True
+E       AssertionError: assert False is True
+E        +  where False = surfaces_overlap('patch_replace:dit/blocks.3.attn', 'patch_replace:dit/blocks.3.attn.forward')
+
+tests/core/pack/test_admission_enforcement.py:175: AssertionError
+_________ test_nested_path_pair_refuses_in_both_orders[declared-first] _________
+
+reverse = False
+
+    @ORDERS
+    def test_nested_path_pair_refuses_in_both_orders(reverse):
+        """E16 — a node path and its descendant refuse, in either declaration order."""
+        outer = _write('fixture.attn', 'patch_replace:dit/blocks.3.attn')
+        inner = _write('fixture.attn-forward', 'patch_replace:dit/blocks.3.attn.forward')
+        providers = [inner, outer] if reverse else [outer, inner]
+>       with pytest.raises(ValueError) as error:
+E       Failed: DID NOT RAISE ValueError
+
+tests/core/pack/test_admission_enforcement.py:184: Failed
+_________ test_nested_path_pair_refuses_in_both_orders[declared-last] __________
+
+reverse = True
+
+    @ORDERS
+    def test_nested_path_pair_refuses_in_both_orders(reverse):
+        """E16 — a node path and its descendant refuse, in either declaration order."""
+        outer = _write('fixture.attn', 'patch_replace:dit/blocks.3.attn')
+        inner = _write('fixture.attn-forward', 'patch_replace:dit/blocks.3.attn.forward')
+        providers = [inner, outer] if reverse else [outer, inner]
+>       with pytest.raises(ValueError) as error:
+E       Failed: DID NOT RAISE ValueError
+
+tests/core/pack/test_admission_enforcement.py:184: Failed
+__ test_two_shares_on_intersecting_rows_refuse_before_loading[declared-first] __
+
+reverse = False
+
+    @ORDERS
+    def test_two_shares_on_intersecting_rows_refuse_before_loading(reverse):
+        """E25 — two `share` claims on intersecting softmax rows refuse before loading.
+    
+        ``ramp.share`` declares ``rows:0-2048`` and ``tara.share`` declares
+        ``rows:1024-3072`` over one attention slot. Both orders must produce one
+        refusal naming both controls and one remedy, declared before anything is
+        loaded.
+        """
+        slot = 'attention:blocks.*.attn.forward'
+        ramp = _write('ramp.share', slot, mode='share', scope='rows:0-2048')
+        tara = _write('tara.share', slot, mode='share', scope='rows:1024-3072')
+        providers = [tara, ramp] if reverse else [ramp, tara]
+        with pytest.raises(ValueError) as error:
+            admit(providers, selected=['ramp.share', 'tara.share'])
+        message = str(error.value)
+>       assert 'ramp.share' in message and 'tara.share' in message
+E       assert ('ramp.share' in "ramp.share: invalid H3 contribution at footprint.writes.0.surface: 'attention:blocks.*.attn.forward' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'" and 'tara.share' in "ramp.share: invalid H3 contribution at footprint.writes.0.surface: 'attention:blocks.*.attn.forward' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'")
+
+tests/core/pack/test_admission_enforcement.py:216: AssertionError
+__ test_two_shares_on_intersecting_rows_refuse_before_loading[declared-last] ___
+
+reverse = True
+
+    @ORDERS
+    def test_two_shares_on_intersecting_rows_refuse_before_loading(reverse):
+        """E25 — two `share` claims on intersecting softmax rows refuse before loading.
+    
+        ``ramp.share`` declares ``rows:0-2048`` and ``tara.share`` declares
+        ``rows:1024-3072`` over one attention slot. Both orders must produce one
+        refusal naming both controls and one remedy, declared before anything is
+        loaded.
+        """
+        slot = 'attention:blocks.*.attn.forward'
+        ramp = _write('ramp.share', slot, mode='share', scope='rows:0-2048')
+        tara = _write('tara.share', slot, mode='share', scope='rows:1024-3072')
+        providers = [tara, ramp] if reverse else [ramp, tara]
+        with pytest.raises(ValueError) as error:
+            admit(providers, selected=['ramp.share', 'tara.share'])
+        message = str(error.value)
+>       assert 'ramp.share' in message and 'tara.share' in message
+E       assert ('ramp.share' in "ramp.share: invalid H3 contribution at footprint.writes.0.surface: 'attention:blocks.*.attn.forward' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'" and 'tara.share' in "ramp.share: invalid H3 contribution at footprint.writes.0.surface: 'attention:blocks.*.attn.forward' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'")
+
+tests/core/pack/test_admission_enforcement.py:216: AssertionError
+_______________ test_two_shares_on_disjoint_rows_are_admissible ________________
+
+    def test_two_shares_on_disjoint_rows_are_admissible():
+        """The rule stays precise: shares on disjoint rows compose."""
+        slot = 'attention:blocks.*.attn.forward'
+        first = _write('ramp.share', slot, mode='share', scope='rows:0-1024')
+        second = _write('tara.share', slot, mode='share', scope='rows:2048-3072')
+>       snapshot = admit([first, second], selected=['ramp.share', 'tara.share'])
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/core/pack/test_admission_enforcement.py:225: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/core/pack/test_admission_enforcement.py:65: in admit
+    return assemble_snapshot(_base(), providers, admitted_actions=['fixture.palette'],
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+limits = {'prompt': {'status': 'compiles', 'node_requirements': [], 'footprint': {'writes': [], 'requirements': [], 'refuses': [], 'cost': 0}}}
+providers = [ProviderContribution(id='ramp.share', api=1, provenance=mappingproxy({'digest': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..._section': 'docs/fixture.md#tint', 'sockets': ('conditioning',), 'templates': ('fixture.tint-example',)}), admit=None)]
+selected = ['ramp.share', 'tara.share'], used_kinds = ['prompt']
+job_facts = None, available_requirements = ['fixture.palette']
+admitted_actions = ['fixture.palette'], requirement_conditions = ()
+native_models = (), native_host_lock_identity = None, native_runtime = None
+native_workflow_sources = None, libraries = ()
+
+    def assemble_snapshot(
+        limits: Mapping[str, Any], providers: Sequence[ProviderContribution] = (), *,
+        selected: Sequence[str] = (), used_kinds: Sequence[str] = (),
+        job_facts: Mapping[str, Any] | None = None,
+        available_requirements: Sequence[str] = (), admitted_actions: Sequence[str] = (),
+        requirement_conditions: Sequence[str] = (), native_models: Sequence[Mapping[str, Any]] = (),
+        native_host_lock_identity: Mapping[str, Any] | None = None,
+        native_runtime: Mapping[str, Any] | None = None, native_workflow_sources: Mapping[str, str] | None = None,
+        libraries: Sequence[Mapping[str, Any]] = (),
+    ) -> ContributionSnapshot:
+        """Admit once before claim; unused providers add no job requirements or cost.
+    
+        ``selected`` identifies requested providers, while discovery retains all
+        admitted metadata. Requirement conditions are explicit facts from H3's
+        existing arrangement analysis, not inferred from a kind's mere presence.
+        """
+        facts = freeze(job_facts or {})
+        steps = facts.get('steps', 1)
+        if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
+            raise ValueError('job.steps must be a positive integer')
+        rows = thaw(freeze(limits))
+        schema = json.loads((Path(__file__).resolve().parents[1] / 'extensions/points/provider.schema.json').read_text())
+        inventory: dict[str, ProviderContribution] = {
+            f'h3_av.{kind.lower()}': ProviderContribution(f'h3_av.{kind.lower()}', API_VERSION,
+                {'pack': 'h3_av', 'version': '1', 'digest': hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()},
+                {'sockets': [], 'footprint': {'writes': [], 'requirements': [], 'refuses': [], 'cost': 0},
+                 'capabilities': {kind: row},
+                 **({'models': native_models, 'runtime': native_runtime or {}, 'host_lock_identity': native_host_lock_identity or {}, 'workflow_sources': native_workflow_sources or {}} if kind == 'settings' else {})})
+            for kind, row in rows.items()
+        }
+        kinds: dict[str, str] = {k: f'h3_av.{k.lower()}' for k in rows}
+        seen = set(inventory)
+        for provider in sorted(providers, key=lambda value: value.id):
+            if provider.id in seen:
+                _refuse(provider.id, provider.id, 'duplicate contribution id')
+            seen.add(provider.id)
+        for p in sorted(providers, key=lambda p: p.id):
+            if not QUALIFIED.fullmatch(p.id):
+                raise ValueError(f'{p.id}: expected a qualified provider id')
+            if p.id in inventory or p.id in kinds.values():
+                _refuse(p.id, p.id, 'duplicate contribution id')
+            if type(p.api) is not int or p.api != API_VERSION:
+                raise ValueError(f'{p.id}: unsupported H3 contribution API {p.api}; use {API_VERSION}')
+            provenance = p.provenance
+            if (not isinstance(provenance, Mapping)
+                    or provenance.get('pack') != p.id.split('.', 1)[0]
+                    or not isinstance(provenance.get('version'), str) or not provenance['version'].strip()
+                    or not isinstance(provenance.get('digest'), str)
+                    or re.fullmatch(r'(?:[0-9a-f]{12}|[0-9a-f]{64})', provenance['digest']) is None):
+                raise ValueError(f'{p.id}: provenance must match its pack and carry a string version and SHA256 digest (registry 12 hex or full 64 hex)')
+            try:
+                jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker()).validate(thaw(p.fields))
+                _local_schema(p.fields['parameters_schema'], p.id)
+                jsonschema.Draft202012Validator.check_schema(thaw(p.fields['parameters_schema']))
+            except (jsonschema.ValidationError, jsonschema.SchemaError) as exc:
+                location = '.'.join(str(part) for part in exc.path)
+>               raise ValueError(f'{p.id}: invalid H3 contribution at {location}: {exc.message}') from None
+E               ValueError: ramp.share: invalid H3 contribution at footprint.writes.0.surface: 'attention:blocks.*.attn.forward' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'
+
+astrid/packs/h3_av/shared/contributions.py:350: ValueError
+_________ test_share_beside_redistribute_on_intersecting_rows_refuses __________
+
+    def test_share_beside_redistribute_on_intersecting_rows_refuses():
+        """E03 — a `share` beside a competing redistribution needs a joint definition."""
+        slot = 'attention:blocks.*.attn.forward'
+        ramp = _write('ramp.share', slot, mode='share', scope='rows:0-2048')
+        tara = _write('tara.redistribute', slot, mode='redistribute', scope='rows:1024-3072')
+        with pytest.raises(ValueError) as error:
+            admit([ramp, tara], selected=['ramp.share', 'tara.redistribute'])
+        message = str(error.value)
+>       assert 'ramp.share' in message and 'tara.redistribute' in message
+E       assert ('ramp.share' in "ramp.share: invalid H3 contribution at footprint.writes.0.surface: 'attention:blocks.*.attn.forward' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'" and 'tara.redistribute' in "ramp.share: invalid H3 contribution at footprint.writes.0.surface: 'attention:blocks.*.attn.forward' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'")
+
+tests/core/pack/test_admission_enforcement.py:237: AssertionError
+_________ test_forecasting_wrapper_beside_every_step_consumer_refuses __________
+
+    def test_forecasting_wrapper_beside_every_step_consumer_refuses():
+        """A wrapper that may skip its inner call must not sit beside an every-step consumer."""
+        surface = 'wrapper:dit/block_forward'
+        forecast = _write('forecast.skip', surface, mode='exclusive', may_skip_inner=True)
+        consumer = _write('steady.consumer', surface, mode='exclusive')
+        with pytest.raises(ValueError) as error:
+            admit([forecast, consumer], selected=['forecast.skip', 'steady.consumer'])
+        message = str(error.value)
+>       assert 'forecast.skip' in message and 'steady.consumer' in message
+E       assert ('forecast.skip' in "forecast.skip: invalid H3 contribution at footprint.writes.0: Additional properties are not allowed ('may_skip_inner' was unexpected)" and 'steady.consumer' in "forecast.skip: invalid H3 contribution at footprint.writes.0: Additional properties are not allowed ('may_skip_inner' was unexpected)")
+
+tests/core/pack/test_admission_enforcement.py:251: AssertionError
 =========================== short test summary info ============================
-ERROR tests/core/pack/test_admission_enforcement.py
-!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
-1 error in 1.04s
+FAILED tests/core/pack/test_admission_enforcement.py::test_c7_truthful_attention_slot_declaration_is_admitted - ValueError: fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_override' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'
+FAILED tests/core/pack/test_admission_enforcement.py::test_c7_empty_footprint_self_attestation_is_refused[declared-first] - assert 'fixture.silent' in "fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_override' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'"
+ +  where "fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_override' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'" = str(ValueError("fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_ov...de' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'"))
+ +    where ValueError("fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_ov...de' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'") = <ExceptionInfo ValueError("fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimiz...not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'") tblen=3>.value
+FAILED tests/core/pack/test_admission_enforcement.py::test_c7_empty_footprint_self_attestation_is_refused[declared-last] - assert 'fixture.silent' in "fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_override' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'"
+ +  where "fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_override' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'" = str(ValueError("fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_ov...de' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'"))
+ +    where ValueError("fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_ov...de' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'") = <ExceptionInfo ValueError("fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimiz...not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'") tblen=3>.value
+FAILED tests/core/pack/test_admission_enforcement.py::test_c7_collision_is_refused_in_both_declaration_orders[declared-first] - assert 'fixture.silent' in "fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_override' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'"
+FAILED tests/core/pack/test_admission_enforcement.py::test_c7_collision_is_refused_in_both_declaration_orders[declared-last] - assert 'fixture.silent' in "fixture.truthful: invalid H3 contribution at footprint.writes.0.surface: 'attention:optimized_attention_override' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'"
+FAILED tests/core/pack/test_admission_enforcement.py::test_wildcard_prefix_overlaps_instance - AssertionError: assert False is True
+ +  where False = surfaces_overlap('patch_replace:dit/double_block/*', 'patch_replace:dit/double_block/3')
+FAILED tests/core/pack/test_admission_enforcement.py::test_wildcard_pair_refuses_in_both_orders[declared-first] - Failed: DID NOT RAISE ValueError
+FAILED tests/core/pack/test_admission_enforcement.py::test_wildcard_pair_refuses_in_both_orders[declared-last] - Failed: DID NOT RAISE ValueError
+FAILED tests/core/pack/test_admission_enforcement.py::test_nested_attention_path_overlaps_descendant - AssertionError: assert False is True
+ +  where False = surfaces_overlap('patch_replace:dit/blocks.3.attn', 'patch_replace:dit/blocks.3.attn.forward')
+FAILED tests/core/pack/test_admission_enforcement.py::test_nested_path_pair_refuses_in_both_orders[declared-first] - Failed: DID NOT RAISE ValueError
+FAILED tests/core/pack/test_admission_enforcement.py::test_nested_path_pair_refuses_in_both_orders[declared-last] - Failed: DID NOT RAISE ValueError
+FAILED tests/core/pack/test_admission_enforcement.py::test_two_shares_on_intersecting_rows_refuse_before_loading[declared-first] - assert ('ramp.share' in "ramp.share: invalid H3 contribution at footprint.writes.0.surface: 'attention:blocks.*.attn.forward' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'" and 'tara.share' in "ramp.share: invalid H3 contribution at footprint.writes.0.surface: 'attention:blocks.*.attn.forward' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'")
+FAILED tests/core/pack/test_admission_enforcement.py::test_two_shares_on_intersecting_rows_refuse_before_loading[declared-last] - assert ('ramp.share' in "ramp.share: invalid H3 contribution at footprint.writes.0.surface: 'attention:blocks.*.attn.forward' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'" and 'tara.share' in "ramp.share: invalid H3 contribution at footprint.writes.0.surface: 'attention:blocks.*.attn.forward' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'")
+FAILED tests/core/pack/test_admission_enforcement.py::test_two_shares_on_disjoint_rows_are_admissible - ValueError: ramp.share: invalid H3 contribution at footprint.writes.0.surface: 'attention:blocks.*.attn.forward' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'
+FAILED tests/core/pack/test_admission_enforcement.py::test_share_beside_redistribute_on_intersecting_rows_refuses - assert ('ramp.share' in "ramp.share: invalid H3 contribution at footprint.writes.0.surface: 'attention:blocks.*.attn.forward' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'" and 'tara.redistribute' in "ramp.share: invalid H3 contribution at footprint.writes.0.surface: 'attention:blocks.*.attn.forward' does not match '^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$'")
+FAILED tests/core/pack/test_admission_enforcement.py::test_forecasting_wrapper_beside_every_step_consumer_refuses - assert ('forecast.skip' in "forecast.skip: invalid H3 contribution at footprint.writes.0: Additional properties are not allowed ('may_skip_inner' was unexpected)" and 'steady.consumer' in "forecast.skip: invalid H3 contribution at footprint.writes.0: Additional properties are not allowed ('may_skip_inner' was unexpected)")
+16 failed, 2 passed in 20.30s
