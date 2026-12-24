@@ -29,6 +29,12 @@ Core media verbs include:
   ``variant_of``, ``uses_as_input``, ``mask_for``, ``audio_for``) plus
   optional ``--ordinal``/``--metadata``.
 
+- ``listen <ref>`` — ``GeminiClient.describe_media`` on one managed audio
+  item's bytes with a blind, non-leading default QA prompt, paired with
+  objective DSP telemetry (integrated loudness, loudness range, true peak,
+  RMS envelope and spectral onset flux). Read-only: nothing is imported,
+  moved or related.
+
 The parser also mounts the reviewed runtime-owned nested ``references`` family
 beneath ``media`` (``references: media references``): ``astrid media references <verb>``
 embeds the references product parser (``astrid/core/cli/domain_references.py``)
@@ -44,15 +50,24 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import re
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Sequence
 
 from astrid.core.cli.domain_output import print_result
 from astrid.core.cli.registration import CommandSpec, register_product_commands
+from astrid.core.contracts.errors import AstridError
+from astrid.core.media import MediaProbeError, ffprobe_metadata_strict
 from astrid.core.media_crop import DEFAULT_BAR_THRESHOLD
+from astrid.core.media_trim import media_kind
+from astrid.sdk.contracts import DomainResult, ErrorObject
+from astrid.sdk.exceptions import ServiceError
 
-__all__ = ["COMMANDS", "build_parser"]
+__all__ = ["COMMANDS", "build_parser", "listen_media", "listen_telemetry"]
 
 _FAMILY = "media"
 
@@ -72,6 +87,48 @@ MEDIA_RELATION_KINDS: tuple[str, ...] = (
     "audio_for",
 )
 """The frozen five media relation kinds (m1 decision artifact section 7)."""
+
+DEFAULT_LISTEN_MODEL = "gemini-3.1-pro-preview"
+"""The Gemini model ``media listen`` sends audio to by default."""
+
+LISTEN_PROMPT = (
+    "Listen to this audio in full, then describe only what you actually hear: "
+    "the sound sources and how they are balanced, the texture and dynamics, "
+    "and how the sound changes over time. Report what is audible and where, "
+    "with timestamps. Do not assume any problem exists and do not judge "
+    "quality unless you hear it."
+)
+"""The default QA prompt: blind and non-leading (no named flaw, no PASS/FAIL)."""
+
+LISTEN_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string"},
+        "sources": {"type": "array", "items": {"type": "string"}},
+        "observations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "seconds": {"type": "number"},
+                    "note": {"type": "string"},
+                },
+                "required": ["seconds", "note"],
+            },
+        },
+    },
+    "required": ["summary"],
+}
+"""The JSON shape ``media listen`` asks the model to fill."""
+
+_LISTEN_ANALYSIS_RATE = 48000
+"""Mono analysis sample rate for the RMS envelope and onset flux."""
+
+_LISTEN_RMS_WINDOW_SECONDS = 0.5
+"""Window of one RMS-envelope sample."""
+
+_LISTEN_FLUX_HOP_SECONDS = 0.05
+"""Hop (and frame) of one spectral-onset-flux sample."""
 
 
 def _parse_json_object(value: str) -> dict[str, Any]:
@@ -350,6 +407,226 @@ def _cmd_timeline_thumbnail_backfill(parsed: argparse.Namespace) -> int:
     return print_result(result, as_json=parsed.json)
 
 
+# -- listen (multimodal audio QA) ------------------------------------------
+
+
+def _failure(code: str, message: str, **details: Any) -> DomainResult[Any]:
+    return DomainResult.failure(ErrorObject(code, message, dict(details)))
+
+
+def _dbfs(amplitude: float) -> float | None:
+    """A linear amplitude as dBFS, or ``None`` for digital silence."""
+    if not math.isfinite(amplitude) or amplitude <= 0.0:
+        return None
+    return round(20.0 * math.log10(amplitude), 2)
+
+
+def _ebur128_loudness(src: Path) -> dict[str, float | None]:
+    """Integrated loudness, loudness range and true peak from ffmpeg's ebur128."""
+    proc = subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "info", "-i", str(src),
+         "-filter_complex", "ebur128=peak=true", "-f", "null", "-"],
+        capture_output=True, text=True, timeout=600,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg ebur128 failed: {(proc.stderr or '').strip()[-300:]}")
+    summary = (proc.stderr or "").split("Summary:", 1)[-1]
+
+    def _grab(label: str) -> float | None:
+        match = re.search(rf"^\s*{label}:\s*(-?\d+(?:\.\d+)?)", summary, re.MULTILINE)
+        return float(match.group(1)) if match else None
+
+    return {
+        "integrated_lufs": _grab("I"),
+        "loudness_range_lu": _grab("LRA"),
+        "true_peak_dbfs": _grab("Peak"),
+    }
+
+
+def _decode_mono(src: Path, sample_rate: int) -> Any:
+    """Decode one audio stream to mono float32 samples at *sample_rate*."""
+    proc = subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-i", str(src),
+         "-map", "0:a:0", "-ac", "1", "-ar", str(sample_rate), "-f", "f32le", "-"],
+        capture_output=True, timeout=600,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", "replace").strip()[-300:]
+        raise RuntimeError(f"ffmpeg could not decode audio: {detail}")
+    import numpy as np
+
+    return np.frombuffer(proc.stdout, dtype="<f4")
+
+
+def _rms_profile(samples: Any, sample_rate: int, window_seconds: float) -> list[dict[str, Any]]:
+    """Per-window RMS in dBFS across the clip."""
+    import numpy as np
+
+    step = max(1, int(round(window_seconds * sample_rate)))
+    profile = []
+    for start in range(0, samples.size, step):
+        chunk = samples[start:start + step]
+        rms = float(np.sqrt(np.mean(np.square(chunk, dtype=np.float64)))) if chunk.size else 0.0
+        profile.append({"seconds": round(start / sample_rate, 3), "rms_dbfs": _dbfs(rms)})
+    return profile
+
+
+def _onset_flux(samples: Any, sample_rate: int, hop_seconds: float) -> list[float]:
+    """Positive spectral flux between consecutive Hann-windowed frames."""
+    import numpy as np
+
+    hop = max(1, int(round(hop_seconds * sample_rate)))
+    window = np.hanning(hop)
+    flux: list[float] = []
+    previous = None
+    for start in range(0, max(0, samples.size - hop + 1), hop):
+        spectrum = np.abs(np.fft.rfft(samples[start:start + hop] * window))
+        if previous is not None:
+            flux.append(float(np.sum(np.maximum(spectrum - previous, 0.0))))
+        previous = spectrum
+    return flux
+
+
+def _flux_summary(flux: list[float], hop_seconds: float) -> dict[str, Any]:
+    """Onset count and peak of one flux series, with the times they fall on."""
+    import numpy as np
+
+    if not flux:
+        return {"frames": 0, "mean": 0.0, "peak": 0.0, "peak_seconds": None, "onsets": []}
+    values = np.asarray(flux, dtype=np.float64)
+    threshold = float(values.mean() + values.std())
+    onsets = [round((index + 1) * hop_seconds, 3)
+              for index, value in enumerate(flux) if value > threshold]
+    peak_index = int(values.argmax())
+    return {
+        "frames": len(flux),
+        "mean": round(float(values.mean()), 4),
+        "peak": round(float(values.max()), 4),
+        "peak_seconds": round((peak_index + 1) * hop_seconds, 3),
+        "onsets": onsets,
+    }
+
+
+def listen_telemetry(src: Path) -> dict[str, Any]:
+    """Objective DSP telemetry for one audio file: loudness, envelope and onsets."""
+    import numpy as np
+
+    probe = ffprobe_metadata_strict(src)
+    samples = _decode_mono(src, _LISTEN_ANALYSIS_RATE)
+    rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64)))) if samples.size else 0.0
+    peak = float(np.max(np.abs(samples))) if samples.size else 0.0
+    return {
+        "duration_seconds": probe.duration_seconds,
+        "sample_rate": probe.audio_sample_rate,
+        "channels": probe.audio_channels,
+        "codec": probe.audio_codec,
+        "peak_dbfs": _dbfs(peak),
+        "rms_dbfs": _dbfs(rms),
+        "loudness": _ebur128_loudness(src),
+        "rms_profile": _rms_profile(samples, _LISTEN_ANALYSIS_RATE, _LISTEN_RMS_WINDOW_SECONDS),
+        "onset_flux": _flux_summary(
+            _onset_flux(samples, _LISTEN_ANALYSIS_RATE, _LISTEN_FLUX_HOP_SECONDS),
+            _LISTEN_FLUX_HOP_SECONDS,
+        ),
+    }
+
+
+def _listen_client() -> Any:
+    """The multimodal client ``media listen`` uses (Gemini; Vertex OAuth or API key)."""
+    from astrid.core.util.llm_clients import build_gemini_client
+
+    return build_gemini_client()
+
+
+def listen_media(
+    client: Any,
+    *,
+    project: str,
+    ref: str,
+    model: str = DEFAULT_LISTEN_MODEL,
+    prompt: str | None = None,
+    client_factory: Any = None,
+) -> DomainResult[Any]:
+    """Listen to one managed audio item with Gemini, paired with DSP telemetry.
+
+    Read-only over the project: the source bytes are read, never imported,
+    moved or related. The default prompt is blind and non-leading; a caller
+    may override it with *prompt*. Short takes are padded by the client
+    itself (``GeminiClient.describe_media``), so a <2 s SFX clip is audible.
+    """
+    if project is None:
+        return _failure("validation_error", "media listen requires a project", field="project")
+    shown = client.media.show(project, ref)
+    if not shown.ok or not isinstance(shown.data, dict):
+        return shown
+    source = shown.data
+    object_id = source.get("object_id")
+    filename = str(source.get("filename") or source.get("stored_filename") or ref)
+    if not isinstance(object_id, str):
+        return _failure("protocol_error", "media row lacks object_id")
+    if media_kind(str(source.get("media_type") or ""), filename) != "audio":
+        return _failure("unsupported_operation", "listen supports audio media only",
+                        media_type=source.get("media_type"))
+    try:
+        data = client.media.read_bytes(object_id)
+    except (ServiceError, OSError) as exc:
+        return _failure("unavailable", f"media bytes are unavailable: {exc}")
+    question = prompt or LISTEN_PROMPT
+    try:
+        with tempfile.TemporaryDirectory(prefix="astrid-listen-") as tmp:
+            src = Path(tmp) / f"source{Path(filename).suffix.lower() or '.flac'}"
+            src.write_bytes(data)
+            telemetry = listen_telemetry(src)
+            gemini = (client_factory or _listen_client)()
+            listening = gemini.describe_media(
+                model=model,
+                media_path=src,
+                prompt=question,
+                response_schema=LISTEN_RESPONSE_SCHEMA,
+                duration_seconds=telemetry.get("duration_seconds"),
+            )
+    except (ValueError, MediaProbeError) as exc:
+        return _failure("validation_error", str(exc))
+    except (AstridError, RuntimeError) as exc:
+        return _failure("unavailable", str(exc))
+    return DomainResult.success({
+        "media": {"object_id": object_id, "filename": filename,
+                  "media_type": source.get("media_type"), "digest": source.get("digest")},
+        "model": model,
+        "prompt": question,
+        "listening": listening,
+        "telemetry": telemetry,
+    })
+
+
+def _render_listen(result: Any) -> str:
+    data = result.data
+    telemetry = data.get("telemetry") or {}
+    loudness = telemetry.get("loudness") or {}
+    lines = [
+        f'{data["media"]["filename"]} — {data["model"]}',
+        f'integrated {loudness.get("integrated_lufs")} LUFS, '
+        f'LRA {loudness.get("loudness_range_lu")} LU, '
+        f'true peak {loudness.get("true_peak_dbfs")} dBFS',
+    ]
+    listening = data.get("listening")
+    if isinstance(listening, dict) and listening.get("summary"):
+        lines.append(str(listening["summary"]))
+    return "\n".join(lines)
+
+
+def _cmd_listen(parsed: argparse.Namespace) -> int:
+    result = listen_media(
+        parsed.client,
+        project=parsed.project,
+        ref=parsed.ref,
+        model=parsed.model,
+        prompt=parsed.prompt,
+        client_factory=_listen_client,
+    )
+    return print_result(result, as_json=parsed.json, human_renderer=_render_listen)
+
+
 # -- parser ----------------------------------------------------------------
 
 
@@ -623,6 +900,24 @@ def _configure_frame(subparser: argparse.ArgumentParser) -> None:
     subparser.set_defaults(handler=_cmd_frame)
 
 
+def _configure_listen(subparser: argparse.ArgumentParser) -> None:
+    subparser.description = (
+        "Listen to one managed audio item with Gemini and report what is "
+        "audible, paired with objective DSP telemetry (integrated loudness, "
+        "loudness range, true peak, RMS envelope and spectral onset flux). "
+        "The default prompt is blind and non-leading; the source is never "
+        "modified."
+    )
+    _add_project_arg(subparser)
+    subparser.add_argument("ref", help="Exact project-scoped audio media id.")
+    subparser.add_argument("--model", default=DEFAULT_LISTEN_MODEL,
+                           help=f"Gemini model to listen with (default: {DEFAULT_LISTEN_MODEL}).")
+    subparser.add_argument("--prompt", default=None,
+                           help="Override the default blind, non-leading QA prompt.")
+    _add_json_flag(subparser)
+    subparser.set_defaults(handler=_cmd_listen)
+
+
 def _configure_mask(subparser: argparse.ArgumentParser) -> None:
     _add_project_arg(subparser)
     subparser.add_argument("--name", help="Name to store in the mask recipe.")
@@ -741,6 +1036,12 @@ COMMANDS: tuple[CommandSpec, ...] = (
         help="Export one plain still frame of a media item at a time into a new "
         "media item (--at SECONDS; source untouched).",
         configure=_configure_frame,
+    ),
+    CommandSpec(
+        "listen",
+        help="Listen to one audio item with Gemini and report what is audible, "
+        "with objective DSP telemetry (source untouched).",
+        configure=_configure_listen,
     ),
     CommandSpec(
         "mask",
