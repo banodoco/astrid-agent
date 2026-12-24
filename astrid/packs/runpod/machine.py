@@ -1234,15 +1234,6 @@ class RunPodMachine:
         def _remote_input(name: str, local: Path) -> str:
             return f"in/{name}{''.join(local.suffixes)[-16:]}"
 
-        input_rows = [{"path": _remote_input(name, local), "sha256": sha256_file(local),
-                       "size": local.stat().st_size}
-                      for name, local in sorted(files.items()) if name != "entry_inputs"]
-        cache_root = f"{RUNS_ROOT}/.inputs/{lease.lease.operation_id}"
-        ready = any(step.get("step") == "pod_ready" and step.get("status") == "ready"
-                    for step in state.steps)
-        reused = (placement.reuse_inputs(state, remote_root, cache_root, input_rows)
-                  if input_rows and lease.warm and ready else set())
-        store_rows = [row for row in input_rows if row["path"] not in reused]
         for name, local in sorted(files.items()):
             check_cancelled()
             if name == "entry_inputs":
@@ -1251,8 +1242,7 @@ class RunPodMachine:
             if admission:
                 admission["file_sha256"][remote] = admission["input_identity"][name]
             body["execution"][name] = remote
-            if _remote_input(name, local) not in reused:
-                members.append((_remote_input(name, local), local))
+            members.append((_remote_input(name, local), local))
         if job.entry and "entry_inputs" in files:
             from astrid.core.generation.job_inputs import read_archive
             def ship(local):
@@ -1266,6 +1256,19 @@ class RunPodMachine:
             body["inputs"] = read_archive(archive, staging / "entry-inputs", map_file=ship)
             if admission and sha256_file(archive) != admission["input_identity"]["entry_inputs"]:
                 raise MachineError("job entry inputs changed during staging")
+        # Every input the handoff carries is named by content: its digest is the only identity
+        # that crosses jobs, so a still the pod already holds under that digest is restored as
+        # this job's private copy instead of crossing the wire again. A changed still, a pod
+        # without the bytes (a reset or cold pod) and a failed restore each upload as today.
+        cache_root = f"{RUNS_ROOT}/.inputs/{lease.lease.operation_id}"
+        input_rows = [{"path": name, "sha256": sha256_file(local), "size": local.stat().st_size}
+                      for name, local in members]
+        ready = any(step.get("step") == "pod_ready" and step.get("status") == "ready"
+                    for step in state.steps)
+        reused = (placement.reuse_inputs(state, remote_root, cache_root, input_rows)
+                  if input_rows and lease.warm and ready else set())
+        store_rows = [row for row in input_rows if row["path"] not in reused]
+        members = [member for member in members if member[0] not in reused]
         from astrid.core.generation.settings import model_trust_unchanged
 
         body["generation_settings"] = {"models": {"trust_unchanged": model_trust_unchanged()}}
