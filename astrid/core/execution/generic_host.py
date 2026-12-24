@@ -1083,6 +1083,40 @@ class _ManagedWanChildAdapter:
         return {"ok": True, "released": True, "exit_code": process.returncode if process else None}
 
 
+def _generation_job_frame(*, record: CapabilityRecord, task_data: Mapping[str, Any],
+                          inputs: Mapping[str, Any], output_root: Path, attempt: Path,
+                          admission: Mapping[str, Any]) -> dict[str, Any]:
+    """The one frame the retained generation child executes for this job.
+
+    This is SP-3's per-job command: the payload ``invoke_capability`` writes for a
+    per-invocation worker — the admitted definition, the job's inputs, the
+    admission and the result file the job must write — plus the job's own log
+    directory. Handing it to ``_ManagedGenerationChildAdapter.invoke`` is the
+    whole cost of starting a warm job; no interpreter is started for it. The
+    child runs it in-process and writes ``result_path``, so the host reads one
+    result contract whichever route ran.
+    """
+    return {
+        "remotion_host_fd": None,
+        "capability_kind": "executor",
+        "capability_id": record.id,
+        "request": _json_safe({
+            "out": str(output_root),
+            "inputs": inputs,
+            "project": task_data.get("project_id"),
+            "project_was_auto_resolved": True,
+            "python_exec": sys.executable,
+            "run_id": task_data.get("run_id"),
+            "run_root": str(attempt),
+            "invocation": "runtime",
+        }),
+        "definition": _json_safe(record.definition.to_dict()),
+        "admission": _json_safe(admission),
+        "result_path": str(Path(attempt) / ".astrid-capability-result.json"),
+        "log_dir": str(attempt),
+    }
+
+
 class _ManagedGenerationChildAdapter:
     """One MTS-owned interpreter that serves generation jobs with no per-job start.
 
@@ -11558,28 +11592,12 @@ class GenericPackHost:
         """
         attempt_path = Path(attempt).expanduser().resolve()
         attempt_path.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "remotion_host_fd": None,
-            "capability_kind": "executor",
-            "capability_id": record.id,
-            "request": _json_safe({
-                "out": str(output_root),
-                "inputs": inputs,
-                "project": task_data.get("project_id"),
-                "project_was_auto_resolved": True,
-                "python_exec": sys.executable,
-                "run_id": task_data.get("run_id"),
-                "run_root": str(attempt_path),
-                "invocation": "runtime",
-            }),
-            "definition": _json_safe(record.definition.to_dict()),
-            "admission": _json_safe(admission),
-            "result_path": str(attempt_path / ".astrid-capability-result.json"),
-            "log_dir": str(attempt_path),
-        }
         return self.invoke_generation_session(
             managed_token,
-            payload,
+            _generation_job_frame(
+                record=record, task_data=task_data, inputs=inputs, output_root=output_root,
+                attempt=attempt_path, admission=admission,
+            ),
             timeout=max(0.1, execution_deadline - time.monotonic()),
             cancelled=cancelled,
         )

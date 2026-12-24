@@ -68,6 +68,10 @@ _logger = logging.getLogger(__name__)
 KIND = "runpod"
 POLL_SECONDS = 15.0
 PROGRESS_NAME = "progress.json"
+#: The machine-policy key naming the pod's retained generation session (SP-3 RS1.6).
+GENERATION_SESSION_KEY = "generation_session"
+#: Bound on one registered transport admission before the controller reads back a failure.
+GENERATION_ADMISSION_SECONDS = 3600.0
 JOB_NAME = "job.json"
 MAX_PROGRESS_BYTES = 64 * 1024
 PROGRESS_KEYS = frozenset({"phase", "percent", "current", "total"})
@@ -527,6 +531,119 @@ def generation_command(entry: str | None, remote_root: str, *, mode: str | None,
         f"{line} > {result}\n"
         "rc=$?\n"
         f"{attestation} timing {job_file}\n"
+        "finish_logs\n"
+        f"if [ $rc -ne 0 ]; then {POD_VENV}/bin/python -c "
+        f"{shlex.quote(Path(__file__).with_name('failure_diagnostics.py').read_text(encoding='utf-8'))} "
+        f"{result} {shlex.quote(f'{remote_root}/{JOB_NAME}')}; exit $rc; fi\n"
+        f"printf '%s' {shlex.quote(RESULT_MARK)}; tr -d '\\n' < {result}; echo\n"
+        f"{manifest_command(f'{remote_root}/out')}\n"
+    )
+
+
+_GENERATION_SESSION_LAUNCH_FIELDS = ("root", "python", "owner_dir", "source_digest", "config_digest")
+_GENERATION_SESSION_ADMISSION_FIELDS = ("capability_id", "capability_digest", "input_object_ids")
+
+
+def retained_generation_session(policy: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The retained-generation-session tuple this job's own admission names, if any.
+
+    ``None`` — today's only production state — keeps the verified cold route:
+    the job runs ``astrid generate <entry> --placement local`` in its own
+    process. A complete tuple proves the job servable by the pack host's retained
+    generation child, so ``Machine.start`` ships the job as one admission to that
+    host instead of running it here. A tuple that is present but incomplete
+    raises, so a half-declared transport fails closed rather than silently
+    running cold.
+
+    The tuple is one mapping with two readers: the host's
+    ``generation_session_context`` reads the child's launch fields (``root``,
+    ``python``, ``owner_dir``, the source and config digests and the two
+    deadlines), and the pod command's admission names the Runtime identity
+    (``capability_id``, ``capability_digest``, ``input_object_ids``,
+    ``project_id``) it admits under.
+    """
+    raw = policy.get(GENERATION_SESSION_KEY)
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise MachineError("the retained generation session must be an object")
+    session: dict[str, Any] = {}
+    missing: list[str] = []
+    for name in (*_GENERATION_SESSION_LAUNCH_FIELDS, *_GENERATION_SESSION_ADMISSION_FIELDS):
+        value = raw.get(name)
+        if name == "input_object_ids":
+            if (not isinstance(value, list) or not value
+                    or any(not isinstance(row, str) or not row for row in value)):
+                missing.append(name)
+            else:
+                session[name] = list(value)
+            continue
+        if not isinstance(value, str) or not value.strip():
+            missing.append(name)
+        else:
+            session[name] = value
+    for name in ("readiness_timeout", "release_timeout"):
+        value = raw.get(name)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            missing.append(name)
+        else:
+            session[name] = float(value)
+    if missing:
+        raise MachineError("the retained generation session is incomplete: " + ", ".join(missing))
+    if isinstance(raw.get("project_id"), str) and raw["project_id"].strip():
+        session["project_id"] = raw["project_id"]
+    return session
+
+
+def generation_admission_command(remote_root: str, *, active_job: Mapping[str, Any] | None = None,
+                                 timeout: float = GENERATION_ADMISSION_SECONDS) -> str:
+    """The retained job's one pod command: admit it once, then observe. Never run it.
+
+    RS1.6: this replaces ``generation_argv``'s ``astrid generate … --placement
+    local`` — the process that ran the generation in itself — with one thin
+    admission client (``astrid.packs.runpod.admitted_job``). It opens the
+    prepared connection the reset published and calls ``admit_task`` once with
+    the job's stored ``idempotency_key``, so the pod host's Runtime admits the
+    job and hands it to the retained generation child it already keeps warm.
+
+    Everything in the cold command that only guarded the local run is gone: no
+    entry attestation, no ``generate list`` and no entry check, because the host
+    admits and attests the task itself. The reset lock, ``ready.json`` gate,
+    ``active-job.json`` write, prepared-connection environment, selection
+    extraction, result marker and log manifest are unchanged, so the controller
+    reads the same ``result.json`` and manifest on either route.
+    """
+    p = {key: shlex.quote(value) for key, value in pod_paths().items()}
+    client = " ".join(shlex.quote(part) for part in (
+        f"{POD_VENV}/bin/python", "-m", "astrid.packs.runpod.admitted_job",
+        "--job", f"{remote_root}/{JOB_NAME}", "--out", f"{remote_root}/result.json",
+        "--timeout", str(float(timeout))))
+    result = shlex.quote(f"{remote_root}/result.json")
+    active = json.dumps({**dict(active_job or {"run_id": remote_root.rsplit("/", 1)[-1]}), "run_dir": remote_root},
+                        sort_keys=True)
+    from .attestation import JOB_ENV
+
+    job_file = shlex.quote(f"{remote_root}/{JOB_NAME}")
+    finish = finish_command(remote_root)
+    return (
+        "set -u\n"
+        f"finish_logs() {{ {finish}; }}\n"
+        f"exec 9>>{p['lock']}\n"
+        "flock -s 9 || exit 75\n"
+        f"if [ ! -f {p['ready']} ] || [ ! -f {p['prepared']} ] || [ -e {p['active']} ]; then "
+        "echo 'the pod is not ready: a reset is pending' >&2; exit 75; fi\n"
+        # active-job.json names this job's run folder and its own agent job folder
+        # (the agent runs `bash "$d/command.sh"`), so a redone reset can remove both.
+        f"{POD_VENV}/bin/python -c {shlex.quote(_ACTIVE_WRITE)} {shlex.quote(active)} \"$(dirname \"$0\")\" "
+        f"{p['active']} || exit 75\n"
+        f"export {p['prepared_env']}={p['prepared']} ASTRID_RUNTIME_DATA_ROOT={p['data_root']} "
+        f"ASTRID_RUNTIME_SOURCE_MANIFEST={p['source_manifest']} ASTRID_RUNTIME_DOOR_PORT=0\n"
+        f"export ASTRID_PROGRESS_PATH={shlex.quote(f'{remote_root}/{PROGRESS_NAME}')}\n"
+        f"export {selection_env(remote_root)}\n"
+        f"{extract_selection_command(remote_root)} || {{ finish_logs; exit 3; }}\n"
+        f"export {JOB_ENV}={job_file}\n"
+        f"{client} > {result}\n"
+        "rc=$?\n"
         "finish_logs\n"
         f"if [ $rc -ne 0 ]; then {POD_VENV}/bin/python -c "
         f"{shlex.quote(Path(__file__).with_name('failure_diagnostics.py').read_text(encoding='utf-8'))} "
@@ -1050,6 +1167,15 @@ class RunPodMachine:
         from astrid.core.generation.settings import model_trust_unchanged
 
         body["generation_settings"] = {"models": {"trust_unchanged": model_trust_unchanged()}}
+        # A job whose own admission names a retained generation session is served
+        # by the pod host's warm child: the document carries the tuple the host
+        # reads (and the pod command admits under the job's stored key), and the
+        # command below hands the job over instead of running it. Absent — every
+        # job today — keeps the verified cold route. The tuple is part of the
+        # pinned document, so the worker digest still binds it.
+        session = retained_generation_session(job.policy)
+        if session is not None:
+            body[GENERATION_SESSION_KEY] = session
         record = lease.lease.claim
         size, mount = record.get("network_volume_size_gb"), record.get("volume_mount_path")
         if (record.get("network_volume_id") and type(size) is int and size > 0
@@ -1107,8 +1233,11 @@ class RunPodMachine:
                    f"rm -f {shlex.quote(remote_handoff)} || exit 3\n")
         if store_rows:
             command += input_cache_command("store", remote_root, cache_root, store_rows) + " || exit 3\n"
-        command += generation_command(job.entry, remote_root, mode=job.mode, active_job={
-            "run_id": run_id, "task": job.task_id, "attempt": job.attempt_id})
+        active_job = {"run_id": run_id, "task": job.task_id, "attempt": job.attempt_id}
+        if session is not None:
+            command += generation_admission_command(remote_root, active_job=active_job)
+        else:
+            command += generation_command(job.entry, remote_root, mode=job.mode, active_job=active_job)
         command = f"export {job.WORKER_DIGEST_ENV}={expected_digest}\n{command}"
         lease.run_dir = remote_root
         job_id = uuid.uuid4().hex
