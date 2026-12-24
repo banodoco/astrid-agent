@@ -319,3 +319,45 @@ def test_nested_extra_skills_are_discovered_and_reject_symlink_ancestors(tmp_pat
     (docs / 'retake').rename(docs / 'real')
     (docs / 'retake').symlink_to(docs / 'real', target_is_directory=True)
     assert list_extras(list_skills(tmp_path)) == []
+
+
+RETAKE_FIXTURE = ROOT / "tests/fixtures/retake"
+RETAKE_NAMES = ("retake", *(f"retake-{name}" for name in (
+    "setup", "story", "previs", "shots", "materials", "voice", "takes", "finish")))
+LEGACY_RETAKE_NAMES = tuple("h3_av-" + name for name in RETAKE_NAMES)
+
+
+def test_the_nine_retake_skills_belong_to_the_installed_retake_pack_not_the_core():
+    from astrid.core.pack.retake_migration import LEGACY_LOCATORS
+
+    assert not [d.skill_id for d in [*list_skills(), *list_extras(list_skills())] if "retake" in d.skill_id]
+    assert tuple(LEGACY_LOCATORS) == LEGACY_RETAKE_NAMES
+    assert tuple(LEGACY_LOCATORS.values()) == RETAKE_NAMES
+    mains = list_skills(RETAKE_FIXTURE)
+    units = [*mains, *list_extras(mains)]
+    assert sorted(d.skill_id for d in units) == sorted(RETAKE_NAMES)
+    for adapter in [ClaudeAdapter(RETAKE_FIXTURE / 'claude'), CodexAdapter(RETAKE_FIXTURE / 'codex'),
+                    HermesAdapter(RETAKE_FIXTURE / 'hermes')]:
+        assert {adapter.target_for(unit).name for unit in units} == {f"astrid-{name}" for name in RETAKE_NAMES}
+
+
+def test_sync_prunes_the_nine_retired_retake_links_and_keeps_the_new_ones(tmp_path):
+    from astrid.skills.harnesses.base import prune_orphan_skill_links
+
+    stale = tmp_path / "stale"
+    stale.mkdir()
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    skills_dir = tmp_path / "skills"
+    skills_dir.mkdir()
+    for old, new in zip(LEGACY_RETAKE_NAMES, RETAKE_NAMES):
+        (skills_dir / f"astrid-{old}").symlink_to(stale, target_is_directory=True)
+        (skills_dir / f"astrid-{new}").symlink_to(fresh, target_is_directory=True)
+    mains = list_skills(RETAKE_FIXTURE)
+    units = [*mains, *list_extras(mains)]
+    removed = prune_orphan_skill_links(
+        skills_dir, {d.pack_id for d in units}, known_names={f"astrid-{d.skill_id}" for d in units},
+        declared_sources=[stale])
+    assert sorted(path.name for path in removed) == sorted(f"astrid-{name}" for name in LEGACY_RETAKE_NAMES)
+    assert sorted(path.name for path in skills_dir.iterdir()) == sorted(f"astrid-{name}" for name in RETAKE_NAMES)
+    assert all((skills_dir / f"astrid-{name}").resolve() == fresh for name in RETAKE_NAMES)

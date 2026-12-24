@@ -26,6 +26,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from astrid.core.pack.retake_migration import (
+    RETAKE,
+    decline_successors,
+    translate_embedded_path,
+    translate_locator,
+)
+
 SCHEMA = "astrid.steerable-motion-migration/v1"
 
 #: The retired host and its Release 18 replacement.
@@ -117,11 +124,30 @@ def translate_point_id(prior: str) -> str:
 
 def translate_decline_id(prior: str) -> str:
     """Rewrite a recorded opt-out or removal through the decline map."""
-    return DECLINE_RENAMES.get(prior, prior)
+    return translate_locator(prior) or DECLINE_RENAMES.get(prior, prior)
+
+
+def translate_declines(prior: list[str]) -> list[str]:
+    """Rewrite recorded declines, adding what a retired id's removal also declined.
+
+    The first occurrence keeps its place and nothing repeats, so a second run is a no-op.
+    """
+    out: list[str] = []
+    for item in prior:
+        for successor in (translate_decline_id(item), *decline_successors(item)):
+            if successor not in out:
+                out.append(successor)
+    return out
 
 
 def translate_skill_id(prior: str) -> str:
-    """Rewrite a ``<pack_id>[-<skill>]`` locator through the pack-id map."""
+    """Rewrite a ``<pack_id>[-<skill>]`` locator through the pack-id map.
+
+    The nine embedded Retake locators go to the Retake pack, never to the host.
+    """
+    retake = translate_locator(prior)
+    if retake is not None:
+        return retake
     for old, new in sorted(PACK_RENAMES.items(), key=lambda item: -len(item[0])):
         if prior == old:
             return new
@@ -132,6 +158,9 @@ def translate_skill_id(prior: str) -> str:
 
 def translate_path(prior: str) -> str:
     """Rewrite a retired host path prefix; unrelated paths are unchanged."""
+    retake = translate_embedded_path(prior)
+    if retake is not None:
+        return retake
     for prefix in _RETIRED_PATH_PREFIXES:
         if prior.startswith(prefix):
             return "steerable_motion/" + prior[len(prefix):]
@@ -258,14 +287,27 @@ def _legacy_present(document: Mapping[str, Any]) -> bool:
         if any(isinstance(entry, str) and translate_path(entry) != entry for entry in document[field]):
             return True
     for harness in document["opt_outs"]:
-        if any(pack_id in DECLINE_RENAMES for pack_id in _as_list(document["opt_outs"][harness])):
+        declined = _as_list(document["opt_outs"][harness])
+        if translate_declines(declined) != declined:
             return True
     for harness in document["skill_locators"]:
         locators = document["skill_locators"][harness]
         if isinstance(locators, Mapping) and any(translate_skill_id(key) != key for key in locators):
             return True
     selections = document["selections"]
-    return any(pack_id in DECLINE_RENAMES for pack_id in _as_list(selections.get("removed")))
+    removed = _as_list(selections.get("removed"))
+    return translate_declines(removed) != removed
+
+
+def _embedded_retake(document: Mapping[str, Any]) -> bool:
+    """Whether the collection shows the user had Retake through an embedding host."""
+    if HOST_RETIRED in document["packs"]:
+        return True
+    for locators in document["skill_locators"].values():
+        if isinstance(locators, Mapping) and any(translate_locator(key) for key in locators):
+            return True
+    return any(isinstance(entry, str) and translate_embedded_path(entry)
+               for field in ("imports", "resources", "links") for entry in document[field])
 
 
 def _as_list(value: Any) -> list[str]:
@@ -314,12 +356,12 @@ def _migrate(document: Mapping[str, Any]) -> tuple[dict[str, Any], list[Action]]
     # 3. Translate mutable selections, opt-outs, skill locators and links.
     selections = migrated["selections"]
     selections["default_addons"] = [translate_pack_id(i) for i in _as_list(selections.get("default_addons"))]
-    selections["removed"] = [translate_decline_id(i) for i in _as_list(selections.get("removed"))]
+    selections["removed"] = translate_declines(_as_list(selections.get("removed")))
     if selections["removed"]:
         actions.append(Action("translate_selection", "removed", ",".join(selections["removed"])))
 
     for harness in sorted(migrated["opt_outs"]):
-        translated = [translate_decline_id(i) for i in _as_list(migrated["opt_outs"][harness])]
+        translated = translate_declines(_as_list(migrated["opt_outs"][harness]))
         if translated != _as_list(migrated["opt_outs"][harness]):
             actions.append(Action("translate_opt_out", harness, ",".join(translated)))
         migrated["opt_outs"][harness] = translated
@@ -328,13 +370,25 @@ def _migrate(document: Mapping[str, Any]) -> tuple[dict[str, Any], list[Action]]
         locators = migrated["skill_locators"][harness]
         if not isinstance(locators, Mapping):
             continue
-        migrated["skill_locators"][harness] = {translate_skill_id(key): value for key, value in locators.items()}
+        # A locator already in its Release 18 form keeps its own value over a retired one.
+        current = {key: value for key, value in locators.items() if translate_skill_id(key) == key}
+        translated = dict(current)
+        for key, value in locators.items():
+            translated.setdefault(translate_skill_id(key), value)
+        migrated["skill_locators"][harness] = translated
         if any(translate_skill_id(key) != key for key in locators):
             actions.append(Action("translate_skill_locator", harness, ""))
 
     migrated["links"] = [translate_path(entry) if isinstance(entry, str) else entry for entry in migrated["links"]]
     migrated["imports"] = [translate_path(entry) if isinstance(entry, str) else entry for entry in migrated["imports"]]
     migrated["resources"] = [translate_path(entry) if isinstance(entry, str) else entry for entry in migrated["resources"]]
+
+    # 3b. Retake left the host that embedded it: whoever had it keeps it as its own pack,
+    # unless the user removed it. An opt-out stays an opt-out; it is translated above.
+    if _embedded_retake(document) and RETAKE not in packs and RETAKE not in selections["removed"]:
+        packs[RETAKE] = {"id": RETAKE}
+        origins[RETAKE] = "default"
+        actions.append(Action("add_pack", RETAKE, "replaces_embedded_retake"))
 
     # 4. Migrate only the compatible Omni Reference Blend; preserve the rest.
     effects: list[dict[str, Any]] = []
@@ -403,6 +457,7 @@ __all__ = [
     "rollback_migration",
     "scan_stale_paths",
     "translate_decline_id",
+    "translate_declines",
     "translate_pack_id",
     "translate_path",
     "translate_point_id",

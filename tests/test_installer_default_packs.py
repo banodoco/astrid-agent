@@ -295,3 +295,60 @@ def test_stock_group_candidate_delivers_the_published_baseline_and_rolls_back(ve
     assert tree_snapshot(root) == kept
     assert read_group(root).removals == ("dials", "nkd")
     assert pack_digest(root / sb.HOST) == published[sb.HOST]["digest"]
+
+
+def test_retake_replaces_the_embedded_entries_through_the_adapter_and_rolls_back(venue):
+    """The embedded Retake skills move to the retake pack in one delivery; removal and rollback hold."""
+    from astrid.skills.discovery import list_extras, list_skills
+    from tests.core.pack.test_transaction import tree_snapshot
+    from tests.helpers.steerable_motion import FIXTURE, HOST
+    from tests.helpers.retake import FIXTURE as RETAKE_FIXTURE
+    from tests.helpers.retake import SKILL_IDS, strip_embedded_retake
+
+    def retake_ids():
+        mains = list_skills(root)
+        return sorted(d.skill_id for d in [*mains, *list_extras(mains)] if "retake" in d.skill_id)
+
+    repo, root, candidate = venue
+    shutil.copytree(FIXTURE / HOST, repo.work / HOST, ignore=shutil.ignore_patterns("__pycache__"))
+    repo.publish()
+    old = candidate("embedded", repo.defaults_manifest((HOST,)))
+    delivery.prepare()
+    delivery.apply()
+    install_group(source=repo.bare.as_uri(), revision=repo.commit, packs={"user_owned": "user_owned"},
+                  packs_root=root, python_packages=HOST_PACKAGES, origin="user")
+    embedded = retake_ids()
+    assert embedded and all(name.startswith("steerable_motion-retake") for name in embedded)
+    user_before = tree_snapshot(root / "user_owned")
+    host_before = tree_snapshot(root / HOST)
+
+    strip_embedded_retake(repo.work / HOST)
+    shutil.copytree(RETAKE_FIXTURE / "retake", repo.work / "retake", ignore=shutil.ignore_patterns("__pycache__"))
+    repo.publish()
+    new = candidate("retake", repo.defaults_manifest((HOST, "retake")))
+    before = tree_snapshot(root)
+    prepared = delivery.prepare()
+    assert tree_snapshot(root) == before
+    assert "retake" in prepared["proofs"]
+
+    applied = delivery.apply(previous=old)
+    assert applied["status"] == "applied"
+    assert set(applied["publication"]["pack_ids"]) == {HOST, "retake"}
+    assert retake_ids() == sorted(SKILL_IDS)
+    assert tree_snapshot(root / "user_owned") == user_before
+
+    delivery.rollback(previous=old)
+    assert not (root / "retake").exists()
+    assert retake_ids() == embedded
+    assert tree_snapshot(root / HOST) == host_before
+    assert tree_snapshot(root / "user_owned") == user_before
+
+    # Forward again; an explicit removal of retake survives a repeated delivery.
+    delivery.apply(previous=old)
+    install_group(source="", packs={}, packs_root=root, python_packages=HOST_PACKAGES, remove=("retake",))
+    assert delivery.needs_repair() == {"needed": False}
+    kept = tree_snapshot(root)
+    assert delivery.apply(previous=new)["status"] == "unchanged"
+    assert tree_snapshot(root) == kept
+    assert read_group(root).removals == ("retake",)
+    assert retake_ids() == []

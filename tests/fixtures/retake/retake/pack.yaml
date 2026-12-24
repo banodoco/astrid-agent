@@ -1,0 +1,81 @@
+{
+  "schema_version": 3,
+  "pack_api": "2.0",
+  "id": "retake",
+  "name": "Retake",
+  "version": "0.1.0",
+  "status": "experimental",
+  "visibility": "visible",
+  "domain": "editorial",
+  "stability": "experimental",
+  "support": "project",
+  "description": "Rework an existing scene shot by shot with the creator: story, previs, model materials, voice, approved takes and a finished edit.",
+  "keywords": [
+    "retake",
+    "recast",
+    "scene",
+    "shot",
+    "takes",
+    "workflow"
+  ],
+  "permissions": [],
+  "agent": {
+    "purpose": "Guide a creator through reworking an existing scene shot by shot, from creative alignment to approved takes and delivery.",
+    "do_not_use_for": "Generating picture or audio, rendering the timeline, or writing project documents directly. Bind picture generation to the admitted public generator pack and let Astrid own documents, media, jobs and approval state.",
+    "normal_entrypoints": []
+  },
+  "documentation": {
+    "kind": "skill",
+    "path": "docs/SKILL.md"
+  },
+  "resources": [
+    {
+      "kind": "skill",
+      "path": "docs/setup/SKILL.md"
+    },
+    {
+      "kind": "skill",
+      "path": "docs/story/SKILL.md"
+    },
+    {
+      "kind": "skill",
+      "path": "docs/previs/SKILL.md"
+    },
+    {
+      "kind": "skill",
+      "path": "docs/shots/SKILL.md"
+    },
+    {
+      "kind": "skill",
+      "path": "docs/materials/SKILL.md"
+    },
+    {
+      "kind": "skill",
+      "path": "docs/voice/SKILL.md"
+    },
+    {
+      "kind": "skill",
+      "path": "docs/takes/SKILL.md"
+    },
+    {
+      "kind": "skill",
+      "path": "docs/finish/SKILL.md"
+    },
+    {
+      "kind": "documentation",
+      "path": "docs/checklist.md"
+    },
+    {
+      "kind": "documentation",
+      "path": "docs/shots/shot-types.md"
+    },
+    {
+      "kind": "documentation",
+      "path": "docs/previs/playbook.md"
+    },
+    {
+      "kind": "documentation",
+      "path": "docs/previs/staging.md"
+    }
+  ]
+}

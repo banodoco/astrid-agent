@@ -23,6 +23,9 @@ from astrid.core.generation import cli as generation_cli
 from astrid.sdk import shot_plan
 from astrid.sdk.contracts import DomainResult
 
+# The H3 generator is the installed ``steerable_motion`` pack, never an in-repo module.
+pytestmark = pytest.mark.usefixtures("steerable_motion_host")
+
 CHECKLIST_KIND = "h3_av.recast-checklist"
 SOURCE = "sha256:" + "a1" * 32
 VOICE = "sha256:" + "b2" * 32

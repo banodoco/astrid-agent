@@ -1474,9 +1474,9 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
             # A release's default list moves choices across the Steerable Motion
             # host rename once: a recorded removal of a retired default follows
             # its successor, so a declined pack is not reinstalled under its new id.
-            from astrid.core.pack.steerable_motion_migration import translate_decline_id
+            from astrid.core.pack.steerable_motion_migration import translate_declines
 
-            tombstones = {translate_decline_id(i) for i in tombstones}
+            tombstones = set(translate_declines(sorted(tombstones)))
         if intent in {"defaults", "update", "rollback"}:
             packs = {i: p for i, p in packs.items() if i not in tombstones}
         if intent == "explicit":
