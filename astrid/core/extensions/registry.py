@@ -99,6 +99,28 @@ def _scope_of(pack_dir: Path, roots: Sequence[Root]) -> str:
     return best[0] if best else "installed"
 
 
+def _stamp(path: Path) -> tuple[int, int] | None:
+    """(mtime_ns, size) of a snapshot input, or None when it cannot be read."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _code_stamp(path: Path) -> str | None:
+    """The content digest (sha256, 12 hex) of an extension code file, or None.
+
+    Content, not a timestamp, so a restored or same-size edit still invalidates
+    the snapshot. It is the same rule as the manifest digest, applied to the
+    code the contribution runs.
+    """
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+    except OSError:
+        return None
+
+
 _MACHINE_IMPORT_LOCK = RLock()
 
 
@@ -265,12 +287,14 @@ class ExtensionRegistry:
         )
         files = []
         for m, _pack in items:
-            try:
-                st = m.path.stat()
-                stamp: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
-            except OSError:
-                stamp = None
-            files.append((str(m.path), stamp))
+            files.append((str(m.path), _stamp(m.path)))
+            if m.kind == "contribution":
+                # Pack extension code sits beside its point manifest
+                # (<pack>/extensions/<point>/*.py). An edited operator must
+                # invalidate the snapshot, or a stale implementation digest
+                # would be reused. No point id is involved (RS1.10).
+                for code in sorted(m.path.parent.glob("*.py")):
+                    files.append((str(code), _code_stamp(code)))
         return head, tuple(files)
 
     def _disabled_now(self) -> tuple[frozenset[str], list[Quarantined]]:

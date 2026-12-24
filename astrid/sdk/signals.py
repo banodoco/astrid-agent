@@ -22,9 +22,11 @@ and nothing else:
   provenance, settings and UI parameter controls) kept separate from the
   fields the **author** declares. ``timing_uncertainty`` is always
   ``unknown`` and is never inferred from resolution or time authority.
-* :func:`operator` / :class:`OperatorDeclaration` — the agent-owned, pure
-  ``operator`` extension point: named inputs, no I/O, no undeclared
-  randomness, recomputed under ``follow``.
+* :func:`operator` / :class:`OperatorDeclaration` — the agent-owned ``operator``
+  extension point: a pack's *pure contribution* to it, with named inputs, no
+  I/O, no undeclared randomness, recomputed under ``follow``. Its
+  :func:`operator_code_digest` covers its **code bytes** and enters the
+  :func:`projection_key`, so an edited operator is a different implementation.
 * :class:`TargetDescriptor` — the pack-owned sampling spec and lowering
   preset, including the target-owned ``reduction`` (``mean`` / ``peak`` /
   ``center``) that retargeting must not carry wrongly. The target id is a
@@ -52,6 +54,7 @@ Authority: ``plans/149-composable-signals-and-modulation/plan.md``
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
@@ -81,11 +84,11 @@ __all__ = [
     "SignalDeclaration",
     "SignalEnvelope",
     "SignalEvent",
-    "Source",
-    "TargetDescriptor",
     "Timebase",
     "build_envelope",
     "operator",
+    "operator_code_digest",
+    "projection_key",
     "signal",
     "validate_curve",
     "validate_declaration",
@@ -157,6 +160,7 @@ SCALAR_OPERATION_OUT_OF_RANGE = "scalar_operation_out_of_range"
 DYNAMIC_BINDING_ON_SCALAR = "dynamic_binding_on_scalar"
 OPERATOR_IO_DECLARED = "operator_io_declared"
 OPERATOR_UNDECLARED_RANDOMNESS = "operator_undeclared_randomness"
+OPERATOR_UNAVAILABLE = "operator_unavailable"
 UNKNOWN_LOWERING_PRESET = "unknown_lowering_preset"
 UNKNOWN_REDUCER = "unknown_reducer"
 EMPTY_CELLS = "empty_cells"
@@ -1115,19 +1119,26 @@ def require_static_binding(operation: str, *, is_dynamic: bool) -> None:
         )
 
 
-# ---------------------------------------------------------------------------
-# Operator extension point (agent-owned, pure)
+# Operator extension point (agent-owned, pure contribution)
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True)
 class OperatorDeclaration:
-    """The ``operator`` extension point: a *pure* action over Signals.
+    """The ``operator`` extension point: a pack's *pure contribution* to it.
 
-    Authored inside ``shape`` as ``{use: <pack>.<op>@<version>, with: {...},
-    inputs: {...}}``. An operator declares named inputs, no I/O and no
-    undeclared randomness, and is recomputed under ``follow``. One that needs
-    I/O, models or hidden state is not an operator — it becomes an action.
+    An operator is **a contribution to the ``operator`` extension point** — the
+    same discovery surface a pack uses for any other point — and it is *pure*:
+    no I/O, no undeclared randomness, no hidden state, so it is recomputed under
+    ``follow`` rather than cached. Authored inside ``shape`` as ``{use:
+    <pack>.<op>@<version>, with: {...}, inputs: {...}}``. One that needs I/O,
+    models or hidden state is not an operator — it becomes an action.
+
+    ``digest`` is the **implementation digest of its code bytes** (see
+    :func:`operator_code_digest`). The host fills it from the same pack-digest
+    custody it uses to pin pack code, and it enters the projection key through
+    :func:`projection_key`, so an edited operator is a different implementation
+    and can never reuse a stale projection (RS1.10).
     """
 
     name: str
@@ -1135,6 +1146,7 @@ class OperatorDeclaration:
     inputs: tuple[str, ...] = ()
     io: bool = False
     randomness: str | None = None
+    digest: str = ""  # implementation digest over the operator's code bytes (host-filled)
 
     def __post_init__(self) -> None:
         validate_operator(self)
@@ -1183,6 +1195,61 @@ def validate_operator(declaration: OperatorDeclaration) -> None:
             controls=(declaration.ref,),
             fix="remove the randomness, or declare it as an input so it enters the projection key",
         )
+
+
+def operator_code_digest(code: str | bytes) -> str:
+    """The **implementation digest** of an operator's code bytes.
+
+    The same rule the host already applies to a manifest (``sha256(<bytes>)
+    .hexdigest()[:12]``, and the ``pack_digest`` custody for pack code), but
+    applied to the operator's *code*: one changed byte is a different
+    implementation, so it changes this digest and every projection key the
+    operator enters (RS1.10). The host fills
+    :attr:`OperatorDeclaration.digest` from this same rule, so an edited
+    operator can never reuse a projection computed against its old bytes.
+    """
+    data = code.encode("utf-8") if isinstance(code, str) else bytes(code)
+    return hashlib.sha256(data).hexdigest()[:12]
+
+
+def projection_key(
+    *,
+    identity: Mapping[str, Any],
+    operators: Sequence[OperatorDeclaration] = (),
+    inputs: Mapping[str, Any] | None = None,
+) -> str:
+    """The **projection key** of one binding.
+
+    Composes the target-owned projection ``identity`` (``occurrence``, ``axis``,
+    ``origin``, frame map and ``reducer``) with each pack operator's
+    implementation digest, in ``shape`` order, and the typed input references
+    those operators resolve to.
+
+    Auxiliary inputs are carried by their **resolution**, so a song swap
+    recomputes both inputs against the current source rather than reusing a
+    stale grid (T27). Every operator must carry an implementation digest: one
+    that cannot be resolved — its pack is uninstalled — is refused **by name**
+    (T28), because a regenerate must never fall back to the key it used before.
+    """
+    resolved = []
+    for declaration in operators:
+        if not declaration.digest:
+            raise _refuse(
+                OPERATOR_UNAVAILABLE,
+                f"operator {declaration.ref} has no implementation digest",
+                controls=(declaration.ref,),
+                fix=(
+                    "install the pack that provides the operator, or retry from the "
+                    "frozen output instead of regenerating"
+                ),
+            )
+        resolved.append({"use": declaration.ref, "digest": declaration.digest})
+    payload = {
+        "identity": dict(identity),
+        "operators": resolved,
+        "inputs": dict(inputs or {}),
+    }
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
 # ---------------------------------------------------------------------------
