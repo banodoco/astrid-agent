@@ -1209,3 +1209,36 @@ def test_rs110_the_report_names_each_owner_that_never_ran():
     assert report['findings'] == [f'zz.pull {EXACT_BLOCK}: installed but never ran']
     with pytest.raises(ValueError, match='admission did not instrument this surface'):
         counters.record('aa.pull', 'patch_replace:dit/double_block/9')
+
+
+# --------------------------------------------------------------------------- #
+# Plan 151 `RS1` finding 11: an observed write is accepted only when a
+# declaration fully contains it. The comparison was symmetric, so a narrow
+# declaration vouched for a broader write (P10).
+# --------------------------------------------------------------------------- #
+
+BROADER_BLOCK = 'patch_replace:dit'
+BROADER_WEIGHT = 'weights:diffusion_model'
+
+
+@pytest.mark.parametrize('declared,mode,observed', [
+    pytest.param(EXACT_BLOCK, 'exclusive', BROADER_BLOCK, id='P10-narrow-block'),
+    pytest.param(WEIGHT_KEY, 'additive', BROADER_WEIGHT, id='P10-narrow-weight'),
+])
+def test_rs111_a_narrow_declaration_does_not_cover_a_broader_observation(declared, mode, observed):
+    """RS1.11 / P10 — one-way containment: the declaration must reach every observed row."""
+    with pytest.raises(ValueError) as caught:
+        admit([provider('aa.patch', [{'surface': declared, 'mode': mode}])],
+              selected=['aa.patch'],
+              job_facts={'steps': 1, 'observed_writes': {'aa.patch': [observed]}})
+    _assert_refused(caught, 'aa.patch', observed,
+                    'undeclared mutating capability observed at execution')
+
+
+def test_rs111_a_wildcard_declaration_fully_contains_the_observation():
+    """RS1.11 — the rule stays precise: a declaration that reaches the rows is honest."""
+    snapshot = admit([provider('turbo.stack', [{'surface': 'weights:*', 'mode': 'chain'}])],
+        selected=['turbo.stack'],
+        job_facts={'steps': 1, 'observed_writes': {'turbo.stack': [WEIGHT_KEY]}})
+    assert writes_of(snapshot, 'turbo.stack') == [
+        {'surface': 'weights:*', 'mode': 'chain', 'scope': 'global'}]

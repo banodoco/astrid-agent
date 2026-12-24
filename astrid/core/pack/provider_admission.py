@@ -210,6 +210,26 @@ def surfaces_overlap(first: str, second: str) -> bool:
     return first_kind == second_kind and _path_overlap(first_path, second_path)
 
 
+def _path_contains(declared: tuple[str, ...], observed: tuple[str, ...]) -> bool:
+    """``declared`` reaches every row ``observed`` names: a prefix, ``*`` a whole level."""
+    return len(declared) <= len(observed) and all(
+        left == right or left == '*' for left, right in zip(declared, observed))
+
+
+def declaration_contains(declared: str, observed: str) -> bool:
+    """One-way containment: every row ``observed`` reaches, ``declared`` reaches too.
+
+    An observed write is accepted only when a declaration fully contains it, so
+    a narrow declaration (``double_block/3``) never vouches for a broader write
+    (``dit``). Conflicts keep the symmetric :func:`surfaces_overlap`.
+    """
+    if declared == observed:
+        return True
+    declared_kind, _, declared_path = _surface_parts(declared)
+    observed_kind, _, observed_path = _surface_parts(observed)
+    return declared_kind == observed_kind and _path_contains(declared_path, observed_path)
+
+
 def _deny_schema_retrieval(uri: str) -> Any:
     raise NoSuchResource(ref=uri)
 
@@ -669,8 +689,9 @@ def assemble_snapshot(
         for surface in sorted(observed.get(p.id, ())):
             if not surface_pattern.fullmatch(surface):
                 raise ValueError(f'{p.id}: invalid observed write {surface}')
-            if not any(surfaces_overlap(surface, claim) for claim in declared):
-                # A transient ``mutate -> restore`` patch and a persistent
+            if not any(declaration_contains(claim, surface) for claim in declared):
+                # A narrowing declaration does not vouch for a broader write;
+                # a transient ``mutate -> restore`` patch and a persistent
                 # mutation are both writes the host saw, so both are caught.
                 _refuse(p.id, surface, 'undeclared mutating capability observed at execution')
         for origin, ceiling in aggregate_limits:
