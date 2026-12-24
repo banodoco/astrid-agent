@@ -113,26 +113,39 @@ class ContributionSnapshot:
         return self.document['capabilities']
 
 
-def _surface_parts(surface: str) -> tuple[str, tuple[str, ...]]:
-    """``(kind, path segments)`` for one declared surface."""
+def _surface_parts(surface: str) -> tuple[str, str | None, tuple[str, ...]]:
+    """``(kind, block, path segments)``: the one reading of a declared surface.
+
+    ``block`` is the index after ``double_block`` or ``blocks``, ``*`` when the
+    marker names no index, and ``None`` when the path has no marker.
+    """
     kind, _, rest = surface.partition(':')
-    return (ATTENTION if kind == ATTENTION_SURFACE else kind,
-            tuple(part for part in re.split(r'[./]', rest) if part))
+    # The engine spells a replacement key as a tuple repr: ('double_block', 3).
+    separators = r"[./(),' ]" if kind == 'patch_replace' else r'[./]'
+    path = tuple(part for part in re.split(separators, rest) if part)
+    # The override slot is the same target under its own name or a model path.
+    if kind == ATTENTION_SURFACE or (kind == 'object_patch' and path[-1:] == (ATTENTION_SURFACE,)):
+        kind = ATTENTION
+    block = None
+    for marker in ('double_block', 'blocks'):
+        if marker in path:
+            block = next(iter(path[path.index(marker) + 1:]), '*')
+            break
+    return kind, block, path
 
 
 def resource_of(surface: str) -> str:
     """The single canonical resource a write reaches.
 
     ``attention`` covers the override slot (the host's own setter), block
-    replacements and ``attn.forward``: they bias the same softmax rows, so one
-    resource owns them rather than four aliases that could be held at once.
+    replacements, and object patches or hooks targeting ``attn``: they bias the
+    same softmax rows, so one resource owns them rather than aliases that could
+    be held at once.
     """
-    kind, path = _surface_parts(surface)
-    if kind == ATTENTION:
-        return ATTENTION
-    if kind == 'patch_replace' and path[:2] == ('dit', 'double_block'):
-        return ATTENTION
-    if kind == 'forward_hook' and 'attn' in path:
+    kind, _, path = _surface_parts(surface)
+    if (kind == ATTENTION
+            or (kind == 'patch_replace' and path[:2] == ('dit', 'double_block'))
+            or (kind in ('object_patch', 'forward_hook') and 'attn' in path)):
         return ATTENTION
     if kind == 'wrapper' and path:
         # Two wrappers on one call share the call: the wrapper key names the
@@ -159,8 +172,8 @@ def surfaces_overlap(first: str, second: str) -> bool:
     """
     if first == second:
         return True
-    first_kind, first_path = _surface_parts(first)
-    second_kind, second_path = _surface_parts(second)
+    first_kind, _, first_path = _surface_parts(first)
+    second_kind, _, second_path = _surface_parts(second)
     return first_kind == second_kind and _path_overlap(first_path, second_path)
 
 
@@ -189,27 +202,23 @@ def _refuse(first: str, second: str, reason: str) -> None:
 
 
 def _attention_rows(surface: str) -> tuple[str, ...]:
-    """The softmax rows an ``attention`` surface reaches; empty means all of them."""
-    kind, path = _surface_parts(surface)
-    if kind == ATTENTION:
-        return ()  # the host's own override setter owns the whole resource
-    block = ''
-    for marker in ('double_block', 'blocks'):
-        if marker in path:
-            block = path[path.index(marker) + 1:path.index(marker) + 2][0] if path.index(marker) + 1 < len(path) else ''
-            break
-    if block == '*':
-        return ()
-    if block:
-        return (block,)
-    return (surface,)  # a named path is its own row set, never the whole resource
+    """The softmax rows an ``attention`` surface reaches, as an overlap path.
+
+    Empty means all of them. A block index names the rows whatever the spelling
+    around it; without one, the target's own path does.
+    """
+    kind, block, path = _surface_parts(surface)
+    if kind == ATTENTION or block == '*':
+        return ()  # the override setter, or every block
+    if block is not None:
+        return ('', block)  # no parsed path has an empty segment to collide with
+    return path
 
 
 def _competes(first: str, second: str) -> bool:
     """Two declared writes reach the same rows."""
     if resource_of(first) == ATTENTION and resource_of(second) == ATTENTION:
-        rows, other_rows = _attention_rows(first), _attention_rows(second)
-        return not rows or not other_rows or rows == other_rows
+        return _path_overlap(_attention_rows(first), _attention_rows(second))
     if resource_of(first) == resource_of(second):
         return True  # one call, one key, one override slot: the resource decides
     return surfaces_overlap(first, second)
@@ -569,7 +578,7 @@ def assemble_snapshot(
                     raise ValueError(f'{origin}: may_skip_inner requires a chain wrapper')
                 if mode in ATTENTION_MODES and resource_of(surface) != ATTENTION:
                     raise ValueError(f'{origin}: {mode} requires the canonical {ATTENTION} resource')
-                if surface == f'object_patch:{ATTENTION_SURFACE}':
+                if _surface_parts(surface)[0] == ATTENTION and surface != ATTENTION_SURFACE:
                     # ``object_patch:`` names a dotted model path; the override
                     # slot is a transformer_options key with a truthful name.
                     _refuse(origin, ATTENTION_SURFACE,
