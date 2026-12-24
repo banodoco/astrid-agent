@@ -651,11 +651,28 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _runtime_owned_core_packs(project_root: Path) -> tuple[Any, ...]:
+    """Load the core packs that ship inside the project rather than under ``astrid/packs``.
+
+    ``astrid.core.pack.discovery`` admits these for every discovery, and the host
+    admits them beside every root it is given, so a reconciliation scoped to a
+    host's roots must inventory them too: otherwise a host that runs one of them
+    reports its own approved census as drifted.
+    """
+    from astrid.core.pack import loader
+
+    manifest = Path(project_root) / "astrid" / "core" / "hivemind" / "pack.yaml"
+    if not manifest.is_file():
+        return ()
+    return (loader.load_pack_manifest(manifest, expected_pack_id="hivemind"),)
+
+
 def load_capability_ledger(matrix_path: str | Path, *, executor_registry: Any = None, pack_roots: tuple[Path, ...] | None = None) -> dict[str, Any]:
     """Load the readiness matrix and reconcile all shipped capability sources."""
     if executor_registry is not None and pack_roots is not None:
         raise ValueError("provide executor_registry or pack_roots, not both")
     selected_packs = None
+    path = Path(matrix_path).expanduser().resolve()
     orchestrator_registry = None
     if pack_roots is not None:
         from astrid.core.execution.executor.registry import ExecutorRegistry
@@ -670,10 +687,13 @@ def load_capability_ledger(matrix_path: str | Path, *, executor_registry: Any = 
         selected_packs = scan_pack_roots(roots, source_records={}).packs
         # Canonical admission supports v3 executable packs only. Their actions
         # are the complete executor declarations; legacy executor.yaml files
-        # beneath an admitted root are not additional selected inputs.
+        # beneath an admitted root are not additional selected inputs. The
+        # project's runtime-owned core packs join the selected roots because the
+        # host admits them beside every root it is given.
+        admitted_packs = (*selected_packs, *_runtime_owned_core_packs(path.parent.parent))
         executor_registry = ExecutorRegistry()
         orchestrator_registry = OrchestratorRegistry(executor_registry=executor_registry)
-        for pack in selected_packs:
+        for pack in admitted_packs:
             for local_id, action in pack.actions.items():
                 if action_is_local_orchestrator(action):
                     orchestrator_registry.register(action_orchestrator_definition(pack, local_id, action))
@@ -681,7 +701,6 @@ def load_capability_ledger(matrix_path: str | Path, *, executor_registry: Any = 
                     executor_registry.register(action_executor_definition(pack, local_id, action))
         executor_registry.validate_all()
         orchestrator_registry.validate_all(executor_registry=executor_registry)
-    path = Path(matrix_path).expanduser().resolve()
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:

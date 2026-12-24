@@ -161,6 +161,10 @@ def compile_settings(
     settings["video_length"] = (
         int(video_length) if video_length not in (None, "") else DEFAULT_VIDEO_LENGTH
     )
+    # The same frame-count contract ``validate_settings`` enforces, applied where the author's
+    # ``frames`` input becomes a native setting rather than only at the child's door.
+    if settings["video_length"] <= 0:
+        raise ValueError("video_length must be a positive integer")
     settings["num_inference_steps"] = (
         int(num_inference_steps)
         if num_inference_steps not in (None, "")

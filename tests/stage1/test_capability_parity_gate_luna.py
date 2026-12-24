@@ -155,7 +155,11 @@ def test_stage1_capability_parity_is_explicit_and_family_proven(tmp_path: Path) 
     report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     assert report["schema"] == "astrid.stage1.capability_parity.v1"
-    assert report["discovered_count"] == 56
+    # The reviewed census is 44 bundled pack actions (astrid/packs, as the
+    # generated capability index lists them) plus the 7 runtime-owned core
+    # hivemind executors. The 56 this replaces predates Plan 32 retiring the h3
+    # stage actions and folding comfy_wrap into one comfyui-keyed engine.
+    assert report["discovered_count"] == 51
     discovered_ids = {record.id for record in records}
     assert discovered_ids <= set(host.matrix)
     # Every undiscovered row is explained: it names the pack that moved to
