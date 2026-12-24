@@ -840,6 +840,9 @@ class MachineRun:
     attempt_id: str | None = None
     #: The same host callback used during start, also checked during polling.
     cancelled: Callable[[], bool] | None = None
+    #: The pod host's retained child served this job (SP-3), so its ``result.json``
+    #: is that admitted task's own settlement record, not the local run's result.
+    retained: bool = False
 
 
 @contextmanager
@@ -1361,7 +1364,7 @@ class RunPodMachine:
         state.note("job", "started", job_id=job_id)
         return MachineRun(lease, job_id, str(started.get("dir") or ""), remote_root,
                           Path(job.progress_path), staging, task_id=job.task_id, attempt_id=job.attempt_id,
-                          cancelled=cancelled)
+                          cancelled=cancelled, retained=session is not None)
 
     # -- poll ----------------------------------------------------------------
 
@@ -1505,6 +1508,12 @@ class RunPodMachine:
             result = json.loads(result_line[len(RESULT_MARK):])
         except ValueError:
             raise MachineError("remote result is not JSON") from None
+        if run.retained:
+            # A warm job's success is the admitted task's own settlement, never the
+            # job's exit code: the shell job exits zero as soon as the host wrote a
+            # result, including a refused admission or an outcome the host could not
+            # observe (SP-42). Fail before anything is installed or the pod is kept.
+            self._require_completed_admission(result)
         placement._check_deadline("fetch")
         logs_unavailable: dict[str, str] = {}
         not_fetched: list[dict[str, Any]] = []
@@ -1523,6 +1532,32 @@ class RunPodMachine:
                 "progress": list(run.progress),
                 # The remote detached job's own process evidence (its pid on the pod).
                 "process_id": int(pid) if pid.isdigit() else None, "returncode": 0}
+
+    @staticmethod
+    def _require_completed_admission(result: Any) -> None:
+        """Report a warm job's result only from its admitted task's own settlement.
+
+        Over the retained route the pod host writes the job's ``result.json`` from
+        the admitted task's terminal record (``admitted_job.result_document``), and
+        the job's own command echoes it after ``RESULT_MARK``. Only ``completed`` is
+        a result: a task that settled ``failed`` and a task whose outcome is
+        ``unknown`` — the host never answered within the transport deadline, or the
+        Runtime refused the admission — are each a failure of this job, so nothing
+        is installed and the caller's receipt names it. An unknown outcome is never
+        retried by the machine: reconcile the one admission's request key, and only
+        positive evidence that nothing was queued permits a new job (SP-42).
+        """
+        status = result.get("status") if isinstance(result, Mapping) else None
+        if isinstance(status, str) and status.lower() == "completed" and result.get("ok") is True:
+            return
+        error = result.get("error") if isinstance(result, Mapping) else None
+        detail = status if isinstance(status, str) and status.strip() else "no settlement record"
+        if isinstance(error, str) and error.strip():
+            detail = f"{detail}: {error}"
+        if isinstance(status, str) and status.lower() == "unknown":
+            raise MachineError(f"the admitted task did not settle ({detail}); "
+                               "reconcile it and never resubmit")
+        raise MachineError(f"the admitted task did not complete ({detail})")
 
     @staticmethod
     def _read_return_archive(ops: Any, run: MachineRun) -> _ReturnArchive:
