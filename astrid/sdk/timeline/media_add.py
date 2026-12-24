@@ -105,7 +105,10 @@ def _selection(session, bundle, source):
     if isinstance(source, Mapping):
         return _verified(transport, project, source)
     path = Path(source).expanduser()
+    transfer = None
     if path.is_file():
+        from astrid.sdk.remote import _file_identity, clone_first_media_import
+
         try:
             metadata = _metadata(path)
         except (MediaProbeError, OSError, ValueError) as exc:
@@ -113,16 +116,29 @@ def _selection(session, bundle, source):
                                     'use a readable image, video, or audio file') from exc
         if metadata['media_type'].split('/')[0] not in ('image', 'video', 'audio'):
             raise TimelineEditError('media layers require an image, video, or audio file')
-        with _staged_local_media(path, metadata, TimelineEditError(
-            'local media changed during import; retry after the file is saved'
-        )) as payload:
-            imported = _plain(transport.import_project_media(
-                project, payload, size=metadata['size'],
-                media_type=metadata['media_type'], filename=metadata['filename'],
-                expected_digest=metadata['digest'],
-                idempotency_key='timeline-media-' + hashlib.sha256(request_bytes(metadata)).hexdigest(),
-                **{key: metadata[key] for key in ('width', 'height', 'duration_seconds') if key in metadata},
-            ))
+        # Timeline add keeps the digest: its cache and its idempotency key need
+        # it, so it names the exact file the clone route must find, and the
+        # stream it falls back to sends the same bytes under the same key.
+        import_key = 'timeline-media-' + hashlib.sha256(request_bytes(metadata)).hexdigest()
+        dimensions = {name: metadata[name] for name in ('width', 'height', 'duration_seconds') if name in metadata}
+
+        def stream():
+            with _staged_local_media(path, metadata, TimelineEditError(
+                'local media changed during import; retry after the file is saved'
+            )) as payload:
+                return transport.import_project_media(
+                    project, payload, size=metadata['size'],
+                    media_type=metadata['media_type'], filename=metadata['filename'],
+                    expected_digest=metadata['digest'], idempotency_key=import_key, **dimensions,
+                )
+
+        imported, transfer = clone_first_media_import(
+            transport, project=project, path=path, identity=_file_identity(path),
+            media_type=metadata['media_type'], filename=metadata['filename'],
+            dimensions=dimensions, expected_digest=metadata['digest'],
+            key=import_key, stream=stream,
+        )
+        imported = _plain(imported)
         selectors = {'asset': imported['variant_id'], 'generation_id': imported['generation_id'],
                      'variant_id': imported['variant_id']}
     else:
@@ -167,7 +183,8 @@ def _selection(session, bundle, source):
     pin = _plain(transport.get_project_media_selection(project, selectors))
     verified = _verified(transport, project, pin)
     if path.is_file():
-        verified = (verified[0], _with_local_dimensions(verified[1], path, metadata))
+        verified = (verified[0], {**_with_local_dimensions(verified[1], path, metadata),
+                                  'transfer': transfer})
     return verified
 
 

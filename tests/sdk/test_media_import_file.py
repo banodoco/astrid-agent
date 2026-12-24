@@ -1,11 +1,13 @@
-"""Plan 80 IP-1: one placeable media import, and the not-placeable fallback.
+"""Plan 80 IP-1/IP-3: one placeable media import, and the not-placeable fallback.
 
 The card asks for a single call that sends a file the Runtime can decode through
 the Runtime's ``media-imports`` route and returns the ``generation_id`` and
 ``variant_id`` a caller places by, while any other file keeps today's objects
-import and says it is not placeable. The default idempotency key is derived from
-the content digest, so importing the same file again replays to the same
-generation.
+import and says it is not placeable.
+
+IP-3 makes that call try the Runtime's ``media-imports/clones`` route first, so
+these cases all stand in a client with no clone call: the import streams, and the
+default idempotency key comes from the file's identity and path.
 """
 
 from __future__ import annotations
@@ -66,22 +68,32 @@ def test_decodable_image_is_placeable_via_media_imports(tmp_path: Path) -> None:
     assert result.data["generation_id"] == "gen-1"
     assert result.data["object_id"] == digest
     assert result.data["digest"] == digest
+    assert result.data["transfer"] == "streamed"
     route, kwargs = client.calls[0]
     assert route == "media-imports"
     assert (kwargs["width"], kwargs["height"]) == (3, 2)
     assert kwargs["expected_digest"] == digest
-    assert kwargs["idempotency_key"].startswith("media-")
+    assert kwargs["idempotency_key"].startswith("clone-")
 
 
-def test_default_key_is_derived_from_content_digest(tmp_path: Path) -> None:
+def test_default_key_is_derived_from_the_files_identity_and_path(tmp_path: Path) -> None:
     path, digest = _png(tmp_path / "clip.png")
-    expected = "media-" + digest.removeprefix("sha256:")
     first = _Client(media_response=_placeable(path, digest))
     second = _Client(media_response=_placeable(path, digest))
     RemoteMedia(first).import_media_file(project="demo", path=path)
     RemoteMedia(second).import_media_file(project="demo", path=path)
-    assert first.calls[0][1]["idempotency_key"] == expected
-    assert second.calls[0][1]["idempotency_key"] == expected
+    key = first.calls[0][1]["idempotency_key"]
+    assert second.calls[0][1]["idempotency_key"] == key
+    # The key is built without reading the file, so it cannot be the content
+    # digest the clone route exists to compute for itself.
+    assert digest.removeprefix("sha256:") not in key
+    # The same bytes at another path are another file: they must not replay.
+    moved = tmp_path / "elsewhere" / "clip.png"
+    moved.parent.mkdir()
+    moved.write_bytes(path.read_bytes())
+    third = _Client(media_response=_placeable(moved, digest))
+    RemoteMedia(third).import_media_file(project="demo", path=moved)
+    assert third.calls[0][1]["idempotency_key"] != key
 
 
 def test_non_media_falls_back_to_objects_import_and_is_not_placeable(tmp_path: Path) -> None:

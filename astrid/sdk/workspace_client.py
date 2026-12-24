@@ -288,7 +288,7 @@ class WorkspaceClient:
                 "link_references", "create_document", "list_documents", "get_document",
                 "update_document", "ingest_object", "ingest_project_object", "ingest_project_object_stream",
                 "get_preferences", "update_preferences", "get_user_app_state", "update_user_app_state",
-                "import_project_media", "get_project_media_import",
+                "import_project_media", "clone_project_media", "get_project_media_import",
                 "list_project_objects", "get_project_object_location", "create_media_relation", "list_media_relations",
                 "get_object", "head_object", "admit_task", "get_task", "list_project_tasks",
                 "cancel_task", "retry_task", "cancel_run", "retry_run", "get_run",
@@ -908,6 +908,25 @@ class WorkspaceClient:
             expected_digest=expected_digest, width=width, height=height,
             duration_seconds=duration_seconds,
             **({"size": size} if size is not None else {}),
+        )
+
+    def clone_project_media(
+        self, project_id: str, path: str, identity: Mapping[str, Any], media_type: str, *,
+        idempotency_key: str, filename: str | None = None,
+        expected_digest: str | None = None, width: int | None = None,
+        height: int | None = None, duration_seconds: float | None = None,
+    ) -> Any:
+        """Clone one local regular file the caller already observed, by path.
+
+        ``identity`` is the ``dev``/``ino``/``size``/``mtime_ns`` the caller read
+        with ``os.stat``; the Runtime re-checks it by ``fstat`` on the one
+        descriptor it opens, so a refusal never clones a different file.
+        """
+        return self._call_generated(
+            "clone_project_media", project_id, path, dict(identity), media_type,
+            idempotency_key=idempotency_key, filename=filename,
+            expected_digest=expected_digest, width=width, height=height,
+            duration_seconds=duration_seconds,
         )
 
     def get_project_media_import(self, project_id: str, import_operation_id: str) -> Any:

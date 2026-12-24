@@ -55,6 +55,96 @@ def _import_key(prefix: str, relative: str, *, unique_name: bool = False) -> str
 _MEDIA_IMPORT_KINDS = frozenset({"image", "video", "audio"})
 """The media kinds ``authoring_media._metadata`` probes and the Runtime decodes."""
 
+_CLONE_REFUSAL_CODES = frozenset({
+    "clone-unsupported",  # this host or volume has no filesystem clone call
+    "source-unreadable",  # the named source is not an accessible regular file
+    "source-changed",  # the identity the Agent sent is no longer the file's
+    "too-large",  # over the Runtime's per-object limit
+    "not_found",  # a Runtime older than the clone route
+    "not_ready",  # this Agent build's generated client has no clone operation
+})
+"""A definite clone refusal: the Runtime recorded nothing under the key."""
+
+_CLONE_LOST_CODES = frozenset({"transport_error", "transport_timeout"})
+"""The clone may have been applied; only its acknowledgement was lost."""
+
+
+def _file_identity(path: Path) -> dict[str, int]:
+    """The ``os.stat`` identity the clone route re-checks by ``fstat``."""
+    info = path.stat()
+    return {"dev": info.st_dev, "ino": info.st_ino, "size": info.st_size, "mtime_ns": info.st_mtime_ns}
+
+
+def _clone_import_key(path: Path, identity: Mapping[str, int]) -> str:
+    """The default clone key: this file's identity and where it lives.
+
+    Nothing reads the file to build it, so re-importing one path replays one
+    generation, and two different files never share a key even when their names
+    collide — the path is what tells ``a/clip.mp4`` from ``b/clip.mp4``.
+    """
+    material = [str(identity[field]) for field in ("dev", "ino", "size", "mtime_ns")]
+    material.append(str(path))
+    return "clone-" + hashlib.sha256("\x00".join(material).encode("utf-8")).hexdigest()[:40]
+
+
+def clone_first_media_import(
+    client: Any, *, project: str, path: Path, identity: Mapping[str, int], media_type: str,
+    filename: str, dimensions: Mapping[str, Any], expected_digest: str | None, key: str,
+    stream: Any,
+) -> tuple[Any, str]:
+    """Import one local file the clone way first, and stream only on refusal.
+
+    Shared policy for ``RemoteMedia.import_media_file`` and timeline add.  The
+    Runtime is asked to clone the file the Agent observed (a ``source-changed``
+    refusal is what catches a file that moved under the path); a client or
+    Runtime without the route, or any typed refusal, streams instead, once.  A
+    lost acknowledgement never streams under this key: the import's state is
+    read back, else the clone is retried, because the Runtime may have cloned
+    already and a second write under one key is not safe.  Returns the Runtime
+    response and ``"cloned"`` or ``"streamed"``.
+    """
+    clone = getattr(client, "clone_project_media", None)
+    if clone is None:
+        # A client with no clone call cannot have cloned anything: nothing was
+        # written, so streaming under this key is unambiguous.
+        return stream(), "streamed"
+
+    def send() -> Any:
+        return clone(str(project), str(path), dict(identity), media_type, idempotency_key=key,
+                     filename=filename, expected_digest=expected_digest, **dict(dimensions))
+
+    try:
+        response = send()
+    except WorkspaceClientError as exc:
+        if exc.code in _CLONE_REFUSAL_CODES:
+            return stream(), "streamed"
+        if exc.code in _CLONE_LOST_CODES:
+            return _settle_lost_clone(client, send, project=project, key=key), "cloned"
+        raise
+    return response, "cloned"
+
+
+def _settle_lost_clone(client: Any, send: Any, *, project: str, key: str) -> Any:
+    """Read the import the lost acknowledgement named, else retry that clone.
+
+    ``GET media-imports/{key}`` is the durable record the Runtime wrote before
+    it answered, so a settled import is found without sending the file again.
+    """
+    read = getattr(client, "get_project_media_import", None)
+    if read is not None:
+        try:
+            state = read(str(project), key)
+        except WorkspaceClientError as exc:
+            if exc.code != "not_found":
+                raise
+        else:
+            envelope = _full_mapping(state) or {}
+            nested = envelope.get("data")
+            resource = nested if isinstance(nested, Mapping) else envelope
+            if resource.get("generation_id") and resource.get("variant_id"):
+                return state
+    return send()
+
 
 def _folder_import_skip_reason(relative: str) -> str | None:
     """Why ``astrid media import`` skips a file inside a folder, or ``None``.
@@ -1905,15 +1995,19 @@ class RemoteMedia(_RemoteFamily):
         return DomainResult.success(payload, receipt=result.receipt, idempotency_key=result.idempotency_key)
 
     def import_media_file(self, *, project: str, path: Path, realm="managed_local", idempotency_key=None):
-        """One placeable media import for a single file.
+        """One placeable media import for a single file, by clone where possible.
 
-        A file the Runtime can decode as image, video or audio goes through the
-        Runtime's ``media-imports`` route (streamed, catalog-published) with the
-        width, height and duration the Agent probes, and the result names the
-        ``generation_id`` and ``variant_id`` it may be placed by.  Any other
-        file keeps today's objects import and says it is not placeable.  The
-        default idempotency key is derived from the content digest, so importing
-        the same bytes again replays to the same generation.
+        A file the Runtime can decode as image, video or audio is sent to the
+        Runtime's ``media-imports/clones`` route first, carrying the file's
+        ``os.stat`` identity and the width, height and duration the Agent probed
+        — so a successful import moves no bytes through the socket and never
+        reads the whole file, unlike the streamed route.  A typed refusal (or a
+        client with no clone call) falls back to that ``media-imports`` stream
+        once.  Any other file keeps today's objects import and says it is not
+        placeable.  The result names the ``generation_id`` and ``variant_id`` it
+        may be placed by and says whether it was ``cloned`` or ``streamed``; the
+        default idempotency key comes from the file's identity and path, so
+        re-importing one path replays to the same generation.
         """
         realm_error = self._managed_realm_error(realm, idempotency_key=idempotency_key)
         if realm_error is not None:
@@ -1924,25 +2018,39 @@ class RemoteMedia(_RemoteFamily):
         if not path.is_file():
             return DomainResult.failure(ErrorObject("not_found", "media source is unavailable", {}), idempotency_key=idempotency_key or "")
         from astrid.core.media import MediaProbeError
-        from astrid.sdk.authoring_media import _metadata, _staged_local_media
+        from astrid.sdk.authoring_media import _metadata, _probe_local_media, _staged_local_media
 
         try:
-            metadata = _metadata(path)
+            # Probe, then stat: the clone route re-checks this identity itself.
+            probe = _probe_local_media(path)
+            identity = _file_identity(path)
         except (MediaProbeError, OSError, ValueError) as exc:
             return self._import_non_placeable(project=project, path=path, realm=realm,
                                               idempotency_key=idempotency_key, reason=str(exc))
-        # Content-digest default key: identical bytes replay one generation.
-        key = idempotency_key or "media-" + str(metadata["digest"]).removeprefix("sha256:")
-        try:
+        # Identity-and-path default key: the same file at the same path replays
+        # one generation, and nothing has to read the file to build it.
+        key = idempotency_key or _clone_import_key(path, identity)
+
+        def stream() -> Any:
+            """Today's sized ``media-imports`` stream, used only on a refusal."""
+            metadata = _metadata(path)
             with _staged_local_media(path, metadata, ValueError(
                 "local media changed during import; retry after the file is saved"
             )) as payload:
-                response = self._client.import_project_media(
+                return self._client.import_project_media(
                     str(project), payload, size=metadata["size"],
                     media_type=metadata["media_type"], filename=metadata["filename"],
                     expected_digest=metadata["digest"], idempotency_key=key,
                     **{name: metadata[name] for name in ("width", "height", "duration_seconds") if name in metadata},
                 )
+
+        try:
+            response, transfer = clone_first_media_import(
+                self._client, project=project, path=path, identity=identity,
+                media_type=probe["media_type"], filename=probe["filename"],
+                dimensions={name: probe[name] for name in ("width", "height", "duration_seconds") if name in probe},
+                expected_digest=None, key=key, stream=stream,
+            )
         except WorkspaceClientError as exc:
             return DomainResult.failure(ErrorObject(exc.code, exc.message, exc.details), idempotency_key=key)
         except ValueError as exc:
@@ -1950,7 +2058,7 @@ class RemoteMedia(_RemoteFamily):
         envelope = _full_mapping(response) or {}
         nested = envelope.get("data")
         resource = dict(nested) if isinstance(nested, Mapping) else dict(envelope)
-        digest = resource.get("asset_id") or resource.get("digest") or metadata["digest"]
+        digest = resource.get("asset_id") or resource.get("object_id") or resource.get("digest")
         generation_id = resource.get("generation_id")
         variant_id = resource.get("variant_id")
         if resource.get("status") not in (None, "completed") or not generation_id or not variant_id:
@@ -1963,10 +2071,11 @@ class RemoteMedia(_RemoteFamily):
             **resource,
             "object_id": resource.get("object_id") or digest,
             "digest": digest,
-            "filename": resource.get("filename") or metadata["filename"],
+            "filename": resource.get("filename") or probe["filename"],
             "generation_id": generation_id,
             "variant_id": variant_id,
             "placeable": True,
+            "transfer": transfer,
         }
         receipt = envelope.get("receipt")
         return DomainResult.success(
