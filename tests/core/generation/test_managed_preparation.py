@@ -1614,3 +1614,61 @@ def test_fresh_engine_missing_workflow_class_fails_without_restart(doctor_case):
         c.prepare(prep)
     assert c.starts == ['executed'] and len(c.stops) == 1
     assert prep.engine_restarted is False
+
+
+def _engine_fixture_module():
+    """The shared runner fixtures (FakeContext/FakeAdapter/install helpers)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('sp19_runner_fixtures', Path(__file__).with_name('test_engine_runner.py'))
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
+    return fixture
+
+
+def _installed_engine(monkeypatch):
+    """A real installed engine over the shared FakeContext, with its receipt and runner."""
+    import sys
+    import types
+    from astrid.core.generation import engine_runner
+
+    fixture = _engine_fixture_module()
+    adapter, context = fixture.FakeAdapter(), fixture.FakeContext()
+    deadline = time.monotonic() + 45
+    context.deadline = deadline
+    plan = engine_runner.plan_install(context.recipe, root=fixture.ROOT, placement='local')
+    module = types.ModuleType('astrid.core.generation.engine_platforms')
+    module.platform_adapter = lambda key: adapter
+    module.LinuxPlatformAdapter = lambda key: adapter
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    receipt = engine_runner.install_engine(plan, context=context, adapter=adapter, deadline=deadline)
+    prep = ManagedEnginePreparation.__new__(ManagedEnginePreparation)
+    prep.deadline = deadline
+    prep.cancelled = lambda: False
+    return fixture, prep, context, adapter, plan, receipt, deadline
+
+
+def _audit_argv(context):
+    return [event[1] for event in context.events if event[0] == 'argv']
+
+
+def test_installation_audit_probes_once_and_reads_each_pinned_source_once(monkeypatch):
+    """One installation audit is one environment probe and three git reads per pinned source."""
+    from astrid.core.generation import engine_runner
+
+    fixture, prep, context, adapter, plan, receipt, deadline = _installed_engine(monkeypatch)
+    sources = [step.id for step in plan.steps if step.kind == 'source']
+    assert sources  # the recipe's pinned sources are what the audit re-reads
+    context.events.clear()
+    prep._audit_installation(engine_runner._Runner(plan, context, adapter, deadline), receipt, plan.steps)
+    argv = _audit_argv(context)
+    git = [a for a in argv if a[0] == 'git']
+    probes = [a for a in argv if a[0].endswith('/bin/python') and 'fake_environment' in a[-1]]
+    assert prep.installation_audits == 1
+    assert len(probes) == 1                                  # one environment probe
+    assert len(git) == 3 * len(sources)                      # remote get-url, status, rev-parse
+    assert len(git) <= 18 if len(sources) <= 6 else True     # the card's bound: six sources
+    # A mutation invalidates the record, so the audit runs again and refuses the drift.
+    context.sources[adapter.join(fixture.ROOT, 'runtime/ComfyUI')]['head'] = 'f' * 40
+    with pytest.raises(IntegrityError, match='revision differs from canonical pin'):
+        prep._audit_installation(engine_runner._Runner(plan, context, adapter, deadline), receipt, plan.steps)
+    assert prep.installation_audits == 2

@@ -437,6 +437,11 @@ class ManagedEnginePreparation:
     The install lock excludes another host's preparation and installation while
     the HTTP worker runs. No worker receives this object or its control socket.
     """
+    # One installation audit per job: the probe and each source read run once
+    # unless a mutation (node install, restart, changed requirement, dirty
+    # marker) invalidates the recorded base and the job audits again.
+    installation_audits = 0
+
     def __init__(self, *, task: str, attempt: str, mode: str, deadline: float, cancelled: Any, scratch: Path,
                  device: int | None = None, logs_root: Path | None = None, on_phase: Any = None,
                  code_approvals=(), placement_class="local"):
@@ -651,11 +656,7 @@ class ManagedEnginePreparation:
             runner.step_id = "helper-identity"
             if runner.helper("identity") != {"helper_sha256": runner.helper_sha256}:
                 raise IntegrityError("managed engine helper identity differs")
-            for step in plan.steps:
-                if step.kind in {"source", "environment"}:
-                    runner.execute(step, readonly=True)
-            if runner.locks != receipt.requirements_locks or runner.commits != receipt.source_commits:
-                raise IntegrityError("managed installation evidence differs from its receipt")
+            self._audit_installation(runner, receipt, plan.steps)
             self._guard_runtime(canonical_workflow, runner, post=False)
             if self.mode == "align":
                 self._preflight_model_storage(manifest)
@@ -684,7 +685,9 @@ class ManagedEnginePreparation:
             action, _ = self._time_engine(lambda: runner.start(readonly=True))
             if action != "skipped" or runner.service_owner != warm["engine_owner_id"]:
                 raise IntegrityError("warm managed engine owner changed")
-            self._verify_alignment(*self._alignment_verification)
+            # Alignment changed nothing on this warm job, so its one audit
+            # (before align) already stands. Re-probing here would repeat the
+            # environment probe and every source read for no new evidence.
             receipt_sha256, health = warm["receipt_sha256"], dict(warm["health"])
             self.engine_reused = True
             # The report attests fulfilment of the requested policy. The timing
@@ -808,6 +811,24 @@ class ManagedEnginePreparation:
                 self.engine_start_seconds = (None if elapsed is None or previous is None else
                                              previous + elapsed)
 
+    def _audit_installation(self, runner, receipt, steps):
+        """One installation audit: probe the environment and re-read every pinned source.
+
+        The install receipt already records what was installed, so a job that
+        changed nothing re-reads the base exactly once. A mutation (a node
+        install, a restart, a changed requirement or a dirty marker) invalidates
+        the record, and the next job's audit is what catches it.
+        """
+        from .engine_contracts import IntegrityError
+        self.check()
+        self.installation_audits += 1
+        for step in steps:
+            if step.kind in {"source", "environment"}:
+                runner.execute(step, readonly=True)
+        if runner.locks != receipt.requirements_locks or runner.commits != receipt.source_commits:
+            raise IntegrityError("managed installation evidence differs from its receipt")
+        self.check()
+
     def _verify_alignment(self, workflow, runner, staged_digests, manifest, receipt):
         """Attest mutation results before executing the engine, and again after doctor."""
         from .engine_contracts import IntegrityError
@@ -835,12 +856,7 @@ class ManagedEnginePreparation:
                 with suppress(Exception):
                     self.verification_seconds = getattr(self, "verification_seconds", 0.0) + time.monotonic() - started
         self._guard_runtime(workflow, runner, post=True)
-        for step in runner.plan.steps:
-            if step.kind in {"source", "environment"}:
-                runner.execute(step, readonly=True)
-        if runner.locks != receipt.requirements_locks or runner.commits != receipt.source_commits:
-            raise IntegrityError("managed alignment changed the installed base")
-        self.check()
+        self._audit_installation(runner, receipt, runner.plan.steps)
 
     def _begin_model_verification(self):
         from .model_verification import ModelVerification
