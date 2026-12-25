@@ -91,7 +91,13 @@ from astrid.core.execution.platform_helpers import (
     owned_by_current_user,
     process_control_support,
 )
-from astrid.core.execution import attempt_reclaim, measured_hivemind_custody, retained_scratch
+from astrid.core.execution import (
+    attempt_reclaim,
+    managed_step_support,
+    measured_hivemind_custody,
+    rented_render,
+    retained_scratch,
+)
 from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
 from astrid.core.execution.storage_envelope import (
     StorageEnvelopeError,
@@ -1283,32 +1289,16 @@ def _completed_process_evidence(
     }
 
 
-def _snapshot_verified_render_outputs(output_root: Path, attempt_output_root: Path) -> Path:
-    """Copy a validated render receipt and its exact bytes before cleanup.
-
-    Descendant custody may remain uncertain after the original command exits.
-    Its mutable output paths cannot then supply the successful publication.
-    """
-    manifest_path = output_root / "manifest.json"
-    if manifest_path.is_symlink() or not manifest_path.is_file():
-        raise HostError("render result manifest receipt is unavailable")
-    try:
-        encoded = manifest_path.read_bytes()
-        manifest = json.loads(encoded)
-        if not isinstance(manifest, dict):
-            raise HostError("render result manifest must be an object")
-        validated = validate_result_manifest(manifest, staging_root=output_root)
-        snapshot = Path(tempfile.mkdtemp(prefix=".verified-render-", dir=attempt_output_root))
-        for output in validated.outputs:
-            destination = snapshot / output.path
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(output_root / output.path, destination)
-        (snapshot / "manifest.json").write_bytes(encoded)
-        # Catch a writer changing any source between validation and copy.
-        validate_result_manifest(manifest, staging_root=snapshot)
-    except (OSError, ValueError, AstridError) as exc:
-        raise HostError(f"render output verification failed: {exc}") from exc
-    return snapshot
+def _copy_into_attempt_outputs(output_root: Path, attempt_output_root: Path) -> Path:
+    """Copy final regular files (and the result manifest) into the attempt-local output spool."""
+    attempt_output_root.mkdir(parents=True, exist_ok=True)
+    for source in output_root.rglob("*"):
+        if source.is_symlink() or not source.is_file():
+            continue
+        destination = attempt_output_root / source.relative_to(output_root)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+    return attempt_output_root
 
 
 def _bind_host_owned_command_outputs(
@@ -1985,13 +1975,26 @@ def _required_env_names(record: "CapabilityRecord") -> tuple[str, ...]:
     return tuple(dict.fromkeys(values))
 
 
+# Moved to ``managed_step_support`` for the execution-size budget (astrid-dev#2324).
+_selected_managed_backend = managed_step_support.selected_managed_backend
+_unbound_backend_credentials = managed_step_support.unbound_backend_credentials
+_bind_routes_to_backend = managed_step_support.bind_routes_to_backend
+
+
 def _fixed_worker_environment(record: "CapabilityRecord", explicit_env: Mapping[str, str],
-                              configuration: Mapping[str, str]) -> dict[str, str]:
-    """Pure fixed configuration projection shared by launch and execution."""
+                              configuration: Mapping[str, str],
+                              *, execution: str | None = None) -> dict[str, str]:
+    """Pure fixed configuration projection shared by launch and execution.
+
+    ``execution`` binds the projection to one selected managed backend, so only
+    that backend's own credential is read from ``configuration``.
+    """
     declared = _required_secret_names(record)
+    unbound = _unbound_backend_credentials(execution)
     explicit = dict(explicit_env)
     explicit.update({name: value for name in _required_env_names(record)
-                     if name not in declared and (value := configuration.get(name))})
+                     if name not in declared and name not in unbound
+                     and (value := configuration.get(name))})
     for name in tuple(explicit):
         if name in declared:
             explicit.pop(name, None)
@@ -2288,6 +2291,10 @@ def _network_policy(record: "CapabilityRecord", inputs: Mapping[str, Any] | None
     if not isinstance(raw, Mapping):
         raise HostError(f"network_policy for {record.id!r} must be an object")
     policy = {str(key): value for key, value in raw.items()}
+    execution = _selected_managed_backend(inputs)
+    if execution is not None and (policy.get("allowed_destinations") is not None
+                                  or policy.get("allowed_routes") is not None):
+        policy = _bind_routes_to_backend(record, policy, execution)
     if record.id == "vibecomfy.run" and inputs and inputs.get("comfy_url"):
         from astrid.core.generation.backends.vibecomfy_local_server import validate_comfy_url
         url = validate_comfy_url(inputs["comfy_url"])
@@ -2299,7 +2306,7 @@ def _network_policy(record: "CapabilityRecord", inputs: Mapping[str, Any] | None
 
 def _provider_routes(record: "CapabilityRecord", inputs: Mapping[str, Any] | None = None) -> tuple[str, ...]:
     """Resolve the exact upstream routes admitted for one provider task."""
-    policy = _network_policy(record) or {}
+    policy = _network_policy(record, inputs) or {}
     routes = policy.get("allowed_routes", policy.get("allowed_destinations", ()))
     if isinstance(routes, str):
         routes = (routes,)
@@ -4250,7 +4257,7 @@ def _render_media_roots(root: Path) -> tuple[Path, ...]:
     """Keep render media out of the diagnostic evidence budget."""
     return tuple(
         path for path in root.iterdir()
-        if path.name in {"inputs", "managed-objects", "outputs", "render-inputs"}
+        if path.name in {"inputs", "managed-objects", "outputs", "render-inputs", rented_render.WORKER_STAGING}
         or any(marker in path.name for marker in _RENDERER_WORKSPACE_MARKERS)
     )
 
@@ -6389,7 +6396,7 @@ def _align_admission(task: Mapping[str, Any]) -> dict[str, str]:
     return admitted
 
 
-class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
+class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
     """Discover, register, preflight, and execute pack capabilities."""
 
     def __init__(
@@ -9093,7 +9100,7 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
         listener, binds the exact admission/route set, and supplies its
         endpoint only through the child environment.
         """
-        policy = _network_policy(record)
+        policy = _network_policy(record, inputs)
         descriptor = policy.get("broker") if isinstance(policy, Mapping) else None
         if not isinstance(descriptor, Mapping):
             return None
@@ -9634,7 +9641,7 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
         allow_runtime_connection: bool = True,
         align: str | None = None,
         generation_entry: str | None = None,
-        managed_preparation: Mapping[str, Any] | None = None, remotion_selected: bool | None = None, deferred_readiness: list | None = None,
+        managed_preparation: Mapping[str, Any] | None = None, remotion_selected: bool | None = None, deferred_readiness: list | None = None, execution: str | None = None,
     ) -> tuple[dict[str, str], dict[str, str]]:
         """Build a redacted, manifest-scoped child environment.
 
@@ -9649,7 +9656,7 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
             from astrid.core.rendering.remotion_runtime import ensure_remotion_validation
 
             ensure_remotion_validation()
-        declared = _required_secret_names(record)
+        declared = managed_step_support.bound_secret_names(_required_secret_names(record), execution)
         secrets = {
             name: value
             for name in declared
@@ -9707,7 +9714,7 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
                     explicit["ASTRID_VIBECOMFY_CANDIDATE_KIND"] = "local_snapshot"
                     explicit["ASTRID_VIBECOMFY_CANDIDATE_REVISION"] = revision
                     explicit["ASTRID_VIBECOMFY_CANDIDATE_CONTENT_DIGEST"] = content_digest
-        explicit = _fixed_worker_environment(record, explicit, self.credential_source)
+        explicit = _fixed_worker_environment(record, explicit, self.credential_source, execution=execution)
         # Runtime-backed pack executors (notably timeline visualization) read
         # workspace facts from their isolated child process.  The host already
         # holds the explicit endpoint/worker credential used for task
@@ -10159,12 +10166,14 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
             uploaded.append(uploaded_row)
         return uploaded
 
-    def _run_command_definition(self, record: CapabilityRecord, inputs: Mapping[str, Any], output_root: Path, attempt: Path, *, cancelled=None, authority_context: Mapping[str, Any] | None = None, admission: Mapping[str, Any] | None = None, network_broker: _NetworkBrokerContext | None = None, storage_estimate: Mapping[str, int] | None = None, child_bridge: Any | None = None, allow_runtime_connection: bool = True, import_binding: Mapping[str, Any] | None = None) -> Any:
+    def _run_command_definition(self, record: CapabilityRecord, inputs: Mapping[str, Any], output_root: Path, attempt: Path, *, cancelled=None, authority_context: Mapping[str, Any] | None = None, admission: Mapping[str, Any] | None = None, network_broker: _NetworkBrokerContext | None = None, storage_estimate: Mapping[str, int] | None = None, child_bridge: Any | None = None, allow_runtime_connection: bool = True, import_binding: Mapping[str, Any] | None = None, managed_identity: Mapping[str, Any] | None = None) -> Any:
         """Run a manifest command without importing Astrid's project authority.
 
         Built-in pipeline steps and command capabilities are both runnable from
         an attempt directory alone.
         """
+        if record.id == "rendering.render" and rented_render.is_rented(inputs):
+            return rented_render.run_rented_render(self, record, inputs, output_root, attempt, cancelled, import_binding)
         command_admission = dict(admission or {})
         align = command_admission.pop("align", None)
         generation_entry = command_admission.pop("entry", None)
@@ -10292,6 +10301,7 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
         env, secrets = self._child_environment(
             record,
             attempt, **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
+            execution=_selected_managed_backend(inputs),
             authority_context=authority_context,
             admission=admission,
             network_broker=network_broker,
@@ -10313,6 +10323,7 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
                 ASTRID_INTERNAL_INVOCATION: "1",
                 **binding.env,
                 "ASTRID_PROGRESS_PATH": str(attempt / ".astrid-progress.json"),
+                **self._managed_step_environment(record, inputs, managed_identity),
             },
         )
         review_session = record.id == "editorial.human_review" and child_bridge is not None
@@ -10604,25 +10615,14 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
                 raise HostError(f"capability {record.id!r} exited {returncode}: {detail}")
             if not isinstance(process_id, int) or process_id <= 0:
                 raise HostError(f"capability {record.id!r} child process_id is missing")
-            # The managed VibeComfy session must write inside its attested
-            # VibeComfy release root while running, but Astrid's settlement
-            # contract owns an attempt-local output spool. Copy final regular
-            # files (including the result manifest) back into that spool before
-            # harvesting so typed-output custody remains inside the attempt.
+            # The managed VibeComfy session writes inside its attested release root;
+            # settlement owns an attempt-local spool, so final regular files come back.
             if output_root != attempt_output_root:
-                attempt_output_root.mkdir(parents=True, exist_ok=True)
-                for source in output_root.rglob("*"):
-                    if source.is_symlink() or not source.is_file():
-                        continue
-                    relative = source.relative_to(output_root)
-                    destination = attempt_output_root / relative
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source, destination)
-                output_root = attempt_output_root
+                output_root = _copy_into_attempt_outputs(output_root, attempt_output_root)
                 values = {**values, "out": str(output_root)}
             producer_output_root = output_root
             if render_manifest_present:
-                output_root = _snapshot_verified_render_outputs(output_root, attempt_output_root)
+                output_root = rented_render.snapshot_verified_render_outputs(output_root, attempt_output_root)
                 values = {**values, "out": str(output_root)}
             try:
                 outputs = harvest_staged_outputs(
@@ -13228,8 +13228,8 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
                         storage_estimate=storage_estimate,
                         child_bridge=child_bridge,
                         allow_runtime_connection=not private_runtime_context,
-                        import_binding={
-                            "task_id": task_id, "run_id": task_data.get("run_id"),
+                        managed_identity={"project_id": task_data.get("project_id"), "task_id": task_id, "attempt_id": attempt_id, "fence": fence},
+                        import_binding={"task_id": task_id, "run_id": task_data.get("run_id"),
                             "attempt_id": attempt_id, "fence": fence, "runtime_epoch": claim_epoch,
                             **{key: task_data.get(key) or (
                                 spec.get("delegated_parent", {}).get(key)
@@ -13261,8 +13261,7 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
                                             if key not in {"task_id", "attempt_id", "fence", "network_nonce", "allowed_routes"}}
                     deferred_readiness = []
                     worker_env, worker_secrets = self._child_environment(
-                        record, root, admission=network_admission, network_broker=network_broker, **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
-                        allow_runtime_connection=not private_runtime_context)
+                        record, root, admission=network_admission, network_broker=network_broker, **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}), execution=_selected_managed_backend(inputs), allow_runtime_connection=not private_runtime_context)
                     try:
                         result = self.invoke_capability(
                             capability_kind="executor",

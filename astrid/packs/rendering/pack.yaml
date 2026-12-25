@@ -1158,6 +1158,18 @@ actions:
       name: selector
       required: false
       type: string
+    - description: 'Optional render destination, independent of the renderer selector:
+        local runs the installed renderer here; rented stages the same canonical task
+        on the approved render worker. Omit for local. Any other value is refused with
+        the supported list before any transfer or spend.'
+      name: destination
+      required: false
+      type: string
+    - description: Admission-owned resolved destination plan (destination, approved
+        worker image, closed asset list and frozen pins); callers cannot supply it.
+      name: render_destination
+      required: false
+      type: json
     - description: JSON object keyed by qualified backend id with per-backend configuration.
         The facade forwards only the selected implementation's namespace.
       name: backend_config
@@ -1255,6 +1267,8 @@ actions:
       auto_forward_skip:
       - timeline_ref
       - expected_version
+      - destination
+      - render_destination
       - speech_annotations
       - speech_occurrences
       - source_audio_digest
@@ -1355,6 +1369,8 @@ actions:
       path: actions/render/audio_reactive_colour.py
     - kind: implementation
       path: actions/render/managed_timeline.py
+    - kind: implementation
+      path: actions/render/remote_render.py
     - kind: implementation
       path: actions/render/run.py
     - kind: implementation

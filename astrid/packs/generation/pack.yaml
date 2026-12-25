@@ -211,6 +211,7 @@ actions:
         - queue.fal.run:443
         - fal.run:443
         - storage.fal.run:443
+        - api.wavespeed.ai:443
         allow_redirects: false
         broker:
           host_managed: true
@@ -2039,3 +2040,8 @@ extensions:
       module: astrid.core.generation.backends.openai
       class: OpenAIBackend
       label: OpenAI GPT Image
+      operations:
+        provider: openai
+        credential: OPENAI_API_KEY
+        destinations:
+        - api.openai.com:443

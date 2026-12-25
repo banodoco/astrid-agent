@@ -100,6 +100,45 @@ class ModelRegistry:
             entries = [e for e in entries if not e.closed]
         return entries
 
+    def operations_for(
+        self, execution: str, *, modality: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Every catalog operation one execution backend declares.
+
+        A backend advertises operations, not arbitrary requests: this is the
+        one read that says which ``(model, mode)`` cells name *execution*, with
+        the endpoint, local template and bound price each cell carries. The
+        managed-operation preview and the catalog listing both read it, so a
+        request can never be offered an operation its selected backend does not
+        serve, nor one that only another backend serves.
+        """
+        operations: list[dict[str, Any]] = []
+        for entry in self.list_all(include_closed=True):
+            if modality is not None and entry.modality != modality:
+                continue
+            for mode, spec in entry.modes.items():
+                backend = spec.backends.get(execution)
+                if backend is None:
+                    continue
+                operations.append(
+                    {
+                        "model": entry.id,
+                        "kind": entry.modality,
+                        "mode": mode,
+                        "execution": execution,
+                        "slot": f"{entry.modality}:{mode}",
+                        "endpoint": backend.endpoint,
+                        "template": backend.template,
+                        "requires": list(spec.requires),
+                        "price": (
+                            None
+                            if backend.price is None
+                            else {"usd": backend.price.usd, "unit": backend.price.unit}
+                        ),
+                    }
+                )
+        return sorted(operations, key=lambda item: (item["model"], item["mode"]))
+
     # -- loading ---------------------------------------------------------
 
     @classmethod

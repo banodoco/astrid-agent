@@ -43,6 +43,7 @@ from astrid.packs.generation.shared._common import (
     _create_backend_adapter,
     _drop_unsupported,
     _load_prompts,
+    _managed_step_from_environment,
     _manifest_path_for_run_dir,
     _resolve_seed,
     build_generation_manifest,
@@ -382,6 +383,8 @@ def generate_core(
         args.execution,
         env_file=args.env_file,
     )
+    # A host-admitted managed operation binds its provider call ID durably here.
+    managed = _managed_step_from_environment()
 
     # --- sequential N=1 generation loop -------------------------------------
     all_outputs: list[dict[str, Any]] = []
@@ -483,6 +486,7 @@ def generate_core(
                 mode=mode_name,
                 params=params,
                 out_dir=audio_dir,
+                **({"managed": managed} if managed is not None else {}),
             )
             generated_paths.extend(result.image_paths)
 

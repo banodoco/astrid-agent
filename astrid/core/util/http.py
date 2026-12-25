@@ -492,6 +492,76 @@ def fal_storage_upload(
     return access_url
 
 
+def fal_submit(
+    client: HttpClient,
+    model_id: str,
+    payload: dict[str, Any],
+    api_key: str,
+    *,
+    max_response_bytes: int | None = None,
+    submit_timeout: int | None = None,
+) -> dict[str, Any]:
+    """POST one job to ``fal-ai/<model_id>`` and return the accepted submission.
+
+    The submission is the provider's acknowledgement: its ``request_id`` and the
+    ``status_url``/``response_url`` this job must be polled on.  It is returned
+    before any polling so a host can record the call ID durably first.
+
+    ``submit_timeout`` controls only the POST request.
+    """
+    submit_url = f"{FAL_QUEUE_URL}/{model_id}"
+    headers = {"authorization": f"Key {api_key}"}
+    submission = client.post_json(
+        submit_url,
+        payload,
+        headers=headers,
+        timeout=submit_timeout,
+        max_response_bytes=max_response_bytes,
+    )
+    status_url = submission.get("status_url")
+    response_url = submission.get("response_url")
+    if not status_url or not response_url:
+        raise AstridError(
+            client.scrub_secret(
+                f"fal submission missing status_url/response_url: "
+                f"{json.dumps(submission)}"
+            ),
+            recovery_command="retry; the fal submission response was malformed",
+        )
+    return {
+        **submission,
+        "status_url": _validate_fal_queue_url(status_url, field="status_url"),
+        "response_url": _validate_fal_queue_url(response_url, field="response_url"),
+    }
+
+
+def fal_poll(
+    client: HttpClient,
+    submission: dict[str, Any],
+    api_key: str,
+    *,
+    max_wait_sec: int = 300,
+    max_response_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Poll an already-submitted fal job until completion and return its result.
+
+    Splitting this from :func:`fal_submit` lets a host record the call ID
+    durably between the submit and the first poll.
+    """
+    headers = {"authorization": f"Key {api_key}"}
+    result = client.poll_until(
+        submission["status_url"],
+        submission["response_url"],
+        headers=headers,
+        max_wait_sec=max_wait_sec,
+        max_response_bytes=max_response_bytes,
+    )
+    # Merge the request_id so callers can record it.
+    if "request_id" not in result and "request_id" in submission:
+        result["request_id"] = submission["request_id"]
+    return result
+
+
 def fal_submit_and_poll(
     client: HttpClient,
     model_id: str,
@@ -509,59 +579,34 @@ def fal_submit_and_poll(
     ``submit_timeout`` controls only the POST request; ``max_wait_sec`` remains
     the polling deadline for the submitted job.
     """
-    submit_url = f"{FAL_QUEUE_URL}/{model_id}"
-    headers = {"authorization": f"Key {api_key}"}
-    submission = client.post_json(
-        submit_url,
-        payload,
-        headers=headers,
-        timeout=submit_timeout,
-        max_response_bytes=max_response_bytes,
+    submission = fal_submit(
+        client, model_id, payload, api_key,
+        max_response_bytes=max_response_bytes, submit_timeout=submit_timeout,
     )
-
-    status_url = submission.get("status_url")
-    response_url = submission.get("response_url")
-    if not status_url or not response_url:
-        raise AstridError(
-            client.scrub_secret(
-                f"fal submission missing status_url/response_url: "
-                f"{json.dumps(submission)}"
-            ),
-            recovery_command="retry; the fal submission response was malformed",
-        )
-    status_url = _validate_fal_queue_url(status_url, field="status_url")
-    response_url = _validate_fal_queue_url(response_url, field="response_url")
-    result = client.poll_until(
-        status_url,
-        response_url,
-        headers=headers,
-        max_wait_sec=max_wait_sec,
-        max_response_bytes=max_response_bytes,
+    return fal_poll(
+        client, submission, api_key,
+        max_wait_sec=max_wait_sec, max_response_bytes=max_response_bytes,
     )
-    # Merge the request_id so callers can record it.
-    if "request_id" not in result and "request_id" in submission:
-        result["request_id"] = submission["request_id"]
-    return result
 
 
 WAVESPEED_API_URL = "https://api.wavespeed.ai"
 
 
-def wavespeed_submit_and_poll(
+def wavespeed_submit(
     client: HttpClient,
     endpoint: str,
     payload: dict[str, Any],
     api_key: str,
-    *,
-    max_wait_sec: int = 600,
 ) -> dict[str, Any]:
-    """Submit a prediction to a WaveSpeedAI endpoint, poll until completion.
+    """POST one prediction to a WaveSpeedAI endpoint and return its accepted identity.
 
     ``endpoint`` is the full submission URL (e.g.
     ``https://api.wavespeed.ai/api/v3/minimax/music-3.0``) or a path under
     :data:`WAVESPEED_API_URL`.  Submissions use ``Authorization: Bearer``.
-    Returns the completed prediction result dictionary with the prediction
-    id merged in as ``request_id``.
+
+    The returned mapping carries the ``prediction_id`` and the ``result_url``
+    this prediction is polled on, so a host can record the call ID durably
+    before polling.
     """
     submit_url = (
         endpoint
@@ -584,6 +629,26 @@ def wavespeed_submit_and_poll(
     result_url = task.get("urls", {}).get("get") or (
         f"{WAVESPEED_API_URL}/api/v3/predictions/{prediction_id}/result"
     )
+    return {"prediction_id": prediction_id, "result_url": result_url}
+
+
+def wavespeed_poll(
+    client: HttpClient,
+    submission: dict[str, Any],
+    api_key: str,
+    *,
+    max_wait_sec: int = 600,
+) -> dict[str, Any]:
+    """Poll an already-submitted WaveSpeed prediction until completion.
+
+    Splitting this from :func:`wavespeed_submit` lets a host record the call ID
+    durably between the submit and the first poll.  Returns the completed
+    prediction result dictionary with the prediction id merged in as
+    ``request_id``.
+    """
+    headers = {"authorization": f"Bearer {api_key}"}
+    prediction_id = submission["prediction_id"]
+    result_url = submission["result_url"]
 
     deadline = time.monotonic() + max_wait_sec
     delay = 2.0
@@ -619,3 +684,23 @@ def wavespeed_submit_and_poll(
         ),
         recovery_command="retry; if it persists, raise max_wait_sec",
     )
+
+
+def wavespeed_submit_and_poll(
+    client: HttpClient,
+    endpoint: str,
+    payload: dict[str, Any],
+    api_key: str,
+    *,
+    max_wait_sec: int = 600,
+) -> dict[str, Any]:
+    """Submit a prediction to a WaveSpeedAI endpoint, poll until completion.
+
+    ``endpoint`` is the full submission URL (e.g.
+    ``https://api.wavespeed.ai/api/v3/minimax/music-3.0``) or a path under
+    :data:`WAVESPEED_API_URL`.  Submissions use ``Authorization: Bearer``.
+    Returns the completed prediction result dictionary with the prediction
+    id merged in as ``request_id``.
+    """
+    submission = wavespeed_submit(client, endpoint, payload, api_key)
+    return wavespeed_poll(client, submission, api_key, max_wait_sec=max_wait_sec)
