@@ -858,7 +858,7 @@ actions:
     name: Timeline Export Plan
     version: "1.0.0"
     short_description: Build a read-only timeline export plan and staged artifact.
-    description: Read a saved timeline and its transcript/media closure from Runtime, then emit the complete plan as a task artifact.
+    description: Read a saved timeline and its transcript/media closure from Runtime, then emit the complete plan as a task artifact. An optional reviewed selection narrows the transcripts carried and binds the plan to the previewed snapshot.
     invocation:
       kind: command
       command:
@@ -872,6 +872,13 @@ actions:
           - "{timeline}"
           - --out
           - "{out}"
+        input_args:
+          - input: selection
+            flag: --selection
+            optional: true
+          - input: selection_file
+            flag: --selection-file
+            optional: true
     inputs:
       - name: project
         type: string
@@ -881,13 +888,21 @@ actions:
         type: string
         required: true
         description: Runtime timeline id or immutable slug.
+      - name: selection
+        type: json
+        required: false
+        description: Optional reviewed export selection JSON object. Use {"mode":"referenced","extra":[document ids]} to share referenced transcripts plus picks, {"mode":"backup"} for every matching transcript, or the previous plan's selection block (mode, referenced, extra, excluded, snapshot) to refuse a stale preview. When the saved head or a selected transcript changed since the preview the action fails without writing an export. Omit for the complete-backup default. Use selection_file when this exceeds 256 KiB encoded.
+      - name: selection_file
+        type: file
+        required: false
+        description: Runtime-managed JSON file containing the selection object; mutually exclusive with selection.
     outputs:
       - name: plan
         type: file
         mode: create_or_replace
         path_template: "{out}/plan.json"
         artifact_type: timeline/export-plan
-        description: Complete export plan JSON, including manifest, saved timeline, transcripts, and media metadata.
+        description: Complete export plan JSON, including manifest, saved timeline, transcripts, media metadata, and the effective selection block.
       - name: result
         type: file
         mode: create_or_replace
@@ -1143,6 +1158,18 @@ actions:
       name: selector
       required: false
       type: string
+    - description: 'Optional render destination, independent of the renderer selector:
+        local runs the installed renderer here; rented stages the same canonical task
+        on the approved render worker. Omit for local. Any other value is refused with
+        the supported list before any transfer or spend.'
+      name: destination
+      required: false
+      type: string
+    - description: Admission-owned resolved destination plan (destination, approved
+        worker image, closed asset list and frozen pins); callers cannot supply it.
+      name: render_destination
+      required: false
+      type: json
     - description: JSON object keyed by qualified backend id with per-backend configuration.
         The facade forwards only the selected implementation's namespace.
       name: backend_config
@@ -1240,6 +1267,8 @@ actions:
       auto_forward_skip:
       - timeline_ref
       - expected_version
+      - destination
+      - render_destination
       - speech_annotations
       - speech_occurrences
       - source_audio_digest
@@ -1340,6 +1369,8 @@ actions:
       path: actions/render/audio_reactive_colour.py
     - kind: implementation
       path: actions/render/managed_timeline.py
+    - kind: implementation
+      path: actions/render/remote_render.py
     - kind: implementation
       path: actions/render/run.py
     - kind: implementation
@@ -1523,6 +1554,11 @@ rendering:
   effects/text-card:
     type: element
     path: rendering/elements/effects/text-card/element.yaml
+    resources:
+    - kind: implementation
+      path: rendering/elements/effects/text-card/component.tsx
+    - kind: support
+      path: shared/clip-effects.ts
   transitions/cross-fade:
     type: element
     path: rendering/elements/transitions/cross-fade/element.yaml

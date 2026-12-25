@@ -501,7 +501,11 @@ def test_png_overlay_command_preserves_current_text_audio_input_order(tmp_path: 
         ("missing_video_stream", "no video stream"),
         ("missing_audio_stream", "no audio stream"),
         ("missing_binary", "required binary is unavailable"),
-        ("window", "frame windows"),
+        # A window this renderer cannot honour exactly is still refused; a
+        # window it can honour is served by re-encoding the cut (see
+        # test_ffmpeg_window_support.py).
+        ("window_rate", "but the timeline renders at 30 fps"),
+        ("window_beyond_clock", "beyond the timeline's"),
     ],
 )
 def test_support_fails_closed_for_every_unsupported_semantic(
@@ -567,14 +571,15 @@ def test_support_fails_closed_for_every_unsupported_semantic(
         probes["audio.wav"] = _audio_probe(present=False)
     elif case == "missing_binary":
         which = lambda binary: None if binary == "ffmpeg" else "/usr/bin/ffprobe"
-    elif case == "window":
+    elif case == "window_rate":
         request = _request(
             tmp_path,
-            window=FrameWindow(
-                start_frame=0,
-                end_frame=30,
-                fps_rational=(30, 1),
-            ),
+            window=FrameWindow(start_frame=0, end_frame=24, fps_rational=(24, 1)),
+        )
+    elif case == "window_beyond_clock":
+        request = _request(
+            tmp_path,
+            window=FrameWindow(start_frame=0, end_frame=600, fps_rational=(30, 1)),
         )
 
     report = _evaluate(
@@ -662,6 +667,56 @@ def test_non_overlapping_audio_clips_concat_with_positional_silence(
     assert _cr7_amplitude(samples, 400, 2.2, 2.4) == pytest.approx(0.04, abs=0.005)
     assert _cr7_peak(samples, 1.2, 1.8) < 0.005
     assert len(samples) / _CR7_RATE == pytest.approx(4, abs=0.025)
+
+
+def test_overlapping_audio_clips_are_supported_and_mixed(tmp_path: Path) -> None:
+    """Plan 136 SWN-10: overlapping audio is no longer refused; the clips
+    are summed at their timeline positions (the overlap SWN-9 mixes)."""
+    timeline_data = _timeline()
+    timeline_data["clips"][1]["to"] = 2
+    timeline_data["clips"].append(
+        {
+            **copy.deepcopy(timeline_data["clips"][1]),
+            "id": "audio_2",
+            "at": 1.5,
+            "from": 2,
+            "to": 4,
+        }
+    )
+
+    report = _evaluate(tmp_path, timeline_data, _assets(tmp_path))
+    argv = command.build_render_command(_request(tmp_path), tmp_path)
+    filters = argv[argv.index("-filter_complex") + 1]
+
+    assert report.supported is True, report.reasons
+    assert not any("Overlapping audio" in reason for reason in report.reasons)
+    assert "adelay=delays=0S:all=1[a0]" in filters
+    assert "adelay=delays=72000S:all=1[a1]" in filters
+    # audio_2 ends at 3.5 s, inside the 4 s picture: nothing is padded.
+    assert "anullsrc=r=48000:cl=stereo,atrim=end_sample=192000[abed]" in filters
+    assert "tpad=stop_mode=add" not in filters
+    assert "[abed][a0][a1]amix=inputs=3:duration=longest:normalize=0[aout]" in filters
+
+
+def test_audio_past_the_picture_renders_to_its_end_over_black(tmp_path: Path) -> None:
+    """Plan 136 SWN-10: the render lasts until the end of the last clip on
+    any track. A 2 s picture under 4 s of audio is padded with 2 s (60
+    frames) of black, the mix runs 4 s, and nothing is stream-copied."""
+    timeline_data = _timeline()
+    timeline_data["clips"][0]["to"] = 2
+
+    report = _evaluate(tmp_path, timeline_data, _assets(tmp_path))
+    argv = command.build_render_command(_request(tmp_path), tmp_path)
+    filters = argv[argv.index("-filter_complex") + 1]
+
+    assert report.supported is True, report.reasons
+    assert not any("ends outside the visual frame bounds" in reason for reason in report.reasons)
+    assert report.features["stream_copy"] is False
+    assert report.features["concat_copy"] is False
+    assert command.picture_and_render_end_frames(timeline_data) == (60, 120)
+    assert "[vpicture]tpad=stop_mode=add:stop=60:color=black[vout]" in filters
+    assert "anullsrc=r=48000:cl=stereo,atrim=end_sample=192000[abed]" in filters
+    assert argv[argv.index("-c:v") + 1] == "libx264"
 
 
 def test_visual_only_command_has_no_synthesized_audio_and_reports_none(
@@ -1390,3 +1445,133 @@ def test_cr7_ffmpeg_remotion_audio_parity(tmp_path: Path, remotion_runtime_envir
     for samples in (ff_samples, remotion_samples):
         assert _cr7_peak(samples, 0.1, 0.3) < 0.005
         assert _cr7_peak(samples, 3.7, 3.9) < 0.005
+# --- rendering.ffmpeg accepts Astrid's own Remotion-family output ------------
+
+_EMBEDDED_AUDIO_REASON = "requests embedded audio that rendering.ffmpeg would discard"
+
+
+@pytest.fixture(autouse=False)
+def _fresh_silence_cache():
+    cache = getattr(support_module, "_SILENCE_CACHE", {})
+    cache.clear()
+    yield
+    cache.clear()
+
+
+def _visual_clip_timeline() -> dict:
+    return {
+        "theme": "banodoco-default",
+        "theme_overrides": {"visual": {"canvas": {"width": 64, "height": 64, "fps": 30}}},
+        "tracks": [{"id": "V1", "kind": "visual", "label": "V1"}],
+        "clips": [{"id": "picture", "at": 0, "track": "V1", "clipType": "media", "asset": "pic",
+                   "from": 0, "to": 1, "speed": 1}],
+    }
+
+
+def _picture_registry() -> dict:
+    return {"assets": {"pic": {"file": "pic.mp4", "type": "video/mp4", "duration": 1.0,
+                               "resolution": "64x64", "fps": 30}}}
+
+
+def _pic_with_audio(tmp_path: Path, audio_source: str) -> Path:
+    return _lavfi(
+        tmp_path, "pic.mp4",
+        "-f", "lavfi", "-i", "color=black:s=64x64:r=30:d=1",
+        "-f", "lavfi", "-i", audio_source,
+        "-t", "1", "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+    )
+
+
+def _support_for_real_file(tmp_path: Path, **kwargs):
+    (tmp_path / "timeline.json").write_text(json.dumps(_visual_clip_timeline()), encoding="utf-8")
+    (tmp_path / "assets.json").write_text(json.dumps(_picture_registry()), encoding="utf-8")
+    return evaluate_support(_request(tmp_path), _visual_clip_timeline(), _picture_registry(), **kwargs)
+
+
+def test_visual_clip_with_silent_aac_track_is_accepted(tmp_path: Path, _fresh_silence_cache) -> None:
+    _pic_with_audio(tmp_path, "anullsrc=r=48000:cl=stereo")
+    report = _support_for_real_file(tmp_path)
+    assert report.supported, report.reasons
+
+
+def test_visual_clip_with_tone_track_is_still_refused(tmp_path: Path, _fresh_silence_cache) -> None:
+    _pic_with_audio(tmp_path, "sine=frequency=1000:sample_rate=48000")
+    report = _support_for_real_file(tmp_path)
+    assert not report.supported
+    assert any(_EMBEDDED_AUDIO_REASON in reason for reason in report.reasons)
+
+
+def test_silence_probe_failure_fails_closed(tmp_path: Path, _fresh_silence_cache) -> None:
+    _pic_with_audio(tmp_path, "anullsrc=r=48000:cl=stereo")
+
+    def broken(_path):
+        raise RuntimeError("ffmpeg exploded")
+
+    report = _support_for_real_file(tmp_path, silence_probe=broken)
+    assert any(_EMBEDDED_AUDIO_REASON in reason for reason in report.reasons)
+
+
+def test_silence_probe_is_cached_by_asset_digest(tmp_path: Path, _fresh_silence_cache) -> None:
+    _pic_with_audio(tmp_path, "anullsrc=r=48000:cl=stereo")
+    calls: list[Path] = []
+
+    def counting(path):
+        calls.append(path)
+        return True
+
+    assert _support_for_real_file(tmp_path, silence_probe=counting).supported
+    assert _support_for_real_file(tmp_path, silence_probe=counting).supported
+    assert len(calls) == 1
+
+
+def _profile_request(tmp_path: Path, time_base: tuple[int, int]) -> RenderRequest:
+    from astrid.core.rendering.contracts import RenderProfile
+
+    return dataclasses.replace(
+        _request(tmp_path),
+        profile=RenderProfile(width=64, height=64, fps_rational=(30, 1), time_base=time_base,
+                              video_codec="h264", pixel_format="yuv420p"),
+    )
+
+
+def test_profile_time_base_90000_is_accepted_and_bogus_is_refused(tmp_path: Path) -> None:
+    timeline_data = _timeline(include_audio=False)
+    timeline_data["theme_overrides"] = {"visual": {"canvas": {"width": 640, "height": 360, "fps": 30}}}
+    assets = _assets(tmp_path)
+    del assets["assets"]["audio"]
+    kwargs = dict(probes={"video.mp4": _video_probe()})
+
+    def profile(time_base):
+        from astrid.core.rendering.contracts import RenderProfile
+
+        return dataclasses.replace(
+            _request(tmp_path),
+            profile=RenderProfile(width=640, height=360, fps_rational=(30, 1), time_base=time_base,
+                                  video_codec="h264", pixel_format="yuv420p"),
+        )
+
+    for ok in ((1, 15360), (1, 90000)):
+        report = _evaluate(tmp_path, timeline_data, assets, request=profile(ok), **kwargs)
+        assert report.supported, (ok, report.reasons)
+    report = _evaluate(tmp_path, timeline_data, assets, request=profile((1, 7)), **kwargs)
+    assert not report.supported
+    assert any("time_base" in reason for reason in report.reasons)
+
+
+def test_real_render_with_90000_profile_over_silent_aac_clip_validates(
+    tmp_path: Path, _fresh_silence_cache
+) -> None:
+    """Astrid's threejs output shape (silent AAC, 1/90000 profile) renders through ffmpeg."""
+    _pic_with_audio(tmp_path, "anullsrc=r=48000:cl=stereo")
+    (tmp_path / "timeline.json").write_text(json.dumps(_visual_clip_timeline()), encoding="utf-8")
+    (tmp_path / "assets.json").write_text(json.dumps(_picture_registry()), encoding="utf-8")
+
+    result = ffmpeg._protocol_render(_profile_request(tmp_path, (1, 90000)), workspace=tmp_path)
+
+    assert result.audio_ownership is AudioOwnership.NONE
+    # The report carries the timescale actually written, not the requested alias.
+    assert tuple(result.video.profile.time_base) == (1, 15360)
+    streams = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "json",
+         str(tmp_path / result.video.path)], capture_output=True, check=True, text=True).stdout)["streams"]
+    assert [item["codec_type"] for item in streams] == ["video"]

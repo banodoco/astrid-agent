@@ -1,0 +1,19 @@
+api: 1
+summary: One author entry that binds a ComfyUI workflow and the native Wan2GP entry.
+example: astrid generate describe --entry short_video
+effects: none
+entries:
+  - id: short_video
+    kind: video
+    modes: [t2v]
+    inputs:
+      - {name: prompt, type: string, required: true, description: What to generate.}
+      - {name: seed, type: integer, required: false, description: Deterministic seed.}
+      - {name: frames, type: integer, required: false, description: Length of the clip in frames at 16 fps.}
+    implementations:
+      - id: comfyui
+        entry: short_video_comfy
+        inputs: {prompt: prompt, seed: seed, frames: frames}
+      - id: wan2gp
+        entry: wan2gp.generate_video
+        inputs: {prompt: prompt, seed: seed, frames: frames}

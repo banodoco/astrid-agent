@@ -7,10 +7,13 @@ the FFmpeg renderer cannot preserve the requested semantics.
 
 from __future__ import annotations
 
-import os
+import hashlib
 import math
+import os
+import re
 import shutil
 import struct
+import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from fractions import Fraction
@@ -19,9 +22,14 @@ from typing import Any
 
 from astrid.core.media import MediaProbe, ffprobe_metadata_strict
 from astrid.core.rendering.assets import AssetMaterializer
-from astrid.core.rendering.contracts import SCHEMA_VERSION
-from astrid.core.rendering.contracts import AudioOwnership, RenderRequest, SupportReport
+from astrid.core.rendering.contracts import (
+    SCHEMA_VERSION,
+    AudioOwnership,
+    RenderRequest,
+    SupportReport,
+)
 from astrid.core.rendering.profile import _mp4_time_base
+from astrid.core.theme import ThemeValidationError, builtin_theme, load_runtime_theme
 from astrid.core.timeline import audio_curves
 from astrid.core.timeline.duration import (
     clip_end_frame,
@@ -29,7 +37,6 @@ from astrid.core.timeline.duration import (
     clip_start_frame,
     validate_clip_timing,
 )
-from astrid.core.theme import ThemeValidationError, builtin_theme, load_runtime_theme
 from astrid.packs.rendering.rendering.renderers.ffmpeg import audio_reactive_colour
 from astrid.packs.rendering.rendering.renderers.ffmpeg.text import (
     _finite_number,
@@ -42,7 +49,7 @@ from astrid.packs.rendering.rendering.renderers.ffmpeg.text import (
 )
 
 BACKEND_ID = "rendering.ffmpeg"
-BACKEND_VERSION = "1.1.0"
+BACKEND_VERSION = "1.2.0"
 ALTERNATIVE_BACKENDS = ("rendering.remotion",)
 
 _TRACK_KINDS = frozenset({"visual", "audio"})
@@ -394,7 +401,10 @@ def _validate_clip_semantics(
             _source_bounds(clip)
         except ValueError as exc:
             reasons.append(str(exc))
-        if _is_static_hold_clip(clip) and track.get("kind") != "visual":
+        # A held clip on an audio track plays its source from 0 for ``hold``
+        # seconds, as Remotion plays it (Plan 136 SWN-10: V4's score and
+        # linked tones are written so).
+        if _is_static_hold_clip(clip) and track.get("kind") not in ("visual", "audio"):
             reasons.append(f"Clip {clip_id!r} uses static hold outside a visual track")
         try:
             effective_gain(track, clip)
@@ -582,7 +592,6 @@ def structural_reasons(
     visual_clips_by_track: dict[str, list[Mapping[str, Any]]] = {
         track_id: [] for track_id in visual_track_ids
     }
-    audio_ranges: list[_ClipRange] = []
     element_ranges: list[tuple[int, int, Mapping[str, Any]]] = []
     for clip in clips:
         track = tracks.get(str(clip.get("track")), {})
@@ -596,11 +605,6 @@ def structural_reasons(
             continue
         if track.get("kind") == "visual":
             visual_clips_by_track.setdefault(str(clip.get("track")), []).append(clip)
-        elif track.get("kind") == "audio":
-            try:
-                audio_ranges.append(_clip_range(clip, fps))
-            except ValueError:
-                continue
 
     base_ranges: list[_ClipRange] = []
     for track_id, track_clips in visual_clips_by_track.items():
@@ -626,7 +630,9 @@ def structural_reasons(
             if is_element:
                 if active_elements:
                     if element_adapter is None:
-                        from astrid.packs.rendering.rendering.renderers.ffmpeg.elements import clip_adapter
+                        from astrid.packs.rendering.rendering.renderers.ffmpeg.elements import (
+                            clip_adapter,
+                        )
 
                         element_adapter = clip_adapter
                     try:
@@ -652,13 +658,28 @@ def structural_reasons(
     if element_ranges:
         reasons.extend(_text_below_element_reasons(clips, tracks, visual_track_ids, element_ranges, fps))
 
-    # Native titles extend the picture just like media and element windows.
-    # Empty timelines still draw one frame of the theme background.
-    cursor = picture_frames(timeline_data)
-    for bounds in audio_ranges:
-        clip_id = bounds.clip.get("id")
-        if bounds.end > cursor:
-            reasons.append(f"Audio clip {clip_id!r} ends outside the visual frame bounds")
+    if not base_ranges and not element_ranges:
+        reasons.append("rendering.ffmpeg needs at least one visual media clip")
+    else:
+        # Element windows become media clips, so they extend the picture, and a
+        # timeline made of elements alone gets its picture from them.
+        cursor = max([bounds.end for bounds in base_ranges] + [end for _, end, _ in element_ranges])
+        # Audio clips may overlap and may end after the picture (Plan 136
+        # SWN-10): the command mixes them at their timeline positions and
+        # pads the picture with black to the end of the last clip.
+        media_coverage_end = cursor
+        for clip in clips:
+            if clip.get("clipType") != "text":
+                continue
+            try:
+                _, text_end = _text_window(clip)
+            except ValueError:
+                continue
+            if math.floor(text_end * fps + 0.5) > media_coverage_end:
+                reasons.append(
+                    f"Text clip {clip.get('id')!r} ends at {text_end:.6f}, beyond "
+                    f"the visual media coverage end {media_coverage_end / fps:.6f}"
+                )
     return _dedupe(reasons)
 
 
@@ -1062,6 +1083,9 @@ def _probe_time_base_matches(
     return Fraction(*probe.time_base) == Fraction(*expected)
 
 
+ACCEPTED_ALIAS_TIME_BASE = (1, 90000)
+
+
 def _profile_support_reasons(
     request: RenderRequest, timeline_data: Mapping[str, Any]
 ) -> list[str]:
@@ -1091,7 +1115,13 @@ def _profile_support_reasons(
     for field, requested, produced in checks:
         if requested is None:
             continue
-        if field in ("fps", "time_base"):
+        if field == "time_base":
+            # 1/90000 is the Remotion/threejs pin; the mp4 timescale is a muxer
+            # detail, so accept it and report the timescale actually written.
+            equal = _rational_equal(requested, produced) or _rational_equal(
+                requested, ACCEPTED_ALIAS_TIME_BASE
+            )
+        elif field == "fps":
             equal = _rational_equal(requested, produced)
         else:
             equal = requested == produced
@@ -1215,6 +1245,59 @@ def theme_canvas_reasons_for(
     return []
 
 
+# Embedded audio on a visual clip is only refused when it is audible.  Astrid's
+# own Remotion-family renders always mux a silent AAC track
+# (--enforce-audio-track), which FFmpeg would discard without losing anything.
+SILENCE_PEAK_DB = -70.0
+SilenceProbe = Callable[[Path], bool]
+_SILENCE_CACHE: dict[str, bool] = {}
+_MAX_VOLUME = re.compile(r"max_volume:\s*(-?inf|-?[0-9.]+)\s*dB")
+
+
+def _asset_digest(entry: Mapping[str, Any], path: Path) -> str:
+    for field in ("digest", "content_sha256", "sha256", "hash"):
+        value = entry.get(field)
+        if isinstance(value, str) and value:
+            return value.removeprefix("sha256:")
+    sha = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            sha.update(chunk)
+    return sha.hexdigest()
+
+
+def probe_audio_silent(path: Path, ffmpeg: str = "ffmpeg") -> bool:
+    """True when the first audio stream's peak is at or below SILENCE_PEAK_DB.
+
+    Raises when the stream cannot be measured, so callers fail closed.
+    """
+
+    result = subprocess.run(
+        [ffmpeg, "-hide_banner", "-nostdin", "-v", "info", "-i", str(path),
+         "-map", "0:a:0", "-af", "volumedetect", "-vn", "-f", "null", "-"],
+        capture_output=True, text=True, timeout=300, check=True,
+    )
+    match = _MAX_VOLUME.search(result.stderr)
+    if match is None:
+        raise RuntimeError("volumedetect reported no max_volume")
+    return float(match.group(1)) <= SILENCE_PEAK_DB
+
+
+def _embedded_audio_is_silent(
+    entry: Mapping[str, Any],
+    path: Path,
+    silence_probe: SilenceProbe,
+) -> bool:
+    """Cached by asset digest; any failure means "not known silent"."""
+    try:
+        digest = _asset_digest(entry, path)
+        if digest not in _SILENCE_CACHE:
+            _SILENCE_CACHE[digest] = bool(silence_probe(path))
+        return _SILENCE_CACHE[digest]
+    except Exception:  # noqa: BLE001 - fail closed
+        return False
+
+
 def support(
     request: RenderRequest,
     timeline_data: Mapping[str, Any],
@@ -1226,6 +1309,7 @@ def support(
     element_adapter: Callable[[Mapping[str, Any]], str] | None = None,
     element_resolution_problem: Callable[[Mapping[str, Any]], str | None] | None = None,
     python_runtime_problem: Callable[[], str | None] | None = None,
+    silence_probe: SilenceProbe | None = None,
 ) -> SupportReport:
     """Return strict support evidence for one already-decoded request.
 
@@ -1241,6 +1325,9 @@ def support(
     reasons: list[str] = []
     probe_media = probe or ffprobe_metadata_strict
     resolve_binary = which or shutil.which
+    probe_silence = silence_probe or (
+        lambda p: probe_audio_silent(p, resolve_binary("ffmpeg") or "ffmpeg")
+    )
     binary_available: dict[str, bool] = {}
     for binary in ("ffmpeg", "ffprobe"):
         available = resolve_binary(binary) is not None
@@ -1248,10 +1335,7 @@ def support(
         if not available:
             reasons.append(f"required binary is unavailable: {binary}")
 
-    if request.window is not None:
-        reasons.append(
-            "rendering.ffmpeg accepts complete timelines, not native frame windows"
-        )
+    reasons.extend(_window_reasons(request, timeline_data))
     config = request.backend_config.get(BACKEND_ID, {})
     if config:
         reasons.append(
@@ -1423,7 +1507,7 @@ def support(
                 gain = effective_gain(track, clip)
             except ValueError:
                 gain = 0.0
-            if gain != 0.0:
+            if gain != 0.0 and not _embedded_audio_is_silent(entry, path, probe_silence):
                 reasons.append(
                     f"Visual clip {clip_id!r} requests embedded audio that rendering.ffmpeg would discard"
                 )
@@ -1474,24 +1558,38 @@ def support(
         if fade_in > 0 or fade_out > 0:
             fade_envelope = True
             break
+    # A copied picture cannot be padded with black to the end of the sound.
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.command import picture_and_render_end_frames
+
+    try:
+        picture_end, render_end = picture_and_render_end_frames(timeline_data)
+        padded = render_end > picture_end
+    except (ValueError, TypeError, KeyError):
+        padded = True
+    # Stream copy describes the whole source and cannot cut on an arbitrary
+    # frame, so a windowed render is never reported as copyable.
     whole_media = (
-        not reactive
+        request.window is None
+        and not reactive
         and not alpha
         and not review
         and not elements
         and not has_text_overlay
+        and not padded
         and _whole_media_optimization(timeline_data, assets, probes)
     )
     cut_list = (
         _whole_media_cut_list(timeline_data, assets, probes)
-        if not reactive and not alpha and not review and not elements and not has_text_overlay and not static_overlay_clips
+        if request.window is None and not reactive and not alpha and not review and not elements and not has_text_overlay
+        and not static_overlay_clips
+        and not padded
         else None
     )
     concat_copy = cut_list is not None and len(cut_list) > 1
     features: dict[str, bool | str] = {
         "media_only": not specialization and not has_text_overlay and not elements,
-        "full_timeline": True,
-        "windows": False,
+        "full_timeline": request.window is None,
+        "windows": request.window is not None,
         "sequential_audio": True,
         "audio_reactive_colour": specialization,
         "text_overlay": has_text_overlay,
@@ -1521,6 +1619,40 @@ def support(
         backend=BACKEND_ID,
         backend_version=BACKEND_VERSION,
     )
+
+
+def _window_reasons(request: RenderRequest, timeline_data: Mapping[str, Any]) -> list[str]:
+    """Refuse a frame window this renderer would not honour exactly.
+
+    A window is served by re-encoding the composed picture and the mixed audio
+    cut to ``[start_frame, end_frame)`` and restarting both clocks at zero (no
+    Chromium/Remotion pass is involved), so the window must name the canvas rate
+    the renderer draws at and must stay inside the timeline's own render clock.
+    """
+    window = request.window
+    if window is None:
+        return []
+    try:
+        fps = _canvas(timeline_data)[2]
+    except ValueError:
+        return []
+    if not _rational_equal(window.fps_rational, (fps, 1)):
+        return [
+            f"frame window runs at {window.fps_rational[0]}/{window.fps_rational[1]} fps "
+            f"but the timeline renders at {fps} fps"
+        ]
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.command import picture_and_render_end_frames
+
+    try:
+        _picture_end, render_end = picture_and_render_end_frames(timeline_data)
+    except (ValueError, TypeError, KeyError):
+        return []
+    if window.end_frame > render_end:
+        return [
+            f"frame window ends at frame {window.end_frame}, beyond the timeline's "
+            f"{render_end}-frame render clock"
+        ]
+    return []
 
 
 __all__ = [

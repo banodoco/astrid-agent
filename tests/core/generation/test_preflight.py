@@ -298,6 +298,10 @@ def test_audio_facade_is_symmetric_and_forwards_resolved_inputs(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    # The cloud path resolves its provider credential before dispatch; the mocked
+    # invoke below never sends anything, so a dummy key satisfies the precondition
+    # without changing any assertion.
+    monkeypatch.setenv("FAL_KEY", "test-key")
     import astrid
     import astrid.sdk as sdk
     from astrid.core.generation import GENERATION_RESULT_KEY
@@ -337,3 +341,19 @@ def test_audio_facade_is_symmetric_and_forwards_resolved_inputs(
     assert seen["capability_id"] == "generation.generate_audio"
     assert seen["kwargs"]["inputs"]["mode"] == "music"
     assert seen["kwargs"]["inputs"]["execution"] == "cloud"
+
+
+def test_per_call_machine_is_never_a_local_or_runpod_probe(monkeypatch):
+    from astrid.core.contracts.errors import AstridError
+    from astrid.core.generation import placement, preflight, targets
+
+    monkeypatch.setattr(placement, 'registered_machine_kinds', lambda: ('burst',))
+    monkeypatch.setattr(targets, 'resolve_target', lambda *args, **kwargs: pytest.fail('local probe'))
+    class Owner:
+        def validation_target(self):
+            pytest.fail('RunPod probe')
+
+    with pytest.raises(AstridError, match='burst'):
+        preflight.select_generation_target('burst', runpod_owner=Owner())
+    assert '--placement burst' in preflight._gpu_guidance()
+    assert 'runpod' not in preflight._gpu_guidance()

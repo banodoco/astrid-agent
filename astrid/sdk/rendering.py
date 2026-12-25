@@ -321,6 +321,7 @@ def _backend_render(
         result_path=result_path,
         cwd=candidate.pack_root,
         timeout=candidate.manifest.timeout_seconds,
+        stall_timeout=candidate.manifest.stall_timeout_seconds,
         required_binaries=candidate.manifest.required_binaries,
     )
     if not isinstance(response, RenderResult):
@@ -489,6 +490,7 @@ def _support_report(
             result_path=result_path,
             cwd=candidate.pack_root,
             timeout=candidate.manifest.timeout_seconds,
+            stall_timeout=candidate.manifest.stall_timeout_seconds,
             required_binaries=(),
         )
     if not isinstance(response, SupportReport):

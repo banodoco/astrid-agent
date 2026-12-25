@@ -12,14 +12,16 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
-from astrid.packs.rendering.actions.render.task_adapter import (
-    CLIP_COPY_CAPABILITY, RenderExportRefused, select_clip,
-)
-from astrid.sdk.invocation import lookup_clip_copy
 from runtime_protocol.errors import LeaseError
 from runtime_protocol.service import RuntimeService
 from runtime_protocol.store import RealmStore
+
+from astrid.packs.rendering.actions.render.task_adapter import (
+    CLIP_COPY_CAPABILITY,
+    RenderExportRefused,
+    select_clip,
+)
+from astrid.sdk.invocation import lookup_clip_copy
 
 
 def _digest(data: bytes) -> str:
@@ -137,7 +139,12 @@ def test_native_clip_refused_with_inspection_and_range_guidance(kind):
 # Reuse the trusted source-tree fixture, including its discovery and origin
 # gate. No production pack selection or origin check is mocked.
 from tests.packs.rendering.test_python_element_adapter import (
-    pack, _load, _clip, _element_only_timeline, W, H,
+    H,
+    W,
+    _clip,
+    _element_only_timeline,
+    _load,
+    pack,
 )
 
 
@@ -201,12 +208,14 @@ def test_clip_claim_refuses_wrong_owner_digest(pack):
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg unavailable")
 def test_real_python_clip_copy_from_frozen_runtime_snapshot(pack, tmp_path, monkeypatch):
     from PIL import Image
-    from astrid.core.pack.identity import pack_digest
-    from astrid.core.rendering.verified_source import PreparedTimelineInputs, SOURCE_ENV
-    from astrid.packs.rendering.actions.render.task_adapter import (
-        CLIP_CHECK_CAPABILITY, execute_clip_task,
-    )
+
     from astrid.core.element.catalog import _element_revision
+    from astrid.core.pack.identity import pack_digest
+    from astrid.core.rendering.verified_source import SOURCE_ENV, PreparedTimelineInputs
+    from astrid.packs.rendering.actions.render.task_adapter import (
+        CLIP_CHECK_CAPABILITY,
+        execute_clip_task,
+    )
 
     _load(pack)
     # Pin the discovered definition, including its registry priority and
@@ -234,7 +243,12 @@ def test_real_python_clip_copy_from_frozen_runtime_snapshot(pack, tmp_path, monk
         # Use the same real acceptance-store seam as Runtime's direct-render
         # fixture: no competing SQLite writer installs authored rows.
         import copy
-        from runtime_protocol.timeline_commit_store import TimelineCommitStore, digest, request_identity
+
+        from runtime_protocol.timeline_commit_store import (
+            TimelineCommitStore,
+            digest,
+            request_identity,
+        )
         from runtime_protocol.timeline_commit_validation import validate_commit_value
 
         commits = TimelineCommitStore(service.store, validate_prepared=lambda value: validate_commit_value(value, "PreparedCommit"))

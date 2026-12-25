@@ -153,15 +153,39 @@ def _transfer_error_code(exc: Exception) -> str:
 
 def _cmd_export(parsed: argparse.Namespace) -> int:
     from astrid.sdk.contracts import DomainResult, ErrorObject
-    from astrid.sdk.timeline_transfer import export_timeline
+    from astrid.sdk.timeline_transfer import export_plan, export_timeline
 
+    backup = bool(getattr(parsed, "backup", False))
+    picks = list(getattr(parsed, "include_transcript", None) or [])
+    choice = {"mode": "backup", **({"extra": picks} if picks else {})} if backup else {"mode": "referenced", "extra": picks}
     try:
-        receipt = export_timeline(parsed.client, parsed.project, parsed.ref, parsed.out)
-        return print_result(DomainResult.success(receipt), as_json=parsed.json)
+        # Preview first, then write exactly the reviewed selection: a saved
+        # head or selected transcript that moved on in between refuses the
+        # export without replacing the destination.
+        plan = export_plan(parsed.client, parsed.project, parsed.ref, selection=choice)
+        receipt = export_timeline(parsed.client, parsed.project, parsed.ref, parsed.out, selection=plan)
     except _TRANSFER_ERRORS as exc:
         return print_result(DomainResult.failure(ErrorObject(
             _transfer_error_code(exc), str(exc), {"timeline": parsed.ref, "out": str(parsed.out)}
         )), as_json=parsed.json)
+    selection = plan["selection"]
+    referenced = list(selection["referenced"])
+    included = sorted({row["document_id"] for row in plan["transcripts"].values()})
+    extras = sorted(set(included) - set(referenced))
+    data = {
+        **receipt,
+        "transcripts": list(plan["manifest"]["transcripts"]),
+        "selection": {
+            "mode": selection["mode"],
+            "referenced_transcripts": referenced,
+            "included_transcripts": included,
+            "extra_transcripts": extras,
+            "excluded_transcripts": list(selection["excluded"]),
+        },
+    }
+    if not getattr(parsed, "json", False) and extras:
+        print(f"includes {len(extras)} transcript(s) not referenced by the timeline: {', '.join(extras)}", file=sys.stderr)
+    return print_result(DomainResult.success(data), as_json=parsed.json)
 
 
 def _cmd_import_scene(parsed: argparse.Namespace) -> int:
@@ -171,12 +195,20 @@ def _cmd_import_scene(parsed: argparse.Namespace) -> int:
 
     try:
         data = import_prepared_scene(parsed.project, parsed.timeline, parsed.path, at=parsed.at,
-                                     track=parsed.track, client=parsed.client)
-        return print_result(DomainResult.success(data), as_json=parsed.json)
+                                     track=parsed.track, clip_id=parsed.clip_id, client=parsed.client,
+                                     from_=parsed.from_s, to=parsed.to_s)
     except (ValueError, OSError, WorkspaceClientError, TimelineEditError) as exc:
         return print_result(DomainResult.failure(ErrorObject(
             _transfer_error_code(exc), str(exc), {"path": str(parsed.path), "project": parsed.project}
         )), as_json=parsed.json)
+    # The clip is committed from here on: nothing below may report a failed import.
+    try:
+        return print_result(DomainResult.success(data), as_json=parsed.json)
+    except Exception as exc:  # noqa: BLE001 - the commit landed; say so whatever broke printing
+        print(f"The clip {data.get('clip_id')} WAS committed to timeline {data.get('timeline_id')} "
+              f"(project {data.get('project_id')}), but the result could not be printed: {exc}. "
+              "Do not import again; check with `astrid timelines show`.", file=sys.stderr)
+        return 0
 
 
 def _cmd_import(parsed: argparse.Namespace) -> int:
@@ -232,10 +264,26 @@ def _cmd_list(parsed: argparse.Namespace) -> int:
             print("No timelines yet. Create one with: astrid timelines create --name NAME")
             return 0
         print("TIMELINE  NAME  PROJECT")
+        project = _listed_project_label(parsed)
         for row in rows:
-            print(f"{row.get('timeline_id') or row.get('slug') or row.get('id', '')}  {row.get('name', '')}  {parsed.project or ''}")
+            print(f"{row.get('timeline_id') or row.get('slug') or row.get('id', '')}  {row.get('name', '')}  {project}")
         return 0
     return print_result(result, as_json=parsed.json)
+
+
+def _listed_project_label(parsed: argparse.Namespace) -> str:
+    """Name the project the listed rows belong to.
+
+    An explicit ``--project`` wins. Without it the SDK lists the runtime's
+    current project, so report that same selection.
+    """
+    if parsed.project:
+        return str(parsed.project)
+    current = parsed.client.projects.current()
+    project = current.data.get("project") if current.ok and isinstance(current.data, Mapping) else None
+    if not isinstance(project, Mapping):
+        return ""
+    return str(project.get("slug") or project.get("project_id") or project.get("id") or "")
 
 
 def _list_rows(data: Any) -> list[dict[str, Any]]:
@@ -1422,7 +1470,7 @@ def _cmd_elements(parsed: argparse.Namespace) -> int:
     if not opened.ok or not isinstance(opened.data,Mapping):return print_result(opened,as_json=parsed.json)
     data=opened.data
     try:
-        authoring=timeline_element_authoring(parsed.realm or configured_realm(),str(data['project_id']),str(data['timeline_id']),data['bundle'],client=parsed.client)
+        authoring=timeline_element_authoring(parsed.realm or configured_realm(client=parsed.client),str(data['project_id']),str(data['timeline_id']),data['bundle'],client=parsed.client)
         return print_result(DomainResult.success(authoring),as_json=parsed.json)
     except (ValueError,OSError) as exc:
         from astrid.sdk.contracts import ErrorObject
@@ -3488,8 +3536,37 @@ from astrid.core.cli import domain_timelines as _core_timelines  # noqa: E402
 from astrid.core.cli.domain_timelines import (  # noqa: E402
     COMMANDS,
     _configure_inspect,
-    build_parser,
 )
+from astrid.core.cli.domain_timelines import (  # noqa: E402
+    build_parser as _build_core_parser,
+)
+
+
+def build_parser(client: Any = None, **kwargs: Any) -> argparse.ArgumentParser:
+    """The core timelines parser plus the export sharing choices.
+
+    Product dispatch resolves this builder for the timelines family, so the
+    sharing flags attach here while the verb declarations stay in
+    ``astrid.core.cli.domain_timelines``.
+    """
+    parser = _build_core_parser(client, **kwargs)
+    for action in parser._actions:
+        if not isinstance(action, argparse._SubParsersAction):
+            continue
+        export_parser = action.choices.get("export")
+        if export_parser is not None:
+            export_parser.add_argument(
+                "--backup", action="store_true",
+                help="Include every matching transcript (complete backup) instead of only the referenced ones.",
+            )
+            export_parser.add_argument(
+                "--include-transcript", action="append", default=None, metavar="DOCUMENT_ID",
+                help="Also include this matching transcript document; repeat for each extra. "
+                     "By default only transcripts the timeline references are shared.",
+            )
+        break
+    return parser
+
 
 # PK-4R: this core pack provides the execution handlers for the core-owned
 # declarations (dependency direction pack -> core).

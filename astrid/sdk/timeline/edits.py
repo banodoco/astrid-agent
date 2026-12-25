@@ -51,14 +51,19 @@ class _EditMixin:
     fps: float  # set by Checkout.__init__ and Checkout._refresh
     _parent_clips: Callable[[], list[dict[str, Any]]]  # defined on _LookupMixin; declared so this mixin's readers are typed
 
-    def add_text(self, text: str, *, at: float, hold: float, track: str = "titles", id: str | None = None) -> Clip:
+    def add_text(self, text: str, *, at: float, hold: float, track: str = "titles", id: str | None = None,
+                 subtitle: str | None = None) -> Clip:
         """Add bundled ``text-card`` text with a ``content`` parameter, in timeline seconds.
+
+        ``subtitle`` is stored as the ``subtitle`` parameter when given (a small label above the content).
 
         Motion styling is explicit: add an ``am-type`` element through the clip-add
         API with its ``text`` parameter and the optional ``astrid_motion`` pack installed.
         """
         if not isinstance(text, str) or not text.strip():
             raise TimelineEditError("text must be a nonempty string")
+        if subtitle is not None and (not isinstance(subtitle, str) or not subtitle.strip()):
+            raise TimelineEditError("subtitle must be a nonempty string")
         start, duration = float(at), float(hold)
         if not math.isfinite(start) or start < 0:
             raise TimelineEditError("at must be finite and nonnegative")
@@ -71,8 +76,10 @@ class _EditMixin:
             raise TimelineEditError(f"clip ID {clip_id!r} already exists")
         if self._parent_clip_list() is None:
             raise TimelineEditError("parent text requires a parent clip collection")
+        params = {"content": text} if subtitle is None else {"content": text, "subtitle": subtitle}
         row = {"id": clip_id, "clipType": "text-card", "track": track,
-               "at": self.quantize(start), "hold": self.quantize(duration), "params": {"content": text}}
+               "at": self.quantize(start), "hold": self.quantize(duration), "params": params}
+        self._place_new_visual_track_on_top(track)
         self.track(track, kind="visual")
         command = getattr(self, "command", None)
         if callable(command):
@@ -239,7 +246,8 @@ class _EditMixin:
 
     def add(self, element: str, *, at: Any, hold: float | None = None, asset: Any = None, params: Mapping[str, Any] | None = None,
             track: str | None = None, corner: str | None = None, anchor: bool = True, clip_id: str | None = None,
-            standin: Any = None, layer: str | None = None, cut: str | None = None) -> Clip:
+            standin: Any = None, layer: str | None = None, cut: str | None = None,
+            label: str | None = None) -> Clip:
         """Add a layer at a moment or a time: ``at='"Building" in v27'`` (any moment: it starts ON it and follows
         it on re-flow), ``at=93.5``, or a Word. It joins the cut on screen then (or ``cut=``) under ``layer=``
         (default: its asset or element name, made unique), so its address is ``c41.NAME`` and the sheet shows it.
@@ -248,6 +256,8 @@ class _EditMixin:
 
         ``standin``: if ``asset`` is not available yet (a file still to be made), use this asset
         meanwhile and remember the real one; ``fill_standins()`` swaps it in once it exists."""
+        if label is not None and (not isinstance(label, str) or not label.strip()):
+            raise TimelineEditError("clip label must be a nonempty string")
         for key, value in dict(params or {}).items():  # every value is checked before the clip exists (all-or-nothing)
             validate_param_value(element, key, value)
         word = at if isinstance(at, Word) else None
@@ -262,6 +272,8 @@ class _EditMixin:
         internal = self._internal(sid)
         new = {"id": clip_id or self._new_id(element), "clipType": element, "track": track or ELEMENT_TRACK.get(element, "fx"),
                "at": 0.0, "hold": self.quantize(hold if hold is not None else 1.0), "params": {}}
+        if label is not None:
+            new["label"] = label
         if not any(str(t.get("id")) == new["track"] for t in internal.get("tracks") or []):
             raise TimelineEditError(f"shot {sid} has no track {new['track']!r}; tracks: {', '.join(str(t.get('id')) for t in internal.get('tracks') or [])}")
         if asset is not None:

@@ -19,6 +19,10 @@ spec = importlib.util.spec_from_file_location("pod_source_identity_session", SCR
 ps = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = ps
 spec.loader.exec_module(ps)
+READY = Path(__file__).resolve().parents[2] / "scripts" / "pod_runtime_ready.py"
+ready_spec = importlib.util.spec_from_file_location("pod_source_identity_ready", READY)
+ready = importlib.util.module_from_spec(ready_spec)
+ready_spec.loader.exec_module(ready)
 
 
 def git(root, *args):
@@ -140,14 +144,13 @@ def test_bundle_preserves_exact_clean_source_identity_and_owner(repos, tmp_path,
     assert captured == requested
     owner = {"runtime_instance_id": "fixture-owner", "identity": captured}
     assert validate_live_owner_identity(owner, instance_id="fixture-owner") == requested
-    from astrid_runtime.paths import RuntimePaths
-    paths = RuntimePaths.sandbox(tmp_path)
-    assert runtime._validated_matching_owner_identity(owner, instance_id="fixture-owner", requested_identity=requested, paths=paths) == requested
+    # Pod readiness accepts only the exact transported identity (whole tree, not loaded files).
+    assert ready.exact_owner_identity(owner, instance_id="fixture-owner", expected=requested) == requested
     for invalid in (None, {"runtime_instance_id": "other", "identity": captured},
                     {"runtime_instance_id": "fixture-owner", "identity": {**captured, "runtime_head": "0" * 40}},
                     {"runtime_instance_id": "fixture-owner", "identity": {**captured, "dirty_hash": "0" * 64}}):
-        with pytest.raises(runtime.BootstrapError):
-            runtime._validated_matching_owner_identity(invalid, instance_id="fixture-owner", requested_identity=requested, paths=paths)
+        with pytest.raises(ValueError):
+            ready.exact_owner_identity(invalid, instance_id="fixture-owner", expected=requested)
     shutil.rmtree(dest / "astrid-runtime" / ".git")
     with pytest.raises(runtime.BootstrapError, match="Requested Runtime identity could not be verified"):
         runtime._capture_requested_identity(profile(dest))

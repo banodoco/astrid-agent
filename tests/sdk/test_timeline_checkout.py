@@ -86,6 +86,32 @@ def test_parent_text_track_order_move_and_remove_are_thin_checkout_edits():
     assert [clip.id for clip in tl.clips() if clip.shot_id == ""] == ["chapter-one"]
 
 
+def test_new_text_track_on_a_shot_timeline_paints_above_the_picture():
+    data = bundle()
+    data["parent"]["config"]["tracks"] = [
+        {"id": "picture", "kind": "visual", "role": "output"},
+        {"id": "music", "kind": "audio", "role": "output"},
+    ]
+    data["parent"]["clips"] = [
+        {"id": "parent-clip", "clipType": "media", "track": "picture", "at": 0, "hold": 2}
+    ]
+    tl = Checkout(data)
+
+    tl.add_text("Chapter one", at=1, hold=3, track="titles", id="chapter-one")
+    assert [row["id"] for row in tl._parent_track_list()] == ["titles", "picture", "music"]
+
+    # Shot-built timelines project each shot's visual tracks just above its occurrence row (here "picture").
+    from astrid.core.timeline.shot_composition_projection import project_shot_composition
+
+    graph = json.loads((Path(__file__).resolve().parents[1] / "fixtures" / "timeline" / "shot-layering-v1.json")
+                       .read_text(encoding="utf-8"))
+    film = next(case for case in graph["cases"] if case["id"] == "film-picture-over-type")["input"]
+    film["parent_composition"]["config"]["tracks"] = copy.deepcopy(tl._parent_track_list())
+    film["parent_composition"]["config"]["clips"] = []
+    projected = [row["id"] for row in project_shot_composition(film).config["tracks"]]
+    assert projected == ["titles", "occ-vision~plate", "occ-vision~type", "occ-vision~source-plate", "picture", "music", "audio"]
+
+
 def test_hold_for_replaces_stale_duration_intent():
     data = bundle()
     clip = data["shots"]["B"]["internal_timeline"]["clips"][1]
@@ -348,6 +374,15 @@ def test_add_overlay_on_a_word_in_a_corner():
     assert sparkle.shot_id == "B" and sparkle.params["x"] == 1920 - 96 - 200 and sparkle.params["y"] == 54
     assert sparkle.anchor == '"Live"'
 
+
+
+def test_add_element_stores_label():
+    tl = Checkout(bundle())
+    labelled = tl.add("am-type", at="Live", hold=0.5, params={"text": "Hi"}, label="Opening")
+    assert labelled.data["label"] == "Opening"
+    assert tl.clip(labelled.id).data["label"] == "Opening"
+    plain = tl.add("am-type", at="Live", hold=0.5, params={"text": "Yo"})
+    assert "label" not in plain.data
 
 
 def test_add_takes_canvas_px_like_set():
@@ -1363,6 +1398,305 @@ def test_duplicate_is_all_or_nothing(monkeypatch):
     with pytest.raises(TimelineEditError, match="archived again"):
         td._duplicate(client, "p", "t", slug=None, name=None, revision_id=None)
     assert calls == ["create", "archive dup-1"]
+
+
+def _saved_revision_bundle(revision_id, asset):
+    data = bundle()
+    data["base_parent"] = {"revision_id": revision_id, "content_digest": f"sha256:{revision_id}"}
+    data["parent"]["registry"] = {"assets": {asset: {"type": "image", "media_id": f"m-{asset}"}}}
+    for shot in data["shots"].values():
+        shot["internal_timeline"]["registry"] = {"assets": {}}
+        for clip in shot["internal_timeline"]["clips"]:
+            if clip.get("asset") == "P":
+                clip["asset"] = asset
+    data["base_parent_payload"] = copy.deepcopy(data["parent"])
+    data["base_placements"] = {row["occurrence_id"]: copy.deepcopy(row) for row in data["placements"]}
+    data["source_mapping"] = {
+        "placements": copy.deepcopy(data["base_placements"]),
+        "shots": {sid: {"shot_id": sid} for sid in data["shots"]},
+    }
+    return data
+
+
+def test_duplicate_at_saved_revision_uses_that_revisions_assets(monkeypatch):
+    """#2530: duplicating at a saved revision copies that revision's assets, not the head's."""
+    from types import SimpleNamespace
+
+    from astrid.sdk import timeline_duplicate as td
+
+    rev1 = _saved_revision_bundle("rev1", "initial-pic")
+    head = _saved_revision_bundle("rev-head", "head-pic")
+    empty = {
+        "project_id": "p", "timeline_id": "copy",
+        "base_parent": {"revision_id": "boot", "content_digest": "sha256:boot"},
+        "parent": {"config": {}, "clips": [], "registry": {"assets": {}}},
+        "placements": [], "shots": {},
+        "source_mapping": {"placements": {}, "shots": {}},
+    }
+    opened = []
+
+    def fake_open(cls, project, timeline, client=None, revision_id=None):
+        opened.append((timeline, revision_id))
+        if timeline == "copy":
+            return Checkout(copy.deepcopy(empty))
+        return Checkout(copy.deepcopy(rev1 if revision_id == "rev1" else head))
+
+    history = SimpleNamespace(ok=True, data={"items": [
+        {"revision_id": "rev-head", "publication_id": "pub-head"},
+        {"revision_id": "rev1", "publication_id": "pub-rev1"},
+    ], "next_cursor": None})
+
+    class Timelines:
+        def create_empty(self, **kw):
+            return SimpleNamespace(ok=True, data={"timeline_id": "copy"}, receipt=None)
+
+        def archive(self, project, ref):
+            raise AssertionError("successful duplicate must not archive")
+
+        def history(self, project, ref, cursor=None, limit=200):
+            return history
+
+    captured = {}
+
+    def fake_commit(project, timeline, bundle, label, client, idempotency_key):
+        captured["command"] = copy.deepcopy(bundle["_duplicate_command"])
+        captured["bundle"] = copy.deepcopy(bundle)
+        return {"old_head": "boot", "new_head": "new1", "receipt": {}}
+
+    monkeypatch.setattr(td.Checkout, "open", classmethod(fake_open))
+    monkeypatch.setattr(td, "_commit_bundle", fake_commit)
+    result = td._duplicate(SimpleNamespace(timelines=Timelines()), "p", "t", slug="copy",
+                           name=None, revision_id="rev1")
+    assert result["timeline_id"] == "copy"
+    assert ("t", "rev1") in opened
+    ref = captured["command"]["args"]["source_ref"]
+    assert ref["revision_id"] == "rev1" and ref["publication_id"] == "pub-rev1"
+    for shot in captured["bundle"]["shots"].values():
+        assets = shot["internal_timeline"]["registry"]["assets"]
+        assert "initial-pic" in assets and "head-pic" not in assets
+
+
+def _duplicate_refused_before_creating(monkeypatch, opened_bundle):
+    """Drive _duplicate at revision 'rev1' when the opened source does not pin it; return recorded calls."""
+    from types import SimpleNamespace
+
+    from astrid.sdk import timeline_duplicate as td
+
+    calls = []
+    empty = {
+        "project_id": "p", "timeline_id": "copy",
+        "base_parent": {"revision_id": "boot", "content_digest": "sha256:boot"},
+        "parent": {"config": {}, "clips": [], "registry": {"assets": {}}},
+        "placements": [], "shots": {},
+        "source_mapping": {"placements": {}, "shots": {}},
+    }
+
+    class Timelines:
+        def create_empty(self, **kw):
+            calls.append("create")
+            return SimpleNamespace(ok=True, data={"timeline_id": "copy"}, receipt=None)
+
+        def archive(self, project, ref):
+            calls.append(f"archive {ref}")
+            return SimpleNamespace(ok=True)
+
+        def history(self, project, ref, cursor=None, limit=200):
+            return SimpleNamespace(ok=True, data={"items": [
+                {"revision_id": "rev-head", "publication_id": "pub-head"},
+                {"revision_id": "rev1", "publication_id": "pub-rev1"},
+            ], "next_cursor": None})
+
+    def fake_open(cls, project, timeline, client=None, revision_id=None):
+        if timeline == "copy":
+            return Checkout(copy.deepcopy(empty))
+        source = Checkout(copy.deepcopy(opened_bundle))
+        source._check_core = lambda: SimpleNamespace(valid=True, blocking=[], problems=[])
+        return source
+
+    def fake_commit(project, timeline, bundle, label, client, idempotency_key):
+        return {"old_head": "boot", "new_head": "new1", "receipt": {}}
+
+    monkeypatch.setattr(td.Checkout, "open", classmethod(fake_open))
+    monkeypatch.setattr(td, "_commit_bundle", fake_commit)
+    monkeypatch.setattr(td, "_source_reference", lambda *a, **k: {
+        "project_id": "p", "timeline_id": "t", "revision_id": "rev-head",
+        "publication_id": "pub-head", "content_digest": "sha256:rev-head"})
+    with pytest.raises(TimelineEditError):
+        td._duplicate(SimpleNamespace(timelines=Timelines()), "p", "t", slug="copy",
+                      name=None, revision_id="rev1")
+    return calls
+
+
+def test_duplicate_at_saved_revision_mismatch_refused_before_creating(monkeypatch):
+    """#2530: asking for rev1 but opening the head (rev-head) refuses before anything is created."""
+    head = _saved_revision_bundle("rev-head", "head-pic")
+    calls = _duplicate_refused_before_creating(monkeypatch, head)
+    assert calls == []
+
+
+def test_duplicate_at_saved_revision_without_pin_refused_before_creating(monkeypatch):
+    """#2530: asking for rev1 when the opened source pins no revision also refuses before creating."""
+    unpinned = _saved_revision_bundle("rev-head", "head-pic")
+    unpinned["base_parent"] = {}
+    calls = _duplicate_refused_before_creating(monkeypatch, unpinned)
+    assert calls == []
+
+
+class _FakeDuplicateOutbox:
+    """In-memory outbox with the locked/write surface _commit_bundle uses."""
+
+    def __init__(self, state):
+        self.state = copy.deepcopy(state)
+
+    def locked(self):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _locked():
+            yield
+
+        return _locked()
+
+    def write(self, state):
+        self.state = copy.deepcopy(state)
+
+
+class _FakeDuplicateSession:
+    """Inner session whose submit saves a flight, then fails with the given cause."""
+
+    def __init__(self, cause):
+        self.outbox = _FakeDuplicateOutbox({"pending": [], "flight": None})
+        self._cause = cause
+
+    def _state(self):
+        return copy.deepcopy(self.outbox.state)
+
+    def retry(self, key, matches=None):
+        return None
+
+    def submit(self, commands, **kwargs):
+        state = self._state()
+        state["pending"] = [copy.deepcopy(commands[0]), {"cmd": "later"}]
+        state["flight"] = {"count": 1, "key": kwargs.get("idempotency_key")}
+        state["preview_key"] = "preview-1"
+        state["commit_options"] = {}
+        state["evaluation"] = {}
+        self.outbox.write(state)
+        raise self._cause
+
+
+def _fake_duplicate_outer(cause):
+    from types import SimpleNamespace
+
+    inner = _FakeDuplicateSession(cause)
+    return SimpleNamespace(session=inner, _accepted=lambda result: None), inner
+
+
+def _definite_refusal_cause():
+    from astrid.sdk.workspace_client import WorkspaceClientError
+
+    return WorkspaceClientError(422, "validation_error", "unknown asset 'initial-pic'",
+                                {"status": "invalid", "reason": "invalid_document"})
+
+
+def test_commit_bundle_definite_refusal_releases_only_its_flight(monkeypatch):
+    """#2530: a definite refusal releases the copy flight (by count) and re-raises, never unknown."""
+    from astrid.sdk import timeline_duplicate as td
+
+    outer, inner = _fake_duplicate_outer(_definite_refusal_cause())
+    monkeypatch.setattr("astrid.sdk.timeline.open", lambda *a, **k: outer)
+    with pytest.raises(Exception) as caught:
+        td._commit_bundle("p", "dup-1", {"_duplicate_command": {"cmd": "copy"}},
+                          label="duplicate", client=object(), idempotency_key="k")
+    assert not isinstance(caught.value, td._CopyOutcomeUnknown)
+    assert inner.outbox.state["flight"] is None
+    assert inner.outbox.state["pending"] == [{"cmd": "later"}]
+    assert "preview_key" not in inner.outbox.state
+    assert "commit_options" not in inner.outbox.state
+
+
+def test_commit_bundle_unknown_outcome_keeps_its_flight(monkeypatch):
+    """A genuinely unanswered copy stays a _CopyOutcomeUnknown with its flight intact."""
+    from astrid.sdk import timeline_duplicate as td
+
+    outer, inner = _fake_duplicate_outer(TimeoutError("no reply"))
+    monkeypatch.setattr("astrid.sdk.timeline.open", lambda *a, **k: outer)
+    with pytest.raises(td._CopyOutcomeUnknown) as caught:
+        td._commit_bundle("p", "dup-1", {"_duplicate_command": {"cmd": "copy"}},
+                          label="duplicate", client=object(), idempotency_key="k")
+    assert isinstance(caught.value, td._CopyOutcomeUnknown)
+    assert caught.value.outcome == "unknown"
+    assert inner.outbox.state["flight"] is not None
+    assert inner.outbox.state["pending"] == [{"cmd": "copy"}, {"cmd": "later"}]
+
+
+def _duplicate_through_real_commit(monkeypatch, cause, idempotency_key=None):
+    """Drive _duplicate through the real _commit_bundle against a fake destination session."""
+    from types import SimpleNamespace
+
+    from astrid.sdk import timeline_duplicate as td
+
+    calls = []
+
+    class Timelines:
+        def create_empty(self, **kw):
+            calls.append("create")
+            return SimpleNamespace(ok=True, data={"timeline_id": "dup-1"}, receipt=None)
+
+        def archive(self, project, ref):
+            calls.append(f"archive {ref}")
+            return SimpleNamespace(ok=True)
+
+    good = Checkout(bundle())
+    good._check_core = lambda: SimpleNamespace(valid=True, blocking=[], problems=[])
+    monkeypatch.setattr(td.Checkout, "open", classmethod(lambda cls, p, t, client=None, revision_id=None: good))
+    monkeypatch.setattr(td, "copy_content", lambda *a, **k: ({"shots": {}, "placements": [], "project_id": "p", "timeline_id": "dup-1"}, []))
+    monkeypatch.setattr(td.Checkout, "stored_document",
+                        lambda self: {"placements": [{"shot_id": "A"}], "source_mapping": {"shots": {}}})
+    monkeypatch.setattr(td, "_source_reference",
+                        lambda *a, **k: {"project_id": "p", "timeline_id": "t", "revision_id": "rev-0",
+                                         "publication_id": "pub-0", "content_digest": "sha256:x"})
+    outer, inner = _fake_duplicate_outer(cause)
+    monkeypatch.setattr("astrid.sdk.timeline.open", lambda *a, **k: outer)
+    with pytest.raises(TimelineEditError) as caught:
+        td._duplicate(SimpleNamespace(timelines=Timelines()), "p", "t", slug=None, name=None,
+                      revision_id=None, idempotency_key=idempotency_key)
+    return calls, caught.value, inner
+
+
+def test_duplicate_definite_refusal_archives_the_destination(monkeypatch):
+    """#2530: a definite invalid-candidate refusal leaves no partial timeline behind."""
+    from astrid.sdk import timeline_duplicate as td
+
+    calls, error, inner = _duplicate_through_real_commit(monkeypatch, _definite_refusal_cause())
+    assert not isinstance(error, td._CopyOutcomeUnknown)
+    assert calls == ["create", "archive dup-1"]
+    assert inner.outbox.state["flight"] is None
+    assert inner.outbox.state["pending"] == [{"cmd": "later"}]
+    assert "preview_key" not in inner.outbox.state
+
+
+def test_duplicate_definite_refusal_with_stable_key_archives_the_destination(monkeypatch):
+    """#2530: Timeline.duplicate always passes a stable key; a definite refusal still archives."""
+    from astrid.sdk import timeline_duplicate as td
+
+    calls, error, inner = _duplicate_through_real_commit(
+        monkeypatch, _definite_refusal_cause(), idempotency_key="timeline-duplicate-stable")
+    assert not isinstance(error, td._CopyOutcomeUnknown)
+    assert calls == ["create", "archive dup-1"]
+    assert inner.outbox.state["flight"] is None
+    assert inner.outbox.state["pending"] == [{"cmd": "later"}]
+
+
+def test_duplicate_unknown_outcome_retains_the_destination(monkeypatch):
+    """A genuinely unanswered copy keeps its saved request for exact retry."""
+    from astrid.sdk import timeline_duplicate as td
+
+    calls, error, inner = _duplicate_through_real_commit(monkeypatch, TimeoutError("no reply"))
+    assert isinstance(error, td._CopyOutcomeUnknown)
+    assert error.outcome == "unknown"
+    assert calls == ["create"]
+    assert inner.outbox.state["flight"] is not None
 
 
 def test_working_preview_is_not_relabelled_as_saved_composed_capture(monkeypatch):

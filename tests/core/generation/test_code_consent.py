@@ -66,7 +66,8 @@ def test_consent_retry_pins_add_to_the_shown_full_commit():
         approvals.authorize_nodes([NODE], placement_class="local", retry_argv=retry)
     then = caught.value.readiness["fixes"][0]["instruction"]["then_argv"]
     assert then[then.index("--add") + 1] == NODE["repo"] + "@" + NODE["commit"]
-    assert "--dry-run" not in then and "code" not in then
+    # A preview stays a preview: the stale consent goes, the --dry-run does not.
+    assert then.count("--dry-run") == 1 and "code" not in then
 
 
 def test_saved_entry_reuses_only_matching_approval(tmp_path, monkeypatch):

@@ -154,6 +154,21 @@ def test_dry_run_is_pure_and_includes_identity(monkeypatch, capsys):
     assert data['recipe']['start']['bind_host'] == '127.0.0.1'
 
 
+def test_cli_requires_the_previewed_contribution_before_execution(capsys):
+    args = ['install', 'vibecomfy.comfyui', '--root', ROOT]
+    code, out, _ = invoke([*args, '--dry-run'], capsys)
+    assert code == 0
+    preview = json.loads(out)
+    assert preview['recipe']['owner'] == preview['plan']['owner'] == 'vibecomfy'
+    selection = preview['selection_sha256']
+    assert len(selection) == 64 and selection != preview['plan']['recipe_sha256']
+    code, out, _ = invoke([*args, '--selection-sha256', selection, '--dry-run'], capsys)
+    assert code == 0 and json.loads(out)['selection_sha256'] == selection
+    code, _, err = invoke([*args, '--selection-sha256', '0' * 64], capsys,
+                          backend_factory=lambda **kw: pytest.fail('backend'))
+    assert code == 1 and json.loads(err)['error']['code'] == 'invalid_recipe'
+
+
 def test_comfyui_linux_dry_run_resolves_packaged_recipe_and_model_lock(capsys):
     code, out, err = invoke(
         ['install', 'comfyui', '--platform', 'linux-x86_64-cu130', '--root', '/tmp/astrid-comfyui-resolution', '--dry-run'],
@@ -557,6 +572,43 @@ def test_only_successful_explicit_local_installs_change_registration(monkeypatch
     assert rc == 0 and seen[-1] == other and recorded_engine_root(engine) is None
 
 
+def test_qualified_selection_records_the_bare_engine_run_path_resolves(monkeypatch, tmp_path, capsys):
+    """A ``<owner>.<engine>`` selection records the bare engine run-path resolution looks up.
+
+    The declaring owner is selection provenance; the local install and endpoint identity is the
+    bare engine ``InstallPlan.engine`` carries. A record keyed by the dotted name would be
+    invisible to the callers that look the root up by the bare engine, so it collapses to the stem.
+    """
+    from astrid.core.generation.engine_contracts import UnsafePathError
+    from astrid.core.generation.engine_local_endpoint import default_engine_root, record_engine_root
+
+    monkeypatch.delenv('ASTRID_ENGINE_ROOT', raising=False)
+    engines = tmp_path / 'engines'
+    monkeypatch.setattr('astrid.core.generation.engine_local_endpoint._engines_dir', lambda: engines)
+    root = str(tmp_path / 'engine')
+
+    context = _runner_fixture().FakeContext(root)
+    def backend(**kwargs):
+        context.deadline = kwargs['deadline']
+        return context, context.adapter
+    rc, out, err = invoke(['install', 'vibecomfy.comfyui', '--root', root], capsys, backend_factory=backend)
+    assert rc == 0, err
+    assert json.loads(out)['status'] == 'installed'
+    # Run-path resolution and the pack host look the root up by the bare engine.
+    assert recorded_engine_root('comfyui') == root
+    assert recorded_engine_root('vibecomfy.comfyui') == root
+    assert (engines / 'comfyui.root.json').is_file()
+    assert not (engines / 'vibecomfy.comfyui.root.json').exists()
+
+    # Without a record the fallback root is the bare engine directory, never the dotted name.
+    (engines / 'comfyui.root.json').unlink()
+    assert default_engine_root('vibecomfy.comfyui') == str(engines / 'comfyui')
+
+    # A malformed id is still refused, never canonicalised into a record.
+    for malformed in ('a.b.c', '.comfyui', 'comfyui.', 'ComfyUI'):
+        with pytest.raises(UnsafePathError):
+            record_engine_root(malformed, root)
+        assert recorded_engine_root(malformed) is None
 
 
 def test_failed_engine_command_prints_fixed_reason_without_command_output(capsys):
@@ -574,3 +626,174 @@ def test_failed_engine_command_prints_fixed_reason_without_command_output(capsys
                                        'recovery_handle': None, 'message': 'Engine operation failed.',
                                        'reason': 'engine command exited with a nonzero status'}
     assert 'support.lock' not in err and 'Resolved 183 packages' not in err and 'comfy-kitchen' not in err
+
+
+# These profiles are CPU contract fixtures, not a production Linux measurement.
+@pytest.fixture
+def measured_managed_offer(tmp_path, monkeypatch):
+    from astrid.core.generation.engine_recipe import recipe_digest, load_recipe
+    root = tmp_path.resolve() / 'stage'
+    temp = tmp_path.resolve() / 'scratch'
+    temp.mkdir()
+    previous = tmp_path.resolve() / 'last-working'
+    previous.mkdir()
+    (previous / 'keep').write_bytes(b'last working bytes')
+    monkeypatch.setattr(engine_cli, '_linux_supported', lambda plan: True)
+    monkeypatch.setattr(engine_cli, '_managed_locations', lambda plan: {'root': plan.root, 'temp': str(temp)})
+    monkeypatch.setattr('astrid.core.generation.engine_local_endpoint.default_engine_root', lambda engine: str(previous))
+    monkeypatch.delenv('ASTRID_INSTALL_UV', raising=False)
+    components = dict(download_bytes=10, unpack_bytes=20, environment_bytes=30,
+                      model_bytes=0, cleanup_reserve_bytes=4, concurrent_bytes=6)
+    profile = dict(recipe_sha256=recipe_digest(load_recipe('comfyui', 'linux-x86_64-cu130')),
+                   receipt_sha256='ab' * 32, measured_seconds=50, estimated_seconds=60,
+                   retained_working_copy_sample_bytes=200, bootstrap_kind='system_pip',
+                   locations={'root': dict(components), 'temp': dict(components)})
+    monkeypatch.setattr(engine_cli, '_LINUX_MANAGED_MEASUREMENT', profile)
+    free = {'root': 1000, 'temp': 1000}
+    devices = {'root': 1, 'temp': 2}
+    def anchor(path):
+        role = 'temp' if path == str(temp) else 'root'
+        actual = str(temp) if role == 'temp' else str(root) if root.is_dir() else str(root.parent)
+        return actual, devices[role], 1, free[role]
+    monkeypatch.setattr(engine_cli, '_disk_anchor', anchor)
+    return SimpleNamespace(root=root, previous=previous, temp=temp, profile=profile,
+                           free=free, devices=devices, args=['install', 'comfyui', '--root', str(root)])
+
+
+def managed_preview(case, capsys):
+    rc, out, err = invoke(case.args + ['--dry-run'], capsys,
+                          backend_factory=lambda **kw: pytest.fail('preview built backend'))
+    assert rc == 0 and not err
+    return json.loads(out)['managed_offer']
+
+
+def test_unmeasured_managed_preview_does_not_offer_floor_as_peak(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(engine_cli, '_linux_supported', lambda plan: True)
+    monkeypatch.setattr(engine_cli, '_LINUX_MANAGED_MEASUREMENT', None)
+    root = tmp_path / 'missing'
+    args = ['install', 'comfyui', '--root', str(root)]
+    rc, out, err = invoke(args + ['--dry-run'], capsys, backend_factory=lambda **kw: pytest.fail('backend'))
+    offer = json.loads(out)['managed_offer']
+    assert rc == 0 and not err and not root.exists()
+    assert offer['reason'] == 'measurement_unavailable' and not offer['available']
+    assert offer['offer_sha256'] is None and offer['estimated_seconds'] is None
+    assert offer['peak_additional_bytes'] is None and offer['model_download_bytes'] == 0
+    assert offer['size_basis'] == 'unmeasured'
+    rc, out, err = invoke(args + ['--apply', 'ab' * 32], capsys,
+                          backend_factory=lambda **kw: pytest.fail('unmeasured apply'))
+    assert rc == 1 and not out and json.loads(err)['error']['reason'] == 'measurement_unavailable'
+    assert not root.exists()
+
+
+def test_managed_volume_peak_and_digest_are_separate_from_free_space(measured_managed_offer, capsys):
+    case = measured_managed_offer
+    # R279.2 Option A: only a qualified `<owner>.<engine>` run (or an explicit
+    # `--selection-sha256`) binds the previewed contribution; a bare-engine dry-run
+    # resolves the recipe alone. Exercise the qualified path here so the offer's
+    # `--selection-sha256` binding stays covered.
+    case.args = ['install', 'vibecomfy.comfyui', '--root', str(case.root)]
+    offer = managed_preview(case, capsys)
+    assert offer['available'] and offer['cost_usd'] == 0 and offer['models_included'] is False
+    assert offer['location'] == str(case.root) and offer['estimated_seconds'] == 60
+    assert offer['peak_additional_bytes'] == 140 and offer['previous_root'] == str(case.previous)
+    assert offer['size_basis'] == 'receipt_derived_bounds'
+    assert [row['required_bytes'] for row in offer['volumes']] == [70, 70]
+    assert offer['retained_working_copy_sample_bytes'] == 200
+    assert offer['apply_argv'][-2:] == ['--apply', offer['offer_sha256']]
+    assert offer['apply_argv'][3] == 'vibecomfy.comfyui'
+    assert offer['apply_argv'][-4] == '--selection-sha256'
+    case.free['temp'] = 69
+    blocked = managed_preview(case, capsys)
+    assert not blocked['available'] and blocked['reason'] == 'insufficient_disk'
+    assert blocked['offer_sha256'] == offer['offer_sha256']
+    assert blocked['apply_argv'] is None and not case.root.exists()
+    case.free['temp'] = 1000
+    case.devices['temp'] = 1
+    combined = managed_preview(case, capsys)
+    assert combined['available'] and combined['offer_sha256'] != offer['offer_sha256']
+    assert len(combined['volumes']) == 1 and combined['volumes'][0]['required_bytes'] == 140
+    case.free['temp'] = 139
+    assert managed_preview(case, capsys)['reason'] == 'insufficient_disk'
+
+
+def test_a_pure_selection_owner_does_not_move_the_managed_offer_token(measured_managed_offer, monkeypatch, capsys):
+    """Plan 12 W1: `owner` is selection provenance, not recipe content.
+
+    It is excluded from the canonical serialization, so `recipe_sha256` already
+    determines the installed bytes; a different declaring pack is a byte-identical
+    offer and must not invalidate the outstanding `--apply` token.
+    """
+    from dataclasses import replace
+    case = measured_managed_offer
+    digest = managed_preview(case, capsys)['offer_sha256']
+    real = engine_cli.plan_install
+    monkeypatch.setattr(engine_cli, 'plan_install',
+                        lambda *args, **kwargs: replace(real(*args, **kwargs), owner='another-pack'))
+    assert managed_preview(case, capsys)['offer_sha256'] == digest
+
+
+@pytest.mark.parametrize('change', ['duration', 'budget', 'capacity', 'foreign'])
+def test_managed_apply_rejects_changed_offer_before_backend(measured_managed_offer, monkeypatch, capsys, change):
+    case = measured_managed_offer
+    digest = managed_preview(case, capsys)['offer_sha256']
+    if change == 'duration':
+        case.profile['estimated_seconds'] += 1
+    elif change == 'budget':
+        case.profile['locations']['root']['unpack_bytes'] += 1
+    elif change == 'capacity':
+        case.free['temp'] = 1
+    else:
+        case.root.mkdir()
+        (case.root / 'foreign').write_bytes(b'not ours')
+    rc, out, err = invoke(case.args + ['--apply', digest], capsys,
+                          backend_factory=lambda **kw: pytest.fail('refused apply reached backend'))
+    expected = {'duration': 'offer_changed', 'budget': 'offer_changed',
+                'capacity': 'insufficient_disk', 'foreign': 'root_not_owned_or_empty'}[change]
+    assert rc == 1 and not out and json.loads(err)['error']['reason'] == expected
+    assert (case.previous / 'keep').read_bytes() == b'last working bytes'
+    if change == 'foreign':
+        assert list(case.root.iterdir()) == [case.root / 'foreign']
+        assert (case.root / 'foreign').read_bytes() == b'not ours'
+    else:
+        assert not case.root.exists()
+
+
+def test_managed_apply_passes_exact_digest_and_rechecks_before_transaction(measured_managed_offer, monkeypatch, capsys):
+    case = measured_managed_offer
+    digest = managed_preview(case, capsys)['offer_sha256']
+    seen = []
+    def install(plan, *, context, adapter, deadline, managed_offer_sha256, before_managed_install):
+        assert managed_offer_sha256 == digest and plan.root == str(case.root)
+        case.free['temp'] = 1
+        before_managed_install()
+        pytest.fail('lost capacity was accepted')
+    monkeypatch.setattr(engine_cli, 'install_engine', install)
+    monkeypatch.setattr('astrid.core.generation.engine_local_endpoint.record_engine_root',
+                        lambda *a: pytest.fail('failed install changed selection'))
+    rc, out, err = invoke(case.args + ['--apply', digest], capsys,
+                          backend_factory=lambda **kw: (seen.append(kw) or object(), object()))
+    assert rc == 1 and not out and json.loads(err)['error']['reason'] == 'insufficient_disk'
+    assert len(seen) == 1 and not case.root.exists()
+    assert (case.previous / 'keep').read_bytes() == b'last working bytes'
+
+
+def test_managed_repeat_is_receipt_only_and_requires_exact_digest(measured_managed_offer, monkeypatch, capsys):
+    case = measured_managed_offer
+    digest = managed_preview(case, capsys)['offer_sha256']
+    case.root.mkdir()
+    monkeypatch.setattr(engine_cli, '_managed_root_state', lambda *a, **kw: ('installed', digest))
+    monkeypatch.setattr('astrid.core.generation.engine_local_endpoint.record_engine_root',
+                        lambda *a: pytest.fail('receipt-only repeat changed selection'))
+    def no_backend(**kw):
+        pytest.fail('completed receipt repeat built a backend')
+    rc, out, err = invoke(case.args + ['--apply', digest], capsys, backend_factory=no_backend)
+    assert rc == 0 and not err
+    result = json.loads(out)
+    assert result['status'] == 'already_installed' and result['basis'] == 'install_receipt'
+    assert result['live_verified'] is False
+    assert result['next_argv'] == ['astrid', 'engines', 'status', 'comfyui', '--platform',
+                                   'linux-x86_64-cu130', '--placement', 'local', '--root', str(case.root)]
+    rc, out, err = invoke(case.args + ['--apply', '00' * 32], capsys, backend_factory=no_backend)
+    assert rc == 1 and not out and json.loads(err)['error']['reason'] == 'already_installed'
+    assert not list(case.root.iterdir())
+    assert (case.previous / 'keep').read_bytes() == b'last working bytes'

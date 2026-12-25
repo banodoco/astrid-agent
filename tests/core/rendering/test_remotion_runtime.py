@@ -718,7 +718,8 @@ def test_failed_deferred_validation_keeps_existing_error_and_never_retries(
     for _ in range(2):
         tools, error = runtime.resolve_remotion_runtime_tools(world.project)
         assert tools is None
-        assert error == "missing or invalid launch validation; explicit owned validation required"
+        assert error == ("missing or invalid launch validation; explicit owned validation required: "
+                         "restart the Astrid Runtime after installing or changing the Remotion packages, then retry")
     assert len(calls) == 1 and gate.done
     assert not runtime.remotion_validation_deferred()
 
@@ -793,3 +794,29 @@ def test_launch_transaction_admits_a_staged_context_that_carries_the_pack_map(
     candidates = captured["host"]
     assert staged in candidates
     assert all(name not in candidates[-1] for name in _PACK_CUSTODY_ENV)
+
+
+def test_launch_context_own_pack_custody_is_projected_not_refused(monkeypatch):
+    """A launch context that restates selected pack custody qualifies, not fails.
+
+    build_child_subprocess_env re-derives the parent-owned custody pair from the
+    live process and refuses a base or parent that restates it with a different
+    value. The launch transaction must strip the pair before projecting, so the
+    host-bootstrap context (which carries its own map while the live process has
+    none) is qualified through that re-derivation instead of raising
+    SubprocessEnvPolicyError and blocking every Remotion launch.
+    """
+    from astrid.core import subprocess_env
+
+    foreign = {"ASTRID_SELECTED_PACK_MAP": '{"nativeproof":{"root":"/nativeproof"}}',
+               "ASTRID_VERIFIED_PACK_RELOCATIONS": "{}"}
+    environment = {"HOME": "/launch/home", "PATH": "/usr/bin", **foreign}
+    for key in subprocess_env._PACK_CUSTODY_ENV:
+        monkeypatch.delenv(key, raising=False)
+    # The unmodified call the fix replaced refused this exact context.
+    with pytest.raises(subprocess_env.SubprocessEnvPolicyError, match="parent-owned"):
+        subprocess_env.build_child_subprocess_env(base=environment, parent=environment)
+    projected = runtime._transport_projection(environment)
+    # The projection drops the context's own pair; the raw mapping keeps it.
+    assert all(key not in projected for key in foreign)
+    assert {key: environment[key] for key in foreign} == foreign

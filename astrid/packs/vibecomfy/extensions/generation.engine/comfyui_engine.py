@@ -28,8 +28,10 @@ def _call_hook(hook: Any, *args: Any, check_runtime: bool | None = None, publish
     parameters = inspect.signature(hook).parameters
     kwargs = {}
     if "engine" in parameters:
+        from astrid.core.generation import entries
         from astrid.core.generation.engine_facts import comfyui_facts
-        kwargs['engine'] = comfyui_facts()
+        registry = entries._current_build_registry()
+        kwargs['engine'] = comfyui_facts(registry) if registry is not None else comfyui_facts()
     if check_runtime is not None and 'check_runtime' in parameters:
         kwargs['check_runtime'] = check_runtime
     if publish_source is not None:
@@ -189,13 +191,23 @@ class ComfyUIEngine:
                     else:
                         nodes[repo] = row
         if any(row["sha256"] is None or row["size"] is None for row in models.values()):
-            pinned = _pinned_locks()  # a workflow that pins only a url takes digest and size from the lock
+            pinned = _pinned_locks()  # fill digest/size from shipped lock by (dest, rev) or unique dest
+            by_dest: dict[str, list[Any]] = {}
+            for (dest, _rev), entry in pinned.items():
+                by_dest.setdefault(dest, []).append(entry)
             for row in models.values():
+                dest = f"{row['subdir']}/{row['name']}" if row["subdir"] else str(row["name"])
                 revision = (row["url"] or "").split("/resolve/")[-1].split("/")[0]
-                model = pinned.get((f"{row['subdir']}/{row['name']}", revision))
+                model = pinned.get((dest, revision))
+                if model is None and not row["url"]:
+                    candidates = by_dest.get(dest) or []
+                    if len(candidates) == 1:
+                        model = candidates[0]
                 if model is not None:
                     row["sha256"] = row["sha256"] or model.sha256.removeprefix("sha256:")
                     row["size"] = row["size"] if row["size"] is not None else model.bytes
+                    if not row["url"] and getattr(model, "url", None):
+                        row["url"] = model.url
         extra = {"nodes": list(nodes.values())}
         self.validate_extra(extra)
         return {"engine": self.name, "base": base, "models": list(models.values()), "extra": extra}
@@ -339,7 +351,15 @@ class ComfyUIEngine:
 
         A thin delegation to vibecomfy's run action (_run_and_settle), which is also what the
         comfyui-workflow backend reaches. Returns its manifest: {"outputs": [...], ...}.
+        A machine job the common runner dispatched here (Plan 12 E1) takes ComfyUI's own
+        prepared, workflow-file or named-entry path on this machine.
         """
+        from astrid.core.generation.local_job import MACHINE_JOB
+        if job.get("kind") == MACHINE_JOB:
+            if job.get("engine") != self.name:
+                raise ValueError(f"comfyui cannot execute a job selected for engine {job.get('engine')!r}")
+            from astrid.packs.vibecomfy.local_job import run_dispatched_job
+            return run_dispatched_job(job)
         from astrid.packs.vibecomfy.actions.run import run as run_action
         keys = ("execution_identity", "attempt_identity", "readiness_profile_path", "readiness_profile_hash",
                 "comfy_url", "comfy_output_dir", "placement", "execution_request")

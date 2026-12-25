@@ -50,7 +50,7 @@ OPENINGS = {
     ),
 }
 
-# These six openings have a separately audited loopback HTTP caller contract.
+# These seven openings have a separately audited loopback HTTP caller contract.
 # The last two rely on that caller contract, not a scheme check in the opener.
 LOOPBACK_FUNCTIONS = {
     ("astrid/mcp_server.py", "_comfy_workflow_import"),
@@ -59,6 +59,7 @@ LOOPBACK_FUNCTIONS = {
     ("astrid/packs/vibecomfy/local.py", "_get_json"),
     ("astrid/core/dev/journey.py", "runtime_request"),
     ("astrid/packs/runpod/pod_reset.py", "_post"),
+    ("astrid/packs/cloud_tools/bake.py", "capture_object_info"),
 }
 
 # Explicit source records; refresh only with the affected policy/caller proof.
@@ -98,7 +99,7 @@ POLICY_OPENINGS = {
         "astrid/core/generation/engine_runner_target.py",
         "dispatch",
         "urllib.request.urlopen",
-    ): (1, "fbf36b9ccd73bb59e32f73d476c0a448bff30ade658921839fc146a36f642a4e"),
+    ): (1, "4afe2adc096d389b072bbd76117cc7354dbd8b9bd86a01f11c3caa97e70ba256"),
     ("astrid/core/hivemind/executors/_common.py", "_http_get", "urllib.request.urlopen"): (
         1,
         "65f27fb7de20ddfdfc5e1cc4afed97ecf5ba7afee2632d9f8c0c687ae006ad73",
@@ -152,7 +153,7 @@ POLICY_OPENINGS = {
     ),
     ("astrid/omp_agent.py", "_run_key_command", "urllib.request.urlopen"): (
         1,
-        "c0b3d784edee10ad51db635941807a4ad0f4bafe45a31c01a3066604feb91083",
+        "a9ed7463cbefecb881980cc3c953673c8e4686a913d21e911c79469bebc7cb9f",
     ),
     (
         "astrid/packs/rendering/actions/sprite_sheet/upscale.py",
@@ -184,7 +185,7 @@ POLICY_OPENINGS = {
         "astrid/packs/vibecomfy/extensions/generation.engine/comfyui_engine.py",
         "ComfyUIEngine.probe",
         "urllib.request.urlopen",
-    ): (1, "08f96ea93cf1116368963ef89032da4a905ef138f727f043442fe57bba06fcd1"),
+    ): (1, "5cebf3c13db540de239e0f50cb245e1d16ddaef587ee7e523386a5261b429580"),
 }
 LOOPBACK_HTTP_OPENINGS = {
     ("astrid/core/dev/journey.py", "runtime_request", "urllib.request.urlopen"): (
@@ -193,7 +194,7 @@ LOOPBACK_HTTP_OPENINGS = {
     ),
     ("astrid/installer/backend.py", "Backend.verify", "urllib.request.build_opener"): (
         1,
-        "321e38af6c197ed7b5df7d15565fc9d27d4f9aa994d30ba693e8af8091f1a855",
+        "fab47c650464818e8daddb5cdec8410dd2b88e4b66e3ceb8cf6fe192be036e7e",
     ),
     ("astrid/mcp_server.py", "_comfy_workflow_import", "urllib.request.build_opener"): (
         1,
@@ -212,6 +213,12 @@ LOOPBACK_HTTP_OPENINGS = {
     ("astrid/packs/vibecomfy/native_preparation.py", "_read_object_info", "httpx.stream"): (
         1,
         "eff66c8d1106781fc03bb386cdca3adba32a1afc9d0929f79c11d3769364c7a1",
+    ),
+    # One GET per attempt against the ComfyUI server this module started itself;
+    # literal IPv4 loopback only, sealed with its caller-side URL validation.
+    ("astrid/packs/cloud_tools/bake.py", "capture_object_info", "urllib.request.urlopen"): (
+        1,
+        "303721e969338c7a03bb7a41a2348248b0b0ab6ab0d95e47789cb8a2afbf0190",
     ),
 }
 

@@ -366,9 +366,23 @@ def load_compilation_manifest(directory: Path, *, expected_digest: str,
     return manifest
 
 
-def materialize_file_map(request: H3Request, files: Mapping[str, Any], destination: Path,
+def materialize_file_map(request: H3Request, files: Mapping[str, Any], destination: Path, *,
+                         frozen_source: Mapping[str, Any] | None = None,
                          ) -> tuple[dict[str, str], list[dict[str, Any]]]:
     """Copy exactly the request's declared assets from ``{id: path}`` into ``destination``."""
+    prepared_asset = None
+    prepared_basename = None
+    if frozen_source is not None:
+        prepared_asset = _authoritative_source_asset_id(request)
+        if prepared_asset is None or frozen_source.get("asset") != prepared_asset:
+            raise PreparationError("prepared source identity does not match the original request")
+        conform = frozen_source.get("conform")
+        output = conform.get("output") if isinstance(conform, Mapping) else None
+        # The conformer publishes one canonical file, not the archive's numbered
+        # transport locator or an arbitrary filename supplied by an envelope.
+        if not isinstance(output, Mapping) or output.get("file") != "source.mp4":
+            raise PreparationError("prepared source basename must be source.mp4")
+        prepared_basename = output["file"]
     destination = destination.resolve()
     paths: dict[str, str] = {}
     identities: list[dict[str, Any]] = []
@@ -385,7 +399,9 @@ def materialize_file_map(request: H3Request, files: Mapping[str, Any], destinati
         source = Path(value).expanduser().resolve(strict=True)
         if not source.is_file():
             raise PreparationError(f"asset {asset_id!r} is not a regular file: {source}")
-        member = f"assets/{hashlib.sha256(asset_id.encode()).hexdigest()[:16]}{source.suffix}"
+        basename = (prepared_basename if asset_id == prepared_asset
+                    else f"{hashlib.sha256(asset_id.encode()).hexdigest()[:16]}{source.suffix}")
+        member = f"assets/{basename}"
         target = (destination / member).resolve()
         if not target.is_relative_to(destination):
             raise PreparationError("asset member escapes its attempt directory")
@@ -404,6 +420,12 @@ def compile_stages(request: H3Request, files: Mapping[str, Any], destination: Pa
     """Prepare and compile one request from its file map: CPU only. Returns (paths, preparation, compilation)."""
     from .compile import compile_preparation
     from .prepare import prepare_request
+
+    # Check the supplied bytes before even a matching cached digest can
+    # authorize temporary staging. Preparation rechecks the staged bytes.
+    if request.pending_output_check:
+        prepare_request(request, asset_map=files, out_dir=destination, frozen_source=frozen_source,
+                        _output_check_only=True)
 
     # An existing conform belongs to the previously sealed request and input bytes.
     # Check custody before materialization can overwrite any staged asset.
@@ -427,7 +449,8 @@ def compile_stages(request: H3Request, files: Mapping[str, Any], destination: Pa
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise PreparationError("output directory already exists for a different or unsealed build") from exc
         preparation_dir = Path(tempfile.mkdtemp(prefix="preparation-", dir=destination))
-    paths, identities = materialize_file_map(request, files, destination / "assets")
+    paths, identities = materialize_file_map(request, files, destination / "assets",
+                                             frozen_source=frozen_source)
     preparation = prepare_request(request, asset_map=paths, out_dir=preparation_dir, frozen_source=frozen_source,
                                   provider_inputs=provider_inputs)
     paths = {str(item["asset"]): str(item["path"]) for item in preparation["assets"]}
@@ -499,14 +522,30 @@ def _load_compilation(preparation: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def build_commitment_proposal(state: Mapping[str, Any], *,
-                              compilation: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Compute a proposal, which becomes authority only at host admission."""
+                              compilation: Mapping[str, Any] | None = None,
+                              object_info_sha256: str | None = None) -> dict[str, Any]:
+    """Compute a proposal, which becomes authority only at host admission.
+
+    The sealed projection digest (133/M9) is folded in, so a rebuilt image
+    cannot reuse a prior approval: a different ``object_info_sha256`` yields a
+    different ``digest``. When omitted, the seal is the *selected
+    deployment's*: the machine that resolved the deployment hands off what its
+    own image manifest sealed
+    (:func:`astrid.core.generation.baked_object_info.deployment_seal_handoff`),
+    and only where no deployment was handed off is the manifest at
+    :data:`~astrid.core.generation.baked_object_info.BAKED_DIR` read (inside a
+    baked image it is the deployment's own). A genuinely local job with neither
+    binds no seal and keeps prior behaviour.
+    """
     from .custody_payload import build_payload, payload_digest
+    from astrid.core.generation.baked_object_info import bind_object_info, sealed_object_info_sha256
 
     manifest = compilation if compilation is not None else _load_compilation(state["preparation"])
-    return {"version": 1, "namespace": "h3_av.build.v1",
-            "digest": payload_digest(build_payload(state, manifest)),
-            "output_roles": ["vibecomfy_run:0"]}
+    proposal = {"version": 1, "namespace": "h3_av.build.v1",
+                "digest": payload_digest(build_payload(state, manifest)),
+                "output_roles": ["vibecomfy_run:0"]}
+    seal = object_info_sha256 if object_info_sha256 is not None else sealed_object_info_sha256()
+    return bind_object_info(proposal, object_info_sha256=seal) if seal is not None else proposal
 
 
 def verify_build_execution_context(state: Mapping[str, Any], context: Mapping[str, Any], *,

@@ -84,10 +84,12 @@ class FakeContext:
     platform = PLATFORM
     placement = "local"
 
-    def __init__(self):
+    def __init__(self, root=None):
         self.recipe = recipes.load_recipe("comfyui", PLATFORM)
         self.adapter = FakeAdapter()
-        self.root = ROOT
+        # Resolve the module global at call time: a test may retarget the root by
+        # monkeypatching ``ROOT`` before constructing (test_generation_preparation.py does).
+        self.root = ROOT if root is None else root
         self.models_root = None
         self.events = []
         self.files = {}
@@ -108,7 +110,7 @@ class FakeContext:
         for environment in self.recipe.environments:
             ref = environment.node_lock
             source = next(s for s in self.recipe.sources if s.name == ref.source)
-            self.files[self.adapter.join(ROOT, source.relative_path, ref.path)] = FileFact(True, True, False, 200, ref.sha256)
+            self.files[self.adapter.join(self.root, source.relative_path, ref.path)] = FileFact(True, True, False, 200, ref.sha256)
 
     def record(self, operation, path=None, *, deadline, mutation=False):
         assert deadline <= self.deadline and deadline > time.monotonic()
@@ -322,7 +324,7 @@ def _resolve_once_recipe():
 @pytest.fixture
 def resolve_once(monkeypatch):
     recipe = _resolve_once_recipe()
-    monkeypatch.setattr(recipes, "load_recipe", lambda *_: recipe)
+    monkeypatch.setattr(recipes, "load_recipe", lambda *_, **__: recipe)
     return recipe
 
 
@@ -638,7 +640,7 @@ def test_source_install_commands_come_only_from_environment_spec(setup, monkeypa
     if not declared:
         environment = replace(environment, source_installs=())
     recipe = replace(context.recipe, environments=(environment,))
-    monkeypatch.setattr(recipes, "load_recipe", lambda *_: recipe)
+    monkeypatch.setattr(recipes, "load_recipe", lambda *_, **__: recipe)
     context.recipe = recipe
     plan = runner.plan_install(recipe, root=ROOT, placement="local")
     assert runner.install_engine(plan, context=context, adapter=adapter, deadline=deadline).status == "installed"
@@ -1370,7 +1372,7 @@ def test_target_helper_persists_and_reuses_bound_hash_lock_before_install(resolv
     recipe = recipes.load_recipe("comfyui", PLATFORM)
     if not declared:
         recipe = replace(recipe, environments=(replace(recipe.environments[0], source_installs=()),))
-        monkeypatch.setattr(recipes, "load_recipe", lambda *_: recipe)
+        monkeypatch.setattr(recipes, "load_recipe", lambda *_, **__: recipe)
     _helper_sources(tmp_path, recipe)
     payload = _helper_payload(tmp_path, environment="comfy")
     inputs = target.dispatch("lock-inputs", payload)
@@ -1894,7 +1896,7 @@ def test_named_environments_have_distinct_lock_paths_and_complete_dependencies(s
     extra = replace(primary, name="second", relative_path="runtime/second-venv", node_lock=None)
     recipe = replace(context.recipe, environments=(primary, extra))
     original_load = recipes.load_recipe
-    monkeypatch.setattr(recipes, "load_recipe", lambda engine, platform: recipe if engine == recipe.engine else original_load(engine, platform))
+    monkeypatch.setattr(recipes, "load_recipe", lambda engine, platform, **kwargs: recipe if engine in (recipe.engine, f"{recipe.owner}.{recipe.engine}") else original_load(engine, platform, **kwargs))
     context.recipe = recipe
     plan = runner.plan_install(recipe, root=ROOT, placement="local")
     receipt = runner.install_engine(plan, context=context, adapter=adapter, deadline=deadline)
@@ -1919,7 +1921,7 @@ def test_target_node_lock_checks_canonical_commits_after_hash(tmp_path, monkeypa
     environment = recipe.environments[0]
     modified = replace(recipe, environments=(replace(environment, node_lock=replace(
         environment.node_lock, sha256=hashlib.sha256(text.encode()).hexdigest())),))
-    monkeypatch.setattr(recipes, "load_recipe", lambda *_: modified)
+    monkeypatch.setattr(recipes, "load_recipe", lambda *_, **__: modified)
     payload = _helper_payload(tmp_path, modified, environment="comfy")
     assert target.dispatch("node-lock", payload)["facts"] == {"valid": True}
     bad_text = text.replace(next(s.pin.revision for s in recipe.sources if s.relative_path.startswith(prefix)), "0" * 40)
@@ -1939,7 +1941,7 @@ def test_packaged_requirements_follow_same_hashed_lock_path(tmp_path, monkeypatc
     req = RequirementsSpec("packaged", ref, (), (), None)
     recipe = replace(recipe, environments=(replace(recipe.environments[0], requirements=req),))
     read_ref = recipes._read_ref
-    monkeypatch.setattr(recipes, "load_recipe", lambda *_: recipe)
+    monkeypatch.setattr(recipes, "load_recipe", lambda *_, **__: recipe)
     monkeypatch.setattr(recipes, "_read_ref", lambda value, **kwargs: (tmp_path / "packaged.lock", lock_bytes) if value == ref else read_ref(value, **kwargs))
     payload = _helper_payload(tmp_path, recipe, environment="comfy")
     assert target.dispatch("lock-inputs", payload)["facts"] == {"lock_exists": False}
@@ -2295,7 +2297,7 @@ def test_three_source_build_policy_does_not_leak_to_other_syncs(setup, monkeypat
         requirements = _resolve_once_recipe().environments[0].requirements
         recipe = replace(recipe, environments=(replace(
             recipe.environments[0], requirements=requirements),))
-    monkeypatch.setattr(recipes, "load_recipe", lambda *_: recipe)
+    monkeypatch.setattr(recipes, "load_recipe", lambda *_, **__: recipe)
     monkeypatch.setattr(runner, "helper_manifest", lambda _recipe: {})
     context.recipe = recipe
     plan = runner.plan_install(recipe, root=ROOT, placement="local")
@@ -2529,7 +2531,7 @@ def test_plan_from_receipt_rejects_locator_mismatches(setup):
 def test_install_plan_bound_fields_are_recorded_or_recipe_derived():
     # Add every newly bound InstallPlan field to exactly one category here.
     recorded = {"root", "placement", "models_root"}
-    recipe_derived = {"schema", "engine", "platform", "recipe_sha256", "models_lock_sha256", "steps"}
+    recipe_derived = {"schema", "engine", "platform", "recipe_sha256", "models_lock_sha256", "steps", "owner"}
     assert {field.name for field in fields(runner.InstallPlan)} == recorded | recipe_derived
 
 
@@ -2587,3 +2589,18 @@ def test_object_info_digest_is_the_node_schema_not_the_listed_choices():
     assert installed["UNETLoader"]["input"]["required"]["unet_name"][0] == ["a.safetensors"]  # never altered in place
     assert _object_info_sha256(installed) != _object_info_sha256(schema(["a.safetensors"], ["euler"], extra_node=True))
     assert _object_info_sha256(installed) != _object_info_sha256(schema(["a.safetensors"], ["euler"], sampler_type="STRING"))
+
+
+def test_plan_install_re_resolves_the_carried_owner_not_a_bare_stem():
+    """Plan 12 W1 (a): an install plan is re-derived from the selection's declared owner.
+
+    The recipe keeps its bare name, but the plan carries the declaring pack, so the
+    verified recipe is re-selected by ``<owner>.<engine>``. A carried owner that no
+    longer declares the engine is refused rather than silently re-resolved by stem.
+    """
+    recipe = recipes.load_recipe("comfyui", PLATFORM)
+    assert recipe.owner
+    plan = runner.plan_install(recipe, root=ROOT, placement="local")
+    assert (plan.owner, plan.engine) == (recipe.owner, "comfyui")
+    with pytest.raises((IntegrityError, recipes.UnknownEngine)):
+        runner.plan_install(replace(recipe, owner="not-a-pack"), root=ROOT, placement="local")

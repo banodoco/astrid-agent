@@ -75,6 +75,10 @@ def build(inputs, files, out, *, publish_source):
     monkeypatch.setattr(registry_module, "disabled_ids", lambda: frozenset())
     registry = ExtensionRegistry(roots=[root], sdk_root=tmp_path / "sdk", discover=lambda **_: fake_packs).load()
     assert not registry.problems()
+    # Admission is the process default registry's (``entries.contributed_entries`` asks it), so the
+    # registry this fixture built from ``discover=`` -- no ``pack.yaml`` on disk -- is installed as
+    # that default; a bare ``find_entry`` then sees exactly the pack this registry admits.
+    monkeypatch.setattr(ExtensionRegistry, "load", lambda _: registry)
     monkeypatch.setattr("astrid.core.extensions.scopes.contribution_roots", lambda: [root])
     monkeypatch.setattr(entries, "user_entries", entries.contributed_entries)
     monkeypatch.setattr(entries, "action_entries", lambda: [])

@@ -403,6 +403,7 @@ class _AddedShotClip(_Clip):
         tl.bundle = copy.deepcopy(self._before_birth)
         tl._command_bundle = copy.deepcopy(self._before_birth)
         tl._append([command], label="Add media", capture=True)
+        tl._deferred_shot_overruns.pop((self.shot_id, row_id), None)
         self.data = next(row for row in tl.bundle['shots'][self.shot_id]['internal_timeline']['clips']
                          if row['id'] == row_id)
         return self
@@ -412,8 +413,9 @@ class _AddedShot:
     def __init__(self, timeline, shot_id, occurrence_id, track):
         self._timeline, self.shot_id, self.occurrence_id, self.track = timeline, shot_id, occurrence_id, track
 
-    def add(self, source, *, at, track=None, hold=None, range=None, id=None):
-        return self._timeline.add(source, at=at, track=track, hold=hold, range=range, id=id, _shot=self)
+    def add(self, source, *, at, track=None, hold=None, range=None, id=None, label=None):
+        return self._timeline.add(source, at=at, track=track, hold=hold, range=range, id=id,
+                                  label=label, _shot=self)
 
     def plan(self, value):
         from astrid.sdk.shot_plan import validate_plan
@@ -464,6 +466,7 @@ class Timeline(Checkout):
         self._verified_media = []
         self._retry_functions = {}
         self._added_shots = {}
+        self._commit_via = "python"
         self._adopt(bundle)
 
     def _register_asset(self, shot_id, asset, *, replace=False):
@@ -541,6 +544,7 @@ class Timeline(Checkout):
         self._command_bundle = copy.deepcopy(self.bundle)
         self._commands: list[dict[str, Any]] = []
         self._steps: list[dict[str, Any]] = []
+        self._deferred_shot_overruns = {}
         self._free_edits = False
         self._occurrence_timing_writes: list[dict[str, Any]] = []
         self._journal.clear()
@@ -573,7 +577,12 @@ class Timeline(Checkout):
         self._capture_free_edits()
         fps = rate(self.bundle.get('parent', {}).get('config', {}).get('output', {}).get('fps'))
         start = frame_snapped_start_ms(at, duration, fps)
-        end = start + round(duration * 1000)
+        end = frame_snapped_start_ms(at + duration, duration, fps)
+        if end <= start:
+            raise TimelineEditError(
+                f"shot {name!r} is shorter than one frame at {fps} fps once snapped to the frame grid "
+                f"(at={at}, duration={duration}); give it at least one frame")
+        duration = (end - start) / 1000  # the stored length is the snapped span, so abutting shots meet exactly
         for row in self.bundle.get('placements', []):
             placement = row.get('placement') or {}
             other_start = placement.get('start_ms', row.get('at_ms'))
@@ -600,10 +609,17 @@ class Timeline(Checkout):
             shot.plan(plan)
         return shot
 
-    def add(self, source, *, at, hold=None, duration=None, track=None, id=None, clip_id=None, **options):
-        """Stage media, retaining its exact content selection across reruns."""
+    def add(self, source, *, at, hold=None, duration=None, track=None, id=None, clip_id=None,
+            label=None, **options):
+        """Stage media, retaining its exact content selection across reruns.
+
+        ``label=`` names the clip in the editor; without it no label is
+        stored and the editor generates one.
+        """
         shot = options.pop("_shot", None)
         source_range = options.pop("range", None)
+        if label is not None and (not isinstance(label, str) or not label.strip()):
+            raise TimelineEditError("media label must be a nonempty string")
         identity_ordinal = self._identity_ordinal
         if self._evaluating:
             self._identity_ordinal += 1
@@ -627,9 +643,11 @@ class Timeline(Checkout):
                 options["id"] = id
             if clip_id is not None:
                 options["clip_id"] = clip_id
+            if label is not None:
+                options["label"] = label
             return super().add(source, at=at, hold=hold, track=track, **options)
         if options:
-            raise TimelineEditError("flat media add accepts only at, hold, range, track and id options")
+            raise TimelineEditError("flat media add accepts only at, hold, range, track, id and label options")
 
         from astrid.sdk.timeline_media_replacement import _verified
 
@@ -718,7 +736,16 @@ class Timeline(Checkout):
             asset_alias = self._identity_cache.setdefault(identity_key, "media-" + uuid.uuid4().hex)
         length = requested_duration if requested_duration is not None else number(
             verified.get("duration_seconds") or 1.0, "hold", positive=True)
+        if kind in ("video", "audio"):
+            media_duration = verified.get("duration_seconds")
+            if (isinstance(media_duration, (int, float)) and not isinstance(media_duration, bool)
+                    and media_duration > 0
+                    and _decimal(source_in) + _decimal(length) > _decimal(media_duration)
+                    and round((source_in + length) * 1000) <= round(float(media_duration) * 1000)):
+                # A hold rounded up by less than a millisecond ends at the media end.
+                length = _fit_within(source_in, media_duration)
         shot_limit = None
+        deferred_overrun_ms = None
         if shot is not None:
             occurrence = next(row for row in self.bundle['placements'] if row['occurrence_id'] == shot.occurrence_id)
             shot_limit = occurrence['duration_ms'] / 1000
@@ -740,19 +767,25 @@ class Timeline(Checkout):
                 if overrun <= _decimal(0.5 / self.fps) + _decimal(1e-12):
                     length = _fit_within(on, shot_limit)
                 else:
-                    raise TimelineEditError(
-                        f"media ends {float(overrun) * 1000:.3f} ms after its shot")
+                    # Defer refusal to commit capture: a later .trim() in this
+                    # commit can still shorten the child. Stage the birth
+                    # clamped to the shot so capture accepts it; commit still
+                    # refuses with this overrun if no later edit fixes it.
+                    fitted = _fit_within(on, shot_limit)
+                    if fitted <= 0:
+                        raise TimelineEditError(
+                            f"media ends {float(overrun) * 1000:.3f} ms after its shot")
+                    length = fitted
+                    deferred_overrun_ms = float(overrun) * 1000
 
         if shot is None and track is not None and kind != "audio":
-            tracks = self._parent_track_list() or []
-            top = next((str(row.get("id")) for row in tracks if row.get("kind") == "visual"), None)
-            if top is not None and not any(str(row.get("id")) == track for row in tracks):
-                # A new track is created at the bottom; media added to it would hide under the picture.
-                self.track(track, above=top)
+            # A new track is created at the bottom; media added to it would hide under the picture.
+            self._place_new_visual_track_on_top(track)
         self._capture_free_edits()
         if shot is None:
             commands = _placement_commands(self.bundle, pin, verified, on=on, duration=length,
-                                           track=track, clip_id=clip_id, asset_alias=asset_alias)
+                                           track=track, clip_id=clip_id, asset_alias=asset_alias,
+                                           label=label)
         else:
             from ._command_state import State
             from .native_occurrence_media_commands import capture_occurrence_add_media
@@ -765,12 +798,19 @@ class Timeline(Checkout):
                 self._append([{'schema_version': 1, 'op': 'track.create', 'version': '1',
                                'select': owner, 'args': {'row': {'id': lane, 'kind': 'audio' if kind == 'audio' else 'visual', 'label': lane}}}],
                              label="Create shot media track", capture=True)
+                if kind != 'audio':
+                    # track.create appends at the bottom; media added to it would hide under the shot's picture.
+                    self._place_new_shot_track_on_top(shot.shot_id, lane)
+                    # The reorder edits the bundle in memory; record it so the next step's selection check still matches.
+                    self._capture_free_edits()
             verified = {**copy.deepcopy(verified), "object_id": pin["object_id"],
                         "pin": {"media_id": pin["object_id"], "content_digest": pin["object_id"]}}
             media_inputs = [*self._verified_media]
             if verified not in media_inputs:
                 media_inputs.append(verified)
             if kind == 'image':
+                if label is not None:
+                    raise TimelineEditError("label is not supported for still images added inside a shot")
                 occurrence = State(self.bundle).occurrence(owner)
                 from .capture import occurrence_start
                 command = capture_placement_create(self.bundle, owner, clip_id, pin,
@@ -780,6 +820,8 @@ class Timeline(Checkout):
                 row = {'id': clip_id, 'clipType': 'audio' if kind == 'audio' else 'media',
                        'asset': pin['asset'], 'track': lane, 'at': on, 'hold': length,
                        'from': source_in, 'to': source_in + length, 'speed': 1}
+                if label is not None:
+                    row['label'] = label
                 command = capture_occurrence_add_media(self.bundle, owner, row, pin, verified_media=media_inputs)
             commands = [command]
         verified = {**copy.deepcopy(verified), "object_id": pin["object_id"],
@@ -804,6 +846,13 @@ class Timeline(Checkout):
         added = next((candidate for candidate in rows if candidate.get("id") == identity), None)
         if added is None:
             raise TimelineEditError("media capture did not create the requested clip")
+        if deferred_overrun_ms is not None and shot is not None:
+            self._deferred_shot_overruns[(shot.shot_id, added["id"])] = {
+                "overrun_ms": deferred_overrun_ms,
+                "staged": (added.get("at"), added.get("hold"), added.get("from"), added.get("to")),
+                "occurrence_id": shot.occurrence_id,
+                "image": kind == "image",
+            }
         if shot is not None:
             return _AddedShotClip(self, shot.shot_id, added, before_birth, len(self._commands) - 1)
         return Clip(self, PARENT_SHOT, added)
@@ -1003,6 +1052,30 @@ class Timeline(Checkout):
             self._verified_media = preview_media
             self._free_edits = True
 
+    def _validate_deferred_shot_overruns(self):
+        """Refuse shot children staged clamped at add whose overrun no later edit fixed."""
+        for (shot_id, clip_id), mark in self._deferred_shot_overruns.items():
+            clips = self.bundle.get('shots', {}).get(shot_id, {}).get('internal_timeline', {}).get('clips', [])
+            row = next((candidate for candidate in clips if candidate.get('id') == clip_id), None)
+            if row is None:
+                continue
+            if (row.get('at'), row.get('hold'), row.get('from'), row.get('to')) == mark['staged']:
+                raise TimelineEditError(
+                    f"media ends {mark['overrun_ms']:.3f} ms after its shot")
+            occurrence = next((candidate for candidate in self.bundle.get('placements', [])
+                               if candidate.get('occurrence_id') == mark['occurrence_id']), None)
+            if occurrence is None:
+                continue
+            at = row.get('at')
+            if mark['image']:
+                from .capture import occurrence_start
+
+                at = float(at) - occurrence_start(occurrence)
+            overrun = _decimal(at) + _decimal(row.get('hold')) - _decimal(occurrence['duration_ms'] / 1000)
+            if overrun > _decimal(0.5 / self.fps) + _decimal(1e-12):
+                raise TimelineEditError(
+                    f"media ends {float(overrun) * 1000:.3f} ms after its shot")
+
     def _submission_batch(self):
         """Complete media admission against the final candidate and preserve step boundaries."""
         commands, steps = self._commands, copy.deepcopy(self._steps)
@@ -1105,6 +1178,99 @@ class Timeline(Checkout):
                    "args": {"elementRef": copy.deepcopy(element), "placement": "place", "schema_source": pin}}
         self._append([command], label="Place element", tags=("element",), schema_inputs=inputs, capture=True)
         return Clip(self, clip.shot_id, State(self.bundle).entity(target))
+
+    def add_element(self, element, *, at, hold, track, params=None, id=None, shot=None):
+        """Insert one new clip bearing an admitted project element, in this commit.
+
+        ``element`` is the exact owner-qualified admitted reference
+        (``packId``/``id``/``kind``/``revision``) returned by admission; a
+        missing, wrong, or foreign revision refuses before anything is staged.
+        ``at`` and ``hold`` are seconds, ``track`` names the destination track,
+        and ``params`` are the new clip's initial stored settings, validated
+        against the admitted element's schema as part of the same atomic edit.
+        With ``shot=`` (a shot ID) the clip is created inside that shot and
+        ``at`` is seconds inside the shot; otherwise it is a parent timeline
+        clip and ``at`` is timeline seconds. Returns the new clip view.
+        """
+        from .model import Clip
+
+        if not self._evaluating:
+            with self.session.outbox.locked():
+                state = self.session._state()
+                if state["pending"] or state["flight"] is not None:
+                    raise TimelineEditError("reconcile the original request before another edit")
+                if state["base"] != self._basis:
+                    raise TimelineEditError("session base changed; reopen before editing")
+        if (not isinstance(element, dict) or set(element) != {"packId", "id", "kind", "revision"}
+                or any(not isinstance(value, str) or not value for value in element.values())):
+            raise ValueError("Element must be an owner-qualified admitted reference")
+        from .capture import number
+
+        on = number(at, "at")
+        length = number(hold, "hold", positive=True)
+        if on < 0:
+            raise TimelineEditError("at must not be negative")
+        if not isinstance(track, str) or not track.strip():
+            raise TimelineEditError("track must be a nonempty track ID")
+        if params is not None and not isinstance(params, Mapping):
+            raise TimelineEditError("params must be a mapping of initial settings")
+        if id is not None and (not isinstance(id, str) or not id.strip() or '/' in id or '::' in id):
+            raise TimelineEditError("clip id must be a nonempty raw ID")
+        ordinal = self._identity_ordinal
+        if self._evaluating:
+            self._identity_ordinal += 1
+        clip_id = id or self._identity_cache.setdefault(f"element:{ordinal}", "clip-" + uuid.uuid4().hex)
+        from astrid.sdk.timeline_elements import _admitted_element_inputs
+
+        client = self.session.client
+        realm = self.session.identity["realm_id"]
+        pin, inputs = _admitted_element_inputs(client.timelines, client, self.session.project_id,
+                                               realm=realm, element=element)
+        row = {"id": clip_id, "clipType": element["id"], "track": track,
+               "at": on, "hold": length, "params": copy.deepcopy(dict(params or {}))}
+        if shot is None:
+            self._capture_free_edits()
+            commands = [
+                {"schema_version": 1, "op": "clip.add", "version": "1", "select": "parent",
+                 "args": {"row": copy.deepcopy(row)}},
+                {"schema_version": 1, "op": "clip.set-element", "version": "1",
+                 "select": f"parent/clip:{clip_id}",
+                 "args": {"elementRef": copy.deepcopy(element), "placement": "place",
+                          "schema_source": pin}},
+            ]
+            self._append(commands, label="Insert element", tags=("element",),
+                         schema_inputs=inputs, capture=True)
+            from ._command_state import State
+
+            return Clip(self, PARENT_SHOT, State(self.bundle).entity(f"parent/clip:{clip_id}"))
+        shot_row = self.bundle.get("shots", {}).get(shot)
+        internal = (shot_row.get("internal_timeline") or shot_row.get("timeline")
+                    if isinstance(shot_row, dict) else None)
+        if not isinstance(internal, dict):
+            raise TimelineEditError(f"no such shot {shot!r}")
+        if not any(str(t.get("id")) == track for t in internal.get("tracks") or []):
+            raise TimelineEditError(
+                f"shot {shot} has no track {track!r}; tracks: "
+                f"{', '.join(str(t.get('id')) for t in internal.get('tracks') or [])}")
+        clips = internal.get("clips")
+        if not isinstance(clips, list):
+            raise TimelineEditError(f"shot {shot} has no clip list to add to")
+        if any(isinstance(existing, dict) and str(existing.get("id")) == clip_id for existing in clips):
+            raise TimelineEditError(f"clip {clip_id!r} already exists in shot {shot}; choose another id")
+        # The row is appended before the bind validates params / resolves the occurrence;
+        # a failure must not leave it behind in a staged session's working bundle.
+        snapshot = (copy.deepcopy(self.bundle), copy.deepcopy(self._command_bundle),
+                    len(self._commands), len(self._steps), self._runtime_document)
+        try:
+            clips.append(row)
+            return self._set_clip_element(Clip(self, shot, row), element)
+        except BaseException:
+            self.bundle, self._command_bundle = snapshot[0], snapshot[1]
+            del self._commands[snapshot[2]:]
+            del self._steps[snapshot[3]:]
+            self._runtime_document = snapshot[4]
+            self._refresh()
+            raise
 
     def command(self, command, *, label="Timeline edit", intent="", tags=(), reads=None):
         """Stage one command/step without sending or writing local history.
@@ -1290,7 +1456,10 @@ class Timeline(Checkout):
                 else:
                     return self._accepted(result)
             if conflict.get("details", {}).get("status") != "conflict":
-                error = CommitConflict(conflict, pending_id=pending_id, clash=clash)
+                error = CommitConflict(conflict, pending_id=pending_id, clash=clash,
+                                       timeline_id=self.session.timeline_id,
+                                       project_id=self.session.project_id,
+                                       via=getattr(self, '_commit_via', 'python'))
                 if function:
                     error.retry_fn = function
                 raise error
@@ -1298,7 +1467,8 @@ class Timeline(Checkout):
                 error = CommitConflict(conflict, attempts=count if function and count >= 3 else None,
                                        label=commit_label, timeline_id=self.session.timeline_id,
                                        project_id=self.session.project_id,
-                                       pending_id=pending_id, clash=clash)
+                                       pending_id=pending_id, clash=clash,
+                                       via=getattr(self, '_commit_via', 'python'))
                 if function and count >= 3:
                     error.retry_fn = function
                 raise error
@@ -1326,6 +1496,7 @@ class Timeline(Checkout):
             else:
                 working = self
             working._capture_free_edits()
+            working._validate_deferred_shot_overruns()
             if not working._commands:
                 raise TimelineEditError("no pending timeline edits")
             commands, steps = working._submission_batch()
@@ -1424,7 +1595,8 @@ class Timeline(Checkout):
                                                    timeline_id=self.session.timeline_id,
                                                    project_id=self.session.project_id,
                                                    pending_id=getattr(exc, "pending_id", None),
-                                                   clash=getattr(exc, "clash", None))
+                                                   clash=getattr(exc, "clash", None),
+                                                   via=getattr(self, '_commit_via', 'python'))
                         exhausted.retry_fn = function
                         self._retry_functions[exhausted.pending_id] = function
                         raise exhausted from exc
@@ -1542,7 +1714,8 @@ class Timeline(Checkout):
                     raise TimelineEditError("session base changed; reopen before committing")
                 raise self.session.save_interrupted(commands, base=self._basis, label=label,
                                                     steps=steps, merge=merge, reads=list_reads,
-                                                    key=idempotency_key, evaluation={"kind": "list"})
+                                                    key=idempotency_key, evaluation={"kind": "list"},
+                                                    via=getattr(self, '_commit_via', 'python'))
             result = self.session.submit(commands, label=label, steps=steps, merge=merge, reads=list_reads,
                                          idempotency_key=idempotency_key, dry_run=dry_run,
                                          expected_state=state, base=state["base"],
@@ -1553,7 +1726,8 @@ class Timeline(Checkout):
                 raise
             raise self.session.save_interrupted(commands, base=self._basis, label=label,
                                                 steps=steps, merge=merge, reads=list_reads,
-                                                key=idempotency_key, evaluation={"kind": "list"})
+                                                key=idempotency_key, evaluation={"kind": "list"},
+                                                via=getattr(self, '_commit_via', 'python'))
         except CommitConflict as exc:
             if exc.failure.get("code") == "local_outbox_changed":
                 raise
@@ -1562,7 +1736,8 @@ class Timeline(Checkout):
                                      timeline_id=self.session.timeline_id,
                                      project_id=self.session.project_id,
                                      pending_id=getattr(exc, "pending_id", None),
-                                     clash=getattr(exc, "clash", None)) from exc
+                                     clash=getattr(exc, "clash", None),
+                                     via=getattr(self, '_commit_via', 'python')) from exc
             raise
         if not result.get("imports"):
             imports = _imports_in_commands(commands)

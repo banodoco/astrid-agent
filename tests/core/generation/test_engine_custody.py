@@ -767,7 +767,7 @@ def test_real_context_service_bridge_with_tiny_recipe_fixture(session, monkeypat
     from astrid.core.generation import engine_recipe
 
     fixture_client, payload, recipe, root, mode, started = session
-    monkeypatch.setattr(engine_recipe, "load_recipe", lambda engine, platform: recipe)
+    monkeypatch.setattr(engine_recipe, "load_recipe", lambda engine, platform, **kwargs: recipe)
     ctx, adapter = create_local_backend(engine=recipe.engine, platform=recipe.platform,
                                         placement="local", root=str(root),
                                         deadline=time.monotonic() + 10)
@@ -880,6 +880,74 @@ def test_engine_survives_two_finite_client_exits_and_uses_existing_vibe_registry
     nodes = {"MiniMaxH3ReferenceToVideo": {}, "UNETLoader": {}, "VAELoader": {}, "VHS_VideoCombine": {}, "Apply Whisper": {}}
     assert first["object_info_sha256"] == _sha(nodes)
     assert len(list(Path(client.control).glob("*.json"))) == 1
+
+
+def _cpu_source_patch_operation(root, recipe, source, operation):
+    from astrid.core.generation.engine_runner import _HELPER_SCHEMA
+    from astrid.core.generation.engine_runner_target import dispatch
+
+    payload = {"schema": _HELPER_SCHEMA, "engine": recipe.engine, "platform": recipe.platform,
+               "root": str(root), "recipe_sha256": recipe_digest(recipe),
+               "helper_sha256": _sha(helper_manifest(recipe)), "source": source}
+    result = dispatch(operation, payload)
+    assert result["schema"] == _HELPER_SCHEMA and result["operation"] == operation
+    return result["facts"]
+
+
+def _stage_cpu_custom_source_patches(root, recipe):
+    for source in sorted({patch.source for patch in recipe.source_patches}):
+        _cpu_source_patch_operation(root, recipe, source, "apply-source-patches")
+        assert _cpu_source_patch_operation(root, recipe, source, "verify-source-patches") == {"changed": False}
+
+
+def test_cpu_custom_source_patches_before_receipt(tmp_path, monkeypatch):
+    from astrid.core.generation import engine_recipe
+    from astrid.core.generation.engine_contracts import DataRef, IntegrityError
+
+    canonical = load_recipe("comfyui", PLATFORM)
+    assert canonical.source_patches
+    sources = {source.name: source for source in canonical.sources}
+    # Independent, offline before-byte witnesses. Keep the actual packaged
+    # replacement references and after digests, not synthetic replacements.
+    before = {patch: (patch.path + "\nCPU before witness\n").encode() for patch in canonical.source_patches}
+    recipe = replace(canonical, source_patches=tuple(
+        replace(patch, sha256_before=hashlib.sha256(before[patch]).hexdigest())
+        for patch in canonical.source_patches))
+    monkeypatch.setattr(engine_recipe, "load_recipe", lambda engine, platform, **kwargs: recipe)
+    paths = {}
+    for patch, data in before.items():
+        path = tmp_path / sources[patch.source].relative_path / patch.path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        paths[patch] = path
+
+    for source in sorted({patch.source for patch in canonical.source_patches}):
+        with pytest.raises(IntegrityError, match="source patch digest mismatch"):
+            _cpu_source_patch_operation(tmp_path, recipe, source, "verify-source-patches")
+    assert all(path.read_bytes() == before[patch] for patch, path in paths.items())
+
+    _stage_cpu_custom_source_patches(tmp_path, recipe)
+    after = {}
+    for patch, path in paths.items():
+        _, expected = engine_recipe._read_ref(DataRef(patch.replacement, patch.sha256_after))
+        after[patch] = expected
+        assert path.read_bytes() == expected
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == patch.sha256_after
+    for source in sorted({patch.source for patch in canonical.source_patches}):
+        assert _cpu_source_patch_operation(tmp_path, recipe, source, "verify-source-patches") == {"changed": False}
+
+    patch = canonical.source_patches[0]
+    unexpected = b"unexpected CPU source bytes"
+    paths[patch].write_bytes(unexpected)
+    for operation in ("verify-source-patches", "apply-source-patches"):
+        with pytest.raises(IntegrityError, match="source patch digest mismatch"):
+            _cpu_source_patch_operation(tmp_path, recipe, patch.source, operation)
+        assert paths[patch].read_bytes() == unexpected
+    with pytest.raises(IntegrityError, match="source patch digest mismatch"):
+        _stage_cpu_custom_source_patches(tmp_path, recipe)
+    assert all(path.read_bytes() == (unexpected if p == patch else after[p])
+               for p, path in paths.items())
+    assert not (tmp_path / ".astrid-engine" / "install.json").exists()
 
 
 @pytest.fixture
@@ -1069,6 +1137,10 @@ def cpu_h3_install(session, monkeypatch, request):
                             "origin", spec.pin.revision], check=True, capture_output=True, timeout=180)
             subprocess.run(["git", "-C", str(checkout), "checkout", "--quiet", "--detach",
                             spec.pin.revision], check=True, capture_output=True, timeout=60)
+    if getattr(request, "include_custom_sources", False):
+        # The receipt claims an installed source, not a pristine checkout.
+        # Apply the canonical checked patches before any receipt or service.
+        _stage_cpu_custom_source_patches(root, engine_recipe.load_recipe("comfyui", PLATFORM))
     source_names = {s.name for s in original.sources}
     if not getattr(request, "include_custom_sources", False):
         source_names &= {"comfyui", "vibecomfy"}
@@ -1103,7 +1175,7 @@ recipes._read_ref=read_ref
 canonical_load_recipe=recipes.load_recipe
 no_catalog=object()
 def load_cpu_recipe(engine,platform,*,registry=no_catalog):
- if registry is no_catalog and (engine,platform)==(recipe.engine,recipe.platform):
+ if (registry is no_catalog or registry is None) and platform==recipe.platform and engine in (recipe.engine,recipe.owner+"."+recipe.engine):
   return recipe
  return canonical_load_recipe(engine,platform,registry=None if registry is no_catalog else registry)
 recipes.load_recipe=load_cpu_recipe
@@ -1681,7 +1753,7 @@ def test_converge_refuses_busy_or_pending_queue_before_stop(session, monkeypatch
     client, payload, recipe, root, mode, started = session
     _call(client, payload)
     mode.write_text(setting)
-    monkeypatch.setattr(custody.recipes, "load_recipe", lambda *_args: recipe)
+    monkeypatch.setattr(custody.recipes, "load_recipe", lambda *_args, **_kwargs: recipe)
     plan = SimpleNamespace(root=str(root), engine=recipe.engine, platform=recipe.platform,
                            recipe_sha256=client.identity["recipe_sha256"])
     context = SimpleNamespace(placement="local")
@@ -1704,7 +1776,7 @@ def _install_after_owner_stop(client, recipe, root, monkeypatch, *, timeout):
     from types import SimpleNamespace
 
     old_identity = client.identity
-    monkeypatch.setattr(custody.recipes, "load_recipe", lambda *_args: recipe)
+    monkeypatch.setattr(custody.recipes, "load_recipe", lambda *_args, **_kwargs: recipe)
     plan = SimpleNamespace(root=str(root), engine=recipe.engine, platform=recipe.platform,
                            recipe_sha256=old_identity["recipe_sha256"])
     from astrid.core.generation import engine_runner
@@ -1811,7 +1883,7 @@ def test_converge_unreachable_old_owner_retires_dead_owner(session, monkeypatch)
     client._spawned.wait(timeout=5)
     client.stop_owned = lambda **_kwargs: None
     from types import SimpleNamespace
-    monkeypatch.setattr(custody.recipes, "load_recipe", lambda *_args: recipe)
+    monkeypatch.setattr(custody.recipes, "load_recipe", lambda *_args, **_kwargs: recipe)
     plan = SimpleNamespace(root=str(root), engine=recipe.engine, platform=recipe.platform,
                            recipe_sha256=client.identity["recipe_sha256"])
     from astrid.core.generation.engine_platforms import LinuxPlatformAdapter
@@ -1881,7 +1953,7 @@ def installed_consumer(session, monkeypatch):
 
     client, payload, recipe, root, mode, started = session
     facts = _call(client, payload)
-    monkeypatch.setattr(engine_recipe, "load_recipe", lambda engine, platform: recipe)
+    monkeypatch.setattr(engine_recipe, "load_recipe", lambda engine, platform, **kwargs: recipe)
     monkeypatch.setattr(vibe, "find_repo_root", lambda: root / "runtime/vibecomfy")
     plan = plan_install(recipe, root=str(root), placement="local")
     models = engine_recipe.load_model_lock(recipe.models_lock)
@@ -2145,7 +2217,7 @@ def test_release_runs_in_live_supervisor_against_owned_child(session, monkeypatc
     from astrid.sdk.client import AstridClient
     monkeypatch.setattr(preflight, "_registered_managed_engine", lambda: {
         "owner": "astrid", "root": str(root), "endpoint": f"http://127.0.0.1:{recipe.start.port}"})
-    monkeypatch.setattr(engine_recipe, "load_recipe", lambda *args: recipe)
+    monkeypatch.setattr(engine_recipe, "load_recipe", lambda *args, **kwargs: recipe)
     result = AstridClient(remote=object()).release_generation(engine="comfyui", target="managed")
     assert result["released"] and result["models_unloaded"] and result["queue_idle"]
     assert result["vram_total_bytes"] == 24000 and result["vram_free_after_bytes"] == 20000
@@ -2205,7 +2277,7 @@ def test_stale_registration_foreign_listener_receives_no_release(session, monkey
         from astrid.sdk.client import AstridClient
         monkeypatch.setattr(preflight, "_registered_managed_engine", lambda: {
             "owner": "astrid", "root": str(root), "endpoint": f"http://127.0.0.1:{recipe.start.port}"})
-        monkeypatch.setattr(engine_recipe, "load_recipe", lambda *args: recipe)
+        monkeypatch.setattr(engine_recipe, "load_recipe", lambda *args, **kwargs: recipe)
         with pytest.raises(Exception) as error:
             AstridClient(remote=object()).release_generation(engine="comfyui", target="managed")
         assert "release_not_proven" in str(error.value) or "could not be proven" in str(error.value)

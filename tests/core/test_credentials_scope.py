@@ -20,6 +20,7 @@ PROVIDER_ENV = {
     "giphy": "GIPHY_API_KEY",
     "huggingface": "HF_TOKEN",
     "runpod": "RUNPOD_API_KEY",
+    "modal": "MODAL_TOKEN_ID",
     "wavespeed": "WAVESPEED_API_KEY",
 }
 

@@ -15,8 +15,7 @@ import pytest
 from astrid.core.element.registry import clear_default_registry_cache
 from astrid.core.element.schema import ElementValidationError, load_element_definition
 from astrid.core.rendering.contracts import SCHEMA_VERSION, RenderRequest
-from astrid.packs.rendering.rendering.renderers.ffmpeg import elements
-from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
+from astrid.packs.rendering.rendering.renderers.ffmpeg import elements, python_adapter
 from astrid.packs.rendering.rendering.renderers.ffmpeg import run as ffmpeg_run
 
 pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg unavailable")

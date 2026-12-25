@@ -546,6 +546,24 @@ def test_child_cannot_select_a_different_native_executable_or_project(tmp_path, 
         manager.close()
 
 
+def test_unqualified_lease_refusal_names_pinned_node_and_how_to_supply_it(tmp_path):
+    manager, _ = owner(tmp_path)
+    env = environment(tmp_path)
+    project = Path(env["ASTRID_REMOTION_PROJECT_DIR"])
+    (project / "package.json").write_text(json.dumps({"engines": {"node": "=20.19.4"}}))
+    env["ASTRID_NODE_EXECUTABLE"] = ""
+
+    with pytest.raises(ValueError) as error:
+        manager.lease(env, attempt=tmp_path)
+
+    message = str(error.value)
+    assert "host renderer lease requires qualified explicit project and Node" in message
+    assert "20.19.4" in message
+    assert "ASTRID_NODE_EXECUTABLE" in message
+    assert "ASTRID_REMOTION_PROJECT_DIR" in message
+    assert "astrid doctor" in message
+
+
 def test_idle_expiration_uses_original_shutdown_proof(tmp_path, monkeypatch):
     timers = Timers()
     manager, _ = owner(tmp_path, timers)

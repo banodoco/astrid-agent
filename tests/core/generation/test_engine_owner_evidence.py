@@ -11,6 +11,7 @@ import sys
 import time
 
 import pytest
+from runtime_protocol import platform
 
 from astrid.core.execution import process_group
 from astrid.core.generation import engine_custody as custody
@@ -41,11 +42,12 @@ def test_owner_process_state_distinguishes_live_and_reused_pid():
     current = process_group.process_birth_identity()
     pid = os.getpid()
     assert custody._owner_process_state({"process": {"pid": pid, "birth_id": current}}) == ("alive", "pid_start_ticks")
-    other = current.rsplit(":", 1)[0] + ":0"
+    ticks, boot, pidns = process_group.linux_birth_scope(current)
+    other = platform.linux_birth_id(str(int(ticks) + 1), boot_id=boot, pidns_inode=int(pidns))
     state, evidence = custody._owner_process_state({"process": {"pid": pid, "birth_id": other}})
     assert (state, evidence) == ("dead", "pid_start_ticks")
-    boot, ticks = current.split(":", 1)
-    changed_boot = ("0" if boot[0] != "0" else "1") + boot[1:] + ":" + ticks
+    changed_boot = platform.linux_birth_id(ticks, boot_id=("0" if boot[0] != "0" else "1") + boot[1:],
+                                          pidns_inode=int(pidns))
     assert custody._owner_process_state({"process": {"pid": pid, "birth_id": changed_boot}}) == ("dead", "boot_id")
 
 
@@ -138,13 +140,15 @@ def test_process_evidence_requires_native_flock_mount(tmp_path, monkeypatch, cap
     process = None
     pod_id = None
     if case == "boot_id":
-        boot, ticks = process_group.process_birth_identity().split(":", 1)
+        ticks, boot, pidns = process_group.linux_birth_scope(process_group.process_birth_identity())
         changed_boot = ("0" if boot[0] != "0" else "1") + boot[1:]
-        process = {"pid": os.getpid(), "birth_id": f"{changed_boot}:{ticks}"}
+        process = {"pid": os.getpid(),
+                   "birth_id": platform.linux_birth_id(ticks, boot_id=changed_boot, pidns_inode=int(pidns))}
     elif case == "pid_reuse":
         birth = process_group.process_birth_identity()
-        boot, ticks = birth.split(":", 1)
-        process = {"pid": os.getpid(), "birth_id": f"{boot}:{int(ticks) + 1}"}
+        ticks, boot, pidns = process_group.linux_birth_scope(birth)
+        process = {"pid": os.getpid(),
+                   "birth_id": platform.linux_birth_id(str(int(ticks) + 1), boot_id=boot, pidns_inode=int(pidns))}
     elif case == "reaped_child":
         child = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(30)"])
         birth = process_group.process_birth_identity(child.pid)

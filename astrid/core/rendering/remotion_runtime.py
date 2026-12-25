@@ -553,8 +553,6 @@ def _validate_remotion_worker_environment(environment: Mapping[str, str]) -> Non
 
 def _registry_context(environment: Mapping[str, str], *, generator: bool) -> dict[str, str]:
     from astrid.core.subprocess_env import _SAFE_BASE_ENV, _WINDOWS_BASE_ENV
-    if _installed_registry_profile(environment) and any(environment.get(name) for name in ('PYTHONPATH', ASTRID_PACKS_PATH)):
-        raise RemotionValidationError('installed registry discovery refuses explicit import or pack roots')
     keys = set(_SAFE_BASE_ENV) | {'ASTRID_HOST_EXECUTION_PROFILE', 'ASTRID_PACKS_PATH',
                                   TIMELINE_SCHEMA_PYTHONPATH_ENV, NODE_EXECUTABLE_ENV}
     if sys.platform == 'win32':
@@ -577,7 +575,13 @@ def _registry_context(environment: Mapping[str, str], *, generator: bool) -> dic
             raise RemotionValidationError(f'{name} must be an absolute launch-known path')
     if context.get('PYTHONPATH') and any(not raw or not Path(raw).is_absolute() for raw in context['PYTHONPATH'].split(os.pathsep)):
         raise RemotionValidationError('PYTHONPATH must contain absolute paths; remove empty or relative entries')
-    return _normalize_registry_selectors(context)
+    context = _normalize_registry_selectors(context)
+    # Installed discovery refuses only roots that survive normalization:
+    # spellings that restate the selected tree or built-in/managed packs
+    # select the same corpus as their absence (see _normalize_registry_selectors).
+    if _installed_registry_profile(environment) and any(context.get(name) for name in ('PYTHONPATH', ASTRID_PACKS_PATH)):
+        raise RemotionValidationError('installed registry discovery refuses explicit import or pack roots')
+    return context
 
 
 def _resolved_path_text(raw: str) -> str:
@@ -658,10 +662,24 @@ def _refuse_git_config_indirection(paths: list[Path]) -> None:
             raise RemotionValidationError('registry validation refuses unqualified Git include indirection')
 
 
-def _managed_registry_configuration() -> tuple[list[str], list[Path]]:
-    """Locate config from unverified records; acquire no Git result authority."""
+# Ordinary Git metadata that binds the selected commit: refs resolve the
+# content-addressed objects, so walking .git/objects (gigabytes of packfiles)
+# would bind nothing these names do not already bind.
+_GIT_METADATA_NAMES = ('HEAD', 'index', 'packed-refs', 'config', 'config.worktree')
+
+
+def _git_metadata_files(git_dir: Path) -> list[Path]:
+    """Bounded Git metadata for one checkout; never the object store."""
+    files = [git_dir / name for name in _GIT_METADATA_NAMES]
+    refs = git_dir / 'refs'
+    if refs.is_dir():
+        files.extend(sorted(path for path in refs.rglob('*') if path.is_file()))
+    return files
+
+
+def _managed_registry_configuration() -> list[Path]:
+    """Bounded managed Git metadata from unverified records; acquire no Git result authority."""
     from astrid.core.pack.source_setup import active_source_inventory
-    roots: list[str] = []
     files: list[Path] = []
     for source in active_source_inventory(verify=False).sources:
         checkout = Path(source.pack_root)
@@ -673,11 +691,9 @@ def _managed_registry_configuration() -> tuple[list[str], list[Path]]:
             raise RemotionValidationError('managed Git directory indirection is unsupported')
         if (git_dir / 'commondir').exists():
             raise RemotionValidationError('managed Git common-directory indirection is unsupported')
-        configs = [git_dir / 'config', git_dir / 'config.worktree']
-        _refuse_git_config_indirection(configs)
-        roots.append(str(git_dir))
-        files.extend(configs)
-    return roots, files
+        _refuse_git_config_indirection([git_dir / 'config', git_dir / 'config.worktree'])
+        files.extend(_git_metadata_files(git_dir))
+    return files
 
 
 def _registry_observation() -> dict[str, Any]:
@@ -700,11 +716,13 @@ def _registry_observation() -> dict[str, Any]:
         )
     config_files = _registry_config_files(os.environ)
     _refuse_git_config_indirection(config_files)
-    managed_git_roots, managed_config_files = _managed_registry_configuration()
+    managed_git_files = _managed_registry_configuration()
+    from astrid.core.rendering import _effect_registry
     clear_default_registry_cache()
-    registry = generator._element_registry()
-    state = generator.compute_generated_registry_state(registry=registry)  # include_local=True
-    render_pack_roots = generator.render_pack_roots(registry=registry, include_aliases=True)
+    with _effect_registry.recording_read_digests() as read_digests:
+        registry = generator._element_registry()
+        state = generator.compute_generated_registry_state(registry=registry)  # include_local=True
+        render_pack_roots = generator.render_pack_roots(registry=registry, include_aliases=True)
     inventory = active_source_inventory(verify=True)
     packs = discover_pack_metadata(project_root=generator.TOOLS_DIR)
     roots = [str(Path(astrid.__file__).resolve().parent / 'packs')]
@@ -714,14 +732,12 @@ def _registry_observation() -> dict[str, Any]:
             root = Path(raw).expanduser()
             roots.append(str(root if root.is_absolute() else Path(generator.TOOLS_DIR) / root))
     roots.extend(str(pack.pack_dir) for pack in packs)
-    # Only ordinary Git directories qualified before any verified discovery.
-    roots.extend(managed_git_roots)
     files = sorted({str(Path(value).resolve()) for module in tuple(sys.modules.values())
                     for value in (getattr(module, '__file__', None), getattr(module, '__cached__', None))
                     if value and Path(value).is_file()})
     package_roots = sorted({str(Path(value).resolve()) for module in tuple(sys.modules.values())
                             for value in getattr(module, '__path__', ()) if Path(value).is_dir()})
-    optional_files = [str(source_state_path()), *(str(path) for path in (*config_files, *managed_config_files))]
+    optional_files = [str(source_state_path()), *(str(path) for path in (*config_files, *managed_git_files))]
     git = shutil.which('git')
     if inventory.sources and not git:
         raise RemotionValidationError('managed registry corpus requires the selected Git executable')
@@ -742,6 +758,7 @@ def _registry_observation() -> dict[str, Any]:
             'runtime_origin': __file__,
             **dependency_origins,
             'managed_inventory_identity': inventory.identity,
+            'read_digests': read_digests,
             'lock_path': str(lock._resolved_lock_path()),
             'startup': {'executable': sys.executable, 'prefix': sys.prefix, 'base_prefix': sys.base_prefix}}
 
@@ -785,6 +802,17 @@ def _registry_inputs(observation: Mapping[str, Any], *, digest_memo: dict | None
         # Single-probe fence: nothing the probe read may have changed since it started.
         for path in unique.values():
             if path.suffix != '.pyc' and max(path.stat().st_mtime_ns, path.stat().st_ctime_ns) > changed_after_ns:
+                raise RemotionValidationError('registry corpus changed during owned discovery')
+        # Content fence (coarse timestamps): what the probe read must still be on disk.
+        read_digests = observation.get('read_digests')
+        if not isinstance(read_digests, Mapping):
+            raise RemotionValidationError('registry discovery returned no read digests')
+        for raw, read_digest in read_digests.items():
+            try:
+                current = hashlib.sha256(Path(raw).read_bytes()).hexdigest()
+            except OSError:
+                current = None
+            if current != read_digest:
                 raise RemotionValidationError('registry corpus changed during owned discovery')
     bindings = [_file_binding(unique[key], digest_memo=digest_memo) for key in sorted(unique)]
     return {'inventory': inventory, 'render_pack_roots': observation.get('render_pack_roots', []),
@@ -875,6 +903,9 @@ def _registry_probe(environment: Mapping[str, str], python: str, *, generator: b
                     installed_source: tuple[str, str] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     from astrid.packs.rendering.rendering.renderers.remotion import run
     installed = installed_source is not None or _installed_registry_profile(environment)
+    # Same collapse as _registry_context: restatements of the selected tree
+    # or built-in/managed packs are not explicit foreign roots.
+    environment = _normalize_registry_selectors(dict(environment))
     if installed and environment.get('PYTHONPATH'):
         raise RemotionValidationError('installed registry discovery refuses PYTHONPATH')
     if installed and environment.get(ASTRID_PACKS_PATH):
@@ -1026,7 +1057,7 @@ def _settle_registries(project: Path, contexts: Mapping[str, Any], python: str, 
         raise RemotionValidationError('settled registry four-file readback differs')
     bindings = [_file_binding(path) for path in (*output_paths, project / run._REGISTRY_STATE_PATH)]
     for item in probes.values():
-        if _registry_inputs(item['observation']) != item['inputs']:
+        if _registry_inputs(item['observation'], digest_memo=digest_memo) != item['inputs']:
             raise RemotionValidationError('registry corpus changed during owned generator settling')
     for item in selected.values():
         item.update(outputs=bindings, expected_state=expected, generator_wait=generator_wait)
@@ -1034,19 +1065,17 @@ def _settle_registries(project: Path, contexts: Mapping[str, Any], python: str, 
 
 
 def _transport_projection(environment: Mapping[str, str]) -> dict[str, str]:
-    """The rendering transport's child environment for one staged launch context.
+    """Project a launch context the way the rendering transport re-derives it.
 
-    The transport applies ``build_child_subprocess_env`` again, so launch
-    validation qualifies that exact projection. Selected-pack custody
-    (``ASTRID_SELECTED_PACK_MAP`` and ``ASTRID_VERIFIED_PACK_RELOCATIONS``) is
-    read from the real inherited environment, never from a staged overlay, so it
-    is dropped before projecting: a launch context that carried the selected map
-    otherwise collided with ``os.environ`` custody and validation refused a
-    value the host never owned. The custody gate itself is unchanged.
+    Selected pack custody is parent-owned: build_child_subprocess_env
+    re-derives the pair from the live process and refuses a base or parent that
+    restates it with a different value. Strip the pair here, so a launch
+    context that carries its own custody map is qualified through that
+    re-derivation instead of failing the launch.
     """
     from astrid.core.subprocess_env import _PACK_CUSTODY_ENV, build_child_subprocess_env
-    staged = {key: value for key, value in environment.items() if key not in _PACK_CUSTODY_ENV}
-    return build_child_subprocess_env(base=staged, parent=staged)
+    stripped = {key: value for key, value in environment.items() if key not in _PACK_CUSTODY_ENV}
+    return build_child_subprocess_env(base=stripped, parent=stripped)
 
 
 @_validation_timing("launch_transaction")
@@ -1071,7 +1100,8 @@ def _prepare_remotion_validation_locked(*, artifact_directory: Path, host_enviro
     project = Path(project_raw).resolve(strict=True)
     # Rendering transport applies this same filter again. Qualify its exact
     # projection alongside the parent consumer; do not propagate loader keys.
-    contexts = {role: [candidate for environment in ([values] if isinstance(values, Mapping) else values)
+    contexts = {role: [candidate
+                       for environment in ([values] if isinstance(values, Mapping) else values)
                        for candidate in (dict(environment), _transport_projection(environment))]
                 for role, values in contexts.items()}
     registries = _settle_registries(project, contexts, python_executable,
@@ -1213,7 +1243,7 @@ def _prepare_remotion_validation_locked(*, artifact_directory: Path, host_enviro
             for side in ('renderer',):
                 for receipt in registry[side]['original_waits'].values():
                     _require_completed_probe(receipt, phase='registry_discovery')
-                if _registry_inputs(registry[side]['observation']) != registry[side]['inputs']:
+                if _registry_inputs(registry[side]['observation'], digest_memo=digest_memo) != registry[side]['inputs']:
                     raise RemotionValidationError('settled corpus changed before readiness publication')
     for proof_key, proof in proofs.items():
         if _runtime_inputs(project, proof_environments[proof_key], python_executable, proof['closure'], digest_memo=digest_memo) != proof['inputs']:
@@ -1368,7 +1398,9 @@ def _validated_runtime(project_dir: Path, *, environment: Mapping[str, str] | No
             raise RemotionValidationError("runtime validation lacks completed original probe custody")
         return entry
     except (OSError, KeyError, ValueError, TypeError) as exc:
-        raise RemotionValidationError("missing or invalid launch validation; explicit owned validation required") from exc
+        raise RemotionValidationError(
+            "missing or invalid launch validation; explicit owned validation required: "
+            "restart the Astrid Runtime after installing or changing the Remotion packages, then retry") from exc
 
 def _configured_node_executable(environment: Mapping[str, str] | None = None) -> tuple[Path | None, str | None]:
     source = os.environ if environment is None else environment

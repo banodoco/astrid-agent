@@ -33,7 +33,6 @@ from astrid.core.registry import CapabilityRegistry, RegistryError
 
 from .contracts import RENDERER_ALIASES, FinalizerManifest, PlannerManifest, RendererManifest
 
-
 ManifestT = TypeVar("ManifestT", RendererManifest, PlannerManifest, FinalizerManifest)
 
 _FACADE_EXECUTOR_ID = "rendering.render"

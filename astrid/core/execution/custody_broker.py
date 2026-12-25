@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -89,6 +90,125 @@ def _candidate_observation_evidence(observation: Mapping[str, Any] | None) -> di
     if observation.get("outcome") == "OBSERVATION_ERROR":
         evidence["error_type"] = type(observation.get("error")).__name__
     return evidence
+
+
+def _descendant_identity_evidence(pid: int, birth: str, observations, failure_commands) -> dict[str, Any]:
+    """Cheap identity facts already observed for one failed capture; no new I/O.
+
+    Executable/argv are copied only from correlation-proved command evidence
+    (classification MATCHED_PRE_POST_CENSUS_METADATA over a BRACKETED_METADATA
+    observation); uncorrelated raw metadata never contributes argv. Accepts a
+    correlated failure-command-observations mapping or an exception carrying
+    one under ``failure_command_observations``.
+    """
+    name = None
+    if isinstance(observations, Mapping):
+        for key in ("pre", "post"):
+            observed = observations.get(key)
+            if not isinstance(observed, Mapping):
+                continue
+            executable = observed.get("executable_observation")
+            if name is None and isinstance(executable, Mapping) and isinstance(executable.get("name"), str):
+                name = executable["name"]
+            native = observed.get("native")
+            if name is None and isinstance(native, Mapping) and isinstance(native.get("executable_name"), str):
+                name = native["executable_name"]
+    executable_path = None
+    argv = None
+    classification = None
+    if isinstance(failure_commands, Mapping):
+        target = failure_commands.get("target")
+    else:
+        raw_commands = getattr(failure_commands, "failure_command_observations", None)
+        target = raw_commands.get("target") if isinstance(raw_commands, Mapping) else None
+    if isinstance(target, Mapping):
+        if isinstance(target.get("classification"), str):
+            classification = target["classification"]
+        observation = target.get("observation")
+        if (classification == "MATCHED_PRE_POST_CENSUS_METADATA"
+                and isinstance(observation, Mapping)
+                and observation.get("outcome") == "BRACKETED_METADATA"):
+            metadata = observation.get("metadata_first")
+            if isinstance(metadata, Mapping):
+                if isinstance(metadata.get("executable"), str):
+                    executable_path = metadata["executable"]
+                if isinstance(metadata.get("argv"), list):
+                    argv = list(metadata["argv"])
+    return {"pid": pid, "birth_id": birth, "executable_name": name,
+            "executable": executable_path, "argv": argv,
+            "classification": classification, "authority": "NONE"}
+
+
+def _transient_capture_failure(error, capture, observations) -> bool:
+    """Qualified transient token-capture failure with the candidate LIVE both sides."""
+    if getattr(error, "registration_stage", None) != "token-capture":
+        return False
+    cause = error.__cause__
+    if type(cause) is not NativeTokenCaptureError:
+        return False
+    if getattr(cause, "port_release_error", None) is not None:
+        return False
+    if not isinstance(capture, Mapping) or not isinstance(observations, Mapping):
+        return False
+    pre, post = observations.get("pre"), observations.get("post")
+    if not (isinstance(pre, Mapping) and isinstance(post, Mapping)
+            and pre.get("outcome") == post.get("outcome") == "LIVE"):
+        return False
+    substage, kern_return = capture.get("substage"), capture.get("kern_return")
+    if type(kern_return) is not int:
+        return False
+    if substage == "task_name_for_pid":
+        return kern_return == 5 and capture.get("port_acquired") is False
+    if substage == "pid_for_task":
+        return (kern_return == 5 and capture.get("port_acquired") is True
+                and capture.get("port_release_succeeded") is True)
+    if substage == "task_info_first":
+        return (capture.get("port_acquired") is True
+                and capture.get("port_release_succeeded") is True
+                and (kern_return == 0x10000003
+                     or (kern_return == 4 and type(capture.get("count")) is int
+                         and capture["count"] == TASK_AUDIT_TOKEN_COUNT)))
+    return False
+
+
+def _run_capture_retry_attempts(custody, *, pid, birth, fresh, root_pid, root_handle, actor,
+                                previously_admitted, census_round, new_absences, row, transaction,
+                                decision) -> None:
+    """Bounded synchronous capture retries under the same LIVE/ancestry fences.
+
+    Up to three attempts, sleeping a short backoff between them, and only while
+    the failure stays transient and the next backoff fits the transaction
+    deadline. Records each failed attempt on the retry decision.
+    """
+    for attempt in range(1, 4):
+        if attempt > 1:
+            time.sleep(0.05 * (attempt - 1))
+        prior_failures = len(getattr(custody, "_capture_failure_observations", []))
+        try:
+            custody._register_census_candidate(pid, birth, census=fresh,
+                root_pid=root_pid, root_handle=root_handle, actor=actor,
+                previously_admitted=previously_admitted, census_round=census_round,
+                new_absences=new_absences, _capture_retry=True, _retry_expected=row,
+                _transaction=transaction)
+        except CustodyError as retry_capture_error:
+            next_cause = retry_capture_error.__cause__
+            next_capture = getattr(next_cause, "capture_failure", None)
+            next_observations = getattr(next_cause, "candidate_observations", None)
+            attempt_failures = getattr(custody, "_capture_failure_observations", [])[prior_failures:]
+            inner = attempt_failures[-1] if attempt_failures else None
+            inner_commands = inner.get("failure_command_observations") if isinstance(inner, Mapping) else None
+            decision["attempts"].append({
+                "attempt": attempt, "outcome": "CAPTURE_FAILED",
+                "capture_failure": dict(next_capture) if isinstance(next_capture, Mapping) else None,
+                "descendant_identity": _descendant_identity_evidence(pid, birth, next_observations, inner_commands),
+            })
+            if attempt < 3 and _transient_capture_failure(retry_capture_error, next_capture, next_observations):
+                # Skip remaining attempts when the next backoff would pass the
+                # transaction deadline.
+                if transaction is None or transaction.deadline - time.monotonic() >= 0.05 * attempt:
+                    continue
+            raise
+        break
 
 
 class _PostTokenCandidateTerminal(CustodyError):
@@ -585,7 +705,19 @@ def _token_from_words(words: Sequence[int]) -> _AuditToken:
     return token
 
 
+def _linux_binding_call(operation: str, *args, **kwargs):
+    """Call the shared Linux provider without manufacturing native authority."""
+    from runtime_protocol import process_binding
+
+    try:
+        return getattr(process_binding, operation)(*args, **kwargs)
+    except (process_binding.ProcessBindingError, OSError) as exc:
+        raise CustodyError(str(exc)) from exc
+
+
 def audit_token_details(words: Sequence[int]) -> dict[str, object]:
+    if sys.platform.startswith("linux"):
+        return _linux_binding_call("details", words)
     if sys.platform != "darwin":
         raise CustodyError("Darwin audit-token custody is unavailable")
     token = _token_from_words(words)
@@ -604,6 +736,9 @@ def audit_token_details(words: Sequence[int]) -> dict[str, object]:
 
 
 def _peer_token(connection: socket.socket) -> dict[str, object]:
+    if sys.platform.startswith("linux"):
+        # Compatible observation only, never the authority used for adoption.
+        return _linux_binding_call("peer_token", connection)
     if sys.platform != "darwin":
         raise CustodyError("Darwin audit-token custody is unavailable")
     raw = connection.getsockopt(SOL_LOCAL, LOCAL_PEERTOKEN, TOKEN_BYTES)
@@ -615,8 +750,10 @@ def _peer_token(connection: socket.socket) -> dict[str, object]:
 
 
 def current_process_audit_token(pid: int) -> dict[str, object]:
-    """Read one live process token through a retained Mach task-name port."""
+    """Observe a native token; Linux token bytes alone confer no custody."""
 
+    if sys.platform.startswith("linux"):
+        return _linux_binding_call("token", pid)
     if sys.platform != "darwin" or int(pid) <= 0:
         raise CustodyError("Darwin audit-token custody is unavailable")
     library = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
@@ -686,7 +823,12 @@ def current_process_audit_token(pid: int) -> dict[str, object]:
                 raise release_error
 
 
-def signal_audit_token(words: Sequence[int], signum: int) -> None:
+def signal_audit_token(words: Sequence[int], signum: int, *, authority=None) -> None:
+    if sys.platform.startswith("linux"):
+        # The selected target must already own its independent native handle.
+        # An authenticated actor or a serialized token is not that handle.
+        _linux_binding_call("signal", words, signum, authority=authority)
+        return
     if int(signum) not in _admitted_signals():
         raise CustodyError("custody signal is outside the admitted set")
     if sys.platform != "darwin":
@@ -875,14 +1017,16 @@ def _incarnation(identity: Mapping[str, object], token: Mapping[str, object]) ->
 class AuthenticatedCleanupActor:
     """An actor pinned from our own kernel identity or a retained private peer.
 
-    RPC payloads never construct this object. The retained channel (or our own
-    process) supplies the token again at each use, including replay.
+    RPC payloads never construct this object. On Linux the original peer's
+    retained provider reference supplies its verified token at every use.
+    Darwin keeps its existing channel contract pending its native migration.
     """
 
     def __init__(self, token_reader: Callable[[], Mapping[str, object]],
                  identity_provider: Callable[[int], Mapping[str, object] | None]) -> None:
         self._token_reader = token_reader
         self._identity_provider = identity_provider
+        self._native_close: weakref.finalize | None = None
         token = dict(token_reader())
         identity = identity_provider(int(token.get("pid", 0)))
         if identity is None:
@@ -897,14 +1041,86 @@ class AuthenticatedCleanupActor:
     @classmethod
     def private_peer(cls, channel: socket.socket,
                      *, identity_provider: Callable[[int], Mapping[str, object] | None] | None = None) -> AuthenticatedCleanupActor:
-        return cls(lambda: _peer_token(channel), identity_provider or default_process_identity)
+        if not sys.platform.startswith("linux"):
+            return cls(lambda: _peer_token(channel), identity_provider or default_process_identity)
+        retained = _linux_binding_call("retain_peer", channel)
+        try:
+            def verified_token():
+                from runtime_protocol import process_binding
+
+                try:
+                    return retained.verify()
+                except (process_binding.ProcessBindingError, OSError) as exc:
+                    raise CustodyError(str(exc)) from exc
+
+            actor = cls(verified_token, identity_provider or default_process_identity)
+            # Independent canonical identity must agree with the original pin.
+            # A peercred-only observation refuses on the very first verify().
+            try:
+                retained.verify(actor._pinned)
+            except (OSError, RuntimeError) as exc:
+                from runtime_protocol import process_binding
+                if isinstance(exc, (OSError, process_binding.ProcessBindingError)):
+                    raise CustodyError(str(exc)) from exc
+                raise
+            actor._native_close = weakref.finalize(actor, retained.close)
+            return actor
+        except BaseException as error:
+            try:
+                retained.close()
+            except (OSError, RuntimeError) as close_error:
+                error.add_note(f"native peer close also failed: {close_error}")
+            raise
 
     def verify(self) -> dict[str, object]:
+        if self._native_close is not None and not self._native_close.alive:
+            raise CustodyError("retained cleanup actor is closed")
         token = dict(self._token_reader())
         identity = self._identity_provider(int(self._pinned["pid"]))
         if identity is None or _incarnation(identity, token) != self._pinned:
             raise CustodyError("designated cleanup actor incarnation changed or is unknown")
         return dict(self._pinned)
+
+    def close(self) -> None:
+        if self._native_close is not None:
+            self._native_close()
+
+    def __enter__(self) -> AuthenticatedCleanupActor:
+        return self
+
+    def __exit__(self, _kind, primary, _tb) -> None:
+        try:
+            self.close()
+        except (OSError, RuntimeError) as close_error:
+            if primary is None:
+                raise
+            primary.add_note(f"native peer close also failed: {close_error}")
+
+
+def verify_control_peer(actor: AuthenticatedCleanupActor | None, frame: Mapping[str, object]) -> None:
+    """Refuse host-control work that is not from the retained original Runtime peer."""
+    if actor is None or not sys.platform.startswith("linux"):
+        return
+    verified = actor.verify()
+    if frame.get("command") == "prepare_local_execution":
+        owner = frame.get("runtime_owner")
+        if not isinstance(owner, Mapping) or any(
+                owner.get(key) != verified.get(key) or type(owner.get(key)) is not type(verified.get(key))
+                for key in ("pid", "uid", "birth_id")):
+            raise CustodyError("local preparation is not from original Runtime peer")
+
+
+def release_control_peer(actor: object, error: BaseException | None) -> BaseException | None:
+    """Close the retained peer, folding a close failure into the caller's control error."""
+    if not isinstance(actor, AuthenticatedCleanupActor):
+        return error
+    try:
+        actor.close()
+    except (OSError, RuntimeError) as close_error:
+        if error is None:
+            return close_error
+        error.add_note(f"native peer close also failed: {close_error}")
+    return error
 
 
 class RetainedChildActor:
@@ -1582,6 +1798,8 @@ def default_process_identity(pid: int, *, timeout: float = 1.0) -> dict[str, obj
 
     if timeout <= 0:
         raise CustodyError("process identity observation deadline expired")
+    if sys.platform.startswith("linux"):
+        return _linux_binding_call("identity", pid, timeout=timeout)
     if sys.platform == "win32":
         return platform.process_identity(pid)
     if sys.platform == "darwin":
@@ -2948,15 +3166,15 @@ def _checked_pid_target(pid: int, birth: str, *, held: bool) -> _CheckedPidTarge
     identity = platform.process_identity(pid)
     if identity is None:
         return None
-    # Agent records boot UUID:start ticks; Runtime also captures the target's
-    # PID namespace. Require the complete, unambiguous native scope at admission
-    # and agree on BOTH Agent fields. Tick-only evidence cannot prove the boot.
+    # Agent and Runtime record the same canonical scoped birth; require the
+    # complete, unambiguous native scope at admission and an exact agreement.
+    # Tick-only or boot-only evidence cannot prove the boot or the namespace.
     runtime_birth = identity.get("birth_id")
     scoped = (
         re.fullmatch(r"proc-start-ticks:([0-9]+);boot:([^;:]+);pidns:[1-9][0-9]*", runtime_birth)
         if isinstance(runtime_birth, str) else None
     )
-    if scoped is None or f"{scoped[2]}:{scoped[1]}" != birth:
+    if scoped is None or runtime_birth != birth:
         return None
     # Keep every scope for Runtime's exact recheck immediately before signalling;
     # a changed or unreadable boot/namespace must never become signal authority.
@@ -3569,6 +3787,7 @@ class ProcessCustody:
                                                         new_absences=new_absences,
                                                         fresh_census=fresh_census,
                                                         retry_admissions=retry_admissions,
+                                                        _transaction=transaction,
                                                         _first_observed_row=(entry['row'] if entry['sample'] > 0
                                                                             or sample_number > entry['sample'] else None))
                         entry['handled'] = True
@@ -3600,7 +3819,7 @@ class ProcessCustody:
     def _register_census_candidate(self, pid, birth, *, census, root_pid, root_handle,
                                    actor, previously_admitted, census_round, new_absences,
                                    fresh_census=None, retry_admissions=None, _capture_retry=False,
-                                   _retry_expected=None, _first_observed_row=None):
+                                   _retry_expected=None, _first_observed_row=None, _transaction=None):
         try:
             observation = ordinary_candidate_observation(pid) if pid not in self._handles else None
             if (_first_observed_row is not None and observation is not None
@@ -3625,6 +3844,7 @@ class ProcessCustody:
             cause = error.__cause__
             capture = getattr(cause, "capture_failure", None)
             observations = getattr(cause, "candidate_observations", None)
+            diagnostic = None
             if isinstance(cause, NativeTokenCaptureError) and observations is not None:
                 census_fields = ("pid", "uid", "birth_id", "parent_pid", "pgid", "status", "start_sec", "start_usec")
                 diagnostic = {"pid": pid, "birth_id": birth, "capture_failure": capture,
@@ -3667,46 +3887,32 @@ class ProcessCustody:
                             "classification": "UNPROVED", "authority": "NONE",
                             "error_type": type(diagnostic_error).__name__,
                         }
+                diagnostic["descendant_identity"] = _descendant_identity_evidence(
+                    pid, birth, observations, diagnostic.get("failure_command_observations"))
                 self._capture_failure_observations = getattr(self, "_capture_failure_observations", []) + [diagnostic]
                 try:
                     self._write_observed_containment()
                 except BaseException as persistence_error:
                     error.evidence_error_type = type(persistence_error).__name__
                     raise CustodyError("capture-failure diagnostic persistence failed") from error
-            # One synchronous retry can acquire actual authority; it never defers
-            # an uncaptured process to another census or grants numeric authority.
+            # Bounded synchronous retries can acquire actual authority; they never
+            # defer an uncaptured process to another census or grant numeric
+            # authority. A LIVE unknown process still blocks terminal disposition.
             if _capture_retry:
                 raise
             later_terminal_observation = None
             later_terminal_census = None
-            # Reacquire once under the same precise LIVE and ancestry fences.
+            # Reacquire under the same precise LIVE and ancestry fences, up to
+            # three attempts with a short backoff between them.
             # KERN_FAILURE at pid_for_task carries no identity or exit evidence.
             if (fresh_census is not None and retry_admissions is not None
-                    and getattr(error, 'registration_stage', None) == 'token-capture'
-                    and type(cause) is NativeTokenCaptureError
-                    and isinstance(capture, Mapping) and isinstance(observations, Mapping)
-                    and isinstance(observations.get('pre'), Mapping)
-                    and isinstance(observations.get('post'), Mapping)
-                    and observations['pre'].get('outcome') == observations['post'].get('outcome') == 'LIVE'
-                    and type(capture.get('kern_return')) is int
-                    and ((capture.get('substage') == 'task_info_first'
-                          and (capture['kern_return'] == 0x10000003
-                               or (capture['kern_return'] == 4
-                                   and type(capture.get('count')) is int
-                                   and capture['count'] == TASK_AUDIT_TOKEN_COUNT))
-                          and capture.get('port_acquired') is True
-                          and capture.get('port_release_succeeded') is True)
-                         or (capture.get('substage') == 'pid_for_task'
-                             and capture['kern_return'] == 5
-                             and capture.get('port_acquired') is True
-                             and capture.get('port_release_succeeded') is True)
-                         or (capture.get('substage') == 'task_name_for_pid'
-                             and capture['kern_return'] == 5
-                             and capture.get('port_acquired') is False))
-                    and getattr(cause, 'port_release_error', None) is None):
+                    and _transient_capture_failure(error, capture, observations)):
                 decision = {"version": "astrid.capture-retry-decision/v1", "authority": "NONE",
                             "stage": "initial-eligibility", "outcome": "ENTERED",
-                            "retry_registration_started": False}
+                            "retry_registration_started": False,
+                            "descendant_identity": diagnostic.get("descendant_identity") if isinstance(diagnostic, Mapping) else None,
+                            "capture_failure": dict(capture) if isinstance(capture, Mapping) else None,
+                            "attempts": []}
                 # Augment the already durable original failure, never replace
                 # its observations or infer authority from diagnostic fields.
                 diagnostic["retry_decision"] = decision
@@ -3822,10 +4028,12 @@ class ProcessCustody:
                                     or not fence('retry-pre.identity', retry_pre.get('identity') == pre.get('identity'))):
                                 raise
                             decision.update(stage='retry-registration', retry_registration_started=True)
-                            self._register_census_candidate(pid, birth, census=fresh,
-                                root_pid=root_pid, root_handle=root_handle, actor=actor,
+                            _run_capture_retry_attempts(
+                                self, pid=pid, birth=birth, fresh=fresh, root_pid=root_pid,
+                                root_handle=root_handle, actor=actor,
                                 previously_admitted=previously_admitted, census_round=census_round,
-                                new_absences=new_absences, _capture_retry=True, _retry_expected=row)
+                                new_absences=new_absences, row=row, transaction=_transaction,
+                                decision=decision)
                             decision['stage'] = 'post-retry-owner'
                             if (not fence('post-retry.actor', self.actor.verify() == actor)
                                     or not fence('post-retry.root-handle', self._handles.get(root_pid) == root_handle)):
@@ -3891,7 +4099,11 @@ class ProcessCustody:
                 pre, post = terminal_observations["pre"], terminal_observations["post"]
                 fields = ("pid", "uid", "start_sec", "start_usec")
                 if isinstance(post, Mapping) and post.get("outcome") == "LIVE":
-                    raise CustodyError("post-capture candidate is LIVE; terminal disposition is ineligible") from error
+                    # A LIVE unknown process still blocks terminal disposition.
+                    live_error = CustodyError("post-capture candidate is LIVE; terminal disposition is ineligible")
+                    live_error.descendant_identity = diagnostic.get("descendant_identity") if isinstance(diagnostic, Mapping) else None
+                    live_error.capture_failure = dict(capture) if isinstance(capture, Mapping) else capture
+                    raise live_error from error
                 if (not isinstance(pre, Mapping) or pre.get("outcome") != "LIVE"
                         or not isinstance(pre.get("native"), Mapping)
                         or any(type(pre["native"].get(k)) is not int or type(row.get(k)) is not int

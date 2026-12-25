@@ -19,7 +19,7 @@ from pathlib import Path
 
 SAVE_KEYS = {"SaveImage": "images", "PreviewImage": "images", "SaveAudio": "audio", "SaveAudioMP3": "audio",
              "SaveAudioOpus": "audio", "PreviewAudio": "audio", "VHS_VideoCombine": "gifs", "SaveVideo": "images",
-             "MiniMaxH3StreamLiveExtensionAVToVHS": "gifs"}
+             "MiniMaxH3StreamLiveExtensionAVToVHS": "gifs", "VibeComfySaveTranscript": "images"}
 MODEL_EXT = (".safetensors", ".gguf", ".pth", ".ckpt", ".pt", ".bin", ".sft")
 # loader field -> models folder the stand-in pod keeps those files in
 FOLDERS = {"unet_name": "diffusion_models", "vae_name": "vae", "clip_name": "text_encoders",
@@ -81,6 +81,13 @@ def real_class(name: str, extra: dict | None = None) -> dict:
         if "input" in row:
             return row
     row = (extra or {}).get(name) or _snapshots().get(name)
+    if row is None and name == "VibeComfySaveTranscript":
+        # This shipped node lives in the pinned package, outside its schema cache.
+        from vibecomfy.comfy_nodes.transcript_output import VibeComfySaveTranscript
+        row = {"inputs": VibeComfySaveTranscript.INPUT_TYPES(),
+               "output": list(VibeComfySaveTranscript.RETURN_TYPES),
+               "output_node": VibeComfySaveTranscript.OUTPUT_NODE,
+               "category": VibeComfySaveTranscript.CATEGORY}
     if row is None:
         raise KeyError(f"no packaged object_info for {name}")
     inputs = row["inputs"]
@@ -193,6 +200,9 @@ def validate_prompt(graph: dict, info: dict) -> dict:
 @lru_cache(maxsize=None)
 def _media(kind: str) -> tuple[bytes, str, str]:
     """(bytes, extension, mime) of a tiny real file of the output type."""
+    if kind == "transcript":
+        # The pinned VibeComfySaveTranscript.save writes [text, segments, words].
+        return json.dumps(["CPU transcript", [], []]).encode(), "json", "application/json"
     import tempfile
     with tempfile.TemporaryDirectory() as scratch:
         if kind == "images":
@@ -259,6 +269,8 @@ class PodComfy:
             if key is None:
                 continue
             kind = {"images": "images", "audio": "audio", "gifs": "video"}[key]
+            if node["class_type"] == "VibeComfySaveTranscript":
+                kind = "transcript"
             data, ext, mime = _media("video_h3" if kind == "video" and getattr(self, "h3_output", False) else kind)
             name = f"{prompt_id}-{node_id}.{ext}"
             self.outputs[name] = (data, mime)

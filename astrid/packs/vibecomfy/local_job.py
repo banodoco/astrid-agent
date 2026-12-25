@@ -47,10 +47,12 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
     import time
 
     from astrid.core.generation.engine_contracts import DeadlineExceeded
-    from astrid.core.generation.managed_preparation import (
-        ManagedEnginePreparation,
-        preparation_scope,
+    from astrid.core.generation.engine_preparation import (
+        BAKED_MANIFEST_ENV,
+        PREPARATION_ENV,
+        engine_preparation_for,
     )
+    from astrid.core.generation.managed_preparation import preparation_scope
     from astrid.core.generation.target_inventory import POD_STOP
     from astrid.packs.vibecomfy.actions.run import run as run_action
     from astrid.packs.vibecomfy.production_engine import (
@@ -142,7 +144,11 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
         staged_assets = None
         staged_assets_digest = None
         if expected_execution_inputs is not None:
-            from astrid.packs.vibecomfy.asset_manifest import read_archive_bytes, resolve_inputs
+            from astrid.packs.vibecomfy.asset_manifest import (
+                execution_asset_identity,
+                read_archive_bytes,
+                resolve_inputs,
+            )
 
             if expected_execution_identity is None:
                 raise JobInputError("admitted execution inputs require an execution member identity")
@@ -165,7 +171,7 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
                     archive_bytes = source_archive.read_bytes()
                     archive = read_archive_bytes(archive_bytes)
                     asset_identities = {
-                        row["binding"]: {"sha256": row["sha256"], "size": row["size"]}
+                        row["binding"]: execution_asset_identity(row)
                         for row in archive.manifest["assets"]}
                     effective = resolve_inputs(archive.manifest, supplied)
                     effective = {name: value for name, value in effective.items() if name not in asset_identities}
@@ -187,9 +193,13 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
                 raise JobInputError(f"admitted execution inputs are invalid: {exc}") from exc
         # Plan 32 follow-up: byte-sized deadlines also need the claim's paid
         # expiry carried to this job before this one-hour bound can grow.
-        preparation = ManagedEnginePreparation(task=task_identity, attempt=attempt_identity, mode=align,
+        # The launch env is the only channel for the kind: a job cannot choose
+        # how its engine is prepared, and an unknown kind fails closed.
+        preparation = engine_preparation_for(os.environ.get(PREPARATION_ENV),
+            task=task_identity, attempt=attempt_identity, mode=align,
             deadline=time.monotonic() + 3600, cancelled=cancelled.is_set, scratch=scratch / "engine",
-            logs_root=out, on_phase=on_phase, code_approvals=code_approvals, placement_class=placement_class)
+            logs_root=out, on_phase=on_phase, code_approvals=code_approvals,
+            placement_class=placement_class, baked_manifest=os.environ.get(BAKED_MANIFEST_ENV))
         from contextlib import suppress
 
         from astrid.core.generation.engine_custody import declare_engine_log
@@ -368,6 +378,17 @@ def run_prepared_job(entry: str, inputs: dict[str, Any], execution: dict[str, An
             code_approvals=code_approvals, placement_class=placement_class, **files)
 
 
+def _require_baked_engine(manifest_path: str | None) -> None:
+    """Require a verified sealed image where a managed install would be required."""
+    from astrid.core.generation.baked_preparation import read_manifest
+    from astrid.core.generation.engine_preparation import BAKED_MANIFEST_ENV
+
+    if not manifest_path:
+        raise JobFileError(f"a baked engine preparation needs {BAKED_MANIFEST_ENV}")
+    read_manifest(Path(manifest_path))
+
+
+
 def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any], files: dict[str, str],
                      out: Path, *, task: str, attempt: str, mode: str | None, align: str,
                      bindings: dict[str, Any] | None = None, discovery: Any = None,
@@ -392,6 +413,7 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
 
     from astrid.core._shared import run_logs
     from astrid.core.generation import entries
+    from astrid.core.generation.engine_preparation import BAKED, BAKED_MANIFEST_ENV, PREPARATION_ENV
     from astrid.core.generation.preflight import require_generation_target_readiness
 
     if execution_context is not None:
@@ -420,7 +442,11 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
     # target client, which is the controller's managed-placement case (client None).
     prerequisite = SimpleNamespace(id=named, modes={mode: SimpleNamespace(
         backends={"local": SimpleNamespace(template=str(described["bundle"]))})})
-    require_generation_target_readiness(prerequisite, mode, None)
+    if os.environ.get(PREPARATION_ENV) == BAKED:
+        # The sealed image installs nothing, so its own manifest is the readiness fact.
+        _require_baked_engine(os.environ.get(BAKED_MANIFEST_ENV))
+    else:
+        require_generation_target_readiness(prerequisite, mode, None)
     # A contribution's build and after_outputs come from its vibecomfy.workflows entry.
     hooks = entries.entry_hooks(described)
     if (execution_context is not None or local_admission) and not {"build", "after_outputs"}.issubset(hooks):
@@ -431,6 +457,15 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
 
         build_entry = {**described, "hooks": {**hooks, "build": partial(
             hooks["build"], local_native_bindings=bindings or {})}}
+    elif named == "h3" and execution_context is not None and files.get("managed_assets"):
+        from functools import partial
+
+        from astrid.packs.vibecomfy.asset_manifest import read_archive
+
+        archive = read_archive(files["managed_assets"])
+        if any("binding_type" in row for row in archive.manifest["assets"]):
+            build_entry = {**described, "hooks": {**hooks, "build": partial(
+                hooks["build"], archived_bindings=archive)}}
     run_files = dict(files)
     if named == "h3":
         # The managed source was verified above. The hook binds its identical
@@ -474,9 +509,11 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
                     expected_request_digest=retained_state["preparation"]["request_digest"],
                     preparation=retained_state["preparation"],
                 )
+                from astrid.packs.vibecomfy.asset_manifest import execution_asset_identity
+
                 admitted_inputs = retained_compilation["workflow_inputs"]
                 admitted_assets = {
-                    row["binding"]: {"sha256": row["sha256"], "size": row["size"]}
+                    row["binding"]: execution_asset_identity(row)
                     for row in retained_compilation.get("managed_assets", {}).get("manifest", {}).get("assets", [])
                     if row["binding"] in admitted_inputs}
                 expected_execution_inputs = json.dumps({
@@ -518,17 +555,16 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
                 import zipfile
 
                 from astrid.packs.vibecomfy.asset_manifest import build_asset_manifest
-                if named == "h3":
-                    from astrid.packs.h3_av.shared.stages import source_asset_lineage
-                    lineage = source_asset_lineage(built.get("plan") or {})
-                else:
-                    lineage = None
-                asset_manifest = build_asset_manifest(assets, lineage=lineage)
+                lineage = getattr(built.get("transport"), "lineage", None) if named == "h3" else None
+                binding_types = {name: row["binding_type"] for name, row in admitted_assets.items()
+                                 if "binding_type" in row} if named == "h3" and execution_context is not None else {}
+                asset_manifest = build_asset_manifest(assets, lineage=lineage, binding_types=binding_types)
                 archive = job_dir / "assets.zip"
                 with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zipped:
                     zipped.writestr("manifest.json", json.dumps(asset_manifest))
-                    for record in asset_manifest["assets"]:
-                        zipped.write(assets[record["binding"]], record["member"])
+                    members = {row["member"]: assets[row["binding"]] for row in asset_manifest["assets"]}
+                    for member, asset in members.items():
+                        zipped.write(asset, member)
                 run_files["managed_assets"] = str(archive)
                 workflow_inputs = {k: v for k, v in workflow_inputs.items() if k not in assets}
         else:
@@ -583,3 +619,43 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
                         run_logs.declare(out, run_logs.LogDecl(
                             declaration.name, declaration.role, str(Path(run_logs.LOGS_DIR) / filename)))
             shutil.rmtree(job_dir, ignore_errors=True)
+
+
+#: Job inputs that name the shipped workflow of an entry-less (workflow-file) job.
+_WORKFLOW_INPUTS = ("source", "python")
+
+
+def run_dispatched_job(job: Mapping[str, Any]) -> dict[str, Any]:
+    """ComfyUI's half of a machine job the common runner dispatched to ``ComfyUIEngine.execute``.
+
+    The common runner (astrid.core.generation.local_job) has already verified the job file, its
+    admission and the selected engine; this only chooses ComfyUI's prepared, workflow-file or
+    named-entry path (Plan 12 E1).
+    """
+    from astrid.core.generation import entries
+
+    entry, inputs, out = job["entry"], dict(job["inputs"]), Path(job["out"])
+    common = {"align": job["align"], "code_approvals": job["code_approvals"],
+              "placement_class": job["placement_class"]}
+    local_admission = {"admit_build": job["admit_build"]} if job.get("admit_build") is not None else {}
+    task, attempt = job["task_identity"], job["attempt_identity"]
+    if job.get("execution") is not None:
+        return run_prepared_job(entry, inputs, dict(job["execution"]), dict(job["bindings"] or {}), out,
+                                task=task, attempt=attempt, mode=job.get("mode"), discovery=job["discovery"],
+                                **common, **local_admission)
+    # File inputs ride the job directory; they reach the run as its own file arguments.
+    if entry == "workflow":
+        shipped = next((inputs.pop(name) for name in _WORKFLOW_INPUTS if name in inputs), None)
+        if shipped is None:
+            raise JobFileError("a workflow-file job must ship its workflow")
+        files = {name: str(inputs.pop(name)) for name in ("managed_assets", "source_video") if name in inputs}
+        return run_owned_action(
+            Path(str(shipped)), out, task_identity=task, attempt_identity=attempt,
+            workflow_inputs=json.dumps(inputs, sort_keys=True), entry=None, **common, **files)
+    described = job.get("described")
+    if described is None:
+        raise JobFileError(f"entry {entry!r} is not available on this machine")
+    entries.bundle_path(described)  # the named entry ships its own bundle on this machine
+    files = {name: str(inputs.pop(name)) for name in ("managed_assets", "source_video") if name in inputs}
+    return run_named_entry(described, entry, inputs, files, out, task=task, attempt=attempt,
+                           mode=job.get("mode"), discovery=job["discovery"], **common, **local_admission)

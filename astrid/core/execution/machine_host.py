@@ -1,0 +1,317 @@
+"""Plan 32 R18-5.1. Run a generation job with the host's admitted owner and machine.
+
+The generic host keeps the discovery scope, output harvest and terminal publication.
+A retained machine can leave one deferred finalizer for the host to run after publication.
+"""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+from runtime_protocol.dirfd import filesystem
+
+from .host_errors import HostError
+from .machine_attempts import SQLiteMachineAttemptJournal
+
+
+def prepare_machine_inputs(terminal, inputs, build_context, baseline):
+    """Carry the host's immutable input witness across the machine dispatch boundary."""
+    if "build_execution_context" in inputs and build_context is None:
+        raise HostError("machine build requires an admitted commitment")
+    terminal["machine_input_baseline"] = baseline
+
+
+def require_admitted_engine(engine):
+    """Plan 12 E1: refuse an engine no admitted generation.engine implements, before any claim."""
+    if engine is None:
+        return
+    from astrid.core.generation.entries import engine_table
+    from astrid.core.generation.targets import canonical_engine
+
+    try:
+        name = canonical_engine(engine)
+    except ValueError as exc:
+        raise HostError(str(exc)) from exc
+    if not callable(getattr(engine_table().get(name), "execute", None)):
+        raise HostError(f"no admitted generation.engine contribution implements {name!r}")
+
+
+# A paid refusal names the one field that disagreed: it is a custody refusal, never a retry.
+# The quoted dry run is the cheapest record of the request digest, so its hint names the seed
+# pin and the input files that change it.
+_QUOTE_REPLAY_HINT = ("hint: ensure all inputs including --input seed=<N> and input file contents "
+                      "match the quoted dry-run")
+# (MachineAttempt field, the dimension a person can act on)
+_APPROVAL_IDENTITY = (("account_id", "provider account"), ("project_id", "project"),
+                      ("provider_binding", "machine/pack binding"))
+
+
+def _paid_mismatch(dimension: str) -> HostError:
+    """One refusal naming the exact approved dimension that disagreed."""
+    hint = f" ({_QUOTE_REPLAY_HINT})" if dimension == "build or inputs" else ""
+    return HostError(f"paid execution differs from the approved {dimension}{hint}")
+
+
+def _check_paid_job(job, task_data, metadata):
+    """Rebuild the approved request using host evidence, never worker declarations."""
+    from astrid.core.generation.placement import PaidCallApproval, paid_request_sha256
+
+    from .build_commitment import retain_context
+    from .generic_host import _admitted_task_spec
+    from .machine_attempts import SubmissionUncertain, paid_submission_pending
+
+    attempt = job.require_attempt()
+    authority = _admitted_task_spec(task_data).get("authority_context", {})
+    build = retain_context(authority, task_id=attempt.task_id, attempt_id=attempt.attempt_id)
+    execution = {k: v for k, v in job.inputs.items() if k not in job.files}
+    context = execution.pop("build_execution_context", None)
+    if build is not None and len(build.output_roles) != 1:
+        raise HostError("paid execution requires a single admitted build output")
+    if context != (build.for_role(build.output_roles[0]) if build is not None else None):
+        raise HostError("paid execution differs from the admitted build")
+    try:
+        approval = PaidCallApproval.read(job.policy["approval_ref"])
+        request = paid_request_sha256(
+            policy=job.policy, metadata=metadata, files=job.input_identity, execution=execution,
+            build_commitment=authority.get("build_commitment"),
+        )
+    except (TypeError, ValueError) as exc:
+        if paid_submission_pending(job.policy["approval_ref"], attempt=attempt):
+            raise SubmissionUncertain(f"{exc} with an outstanding provider call") from exc
+        raise HostError(str(exc)) from exc
+    for field, dimension in _APPROVAL_IDENTITY:
+        if getattr(approval, field) != getattr(attempt, field):
+            raise _paid_mismatch(dimension)
+    if approval.request_sha256 != request:
+        raise _paid_mismatch("build or inputs")
+
+
+class _PaidCallJournal(SQLiteMachineAttemptJournal):
+    """One budget can fund only one host-admitted attempt, even across task retries."""
+
+    def __init__(self, attempt, *, approval_ref, excluded_roots):
+        super().__init__(attempt, excluded_roots=excluded_roots)
+        self._approval_ref = approval_ref
+
+    def reserve_submit(self, attempt):
+        from astrid.core.generation.placement import PaidCallApproval
+
+        def current_approval():
+            # Read the host-held record again each time: the account file can
+            # be replaced and the clock can pass expiry while we wait.
+            try:
+                approval = PaidCallApproval.read(self._approval_ref)
+            except ValueError as exc:
+                raise HostError(str(exc)) from exc
+            for field, dimension in _APPROVAL_IDENTITY:
+                if getattr(approval, field) != getattr(attempt, field):
+                    raise _paid_mismatch(dimension)
+            return approval
+
+        # Commit the grant before the ordinary submit intent. A crash between
+        # them leaves only this same attempt eligible for the insert race.
+        with self._transaction(attempt) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS paid_calls (
+                reference TEXT PRIMARY KEY, identity TEXT UNIQUE NOT NULL,
+                approval TEXT NOT NULL, fence INTEGER NOT NULL
+            )""")
+            binding = (attempt.idempotency_key, attempt.approval_sha256, attempt.fence)
+            db.execute("INSERT INTO paid_calls VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
+                       (self._approval_ref, *binding))
+            row = db.execute("SELECT identity,approval,fence FROM paid_calls WHERE reference=?",
+                             (self._approval_ref,)).fetchone()
+            if row is None or tuple(row) != binding:
+                raise HostError("paid approval is already bound to another attempt, request or fence")
+            current_approval()
+        winner = super().reserve_submit(attempt)
+        if winner:
+            # A competing writer can delay the submit transaction past expiry
+            # or an account replacement. Never check the earlier object.
+            current_approval()
+        return winner
+
+
+def _admit_machine_job(owner, selected, task_data, policy, inputs, *, root, task_id, attempt_id, fence, terminal):
+    """Bind the job to the same provider account before any machine work."""
+    from . import phase_timing
+    from .generic_host import _machine_align_mode, _task_generation_intent
+    from .machine_attempts import admit_job
+    from .machine_run import WORKFLOW_FILE_ENTRY, MachineJob
+
+    if selected.paid and (selected.lifecycle != "per_call" or not isinstance(policy.get("approval_ref"), str)):
+        # A manifest declaration and code approval grant no spending authority.
+        raise HostError("machine requires approved paid execution before submission")
+    if not selected.paid and "approval_ref" in policy:
+        raise HostError("selected machine cannot use a paid call approval")
+    metadata = (_task_generation_intent(task_data) or {}).get("metadata") or {}
+    entry = metadata.get("model")
+    if not isinstance(entry, str) or not entry or entry == WORKFLOW_FILE_ENTRY:
+        entry = None
+    legacy = selected.lifecycle is None
+    timing = phase_timing.PhaseTiming() if legacy and policy.get("kind") == "runpod" else None
+    job = MachineJob(
+        entry=entry,
+        mode=metadata.get("mode"),
+        policy=policy,
+        inputs={name: value for name, value in inputs.items() if value is not None},
+        invocation_id=f"{task_id}:{attempt_id}:{fence}",
+        task_id=str(task_id),
+        attempt_id=str(attempt_id),
+        scratch=root,
+        progress_path=root / ".astrid-progress.json",
+        align=_machine_align_mode(task_data),
+        timing=timing,
+        code_approvals=metadata.get("code_approvals", []),
+    )
+
+    # The admitted binding fixes the opaque account reference. Recheck it
+    # after get(job=True), including the adapter's reference when supplied.
+    if not legacy:
+        account = getattr(owner, "provider_account_ref", None)
+        if not isinstance(account, str) or not account.strip():
+            raise HostError("machine binding has no admitted provider account")
+
+    def get_provider():
+        provider = owner.get(kind=policy["kind"], engine=policy.get("engine"),
+                             preferences=policy.get("preferences"), job=True)
+        if not legacy and (owner.provider_account_ref != account
+                           or getattr(provider, "provider_account_ref", account) != account):
+            raise HostError("machine binding changed its admitted provider account")
+        return provider
+
+    if not selected.paid:
+        provider = get_provider()
+
+    baseline = terminal.pop("machine_input_baseline", None)
+    if not legacy or (baseline is not None and task_data.get("project_id")):
+        if legacy:
+            account = provider.lease_owner.selection.preferences.provider_account_ref
+        contribution = selected.contribution
+        binding = (str(contribution.path.parents[2]), contribution.ref, policy.get("pack_digest"))
+        job = admit_job(
+            job, account_id=account, project_id=task_data.get("project_id"),
+            binding=binding, fence=fence, baseline=baseline or {},
+            requirements=metadata.get("requirements"),
+        )
+    if selected.paid:
+        _check_paid_job(job, task_data, metadata)
+        provider = get_provider()
+    return provider, job
+
+
+def run_machine_job_in_scope(host, record, task_data, policy, target_context, inputs, *, root, output_root,
+                             cancelled, cancel_signal, task_id, attempt_id, fence, terminal):
+    """Bind the driver selected alongside its owner and return the fetched outputs for harvest."""
+    import time
+
+    from astrid.core.contracts.errors import AstridError
+    from astrid.core.foundation.paths import REPO_ROOT
+
+    from . import phase_timing
+    from .machine_run import MachineRunCancelled, run_on_machine
+
+    if record.id != "vibecomfy.run":
+        raise HostError("only generation runs on a rented machine")
+    require_admitted_engine(policy.get("engine"))
+    owner, selected = target_context
+    provider, job = _admit_machine_job(
+        owner, selected, task_data, policy, inputs,
+        root=root, task_id=task_id, attempt_id=attempt_id, fence=fence, terminal=terminal,
+    )
+    journal = None
+    if selected.lifecycle == "per_call":
+        excluded = (root, REPO_ROOT, *host.pack_roots)
+        if selected.paid:
+            journal = _PaidCallJournal(job.require_attempt(), approval_ref=policy["approval_ref"],
+                                       excluded_roots=excluded)
+        else:
+            journal = SQLiteMachineAttemptJournal(job.require_attempt(), excluded_roots=excluded)
+        machine = selected.for_host(provider, attempt=job.attempt)
+    else:
+        machine = selected.for_host(
+            provider, begin=lambda lease: owner.begin(lease, cancel_signal), done=owner.done,
+        )
+        defer_cleanup = getattr(machine, "defer_cleanup", None)
+        if callable(defer_cleanup):
+            # The host publishes the terminal result before the sole reset.
+            defer_cleanup(lambda finalize: terminal.update(machine_finalizer=finalize))
+
+    def claimed(handle):
+        description = dict(machine.describe(handle))
+        if selected.lifecycle == "per_call":
+            if description.get("id") != handle:
+                raise HostError("machine description differs from the admitted call")
+        elif policy.get("machine") is not None:
+            # An explicit selector names the machine, never whichever lease a
+            # provider would otherwise acquire. A description identifies that
+            # machine as machine_id beside its lease id, or as the id itself
+            # when it names only the machine (the RunPod pod). A lease on any
+            # other machine is released, not run.
+            claimed_machine = description.get("machine_id", description.get("id"))
+            if claimed_machine != policy["machine"]:
+                raise HostError(f"claimed machine {claimed_machine!r} differs from the "
+                                f"selected machine {policy['machine']!r}")
+        terminal["machine"] = description
+
+    # The registered machine owns its optional failure receipt.
+    recorder = getattr(machine, "failure_recorder", None)
+    failed = recorder(job, lambda: terminal.get("machine"), job.timing) if callable(recorder) else None
+
+    poll_seconds = float(filesystem.environ.get("ASTRID_MACHINE_POLL_SECONDS") or 5.0)
+
+    def sibling_publication():
+        """The receipt of a publication a sibling retry of this attempt reserved, else None."""
+        from astrid.core.foundation.hash import canonical_json_digest
+
+        try:
+            with journal._transaction(job.attempt) as db:
+                row = journal._row(db, job.attempt)
+        except Exception:  # noqa: BLE001 - an unreadable or missing row means no sibling publication
+            return None
+        if row["destination"] is None or row["destination"] == canonical_json_digest(str(output_root)):
+            return None
+        return row["receipt"] or ""
+
+    # Retries of one attempt run in separate spools. A retry that loses the
+    # reservation never fetches or publishes its own result. It reconciles
+    # the reserved one, waits (bounded) while a sibling installs it, and
+    # stands down once that sibling acknowledged it: then the publication
+    # and its Runtime settlement belong to the sibling, not to this host.
+    recovery_deadline = time.monotonic() + float(
+        filesystem.environ.get("ASTRID_MACHINE_RECOVERY_SECONDS") or 30.0)
+    try:
+        while True:
+            try:
+                fetched = run_on_machine(
+                    machine, job, destination=output_root, cancelled=cancelled,
+                    poll_seconds=poll_seconds, on_claim=claimed, on_failure=failed, journal=journal,
+                )
+                break
+            except (AstridError, OSError, ValueError) as exc:
+                if isinstance(exc, MachineRunCancelled) or journal is None:
+                    raise
+                receipt = sibling_publication()
+                if receipt:
+                    from .generic_host import HostLeaseLost
+
+                    reason = "a sibling retry of this attempt holds its acknowledged machine publication"
+                    terminal.update(recorded=True, status="failed", settled=False, retain_spool=True,
+                                    error=HostLeaseLost(reason), disposition="authority_refused")
+                    raise HostLeaseLost(reason) from exc
+                if receipt is None or time.monotonic() >= recovery_deadline:
+                    raise
+                time.sleep(min(poll_seconds, 0.25))
+    finally:
+        # Deferred cleanup may still hold the lease active at publication.
+        phase_timing.attach(terminal.get("machine"), job.timing)
+    terminal["machine"] = {
+        **terminal.get("machine", {}),
+        "manifest_sha256": fetched.get("manifest_sha256"),
+        "files": sorted(fetched.get("files", {})),
+        "process_id": fetched.get("process_id"),
+    }
+    if fetched.get("logs_unavailable"):
+        terminal["machine"]["logs_unavailable"] = fetched["logs_unavailable"]
+    return SimpleNamespace(
+        payload={}, output_root=output_root,
+        process_id=fetched.get("process_id"), returncode=fetched.get("returncode"),
+    )

@@ -5,25 +5,35 @@ orchestrator's integration pin, so the two-tip hosted run is a joined claim.
 """
 
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import runtime_protocol
-
+from runtime_protocol import store as runtime_store
 from runtime_protocol.daemon import RuntimeDaemon
 from runtime_protocol.door import DoorConfig
 from runtime_protocol.store import RealmStore
+
+from astrid.packs.rendering.actions.render.task_adapter import (
+    CLIP_CHECK_CAPABILITY,
+    CLIP_COPY_CAPABILITY,
+)
+from tests.helpers.runtime import runtime_checkout
 from tests.packs.rendering.test_clip_render import _lease
 from tests.packs.rendering.test_clip_render_host import ClipCase
 from tests.packs.rendering.test_python_element_adapter import pack
-from astrid.packs.rendering.actions.render.task_adapter import CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY
 
 
 @pytest.fixture
 def clip_http(pack, tmp_path, monkeypatch):
+    # Real FFmpeg renders make this test multi-minute; the default 30 s attempt
+    # lease would expire mid-run and mask the newer-admission fencing under
+    # test. Lease length is not what this test proves.
+    monkeypatch.setattr(runtime_store, "LEASE_SECONDS", 600)
     # Use the product's actual loopback door and scoped browser credential.
-    monkeypatch.syspath_prepend(str(Path(runtime_protocol.__file__).resolve().parents[1] / "tests"))
+    # Locate the Runtime *source tree* (the one locator tests use): on CI
+    # `runtime_protocol` may import from site-packages, whose sibling `tests/`
+    # holds no `door_helpers`.
+    monkeypatch.syspath_prepend(str(runtime_checkout() / "tests"))
     from door_helpers import HOSTED, DoorWorld
 
     root = tmp_path / "http-realm"

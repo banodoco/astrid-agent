@@ -1,4 +1,5 @@
 import type {FfmpegOverrideFn} from '@remotion/renderer';
+import fs from 'node:fs';
 import path from 'node:path';
 
 /** Keep AAC priming metadata in its final MP4 container, rather than ADTS.
@@ -13,13 +14,35 @@ export const pcmAacMp4Stitch = (expectedOutput: string): FfmpegOverrideFn => {
     throw new Error('Astrid PCM/AAC capture requires a private .mov staging name');
   }
   const invocationRoot = path.dirname(path.resolve(expectedOutput));
+  // Astrid may point TMPDIR at a /proc/<pid>/fd/<n> alias of the invocation
+  // root (long attempt paths exceed the AF_UNIX limit). Remotion then builds
+  // its audio/pre-encode paths through the alias while the capture output
+  // keeps the real path, so lexical containment would refuse a legitimate
+  // stitch. Compare canonical paths, resolving the nearest existing ancestor
+  // for outputs ffmpeg has not created yet (the pre-encode file).
+  const canonical = (filename: string) => {
+    const resolved = path.resolve(filename);
+    const missing: string[] = [];
+    let current = resolved;
+    for (;;) {
+      try {
+        return path.join(fs.realpathSync(current), ...missing.reverse());
+      } catch {
+        const parent = path.dirname(current);
+        if (parent === current) return resolved;
+        missing.push(path.basename(current));
+        current = parent;
+      }
+    }
+  };
+  const canonicalRoot = canonical(invocationRoot);
   const positions = (args: string[], flag: string) => args.flatMap((arg, i) => arg === flag ? [i] : []);
   const once = (args: string[], flag: string, value?: string) => {
     const indices = positions(args, flag);
     return indices.length === 1 && (value === undefined || args[indices[0] + 1] === value);
   };
   const withinInvocation = (filename: string) => {
-    const relative = path.relative(invocationRoot, path.resolve(filename));
+    const relative = path.relative(canonicalRoot, canonical(filename));
     return relative !== '' && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
   };
   // Remotion emits option/value pairs and one final output; reject an extra
@@ -39,7 +62,7 @@ export const pcmAacMp4Stitch = (expectedOutput: string): FfmpegOverrideFn => {
       // PCM selection also changes Remotion's video-only pre-encode filename
       // from .mp4 to .mkv. Keep the original MP4 container/timebase, otherwise
       // Matroska's millisecond timestamps can perturb the copied video clock.
-      if (!output?.startsWith(invocationRoot + path.sep)) return args;
+      if (!output || (!output.startsWith(invocationRoot + path.sep) && !withinInvocation(output))) return args;
       if (
         !withinInvocation(output) ||
         !output.endsWith('/pre-encode.mkv') ||

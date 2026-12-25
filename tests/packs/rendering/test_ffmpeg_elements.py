@@ -14,7 +14,10 @@ from astrid.core.rendering.contracts import SCHEMA_VERSION, RenderRequest
 from astrid.core.rendering.routing import choose_renderer
 from astrid.packs.rendering.rendering.renderers.ffmpeg import elements
 from astrid.packs.rendering.rendering.renderers.ffmpeg import run as ffmpeg_run
-from astrid.packs.rendering.rendering.renderers.ffmpeg.command import build_filter_graph, RenderCommandInputs
+from astrid.packs.rendering.rendering.renderers.ffmpeg.command import (
+    RenderCommandInputs,
+    build_filter_graph,
+)
 from astrid.packs.rendering.rendering.renderers.ffmpeg.support import structural_reasons
 
 FPS = 10
@@ -412,7 +415,9 @@ from tests.packs.rendering.test_python_element_adapter import pack, workspace
 
 def test_cr2_duplicate_renderer_claim(tmp_path) -> None:
     from astrid.core.rendering.registry import (
-        ClipRendererClaim, ClipRendererRegistry, RendererRegistryError,
+        ClipRendererClaim,
+        ClipRendererRegistry,
+        RendererRegistryError,
     )
 
     registry = ClipRendererRegistry()
@@ -479,6 +484,7 @@ def test_cr2_cross_track_overlay_renders(pack, workspace, monkeypatch) -> None:
 
 def test_cr2_check_version_controls_cache(pack, workspace, tmp_path) -> None:
     import os
+
     from astrid.core.pack.identity import pack_digest
 
     tool = tmp_path / "stand-in-renderer"
@@ -593,6 +599,7 @@ def render(job):
 def test_cr2_owned_renderer_child_stops(pack, workspace, monkeypatch, tmp_path, cancel) -> None:
     import sys
     import time
+
     from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
 
     if sys.platform not in {"darwin", "linux"}:

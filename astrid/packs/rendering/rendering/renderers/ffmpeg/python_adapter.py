@@ -25,18 +25,28 @@ from typing import Any, BinaryIO, Callable, Iterator
 
 from astrid.core.element.schema import ElementDefinition, element_pack_root, python_entry_path
 from astrid.core.execution.process_group import (
-    observe_tree, popen_owned_process, terminate_group, terminate_tree, verify_tree_absent,
+    observe_tree,
+    popen_owned_process,
+    terminate_group,
+    terminate_tree,
+    verify_tree_absent,
 )
 from astrid.core.pack.identity import pack_digest
 from astrid.core.pack.imports import (
-    RendererSource, admit_renderer_source, capture_renderer_source, verify_renderer_source,
+    RendererSource,
     _require_digest_covered_path,
+    admit_renderer_source,
+    capture_renderer_source,
+    verify_renderer_source,
 )
 from astrid.core.pack.loader import load_pack_manifest
 from astrid.core.pack.validate import read_clip_renderer
 from astrid.core.rendering.contracts import RenderRequest
 from astrid.core.timeline.duration import clip_end_frame, clip_start_frame
-from astrid.packs.rendering.rendering.renderers.ffmpeg.support import _canvas, pack_renderer_clip_reasons
+from astrid.packs.rendering.rendering.renderers.ffmpeg.support import (
+    _canvas,
+    pack_renderer_clip_reasons,
+)
 
 ADAPTER_ID = "python"
 CONTRACT_VERSION = "2"
@@ -543,7 +553,7 @@ def _render_prepared(prepared: PreparedWindow, workspace: Path) -> Path:
         size = raw.stat().st_size
         expected = job["frames"] * frame_size
         if code != 0 or size != expected:
-            what = (f"produced more frames than requested" if size > expected else
+            what = ("produced more frames than requested" if size > expected else
                     f"stopped after {size // frame_size} of {job['frames']} frames")
             raise PythonAdapterError(_failure(who, False, limit, code, _tail(log), what))
         completed += job["frames"]

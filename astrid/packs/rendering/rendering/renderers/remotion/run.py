@@ -55,7 +55,10 @@ from astrid.core.rendering.remotion_runtime import (
     RemotionRuntimeTools,
 )
 from astrid.core.rendering.storage import h264_encoder_bitrates, remotion_frame_format
-from astrid.packs.rendering.rendering.renderers.remotion.root_preparation import _prepared_remotion_root
+from astrid.packs.rendering.rendering.renderers.remotion.root_preparation import (
+    _accounted_attempt_root,
+    _prepared_remotion_root,
+)
 from astrid.packs.rendering.rendering.renderers.remotion.normal_audio import (
     prepare_normal_audio_sources as prepare_normal_audio_sources,
 )
@@ -133,7 +136,14 @@ _BUILTIN_MEDIA_CLIP_TYPES = frozenset({"media", "video", "image", "audio", "hold
 DEFAULT_COMPOSITION_ID = "TimelineComposition"
 _REGISTRY_STATE_PATH = ".astrid-registry-state.json"
 _CONFIG_KEYS = frozenset(
-    {"project_dir", "composition_id", "composition", "theme_path", "min_free_gb"}
+    {
+        "project_dir",
+        "composition_id",
+        "composition",
+        "theme_path",
+        "min_free_gb",
+        "streaming_memory_budget_bytes",
+    }
 )
 
 
@@ -1226,6 +1236,7 @@ def _execute_remotion(
     window: FrameWindow | None = None,
     composition_duration_frames: int | None = None,
     editor_pack_revisions: Mapping[str, str] | None = None,
+    streaming_memory_budget_bytes: int = 0,
 ) -> _ExecutionDetails:
     """Render one private video and return the data needed for provenance."""
 
@@ -1257,6 +1268,7 @@ def _execute_remotion(
                 window=window,
                 composition_duration_frames=composition_duration_frames,
                 editor_pack_revisions=editor_pack_revisions,
+                streaming_memory_budget_bytes=streaming_memory_budget_bytes,
             )
 
     # Direct backend callers may pass the final output as the staging path.
@@ -1299,6 +1311,7 @@ def _execute_remotion(
                 window=window,
                 composition_duration_frames=composition_duration_frames,
                 editor_pack_revisions=editor_pack_revisions,
+                streaming_memory_budget_bytes=streaming_memory_budget_bytes,
             )
         os.replace(isolated_stage, final_path)
         return details
@@ -1332,6 +1345,7 @@ def _execute_remotion_locked(
     window: FrameWindow | None = None,
     composition_duration_frames: int | None = None,
     editor_pack_revisions: Mapping[str, str] | None = None,
+    streaming_memory_budget_bytes: int = 0,
 ) -> _ExecutionDetails:
     """Execute one render while the caller owns the non-recursive outer lock."""
 
@@ -1352,7 +1366,7 @@ def _execute_remotion_locked(
         registry_state, stage_summary, remotion_temp_root, remotion_port,
         render_hash, staged_public_root, window_argument, alpha,
         frame_output_dir, pcm_aac_mp4, cli_video,
-    ):
+    ), ExitStack() as child_lifecycle:
         stage_summary["pack_revisions"] = resolved_pack_revisions(stage_summary, editor_pack_revisions)
         stage_summary["editor_revision_status"] = (
             "supplied" if editor_pack_revisions is not None else "editor revision not supplied"
@@ -1373,15 +1387,12 @@ def _execute_remotion_locked(
         }
         if pcm_aac_mp4:
             remotion_env_additions["ASTRID_REMOTION_PCM_AAC_OUTPUT"] = str(cli_video)
-        # No machine-RAM heuristic. Unallocated renders use ordinary
-        # disk fallback, which the admission envelope fully reserves.
-        allocation = os.environ.get("ASTRID_REMOTION_STREAM_MEMORY_BUDGET_BYTES", "0")
-        try:
-            allocation_bytes = int(allocation)
-        except ValueError:
-            raise ValueError("invalid owner streaming memory allocation") from None
-        if allocation_bytes < 0:
-            raise ValueError("invalid owner streaming memory allocation")
+        # No machine-RAM heuristic. The only allocation is the one render
+        # admission charged for and carried in the backend config; the host's
+        # own environment is never read, so admission and renderer cannot
+        # disagree. Unallocated renders use ordinary disk fallback, which the
+        # admission envelope fully reserves.
+        allocation_bytes = _validated_streaming_budget(streaming_memory_budget_bytes)
         if not alpha and not frame_mode and allocation_bytes > 0:
             remotion_env_additions["ASTRID_REMOTION_STREAM_FRAMES"] = "1"
             remotion_env_additions["ASTRID_REMOTION_STREAM_MEMORY_BUDGET_BYTES"] = str(allocation_bytes)
@@ -1508,11 +1519,35 @@ def _execute_remotion_locked(
             )
             frame_session.retain_staged_public_root(staged_public_root)
         else:
+            # Linux AF_UNIX paths have 107 usable bytes. Reserve room for
+            # the full Chromium singleton directory and socket suffix (up
+            # to 46 bytes for common Chrome/Chromium channel names). Give
+            # only the synchronous CLI a short name for the *same* owned
+            # directory; the persistent frame owner keeps its own custody.
+            if sys.platform == "linux" and len(os.fsencode(remotion_temp_root)) > 61:
+                attempt_root = _accounted_attempt_root(
+                    staging_parent or provenance_out_path.parent, provenance_out_path,
+                )
+                if attempt_root is not None and remotion_temp_root.parent == attempt_root:
+                    descriptor = os.open(
+                        remotion_temp_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    )
+                    child_lifecycle.callback(os.close, descriptor)
+                    # Unlike /proc/self/fd, this name is valid in the Node
+                    # and browser children without inheriting the descriptor.
+                    # No scratch or alias directory is allocated outside the
+                    # attempt; the kernel also releases the name on exit.
+                    alias = Path(f"/proc/{os.getpid()}/fd/{descriptor}")
+                    if not alias.samefile(remotion_temp_root):
+                        raise RuntimeError("Remotion temporary directory identity changed")
+                    remotion_env_additions.update(TMPDIR=str(alias), TMP=str(alias), TEMP=str(alias))
             progress_path = os.environ.get("ASTRID_PROGRESS_PATH") if os.environ.get("ASTRID_INTERNAL_INVOCATION") == "1" else None
-            if progress_path:
+            liveness_path = os.environ.get("ASTRID_RENDER_LIVENESS_PATH")
+            if progress_path or liveness_path:
                 log_path = remotion_temp_root / "frame-progress.log"
                 with log_path.open("w") as stdout_log, RemotionProgressRelay(
-                    log_path, progress_path=progress_path, notices=revision_notices
+                    log_path, progress_path=progress_path, notices=revision_notices,
+                    liveness_path=liveness_path,
                 ):
                     completed = subprocess.run(
                         remotion_args, cwd=str(project_dir),
@@ -1525,7 +1560,7 @@ def _execute_remotion_locked(
                     capture_output=True, check=False, text=True)
             if diagnostic_trace:
                 diagnostic_stdout = completed.stdout
-                if diagnostic_stdout is None and progress_path:
+                if diagnostic_stdout is None and (progress_path or liveness_path):
                     with log_path.open("rb") as log:
                         log.seek(max(0, log_path.stat().st_size - 65536))
                         diagnostic_stdout = log.read().decode("utf-8", "replace")
@@ -1648,6 +1683,18 @@ def capture_remotion_frames(
     if missing:
         raise RuntimeError(f"Remotion frame capture omitted requested frames: {missing}")
     return result
+
+
+def _validated_streaming_budget(value: Any) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError("invalid owner streaming memory allocation")
+    return value
+
+
+def _admitted_streaming_budget(request: RenderRequest) -> int:
+    """Return the streaming allocation render admission charged for (0 if none)."""
+    config = request.backend_config.get(BACKEND_ID, {})
+    return _validated_streaming_budget(config.get("streaming_memory_budget_bytes", 0))
 
 
 def _settings_from_request(request: RenderRequest, workspace: Path) -> _RenderSettings:
@@ -1977,6 +2024,7 @@ def _protocol_render(request: RenderRequest, *, workspace: Path) -> RenderResult
                 encode_aac_at_stitch=True,
                 editor_pack_revisions=(json.loads(request.metadata["editor_pack_revisions"])
                                        if "editor_pack_revisions" in request.metadata else None),
+                streaming_memory_budget_bytes=_admitted_streaming_budget(request),
             )
             os.replace(staged_video, output_path)
         finally:

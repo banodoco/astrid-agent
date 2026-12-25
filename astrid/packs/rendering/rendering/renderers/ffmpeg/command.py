@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from astrid.pack_api import load_registry
-from astrid.core.rendering.contracts import AudioOwnership, RenderProfile, RenderRequest
+from astrid.core.rendering.contracts import AudioOwnership, FrameWindow, RenderProfile, RenderRequest
 from astrid.core.timeline.duration import (
     clip_end_frame,
     clip_source_duration,
@@ -56,6 +56,11 @@ class RenderCommandInputs:
     # registry metadata alone).
     stream_copy_allowed: bool = False
     text_overlays: tuple[TextOverlaySpec, ...] = ()
+    # The half-open frame window this render is restricted to. ``None`` renders
+    # the whole timeline; a window re-encodes the composed picture and audio cut
+    # to ``[start_frame, end_frame)`` and restarts both clocks at zero, so the
+    # renderer needs no Chromium/Remotion pass to preview a range.
+    window: FrameWindow | None = None
     # Set (by the caller, who owns the file) to stream-copy a conformant cut
     # list through this ffconcat list instead of running the filter graph.
     concat_list_path: Path | None = None
@@ -105,6 +110,21 @@ def _media_clip_groups(
     base = sorted([c for c in visual if not _is_static_hold_clip(c)], key=by_start)
     overlays = sorted([c for c in visual if _is_static_hold_clip(c)], key=by_start)
     return base, overlays, sorted(of_kind("audio"), key=by_start)
+
+
+def picture_and_render_end_frames(timeline_data: Mapping[str, Any]) -> tuple[int, int]:
+    """Return ``(picture_end, render_end)`` in timeline frames.
+
+    The render lasts until the end of the last media clip on any track,
+    audio included, as Remotion's does (Plan 136 SWN-10): a sound that runs
+    past the picture plays over black from ``picture_end`` to ``render_end``.
+    """
+
+    _width, _height, fps = timeline_canvas(timeline_data)
+    visual, overlays, audio = _media_clip_groups(timeline_data)
+    picture_end = max((clip_end_frame(clip, fps) for clip in [*visual, *overlays]), default=0)
+    audio_end = max((clip_end_frame(clip, fps) for clip in audio), default=0)
+    return picture_end, max(picture_end, audio_end)
 
 
 def _ordered_asset_keys(
@@ -182,6 +202,7 @@ def resolve_render_command_inputs(
                    or (normalized.profile is not None and normalized.profile.has_audio)
                    or "review" in normalized.metadata
                    or _alpha_timeline(timeline_data)),
+        window=normalized.window,
     )
 
 
@@ -391,7 +412,7 @@ def _audio_filter(
         "asetpts=N/SR/TB",
         f"atrim=end_sample={frame_sample(end_frame) - frame_sample(at)}",
         f"volume={effective_gain(track, clip):.6f}",
-        f"adelay={frame_sample(at)}S:all=1",
+        f"adelay=delays={frame_sample(at)}S:all=1",
     ])
     return ",".join(steps) + f"[{label}]"
 
@@ -528,10 +549,23 @@ def build_filter_graph(
         legacy = False
     if not legacy:
         copy_video_input = None
+    if inputs.window is not None:
+        # A window re-times the composed picture: stream copy cannot cut on an
+        # arbitrary frame, so the graph always re-encodes it.
+        copy_video_input = None
+    # The render runs to the end of the last clip on any track, audio
+    # included; the picture is padded with black after its own end.
+    picture_end = max(clip_end_frame(c, fps) for c in all_visual)
+    render_end = max([picture_end, *(clip_end_frame(c, fps) for c in audio_clips)])
+    pad_frames = render_end - picture_end
+    if pad_frames:
+        if concat_copy:
+            raise ValueError("a stream-copied cut list cannot be padded to the end of its audio")
+        copy_video_input = None
     layered_spine = copy_video_input is None and not legacy
     if copy_video_input is None and not legacy:
-        duration = visual_end / fps
-        filters.append(f"color=c={background}:s={width}x{height}:r={fps}:d={duration:.9f},format=rgba,trim=end_frame={visual_end}[layer0]")
+        duration = render_end / fps
+        filters.append(f"color=c={background}:s={width}x{height}:r={fps}:d={duration:.9f},format=rgba,trim=end_frame={render_end}[layer0]")
         spine = "layer0"
         layer = 0
         # The first authored track is topmost, matching Remotion.
@@ -620,6 +654,19 @@ def build_filter_graph(
             spine = spine_out
         if layered_spine and inputs.text_overlays:
             filters.append(f"[{spine}]fps={fps},trim=end_frame={visual_end},{_RGB_TO_TV_709},format={pixel_format},{_COLOUR_FRAMES}[vout]")
+        if pad_frames and not layered_spine:
+            # The layered spine's black base already runs to ``render_end``.
+            if not filters[-1].endswith("[vout]"):
+                raise ValueError("the picture graph does not end in [vout]")
+            filters[-1] = filters[-1][: -len("[vout]")] + "[vpicture]"
+            filters.append(f"[vpicture]tpad=stop_mode=add:stop={pad_frames}:color=black[vout]")
+    if inputs.window is not None:
+        _retag_graph_output(filters, "vout", "vfull")
+        window = inputs.window
+        filters.append(
+            f"[vfull]trim=start_frame={window.start_frame}:end_frame={window.end_frame},"
+            "setpts=PTS-STARTPTS[vout]"
+        )
 
     if inputs.review_filters:
         filters = [item.replace("[vout]", "[vreview]") for item in filters]
@@ -630,13 +677,19 @@ def build_filter_graph(
         filters.append("[vreview]" + ",".join(steps) + "[vout]")
 
     if audio_clips or inputs.mux_audio:
-        # A silent first input fixes the mix's duration to the picture and
-        # covers leading, inter-clip and trailing gaps without serializing
-        # overlapping clips. amix is a float sum: no normalization or limiter.
+        # Audio clips are mixed at their timeline positions, not joined end to
+        # end (Plan 136 SWN-9): a silent bed as long as the render, then each
+        # clip delayed to its start sample and summed with it (amix without
+        # normalization, so every clip keeps its own gain). Clips may overlap,
+        # and the mix lasts until the picture or the last clip ends, whichever
+        # is later (SWN-10). Each clip carries its source-clock envelope and
+        # pitch-preserving tempo on the way (Plan 128 CR-7).
         rate = inputs.audio_sample_rate
-        samples = math.floor(visual_end * rate / fps + 0.5)
-        filters.append(f"anullsrc=r={rate}:cl=stereo,atrim=end_sample={samples}[asilence]")
-        audio_labels = ["[asilence]"]
+        filters.append(
+            f"anullsrc=r={rate}:cl=stereo,"
+            f"atrim=end_sample={round(render_end * rate / fps)}[abed]"
+        )
+        audio_labels = ["[abed]"]
         for index, clip in enumerate(audio_clips):
             label = f"a{index}"
             filters.append(_audio_filter(
@@ -646,9 +699,26 @@ def build_filter_graph(
             audio_labels.append(f"[{label}]")
         filters.append(
             "".join(audio_labels)
-            + f"amix=inputs={len(audio_labels)}:duration=first:dropout_transition=0:normalize=0[aout]"
+            + f"amix=inputs={len(audio_labels)}:duration=longest:normalize=0[aout]"
+        )
+    if inputs.window is not None and (audio_clips or inputs.mux_audio):
+        rate = inputs.audio_sample_rate
+        window = inputs.window
+        _retag_graph_output(filters, "aout", "afull")
+        filters.append(
+            f"[afull]atrim=start_sample={round(window.start_frame * rate / fps)}:"
+            f"end_sample={round(window.end_frame * rate / fps)},"
+            "setpts=PTS-STARTPTS[aout]"
         )
     return filters, copy_video_input
+
+
+def _retag_graph_output(filters: list[str], label: str, renamed: str) -> None:
+    """Rename the label the graph currently ends on so a window tail can consume it."""
+    suffix = f"[{label}]"
+    if not filters or not filters[-1].endswith(suffix):
+        raise ValueError(f"the filter graph does not end in {suffix}")
+    filters[-1] = filters[-1][: -len(suffix)] + f"[{renamed}]"
 
 
 def _has_audio_clips(timeline_data: Mapping[str, Any]) -> bool:
@@ -866,6 +936,7 @@ __all__ = [
     "build_render_command",
     "build_render_command_from_inputs",
     "concat_list_text",
+    "picture_and_render_end_frames",
     "render_path",
     "resolve_render_command_inputs",
     "timeline_canvas",

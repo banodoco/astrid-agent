@@ -667,11 +667,43 @@ def ladder_summary(ladder, *, url=None, installation=None):
 
 
 def _separate_copy():
-    # Release 16 has no qualified managed installer. A selected compute
+    # Release 18 has no qualified managed installer. A selected compute
     # witness is not installer availability; never construct install argv.
     return {"kind": "separate_copy", "owner": "plan-94", "available": False,
-            "step": "Managed ComfyUI install is not available in Release 16. "
+            "step": "Managed ComfyUI install is not available in Release 18. "
                     "For a separate copy, manually install and start your own ComfyUI."}
+
+
+def _portable_install_offer():
+    """Preview the existing consent-bound Windows installer, without writes."""
+    from . import comfy_portable
+
+    alternative = {"kind": "separate_copy", "owner": "plan-94", "available": False}
+    try:
+        # The public install command uses the same pin, default destination,
+        # host observation and disk probe. Never derive a second install plan.
+        offer = comfy_portable.build_offer(None, disk_usage=comfy_portable.shutil.disk_usage)
+    except (OSError, comfy_portable.PortableError):
+        return {**alternative, "reason": "offer_unverified",
+                "step": "I could not verify a safe official ComfyUI Portable offer. "
+                        "Nothing was written. You can manually install and start your own ComfyUI."}
+    if offer["status"] != "offered":
+        return {**alternative, "reason": offer["refusal"]["code"],
+                "step": comfy_portable.render_offer(offer)}
+    return {**alternative, "available": True, "offer": offer,
+            "requires_consent": "install_comfyui",
+            "apply_argv": ["astrid", "generate", "install-comfyui", "--destination",
+                           offer["destination"], "--apply", offer["offer_sha256"]],
+            "step": (
+                f"I can set up official ComfyUI Portable in {offer['destination']}: "
+                f"about {offer['download_bytes'] / 1e9:.1f} GB to download, "
+                f"about {offer['peak_bytes'] / 1e9:.1f} GB of additional free disk "
+                f"at the peak including temporary files, about {offer['minutes']} minutes, "
+                "no cost. Your previous target and placement will be kept for restoration. "
+                "Only if you explicitly agree, use the exact install command in apply_argv; "
+                "otherwise do nothing. After installation, follow the person-side start "
+                "instructions before rechecking the target."
+            )}
 
 
 def ladder_next_action(ladder, *, url=None, installation=None, choices=None, bound=True):
@@ -693,7 +725,13 @@ def ladder_next_action(ladder, *, url=None, installation=None, choices=None, bou
     if stop["reason"] in ("stale_registration", "no_install_found", "discovery_incomplete",
                           "installation_access_denied"):
         command[-1] = "auto" if not bound or stop["reason"] == "stale_registration" else url or "auto"
-    alternative = _separate_copy() if stop["reason"] in ("stale_registration", "no_install_found") else None
+    # Only conclusive absence on the owner-selected Windows route opens an
+    # install offer. Stale/ambiguous/denied/closed targets keep their repair
+    # or observation path; Linux managed installation is a separate card.
+    if stop["reason"] == "no_install_found" and _platform() == "win32":
+        alternative = _portable_install_offer()
+    else:
+        alternative = _separate_copy() if stop["reason"] in ("stale_registration", "no_install_found") else None
     if stop["reason"] == "several_installs":
         return make_next_action("person", LADDER_TEXT["several_installs"]["step"], choices=choices)
     wording = LADDER_TEXT.get(stop["reason"])
@@ -702,12 +740,13 @@ def ladder_next_action(ladder, *, url=None, installation=None, choices=None, bou
         return make_next_action("person", step, then_argv=command)
     step = wording["step"].format(url=url or "auto")
     if stop["reason"] == "no_install_found":
-        # The person can still name an existing endpoint. If there is none,
-        # manual setup is the route, not an executable managed-install offer.
+        # A digest-bound offer is a person decision, never an agent fix.
+        # then_argv remains the read-only recheck, not the install command.
         step += " " + alternative["step"]
-        if _platform() == "linux":
-            step += " On Linux without a GPU, use ComfyUI's CPU mode."
-        step += " Once it is running, ask me to recheck its local address."
+        if not alternative["available"]:
+            if _platform() == "linux":
+                step += " On Linux without a GPU, use ComfyUI's CPU mode."
+            step += " Once it is running, ask me to recheck its local address."
     if wording["who"] == "agent":
         return make_next_action("agent", step, argv=command)
     return make_next_action("person", step, then_argv=command, alternative=alternative)
@@ -1176,7 +1215,10 @@ class LocalGenerationReadiness:
 
 
 def _gpu_guidance(mode: str | None = None) -> str:
-    guidance = 'Generation needs a local GPU or --placement runpod.'
+    from .placement import registered_machine_kinds
+
+    alternatives = ''.join(f' or --placement {kind}' for kind in registered_machine_kinds())
+    guidance = f'Generation needs a local GPU{alternatives}.'
     if mode == 'tts':
         guidance += (' For voice, explicitly choose Edge TTS through '
                      'generation.generate_speech with provider=edge-tts.')
@@ -1223,10 +1265,6 @@ def validate_generation_request(
         CapabilityValidationError,
     )
 
-    if not isinstance(model, str) or not model.strip():
-        raise CapabilityValidationError(
-            "generation model must be a non-empty string"
-        )
     if not isinstance(mode, str) or not mode.strip():
         raise CapabilityValidationError(
             "generation mode must be a non-empty string"
@@ -1235,6 +1273,49 @@ def validate_generation_request(
         raise CapabilityValidationError(
             "generation execution must be one of the model's declared "
             "backends; provide execution='local' or execution='cloud'"
+        )
+    if execution == "codex" and (not isinstance(model, str) or not model.strip()):
+        # Catalog-free Codex: Codex drives its own image tool, so no
+        # catalog (model, mode) cell selects anything. Validate the mode
+        # and its required inputs directly; a supplied codex_model is the
+        # Codex model and is validated by the executor/backend.
+        codex_modes = ("t2i", "i2i", "edit", "inpaint", "outpaint", "upscale")
+        if modality is not None and modality != "image":
+            raise CapabilityValidationError(
+                f"Codex execution is an image backend, not a {modality} model"
+            )
+        if mode not in codex_modes:
+            raise CapabilityValidationError(
+                f"Codex mode {mode!r} is not available. "
+                f"Available modes: {', '.join(codex_modes)}"
+            )
+        codex_required = (
+            ("prompt",) if mode == "t2i" else ("prompt", "image_ref")
+        )
+        required = codex_required if required_features is None else required_features
+        request_inputs = inputs or {}
+        missing = [
+            feature
+            for feature in required
+            if _feature_is_missing(feature, request_inputs.get(feature))
+        ]
+        if missing:
+            joined = ", ".join(sorted(missing))
+            pronoun = "it" if len(missing) == 1 else "them"
+            raise CapabilityMissingInputError(
+                f"Codex mode {mode!r} requires: {joined}. "
+                f"Provide {pronoun} before admission and retry."
+            )
+        from types import SimpleNamespace
+
+        return None, SimpleNamespace(
+            requires=codex_required,
+            supports=codex_required,
+            backends={"codex": None},
+        )
+    if not isinstance(model, str) or not model.strip():
+        raise CapabilityValidationError(
+            "generation model must be a non-empty string"
         )
 
     try:
@@ -1528,14 +1609,15 @@ def _select_generation_target(target: str, *, repo=None, entry_id=None, defer_ma
     from astrid.core.generation.backends.comfy_target import ComfyTarget, ComfyTargetClient
     from astrid.core.generation.targets import TargetConfigError, resolve_target
 
-    from astrid.core.generation.placement import is_runpod_placement
+    from astrid.core.generation.placement import registered_machine_kinds
 
-    if is_runpod_placement(target):
-        raise AstridError(
-            "RunPod generation requires an explicitly prepared target; automatic provisioning is unavailable",
-            code="COMFY_TARGET_UNSUPPORTED", field="target",
-            fix="Use --placement managed inside an existing prepared pod, or --placement auto locally",
-        )
+    if isinstance(target, str) and target not in ("auto", "managed") and "://" not in target:
+        if target in registered_machine_kinds():
+            raise AstridError(
+                f"{target} generation requires an explicitly prepared target; automatic provisioning is unavailable",
+                code="COMFY_TARGET_UNSUPPORTED", field="target",
+                fix="Select the machine through generation placement or use --placement managed locally",
+            )
     try:
         selection = resolve_target(target, repo=repo)
         record = selection.record

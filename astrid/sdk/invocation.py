@@ -1168,6 +1168,56 @@ def _prepare_timeline_revision_diff(*, project: str, timeline_ref: str,
             "project_id": scope[0], "timeline_id": scope[1], **sides}
 
 
+def _render_streaming_memory_budget_bytes() -> int:
+    """Return the owner streaming allocation render admission grants.
+
+    Admission is the only reader: the admitted value travels to the Remotion
+    renderer in its backend namespace (see ``_with_admitted_streaming_budget``)
+    and the renderer streams with nothing else, so the charge and the render
+    always agree.
+    """
+
+    raw = os.environ.get("ASTRID_REMOTION_STREAM_MEMORY_BUDGET_BYTES", "0")
+    try:
+        return int(raw)
+    except (TypeError, ValueError) as exc:
+        raise CapabilityValidationError(
+            "invalid owner streaming memory allocation"
+        ) from exc
+
+
+def _with_admitted_streaming_budget(
+    inputs: Mapping[str, Any], budget: int
+) -> dict[str, Any]:
+    """Return render inputs whose Remotion namespace carries only ``budget``."""
+
+    updated = dict(inputs)
+    backend_config = updated.get("backend_config")
+    if isinstance(backend_config, str):
+        try:
+            backend_config = json.loads(backend_config)
+        except ValueError:
+            pass
+    if backend_config is not None and not isinstance(backend_config, Mapping):
+        # An opaque value could smuggle an unadmitted budget past admission.
+        raise CapabilityValidationError("rendering.render backend_config must be a JSON object")
+    config = {str(key): value for key, value in (backend_config or {}).items()}
+    raw_namespace = config.get("rendering.remotion")
+    if raw_namespace is not None and not isinstance(raw_namespace, Mapping):
+        raise CapabilityValidationError(
+            "rendering.render backend_config['rendering.remotion'] must be an object"
+        )
+    namespace = dict(raw_namespace or {})
+    namespace.pop("streaming_memory_budget_bytes", None)
+    if budget > 0:
+        namespace["streaming_memory_budget_bytes"] = int(budget)
+    if namespace or raw_namespace is not None:
+        config["rendering.remotion"] = namespace
+    if config or backend_config is not None:
+        updated["backend_config"] = config
+    return updated
+
+
 def _assert_render_disk_preflight(
     storage_estimate: Mapping[str, Any],
     *,
@@ -1200,11 +1250,67 @@ def _assert_render_disk_preflight(
         options = "this is already a review render; render a shorter timeline or free disk space"
     else:
         options = "for a preview, render a review (640x360); or render a shorter timeline"
+    breakdown: dict[str, int] = {}
+    for key in (
+        "estimated_scratch_bytes",
+        "estimated_output_bytes",
+        "estimated_total_bytes",
+        "managed_input_bytes",
+        "managed_entry_bytes",
+        "effect_asset_bytes",
+        "snapshot_bytes",
+        "audio_pcm_working_bytes",
+        "inline_audio_mix_working_bytes",
+        "frame_sequence_bytes",
+        "alpha_frame_working_bytes",
+        "encoded_working_copy_bytes",
+        "staged_output_bytes",
+        "phase_working_bytes",
+        "base_bytes",
+        "peak_before_guard_bytes",
+        "operational_guard_bytes",
+        "remotion_runtime_workspace_bytes",
+        "streaming_memory_budget_bytes",
+        "streaming_memory_required_bytes",
+    ):
+        if key not in storage_estimate:
+            continue
+        value = storage_estimate[key]
+        if isinstance(value, bool):
+            continue
+        if not isinstance(value, int):
+            try:
+                value = int(value)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                continue
+        breakdown[key] = int(value)
+    breakdown.setdefault("estimated_scratch_bytes", scratch_bytes)
+    breakdown.setdefault("estimated_output_bytes", output_bytes)
+    breakdown.setdefault("estimated_total_bytes", required)
+    breakdown_text = ", ".join(
+        f"{key}={value}" for key, value in breakdown.items()
+    )
+    mode_suffix = ""
+    if "frame_scratch_mode" in storage_estimate:
+        mode_suffix = f" frame_scratch_mode={storage_estimate['frame_scratch_mode']}."
+    details: dict[str, Any] = {
+        "breakdown": dict(breakdown),
+        "required_bytes": required,
+        "free_bytes": free,
+        "scratch_bytes": scratch_bytes,
+        "output_bytes": output_bytes,
+    }
+    if "streams_frames" in storage_estimate:
+        details["streams_frames"] = bool(storage_estimate["streams_frames"])
+    if "frame_scratch_mode" in storage_estimate:
+        details["frame_scratch_mode"] = str(storage_estimate["frame_scratch_mode"])
     raise CapabilityPreconditionError(
         f"rendering.render needs about {required / _GIB:.2f} GiB of scratch and output for "
         f"{frames} frames at {width}x{height}, but only {free / _GIB:.2f} GiB is free on "
-        f"{target}. Options: {options}; or free disk space, or point TMPDIR at a larger "
-        "volume before the pack host starts."
+        f"{target}.{mode_suffix} Breakdown (bytes): {breakdown_text}. "
+        f"Options: {options}; or free disk space, or point TMPDIR at a larger "
+        "volume before the pack host starts.",
+        details=details,
     )
 
 
@@ -1260,7 +1366,9 @@ def _prepare_clip_render_inputs(
     project_root: str | Path | None = None,
     _frozen: tuple[Mapping[str, Any], Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    from astrid.packs.rendering.actions.render.managed_timeline import resolve_managed_render_snapshot
+    from astrid.packs.rendering.actions.render.managed_timeline import (
+        resolve_managed_render_snapshot,
+    )
     from astrid.packs.rendering.actions.render.task_adapter import RenderExportRefused, select_clip
 
     if client is None:
@@ -1359,9 +1467,13 @@ def _verified_clip_outputs(client: Any, task: Mapping[str, Any], ports: set[str]
 
 def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: str,
                      render_identity: str) -> dict[str, Any] | None:
-    """Select the newest admitted usable copy; a late completion cannot replace it."""
-    from astrid.sdk.pagination import paged_rows
+    """Select the newest admitted usable copy; a late completion cannot replace it.
+
+    A receipt naming no render identity can never be an approved copy, so it is
+    never selected: nothing could bind or declare it.
+    """
     from astrid.packs.rendering.actions.render.task_adapter import CLIP_COPY_CAPABILITY
+    from astrid.sdk.pagination import paged_rows
 
     rows = paged_rows(client.tasks.list, project, limit=50)
     if rows is None:
@@ -1382,6 +1494,8 @@ def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: st
     ), reverse=True)
     for index, (row, values, _) in enumerate(candidates):
         identity = values.get("expected_identity")
+        if not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity):
+            continue
         # A newer admission of a different identity fences out an old result
         # that had not yet settled; an already settled earlier copy survives failure.
         if any(other_values.get("expected_identity") != identity
@@ -1395,13 +1509,46 @@ def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: st
     return None
 
 
+def _declared_clip_copy(copy: Mapping[str, Any], checked_identity: str) -> tuple[dict[str, Any], str]:
+    """Declare the settled copy and its status from the receipt that verified it."""
+    from astrid.packs.rendering.actions.render.task_adapter import (
+        RenderExportRefused,
+        clip_copy_status,
+        declare_clip_copy,
+    )
+
+    # Only the settled receipt declares an approved copy: the verified
+    # ``clip_copy`` digest is the managed copy and the task's own saved-revision
+    # authority is what its binding names.
+    task = copy["task"]
+    values = task_executable_spec(task)["inputs"]
+    authority = values["timeline_authority"]
+    row = copy["outputs"]["clip_copy"][0]
+    try:
+        declared = declare_clip_copy(
+            identity=copy["render_identity"], authority=authority, clip_id=values["clip"],
+            copy_digest=str(row.get("digest") or row["object_id"]),
+            task_id=str(task.get("task_id") or task.get("id") or ""), attempt_id=task.get("attempt_id"))
+        status = clip_copy_status(
+            declared, timeline_id=authority["timeline_id"], revision_id=authority["parent_revision_id"],
+            clip_id=values["clip"], render_identity=checked_identity)
+    except RenderExportRefused as exc:
+        raise CapabilityInvocationError(str(exc)) from exc
+    return declared, status
+
+
 def _clip_copy_result(client: Any, project: str, copy: Mapping[str, Any], *, reused: bool,
-                      materialize: bool = True) -> InvocationResult:
+                      checked_identity: str, materialize: bool = True) -> InvocationResult:
+    from astrid.packs.rendering.actions.render.task_adapter import (
+        CLIP_COPY_CAPABILITY,
+        CLIP_OUTPUTS,
+    )
     from astrid.sdk.media_handles import _view_root, save_media
-    from astrid.packs.rendering.actions.render.task_adapter import CLIP_COPY_CAPABILITY, CLIP_OUTPUTS
 
     task = copy["task"]
-    outputs = {"current": copy["current"], "render_identity": copy["render_identity"], "reused": reused}
+    declared, status = _declared_clip_copy(copy, checked_identity)
+    outputs = {"current": copy["current"], "render_identity": copy["render_identity"], "reused": reused,
+               "managed_copy": declared, "copy_status": status}
     rows = []
     for port, (row, _) in copy["outputs"].items():
         digest = str(row.get("digest") or row["object_id"])
@@ -1429,7 +1576,10 @@ def _invoke_clip_render(client: Any, *, inputs: Mapping[str, Any], project: str 
                         _frozen: tuple[Mapping[str, Any], Mapping[str, Any]] | None = None,
                         _invoke: Any = None, _materialize: bool = True,
                         _check_wait: bool = True, _lookup_only: bool = False) -> InvocationResult:
-    from astrid.packs.rendering.actions.render.task_adapter import CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY
+    from astrid.packs.rendering.actions.render.task_adapter import (
+        CLIP_CHECK_CAPABILITY,
+        CLIP_COPY_CAPABILITY,
+    )
 
     frozen, authority = _prepare_clip_render_inputs(
         inputs, project=project, client=client, project_root=project_root, _frozen=_frozen,
@@ -1458,7 +1608,8 @@ def _invoke_clip_render(client: Any, *, inputs: Mapping[str, Any], project: str 
                   clip_id=frozen["clip"], render_identity=identity)
     copy = lookup_clip_copy(client, **lookup)
     if copy is not None and (copy["current"] or _lookup_only):
-        return _clip_copy_result(client, project, copy, reused=True, materialize=_materialize)
+        return _clip_copy_result(client, project, copy, reused=True, checked_identity=identity,
+                                 materialize=_materialize)
     if _lookup_only:
         return check
     rendered = invoke_stage(
@@ -1471,7 +1622,8 @@ def _invoke_clip_render(client: Any, *, inputs: Mapping[str, Any], project: str 
     copy = lookup_clip_copy(client, **lookup)
     if copy is None or not copy["current"]:
         raise CapabilityInvocationError("clip completion is no longer current or its copy is missing")
-    return _clip_copy_result(client, project, copy, reused=False, materialize=_materialize)
+    return _clip_copy_result(client, project, copy, reused=False, checked_identity=identity,
+                             materialize=_materialize)
 
 
 def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
@@ -1483,6 +1635,9 @@ def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
     Runtime supplies the snapshot and the authenticated task-admission callback.
     No stage waits while its SQLite writer is held. Repeating the request uses
     the same durable check/copy tasks, including after a disconnect or restart.
+    A settled copy is returned as one declared managed copy (``managed_copy``,
+    carrying its copy binding) with the status that binding has for the
+    requested saved revision (``copy_status``: current or stale).
     """
     def invoke_stage(capability_id, *, inputs, idempotency_key, **_):
         task = submit(capability_id, inputs, idempotency_key)
@@ -1505,6 +1660,7 @@ def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
     outputs = result.outputs.get("managed_outputs")
     copy = ({"task_id": result.kernel_task_id, "attempt_id": result.kernel_attempt_id,
              "current": result.outputs["current"], "render_identity": result.outputs["render_identity"],
+             "managed_copy": result.outputs["managed_copy"], "copy_status": result.outputs["copy_status"],
              "outputs": {row["output_port"]: dict(row) for row in outputs}} if outputs else None)
     complete = copy is not None or (lookup_only and task["state"] in {"completed", "succeeded"})
     return {"project_id": authority["project_id"], "timeline_id": authority["timeline_id"],
@@ -1526,6 +1682,20 @@ def _prepare_managed_render_inputs(
     """
 
     values = dict(inputs or {})
+    from astrid.packs.rendering.actions.render.remote_render import (
+        RenderDestinationRefused,
+        prepare_remote_render,
+        resolve_render_destination,
+    )
+
+    # The optional destination is independent of the renderer selector. Resolve
+    # it first so an unsupported placement refuses before any snapshot read,
+    # transfer or spend.
+    try:
+        destination = resolve_render_destination(values.pop("destination", None))
+    except RenderDestinationRefused as exc:
+        raise CapabilityValidationError(str(exc), details=exc.details) from exc
+    values["destination"] = destination
     if values.get("render_window") is not None:
         raise CapabilityValidationError(
             "render_window is admission-owned; pass range as timeline seconds"
@@ -1549,6 +1719,11 @@ def _prepare_managed_render_inputs(
                 raise CapabilityValidationError(str(exc)) from exc
         _validate_explicit_render_profile(values.get("profile"))
         values.pop("timeline_ref", None)
+        if destination != "local":
+            raise CapabilityValidationError(
+                f"destination {destination!r} requires a frozen canonical timeline snapshot; "
+                "render timeline_ref mode, or render locally"
+            )
         return values, None
     timeline_ref = values.get("timeline_ref")
     expected_version = values.get("expected_version")
@@ -1798,6 +1973,11 @@ def _prepare_managed_render_inputs(
             config = resolve_project_elements(snapshot.config, project=snapshot.project_id, client=_client)
             snapshot = replace(snapshot, config=config, config_hash=_expanded_config_hash(config))
         validate_managed_render_snapshot(snapshot)
+        render_plan = prepare_remote_render(
+            snapshot, destination=destination, selector=values.get("selector")
+        )
+    except RenderDestinationRefused as exc:
+        raise CapabilityValidationError(str(exc), details=exc.details) from exc
     except ManagedRenderValidationError as exc:
         raise CapabilityValidationError(str(exc), details=exc.details) from exc
     except ValueError as exc:
@@ -1879,6 +2059,9 @@ def _prepare_managed_render_inputs(
             "timeline_authority": authority,
         }
     )
+    # Capture the approved render: its explicit destination, the approved
+    # worker image and the closed asset list, all bound to the frozen snapshot.
+    values["render_destination"] = render_plan.envelope()
     if render_window is not None:
         values["render_window"] = render_window.to_dict()
     # The public selector and CAS guard are admission-only controls. The
@@ -1886,6 +2069,41 @@ def _prepare_managed_render_inputs(
     # do not leak these two controls as undeclared renderer CLI flags.
     values.pop("expected_version", None)
     return values, authority
+
+
+def preview_managed_render(
+    inputs: Mapping[str, Any] | None,
+    *,
+    project: str | None,
+    client: Any = None,
+) -> dict[str, Any]:
+    """Preview one managed render without admitting it.
+
+    Resolves the frozen snapshot through the same admission path a live render
+    uses and returns the destination, renderer, approved worker image and
+    closed asset list the host would stage, plus the canonical task identity.
+    Read-only: it creates no task, run or transfer, and the renderer stays an
+    independent choice from the destination.
+    """
+    values, authority = _prepare_managed_render_inputs(inputs, project=project, _client=client)
+    plan = values.get("render_destination")
+    if not isinstance(plan, Mapping):
+        # File mode carries no frozen snapshot, so no asset list is captured;
+        # the destination stays local and the renderer choice is unchanged.
+        plan = {
+            "capability_id": "rendering.render",
+            "destination": values.get("destination", "local"),
+            "renderer": values.get("selector"),
+            "image": None,
+            "features": [],
+            "assets": [],
+            "pins": {},
+        }
+    return {
+        **dict(plan),
+        "kind": "executor",
+        "authority": authority,
+    }
 
 
 def _discover_invocation_manifest_path(
@@ -2833,6 +3051,66 @@ def _ingested_object_digest(response: Any) -> str | None:
     return getattr(response, "digest", None)
 
 
+def _refuse_per_call_lease(policy: Mapping[str, Any], execution_request: Any) -> None:
+    """A per-call placement has no lease. Refuse one before the task is admitted.
+
+    The host repeats this check against its admitted machine. Here the policy's
+    declared lifecycle is all the SDK has; local, attached and retained
+    placements keep their idle controls.
+    """
+    if not isinstance(policy, Mapping) or policy.get("lifecycle") != "per_call":
+        return
+    try:
+        lifecycle = (normalize_execution_request(execution_request) or {}).get("lifecycle")
+    except ExecutionRequestError:
+        return  # The invocation's own normalization reports the malformed request.
+    from astrid.packs.generation.extensions.points.machine_protocol import lease_requested
+
+    if lease_requested(lifecycle):
+        raise CapabilityValidationError(
+            "per-call machines refuse the lease, keep-warm and idle options of execution_request.lifecycle")
+
+
+def _paid_machine_request(policy, inputs, metadata, authority):
+    """Reconstruct the exact pre-transfer request, including the managed file witnesses."""
+    from astrid.core.execution.machine_run import FILE_INPUTS
+    from astrid.core.execution.managed_inputs import managed_file_digest
+    from astrid.core.generation.placement import paid_request_sha256
+
+    files = {name: managed_file_digest(inputs[name], name).removeprefix("sha256:")
+             for name in FILE_INPUTS.intersection(inputs)}
+    execution = {k: v for k, v in inputs.items()
+                 if k not in FILE_INPUTS and k != "placement_policy" and v is not None}
+    return paid_request_sha256(policy=policy, metadata=metadata, files=files, execution=execution,
+                               build_commitment=(authority or {}).get("build_commitment"))
+
+
+# The quoted dry run is the cheapest record of the request digest, so its hint names the seed
+# pin and the input files that change it. (The host names the same dimension at dispatch.)
+_QUOTE_REPLAY_HINT = ("hint: ensure all inputs including --input seed=<N> and input file contents "
+                      "match the quoted dry-run")
+
+
+def _paid_machine_key(policy, *, project, inputs, metadata, authority, idempotency_key):
+    from astrid.core.generation.placement import PaidCallApproval
+
+    reference = policy.get("approval_ref")
+    try:
+        approval = PaidCallApproval.read(reference)
+        digest = _paid_machine_request(policy, inputs, metadata, authority)
+    except (TypeError, ValueError) as exc:
+        raise CapabilityValidationError(str(exc)) from exc
+    if approval.project_id != project:
+        raise CapabilityValidationError("paid execution differs from the approved project")
+    if approval.request_sha256 != digest:
+        raise CapabilityValidationError(
+            f"paid execution differs from the approved build or inputs ({_QUOTE_REPLAY_HINT})")
+    key = f"machine-call-{reference}"
+    if idempotency_key not in (None, key):
+        raise CapabilityValidationError("paid execution requires the approved call's idempotency key")
+    return key
+
+
 def _kernel_invoke(
     capability: Any,
     *,
@@ -2914,7 +3192,51 @@ def _kernel_invoke(
         spec = merge_execution_request_inputs(execution_request, spec)
     except ExecutionRequestError as exc:
         raise CapabilityValidationError(str(exc)) from exc
+    paid_policy = None
+
+    def pending_call_error(reason):
+        if paid_policy is None:
+            return None
+        from astrid.core.execution.machine_attempts import (
+            SubmissionUncertain,
+            paid_submission_pending,
+        )
+
+        if paid_submission_pending(paid_policy.get("approval_ref")):
+            return SubmissionUncertain(reason)
+        return None
+
+    def approved_key():
+        try:
+            key = _paid_machine_key(
+                paid_policy, project=project, inputs=spec["inputs"],
+                metadata=(generation_intent or {}).get("metadata", {}),
+                authority=idempotency_context, idempotency_key=idempotency_key,
+            )
+            if rerun:
+                raise CapabilityValidationError("Cannot rerun a paid call. Check the original task.")
+            return key
+        except CapabilityValidationError as exc:
+            # An expired approval cannot be used even to replay task creation.
+            # Preserve the host's outstanding-call warning without dispatch.
+            error = pending_call_error(str(exc).rstrip("."))
+            if error is not None:
+                raise CapabilityValidationError(str(error), details={"code": error.code}) from exc
+            raise
+
     if str(capability.id) == "vibecomfy.run":
+        raw_policy = spec["inputs"].get("placement_policy")
+        if raw_policy:
+            try:
+                policy = json.loads(raw_policy)
+            except (TypeError, ValueError) as exc:
+                raise CapabilityValidationError("invalid generation placement policy") from exc
+            if not isinstance(policy, dict):
+                raise CapabilityValidationError("invalid generation placement policy")
+            _refuse_per_call_lease(policy, execution_request)
+            if policy.get("paid") or "approval_ref" in policy:
+                paid_policy = policy
+                idempotency_key = approved_key()
         # Canonical sibling/source invocations use the same preflight as the
         # direct remote task route.  Convert request-owned descriptors into the
         # preflight view when callers supplied only the frozen request, and do
@@ -3392,6 +3714,9 @@ def _kernel_invoke(
         admission["child_delegation"] = _validate_child_policy(child_delegation)
     def admit(request: Mapping[str, Any], *, replace_frozen: bool = False) -> Any:
         request = dict(request)
+        if paid_policy is not None:
+            # Runtime object preflight may have outlasted the approval.
+            approved_key()
         if _recovery is None:
             return create_task(**request)
         prepare = getattr(tasks, "prepare_admission", None)
@@ -3402,9 +3727,12 @@ def _kernel_invoke(
             resolved = tasks._typed("get_project", project)
             if not resolved.ok:
                 raise CapabilityInvocationError("recovery cannot resolve the canonical task project")
-            canonical_project = resolved.data.get("project_id")
+            canonical_project = (resolved.data.get("project_id") if isinstance(resolved.data, Mapping)
+                                 else getattr(resolved.data, "project_id", None))
             if not isinstance(canonical_project, str) or not canonical_project:
                 raise CapabilityInvocationError("recovery project lookup returned no canonical identity")
+            if paid_policy is not None and canonical_project != project:
+                raise CapabilityValidationError("paid execution differs from the approved project")
             request["project_id"] = canonical_project
             if isinstance(request.get("settlement_effect"), Mapping):
                 effect = dict(request["settlement_effect"])
@@ -3420,13 +3748,28 @@ def _kernel_invoke(
             _recovery.freeze(prepared.data, metadata=_recovery_metadata or {})
         return dispatch(prepared.data)
 
+    def unresolved_submission(task):
+        if _task_state(task) not in _FAILED_TASK_STATES:
+            return None
+        result = task.get("result")
+        if isinstance(result, Mapping):
+            for field in ("error", "host_failure"):
+                failure = result.get(field)
+                if isinstance(failure, Mapping) and failure.get("code") == "machine_submission_uncertain":
+                    return failure
+        # A replay can omit the failure payload. Check the outstanding call
+        # before offering any advice about another paid invocation.
+        pending = pending_call_error("provider call ID not recorded")
+        return pending.to_envelope() if pending is not None else None
+
     submitted_at = datetime.now(timezone.utc)
     with timing_stage("task creation"):
         data, rejection = _admission_resource(admit(admission))
     if rejection is not None:
         return "", "", "", None, {"ok": False, "error": rejection}, False, None
     replay = _admission_replay(data, submitted_at)
-    if replay is not None and _task_state(data) in _FAILED_TASK_STATES and rerun:
+    failure = unresolved_submission(data)
+    if replay is not None and _task_state(data) in _FAILED_TASK_STATES and rerun and failure is None:
         # The deterministic key returned the earlier failed task. A rerun
         # admits a fresh task under a new key; the failed one stays as history.
         # (With a recovery receipt the new admission replaces the frozen one.)
@@ -3436,6 +3779,7 @@ def _kernel_invoke(
             data, rejection = _admission_resource(admit(admission, replace_frozen=True))
         if rejection is not None:
             return "", "", "", None, {"ok": False, "error": rejection}, False, None
+        failure = unresolved_submission(data)
 
     run_id = str(data.get("run_id") or "")
     task_id = str(data.get("task_id") or "")
@@ -3446,27 +3790,6 @@ def _kernel_invoke(
     if _recovery is not None:
         _recovery.locate(data)
     attempt_id = str(data.get("attempt_id") or "")
-    if replay is not None and _task_state(data) in _FAILED_TASK_STATES:
-        # Refuse silently re-serving a failure: say what was replayed and how to run it again.
-        error = {
-            "code": "replayed_failed_task",
-            "message": (
-                f"task {task_id} already {_task_state(data)} with this exact input "
-                f"(created {replay['created_at']}); it was replayed, not re-run. "
-                "Pass rerun=True (CLI: --rerun) to admit a fresh task."
-            ),
-            "details": {"task_id": task_id, "run_id": run_id, "replayed": replay},
-        }
-        return run_id, task_id, attempt_id, None, {
-            "ok": False,
-            "run_id": run_id,
-            "kernel_run_id": run_id,
-            "kernel_task_id": task_id,
-            "kernel_attempt_id": attempt_id,
-            "task": dict(data),
-            "replayed": replay,
-            "error": error,
-        }, False, None
     raw_result = {
         "ok": True,
         "run_id": run_id,
@@ -3477,6 +3800,28 @@ def _kernel_invoke(
     }
     if replay is not None:
         raw_result["replayed"] = replay
+    if failure is not None:
+        # A terminal task may already be visible inside the replay clock skew.
+        error = {
+            "code": failure["code"],
+            "message": failure.get("message") or "Machine submission uncertain. Do not resubmit.",
+            "details": {"task_id": task_id, "run_id": run_id, "attempt_id": attempt_id},
+        }
+        return run_id, task_id, attempt_id, None, {**raw_result, "ok": False, "error": error}, False, None
+    if replay is not None and _task_state(data) in _FAILED_TASK_STATES:
+        # Refuse silently re-serving a failure: say what was replayed and how to run it again.
+        error = {
+            "code": "replayed_failed_task",
+            "message": (
+                f"task {task_id} already {_task_state(data)} with this exact input "
+                f"(created {replay['created_at']}); it was replayed, not re-run. "
+                + ("Confirm the original call is settled. Any later paid call requires a new approval."
+                   if paid_policy is not None
+                   else "Pass rerun=True (CLI: --rerun) to admit a fresh task.")
+            ),
+            "details": {"task_id": task_id, "run_id": run_id, "replayed": replay},
+        }
+        return run_id, task_id, attempt_id, None, {**raw_result, "ok": False, "error": error}, False, None
     return run_id, task_id, attempt_id, None, raw_result, True, None
 
 
@@ -3639,38 +3984,81 @@ def _capability_declares_outputs(capability: Any) -> bool:
 _RUNPOD_CLAIM_CAPABILITY_ID = "runpod.claim"
 
 
-def _runpod_generation_placement(
+def _generation_placement(
     task: Mapping[str, Any], *, allow_direct_spec: bool = False,
 ) -> tuple[str, Mapping[str, Any]] | None:
+    """Read only the admitted executable. Never rediscover a provider while following a task."""
     spec = task_executable_spec(task)
     if spec is None and allow_direct_spec:
-        # The waiter also accepts admitted tasks carrying the executable spec directly.
         spec = task.get("spec")
-    inputs = spec.get("inputs") if isinstance(spec, Mapping) else None
+    if not isinstance(spec, Mapping):
+        return None
+    capability_id = spec.get("capability_id")
+    inputs = spec.get("inputs")
     policy = inputs.get("placement_policy") if isinstance(inputs, Mapping) else None
     try:
         policy = json.loads(policy) if isinstance(policy, str) else policy
     except (ValueError, TypeError):
         return None
-    if not isinstance(spec, Mapping) or not isinstance(policy, Mapping) or policy.get("kind") != "runpod":
+    if not isinstance(policy, Mapping):
         return None
-    capability_id = spec.get("capability_id")
-    if capability_id not in ("vibecomfy.run", _RUNPOD_CLAIM_CAPABILITY_ID):
+    kind = policy.get("kind")
+    if kind == "runpod" and capability_id in ("vibecomfy.run", _RUNPOD_CLAIM_CAPABILITY_ID):
+        return capability_id, policy
+    if capability_id != "vibecomfy.run" or not isinstance(kind, str) or kind in ("local", "attached"):
         return None
-    return capability_id, policy
+    # A kind alone is not a machine binding. No unpinned task may opt into
+    # interruption handling or inherit the RunPod capacity wait convention.
+    ref, digest = policy.get("machine_ref"), policy.get("pack_digest")
+    if (re.fullmatch(r"[a-z][a-z0-9_-]*", kind) and isinstance(ref, str)
+            and re.fullmatch(r"[a-z][a-z0-9_-]*\." + re.escape(kind) + r"@[^#]+#[a-f0-9]{12}", ref)
+            and isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest)
+            and policy.get("lifecycle") in ("retained", "per_call") and type(policy.get("paid")) is bool
+            and isinstance(policy.get("engine"), str) and policy["engine"]):
+        return capability_id, policy
+    return None
 
 
-def _runpod_generation_policy(
-    task: Mapping[str, Any], *, allow_direct_spec: bool = False,
-) -> Mapping[str, Any] | None:
-    placement = _runpod_generation_placement(task, allow_direct_spec=allow_direct_spec)
-    if placement is None:
+def _capacity_policy(placement: tuple[str, Mapping[str, Any]] | None) -> Mapping[str, Any] | None:
+    if placement is None or placement[1]["kind"] != "runpod":
         return None
     capability_id, policy = placement
     if capability_id == _RUNPOD_CLAIM_CAPABILITY_ID:
         paid = policy.get("paid_consent")
         return paid if isinstance(paid, Mapping) else None
     return policy
+
+
+def _runpod_generation_policy(
+    task: Mapping[str, Any], *, allow_direct_spec: bool = False,
+) -> Mapping[str, Any] | None:
+    return _capacity_policy(_generation_placement(task, allow_direct_spec=allow_direct_spec))
+
+
+class _GenerationFollow:
+    """Latch the first executable spec, even for local or unrelated tasks."""
+
+    def __init__(self, task_id: str, run_id: str):
+        self.task_id, self.run_id = task_id, run_id
+        self.captured = False
+        self.kind: str | None = None
+        self.capacity: dict[str, Any] | None = None
+
+    def observe(self, task: Mapping[str, Any]) -> None:
+        if self.captured:
+            return
+        spec = task_executable_spec(task) or task.get("spec")
+        if not isinstance(spec, Mapping) or "capability_id" not in spec:
+            return
+        self.captured = True
+        if task.get("task_id", self.task_id) != self.task_id or task.get("run_id", self.run_id) != self.run_id:
+            return
+        placement = _generation_placement(task, allow_direct_spec=True)
+        if placement is not None:
+            self.kind = placement[1]["kind"]
+            policy = _capacity_policy(placement)
+            if policy is not None:
+                self.capacity = dict(policy)
 
 
 def _wait_for_kernel_task(
@@ -3685,12 +4073,15 @@ def _wait_for_kernel_task(
     owner_tick: Any | None = None,
     initial_task: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool, str]:
-    """Follow a task, cancelling an admitted RunPod generation on caller Ctrl-C."""
-    latest: dict[str, Any] = dict(initial_task) if isinstance(initial_task, Mapping) else {}
+    """Follow a task, cancelling only its admitted remote generation on caller Ctrl-C."""
+    follow = _GenerationFollow(task_id, run_id)
+    if isinstance(initial_task, Mapping):
+        follow.observe(initial_task)
 
-    def observed(task):
-        # Keep the admitted spec when a status response contains only mutable fields.
-        latest.update(task)
+    def observed(task: Mapping[str, Any]) -> None:
+        # The loop always receives a callable. Feed the follow state from the tick so a
+        # replaced loop still latches the placement, and forward a caller tick if given.
+        follow.observe(task)
         if owner_tick is not None:
             owner_tick(task)
 
@@ -3698,17 +4089,18 @@ def _wait_for_kernel_task(
         return _wait_for_kernel_task_loop(
             client, task_id=task_id, run_id=run_id, timeout_seconds=timeout_seconds,
             poll_seconds=poll_seconds, read_managed_outputs=read_managed_outputs,
-            expects_outputs=expects_outputs, owner_tick=observed)
+            expects_outputs=expects_outputs, owner_tick=observed, follow=follow)
     except KeyboardInterrupt as interrupt:
-        placement = _runpod_generation_placement(latest, allow_direct_spec=True)
         cancel = getattr(getattr(client, "tasks", None), "cancel", None)
-        if placement is not None and callable(cancel):
+        if follow.kind is not None and callable(cancel):
+            label = "RunPod" if follow.kind == "runpod" else follow.kind
+            note = f"{label} task cancellation was not confirmed; inspect this task before retrying."
             try:
-                result = cancel(task_id, idempotency_key=f"runpod-interrupt-{uuid.uuid4().hex}")
+                result = cancel(task_id, idempotency_key=f"{follow.kind}-interrupt-{uuid.uuid4().hex}")
                 if getattr(result, "ok", True) is False:
-                    interrupt.add_note("RunPod task cancellation was not confirmed; inspect this task before retrying.")
+                    interrupt.add_note(note)
             except Exception:  # noqa: BLE001 - preserve the interrupt when cancellation fails
-                interrupt.add_note("RunPod task cancellation was not confirmed; inspect this task before retrying.")
+                interrupt.add_note(note)
         raise
 
 
@@ -3757,6 +4149,7 @@ def _wait_for_kernel_task_loop(
     read_managed_outputs: bool = False,
     expects_outputs: bool = False,
     owner_tick: Any | None = None,
+    follow: _GenerationFollow | None = None,
 ) -> tuple[dict[str, Any], bool, str]:
     """Follow one admitted task until completion, failure, or requested cancellation."""
     if not math.isfinite(float(timeout_seconds)) or timeout_seconds <= 0:
@@ -3770,6 +4163,7 @@ def _wait_for_kernel_task_loop(
             "runtime client does not expose task status for synchronous invocation"
         )
 
+    follow = follow or _GenerationFollow(task_id, run_id)
     started = last_heartbeat = time.monotonic()
     effective_timeout = float(timeout_seconds)
     deadline = started + effective_timeout
@@ -3809,12 +4203,14 @@ def _wait_for_kernel_task_loop(
             }, False, ""
 
         task = dict(data)
+        follow.observe(task)
         if owner_tick is not None:
             owner_tick(task)
-        runpod_policy = _runpod_generation_policy(task, allow_direct_spec=True)
+        runpod_policy = follow.capacity
         if runpod_policy is not None and runpod_policy.get("wait_for_capacity", True) is not False:
             capacity_timeout = runpod_policy.get("capacity_timeout_seconds")
-            if capacity_timeout is None and float(timeout_seconds) == 3600.0:
+            if (capacity_timeout is None and runpod_policy.get("wait_for_capacity") is True
+                    and float(timeout_seconds) == 3600.0):
                 deadline = None
             elif (type(capacity_timeout) in (int, float) and math.isfinite(capacity_timeout)
                   and capacity_timeout > 0):
@@ -5147,6 +5543,10 @@ def invoke(
             # sync so the Runtime host can materialize the attempt-local
             # timeline before expanding the renderer command.
             request_inputs = dict(inputs)
+            # No render may carry a streaming budget it was not charged for.
+            # File-mode renders have no storage admission, so they never
+            # stream; the managed path below re-applies its admitted budget.
+            request_inputs = _with_admitted_streaming_budget(request_inputs, 0)
             if invocation_authority_context is not None:
                 snapshot = (inputs or {}).get("timeline_snapshot")
                 snapshot_config = snapshot.get("config") if isinstance(snapshot, Mapping) else None
@@ -5155,6 +5555,7 @@ def invoke(
                     raise CapabilityInvocationError(
                         "managed render storage estimation requires the expanded canonical snapshot"
                     )
+                from astrid.core.rendering.routing import choose_renderer
                 from astrid.core.rendering.storage import (
                     StorageEstimateError,
                     estimate_managed_render_storage,
@@ -5168,6 +5569,31 @@ def invoke(
                     raise CapabilityInvocationError(
                         "runtime media listing is unavailable for exact render storage estimation"
                     )
+                # Only a whole-timeline Remotion render streams frames. The
+                # FFmpeg route renders element clips as alpha windows, which
+                # never stream, so it keeps the full frame charge. Alpha
+                # timelines (metadata.astrid_layer.alpha, as the storage
+                # estimate reads them) never stream either. A routing
+                # failure falls back to the full charge, never an undercharge.
+                try:
+                    routed_to_remotion = (
+                        choose_renderer(snapshot_config, remotion_ok=True)[0]
+                        == "rendering.remotion"
+                    )
+                except (ImportError, TypeError, ValueError, KeyError, AttributeError):
+                    routed_to_remotion = False
+                layer_metadata = snapshot_config.get("metadata")
+                layer = (
+                    layer_metadata.get("astrid_layer")
+                    if isinstance(layer_metadata, Mapping)
+                    else None
+                )
+                is_alpha = isinstance(layer, Mapping) and layer.get("alpha") is True
+                streaming_budget = (
+                    _render_streaming_memory_budget_bytes()
+                    if routed_to_remotion and not is_alpha
+                    else 0
+                )
                 try:
                     exact_object_sizes = managed_object_sizes(snapshot_registry, media_rows)
                     effect_sizes = used_effect_asset_sizes(snapshot_config)
@@ -5179,10 +5605,17 @@ def invoke(
                         requested_profile=(inputs or {}).get("profile"),
                         review_render=bool((inputs or {}).get("review")),
                         window=(inputs or {}).get("render_window"),
+                        streaming_memory_budget_bytes=streaming_budget,
                     )
                 except StorageEstimateError as exc:
                     raise CapabilityValidationError(str(exc)) from exc
                 _assert_render_disk_preflight(storage_estimate)
+                # The renderer streams only with the budget admission charged
+                # for, carried in its own backend namespace. It never reads its
+                # host's environment, and a caller cannot supply a budget.
+                request_inputs = _with_admitted_streaming_budget(
+                    request_inputs, streaming_budget
+                )
                 invocation_admission_metadata = {
                     "storage_estimate": storage_estimate,
                     "runtime_enforced": True,
