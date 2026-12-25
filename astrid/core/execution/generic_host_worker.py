@@ -92,6 +92,30 @@ def captured_pack_command(selected, argv: list[str]) -> str:
                        "source_digest": pack_digest(root), "argv": list(argv)})
 
 
+def _selected_pack_relocation(control: Mapping[str, Any], selected, root: Path):
+    """Return the selected-pack map and verified relocations for a pack command.
+
+    A Runtime-custodied launch reads the pack from its private snapshot. On hosts
+    whose capture copies bytes (macOS) that snapshot is a second collection, so the
+    namespace must be told the snapshot is a relocation of the installed pack; the
+    inherited Runtime descriptor carries both roots and is that custody proof.
+    """
+    if control.get("map") is not None:
+        return control.get("map"), control.get("verified_relocations")
+    if not isinstance(selected, Mapping):
+        return None, None
+    snapshot_root = selected.get("snapshot_root")
+    source = selected.get("source")
+    source_root = source.get("root") if isinstance(source, Mapping) else None
+    if not isinstance(snapshot_root, str) or not isinstance(source_root, str):
+        return None, None
+    original = Path(source_root).resolve()
+    if original == root:
+        return None, None
+    entry = {"root": str(root), "source_digest": control["source_digest"]}
+    return ({control["pack_id"]: entry},
+            {control["pack_id"]: {"original_root": str(original), **entry}})
+
 def _run_pack_command(encoded: str, *, selected=None, bridge_fd: str | None = None) -> int:
     """Execute live selected source under the same name as a Python action."""
     from astrid.core.pack.identity import pack_digest
@@ -115,8 +139,9 @@ def _run_pack_command(encoded: str, *, selected=None, bridge_fd: str | None = No
     script = (Path(args[0]) if Path(args[0]).is_absolute() else root / args[0]).resolve()
     module_path, path_names = (pack_module_path(script.relative_to(root))
                                if args[0] not in {"-m", "-c"} else (None, {}))
+    selected_map, relocations = _selected_pack_relocation(control, selected, root)
     install_pack_imports(control["pack_id"], root, path_names, source_digest=control["source_digest"],
-                         selected_map=control.get("map"), verified_relocations=control.get("verified_relocations"))
+                         selected_map=selected_map, verified_relocations=relocations)
     bridge = _install_inherited_bridge(bridge_fd) if bridge_fd is not None else None
     try:
         if "-B" in control["argv"]:
