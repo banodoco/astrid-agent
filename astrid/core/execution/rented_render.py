@@ -190,9 +190,10 @@ def _approved_objects(plan: Any, inputs: Mapping[str, Any]) -> tuple[dict[str, P
 
 def _frozen_documents(plan: Any, inputs: Mapping[str, Any], attempt: Path) -> tuple[Any, Any]:
     """The frozen config and registry, proven to be the admitted snapshot and the approved asset list."""
-    if getattr(inputs, "timeline_source", None) is not None:
+    source = getattr(inputs, "timeline_source", None)
+    if source is not None:
         try:
-            inputs.timeline_source.validate(inputs["timeline"], inputs["assets_registry"])
+            source.validate(inputs["timeline"], inputs["assets_registry"])
         except ValueError as exc:
             raise HostError(f"rented render snapshot differs from its admitted source: {exc}") from exc
     config = _json_file(inputs.get("timeline"), "timeline", attempt)
