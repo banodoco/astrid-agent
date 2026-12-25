@@ -4078,11 +4078,18 @@ def _wait_for_kernel_task(
     if isinstance(initial_task, Mapping):
         follow.observe(initial_task)
 
+    def observed(task: Mapping[str, Any]) -> None:
+        # The loop always receives a callable. Feed the follow state from the tick so a
+        # replaced loop still latches the placement, and forward a caller tick if given.
+        follow.observe(task)
+        if owner_tick is not None:
+            owner_tick(task)
+
     try:
         return _wait_for_kernel_task_loop(
             client, task_id=task_id, run_id=run_id, timeout_seconds=timeout_seconds,
             poll_seconds=poll_seconds, read_managed_outputs=read_managed_outputs,
-            expects_outputs=expects_outputs, owner_tick=owner_tick, follow=follow)
+            expects_outputs=expects_outputs, owner_tick=observed, follow=follow)
     except KeyboardInterrupt as interrupt:
         cancel = getattr(getattr(client, "tasks", None), "cancel", None)
         if follow.kind is not None and callable(cancel):
