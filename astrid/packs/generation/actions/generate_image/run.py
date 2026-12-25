@@ -53,6 +53,7 @@ from astrid.packs.generation.shared._common import (
     _drop_unsupported,
     _feature_is_missing,
     _load_prompts,
+    _managed_step_from_environment,
     _manifest_path_for_run_dir,
     _normalise_prompts,
     _resolve_seed,
@@ -660,6 +661,8 @@ def generate_core(
         args.execution,
         env_file=args.env_file,
     )
+    # A host-admitted managed operation binds its provider call ID durably here.
+    managed = _managed_step_from_environment()
 
     # --- resolve image_ref path (for manifest tracking) ----------------------
     image_ref_resolved: str | None = None
@@ -840,12 +843,14 @@ def generate_core(
             bounded_policy = None
 
         # --- dispatch to adapter ------------------------------------
+        dispatch = {"managed": managed} if managed is not None else {}
         try:
             result: GenerationResult = adapter.generate(
                 entry=entry,
                 mode=mode_name,
                 params=params,
                 out_dir=images_dir,
+                **dispatch,
             )
             generated_paths.extend(result.image_paths)
 

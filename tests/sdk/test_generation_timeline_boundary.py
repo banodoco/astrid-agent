@@ -34,6 +34,10 @@ def test_generation_alone_does_not_access_timeline_mutation_api(
             },
         )
 
+    # The cloud path resolves its provider credential before dispatch. The mocked
+    # invoke never sends anything, so a dummy key satisfies the precondition
+    # without changing what this boundary test asserts.
+    monkeypatch.setenv("FAL_KEY", "test-key")
     monkeypatch.setattr(sdk, "invoke", fake_invoke)
     result = astrid.generate.image(
         model="flux-dev",

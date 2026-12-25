@@ -1,0 +1,64 @@
+"""Installed folder commands use the pack selected by Runtime, not the executor folder."""
+
+import json
+import sys
+import tempfile
+from types import SimpleNamespace
+
+import pytest
+
+from astrid.core.execution import generic_host as host_module
+from astrid.core.execution import generic_host_worker as worker
+from astrid.core.pack import imports
+
+
+def test_installed_folder_command_matches_runtime_selection(tmp_path, monkeypatch):
+    root = tmp_path / "packs" / "granted"
+    executor = root / "executors" / "echo"
+    executor.mkdir(parents=True)
+    (root / "pack.yaml").write_text(
+        'schema_version: 3\nid: granted\nname: Granted\nversion: 1.0.0\npack_api: "2.3"\n'
+        'documentation: {kind: none, reason: Custody fixture.}\n'
+    )
+    (executor / "executor.yaml").write_text(json.dumps({
+        "schema_version": 1, "id": "granted.echo", "name": "Echo", "kind": "external", "version": "1.0",
+        "command": {"argv": ["{python_exec}", "-c", "pass"]},
+        "metadata": {"resource_keys": ["cpu"], "estimated_scratch_bytes": 1},
+    }))
+    host = host_module.GenericPackHost(pack_roots=[root])
+    record = next(item for item in host.discover() if item.id == "granted.echo")
+    assert record.source_root == executor and record.captured_from is None
+    selected = {"source": {"root": str(root)}, "definition": {"capability_id": record.id}}
+    custody = SimpleNamespace(descriptor=lambda record: tempfile.TemporaryFile())
+    monkeypatch.setattr(host_module, "_runtime_external_sources", custody)
+    monkeypatch.setattr(host, "_child_environment", lambda *args, **kwargs: ({}, {}))
+
+    class LaunchCaptured(Exception):
+        pass
+
+    def capture(argv, **kwargs):
+        raise LaunchCaptured(argv[argv.index("--pack-command") + 1])
+
+    monkeypatch.setattr(host_module, "spawn_task_scope", capture)
+    attempt = tmp_path / "attempt"
+    (attempt / "outputs").mkdir(parents=True)
+    with pytest.raises(LaunchCaptured) as launch:
+        host._run_command_definition(record, {}, attempt / "outputs", attempt)
+    encoded = launch.value.args[0]
+    control = json.loads(encoded)
+    assert control["root"] == selected["source"]["root"]
+    assert control["pack_id"] == "granted"
+
+    # Exercise canonical path comparison without installing process-wide pack imports.
+    selected["source"]["root"] = str(root / "executors" / "..")
+    assert json.loads(worker.captured_pack_command(selected, control["argv"])) == control
+    monkeypatch.setattr(imports, "install_pack_imports", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sys, "argv", [])
+    assert worker._run_pack_command(encoded, selected=selected) == 0
+
+    snapshot = tmp_path / "host-copy"
+    root.rename(snapshot)
+    selected["snapshot_root"] = str(snapshot)
+    captured = worker.captured_pack_command(selected, control["argv"])
+    assert json.loads(captured)["pack_id"] == "granted"
+    assert worker._run_pack_command(captured, selected=selected) == 0

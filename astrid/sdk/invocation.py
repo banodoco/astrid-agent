@@ -1682,6 +1682,20 @@ def _prepare_managed_render_inputs(
     """
 
     values = dict(inputs or {})
+    from astrid.packs.rendering.actions.render.remote_render import (
+        RenderDestinationRefused,
+        prepare_remote_render,
+        resolve_render_destination,
+    )
+
+    # The optional destination is independent of the renderer selector. Resolve
+    # it first so an unsupported placement refuses before any snapshot read,
+    # transfer or spend.
+    try:
+        destination = resolve_render_destination(values.pop("destination", None))
+    except RenderDestinationRefused as exc:
+        raise CapabilityValidationError(str(exc), details=exc.details) from exc
+    values["destination"] = destination
     if values.get("render_window") is not None:
         raise CapabilityValidationError(
             "render_window is admission-owned; pass range as timeline seconds"
@@ -1705,6 +1719,11 @@ def _prepare_managed_render_inputs(
                 raise CapabilityValidationError(str(exc)) from exc
         _validate_explicit_render_profile(values.get("profile"))
         values.pop("timeline_ref", None)
+        if destination != "local":
+            raise CapabilityValidationError(
+                f"destination {destination!r} requires a frozen canonical timeline snapshot; "
+                "render timeline_ref mode, or render locally"
+            )
         return values, None
     timeline_ref = values.get("timeline_ref")
     expected_version = values.get("expected_version")
@@ -1954,6 +1973,11 @@ def _prepare_managed_render_inputs(
             config = resolve_project_elements(snapshot.config, project=snapshot.project_id, client=_client)
             snapshot = replace(snapshot, config=config, config_hash=_expanded_config_hash(config))
         validate_managed_render_snapshot(snapshot)
+        render_plan = prepare_remote_render(
+            snapshot, destination=destination, selector=values.get("selector")
+        )
+    except RenderDestinationRefused as exc:
+        raise CapabilityValidationError(str(exc), details=exc.details) from exc
     except ManagedRenderValidationError as exc:
         raise CapabilityValidationError(str(exc), details=exc.details) from exc
     except ValueError as exc:
@@ -2035,6 +2059,9 @@ def _prepare_managed_render_inputs(
             "timeline_authority": authority,
         }
     )
+    # Capture the approved render: its explicit destination, the approved
+    # worker image and the closed asset list, all bound to the frozen snapshot.
+    values["render_destination"] = render_plan.envelope()
     if render_window is not None:
         values["render_window"] = render_window.to_dict()
     # The public selector and CAS guard are admission-only controls. The
@@ -2042,6 +2069,41 @@ def _prepare_managed_render_inputs(
     # do not leak these two controls as undeclared renderer CLI flags.
     values.pop("expected_version", None)
     return values, authority
+
+
+def preview_managed_render(
+    inputs: Mapping[str, Any] | None,
+    *,
+    project: str | None,
+    client: Any = None,
+) -> dict[str, Any]:
+    """Preview one managed render without admitting it.
+
+    Resolves the frozen snapshot through the same admission path a live render
+    uses and returns the destination, renderer, approved worker image and
+    closed asset list the host would stage, plus the canonical task identity.
+    Read-only: it creates no task, run or transfer, and the renderer stays an
+    independent choice from the destination.
+    """
+    values, authority = _prepare_managed_render_inputs(inputs, project=project, _client=client)
+    plan = values.get("render_destination")
+    if not isinstance(plan, Mapping):
+        # File mode carries no frozen snapshot, so no asset list is captured;
+        # the destination stays local and the renderer choice is unchanged.
+        plan = {
+            "capability_id": "rendering.render",
+            "destination": values.get("destination", "local"),
+            "renderer": values.get("selector"),
+            "image": None,
+            "features": [],
+            "assets": [],
+            "pins": {},
+        }
+    return {
+        **dict(plan),
+        "kind": "executor",
+        "authority": authority,
+    }
 
 
 def _discover_invocation_manifest_path(
@@ -4016,11 +4078,18 @@ def _wait_for_kernel_task(
     if isinstance(initial_task, Mapping):
         follow.observe(initial_task)
 
+    def observed(task: Mapping[str, Any]) -> None:
+        # The loop always receives a callable. Feed the follow state from the tick so a
+        # replaced loop still latches the placement, and forward a caller tick if given.
+        follow.observe(task)
+        if owner_tick is not None:
+            owner_tick(task)
+
     try:
         return _wait_for_kernel_task_loop(
             client, task_id=task_id, run_id=run_id, timeout_seconds=timeout_seconds,
             poll_seconds=poll_seconds, read_managed_outputs=read_managed_outputs,
-            expects_outputs=expects_outputs, owner_tick=owner_tick, follow=follow)
+            expects_outputs=expects_outputs, owner_tick=observed, follow=follow)
     except KeyboardInterrupt as interrupt:
         cancel = getattr(getattr(client, "tasks", None), "cancel", None)
         if follow.kind is not None and callable(cancel):

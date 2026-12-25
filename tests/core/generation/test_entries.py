@@ -19,6 +19,35 @@ def _assert_debug_exception(caplog, message):
     assert record.exc_text
 
 
+def _install_admitting_registry(monkeypatch, tmp_path, pack):
+    """Install a registry that admits ``pack``'s manifests as the process default.
+
+    ``contributed_entries`` takes admission from the process default registry, and
+    ``ExtensionRegistry`` binds ``contribution_roots`` at import, so patching ``scopes`` alone
+    leaves that registry on the real roots and this synthetic pack is never admitted. The
+    registry built here is installed as the default, exactly as
+    ``test_workflow_controller_hooks.fake_workflow_pack`` installs its own.
+    """
+    from shutil import copytree
+
+    from astrid.core.extensions import registry as registry_module
+    from astrid.core.extensions.registry import ExtensionRegistry
+    from astrid.core.extensions.scopes import Root
+
+    owner = tmp_path / 'vibecomfy'  # the pack whose point declaration covers vibecomfy.workflows
+    (owner / 'extensions').mkdir(parents=True)
+    copytree(Path(__file__).resolve().parents[3] / 'astrid/packs/vibecomfy/extensions/points',
+             owner / 'extensions' / 'points')
+    monkeypatch.setattr(registry_module, 'disabled_ids', lambda: frozenset())
+    registry = ExtensionRegistry(
+        roots=[Root('user', tmp_path, True, 'test pack')],
+        sdk_root=tmp_path / 'sdk',
+        discover=lambda **_: [SimpleNamespace(id=p.name, pack_dir=p, pack=SimpleNamespace(version='1.0'))
+                              for p in (owner, pack)],
+    ).load()
+    monkeypatch.setattr(ExtensionRegistry, 'load', lambda _: registry)
+
+
 def test_contributed_entries_root_discovery_failure_is_logged_and_empty(monkeypatch, caplog, capsys):
     from astrid.core.extensions import scopes
 
@@ -39,10 +68,15 @@ def test_contributed_entries_manifest_failure_skips_only_manifest(monkeypatch, t
     folder = pack / 'extensions' / 'vibecomfy.workflows'
     folder.mkdir(parents=True)
     broken, good = folder / 'broken.yaml', folder / 'good.yaml'
-    broken.write_text('ready_root: ready\n')
-    good.write_text('ready_root: ready\nentries:\n  - id: sample.entry\n    bundle: workflow.py\n')
+    # Admission is the registry's, so the manifests carry the envelope every real
+    # ``vibecomfy.workflows`` manifest carries.
+    envelope = 'api: 1\nsummary: Sample thin manifest\nexample: sample\neffects: none\n'
+    broken.write_text(envelope + 'ready_root: ready\n')
+    good.write_text(envelope + 'ready_root: ready\nentries:\n'
+                    '  - id: sample.entry\n    kind: video\n    modes: [t2v]\n    bundle: workflow.py\n')
     (pack / 'ready').mkdir()
     monkeypatch.setattr(scopes, 'contribution_roots', lambda: [SimpleNamespace(path=str(tmp_path), scope='user')])
+    _install_admitting_registry(monkeypatch, tmp_path, pack)
     original = entries._yaml
 
     def read_manifest(path):

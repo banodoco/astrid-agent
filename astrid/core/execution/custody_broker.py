@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -704,7 +705,19 @@ def _token_from_words(words: Sequence[int]) -> _AuditToken:
     return token
 
 
+def _linux_binding_call(operation: str, *args, **kwargs):
+    """Call the shared Linux provider without manufacturing native authority."""
+    from runtime_protocol import process_binding
+
+    try:
+        return getattr(process_binding, operation)(*args, **kwargs)
+    except (process_binding.ProcessBindingError, OSError) as exc:
+        raise CustodyError(str(exc)) from exc
+
+
 def audit_token_details(words: Sequence[int]) -> dict[str, object]:
+    if sys.platform.startswith("linux"):
+        return _linux_binding_call("details", words)
     if sys.platform != "darwin":
         raise CustodyError("Darwin audit-token custody is unavailable")
     token = _token_from_words(words)
@@ -723,6 +736,9 @@ def audit_token_details(words: Sequence[int]) -> dict[str, object]:
 
 
 def _peer_token(connection: socket.socket) -> dict[str, object]:
+    if sys.platform.startswith("linux"):
+        # Compatible observation only, never the authority used for adoption.
+        return _linux_binding_call("peer_token", connection)
     if sys.platform != "darwin":
         raise CustodyError("Darwin audit-token custody is unavailable")
     raw = connection.getsockopt(SOL_LOCAL, LOCAL_PEERTOKEN, TOKEN_BYTES)
@@ -734,8 +750,10 @@ def _peer_token(connection: socket.socket) -> dict[str, object]:
 
 
 def current_process_audit_token(pid: int) -> dict[str, object]:
-    """Read one live process token through a retained Mach task-name port."""
+    """Observe a native token; Linux token bytes alone confer no custody."""
 
+    if sys.platform.startswith("linux"):
+        return _linux_binding_call("token", pid)
     if sys.platform != "darwin" or int(pid) <= 0:
         raise CustodyError("Darwin audit-token custody is unavailable")
     library = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
@@ -805,7 +823,12 @@ def current_process_audit_token(pid: int) -> dict[str, object]:
                 raise release_error
 
 
-def signal_audit_token(words: Sequence[int], signum: int) -> None:
+def signal_audit_token(words: Sequence[int], signum: int, *, authority=None) -> None:
+    if sys.platform.startswith("linux"):
+        # The selected target must already own its independent native handle.
+        # An authenticated actor or a serialized token is not that handle.
+        _linux_binding_call("signal", words, signum, authority=authority)
+        return
     if int(signum) not in _admitted_signals():
         raise CustodyError("custody signal is outside the admitted set")
     if sys.platform != "darwin":
@@ -994,14 +1017,16 @@ def _incarnation(identity: Mapping[str, object], token: Mapping[str, object]) ->
 class AuthenticatedCleanupActor:
     """An actor pinned from our own kernel identity or a retained private peer.
 
-    RPC payloads never construct this object. The retained channel (or our own
-    process) supplies the token again at each use, including replay.
+    RPC payloads never construct this object. On Linux the original peer's
+    retained provider reference supplies its verified token at every use.
+    Darwin keeps its existing channel contract pending its native migration.
     """
 
     def __init__(self, token_reader: Callable[[], Mapping[str, object]],
                  identity_provider: Callable[[int], Mapping[str, object] | None]) -> None:
         self._token_reader = token_reader
         self._identity_provider = identity_provider
+        self._native_close: weakref.finalize | None = None
         token = dict(token_reader())
         identity = identity_provider(int(token.get("pid", 0)))
         if identity is None:
@@ -1016,14 +1041,86 @@ class AuthenticatedCleanupActor:
     @classmethod
     def private_peer(cls, channel: socket.socket,
                      *, identity_provider: Callable[[int], Mapping[str, object] | None] | None = None) -> AuthenticatedCleanupActor:
-        return cls(lambda: _peer_token(channel), identity_provider or default_process_identity)
+        if not sys.platform.startswith("linux"):
+            return cls(lambda: _peer_token(channel), identity_provider or default_process_identity)
+        retained = _linux_binding_call("retain_peer", channel)
+        try:
+            def verified_token():
+                from runtime_protocol import process_binding
+
+                try:
+                    return retained.verify()
+                except (process_binding.ProcessBindingError, OSError) as exc:
+                    raise CustodyError(str(exc)) from exc
+
+            actor = cls(verified_token, identity_provider or default_process_identity)
+            # Independent canonical identity must agree with the original pin.
+            # A peercred-only observation refuses on the very first verify().
+            try:
+                retained.verify(actor._pinned)
+            except (OSError, RuntimeError) as exc:
+                from runtime_protocol import process_binding
+                if isinstance(exc, (OSError, process_binding.ProcessBindingError)):
+                    raise CustodyError(str(exc)) from exc
+                raise
+            actor._native_close = weakref.finalize(actor, retained.close)
+            return actor
+        except BaseException as error:
+            try:
+                retained.close()
+            except (OSError, RuntimeError) as close_error:
+                error.add_note(f"native peer close also failed: {close_error}")
+            raise
 
     def verify(self) -> dict[str, object]:
+        if self._native_close is not None and not self._native_close.alive:
+            raise CustodyError("retained cleanup actor is closed")
         token = dict(self._token_reader())
         identity = self._identity_provider(int(self._pinned["pid"]))
         if identity is None or _incarnation(identity, token) != self._pinned:
             raise CustodyError("designated cleanup actor incarnation changed or is unknown")
         return dict(self._pinned)
+
+    def close(self) -> None:
+        if self._native_close is not None:
+            self._native_close()
+
+    def __enter__(self) -> AuthenticatedCleanupActor:
+        return self
+
+    def __exit__(self, _kind, primary, _tb) -> None:
+        try:
+            self.close()
+        except (OSError, RuntimeError) as close_error:
+            if primary is None:
+                raise
+            primary.add_note(f"native peer close also failed: {close_error}")
+
+
+def verify_control_peer(actor: AuthenticatedCleanupActor | None, frame: Mapping[str, object]) -> None:
+    """Refuse host-control work that is not from the retained original Runtime peer."""
+    if actor is None or not sys.platform.startswith("linux"):
+        return
+    verified = actor.verify()
+    if frame.get("command") == "prepare_local_execution":
+        owner = frame.get("runtime_owner")
+        if not isinstance(owner, Mapping) or any(
+                owner.get(key) != verified.get(key) or type(owner.get(key)) is not type(verified.get(key))
+                for key in ("pid", "uid", "birth_id")):
+            raise CustodyError("local preparation is not from original Runtime peer")
+
+
+def release_control_peer(actor: object, error: BaseException | None) -> BaseException | None:
+    """Close the retained peer, folding a close failure into the caller's control error."""
+    if not isinstance(actor, AuthenticatedCleanupActor):
+        return error
+    try:
+        actor.close()
+    except (OSError, RuntimeError) as close_error:
+        if error is None:
+            return close_error
+        error.add_note(f"native peer close also failed: {close_error}")
+    return error
 
 
 class RetainedChildActor:
@@ -1701,6 +1798,8 @@ def default_process_identity(pid: int, *, timeout: float = 1.0) -> dict[str, obj
 
     if timeout <= 0:
         raise CustodyError("process identity observation deadline expired")
+    if sys.platform.startswith("linux"):
+        return _linux_binding_call("identity", pid, timeout=timeout)
     if sys.platform == "win32":
         return platform.process_identity(pid)
     if sys.platform == "darwin":
@@ -3067,15 +3166,15 @@ def _checked_pid_target(pid: int, birth: str, *, held: bool) -> _CheckedPidTarge
     identity = platform.process_identity(pid)
     if identity is None:
         return None
-    # Agent records boot UUID:start ticks; Runtime also captures the target's
-    # PID namespace. Require the complete, unambiguous native scope at admission
-    # and agree on BOTH Agent fields. Tick-only evidence cannot prove the boot.
+    # Agent and Runtime record the same canonical scoped birth; require the
+    # complete, unambiguous native scope at admission and an exact agreement.
+    # Tick-only or boot-only evidence cannot prove the boot or the namespace.
     runtime_birth = identity.get("birth_id")
     scoped = (
         re.fullmatch(r"proc-start-ticks:([0-9]+);boot:([^;:]+);pidns:[1-9][0-9]*", runtime_birth)
         if isinstance(runtime_birth, str) else None
     )
-    if scoped is None or f"{scoped[2]}:{scoped[1]}" != birth:
+    if scoped is None or runtime_birth != birth:
         return None
     # Keep every scope for Runtime's exact recheck immediately before signalling;
     # a changed or unreadable boot/namespace must never become signal authority.

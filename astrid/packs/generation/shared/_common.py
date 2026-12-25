@@ -346,6 +346,21 @@ def _manifest_path_for_run_dir(run_dir: Path | None) -> Path:
     return run_dir / "manifest.json"
 
 
+def _managed_step_from_environment() -> Any | None:
+    """Bind the host's managed step for this action, or ``None`` when unbound.
+
+    A host that admitted a managed service operation writes one approval
+    reference into the child environment. The action opens the host journal for
+    exactly that attempt, so its provider call ID is acknowledged durably before
+    polling and a restart reattaches to it instead of submitting again.
+    """
+    import os
+
+    from astrid.core.execution.managed_service import bind_environment
+
+    return bind_environment(os.environ)
+
+
 def _available_backend_ids(mode_spec: Any) -> tuple[str, ...]:
     """Return the backend ids available for one resolved mode."""
     return tuple(sorted(mode_spec.backends))

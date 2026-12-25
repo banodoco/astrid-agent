@@ -127,6 +127,89 @@ def catalog_rows() -> list[dict[str, Any]]:
     return sorted(rows, key=lambda row: (row["id"], row["kind"], row["mode"], row["backend"], row["source"], row["template"]))
 
 
+def operation_backend(execution: str, *, backends: Any = None) -> dict[str, Any]:
+    """The managed-operation policy one selected backend declares.
+
+    ``execution`` names a backend id, and only a backend that runs one
+    advertised provider operation carries a policy. A local or otherwise
+    unmanaged selection is refused here with the managed ids that exist, so the
+    preview never invents a provider for work that has none.
+    """
+    from astrid.core.contracts.errors import AstridError
+    from astrid.core.generation.backends.registry import load_default_generation_backend_registry
+
+    backends = backends if backends is not None else load_default_generation_backend_registry()
+    managed_ids = [item.backend_id for item in backends.descriptors() if item.operations is not None]
+    try:
+        descriptor = backends.get_descriptor(execution)
+    except KeyError as exc:
+        raise AstridError(
+            str(exc), code="unknown_generation_backend", field="execution",
+            valid_options=sorted(item.backend_id for item in backends.descriptors()),
+        ) from exc
+    if descriptor.operations is None:
+        raise AstridError(
+            f"generation backend {execution!r} is not a managed provider operation",
+            code="not_a_managed_operation", field="execution", valid_options=sorted(managed_ids),
+            fix="Select a managed backend, or drop the explicit execution and let the catalog decide.",
+        )
+    return {
+        "execution": descriptor.backend_id,
+        "provider": descriptor.operations.provider,
+        "credential": descriptor.operations.credential,
+        "destinations": list(descriptor.operations.destinations),
+    }
+
+
+def compatible_operations(execution: str, *, modality: str | None = None,
+                          registry: ModelRegistry | None = None,
+                          backends: Any = None) -> list[dict[str, Any]]:
+    """Every operation the selected backend serves, each bound to its own provider.
+
+    Only the catalog cells that declare *execution* are returned, and each one
+    carries the credential and the submit, poll and media destinations that
+    backend binds. A cell another backend serves is never included, so a
+    preview built from this list can only ever show compatible operations.
+    """
+    binding = operation_backend(execution, backends=backends)
+    registry = registry if registry is not None else ModelRegistry.load_default()
+    return [
+        {**binding, **operation}
+        for operation in registry.operations_for(execution, modality=modality)
+    ]
+
+
+def managed_operation(execution: str, *, model: str, mode: str, modality: str | None = None,
+                      registry: ModelRegistry | None = None, backends: Any = None) -> dict[str, Any]:
+    """One selected managed operation: its bound provider, credential and destinations.
+
+    A managed API accepts its own declared operations, so a request for a slot
+    the selected backend does not serve is refused here, before any contact,
+    naming the operations it does serve. ``digest`` identifies exactly this
+    binding, so a later submission can prove the model, endpoint or routes have
+    not changed since the preview.
+    """
+    import hashlib
+    import json as json_module
+
+    from astrid.core.contracts.errors import AstridError
+
+    operations = compatible_operations(execution, modality=modality, registry=registry, backends=backends)
+    cell = next((item for item in operations if item["model"] == model and item["mode"] == mode), None)
+    if cell is None:
+        supported = sorted(f"{item['model']}@{item['mode']}" for item in operations)
+        raise AstridError(
+            f"{execution} serves no operation {model!r} mode {mode!r}",
+            code="managed_operation_unsupported", field="execution", valid_options=supported,
+            fix=(f"Select one of the declared {execution} operations: " + ", ".join(supported) + ".")
+            if supported else f"{execution} declares no operation for this request.",
+        )
+    identity = {key: cell[key] for key in
+                ("execution", "provider", "credential", "destinations", "model", "mode", "endpoint")}
+    return {**cell, "digest": "sha256:" + hashlib.sha256(
+        json_module.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()}
+
+
 def _grouped_row(entry: dict[str, Any], mode: str, discovery: Any) -> dict[str, Any]:
     """What ``generate list`` shows for one mode of a grouped tool: its owner and the implementation it selects.
 
