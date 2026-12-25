@@ -374,6 +374,13 @@ _CLIP_ALLOWED = frozenset(
         "meta",
     }
 )
+# Editor-owned clip keys the App persists verbatim on a clip row
+# (``ClipAddArgs.row`` keeps unknown JSON). Like ``EDITOR_ASSET_METADATA_KEYS``
+# on a registry entry they are editor metadata, not wire contract: the
+# validation view drops them, so neither the local clip-key check nor the
+# readers' strict shared schema is asked to accept them, while the persisted
+# timeline keeps them unchanged.
+_CLIP_EDITOR_METADATA_KEYS = frozenset({"opaque"})
 _TRACK_ALLOWED = frozenset(
     {"id", "kind", "label", "scale", "fit", "opacity", "volume", "muted", "blendMode", "app", "meta", "role"}
 )
@@ -467,6 +474,8 @@ def _normalize_clip_for_validation(clip: dict[str, Any]) -> dict[str, Any]:
     normalized = dict(clip)
     if "from_" in normalized and "from" not in normalized:
         normalized["from"] = normalized.pop("from_")
+    for key in _CLIP_EDITOR_METADATA_KEYS:
+        normalized.pop(key, None)
     return normalized
 
 def _known_timeline_payload(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -494,11 +503,14 @@ def _known_timeline_payload(config: Mapping[str, Any]) -> dict[str, Any]:
         entries = known.get(collection)
         if not isinstance(entries, list):
             continue
+        editor_fields = {"app", "meta"}
+        if collection == "clips":
+            editor_fields |= _CLIP_EDITOR_METADATA_KEYS
         known[collection] = [
             (
                 {
                     key: value for key, value in entry.items()
-                    if key not in {"app", "meta"} and not (
+                    if key not in editor_fields and not (
                         collection == "clips" and key in render_provenance_fields
                     )
                 }
