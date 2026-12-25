@@ -93,6 +93,26 @@ def validate_loop_time_map(declaration: Mapping[str, Any], *,
     return tuple(declared_map)
 
 
+def hold_map_frame_map(payload: Mapping[str, Any] | Sequence[int], *, path: str) -> tuple[int, ...]:
+    """Expand a hold map (factor per world frame) into a sampled-to-world map.
+
+    ``{"holds": [1, 2, 1], "world_len": 3}`` is the MAINodes Time Smear
+    emission; a bare list is accepted. Frame ``i`` repeats ``holds[i]``
+    times, so the map is many-to-one and its inverse must return the world
+    length, which a declared ``world_len`` must equal.
+    """
+    holds = payload.get('holds') if isinstance(payload, Mapping) else payload
+    if not isinstance(holds, (list, tuple)) or not holds:
+        raise ValueError(f"{path}: hold map needs a non-empty 'holds' list")
+    if any(type(value) is not int or value < 1 for value in holds):
+        raise ValueError(f"{path}: hold factors must be positive integers")
+    if isinstance(payload, Mapping) and payload.get('world_len') is not None:
+        world_len = payload['world_len']
+        if type(world_len) is not int or world_len != len(holds):
+            raise ValueError(f"{path}: hold map world_len {world_len!r} does not match {len(holds)} holds")
+    return tuple(frame for frame, factor in enumerate(holds) for _ in range(factor))
+
+
 @dataclass(frozen=True)
 class SampledClock:
     """One sampled run on the delivered clock, with holds and grid padding.
@@ -125,6 +145,87 @@ class SampledClock:
                 raise ValueError(f"{path}: slot {slot} is declared padding but reads frame {reads[slot]} before the final canvas frame")
             reads[slot] = canvas_frames - 1
         return cls(tuple(reads), canvas_frames, padding_frames)
+
+    @classmethod
+    def padded(cls, frame_map: Sequence[int], *, canvas_frames: int, path: str,
+               grid: Any = None) -> SampledClock:
+        """Pad a delivered map to the model grid by declared padding.
+
+        ``grid`` maps a delivered length to the sampled run length (default:
+        the smallest native H3 run). The pad repeats the final canvas frame
+        and is declared, so recovery restores each delivered position once.
+        """
+        delivered = len(frame_map)
+        if delivered < 1:
+            raise ValueError(f"{path}: sampled time map must contain nonnegative integer frames")
+        total = (grid or smallest_h3_run_at_least)(delivered)
+        if type(total) is not int or total < delivered:
+            raise ValueError(f"{path}: grid length {total!r} cannot hold {delivered} delivered frames")
+        if type(canvas_frames) is not int or canvas_frames < 1:
+            raise ValueError(f"{path}: canvas length must be a positive integer")
+        padding = total - delivered
+        return cls.from_frame_map([*frame_map, *([canvas_frames - 1] * padding)],
+                                  canvas_frames=canvas_frames, padding_frames=padding, path=path)
+
+    @property
+    def delivered_length(self) -> int:
+        """Frames an inverse must return: the canvas from its first sampled frame."""
+        return self.canvas_frames - min(frame for frame in self.delivered if frame is not None)
+
+    def real_time(self, slot: int, *, path: str, fps: int = H3_FPS) -> Fraction:
+        """Real time, in seconds, that a sampled slot reads; padding reads the last frame."""
+        if type(slot) is not int or not 0 <= slot < len(self.reads):
+            raise ValueError(f"{path}: slot {slot!r} is outside the sampled run")
+        return Fraction(self.reads[slot], fps)
+
+    def evaluate_curve(self, keys: Sequence[Sequence[Any]], *, path: str) -> tuple[Fraction, ...]:
+        """Evaluate a piecewise-linear curve keyed at delivered frames, once per sampled slot."""
+        points = [(Fraction(x), Fraction(str(y))) for x, y in keys]
+        if not points or any(a[0] >= b[0] for a, b in zip(points, points[1:])):
+            raise ValueError(f"{path}: curve keys must be non-empty and strictly increasing in frame")
+
+        def at(frame: int) -> Fraction:
+            if frame <= points[0][0]:
+                return points[0][1]
+            for (x0, y0), (x1, y1) in zip(points, points[1:]):
+                if frame <= x1:
+                    return y0 + (frame - x0) * (y1 - y0) / (x1 - x0)
+            return points[-1][1]
+        return tuple(at(frame) for frame in self.reads)
+
+    def compose(self, media: SampledClock, *, path: str) -> SampledClock:
+        """Compose this earlier pass with a later media map into one clock.
+
+        ``media`` maps its sampled slots to this pass's delivered slots, so
+        its canvas must be exactly what this pass delivered; padding is
+        trimmed between passes. The result maps the later pass's slots to
+        the world canvas, so every clock-typed read goes through one table.
+        """
+        delivered = len(self.reads) - self.padding_frames
+        if media.canvas_frames != delivered:
+            raise ValueError(f"{path}: media map reads {media.canvas_frames} frames but the earlier pass delivered {delivered}")
+        return SampledClock.from_frame_map([self.reads[read] for read in media.reads],
+                                           canvas_frames=self.canvas_frames,
+                                           padding_frames=media.padding_frames, path=path)
+
+    def compose_inverse(self, media: SampledClock, *, earlier_picks: Sequence[int],
+                        media_picks: Sequence[int], path: str) -> tuple[int, ...]:
+        """Chain two checked inverses into picks on the later pass's slots.
+
+        The result must return the composed clock's delivered length, so a
+        pick that is wrong in either pass, or a map that drops a frame, is
+        refused instead of recovering a shorter or shifted clip.
+        """
+        composed = self.compose(media, path=path)
+        earlier = self.check_inverse(earlier_picks, path=f'{path}.earlier')
+        later = media.check_inverse(media_picks, path=f'{path}.media')
+        base = min(frame for frame in media.delivered if frame is not None)
+        chained = []
+        for slot in earlier:
+            if slot < base:
+                raise ValueError(f"{path}: slot {slot} of the earlier pass is outside the media map's sampled range")
+            chained.append(later[slot - base])
+        return composed.check_inverse(chained, path=path)
 
     @property
     def delivered(self) -> tuple[int | None, ...]:
@@ -167,8 +268,8 @@ class SampledClock:
         return tuple(first[frame] for frame in range(lowest, self.canvas_frames))
 
     def check_inverse(self, picks: Sequence[int], *, path: str) -> tuple[int, ...]:
-        lowest = min(frame for frame in self.delivered if frame is not None)
-        expected = self.canvas_frames - lowest
+        expected = self.delivered_length
+        lowest = self.canvas_frames - expected
         if len(picks) != expected:
             raise ValueError(f"{path}: inverse length {len(picks)} differs from the sampled frame range {expected}")
         for pick, frame in zip(picks, range(lowest, self.canvas_frames)):
@@ -188,20 +289,29 @@ class SampledClock:
 
 
 def convert_clock_parameter(value: Any, declaration: Mapping[str, Any], *,
-                            canvas_frames: int, frame_map: tuple[int, ...],
+                            canvas_frames: int, frame_map: tuple[int, ...] | None = None,
                             path: str, kept_frames: tuple[int, ...] = (),
-                            kept_audio_samples: tuple[tuple[int, int], ...] = ()) -> Any:
+                            kept_audio_samples: tuple[tuple[int, int], ...] = (),
+                            clock_map: SampledClock | None = None) -> Any:
     """Convert a declared clip clock through sampled-frame → canvas-frame data.
 
-    The map is explicit input, not a second arrangement classifier. A missing
-    frame is unsampled, and repeated targets are ambiguous for a point. Keep
-    exact rational request expressions until the final integer conversion.
+    The map is explicit input, not a second arrangement classifier: either a
+    raw ``frame_map`` (a missing frame is unsampled, repeated targets are
+    ambiguous even for ranges) or a composed ``clock_map`` carrying holds and
+    declared padding (a hold stays ambiguous for a point, a range covers every
+    copy, and padding is never a target). Keep exact rational request
+    expressions until the final integer conversion.
     """
     from .request_v2 import _time_expression, resolve_time
 
     if type(canvas_frames) is not int or canvas_frames < 1:
         raise ValueError(f"{path}: canvas length must be a positive integer")
-    if not frame_map or any(type(frame) is not int or frame < 0 for frame in frame_map):
+    if clock_map is not None:
+        if frame_map is not None:
+            raise ValueError(f"{path}: give either a frame map or a composed clock, not both")
+        if clock_map.canvas_frames != canvas_frames:
+            raise ValueError(f"{path}: canvas length {canvas_frames} differs from the composed clock's {clock_map.canvas_frames}")
+    elif frame_map is None or not frame_map or any(type(frame) is not int or frame < 0 for frame in frame_map):
         raise ValueError(f"{path}: sampled time map must contain nonnegative integer frames")
     if declaration.get('kept_policy') not in ('allow', 'refuse'):
         raise ValueError(f"{path}: unsupported kept-span policy")
@@ -214,6 +324,8 @@ def convert_clock_parameter(value: Any, declaration: Mapping[str, Any], *,
     def mapped(frame: int, *, check_picture_ownership: bool = True) -> int:
         if check_picture_ownership and frame in kept_frames and declaration['kept_policy'] == 'refuse':
             raise ValueError(f"{path}: canvas frame {frame} is kept by exact ownership")
+        if clock_map is not None:
+            return clock_map.slot(frame, path=path)
         matches = [index for index, target in enumerate(frame_map) if target == frame]
         if len(matches) != 1:
             reason = 'unsampled' if not matches else 'ambiguous in the sampled time map'
@@ -235,9 +347,16 @@ def convert_clock_parameter(value: Any, declaration: Mapping[str, Any], *,
         start, end = (resolve(expression, point=False) for expression in expressions)
         if end <= start:
             raise ValueError(f"{path}: interval end must follow its start")
-        indices = [mapped(frame) for frame in range(start, end)]
-        if indices != list(range(indices[0], indices[0] + len(indices))):
-            raise ValueError(f"{path}: interval is not contiguous in the sampled time map")
+        if clock_map is not None:
+            for frame in range(start, end):
+                if frame in kept_frames and declaration['kept_policy'] == 'refuse':
+                    raise ValueError(f"{path}: canvas frame {frame} is kept by exact ownership")
+            first, stop = clock_map.interval(start, end, path=path)
+            indices = [first, stop - 1]
+        else:
+            indices = [mapped(frame) for frame in range(start, end)]
+            if indices != list(range(indices[0], indices[0] + len(indices))):
+                raise ValueError(f"{path}: interval is not contiguous in the sampled time map")
         if clock == 'mask_time' and declaration.get('space', 'frames') == 'latent':
             # H3 video chunks repeat 1,4,4,4,4 over every 17-frame block.
             def latent(frame: int) -> int:
