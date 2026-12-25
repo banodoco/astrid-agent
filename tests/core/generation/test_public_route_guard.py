@@ -7,14 +7,61 @@ import copy
 from pathlib import Path
 
 
+# The single registered central path every public media route resolves through.
+# The typed aliases (image/video/audio) call ``_media_request``; the unified
+# ``generate`` front door reaches the same seam through ``_typed_command``, which
+# binds either a typed alias or ``_generate_resolved_media``. Both land on
+# ``_media_request_impl``.
+_CENTRAL_MEDIA_SEAM = frozenset({
+    "_media_request",
+    "_media_request_impl",
+    "_generate_resolved_media",
+    "_typed_command",
+})
+
+# Public media-generation routes mapped to the modality literal each pins on the
+# central seam. ``None`` marks the route that resolves its own kind (``generate``)
+# instead of pinning one.
 _PUBLIC_GENERATION_METHODS = {
-    "audio": {"generation.generate_audio", "generation.generate_speech"},
-    "image": {"generation.generate_image"},
-    "video": {"generation.generate_video"},
-    # Workflow is the typed workflow facade route, which uses the supplied
-    # invocation client's invoke_result seam rather than a generation.* verb.
-    "workflow": {"vibecomfy.run"},
+    "generate": None,
+    "image": "image",
+    "video": "video",
+    "audio": "audio",
 }
+
+# The typed workflow route keeps its own registered seam: the supplied invocation
+# client's ``invoke_result``, reached with the registered workflow capability id.
+_WORKFLOW_ROUTE = "workflow"
+_WORKFLOW_SEAM = "invoke_result"
+_WORKFLOW_ROUTE_ID = "vibecomfy.run"
+
+# Public operations the facade declares that manage machines, targets, defaults and
+# descriptions rather than emit media, so they are not generation routes. Naming
+# them keeps the "methods changed" check meaningful across the whole surface.
+_PUBLIC_NON_GENERATION_OPERATIONS = frozenset({
+    "list",
+    "launch",
+    "targets",
+    "defaults",
+    "set_default",
+    "unset_default",
+    "describe",
+    "claim",
+    "keep",
+    "release",
+})
+
+# Provider or transport entrypoints a public generation route must never call
+# directly: media resolves through the central seam, never a provider.
+_DIRECT_PROVIDER_CALLEES = frozenset({
+    "fal_client.subscribe",
+    "fal_client.submit",
+    "fal_client.run",
+    "fal_submit_and_poll",
+    "requests.post",
+    "requests.get",
+    "urllib.request.urlopen",
+})
 
 # Temporary direct provider call sites, each tied to the Generate task that
 # moves it behind the shared generation backend. Keep entries at individual
@@ -127,38 +174,87 @@ def _calls(method: ast.FunctionDef | ast.AsyncFunctionDef, name: str) -> list[as
     ]
 
 
+def _callee_name(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _callee_name(node.value)
+        return f"{base}.{node.attr}" if base else node.attr
+    return None
+
+
+def _direct_provider_calls(method: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    return {
+        callee
+        for node in ast.walk(method)
+        if isinstance(node, ast.Call)
+        for callee in [_callee_name(node.func)]
+        if callee in _DIRECT_PROVIDER_CALLEES
+    }
+
+
 def _route_guard_errors(facade: ast.ClassDef) -> list[str]:
     methods = _public_methods(facade)
     errors: list[str] = []
     actual = set(methods)
-    expected = set(_PUBLIC_GENERATION_METHODS)
+    expected = (
+        set(_PUBLIC_GENERATION_METHODS)
+        | {_WORKFLOW_ROUTE}
+        | set(_PUBLIC_NON_GENERATION_OPERATIONS)
+    )
     if actual != expected:
         errors.append(
             f"public GenerationFacade methods changed: "
             f"missing={sorted(expected - actual)}, added={sorted(actual - expected)}"
         )
 
-    for method_name, route_ids in _PUBLIC_GENERATION_METHODS.items():
+    for method_name, modality in _PUBLIC_GENERATION_METHODS.items():
         method = methods.get(method_name)
         if method is None:
             continue
-        if method_name == "workflow":
-            route_calls = _calls(method, "invoke_result")
-        else:
-            route_calls = _calls(method, "_invoke")
+        seam_calls = [
+            call for name in _CENTRAL_MEDIA_SEAM for call in _calls(method, name)
+        ]
+        if not seam_calls:
+            errors.append(
+                f"{method_name} does not use its registered central route: "
+                f"expected a call to one of {sorted(_CENTRAL_MEDIA_SEAM)}, found none"
+            )
+            continue
+        if modality is not None:
+            pinned = {
+                call.args[0].value
+                for call in _calls(method, "_media_request")
+                if call.args
+                and isinstance(call.args[0], ast.Constant)
+                and isinstance(call.args[0].value, str)
+            }
+            if pinned != {modality}:
+                errors.append(
+                    f"{method_name} does not pin its own modality on the central route: "
+                    f"expected={[modality]}, found={sorted(pinned)}"
+                )
+        direct = _direct_provider_calls(method)
+        if direct:
+            errors.append(
+                f"{method_name} bypasses the central route with a direct provider call: "
+                f"{sorted(direct)}"
+            )
+
+    workflow = methods.get(_WORKFLOW_ROUTE)
+    if workflow is not None:
         routed_ids = {
             call.args[0].value
-            for call in route_calls
+            for call in _calls(workflow, _WORKFLOW_SEAM)
             if call.args
             and isinstance(call.args[0], ast.Constant)
             and isinstance(call.args[0].value, str)
         }
-        if not route_ids.issubset(routed_ids):
+        if _WORKFLOW_ROUTE_ID not in routed_ids:
             errors.append(
-                f"{method_name} does not use its registered central route: "
-                f"expected={sorted(route_ids)}, found={sorted(routed_ids)}"
+                f"{_WORKFLOW_ROUTE} does not use its registered central route: "
+                f"expected={[_WORKFLOW_ROUTE_ID]}, found={sorted(routed_ids)}"
             )
-
     getattr_method = next(
         (node for node in facade.body if isinstance(node, ast.FunctionDef) and node.name == "__getattr__"),
         None,
@@ -289,7 +385,11 @@ def test_route_guard_rejects_a_registered_method_that_skips_its_route() -> None:
     source_path = Path(__file__).resolve().parents[3] / "astrid" / "sdk" / "generation.py"
     facade = copy.deepcopy(_facade_node(source_path.read_text(encoding="utf-8")))
     image_method = _public_methods(facade)["image"]
-    route_call = _calls(image_method, "_invoke")[0]
+    route_call = next(
+        call
+        for seam in sorted(_CENTRAL_MEDIA_SEAM)
+        for call in _calls(image_method, seam)
+    )
     route_call.func = ast.Attribute(
         value=ast.Name(id="sdk", ctx=ast.Load()),
         attr="invoke",
