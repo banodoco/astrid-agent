@@ -794,7 +794,7 @@ class GenerationSessionMixin:
             try:
                 available = slots[index]._wait_for_ready_work(25.0) if event_wait else None
                 result = slots[index].claim_once() if available is not False else None
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - a serving slot reports failure, never escapes
                 completed.put((index, None, exc))
             else:
                 completed.put((index, result, None))
@@ -849,7 +849,7 @@ class GenerationSessionMixin:
                 if now >= max(self._registration_refresh_deadline, refresh_retry_at):
                     try:
                         self._renew_executor_registration(idle=idle)
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001 - a failed refresh is counted and retried
                         refresh_failures += 1
                         report_failure(exc, refresh_failures)
                         refresh_retry_at = now + backoff(refresh_failures)
@@ -873,7 +873,7 @@ class GenerationSessionMixin:
                             slot._remotion_full_preflight = copy.deepcopy(self._remotion_full_preflight)
                         try:
                             slot.client.refresh_local_connection()
-                        except Exception as exc:
+                        except Exception as exc:  # noqa: BLE001 - counted per slot and retried
                             failures[index] = failures.get(index, 0) + 1
                             report_failure(exc, failures[index])
                             retry_at[index] = now + backoff(failures[index])
@@ -914,7 +914,7 @@ class GenerationSessionMixin:
             for slot in slots:
                 try:
                     slot.shutdown()
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - every slot shuts down; errors are collected
                     cleanup_errors.append(str(exc))
             deadline = time.monotonic() + 5.0
             for worker in active.values():
