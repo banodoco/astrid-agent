@@ -42,6 +42,16 @@ _CHUNK_BYTES = 1024 * 1024
 # One node class per scoped read: ComfyUI addresses a class in its object-info
 # path, and an engine's own pod agent already allows exactly this segment shape.
 SCOPED_CLASS_SEGMENT = re.compile(r"[A-Za-z0-9_-]+\Z")
+# ComfyUI's one event route, beside the HTTP operations this client permits.
+# Completion is pushed on it: an attempt subscribes here, its own client id in
+# the query, before it submits, and reads the events that decide how its prompt
+# ended. A socket is not a JSON operation, so it is addressed by its own method
+# and never through ``request_json``.
+EVENT_STREAM_PATH = "/ws"
+EVENT_STREAM_ROUTES = frozenset({EVENT_STREAM_PATH})
+EVENT_STREAM_TIMEOUT_SECONDS = 10.0
+_MAX_EVENT_BYTES = 1024 * 1024
+_TERMINAL_EVENT_TYPES = frozenset({"execution_success", "execution_error", "execution_interrupted"})
 
 
 def scoped_object_info_classes(classes: Iterable[str]) -> list[str] | None:
@@ -138,6 +148,139 @@ def open_comfy_http(request: urllib_request.Request, *, timeout: float) -> Any:
         return urllib_request.build_opener(*handlers).open(request, timeout=timeout)
 
 
+def _safe_identity(value: object, *, what: str) -> str:
+    """One identity this client can carry into a path, a query or a comparison."""
+    if (not isinstance(value, str) or not value
+            or re.fullmatch(r"[A-Za-z0-9._:-]+", value) is None or value in {".", ".."}):
+        raise ValueError(f"Comfy {what} is unsafe")
+    return value
+
+
+def event_stream_url(origin: str, client_id: str, *, route: str = EVENT_STREAM_PATH) -> str:
+    """The socket URL for one attempt's subscription on ``origin``.
+
+    ``route`` is read against the engine route allowlist: the engine has one
+    event socket, and no caller addresses another one through this client.
+    """
+    if route not in EVENT_STREAM_ROUTES:
+        raise ValueError("unsupported Comfy socket operation")
+    parsed = urllib_parse.urlsplit(origin)
+    scheme = {"http": "ws", "https": "wss"}.get(parsed.scheme)
+    if scheme is None or not parsed.hostname:
+        raise ValueError("Comfy event stream requires an HTTP(S) origin")
+    identity = _safe_identity(client_id, what="event client identity")
+    return f"{scheme}://{parsed.netloc}{route}?clientId={identity}"
+
+
+def _event_stream_timeout(value: object) -> float:
+    timeout = float(value)
+    if not math.isfinite(timeout) or not 0 < timeout <= LOCAL_HTTP_SECONDS:
+        raise ValueError("Comfy event stream timeout must be finite and at most 30 seconds")
+    return timeout
+
+
+def _decode_event(raw: object) -> dict[str, Any]:
+    """One Comfy event frame as an object; a malformed frame is a refusal."""
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = bytes(raw).decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("Comfy event frame is not UTF-8") from None
+    if not isinstance(raw, str) or len(raw.encode("utf-8")) > _MAX_EVENT_BYTES:
+        raise ValueError("Comfy event frame is not a bounded text frame")
+    try:
+        event = json.loads(raw)
+    except json.JSONDecodeError:
+        raise ValueError("Comfy event frame is not JSON") from None
+    if not isinstance(event, dict):
+        raise ValueError("Comfy event frame is not an object")
+    return event
+
+
+def _is_terminal_event(event: Mapping[str, Any], prompt_id: str) -> bool:
+    """Whether this event says the attempt's prompt reached its end.
+
+    ComfyUI announces the end as ``execution_success``, ``execution_error`` or
+    ``execution_interrupted``; an ``executing`` event with no node is the legacy
+    end-of-queue marker for the same prompt.
+    """
+    data = event.get("data")
+    if not isinstance(data, Mapping) or data.get("prompt_id") != prompt_id:
+        return False
+    kind = event.get("type")
+    if kind in _TERMINAL_EVENT_TYPES:
+        return True
+    return kind == "executing" and data.get("node") is None
+
+
+def _connect_event_socket(url: str, *, timeout: float) -> Any:
+    """Open the engine's socket route with a bounded handshake."""
+    import websockets.sync.client
+
+    return websockets.sync.client.connect(
+        url, open_timeout=timeout, close_timeout=timeout, max_size=_MAX_EVENT_BYTES,
+    )
+
+
+class ComfyEventStream:
+    """One attempt's subscription to ComfyUI's event stream.
+
+    ``subscribe`` runs before the attempt submits its prompt: ComfyUI
+    broadcasts every event to every subscriber, so a subscription taken after
+    the prompt would miss the events that decide how it ended. Every read is
+    bounded by the caller's deadline, so an engine that stops answering is a
+    transport failure, never a hang.
+    """
+
+    def __init__(self, url: str, *, client_id: str, transport: Any = None) -> None:
+        self.url = url
+        self.client_id = client_id
+        self._transport = transport or _connect_event_socket
+        self._socket: Any = None
+
+    @property
+    def subscribed(self) -> bool:
+        return self._socket is not None
+
+    def subscribe(self, *, timeout: float = EVENT_STREAM_TIMEOUT_SECONDS) -> None:
+        """Open the socket once; a later call is a no-op."""
+        if self._socket is not None:
+            return
+        socket = self._transport(self.url, timeout=_event_stream_timeout(timeout))
+        if not callable(getattr(socket, "recv", None)):
+            raise ValueError("Comfy event transport returned no event reader")
+        self._socket = socket
+
+    def wait_for_prompt(self, prompt_id: str, *, deadline: float) -> None:
+        """Return once the engine announces this prompt's terminal event.
+
+        Events for another prompt, and progress events for this one, are read
+        and discarded: only this attempt's own identity ends the wait.
+        """
+        prompt_id = _safe_identity(prompt_id, what="prompt identity")
+        if self._socket is None:
+            raise ValueError("Comfy event stream is not subscribed")
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Comfy event stream deadline exceeded")
+            event = _decode_event(self._socket.recv(timeout=remaining))
+            if _is_terminal_event(event, prompt_id):
+                # The subscription lives exactly as long as the prompt it was
+                # opened for: nothing waits on this socket again.
+                self.close()
+                return
+
+    def close(self) -> None:
+        socket, self._socket = self._socket, None
+        if socket is None:
+            return
+        try:
+            socket.close()
+        except Exception:  # noqa: BLE001 -- closing a socket is best effort
+            pass
+
+
 @dataclass(frozen=True)
 class ComfyTarget:
     url: str
@@ -167,7 +310,8 @@ class ComfyTargetClient:
     reply arrives. Reconciliation or a new attempt belongs to the caller.
     """
 
-    def __init__(self, target: ComfyTarget, *, endpoint_transport=None, opener=None):
+    def __init__(self, target: ComfyTarget, *, endpoint_transport=None, opener=None,
+                 event_transport=None):
         if not isinstance(target, ComfyTarget):
             raise TypeError("ComfyTargetClient requires a ComfyTarget")
         if target.kind == "pod":
@@ -181,6 +325,10 @@ class ComfyTargetClient:
         self.target = target
         self.endpoint_transport = endpoint_transport
         self._opener = opener or open_comfy_http
+        # The engine's socket route, opened by ``open_event_stream``. Injected
+        # only by a caller that supplies its own socket (tests, or a future
+        # transport); the default is the engine's own event route.
+        self._event_transport = event_transport or _connect_event_socket
         self._prompt_lock = threading.Lock()
         self._prompt_attempted = False
         self._witnessed_prompts: set[str] = set()
@@ -196,14 +344,29 @@ class ComfyTargetClient:
 
     @staticmethod
     def _prompt_id(value: object) -> str:
-        if (not isinstance(value, str) or not value
-                or re.fullmatch(r"[A-Za-z0-9._:-]+", value) is None or value in {".", ".."}):
-            raise ValueError("Comfy prompt identity is unsafe")
-        return value
+        return _safe_identity(value, what="prompt identity")
 
     def witness_prompt(self, prompt_id: str) -> None:
         """Import acceptance witnessed in this attempt's private journal only."""
         self._witnessed_prompts.add(self._prompt_id(prompt_id))
+
+    def open_event_stream(self, *, client_id: str | None = None,
+                          timeout: float = EVENT_STREAM_TIMEOUT_SECONDS,
+                          transport: Any = None) -> ComfyEventStream:
+        """Subscribe to this engine's events, before the attempt submits.
+
+        The subscription is the completion path: the engine pushes the event
+        that ends this prompt, and the history is read once afterwards. A
+        caller whose route has no socket keeps the history poll instead.
+        """
+        identity = _safe_identity(client_id or uuid.uuid4().hex, what="event client identity")
+        stream = ComfyEventStream(
+            event_stream_url(self.http_origin, identity),
+            client_id=identity,
+            transport=transport or self._event_transport,
+        )
+        stream.subscribe(timeout=timeout)
+        return stream
 
     @staticmethod
     def _read_bounded(response, limit: int, deadline: float) -> bytes:

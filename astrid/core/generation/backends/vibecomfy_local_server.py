@@ -12,6 +12,7 @@ from urllib.error import HTTPError
 
 from ..vibecomfy_runtime_root import vibecomfy_runtime_root
 from .comfy_target import (
+    ComfyEventStream,
     ComfyTarget,
     ComfyTargetClient,
     validate_identity,
@@ -53,14 +54,22 @@ class TargetRuntimeClient:
     a refused ``/prompt`` with is kept here — the 400 body, or the ``node_errors``
     beside an accepted envelope — for the engine to report in Astrid's words
     instead of ComfyUI's payload.
+
+    Completion is pushed: the attempt subscribes to the engine's event stream
+    before it submits, and ``await_prompt_completion`` returns when the engine
+    announces this prompt's terminal event, so the runner reads the final
+    history entry once instead of polling it.
     """
 
     def __init__(self, client: ComfyTargetClient) -> None:
         self.client = client
         self.server_url = client.http_origin
         self.rejection: dict[str, Any] | None = None
+        # This attempt's subscription, opened before the prompt is submitted.
+        self.events: ComfyEventStream | None = None
 
     async def _post_prompt(self, prompt: dict[str, Any]) -> Any:
+        self._subscribe_before_submit()
         try:
             result = await asyncio.to_thread(self.client.submit_prompt, {"prompt": prompt})
         except HTTPError as exc:
@@ -70,8 +79,34 @@ class TargetRuntimeClient:
             self.rejection = result
         return result
 
+    def _subscribe_before_submit(self) -> None:
+        """Open the event socket, or leave this attempt on the history poll."""
+        try:
+            self.events = self.client.open_event_stream()
+        except Exception:  # noqa: BLE001 -- a route with no socket keeps the history poll
+            self.events = None
+
+    async def await_prompt_completion(self, prompt_id: str, *, deadline: float) -> None:
+        """Return once the engine announces this prompt's terminal event.
+
+        Every read on the subscription is bounded by ``deadline``. A caller
+        whose attempt has no subscription gets ``PushUnavailable`` and polls
+        the engine's history instead.
+        """
+        stream = self.events
+        if stream is None:
+            raise _push_unavailable("no engine event subscription was opened before this prompt")
+        await asyncio.to_thread(stream.wait_for_prompt, prompt_id, deadline=deadline)
+
     async def history(self, prompt_id: str) -> Any:
         return await asyncio.to_thread(self.client.history, prompt_id)
+
+
+def _push_unavailable(detail: str) -> Exception:
+    """The runner's own refusal type: completion falls back to the history poll."""
+    from vibecomfy.runtime.client import PushUnavailable
+
+    return PushUnavailable(detail)
 
 
 class AttachedArtifacts:
