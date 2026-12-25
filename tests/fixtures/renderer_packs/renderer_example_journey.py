@@ -48,9 +48,14 @@ def environment(source: Path, work: Path) -> dict[str, str]:
     env = dict(os.environ)
     for key in ("ASTRID_PACKS_PATH", "ASTRID_SELECTED_PACK_MAP", "ASTRID_VERIFIED_PACK_RELOCATIONS"):
         env.pop(key, None)
+    # Render admission requires the provisioned timeline schema to be the
+    # selected checkout's own pinned contract, so it is computed from the
+    # staged source root rather than inherited from the proof runner.
+    schema = source.resolve() / "astrid/core/timeline/schema/timeline-config.schema.json"
     env.update(PYTHONPATH=str(source), PYTHONDONTWRITEBYTECODE="1",
                ASTRID_RUNTIME_DATA_ROOT=str(work / "data"),
-               ASTRID_REMOTION_PROJECT_DIR=str(source / "remotion"))
+               ASTRID_REMOTION_PROJECT_DIR=str(source / "remotion"),
+               ASTRID_TIMELINE_SCHEMA_PYTHONPATH=str(schema))
     return env
 
 
