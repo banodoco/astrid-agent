@@ -404,7 +404,6 @@ def judge_declarations(workflow, scratch, engine):
     from vibecomfy.workflow_bundle import (
         WorkflowBundleError,
         emit_bundle_with_candidate,
-        load_bundle,
     )
 
     canonical_path = Path(scratch) / "canonical" / "workflow.py"
@@ -417,7 +416,9 @@ def judge_declarations(workflow, scratch, engine):
         except WorkflowBundleError:
             if source_format == "scratchpad":
                 raise
-    selected = load_bundle(emitted.python_path, trust=Provenance.USER_CONFIRMED)
+    # The emitted bundle is this attempt's canonical CLI workflow; judge exactly
+    # what that one emission wrote rather than reading the file back.
+    selected = emitted
     selected.require_canonical_authority("managed engine alignment")
     if runtime_requirements_from_workflow(selected.workflow) != runtime_requirements_from_workflow(workflow):
         raise IntegrityError("managed CLI runtime requirements differ from the admitted workflow")
@@ -576,10 +577,9 @@ class ManagedEnginePreparation:
         approved_nodes = target_approvals(declared_nodes, self.code_approvals,
                                         placement_class=self.placement_class)
         self._begin_model_verification()
-        staged_members = [workflow]
-        if workflow.suffix == ".py":
-            staged_members += [workflow.with_suffix(".vibe.json"), workflow.with_name("source.json")]
-        staged_digests = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in staged_members}
+        # The caller staged and hashed its members once, and carries that digest as
+        # the attempt's admitted identity: this preparation never reads or hashes
+        # them again. Only the emitted copy below is this attempt's own bytes.
         receipt_path = str(Path(self.root) / ".astrid-engine/install.json")
 
         def refuse_while_installing(holder_kind=None):
@@ -624,7 +624,6 @@ class ManagedEnginePreparation:
         native_members = list(canonical_path.parent.iterdir())
         self._canonical_members = {path: hashlib.sha256(path.read_bytes()).hexdigest()
                                    for path in native_members if path.is_file()}
-        staged_digests.update(self._canonical_members)
         manifest = {**manifest, "engine": DEFAULT_ENGINE, "models_root": configured_models_root(root=self.root)}
         self._has_declared_nodes = bool((manifest.get("extra") or {}).get("nodes"))
         commands_type = type(engine).requirements.__globals__["VibeComfyCommands"]
@@ -641,13 +640,12 @@ class ManagedEnginePreparation:
         # Restore enriches its target lock with verification facts. Its mutable
         # rows are admitted again on the target; the approval set stays sealed.
         self._canonical_members[approval_file] = hashlib.sha256(approval_file.read_bytes()).hexdigest()
-        staged_digests[approval_file] = self._canonical_members[approval_file]
         if engine.commands is None:
             engine.commands = commands_type(str(canonical_path), str(lockfile), runner=self._command,
                 approvals=str(approval_file), placement_class=self.placement_class)
         self.check()
         self._alignment_runner = runner
-        self._alignment_verification = (canonical_workflow, runner, staged_digests, manifest, receipt)
+        self._alignment_verification = (canonical_workflow, runner, self._canonical_members, manifest, receipt)
         api = canonical_workflow.compile("api", run_inputs=json.loads(inputs.get("workflow_inputs") or "{}"))
         self._workflow_classes = sorted({node["class_type"] for node in api.values()})
         self._workflow_input_labels = tuple(

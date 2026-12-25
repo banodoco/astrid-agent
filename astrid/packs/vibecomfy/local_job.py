@@ -137,6 +137,7 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
         names = {"python": "workflow.py", "companion": "workflow.vibe.json", "source": "source.json",
                  "workflow": "workflow.json"}
         members = {}
+        digests = {}
         for name, (path, required) in workflow_members(workflow).items():
             # Stage exactly the members execution identity binds; an optional one that
             # exists must still be a regular file.
@@ -144,41 +145,27 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
                 continue
             if path.is_symlink() or not path.is_file():
                 raise JobFileError("pod workflow member is not a regular file")
+            # One read and one hash per admitted member: staging writes exactly the
+            # bytes it hashed, and that digest is the admitted identity the rest of
+            # the job reads. A member that changed since admission is refused by the
+            # identity comparison below, so no later stage re-reads or re-hashes it.
             data = path.read_bytes()
+            digests[name] = hashlib.sha256(data).hexdigest()
             target = selected / names[name]
             target.write_bytes(data)
-            if path.is_symlink() or path.read_bytes() != data:
-                raise JobFileError("pod workflow member changed during staging")
             members[name] = target
-        digests = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in members.items()}
         workflow = members["python"] if "python" in members else members["workflow"]
         loaded = load_workflow_path(workflow, scratch / "load")
-        if any(path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != digests[name]
-               for name, path in members.items()):
-            raise JobFileError("pod workflow member changed during loading")
         canonical = _canonical_bundle_value(loaded.resolved).workflow
         if workflow.suffix != ".py":
-            # Freeze a canonical capsule once; execution must not re-convert UI
-            # JSON against a later target schema.
-            from vibecomfy.security.provenance import Provenance
-            from vibecomfy.workflow_bundle import WorkflowBundleError, emit_bundle_with_candidate
-            capsule = scratch / "capsule"
-            capsule.mkdir()
-            for source_format in ("ready_template", "scratchpad"):
-                try:
-                    emit_bundle_with_candidate(canonical.clone(), capsule / "workflow.py",
-                                               Provenance.USER_CONFIRMED, None, source_format=source_format)
-                    break
-                except WorkflowBundleError:
-                    if source_format == "scratchpad":
-                        raise
-            (capsule / "source.json").write_bytes(workflow.read_bytes())
-            members = {"python": capsule / "workflow.py", "companion": capsule / "workflow.vibe.json",
-                       "source": capsule / "source.json"}
+            # The conversion already emitted this job's canonical python, its
+            # companion and its source, and the load above already read them; the
+            # job executes exactly those bytes instead of re-emitting and reloading
+            # the JSON graph against a later target schema.
+            workflow = Path(loaded.resolved.python_path)
+            members = {"python": workflow, "companion": workflow.with_suffix(".vibe.json"),
+                       "source": workflow.with_name("source.json")}
             digests = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in members.items()}
-            workflow = members["python"]
-            loaded = load_workflow_path(workflow, scratch / "capsule-load")
-            canonical = _canonical_bundle_value(loaded.resolved).workflow
         identity = loaded_workflow_execution_identity(loaded)
         if expected_execution_identity is not None and identity != expected_execution_identity:
             raise JobInputError("workflow execution identity differs from the admitted request")
