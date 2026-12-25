@@ -37,8 +37,10 @@ def stage_source(work: Path) -> Path:
     shutil.copytree(PACK, source / "astrid/packs/hello_renderer")
     modules = ROOT / "remotion/node_modules"
     if modules.is_dir():
-        # Reuse the installed dependency tree, not a second version of the code.
-        (source / "remotion/node_modules").symlink_to(modules, target_is_directory=True)
+        # Materialise the dependency tree inside the disposable project: render
+        # admission refuses a package that resolves outside its project (RS1.3b),
+        # so the installed tree must be copied in, not symlinked out.
+        shutil.copytree(modules, source / "remotion/node_modules")
     return source
 
 
@@ -259,7 +261,11 @@ def serve(work: Path) -> None:
                                 authoring_profile="astrid").start()
     host = None
     try:
-        host = GenericPackHost(pack_roots=[ROOT / "astrid/packs/rendering"],
+        # The film's clip names ``hello_renderer`` as its renderer owner, so the
+        # host must discover that source pack alongside the bundled rendering
+        # pack; discovery inventory admits exactly the configured roots.
+        host = GenericPackHost(pack_roots=[ROOT / "astrid/packs/rendering",
+                                           ROOT / "astrid/packs/hello_renderer"],
             client=RuntimeProtocolClient(daemon.endpoint, daemon.worker_token),
             executor_id="astrid-pack-host", attempt_root=work / "attempts")
         host.discover()
