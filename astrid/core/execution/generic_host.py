@@ -91,7 +91,12 @@ from astrid.core.execution.platform_helpers import (
     owned_by_current_user,
     process_control_support,
 )
-from astrid.core.execution import attempt_reclaim, rented_render, retained_scratch
+from astrid.core.execution import (
+    attempt_reclaim,
+    measured_hivemind_custody,
+    rented_render,
+    retained_scratch,
+)
 from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
 from astrid.core.execution.storage_envelope import (
     StorageEnvelopeError,
@@ -395,7 +400,7 @@ def _persist_terminal_request(path: Path, request: Mapping[str, Any]) -> None:
     temporary.replace(path)
 
 
-class _RuntimeSourceCustody:
+class _RuntimeSourceCustody(measured_hivemind_custody.MeasuredHivemindCustody):
     """Retain the private launcher's bytes, never a caller's source claims."""
 
     def __init__(self, sources: Any):
@@ -457,6 +462,7 @@ class _RuntimeSourceCustody:
         self._workspace_uuid = preparation["profile"]["workspace_uuid"]
         self._launch_roots = [preparation["profile"].get("host_launch", {}).get("pack_root"),
                               *(source["root"] for source in value["sources"])]
+        self._retain_measured_hivemind(preparation["profile"])
         self._bound = True
         self.verify()
 
@@ -507,8 +513,7 @@ class _RuntimeSourceCustody:
         self.verify()
         source = self.source_for(record.source_root)
         if source is None:
-            builtin = self._launch_roots[0]
-            if builtin and record.source_root.is_relative_to(builtin):
+            if self._is_builtin_source(capability_kind, record):
                 return None
             raise HostError("external source has no Runtime owner grant")
         if _capability_digest(record.definition.to_dict()) != record.capability_digest:
