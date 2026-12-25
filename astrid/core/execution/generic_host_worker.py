@@ -72,12 +72,24 @@ def _read_captured_source(fd: int):
     return selected, contents
 
 
+def _selected_pack_identity(selected) -> tuple[Path, str]:
+    source_root = Path(selected["source"]["root"])
+    root = Path(selected.get("snapshot_root") or source_root).resolve(strict=True)
+    capability_id = selected["definition"].get("capability_id")
+    if not capability_id:
+        return root, source_root.name
+    pack_id, _, name = capability_id.rpartition(".")
+    if not pack_id or not name:
+        raise ValueError("external command differs from Runtime selection")
+    return root, pack_id
+
+
 def captured_pack_command(selected, argv: list[str]) -> str:
     """Encode a Runtime-selected Python command for the one ``--pack-command`` route."""
     from astrid.core.pack.identity import pack_digest
 
-    root = Path(selected.get("snapshot_root") or selected["source"]["root"])
-    return json.dumps({"pack_id": root.name, "root": str(root),
+    root, pack_id = _selected_pack_identity(selected)
+    return json.dumps({"pack_id": pack_id, "root": str(root),
                        "source_digest": pack_digest(root), "argv": list(argv)})
 
 
@@ -95,8 +107,7 @@ def _run_pack_command(encoded: str, *, selected=None, bridge_fd: str | None = No
             or any(not isinstance(arg, str) for arg in control["argv"])):
         raise ValueError("invalid selected pack command")
     root = Path(control["root"]).resolve(strict=True)
-    if selected is not None and (root != Path(selected.get("snapshot_root") or selected["source"]["root"])
-            or not selected["definition"]["capability_id"].startswith(control["pack_id"] + ".")):
+    if selected is not None and (root, control["pack_id"]) != _selected_pack_identity(selected):
         raise ValueError("external command differs from Runtime selection")
     args = pack_command_args(control["argv"], control["pack_id"], root)
     # This digest belongs to this run, never to an install PIN or old scan.
