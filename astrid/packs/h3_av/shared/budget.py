@@ -20,6 +20,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .spec import DeclaredPass
 from .timing import SampledClock, hold_map_frame_map
+from .windows import plan_windows
 
 WORK_KEYS = ('frames', 'windows', 'model_calls', 'pixels', 'tiles', 'scratch_bytes')
 WORK_LOAD_KEYS = ('windows', 'model_calls', 'pixels', 'tiles', 'scratch_bytes')
@@ -40,6 +41,12 @@ def plan_pass_budgets(passes: Sequence[DeclaredPass], document: Mapping[str, Any
     frame count of an ordinary pass. A pass that consumes an action's hold map
     cannot know its length until the action has run, so it must declare
     ``budget.max_frames`` and is planned at that ceiling.
+
+    A pass that declares ``repeat`` runs ``count`` windows of ``frames`` each, so
+    its own work and every workload it pulls in are multiplied by ``count``
+    (scratch memory is a peak, not a sum, and is not). The returned consent
+    covers each repeated pass's window count and carry, so a different count is
+    a different consent even when the ceilings are unchanged.
     """
     providers = {row['id']: row['fields'] for row in document['providers']}
     selected = set(document['selected'])
@@ -56,6 +63,12 @@ def plan_pass_budgets(passes: Sequence[DeclaredPass], document: Mapping[str, Any
                              'declare budget.max_frames and budget.max_model_calls')
         size = declared.budget['max_frames'] if stretching else frames
         planned_frames[declared.id] = size
+        repeat = None
+        if declared.repeat is not None:
+            if declared.budget is None:
+                raise ValueError(f'{declared.id}: repeat is unconsented; declare budget.max_frames and budget.max_model_calls')
+            repeat = plan_windows(declared.repeat.count, declared.repeat.carry, size, declared.sampling['seed'],
+                                  path=f'pass {declared.id}.repeat')
         work = dict.fromkeys(WORK_KEYS, 0)
         work['frames'], work['model_calls'] = size, 1  # the pass's own sampler run
         models: dict[str, Any] = {}
@@ -86,24 +99,47 @@ def plan_pass_budgets(passes: Sequence[DeclaredPass], document: Mapping[str, Any
                 raise ValueError(f'{declared.id}: action {action.id} names {action.action}, which no selected provider declares')
             add(owner, planned_frames[action.after], f'action {action.id}', bounded=False)
             resolved.append({**action.record(), 'provider': owner})
+        if repeat is not None:
+            # Every window repeats the pass and the work it pulls in; scratch
+            # memory is a peak because the windows run one after another.
+            for key in ('frames', 'windows', 'model_calls', 'pixels', 'tiles'):
+                work[key] *= repeat.count
         if declared.budget is None:
             ceiling, declared_ceiling = {'max_frames': size, 'max_model_calls': work['model_calls']}, False
         else:
             ceiling, declared_ceiling = dict(declared.budget), True
         if work['frames'] > ceiling['max_frames']:
+            if repeat is not None:
+                raise ValueError(f"{declared.id}: repeat of {repeat.count} windows plans {work['frames']} frames "
+                                 f"({size} each), exceeding the consented ceiling of {ceiling['max_frames']}")
             raise ValueError(f"{declared.id}: planned {work['frames']} frames exceed the consented ceiling of {ceiling['max_frames']}")
         if work['model_calls'] > ceiling['max_model_calls']:
+            if repeat is not None:
+                raise ValueError(f"{declared.id}: repeat of {repeat.count} windows plans {work['model_calls']} model "
+                                 f"calls ({work['model_calls'] // repeat.count} each), exceeding the consented ceiling "
+                                 f"of {ceiling['max_model_calls']}")
             raise ValueError(f"{declared.id}: planned {work['model_calls']} model calls exceed the consented ceiling of "
                              f"{ceiling['max_model_calls']}")
-        rows.append({'pass': declared.id, 'declared': declared_ceiling, 'ceiling': ceiling, 'planned': work,
-                     'actions': resolved, 'sources': sources,
-                     'models': [models[key] for key in sorted(models)]})
+        row = {'pass': declared.id, 'declared': declared_ceiling, 'ceiling': ceiling, 'planned': work,
+               'actions': resolved, 'sources': sources,
+               'models': [models[key] for key in sorted(models)]}
+        if repeat is not None:
+            row['repeat'] = repeat.record()
+        rows.append(row)
     totals = {key: sum(row['planned'][key] for row in rows) for key in WORK_KEYS}
     models = {model['id']: model for row in rows for model in row['models']}
     ceilings = {row['pass']: row['ceiling'] for row in rows}
-    digest = hashlib.sha256(json.dumps(ceilings, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    # Consent covers the window count too, but only once a pass repeats: a job
+    # without repeat keeps the digest its existing consents were issued under.
+    repeats = {row['pass']: {'count': row['repeat']['count'], 'carry': row['repeat']['carry']}
+               for row in rows if 'repeat' in row}
+    covered = {'ceilings': ceilings, 'repeats': repeats} if repeats else ceilings
+    digest = hashlib.sha256(json.dumps(covered, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    consent = {'covers': 'the declared pass budgets', 'ceilings': ceilings, 'digest': digest}
+    if repeats:
+        consent['repeats'] = repeats
     return {'passes': rows, 'totals': totals, 'models': [models[key] for key in sorted(models)],
-            'consent': {'covers': 'the declared pass budgets', 'ceilings': ceilings, 'digest': digest}}
+            'consent': consent}
 
 
 def _ceiling(budget: Mapping[str, Any], pass_id: str) -> Mapping[str, int]:

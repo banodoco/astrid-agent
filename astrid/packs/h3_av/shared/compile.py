@@ -1510,6 +1510,27 @@ def _validate_declared_passes(passes: Any, sockets: Mapping[str, Any]) -> None:
                 f"so only one pass may name it")
 
 
+def _refuse_repeat_windows(passes: Any, snapshot: Any, *, continuation: bool,
+                           bridge: Any) -> None:
+    """Refuse a repeat the compiler cannot sample as one contiguous native clip."""
+    for declared in passes:
+        if declared.repeat is None:
+            continue
+        if continuation or bridge is not None:
+            raise CompilationError(f"pass {declared.id!r} cannot repeat a continuation or bridge: "
+                                   "repeat windows must sample one contiguous native clip")
+    providers = {row['id']: row['fields'] for row in snapshot.as_dict()['providers']}
+    for declared in passes:
+        if declared.repeat is None:
+            continue
+        for provider in declared.providers:
+            if providers.get(provider, {}).get('clocks'):
+                raise CompilationError(
+                    f"pass {declared.id!r} cannot repeat: repeat windows evaluate clip-time through the "
+                    f"window clock; provider {provider} declares clock-typed parameters whose lowering "
+                    "is per job, not per window")
+
+
 def _graph_source(graph: Any, to_node: str, to_input: str) -> tuple[str, str]:
     for edge in graph.edges:
         if edge.to_node == to_node and edge.to_input == to_input:
@@ -1521,13 +1542,14 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
     """Rewrite one finished sampler chain into the declared ordered passes."""
     from vibecomfy.handles import Handle
     from vibecomfy.nodes.core import (
-        BasicGuider, BasicScheduler, KSamplerSelect, RandomNoise, SamplerCustomAdvanced,
-        SolidMask, VAEDecode, VAEDecodeAudio,
+        AudioConcat, BasicGuider, BasicScheduler, ImageBatch, ImageFromBatch, KSamplerSelect,
+        RandomNoise, SamplerCustomAdvanced, SolidMask, TrimAudioDuration, VAEDecode, VAEDecodeAudio,
     )
     from vibecomfy.templates import node
     from vibecomfy.workflow_context import bind_workflow, reset_workflow
 
     from .generation import _apply_socket_lowerings
+    from .windows import plan_windows
 
     if state.get('still_canvas'):
         raise CompilationError("declared passes require the native sampled canvas; still canvases are single pass")
@@ -1558,26 +1580,28 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
     audio_vae0 = Handle(*_graph_source(graph, audio_id, 'vae'), 'VAE')
     outputs: dict[str, Handle] = {}
     receipts: list[dict[str, Any]] = []
+    repeated: set[str] = set()
+    v2v_inputs = ["latent", "model", "vae", "audio_vae", "source_frames", "source_audio", "source_fps",
+                  "mode", "global_strength", "inside_strength", "outside_strength", "audio_strength",
+                  "source_fit", "crop", "mask_temporal_reduce", "invert_mask", "source_mask"]
     token = bind_workflow(graph)
     try:
         for index, declared in enumerate(state['passes']):
             ident = declared.id
-            pass_sockets = {**sockets, 'lowerings': [
-                {**row, 'node_id': f"{row['node_id']}::{ident}"}
-                for row in sockets.get('lowerings', ()) if row['provider'] in declared.providers]}
-            latent, model_source, init_encoding = latent0, model0, None
-            if declared.init is not None and declared.init.output == 'latent':
-                latent = outputs[declared.init.pass_id]
-            elif declared.init is not None:
-                pictures = VAEDecode(samples=outputs[declared.init.pass_id], vae=vae0,
-                                    _id=f'init_decoded::{ident}')
-                sound = VAEDecodeAudio(samples=outputs[declared.init.pass_id], vae=audio_vae0,
-                                      _id=f'init_audio::{ident}')
+            plan = None
+            if declared.repeat is not None:
+                plan = plan_windows(declared.repeat.count, declared.repeat.carry,
+                                    len(sockets['frame_map']), declared.sampling['seed'],
+                                    path=f'pass {ident}.repeat')
+
+            def decode_pair(image_id: str, audio_id: str, source: Any) -> tuple[Any, Any]:
+                pictures = VAEDecode(samples=source, vae=vae0, _id=image_id)
+                sound = VAEDecodeAudio(samples=source, vae=audio_vae0, _id=audio_id)
+                return pictures.out('IMAGE'), sound.out('AUDIO')
+
+            def encode_init(window_id: str, frames: Any, sound: Any) -> tuple[Any, Any, dict[str, str]]:
                 full_frame = SolidMask(value=1.0, width=canvas['width'], height=canvas['height'])
-                v2v_inputs = ["latent", "model", "vae", "audio_vae", "source_frames", "source_audio", "source_fps",
-                              "mode", "global_strength", "inside_strength", "outside_strength", "audio_strength",
-                              "source_fit", "crop", "mask_temporal_reduce", "invert_mask", "source_mask"]
-                encode = node("H3V2VGranularFractionalDenoise", _id=f'init_encode::{ident}',
+                encode = node("H3V2VGranularFractionalDenoise", _id=f'init_encode::{window_id}',
                               _outputs=("LATENT", "MODEL", "diagnostics"),
                               _native_ports={
                                   "native_input_names": v2v_inputs,
@@ -1588,54 +1612,142 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
                                   "native_output_types": ["LATENT", "MODEL", "STRING"],
                               },
                               latent=latent0, model=model0, vae=vae0, audio_vae=audio_vae0,
-                              source_frames=pictures.out('IMAGE'), source_audio=sound.out('AUDIO'),
+                              source_frames=frames, source_audio=sound,
                               source_fps=24.0, mode="spatial", global_strength=0.9995, inside_strength=1,
                               outside_strength=0, audio_strength=1, source_fit="start", crop="disabled",
                               mask_temporal_reduce="max", invert_mask=False, source_mask=full_frame.out('MASK'))
-                latent = encode.out('LATENT')
-                model_source = encode.out('MODEL')
-                init_encoding = {'node': 'H3V2VGranularFractionalDenoise', 'status': 'structure_only'}
-            model = _apply_socket_lowerings(pass_sockets, 'model', {'model': model_source},
-                                            anchor='before_sample')['model']
-            if (declared.sampling['steps'] == shared['steps']
-                    and declared.sampling['scheduler'] == shared['scheduler'] and model == model0):
-                sigmas = Handle(schedule_id, 0, 'SIGMAS')
-            else:
-                sigmas = BasicScheduler(model=model, scheduler=declared.sampling['scheduler'],
-                                        steps=declared.sampling['steps'], denoise=1.0,
-                                        _id=f'schedule::{ident}').out('SIGMAS')
-            if declared.sampling['sampler'] == shared['sampler']:
-                selected = Handle(sampler_id, 0, 'SAMPLER')
-            else:
-                selected = KSamplerSelect(sampler_name=declared.sampling['sampler'],
-                                          _id=f'sampler::{ident}').out('SAMPLER')
-            selected = _apply_socket_lowerings(pass_sockets, 'sampler_wrap', {'sampler': selected})['sampler']
-            if declared.sampling['seed'] == shared['seed']:
-                noise = Handle(noise_id, 0, 'NOISE')
-            else:
-                noise = RandomNoise(noise_seed=declared.sampling['seed'], _id=f'noise::{ident}').out('NOISE')
-            if model == model0 and not any(row['socket'] == 'guider' for row in pass_sockets['lowerings']):
-                guider = Handle(guider_id, 0, 'GUIDER')
-            else:
-                built = BasicGuider(model=model, conditioning=conditioning0, _id=f'guider::{ident}')
-                guider = _apply_socket_lowerings(pass_sockets, 'guider',
-                    {'model': model, 'conditioning': conditioning0, 'guider': built.out('GUIDER')})['guider']
-            if index == 0:
-                for name, handle in (('guider', guider), ('latent_image', latent), ('noise', noise),
-                                     ('sampler', selected), ('sigmas', sigmas)):
-                    if _graph_source(graph, sample_id, name)[0] != handle.node_id:
-                        graph.replace_edge(f'{sample_id}.{name}', handle)
-                output = Handle(sample_id, 0, 'LATENT')
-            else:
-                output = SamplerCustomAdvanced(guider=guider, latent_image=latent, noise=noise,
-                                               sampler=selected, sigmas=sigmas, _id=f'sample::{ident}').out('OUTPUT')
-            outputs[ident] = output
-            receipt = {**declared.record(), 'sampler_node': output.node_id}
-            if init_encoding is not None:
-                receipt['init_encoding'] = init_encoding
+                return (encode.out('LATENT'), encode.out('MODEL'),
+                        {'node': 'H3V2VGranularFractionalDenoise', 'status': 'structure_only'})
+
+            def sample_window(window_id: str, seed: int, latent: Any, model_source: Any, reuse: bool) -> Any:
+                pass_sockets = {**sockets, 'lowerings': [
+                    {**row, 'node_id': f"{row['node_id']}::{window_id}"}
+                    for row in sockets.get('lowerings', ()) if row['provider'] in declared.providers]}
+                model = _apply_socket_lowerings(pass_sockets, 'model', {'model': model_source},
+                                                anchor='before_sample')['model']
+                if (declared.sampling['steps'] == shared['steps']
+                        and declared.sampling['scheduler'] == shared['scheduler'] and model == model0):
+                    sigmas = Handle(schedule_id, 0, 'SIGMAS')
+                else:
+                    sigmas = BasicScheduler(model=model, scheduler=declared.sampling['scheduler'],
+                                            steps=declared.sampling['steps'], denoise=1.0,
+                                            _id=f'schedule::{window_id}').out('SIGMAS')
+                if declared.sampling['sampler'] == shared['sampler']:
+                    selected = Handle(sampler_id, 0, 'SAMPLER')
+                else:
+                    selected = KSamplerSelect(sampler_name=declared.sampling['sampler'],
+                                              _id=f'sampler::{window_id}').out('SAMPLER')
+                selected = _apply_socket_lowerings(pass_sockets, 'sampler_wrap', {'sampler': selected})['sampler']
+                if seed == shared['seed']:
+                    noise = Handle(noise_id, 0, 'NOISE')
+                else:
+                    noise = RandomNoise(noise_seed=seed, _id=f'noise::{window_id}').out('NOISE')
+                if model == model0 and not any(row['socket'] == 'guider' for row in pass_sockets['lowerings']):
+                    guider = Handle(guider_id, 0, 'GUIDER')
+                else:
+                    built = BasicGuider(model=model, conditioning=conditioning0, _id=f'guider::{window_id}')
+                    guider = _apply_socket_lowerings(pass_sockets, 'guider',
+                        {'model': model, 'conditioning': conditioning0, 'guider': built.out('GUIDER')})['guider']
+                if reuse:
+                    for name, handle in (('guider', guider), ('latent_image', latent), ('noise', noise),
+                                         ('sampler', selected), ('sigmas', sigmas)):
+                        if _graph_source(graph, sample_id, name)[0] != handle.node_id:
+                            graph.replace_edge(f'{sample_id}.{name}', handle)
+                    return Handle(sample_id, 0, 'LATENT')
+                return SamplerCustomAdvanced(guider=guider, latent_image=latent, noise=noise,
+                                              sampler=selected, sigmas=sigmas,
+                                              _id=f'sample::{window_id}').out('OUTPUT')
+
+            if plan is None:
+                window_id = ident
+                latent, model_source, init_encoding = latent0, model0, None
+                if declared.init is not None and declared.init.output == 'latent':
+                    latent = outputs[declared.init.pass_id]
+                elif declared.init is not None:
+                    pictures, sound = decode_pair(f'init_decoded::{window_id}', f'init_audio::{window_id}',
+                                                  outputs[declared.init.pass_id])
+                    latent, model_source, init_encoding = encode_init(window_id, pictures, sound)
+                output = sample_window(window_id, declared.sampling['seed'], latent, model_source, index == 0)
+                outputs[ident] = output
+                receipt = {**declared.record(), 'sampler_node': output.node_id}
+                if init_encoding is not None:
+                    receipt['init_encoding'] = init_encoding
+                receipts.append(receipt)
+                continue
+
+            # The graph's own decode outputs feed the composer; capture their
+            # consumers before the window chain adds its own decode edges.
+            consumers = [(edge.from_node, edge.to_node, edge.to_input) for edge in graph.edges
+                         if edge.from_node in (decode_id, audio_id)]
+            windows, window_outputs, encodings = plan.windows, [], []
+            decoded: dict[int, tuple[Any, Any]] = {}
+            for position, window in enumerate(windows):
+                window_id = f'{ident}.w{window.index}'
+                latent, model_source, init_encoding = latent0, model0, None
+                if position == 0:
+                    if declared.init is not None and declared.init.output == 'latent':
+                        latent = outputs[declared.init.pass_id]
+                    elif declared.init is not None:
+                        pictures, sound = decode_pair(f'init_decoded::{window_id}', f'init_audio::{window_id}',
+                                                      outputs[declared.init.pass_id])
+                        latent, model_source, init_encoding = encode_init(window_id, pictures, sound)
+                elif plan.carry:
+                    if position - 1 not in decoded:
+                        decoded[position - 1] = decode_pair(f'init_decoded::{window_id}', f'init_audio::{window_id}',
+                                                            window_outputs[position - 1])
+                    pictures, sound = decoded[position - 1]
+                    tail = ImageFromBatch(image=pictures, batch_index=plan.window_frames - plan.carry,
+                                          length=plan.carry, _id=f'carry_frames::{window_id}').out('IMAGE')
+                    tail_audio = TrimAudioDuration(audio=sound,
+                                                   start_index=(plan.window_frames - plan.carry) / 24,
+                                                   duration=plan.carry / 24,
+                                                   _id=f'carry_audio::{window_id}').out('AUDIO')
+                    latent, model_source, init_encoding = encode_init(window_id, tail, tail_audio)
+                window_outputs.append(sample_window(window_id, window.seed, latent, model_source,
+                                                     index == 0 and position == 0))
+                encodings.append(init_encoding)
+                if position == 0:
+                    # The graph's own decodes become window 0's decode.
+                    graph.replace_edge(f'{decode_id}.samples', window_outputs[0])
+                    graph.replace_edge(f'{audio_id}.samples', window_outputs[0])
+                    decoded[0] = (Handle(decode_id, 0, 'IMAGE'), Handle(audio_id, 0, 'AUDIO'))
+            for position in range(plan.count):
+                if position not in decoded:
+                    decoded[position] = decode_pair(f'decode::{ident}.w{position}',
+                                                     f'decode_audio::{ident}.w{position}',
+                                                     window_outputs[position])
+            pictures, waveform = decoded[0]
+            for position in range(1, plan.count):
+                window = plan.windows[position]
+                image, sound = decoded[position]
+                if window.trim:
+                    image = ImageFromBatch(image=image, batch_index=window.trim,
+                                           length=plan.window_frames - window.trim,
+                                           _id=f'trim::{ident}.w{position}').out('IMAGE')
+                    sound = TrimAudioDuration(audio=sound, start_index=window.trim / 24,
+                                              duration=(plan.window_frames - window.trim) / 24,
+                                              _id=f'trim_audio::{ident}.w{position}').out('AUDIO')
+                pictures = ImageBatch(image1=pictures, image2=image,
+                                      _id=f'concat::{ident}.w{position}').out('IMAGE')
+                waveform = AudioConcat(audio1=waveform, audio2=sound, direction='after',
+                                       _id=f'concat_audio::{ident}.w{position}').out('AUDIO')
+            for from_node, to_node, to_input in consumers:
+                graph.replace_edge(f'{to_node}.{to_input}',
+                                   pictures if from_node == decode_id else waveform)
+            outputs[ident] = window_outputs[-1]
+            repeated.add(ident)
+            receipt = {**declared.record(), 'sampler_node': window_outputs[-1].node_id,
+                       'repeat': {**plan.record(), 'windows': [
+                           {**window.record(), 'sampler_node': window_outputs[position].node_id,
+                            **({'init_encoding': encodings[position]} if encodings[position] is not None else {})}
+                           for position, window in enumerate(windows)]}}
+            if encodings[0] is not None:
+                receipt['init_encoding'] = encodings[0]
             receipts.append(receipt)
-        graph.replace_edge(f'{decode_id}.samples', outputs[state['passes'][-1].id])
-        graph.replace_edge(f'{audio_id}.samples', outputs[state['passes'][-1].id])
+        final = state['passes'][-1].id
+        if final not in repeated:
+            graph.replace_edge(f'{decode_id}.samples', outputs[final])
+            graph.replace_edge(f'{audio_id}.samples', outputs[final])
     finally:
         reset_workflow(token)
     state['pass_receipts'] = receipts
@@ -1651,7 +1763,8 @@ def _lower_job_sample(state: dict[str, Any]) -> None:
         graph = state.get("placement_builder", build_generation_workflow)(state["inputs"])
     except ValueError as exc:
         raise CompilationError(str(exc)) from exc
-    if len(state.get("passes", ())) > 1:
+    passes = state.get("passes", ())
+    if len(passes) > 1 or any(declared.repeat is not None for declared in passes):
         _chain_sampling_passes(graph, state)
     active, unresolved = resolve_referenced_assets(graph)
     if unresolved:
@@ -1708,6 +1821,13 @@ def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
                                "prefix_context": graph.metadata["prefix_context"]}
     passes = state.get("pass_receipts")
     pass_capabilities = ({"passes": passes, "pass_count": len(passes), "budget": state["pass_budget"]} if passes else {})
+    repeats = [row['repeat']['delivered_frames'] for row in passes or () if 'repeat' in row]
+    if repeats:
+        pass_capabilities['repeat_delivered_frames'] = repeats[-1]
+    length_limit = ("single pass, up to 3592 frames at 24 fps; outside 124–362 frames is untested"
+                    if not repeats else
+                    f"bounded repeat windows, up to {repeats[-1]} delivered frames at 24 fps; "
+                    "outside 124–362 frames per window is untested")
     return _compile_manifest(request=request, destination=destination, resource_root=resource,
         workflow_inputs=workflow_inputs, asset_bindings=paths, profile_id="h3_av.native.v2",
         continuation_timing=continuation_timing,
@@ -1723,7 +1843,7 @@ def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
             "public_generation": {"modality": "video", "selectors": [{"selector": "main-0", "ordinal": 0,
                 "variant_key": "original", "required": True}], "internal_outputs": []},
             "validation": "CPU structural; live GPU acceptance pending"},
-        limitations=["no source-free masks", "timed guides are soft conditioning; live adherence is untested", "single pass, up to 3592 frames at 24 fps; outside 124–362 frames is untested"],
+        limitations=["no source-free masks", "timed guides are soft conditioning; live adherence is untested", length_limit],
         extra_manifest={"effective_settings": settings})
 
 
@@ -2017,7 +2137,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     except H3SpecError as exc:
         raise CompilationError(str(exc)) from exc
     pass_budget = None
-    if len(passes) > 1:
+    if len(passes) > 1 or any(declared.repeat is not None for declared in passes):
         _validate_declared_passes(passes, sockets)
         # Every pass is bounded from provider declarations before claim: an
         # over-budget stretch or an unbounded action refuses the job here.
@@ -2026,6 +2146,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
             pass_budget = plan_pass_budgets(passes, snapshot.as_dict(), frames=len(frame_map))
         except ValueError as exc:
             raise CompilationError(str(exc)) from exc
+        _refuse_repeat_windows(passes, snapshot, continuation=continuation, bridge=bridge)
     destination.mkdir(parents=True, exist_ok=True)
     if adapters:
         # Preserve the admitted adapter's authored-control refusals before any
@@ -2041,7 +2162,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
              "destination": destination, "source_latent": source_latent, 'socket_assembly': sockets,
              "prefix": continuation, "bridge": bridge,
              "still_canvas": still_canvas, "bindings": bindings}
-    if len(passes) > 1:
+    if len(passes) > 1 or any(declared.repeat is not None for declared in passes):
         # The base graph keeps only the shared lowerings; each pass reapplies
         # its own sampler-phase fills on the finished chain.
         state['generation_sockets'] = _without_sampler_phase(sockets)

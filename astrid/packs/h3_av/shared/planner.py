@@ -88,11 +88,18 @@ def _runtime_bindings(compilation: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def _declared_pass_view(preparation: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Inspection view of a job's declared pass list; empty for the single pass."""
+    """Inspection view of a job's declared pass list; empty for the single pass.
+
+    A single pass that declares ``repeat`` is a declared pass list too, so its
+    window plan is reported instead of hiding behind the default job.
+    """
     from .spec import H3SpecError, resolve_declared_passes
 
     job = preparation.get("job")
-    if not isinstance(job, Mapping) or len(job.get("passes") or ()) < 2:
+    if not isinstance(job, Mapping):
+        return []
+    rows = job.get("passes") or ()
+    if len(rows) < 2 and not (rows and isinstance(rows[0], Mapping) and "repeat" in rows[0]):
         return []
     try:
         return [item.record() for item in resolve_declared_passes(job["passes"], job["sampling"])]

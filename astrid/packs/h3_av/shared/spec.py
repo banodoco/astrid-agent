@@ -81,8 +81,10 @@ class SamplingPass:
 # the model and its adapters stay shared because one graph loads one model.
 PASS_SAMPLING_FIELDS = ("seed", "steps", "sampler", "scheduler")
 PASS_INIT_OUTPUTS = ("latent", "decoded")
-PASS_RECORD_FIELDS = frozenset({"id", "init", "sampling", "providers", "budget", "actions"})
+PASS_RECORD_FIELDS = frozenset({"id", "init", "sampling", "providers", "budget", "actions", "repeat"})
 PASS_BUDGET_FIELDS = ("max_frames", "max_model_calls")
+PASS_REPEAT_FIELDS = ("count", "carry")
+MAX_REPEAT_COUNT = 16  # windows one pass may run as; each is a full sampler run
 PASS_ACTION_FIELDS = frozenset({"id", "action", "after", "emits"})
 PASS_ACTION_EMITS = ("hold_map", "data")
 _ACTION_ID = re.compile(r"^[a-z][a-z0-9_-]*\.[a-z][a-z0-9_-]*$")
@@ -112,6 +114,22 @@ class PassAction:
 
 
 @dataclass(frozen=True)
+class PassRepeat:
+    """A pass run as bounded overlapping windows instead of one sampler run.
+
+    ``count`` windows each sample the pass's ordinary frame count; ``carry``
+    frames of the previous window's decoded output start every later window,
+    so the windows overlap instead of abutting.
+    """
+
+    count: int
+    carry: int
+
+    def record(self) -> dict[str, Any]:
+        return {"count": self.count, "carry": self.carry}
+
+
+@dataclass(frozen=True)
 class DeclaredPass:
     """One admitted job ``passes[]`` entry with its shared defaults resolved."""
     id: str
@@ -121,6 +139,7 @@ class DeclaredPass:
     providers: tuple[str, ...]  # providers whose sampler-phase fills apply here
     budget: Mapping[str, int] | None = None  # consented ceiling: max_frames, max_model_calls
     actions: tuple[PassAction, ...] = ()  # run before this pass, each after an earlier pass
+    repeat: PassRepeat | None = None  # the last pass may run as bounded overlapping windows
 
     def record(self) -> dict[str, Any]:
         row = {"id": self.id,
@@ -131,6 +150,8 @@ class DeclaredPass:
             row["budget"] = dict(self.budget)
         if self.actions:
             row["actions"] = [action.record() for action in self.actions]
+        if self.repeat is not None:
+            row["repeat"] = self.repeat.record()
         return row
 
 
@@ -144,7 +165,10 @@ def resolve_declared_passes(records: Any, shared: Mapping[str, Any]) -> tuple[De
     never inherited between passes, only from the job's shared defaults.
     """
     rows = list(records or ())
-    if len(rows) <= 1:
+    # One pass keeps today's behaviour, unless it declares repeat: a bounded
+    # window plan must be validated like any other declared pass.
+    repeats = len(rows) == 1 and isinstance(rows[0], Mapping) and "repeat" in rows[0]
+    if len(rows) <= 1 and not repeats:
         row = rows[0] if rows and isinstance(rows[0], Mapping) else {}
         return (DeclaredPass(str(row.get("id", "pass-1")), None,
                              {key: shared[key] for key in PASS_SAMPLING_FIELDS if key in shared}, (), ()),)
@@ -218,6 +242,26 @@ def resolve_declared_passes(records: Any, shared: Mapping[str, Any]) -> tuple[De
                 _fail("pass_budget", f"{path}.budget must be exactly {list(PASS_BUDGET_FIELDS)} as positive integers",
                       f"{path}.budget", "Declare the largest frame count and model-call count you consent to for this pass")
             budget = {key: budget[key] for key in PASS_BUDGET_FIELDS}
+        repeat = None
+        if "repeat" in row:
+            if index != len(rows) - 1:
+                _fail("pass_repeat", f"{path} declares repeat but is not the last pass", f"{path}.repeat",
+                      "Declare repeat only on the final pass of passes[]")
+            declared_repeat = row["repeat"]
+            if not isinstance(declared_repeat, Mapping) or set(declared_repeat) != set(PASS_REPEAT_FIELDS):
+                _fail("pass_repeat", f"{path}.repeat must be exactly {list(PASS_REPEAT_FIELDS)}", f"{path}.repeat",
+                      "Declare repeat as {count, carry} to run the pass as bounded overlapping windows")
+            count, carry = declared_repeat["count"], declared_repeat["carry"]
+            if type(count) is not int or not 2 <= count <= MAX_REPEAT_COUNT:
+                _fail("pass_repeat", f"{path}.repeat.count must be an integer from 2 to {MAX_REPEAT_COUNT}", f"{path}.repeat.count",
+                      f"Repeat the pass at least twice and at most {MAX_REPEAT_COUNT} times")
+            if type(carry) is not int or carry < 0:
+                _fail("pass_repeat", f"{path}.repeat.carry must be a non-negative integer", f"{path}.repeat.carry",
+                      "Count the carried context frames, or use 0 for independent windows")
+            if budget is None:
+                _fail("pass_repeat", f"{path} declares repeat without a budget, so its work is unconsented",
+                      f"{path}.repeat", "Declare budget.max_frames and budget.max_model_calls covering every window")
+            repeat = PassRepeat(count, carry)
         actions = row.get("actions", ())
         if isinstance(actions, (str, bytes)) or not isinstance(actions, (list, tuple)):
             _fail("pass_action", f"{path}.actions must be a list", f"{path}.actions",
@@ -244,11 +288,14 @@ def resolve_declared_passes(records: Any, shared: Mapping[str, Any]) -> tuple[De
                 _fail("pass_action", f"{where}.emits must be one of {list(PASS_ACTION_EMITS)}", f"{where}.emits",
                       "Declare whether the action emits a hold map or other data")
             parsed_actions.append(PassAction(action["id"], action["action"], action["after"], action["emits"]))
+        if repeat is not None and any(action.emits == "hold_map" for action in parsed_actions):
+            _fail("pass_repeat", f"{path} declares repeat and a hold-map action, so its window length is unbounded",
+                  f"{path}.repeat", "Remove the hold-map action or the repeat")
         result.append(DeclaredPass(
             row["id"], resolved_init,
             {**{key: shared[key] for key in PASS_SAMPLING_FIELDS if key in shared}, **sampling},
             tuple(key for key in PASS_SAMPLING_FIELDS if key in sampling), tuple(providers),
-            budget, tuple(parsed_actions)))
+            budget, tuple(parsed_actions), repeat))
     return tuple(result)
 
 
