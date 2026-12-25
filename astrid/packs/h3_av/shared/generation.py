@@ -817,6 +817,99 @@ class GenerationInputs:
     guides: tuple[Mapping[str, Any], ...] = ()
 
 
+# The sampler schedule is the model's discrete sigma table: ModelSamplingAV
+# keeps 1000 timesteps, and the video shift alone drives it (the audio shift
+# only rescales the audio stream). A pass whose truncated schedule needs more
+# than that many points would pick the same sigma twice.
+MODEL_SIGMA_RESOLUTION = 1000
+MAX_DENOISE_KNOTS = 200  # LIMITS["generate"] steps ceiling: one knot per step
+
+
+@dataclass(frozen=True)
+class PassDenoise:
+    """One pass's resolved denoise declaration: a start, or bounded manual knots.
+
+    ``start`` is Comfy's denoise: the fraction of the model's timestep range
+    sampling starts from. ``steps`` stays the number of sampler steps; the
+    scheduler lays ``int(steps / start)`` points on the model's shifted table
+    and keeps the last ``steps + 1``. ``knots`` are explicit timestep
+    fractions, one per step; they pass through the model's video shift
+    ``s*t / (1 + (s-1)*t)`` so they land on the same clock as ``start``.
+    """
+    start: float | None = None
+    knots: tuple[float, ...] | None = None
+
+    def sigma_text(self, shift: float) -> str:
+        """ManualSigmas text for these knots on a model of this video shift.
+
+        Fixed-point, never exponent form: ManualSigmas splits ``1e-05`` apart.
+        """
+        assert self.knots is not None
+        sigmas = [shift * t / (1.0 + (shift - 1.0) * t) for t in self.knots] + [0.0]
+        return ", ".join(f"{sigma:.9f}" for sigma in sigmas)
+
+
+def _denoise_number(value: Any, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or value in (float("inf"), float("-inf")):
+        raise ValueError(f"settings.denoise.{field} must be a finite number, got {value!r}")
+    return float(value)
+
+
+def resolve_denoise(denoise: Any, *, steps: int) -> PassDenoise | None:
+    """Validate a pass's ``denoise`` declaration before any graph node exists.
+
+    ``None`` and ``{"start": 1.0}`` both mean today's full schedule.
+    """
+    if denoise is None:
+        return None
+    if not isinstance(denoise, Mapping):
+        raise ValueError(f"settings.denoise must be a mapping with `start` or `knots`, got {denoise!r}")
+    unknown = sorted(set(denoise) - {"start", "knots"})
+    if unknown:
+        raise ValueError(f"settings.denoise has unknown fields {unknown}; use `start` or `knots`")
+    if ("start" in denoise) == ("knots" in denoise):
+        raise ValueError("settings.denoise needs exactly one of `start` or `knots`")
+    if "start" in denoise:
+        start = _denoise_number(denoise["start"], "start")
+        if not 0.0 < start <= 1.0:
+            raise ValueError(f"settings.denoise.start must be in (0, 1], got {start}")
+        if int(steps / start) > MODEL_SIGMA_RESOLUTION:
+            raise ValueError(
+                f"settings.denoise.start {start} needs {int(steps / start)} schedule points for {steps} steps, "
+                f"more than the model's {MODEL_SIGMA_RESOLUTION}-point sigma table; raise start or lower steps")
+        return PassDenoise(start=start)
+    knots = denoise["knots"]
+    if isinstance(knots, (str, bytes)) or not isinstance(knots, (list, tuple)):
+        raise ValueError(f"settings.denoise.knots must be a list of numbers, got {knots!r}")
+    if not 1 <= len(knots) <= MAX_DENOISE_KNOTS:
+        raise ValueError(f"settings.denoise.knots needs 1 to {MAX_DENOISE_KNOTS} entries, got {len(knots)}")
+    if len(knots) != steps:
+        raise ValueError(f"settings.denoise.knots has {len(knots)} entries but steps is {steps}; give one knot per step")
+    values = tuple(_denoise_number(knot, f"knots[{i}]") for i, knot in enumerate(knots))
+    for i, knot in enumerate(values):
+        if not 0.0 < knot <= 1.0:
+            raise ValueError(f"settings.denoise.knots[{i}] must be in (0, 1], got {knot}")
+        if i and knot >= values[i - 1]:
+            raise ValueError(f"settings.denoise.knots must strictly descend; knots[{i}] {knot} follows {values[i - 1]}")
+    return PassDenoise(knots=values)
+
+
+def lower_pass_sigmas(*, model: Any, scheduler: str, steps: int, denoise: PassDenoise | None,
+                      video_shift: float, node_id: str) -> Any:
+    """Build one pass's SIGMAS on the model's shift, replacing the fixed ``denoise=1.0`` call.
+
+    Start and the default stay a BasicScheduler on the shifted model, so the
+    scheduler choice and the model's own sigma table apply. Knots become a
+    ManualSigmas whose values are shifted here, since that node never sees
+    the model.
+    """
+    from vibecomfy.nodes.core import BasicScheduler, ManualSigmas
+
+    if denoise is not None and denoise.knots is not None:
+        return ManualSigmas(sigmas=denoise.sigma_text(video_shift), _id=node_id)
+    start = 1.0 if denoise is None or denoise.start is None else denoise.start
+    return BasicScheduler(model=model, scheduler=scheduler, steps=steps, denoise=start, _id=node_id)
+
 
 def generation_inputs_from_bindings(*, references: list[str], prompt: str, frames: int,
                                     model: str, steps: int, seed: int,
@@ -828,7 +921,8 @@ def generation_inputs_from_bindings(*, references: list[str], prompt: str, frame
                                     character_swap_sha256: str = CHARACTER_SWAP_SHA256,
                                     turbo_filename: str = PIKA_REF2VA_FILENAME,
                                     video_shift: float = 12.0, audio_shift: float = 3.0,
-                                    masked_edit: dict[str, Any] | None = None) -> GenerationInputs:
+                                    masked_edit: dict[str, Any] | None = None,
+                                    denoise: Mapping[str, Any] | None = None) -> GenerationInputs:
     """Adapt the existing binding interface while callers migrate to resolved inputs."""
     rows = []
     for i, binding in enumerate(references):
@@ -865,7 +959,8 @@ def generation_inputs_from_bindings(*, references: list[str], prompt: str, frame
                               "size_bytes": character_swap_asset_size_bytes(character_swap_sha256)} if adapter_strength is not None else None)},
         sampling={"steps": steps, "seed": seed, "sampler": sampler, "guidance": guidance,
                   "scheduler": scheduler, "turbo_enabled": turbo_enabled,
-                  "video_shift": video_shift, "audio_shift": audio_shift},
+                  "video_shift": video_shift, "audio_shift": audio_shift,
+                  **({"denoise": denoise} if denoise is not None else {})},
     )
 
 @dataclass(frozen=True)
@@ -1892,6 +1987,7 @@ def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _Pre
     turbo_filename = inputs.model.get("turbo_filename", PIKA_REF2VA_FILENAME)
     video_shift = inputs.sampling.get("video_shift", 12.0)
     audio_shift = inputs.sampling.get("audio_shift", 3.0)
+    pass_denoise = resolve_denoise(inputs.sampling.get("denoise"), steps=steps)
     spatial = next((grant for grant in inputs.grants if grant.get("stream") == "video" and grant.get("source_occurrence") and isinstance(grant.get("region_raster"), Mapping) and grant["region_raster"].get("input_binding")), None)
     masked_edit = None
     if spatial:
@@ -2255,7 +2351,8 @@ def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _Pre
             sampling_model = _apply_socket_lowerings(sockets, 'model',
                 {'model': state['sampling_model']}, anchor='before_sample')['model']
             sampling_latent = state["sampling_latent"]
-            schedule = BasicScheduler(model=sampling_model, scheduler=scheduler, steps=steps, denoise=1.0, _id="schedule")
+            schedule = lower_pass_sigmas(model=sampling_model, scheduler=scheduler, steps=steps,
+                                         denoise=pass_denoise, video_shift=video_shift, node_id="schedule")
             selected = KSamplerSelect(sampler_name=sampler, _id="sampler")
             noise = RandomNoise(noise_seed=seed, _id="noise")
             positive = chain_guides(wf, inputs.guides, state["positive"], state["target"].out("LATENT"),
@@ -2352,6 +2449,12 @@ def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _Pre
                 ("sampler", "sampler", "sampler_name", sampler, "COMBO"),
                 ("scheduler", "schedule", "scheduler", scheduler, "COMBO"),
             ]
+            if pass_denoise is not None and pass_denoise.knots is not None:
+                # ManualSigmas has no steps or scheduler field to bind.
+                input_rows = [row for row in input_rows if row[1] != "schedule"]
+                input_rows.append(("denoise_knots", "schedule", "sigmas", pass_denoise.sigma_text(video_shift), "STRING"))
+            elif pass_denoise is not None and pass_denoise.start is not None and pass_denoise.start < 1.0:
+                input_rows.append(("denoise_start", "schedule", "denoise", pass_denoise.start, "FLOAT"))
             if turbo_enabled:
                 input_rows.append(("guidance", "turbo_lora", "strength_model", guidance, "FLOAT"))
             for name, ident, field, value, kind in input_rows:
