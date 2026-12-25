@@ -1825,3 +1825,56 @@ def test_alignment_mutation_that_drifted_the_base_fails_closed_before_the_engine
         lease.run()
     assert lease.prep.installation_audits == 2  # the pass the mutation forced is the one that refused
     assert lease.started == []                  # refused before the engine was started
+
+
+def test_preparation_carries_the_callers_member_digests_without_re_hashing_them(tmp_path, monkeypatch):
+    """SP-33: the attempt's admitted member digests are carried, never re-derived.
+
+    The caller staged and hashed each member once and hands those digests in as
+    the attempt's admitted identity. This preparation starts from that identity —
+    every hash it computes is over bytes of its own, never over an admitted
+    member — so a member is read and hashed once per job, not once per stage.
+    """
+    import sys
+    from astrid.core.generation import managed_preparation as mp
+
+    members = {}
+    for name in ('python', 'companion', 'source'):
+        members[name] = tmp_path / name
+        members[name].write_text(name)
+    digests = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in members.items()}
+    hashed = []
+    real_sha256 = hashlib.sha256
+
+    def counting_sha256(data=b'', *args, **kwargs):
+        if data:
+            hashed.append((sys._getframe(1).f_globals.get('__name__'), bytes(data)))
+        return real_sha256(data, *args, **kwargs)
+
+    class Admitted(Exception):
+        pass
+
+    class Lock:
+        def __enter__(self):
+            # Stop at the install lock: everything this preparation reads and
+            # hashes before it has now been observed.
+            raise Admitted
+        def __exit__(self, *args):
+            return False
+
+    engine = SimpleNamespace(workflow_requirements=lambda workflows: {'extra': {'nodes': []}})
+    monkeypatch.setattr(mp, '_preparation_engine', lambda name: engine)
+    prep = mp.ManagedEnginePreparation.__new__(mp.ManagedEnginePreparation)
+    prep.cancelled, prep.deadline = (lambda: False), time.monotonic() + 30
+    prep.root, prep.scratch, prep.logs_root = str(tmp_path / 'root'), tmp_path / 'scratch', None
+    prep.code_approvals, prep.placement_class = (), 'local'
+    prep.adapter = SimpleNamespace(local_install_lock=lambda *args, **kwargs: Lock())
+    monkeypatch.setattr(hashlib, 'sha256', counting_sha256)
+
+    with pytest.raises(Admitted):
+        prep._prepare(members['python'], execution_identity='execution',
+                      inputs={**members, 'workflow_inputs': '{}'},
+                      canonical_workflow=SimpleNamespace(metadata={}), input_digests=digests)
+
+    for path in members.values():
+        assert ('astrid.core.generation.managed_preparation', path.read_bytes()) not in hashed
