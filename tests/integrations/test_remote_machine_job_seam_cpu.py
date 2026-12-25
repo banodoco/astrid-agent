@@ -192,16 +192,22 @@ def test_controller_shipped_default_job_runs_on_the_real_local_path(
     with pytest.raises(JobInputError, match="admitted request"):
         run_job(identifier, job_path, Path(remote.remote_root) / 'out', mode=mode)
     job_path.write_bytes(transport.uploads[str(job_path)])
+    out = Path(remote.remote_root) / 'out'
+    # The selected engine is observed for both parameters; [legacy] must show it is never reached.
+    executed = _observe_engine("comfyui", monkeypatch)
     if not admitted:
         # A controller-bound worker job must name its engine: this authentic shipped document is
         # refused before any execution, never defaulted to ComfyUI (local_job._selected_engine).
+        # The refusal and this return end the case for [legacy]: the producer/download digests,
+        # execution, progress, output and seed assertions below run only for [admitted], not both.
         with pytest.raises(JobInputError, match="no admitted generation.engine"):
-            run_job(identifier, job_path, Path(remote.remote_root) / 'out', mode=mode)
+            run_job(identifier, job_path, out, mode=mode)
+        assert executed == [], "the refused document reached an engine execute"
+        assert not any(out.iterdir()), "the refused document produced output"
         return
 
     provider = SlotPod(tmp_path / 'claim.json', tmp_path / 'attempts', _slot_classes(slot))
     progress = _export_progress(started[0], monkeypatch)
-    executed = _observe_engine("comfyui", monkeypatch)
     # The fetch runs in this process (run_job -> engine.execute -> local_server
     # retrieval), so this client-side patch fires; only the peer is a subprocess,
     # which is why its digests arrive through the records file instead.
