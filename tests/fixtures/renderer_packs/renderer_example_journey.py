@@ -323,7 +323,8 @@ def serve(work: Path) -> None:
         try:
             exported = client.invoke_result("rendering.render", kind="executor", project=project,
                 inputs={"timeline_ref": "film", "output_name": "example.mp4"}, wait=True,
-                read_managed_outputs=True, timeout_seconds=180, poll_seconds=0.1)
+                read_managed_outputs=True,
+                timeout_seconds=int(os.environ.get("CR6_RENDER_WAIT_S", "180")), poll_seconds=0.1)
             assert exported.ok, exported.to_dict()
             if failure:
                 raise failure[0]
