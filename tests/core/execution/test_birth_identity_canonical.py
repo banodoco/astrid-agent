@@ -7,7 +7,6 @@ These tests pin the emitted form and the reconciliation it must satisfy.
 
 import os
 import re
-import sys
 import time
 from pathlib import Path
 
@@ -16,7 +15,7 @@ from runtime_protocol import platform
 
 from astrid.core.execution import process_group as groups
 
-pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux /proc birth identity")
+pytestmark = pytest.mark.linux_native
 
 _CANONICAL = re.compile(r"proc-start-ticks:[0-9]+;boot:[^;:]+;pidns:[0-9]+")
 
