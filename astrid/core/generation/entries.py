@@ -1827,7 +1827,9 @@ def engine_table() -> dict[str, Any]:
         engine = registry.entry(contribution)
         name = getattr(engine, "name", contribution.id.rsplit(".", 1)[-1])
         if name in table:  # Plan 12 E1: one admitted owner per engine name, never the last loaded
-            raise ValueError(f"two generation.engine contributions claim engine {name!r}")
+            # A typed refusal, so the SDK and host callers surface it instead of a bare ValueError.
+            from astrid.sdk.generation import GenerationInputError
+            raise GenerationInputError(f"two generation.engine contributions claim engine {name!r}")
         table[name] = engine
     return table
 

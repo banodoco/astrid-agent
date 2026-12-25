@@ -119,7 +119,8 @@ def _run_job(entry: str, job: dict[str, Any], out: str | Path, *, mode: str | No
              align: str | None = None) -> dict[str, Any]:
     """Run one job file locally. Only standalone v1 jobs accept overrides."""
     placement_class = "runpod"  # Legacy pod contract.
-    if _verify_worker_job(job):
+    trusted = _verify_worker_job(job)
+    if trusted:
         if (entry != (job["entry"] or "workflow") or mode is not None and mode != job["mode"]
                 or align is not None and align != job["align"]):
             raise JobInputError("worker command differs from the admitted entry, mode or align")
@@ -156,7 +157,7 @@ def _run_job(entry: str, job: dict[str, Any], out: str | Path, *, mode: str | No
         described = discovery.find_entry(entry)
         if described is None:
             raise JobFileError(f"entry {entry!r} is not available on this machine")
-    name, engine = _selected_engine(job, described)
+    name, engine = _selected_engine(job, described, trusted=trusted)
     local_admission = {}
     if entry != "workflow" and (execution is None or (
             execution.get("build_execution_context") is None
@@ -185,8 +186,14 @@ def _run_job(entry: str, job: dict[str, Any], out: str | Path, *, mode: str | No
         "placement_class": placement_class, **local_admission})
 
 
-def _selected_engine(job: dict[str, Any], described: dict[str, Any] | None) -> tuple[str, Any]:
-    """The admitted generation.engine for this job, refused before any execution when absent."""
+def _selected_engine(job: dict[str, Any], described: dict[str, Any] | None, *,
+                     trusted: bool) -> tuple[str, Any]:
+    """The admitted generation.engine for this job, refused before any execution when absent.
+
+    A controller-bound worker job (``trusted``) must carry its engine: an absent one is refused
+    rather than silently defaulting to ComfyUI, which is how a legacy worker document that dropped
+    ``policy["engine"]`` used to run the wrong engine. A standalone v1 local job keeps the default.
+    """
     from astrid.core.generation import entries
     from astrid.core.generation.targets import canonical_engine
 
@@ -195,7 +202,12 @@ def _selected_engine(job: dict[str, Any], described: dict[str, Any] | None) -> t
                if value is not None]
     if len(set(choices)) > 1:
         raise JobInputError(f"job engine choices disagree: {', '.join(sorted(set(choices)))}")
-    name = choices[0] if choices else "comfyui"
+    if not choices:
+        if trusted:
+            raise JobInputError("worker job names no admitted generation.engine")
+        name = "comfyui"
+    else:
+        name = choices[0]
     engine = entries.engine_table().get(name)
     if engine is None or not callable(getattr(engine, "execute", None)):
         raise JobInputError(f"no admitted generation.engine contribution implements {name!r}")
