@@ -264,6 +264,29 @@ def test_event_stream_record_has_documented_fields() -> None:
         assert hasattr(record, field), f"EventStreamRecord missing field: {field}"
 
 
+# ---------------------------------------------------------------------------
+# Retired path: editorial.arrange moved to poms_packs (D10)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.timeout(60)
+def test_retired_editorial_arrange_refuses_resolution() -> None:
+    """``editorial.arrange`` moved to poms_packs (D10, recorded in
+    ``config/astrid-beta-capabilities.json``) and is tested in its own
+    repository, so the live capability API must refuse it rather than
+    resolve a stale catalog entry (D5: a reachable retired path refuses)."""
+    import astrid as sdk
+
+    executor_ids = {e.id for e in sdk.discover().executors}
+    assert "editorial.arrange" not in executor_ids, (
+        f"Retired editorial.arrange is still discoverable: {sorted(executor_ids)}"
+    )
+
+    with pytest.raises(sdk.CapabilityNotFoundError) as raised:
+        sdk.get_capability("editorial.arrange", kind="executor")
+    assert "editorial.arrange" in str(raised.value)
+
+
 @pytest.mark.timeout(60)
 def test_invoke_element_raises_unsupported_capability_error() -> None:
     """Invoking an element must raise ``UnsupportedCapabilityError``."""
