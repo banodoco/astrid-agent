@@ -1,0 +1,80 @@
+{
+  "about": "Shared clock semantics at holds and grid padding (HP-4; HP-10 must match every case). Lists are indexed by sampled frame. Padding is declared, never inferred: a repeated final frame may be a hold or padding. Every copy in a hold reads the same time. Padding reads the last delivered frame for curves, but has no delivered position, mask claim, audio sample or inverse pick. Mask bounds are half-open and cover every copy in a hold. Recovery takes the first copy; an author's point lookup never does.",
+  "cases": {
+    "hold": {
+      "frame_map": [0, 1, 1, 2],
+      "canvas_frames": 3,
+      "padding_frames": 0,
+      "reads": [0, 1, 1, 2],
+      "delivered": [0, 1, 1, 2],
+      "padding": [false, false, false, false],
+      "recovery": [0, 1, 3],
+      "curve_keys": [[0, 0], [2, 1]],
+      "curve": [0, 0.5, 0.5, 1],
+      "audio_offsets": [0, 2000, 2000, 4000],
+      "masks": [{"delivered": [1, 2], "sampled": [1, 3], "latent": [1, 2]}, {"delivered": [2, 3], "sampled": [3, 4], "latent": [1, 2]}],
+      "lookups": [{"frame": 1, "refused": "ambiguous"}, {"frame": 1, "selector": 1, "slot": 1}, {"frame": 1, "selector": 2, "slot": 2}, {"frame": 1, "selector": 3, "refused": "reads frame 2"}, {"frame": 2, "slot": 3}],
+      "bad_inverses": [{"picks": [0, 1, 2], "refused": "reads frame 1"}, {"picks": [0, 1], "refused": "length"}]
+    },
+    "hold_repeated_tail": {
+      "frame_map": [0, 1, 1, 2, 2],
+      "canvas_frames": 3,
+      "padding_frames": 1,
+      "reads": [0, 1, 1, 2, 2],
+      "delivered": [0, 1, 1, 2, null],
+      "padding": [false, false, false, false, true],
+      "recovery": [0, 1, 3],
+      "curve_keys": [[0, 0], [2, 1]],
+      "curve": [0, 0.5, 0.5, 1, 1],
+      "audio_offsets": [0, 2000, 2000, 4000, null],
+      "masks": [{"delivered": [1, 2], "sampled": [1, 3], "latent": [1, 2]}, {"delivered": [2, 3], "sampled": [3, 4], "latent": [1, 2]}],
+      "lookups": [{"frame": 1, "refused": "ambiguous"}, {"frame": 2, "slot": 3}, {"frame": 2, "selector": 4, "refused": "padding"}],
+      "bad_inverses": [{"picks": [0, 1, 4], "refused": "padding"}, {"picks": [0, 1, 3, 4], "refused": "length"}]
+    },
+    "hold_running_tail": {
+      "frame_map": [0, 1, 1, 2, 3],
+      "canvas_frames": 3,
+      "padding_frames": 1,
+      "reads": [0, 1, 1, 2, 2],
+      "delivered": [0, 1, 1, 2, null],
+      "padding": [false, false, false, false, true],
+      "recovery": [0, 1, 3],
+      "curve_keys": [[0, 0], [2, 1]],
+      "curve": [0, 0.5, 0.5, 1, 1],
+      "audio_offsets": [0, 2000, 2000, 4000, null],
+      "masks": [{"delivered": [1, 2], "sampled": [1, 3], "latent": [1, 2]}, {"delivered": [2, 3], "sampled": [3, 4], "latent": [1, 2]}],
+      "lookups": [{"frame": 1, "refused": "ambiguous"}, {"frame": 2, "slot": 3}, {"frame": 2, "selector": 4, "refused": "padding"}],
+      "bad_inverses": [{"picks": [0, 1, 4], "refused": "padding"}, {"picks": [0, 1, 3, 4], "refused": "length"}]
+    },
+    "held_final_frame": {
+      "frame_map": [0, 1, 1, 2, 2],
+      "canvas_frames": 3,
+      "padding_frames": 0,
+      "reads": [0, 1, 1, 2, 2],
+      "delivered": [0, 1, 1, 2, 2],
+      "padding": [false, false, false, false, false],
+      "recovery": [0, 1, 3],
+      "curve_keys": [[0, 0], [2, 1]],
+      "curve": [0, 0.5, 0.5, 1, 1],
+      "audio_offsets": [0, 2000, 2000, 4000, 4000],
+      "masks": [{"delivered": [1, 2], "sampled": [1, 3], "latent": [1, 2]}, {"delivered": [2, 3], "sampled": [3, 5], "latent": [1, 2]}],
+      "lookups": [{"frame": 2, "refused": "ambiguous"}, {"frame": 2, "selector": 4, "slot": 4}],
+      "bad_inverses": [{"picks": [0, 1, 5], "refused": "outside"}]
+    },
+    "hold_across_latent_block": {
+      "frame_map": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 17, 17, 17],
+      "canvas_frames": 18,
+      "padding_frames": 2,
+      "reads": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 17, 17, 17],
+      "delivered": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 17, null, null],
+      "padding": [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, true],
+      "recovery": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 19],
+      "curve_keys": [[0, 0], [16, 0], [17, 1]],
+      "curve": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1],
+      "audio_offsets": [0, 2000, 4000, 6000, 8000, 10000, 12000, 14000, 16000, 18000, 20000, 22000, 24000, 26000, 28000, 30000, 32000, 32000, 32000, 34000, null, null],
+      "masks": [{"delivered": [16, 17], "sampled": [16, 19], "latent": [4, 7]}, {"delivered": [17, 18], "sampled": [19, 20], "latent": [6, 7]}, {"delivered": [0, 18], "sampled": [0, 20], "latent": [0, 7]}],
+      "lookups": [{"frame": 16, "refused": "ambiguous"}, {"frame": 16, "selector": 17, "slot": 17}, {"frame": 17, "slot": 19}, {"frame": 17, "selector": 21, "refused": "padding"}],
+      "bad_inverses": [{"picks": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20], "refused": "padding"}, {"picks": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18], "refused": "reads frame 16"}]
+    }
+  }
+}

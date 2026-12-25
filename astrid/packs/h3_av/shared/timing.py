@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 from dataclasses import asdict, dataclass
 from fractions import Fraction
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 
 H3_FPS = 24
@@ -91,6 +91,100 @@ def validate_loop_time_map(declaration: Mapping[str, Any], *,
     if tuple(declared_map) != tuple(frame_map):
         raise ValueError(f"{path}: declared loop time map differs from compiler arrangement")
     return tuple(declared_map)
+
+
+@dataclass(frozen=True)
+class SampledClock:
+    """One sampled run on the delivered clock, with holds and grid padding.
+
+    A repeated final frame may be a hold or grid padding, and recovery alone
+    cannot tell them apart, so padding is declared. Curves follow ``reads``;
+    masks, audio, positions and recovery follow ``delivered``.
+    """
+
+    reads: tuple[int, ...]      # delivered frame each sampled slot reads; padding reads the last one
+    canvas_frames: int
+    padding_frames: int
+
+    @classmethod
+    def from_frame_map(cls, frame_map: Sequence[int], *, canvas_frames: int,
+                       padding_frames: int, path: str) -> SampledClock:
+        if type(canvas_frames) is not int or canvas_frames < 1:
+            raise ValueError(f"{path}: canvas length must be a positive integer")
+        if not frame_map or any(type(frame) is not int or frame < 0 for frame in frame_map):
+            raise ValueError(f"{path}: sampled time map must contain nonnegative integer frames")
+        if type(padding_frames) is not int or not 0 <= padding_frames < len(frame_map):
+            raise ValueError(f"{path}: padding must leave a delivered frame in the sampled run")
+        delivered_count = len(frame_map) - padding_frames
+        for slot, frame in enumerate(frame_map[:delivered_count]):
+            if frame >= canvas_frames:
+                raise ValueError(f"{path}: slot {slot} reads frame {frame} beyond the canvas but is not declared padding")
+        reads = list(frame_map)
+        for slot in range(delivered_count, len(reads)):
+            if reads[slot] < canvas_frames - 1:
+                raise ValueError(f"{path}: slot {slot} is declared padding but reads frame {reads[slot]} before the final canvas frame")
+            reads[slot] = canvas_frames - 1
+        return cls(tuple(reads), canvas_frames, padding_frames)
+
+    @property
+    def delivered(self) -> tuple[int | None, ...]:
+        cut = len(self.reads) - self.padding_frames
+        return tuple(None if slot >= cut else frame for slot, frame in enumerate(self.reads))
+
+    def slot(self, frame: int, *, path: str, selector: int | None = None) -> int:
+        if selector is not None:
+            return self._check_pick(selector, frame, path)
+        matches = [slot for slot, read in enumerate(self.delivered) if read == frame]
+        if not matches:
+            raise ValueError(f"{path}: canvas frame {frame} is unsampled")
+        if len(matches) != 1:
+            raise ValueError(f"{path}: canvas frame {frame} is ambiguous in the sampled time map; select one of slots {matches}")
+        return matches[0]
+
+    def interval(self, start: int, stop: int, *, path: str) -> tuple[int, int]:
+        if stop <= start:
+            raise ValueError(f"{path}: interval end must follow its start")
+        covered = sorted((frame, slot) for slot, frame in enumerate(self.delivered)
+                         if frame is not None and start <= frame < stop)
+        sampled = {frame for frame, _ in covered}
+        missing = next((frame for frame in range(start, stop) if frame not in sampled), None)
+        if missing is not None:
+            raise ValueError(f"{path}: canvas frame {missing} is unsampled")
+        indices = [slot for _, slot in covered]
+        if indices != list(range(indices[0], indices[0] + len(indices))):
+            raise ValueError(f"{path}: interval is not contiguous in the sampled time map")
+        return indices[0], indices[-1] + 1
+
+    def recovery(self, *, path: str) -> tuple[int, ...]:
+        first: dict[int, int] = {}
+        for slot, frame in enumerate(self.delivered):
+            if frame is not None:
+                first.setdefault(frame, slot)
+        lowest = min(first)
+        missing = next((frame for frame in range(lowest, self.canvas_frames) if frame not in first), None)
+        if missing is not None:
+            raise ValueError(f"{path}: canvas frame {missing} is unsampled")
+        return tuple(first[frame] for frame in range(lowest, self.canvas_frames))
+
+    def check_inverse(self, picks: Sequence[int], *, path: str) -> tuple[int, ...]:
+        lowest = min(frame for frame in self.delivered if frame is not None)
+        expected = self.canvas_frames - lowest
+        if len(picks) != expected:
+            raise ValueError(f"{path}: inverse length {len(picks)} differs from the sampled frame range {expected}")
+        for pick, frame in zip(picks, range(lowest, self.canvas_frames)):
+            self._check_pick(pick, frame, path)
+        return tuple(picks)
+
+    def _check_pick(self, pick: int, frame: int, path: str) -> int:
+        if type(pick) is not int:
+            raise ValueError(f"{path}: sampled slot pick must be an integer")
+        if not 0 <= pick < len(self.reads):
+            raise ValueError(f"{path}: slot {pick} is outside the sampled run")
+        if pick >= len(self.reads) - self.padding_frames:
+            raise ValueError(f"{path}: slot {pick} is padding")
+        if self.reads[pick] != frame:
+            raise ValueError(f"{path}: slot {pick} reads frame {self.reads[pick]}, not {frame}")
+        return pick
 
 
 def convert_clock_parameter(value: Any, declaration: Mapping[str, Any], *,
