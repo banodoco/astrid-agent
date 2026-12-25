@@ -344,6 +344,8 @@ def plan_request(
         "capabilities": spec.capabilities,
         "plan_path": str(plan_path),
     }
+    if declared and isinstance(compiled.get("capabilities", {}).get("budget"), Mapping):
+        plan["budget"] = deepcopy(compiled["capabilities"]["budget"])
     plan = json_times(plan)
     facts().write_json_atomic(plan_path, plan)
     return plan

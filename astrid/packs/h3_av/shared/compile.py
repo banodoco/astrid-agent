@@ -1707,7 +1707,7 @@ def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
         prefix_capabilities = {"source_binding": "source_video", "source_node": "99", "source_field": "video",
                                "prefix_context": graph.metadata["prefix_context"]}
     passes = state.get("pass_receipts")
-    pass_capabilities = ({"passes": passes, "pass_count": len(passes)} if passes else {})
+    pass_capabilities = ({"passes": passes, "pass_count": len(passes), "budget": state["pass_budget"]} if passes else {})
     return _compile_manifest(request=request, destination=destination, resource_root=resource,
         workflow_inputs=workflow_inputs, asset_bindings=paths, profile_id="h3_av.native.v2",
         continuation_timing=continuation_timing,
@@ -2016,8 +2016,16 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
         passes = resolve_declared_passes(job.get('passes'), job['sampling'])
     except H3SpecError as exc:
         raise CompilationError(str(exc)) from exc
+    pass_budget = None
     if len(passes) > 1:
         _validate_declared_passes(passes, sockets)
+        # Every pass is bounded from provider declarations before claim: an
+        # over-budget stretch or an unbounded action refuses the job here.
+        from .budget import plan_pass_budgets
+        try:
+            pass_budget = plan_pass_budgets(passes, snapshot.as_dict(), frames=len(frame_map))
+        except ValueError as exc:
+            raise CompilationError(str(exc)) from exc
     destination.mkdir(parents=True, exist_ok=True)
     if adapters:
         # Preserve the admitted adapter's authored-control refusals before any
@@ -2038,6 +2046,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
         # its own sampler-phase fills on the finished chain.
         state['generation_sockets'] = _without_sampler_phase(sockets)
         state['passes'] = passes
+        state['pass_budget'] = pass_budget
     _lower_job_model(state)
     _lower_job_references(state)
     _lower_job_masks(state)

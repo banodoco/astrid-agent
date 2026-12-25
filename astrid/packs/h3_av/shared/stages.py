@@ -318,6 +318,9 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
     declared_passes = compilation.get("capabilities", {}).get("passes")
     if isinstance(declared_passes, list) and len(declared_passes) > 1:
         view["passes"] = deepcopy(declared_passes)
+        # The dry run shows each pass's ceiling and what the consent covers.
+        if isinstance(compilation["capabilities"].get("budget"), Mapping):
+            view["budget"] = deepcopy(compilation["capabilities"]["budget"])
     # Project the compiler's data-only labels, not a receipt or a new trust
     # decision. Older compilations without socket assembly retain their view.
     assembly = compilation.get("socket_assembly")

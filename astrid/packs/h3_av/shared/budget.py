@@ -1,0 +1,196 @@
+"""Bounded work for declared passes: ceilings, consent and actions after a pass.
+
+A pass can grow after it is claimed: an action that reads pass 1 may emit a
+hold map that stretches pass 2 (one documented clip went from 124 to 345
+frames). So every bound is computed from declarations before claim, and every
+measured value is compared with the same ceilings before the next sampler runs.
+
+``plan_pass_budgets`` is the dry run: per pass, the most frames and model calls
+a pass may use (its consented ceiling), what the admitted providers' workload
+declarations add to it, and the extra models they need. ``run_pass_actions``
+and ``guard_pass_start`` are its run-time halves.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping, Sequence
+
+from .spec import DeclaredPass
+from .timing import SampledClock, hold_map_frame_map
+
+WORK_KEYS = ('frames', 'windows', 'model_calls', 'pixels', 'tiles', 'scratch_bytes')
+WORK_LOAD_KEYS = ('windows', 'model_calls', 'pixels', 'tiles', 'scratch_bytes')
+
+
+def _workload(owner: str, fields: Mapping[str, Any], what: str) -> Mapping[str, int]:
+    workload = fields.get('workload')
+    if workload is None:
+        raise ValueError(f'{what}: {owner} declares no workload, so its work is unbounded; '
+                         'declare windows, model_calls, pixels, tiles and scratch_bytes')
+    return workload
+
+
+def plan_pass_budgets(passes: Sequence[DeclaredPass], document: Mapping[str, Any], *, frames: int) -> dict[str, Any]:
+    """Bound each declared pass before claim, or refuse the job.
+
+    ``document`` is the admitted contribution snapshot; ``frames`` is the sampled
+    frame count of an ordinary pass. A pass that consumes an action's hold map
+    cannot know its length until the action has run, so it must declare
+    ``budget.max_frames`` and is planned at that ceiling.
+    """
+    providers = {row['id']: row['fields'] for row in document['providers']}
+    selected = set(document['selected'])
+    owners: dict[str, str] = {}
+    for identifier in sorted(selected):
+        for action in providers.get(identifier, {}).get('actions', ()):
+            owners.setdefault(action, identifier)
+    planned_frames: dict[str, int] = {}
+    rows = []
+    for declared in passes:
+        stretching = [action for action in declared.actions if action.emits == 'hold_map']
+        if stretching and declared.budget is None:
+            raise ValueError(f"{declared.id}: action {stretching[0].id} emits a hold map, so the pass length is unbounded; "
+                             'declare budget.max_frames and budget.max_model_calls')
+        size = declared.budget['max_frames'] if stretching else frames
+        planned_frames[declared.id] = size
+        work = dict.fromkeys(WORK_KEYS, 0)
+        work['frames'], work['model_calls'] = size, 1  # the pass's own sampler run
+        models: dict[str, Any] = {}
+        sources = []
+
+        def add(owner: str, over: int, what: str, *, bounded: bool) -> None:
+            fields = providers[owner]
+            if bounded and 'workload' not in fields and 'loop' not in fields.get('sockets', ()):
+                return  # an ordinary socket fill adds no declared work
+            load = _workload(owner, fields, what)
+            work['windows'] += load['windows']
+            work['model_calls'] += load['model_calls'] * load['windows']
+            work['pixels'] += over * load['pixels'] * load['windows']
+            work['tiles'] += over * load['tiles'] * load['windows']
+            work['scratch_bytes'] += load['scratch_bytes']
+            for model in load.get('models', ()):
+                models[model['id']] = model
+            sources.append({'provider': owner, 'for': what, 'workload': {key: load[key] for key in WORK_LOAD_KEYS}})
+
+        for owner in declared.providers:
+            if owner not in selected:
+                raise ValueError(f'{declared.id}: provider {owner} is not selected')
+            add(owner, size, f'pass {declared.id}', bounded=True)
+        resolved = []
+        for action in declared.actions:
+            owner = owners.get(action.action)
+            if owner is None:
+                raise ValueError(f'{declared.id}: action {action.id} names {action.action}, which no selected provider declares')
+            add(owner, planned_frames[action.after], f'action {action.id}', bounded=False)
+            resolved.append({**action.record(), 'provider': owner})
+        if declared.budget is None:
+            ceiling, declared_ceiling = {'max_frames': size, 'max_model_calls': work['model_calls']}, False
+        else:
+            ceiling, declared_ceiling = dict(declared.budget), True
+        if work['frames'] > ceiling['max_frames']:
+            raise ValueError(f"{declared.id}: planned {work['frames']} frames exceed the consented ceiling of {ceiling['max_frames']}")
+        if work['model_calls'] > ceiling['max_model_calls']:
+            raise ValueError(f"{declared.id}: planned {work['model_calls']} model calls exceed the consented ceiling of "
+                             f"{ceiling['max_model_calls']}")
+        rows.append({'pass': declared.id, 'declared': declared_ceiling, 'ceiling': ceiling, 'planned': work,
+                     'actions': resolved, 'sources': sources,
+                     'models': [models[key] for key in sorted(models)]})
+    totals = {key: sum(row['planned'][key] for row in rows) for key in WORK_KEYS}
+    models = {model['id']: model for row in rows for model in row['models']}
+    ceilings = {row['pass']: row['ceiling'] for row in rows}
+    digest = hashlib.sha256(json.dumps(ceilings, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return {'passes': rows, 'totals': totals, 'models': [models[key] for key in sorted(models)],
+            'consent': {'covers': 'the declared pass budgets', 'ceilings': ceilings, 'digest': digest}}
+
+
+def _ceiling(budget: Mapping[str, Any], pass_id: str) -> Mapping[str, int]:
+    for row in budget['passes']:
+        if row['pass'] == pass_id:
+            return row['ceiling']
+    raise ValueError(f'{pass_id}: pass has no budget')
+
+
+def guard_pass_start(budget: Mapping[str, Any], pass_id: str, *, frames: int | None = None,
+                     model_calls: int | None = None) -> None:
+    """Refuse a measured pass that exceeds its consented ceiling, before it is dispatched."""
+    ceiling = _ceiling(budget, pass_id)
+    if frames is not None and (type(frames) is not int or frames < 1):
+        raise ValueError(f'{pass_id}: measured frame count must be a positive integer')
+    if frames is not None and frames > ceiling['max_frames']:
+        raise ValueError(f"{pass_id}: measured stretch of {frames} frames exceeds the accepted ceiling of "
+                         f"{ceiling['max_frames']}; the pass is not dispatched")
+    if model_calls is not None and model_calls > ceiling['max_model_calls']:
+        raise ValueError(f"{pass_id}: {model_calls} model calls exceed the accepted ceiling of {ceiling['max_model_calls']}; "
+                         'the pass is not dispatched')
+
+
+@dataclass(frozen=True)
+class ActionEmission:
+    """What an action after a pass hands back: a hold map or other data."""
+    kind: str
+    data: Any
+    model_calls: int = 0
+    windows: int = 1
+
+
+@dataclass(frozen=True)
+class ActionResult:
+    """A checked emission; a hold map is already a sampled clock for the consuming pass."""
+    id: str
+    kind: str
+    data: Any
+    clock: SampledClock | None = None
+
+    @property
+    def frames(self) -> int | None:
+        return None if self.clock is None else len(self.clock.reads)
+
+
+def run_pass_actions(budget: Mapping[str, Any], declared: DeclaredPass, outputs: Mapping[str, Any],
+                     runners: Mapping[str, Callable[[Any, Mapping[str, Any]], ActionEmission]], *,
+                     parameters: Mapping[str, Any] | None = None,
+                     grid: Callable[[int], int] | None = None) -> dict[str, ActionResult]:
+    """Run the actions that feed ``declared``, then bound the pass they shape.
+
+    Each action reads the output of the pass it names and must emit what it
+    declared, within its provider's workload. A hold map becomes the pass's
+    sampled clock, and its measured length is compared with the ceiling here,
+    so an over-budget stretch is stopped before the pass's sampler is dispatched.
+    """
+    plan = next((row for row in budget['passes'] if row['pass'] == declared.id), None)
+    if plan is None:
+        raise ValueError(f'{declared.id}: pass has no budget')
+    loads = {row['id']: row for row in plan['actions']}
+    sources = {row['for']: row['workload'] for row in plan['sources']}
+    results: dict[str, ActionResult] = {}
+    calls = 0
+    for action in declared.actions:
+        if action.after not in outputs:
+            raise ValueError(f'{declared.id}: action {action.id} reads {action.after}, which has produced no output')
+        runner = runners.get(action.action)
+        if runner is None:
+            raise ValueError(f'{declared.id}: action {action.id} has no runner for {action.action}')
+        provider = loads[action.id]['provider']
+        emitted = runner(outputs[action.after], (parameters or {}).get(provider, {}))
+        if not isinstance(emitted, ActionEmission):
+            raise ValueError(f'{action.id}: an action must return an ActionEmission')
+        if emitted.kind != action.emits:
+            raise ValueError(f'{action.id}: action emitted {emitted.kind} but declared {action.emits}')
+        load = sources[f'action {action.id}']
+        if type(emitted.windows) is not int or not 1 <= emitted.windows <= load['windows']:
+            raise ValueError(f"{action.id}: {emitted.windows} windows exceed the declared bound of {load['windows']}")
+        if type(emitted.model_calls) is not int or not 0 <= emitted.model_calls <= load['model_calls'] * emitted.windows:
+            raise ValueError(f"{action.id}: {emitted.model_calls} model calls exceed the declared bound of "
+                             f"{load['model_calls'] * emitted.windows} for {emitted.windows} windows")
+        calls += emitted.model_calls
+        clock = None
+        if emitted.kind == 'hold_map':
+            world = hold_map_frame_map(emitted.data, path=action.id)
+            clock = SampledClock.padded(world, canvas_frames=world[-1] + 1, path=action.id, grid=grid)
+            guard_pass_start(budget, declared.id, frames=len(clock.reads), model_calls=1 + calls)
+        results[action.id] = ActionResult(action.id, emitted.kind, emitted.data, clock)
+    guard_pass_start(budget, declared.id, model_calls=1 + calls)
+    return results
