@@ -314,6 +314,10 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
         view["stills"] = stills
     if isinstance(preparation.get("resource_estimate"), Mapping):
         view["resource_estimate"] = deepcopy(preparation["resource_estimate"])
+    # A declared pass list is reported from the compiler's receipt; one pass adds nothing.
+    declared_passes = compilation.get("capabilities", {}).get("passes")
+    if isinstance(declared_passes, list) and len(declared_passes) > 1:
+        view["passes"] = deepcopy(declared_passes)
     # Project the compiler's data-only labels, not a receipt or a new trust
     # decision. Older compilations without socket assembly retain their view.
     assembly = compilation.get("socket_assembly")

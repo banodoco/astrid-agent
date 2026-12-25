@@ -1,0 +1,331 @@
+"""HP-1: declared ordered passes through the one H3 compiler."""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image
+
+from astrid.packs.h3_av.shared.compile import CompilationError, compile_job
+from astrid.packs.h3_av.shared.contributions import ProviderInputs
+from astrid.packs.h3_av.shared.prepare import prepare_request
+from astrid.packs.h3_av.shared.request import normalize_request
+from astrid.packs.h3_av.shared.spec import H3SpecError, resolve_declared_passes
+from tests.packs.h3_av.test_socket_assembly import (
+    _admit_fixture, _api, _socket_provider,
+)
+
+
+def _prepared_job(tmp_path, *, passes=None, provider_inputs=None):
+    """Build the socket fixture job, then declare passes before admission."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    portrait = tmp_path / 'portrait.png'
+    Image.new('RGB', (64, 64), 'teal').save(portrait)
+    prepared = prepare_request(normalize_request({
+        'version': 2, 'duration': 1, 'prompt': 'A subject waves.',
+        'output': {'size': [64, 64]},
+        'media': [{'id': 'portrait', 'asset': 'portrait', 'role': 'reference', 'modality': 'image'}],
+        'settings': {'turbo': {'enabled': False}},
+    }), asset_map={'portrait': str(portrait)})
+    if passes is not None:
+        prepared['job']['passes'] = passes
+    return _admit_fixture(prepared, provider_inputs)
+
+
+def _providers(monkeypatch, *providers):
+    """Admit fixture providers that share one custom-node repository."""
+    from astrid.packs.h3_av.shared import engine_facts
+    native = engine_facts.facts()
+    sources = native.custom_node_sources()
+    sources['h3-socket-fixture'] = SimpleNamespace(
+        repository='https://example.invalid/h3-socket-fixture.git', revision='d' * 40)
+    monkeypatch.setattr(engine_facts, '_FACTS', SimpleNamespace(**{
+        **vars(native), 'custom_node_sources': lambda: sources}))
+    return ProviderInputs(contributions=providers, selected=tuple(row.id for row in providers),
+                          parameters={row.id: {'at': 0.5} for row in providers})
+
+
+def _compile(tmp_path, passes, provider_inputs=None, name='compiled'):
+    job, bindings = _prepared_job(tmp_path, passes=passes, provider_inputs=provider_inputs)
+    result = compile_job(job, bindings, tmp_path / name)
+    return result, _api(result)
+
+
+def _sampler(graph, ident):
+    row = graph[ident]
+    assert row['class_type'] == 'SamplerCustomAdvanced'
+    return row
+
+
+def test_one_declared_pass_matches_the_default_job(tmp_path):
+    default, default_graph = _compile(tmp_path / 'default', None, name='compiled')
+    explicit, explicit_graph = _compile(tmp_path / 'explicit', [{'id': 'pass-1'}], name='compiled')
+    assert default['compilation_digest'] == explicit['compilation_digest']
+    assert default_graph == explicit_graph
+    assert 'passes' not in default['capabilities']
+    assert 'passes' not in explicit['capabilities']
+    assert 'pass_count' not in explicit['capabilities']
+
+
+def test_two_passes_sample_in_declared_order(tmp_path):
+    result, graph = _compile(tmp_path, [
+        {'id': 'pass-1'},
+        {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'latent'}},
+    ])
+    samplers = [key for key, row in graph.items() if row['class_type'] == 'SamplerCustomAdvanced']
+    assert len(samplers) == 2
+    first, second = _sampler(graph, samplers[0]), _sampler(graph, samplers[1])
+    assert first['inputs']['latent_image'] == ['target', 1]
+    assert second['inputs']['latent_image'] == [samplers[0], 0]
+    assert second['inputs']['guider'] == first['inputs']['guider']
+    assert second['inputs']['noise'] == first['inputs']['noise'] == ['noise', 0]
+    assert second['inputs']['sampler'] == first['inputs']['sampler'] == ['sampler', 0]
+    assert second['inputs']['sigmas'] == first['inputs']['sigmas'] == ['schedule', 0]
+    for klass in ('VAEDecode', 'VAEDecodeAudio'):
+        decode = next(row for row in graph.values() if row['class_type'] == klass)
+        assert decode['inputs']['samples'] == [samplers[1], 0]
+    receipts = result['capabilities']['passes']
+    assert result['capabilities']['pass_count'] == 2
+    assert [row['id'] for row in receipts] == ['pass-1', 'pass-2']
+    assert [row['sampler_node'] for row in receipts] == samplers
+    assert receipts[1]['init'] == {'pass': 'pass-1', 'output': 'latent'}
+    assert 'init_encoding' not in receipts[1]
+
+
+def test_third_pass_reads_the_named_pass_not_the_previous_one(tmp_path):
+    result, graph = _compile(tmp_path, [
+        {'id': 'pass-1'},
+        {'id': 'pass-2', 'sampling': {'steps': 12}},
+        {'id': 'pass-3', 'init': {'pass': 'pass-1', 'output': 'latent'}},
+    ])
+    second, third = (_sampler(graph, key) for key in ('sample::pass-2', 'sample::pass-3'))
+    assert second['inputs']['sigmas'] == ['schedule::pass-2', 0]
+    assert graph['schedule::pass-2']['class_type'] == 'BasicScheduler'
+    assert graph['schedule::pass-2']['inputs']['steps'] == 12
+    assert third['inputs']['latent_image'] == ['8', 0]
+    assert third['inputs']['sigmas'] == ['schedule', 0]
+    assert [row['sampler_node'] for row in result['capabilities']['passes']] == [
+        '8', 'sample::pass-2', 'sample::pass-3']
+
+
+def test_explicit_pass_settings_override_and_shared_defaults_apply(tmp_path):
+    result, graph = _compile(tmp_path, [
+        {'id': 'pass-1'},
+        {'id': 'pass-2', 'sampling': {'seed': 42, 'steps': 3, 'sampler': 'euler',
+                                     'scheduler': 'karras'}},
+    ])
+    assert graph['noise']['inputs'] == {'noise_seed': 123456789}
+    assert graph['schedule']['inputs']['steps'] == 8
+    assert graph['schedule']['inputs']['scheduler'] == 'simple'
+    assert graph['noise::pass-2']['class_type'] == 'RandomNoise'
+    assert graph['noise::pass-2']['inputs'] == {'noise_seed': 42}
+    assert graph['schedule::pass-2']['inputs']['steps'] == 3
+    assert graph['schedule::pass-2']['inputs']['scheduler'] == 'karras'
+    assert graph['sampler::pass-2']['class_type'] == 'KSamplerSelect'
+    assert graph['sampler::pass-2']['inputs'] == {'sampler_name': 'euler'}
+    second = _sampler(graph, 'sample::pass-2')
+    assert second['inputs']['noise'] == ['noise::pass-2', 0]
+    assert second['inputs']['sigmas'] == ['schedule::pass-2', 0]
+    assert second['inputs']['sampler'] == ['sampler::pass-2', 0]
+    assert result['capabilities']['passes'][1]['overrides'] == ['seed', 'steps', 'sampler', 'scheduler']
+    assert result['capabilities']['passes'][1]['sampling'] == {
+        'seed': 42, 'steps': 3, 'sampler': 'euler', 'scheduler': 'karras'}
+
+
+def test_provider_fills_apply_only_in_their_selected_pass(tmp_path, monkeypatch):
+    model = _socket_provider('model', anchor='before_sample')
+    wrap = _socket_provider('sampler_wrap')
+    inputs = _providers(monkeypatch, model, wrap)
+    result, graph = _compile(tmp_path, [
+        {'id': 'pass-1', 'providers': ['fixture.model']},
+        {'id': 'pass-2', 'providers': ['fixture.sampler_wrap'],
+         'init': {'pass': 'pass-1', 'output': 'latent'}},
+    ], provider_inputs=inputs)
+    first, second = _sampler(graph, '8'), _sampler(graph, 'sample::pass-2')
+    assert first['inputs']['sampler'] == ['sampler', 0]
+    assert second['inputs']['sampler'] == ['socket_fixture_sampler__wrap_apply::pass-2', 0]
+    assert graph['socket_fixture_sampler__wrap_apply::pass-2']['inputs']['sampler_in'] == ['sampler', 0]
+    assert graph['socket_fixture_model_apply::pass-1']['inputs']['model_in'] == ['6', 0]
+    assert graph['schedule::pass-1']['inputs']['model'] == ['socket_fixture_model_apply::pass-1', 0]
+    assert graph['guider::pass-1']['inputs']['model'] == ['socket_fixture_model_apply::pass-1', 0]
+    assert first['inputs']['sigmas'] == ['schedule::pass-1', 0]
+    assert first['inputs']['guider'] == ['guider::pass-1', 0]
+    assert graph['schedule']['inputs']['model'] == ['6', 0]
+    assert second['inputs']['sigmas'] == ['schedule', 0]
+    assert second['inputs']['guider'] == ['7', 0]
+    assert not any(row['class_type'] == 'BasicScheduler' and row['inputs']['model'][0].startswith(
+        'socket_fixture_model_apply::pass-2') for row in graph.values())
+    calls = {row['node_id'] for row in result['socket_assembly']['calls']}
+    assert calls == {'socket_fixture_model_apply::pass-1',
+                     'socket_fixture_sampler__wrap_apply::pass-2'}
+    assert [row['providers'] for row in result['capabilities']['passes']] == [
+        ['fixture.model'], ['fixture.sampler_wrap']]
+
+
+def test_decoded_init_encoding_is_structural_only(tmp_path):
+    result, graph = _compile(tmp_path, [
+        {'id': 'pass-1'},
+        {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'decoded'}},
+    ])
+    encode = graph['init_encode::pass-2']
+    assert encode['class_type'] == 'H3V2VGranularFractionalDenoise'
+    assert graph['init_decoded::pass-2']['class_type'] == 'VAEDecode'
+    assert graph['init_decoded::pass-2']['inputs']['samples'] == ['8', 0]
+    assert graph['init_audio::pass-2']['class_type'] == 'VAEDecodeAudio'
+    assert graph['init_audio::pass-2']['inputs']['samples'] == ['8', 0]
+    assert encode['inputs']['source_frames'] == ['init_decoded::pass-2', 0]
+    assert encode['inputs']['source_audio'] == ['init_audio::pass-2', 0]
+    assert encode['inputs']['latent'] == ['target', 1]
+    assert (encode['inputs']['global_strength'], encode['inputs']['inside_strength'],
+            encode['inputs']['outside_strength'], encode['inputs']['audio_strength']) == (
+                0.9995, 1, 0, 1)
+    assert encode['inputs']['source_mask'] == ['12', 0]
+    assert graph['12']['class_type'] == 'SolidMask'
+    assert graph['12']['inputs'] == {'value': 1.0, 'width': 64, 'height': 64}
+    assert _sampler(graph, 'sample::pass-2')['inputs']['latent_image'] == ['init_encode::pass-2', 0]
+    receipt = result['capabilities']['passes'][1]
+    assert receipt['init'] == {'pass': 'pass-1', 'output': 'decoded'}
+    assert receipt['init_encoding'] == {'node': 'H3V2VGranularFractionalDenoise',
+                                       'status': 'structure_only'}
+    assert 'init_encoding' not in result['capabilities']['passes'][0]
+
+
+def _refused(tmp_path, passes, match, provider_inputs=None):
+    job, bindings = _prepared_job(tmp_path, passes=passes, provider_inputs=provider_inputs)
+    destination = tmp_path / 'compiled'
+    with pytest.raises((CompilationError, ValueError), match=match):
+        compile_job(job, bindings, destination)
+    assert not destination.exists()
+
+
+def test_forward_and_self_init_are_refused_before_any_artifact(tmp_path):
+    _refused(tmp_path, [
+        {'id': 'pass-1', 'init': {'pass': 'pass-2', 'output': 'latent'}},
+        {'id': 'pass-2'},
+    ], 'forward init reference')
+    _refused(tmp_path, [
+        {'id': 'pass-1', 'init': {'pass': 'pass-1', 'output': 'latent'}},
+        {'id': 'pass-2'},
+    ], "reads 'pass-1'")
+
+
+def test_cyclic_init_is_refused(tmp_path):
+    _refused(tmp_path, [
+        {'id': 'pass-1', 'init': {'pass': 'pass-2', 'output': 'latent'}},
+        {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'latent'}},
+    ], 'cyclic')
+
+
+def test_unknown_init_pass_is_refused(tmp_path):
+    _refused(tmp_path, [
+        {'id': 'pass-1'},
+        {'id': 'pass-2', 'init': {'pass': 'nope', 'output': 'latent'}},
+    ], 'reads unknown pass')
+
+
+def test_duplicate_pass_id_is_refused(tmp_path):
+    _refused(tmp_path, [{'id': 'pass-1'}, {'id': 'pass-1'}], 'Duplicate pass id')
+
+
+def test_unsupported_sampling_override_is_refused(tmp_path):
+    _refused(tmp_path, [{'id': 'pass-1'}, {'id': 'pass-2', 'sampling': {'model': 'other'}}],
+             'may set only')
+
+
+def test_invalid_init_output_is_refused(tmp_path):
+    _refused(tmp_path, [
+        {'id': 'pass-1'},
+        {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'frames'}},
+    ], 'latent or decoded')
+
+
+def test_sampler_phase_provider_named_by_no_pass_is_refused(tmp_path, monkeypatch):
+    inputs = _providers(monkeypatch, _socket_provider('model', anchor='before_sample'))
+    _refused(tmp_path, [{'id': 'pass-1'}, {'id': 'pass-2'}], 'no pass names it',
+             provider_inputs=inputs)
+
+
+def test_pass_naming_provider_without_sampler_phase_fill_is_refused(tmp_path, monkeypatch):
+    inputs = _providers(monkeypatch, _socket_provider('conditioning'))
+    _refused(tmp_path, [
+        {'id': 'pass-1', 'providers': ['fixture.conditioning']},
+        {'id': 'pass-2'},
+    ], 'declares no sampler-phase lowering', provider_inputs=inputs)
+
+
+def test_loop_provider_is_refused_with_multiple_passes(tmp_path, monkeypatch):
+    inputs = _providers(monkeypatch, _socket_provider('loop'))
+    _refused(tmp_path, [{'id': 'pass-1'}, {'id': 'pass-2'}], 'loop', provider_inputs=inputs)
+
+
+def test_one_pass_record_never_narrows_shared_settings():
+    shared = {'seed': 7, 'steps': 8, 'sampler': 'res_multistep', 'scheduler': 'simple'}
+    records = [{'id': 'pass-1', 'sampling': {'steps': 99}, 'providers': ['fixture.model']}]
+    passes = resolve_declared_passes(records, shared)
+    assert len(passes) == 1
+    assert passes[0].id == 'pass-1'
+    assert passes[0].init is None
+    assert passes[0].sampling == shared
+    assert passes[0].overrides == ()
+    assert passes[0].providers == ()
+    assert resolve_declared_passes([], shared)[0].id == 'pass-1'
+
+
+def test_later_pass_overrides_shadow_shared_settings():
+    shared = {'seed': 7, 'steps': 8, 'sampler': 'res_multistep', 'scheduler': 'simple'}
+    passes = resolve_declared_passes([
+        {'id': 'pass-1'},
+        {'id': 'pass-2', 'sampling': {'steps': 12, 'seed': 9}},
+    ], shared)
+    assert passes[0].sampling == shared
+    assert passes[1].sampling == {**shared, 'steps': 12, 'seed': 9}
+    assert passes[1].overrides == ('seed', 'steps')
+    assert passes[1].record() == {
+        'id': 'pass-2', 'init': None, 'sampling': {**shared, 'steps': 12, 'seed': 9},
+        'overrides': ['seed', 'steps'], 'providers': []}
+
+
+@pytest.mark.parametrize('records,kind', [
+    ([{'id': 'pass-1', 'init': {'pass': 'pass-2', 'output': 'latent'}}, {'id': 'pass-2'}], 'forward'),
+    ([{'id': 'pass-1', 'init': {'pass': 'pass-2', 'output': 'latent'}},
+      {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'latent'}}], 'cyclic'),
+])
+def test_resolver_refuses_broken_init_order(records, kind):
+    with pytest.raises(H3SpecError) as caught:
+        resolve_declared_passes(records, {'steps': 8})
+    assert caught.value.code == 'h3.spec.pass_init_order'
+    assert kind in str(caught.value)
+
+
+def test_plan_and_resolved_job_view_report_the_declared_list_only(tmp_path):
+    from astrid.packs.h3_av.shared.compile import compile_preparation
+    from astrid.packs.h3_av.shared.planner import _declared_pass_view
+    from astrid.packs.h3_av.shared.stages import _resolved_job_view, stable_digest
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    portrait = tmp_path / 'portrait.png'
+    Image.new('RGB', (64, 64), 'teal').save(portrait)
+    prepared = prepare_request(normalize_request({
+        'version': 2, 'duration': 1, 'prompt': 'A subject waves.',
+        'output': {'size': [64, 64]},
+        'media': [{'id': 'portrait', 'asset': 'portrait', 'role': 'reference', 'modality': 'image'}],
+        'settings': {'turbo': {'enabled': False}},
+    }), asset_map={'portrait': str(portrait)})
+    assert _declared_pass_view(prepared) == []
+    declared = [{'id': 'pass-1'}, {'id': 'pass-2', 'init': {'pass': 'pass-1', 'output': 'latent'},
+                                    'sampling': {'steps': 4}}]
+    prepared['job']['passes'] = declared
+    _admit_fixture(prepared, None)
+    prepared['job_digest'] = stable_digest({key: prepared[key] for key in (
+        'job', 'occurrence_bindings', 'measurements', 'intent', 'intent_digest')})
+    view = _declared_pass_view(prepared)
+    assert [row['id'] for row in view] == ['pass-1', 'pass-2']
+    assert view[1]['init'] == {'pass': 'pass-1', 'output': 'latent'}
+    assert view[1]['sampling']['steps'] == 4 and view[0]['sampling']['steps'] == 8
+    compiled = compile_preparation(prepared, out_dir=tmp_path / 'compiled')
+    resolved = _resolved_job_view(prepared, {**compiled, 'capabilities': compiled['capabilities']})
+    assert [row['id'] for row in resolved['passes']] == ['pass-1', 'pass-2']
+    assert resolved['job']['passes'] == declared
+    # A broken list leaves the plan on its derived view; compilation reports the refusal.
+    prepared['job']['passes'] = [{'id': 'pass-1', 'init': {'pass': 'pass-2', 'output': 'latent'}}, {'id': 'pass-2'}]
+    assert _declared_pass_view(prepared) == []

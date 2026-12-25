@@ -1201,7 +1201,7 @@ def _lower_job_model(state: dict[str, Any]) -> None:
         placed=(), grants=(), conditioning=(),
         prompt=job["prompt"], branches=tuple(job.get("branches", ())),
         contribution_snapshot=job.get("contribution_snapshot"),
-        socket_assembly=state.get('socket_assembly'),
+        socket_assembly=state.get('generation_sockets', state.get('socket_assembly')),
         model={"base": job["model"]["base"], "turbo_filename": PIKA_REF2VA_FILENAME,
                "adapter": ({**adapter, "sha256": adapter_sha256, "size_bytes": adapter_size} if adapter else None)},
         sampling={**job["sampling"], "guidance": settings["turbo"]["strength"],
@@ -1464,6 +1464,183 @@ def _lower_job_masks(state: dict[str, Any]) -> None:
     state["mask_evidence"] = contribution
 
 
+def _sampler_phase_lowerings(assembly: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Provider fills that act on the sampler chain of one pass."""
+    return [row for row in assembly.get('lowerings', ())
+            if (row['socket'] == 'model' and row.get('anchor') == 'before_sample')
+            or row['socket'] in ('sampler_wrap', 'guider')]
+
+
+def _without_sampler_phase(assembly: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy an assembly whose sampler-phase fills are applied per pass instead."""
+    sampler_phase = {id(row) for row in _sampler_phase_lowerings(assembly)}
+    return {**assembly, 'lowerings': [row for row in assembly.get('lowerings', ())
+                                      if id(row) not in sampler_phase]}
+
+
+def _validate_declared_passes(passes: Any, sockets: Mapping[str, Any]) -> None:
+    """Refuse inconsistent provider selections before any output artifact exists."""
+    if any(row['socket'] == 'loop' for row in sockets.get('lowerings', ())):
+        raise CompilationError("declared passes cannot include a loop socket lowering: the loop replaces the sampler")
+    rows = _sampler_phase_lowerings(sockets)
+    by_provider: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        by_provider.setdefault(row['provider'], []).append(row)
+    bound = {row['provider'] for row in rows
+             if any('binding' in binding for binding in row['inputs'].values())}
+    named: dict[str, list[str]] = {}
+    for declared in passes:
+        guiders = 0
+        for provider in declared.providers:
+            if provider not in by_provider:
+                raise CompilationError(
+                    f"pass {declared.id!r} names provider {provider!r}, which declares no sampler-phase lowering")
+            named.setdefault(provider, []).append(declared.id)
+            guiders += sum(1 for row in by_provider[provider] if row['socket'] == 'guider')
+        if guiders > 1:
+            raise CompilationError(f"pass {declared.id!r} names more than one guider lowering")
+    for provider in sorted(by_provider):
+        if provider not in named:
+            raise CompilationError(
+                f"provider {provider!r} declares sampler-phase lowerings but no pass names it")
+    for provider in sorted(bound & set(named)):
+        if len(named[provider]) > 1:
+            raise CompilationError(
+                f"provider {provider!r} binds an asset in its sampler-phase lowering, "
+                f"so only one pass may name it")
+
+
+def _graph_source(graph: Any, to_node: str, to_input: str) -> tuple[str, str]:
+    for edge in graph.edges:
+        if edge.to_node == to_node and edge.to_input == to_input:
+            return str(edge.from_node), str(edge.from_output)
+    raise CompilationError(f"declared passes require a {to_node}.{to_input} source in the sampled graph")
+
+
+def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
+    """Rewrite one finished sampler chain into the declared ordered passes."""
+    from vibecomfy.handles import Handle
+    from vibecomfy.nodes.core import (
+        BasicGuider, BasicScheduler, KSamplerSelect, RandomNoise, SamplerCustomAdvanced,
+        SolidMask, VAEDecode, VAEDecodeAudio,
+    )
+    from vibecomfy.templates import node
+    from vibecomfy.workflow_context import bind_workflow, reset_workflow
+
+    from .generation import _apply_socket_lowerings
+
+    if state.get('still_canvas'):
+        raise CompilationError("declared passes require the native sampled canvas; still canvases are single pass")
+    if 'mask_evidence' in state:
+        raise CompilationError("declared passes cannot compose with masked edit evidence")
+    if state['settings'].get('adapter'):
+        raise CompilationError("declared passes cannot compose with a Character Swap adapter")
+    classes: dict[str, list[str]] = {}
+    for ident, row in graph.nodes.items():
+        classes.setdefault(row.class_type, []).append(ident)
+    for klass in ("SamplerCustomAdvanced", "BasicGuider", "BasicScheduler", "RandomNoise",
+                  "KSamplerSelect", "VAEDecode", "VAEDecodeAudio"):
+        if len(classes.get(klass, [])) != 1:
+            raise CompilationError(f"declared passes require exactly one {klass} node")
+    sample_id = classes["SamplerCustomAdvanced"][0]
+    guider_id = classes["BasicGuider"][0]
+    schedule_id = classes["BasicScheduler"][0]
+    noise_id = classes["RandomNoise"][0]
+    sampler_id = classes["KSamplerSelect"][0]
+    decode_id = classes["VAEDecode"][0]
+    audio_id = classes["VAEDecodeAudio"][0]
+    sockets, shared = state['socket_assembly'], state['job']['sampling']
+    canvas = state['inputs'].canvas
+    model0 = Handle(*_graph_source(graph, guider_id, 'model'), 'MODEL')
+    conditioning0 = Handle(*_graph_source(graph, guider_id, 'conditioning'), 'CONDITIONING')
+    latent0 = Handle(*_graph_source(graph, sample_id, 'latent_image'), 'LATENT')
+    vae0 = Handle(*_graph_source(graph, decode_id, 'vae'), 'VAE')
+    audio_vae0 = Handle(*_graph_source(graph, audio_id, 'vae'), 'VAE')
+    outputs: dict[str, Handle] = {}
+    receipts: list[dict[str, Any]] = []
+    token = bind_workflow(graph)
+    try:
+        for index, declared in enumerate(state['passes']):
+            ident = declared.id
+            pass_sockets = {**sockets, 'lowerings': [
+                {**row, 'node_id': f"{row['node_id']}::{ident}"}
+                for row in sockets.get('lowerings', ()) if row['provider'] in declared.providers]}
+            latent, model_source, init_encoding = latent0, model0, None
+            if declared.init is not None and declared.init.output == 'latent':
+                latent = outputs[declared.init.pass_id]
+            elif declared.init is not None:
+                pictures = VAEDecode(samples=outputs[declared.init.pass_id], vae=vae0,
+                                    _id=f'init_decoded::{ident}')
+                sound = VAEDecodeAudio(samples=outputs[declared.init.pass_id], vae=audio_vae0,
+                                      _id=f'init_audio::{ident}')
+                full_frame = SolidMask(value=1.0, width=canvas['width'], height=canvas['height'])
+                v2v_inputs = ["latent", "model", "vae", "audio_vae", "source_frames", "source_audio", "source_fps",
+                              "mode", "global_strength", "inside_strength", "outside_strength", "audio_strength",
+                              "source_fit", "crop", "mask_temporal_reduce", "invert_mask", "source_mask"]
+                encode = node("H3V2VGranularFractionalDenoise", _id=f'init_encode::{ident}',
+                              _outputs=("LATENT", "MODEL", "diagnostics"),
+                              _native_ports={
+                                  "native_input_names": v2v_inputs,
+                                  "native_input_types": ["LATENT", "MODEL", "VAE", "VAE", "IMAGE", "AUDIO", "FLOAT",
+                                                         "COMBO", "FLOAT", "FLOAT", "FLOAT", "FLOAT", "COMBO", "COMBO",
+                                                         "COMBO", "BOOLEAN", "MASK"],
+                                  "native_output_names": ["latent", "model", "diagnostics"],
+                                  "native_output_types": ["LATENT", "MODEL", "STRING"],
+                              },
+                              latent=latent0, model=model0, vae=vae0, audio_vae=audio_vae0,
+                              source_frames=pictures.out('IMAGE'), source_audio=sound.out('AUDIO'),
+                              source_fps=24.0, mode="spatial", global_strength=0.9995, inside_strength=1,
+                              outside_strength=0, audio_strength=1, source_fit="start", crop="disabled",
+                              mask_temporal_reduce="max", invert_mask=False, source_mask=full_frame.out('MASK'))
+                latent = encode.out('LATENT')
+                model_source = encode.out('MODEL')
+                init_encoding = {'node': 'H3V2VGranularFractionalDenoise', 'status': 'structure_only'}
+            model = _apply_socket_lowerings(pass_sockets, 'model', {'model': model_source},
+                                            anchor='before_sample')['model']
+            if (declared.sampling['steps'] == shared['steps']
+                    and declared.sampling['scheduler'] == shared['scheduler'] and model == model0):
+                sigmas = Handle(schedule_id, 0, 'SIGMAS')
+            else:
+                sigmas = BasicScheduler(model=model, scheduler=declared.sampling['scheduler'],
+                                        steps=declared.sampling['steps'], denoise=1.0,
+                                        _id=f'schedule::{ident}').out('SIGMAS')
+            if declared.sampling['sampler'] == shared['sampler']:
+                selected = Handle(sampler_id, 0, 'SAMPLER')
+            else:
+                selected = KSamplerSelect(sampler_name=declared.sampling['sampler'],
+                                          _id=f'sampler::{ident}').out('SAMPLER')
+            selected = _apply_socket_lowerings(pass_sockets, 'sampler_wrap', {'sampler': selected})['sampler']
+            if declared.sampling['seed'] == shared['seed']:
+                noise = Handle(noise_id, 0, 'NOISE')
+            else:
+                noise = RandomNoise(noise_seed=declared.sampling['seed'], _id=f'noise::{ident}').out('NOISE')
+            if model == model0 and not any(row['socket'] == 'guider' for row in pass_sockets['lowerings']):
+                guider = Handle(guider_id, 0, 'GUIDER')
+            else:
+                built = BasicGuider(model=model, conditioning=conditioning0, _id=f'guider::{ident}')
+                guider = _apply_socket_lowerings(pass_sockets, 'guider',
+                    {'model': model, 'conditioning': conditioning0, 'guider': built.out('GUIDER')})['guider']
+            if index == 0:
+                for name, handle in (('guider', guider), ('latent_image', latent), ('noise', noise),
+                                     ('sampler', selected), ('sigmas', sigmas)):
+                    if _graph_source(graph, sample_id, name)[0] != handle.node_id:
+                        graph.replace_edge(f'{sample_id}.{name}', handle)
+                output = Handle(sample_id, 0, 'LATENT')
+            else:
+                output = SamplerCustomAdvanced(guider=guider, latent_image=latent, noise=noise,
+                                               sampler=selected, sigmas=sigmas, _id=f'sample::{ident}').out('OUTPUT')
+            outputs[ident] = output
+            receipt = {**declared.record(), 'sampler_node': output.node_id}
+            if init_encoding is not None:
+                receipt['init_encoding'] = init_encoding
+            receipts.append(receipt)
+        graph.replace_edge(f'{decode_id}.samples', outputs[state['passes'][-1].id])
+        graph.replace_edge(f'{audio_id}.samples', outputs[state['passes'][-1].id])
+    finally:
+        reset_workflow(token)
+    state['pass_receipts'] = receipts
+
+
 def _lower_job_sample(state: dict[str, Any]) -> None:
     """Assemble the same executable graph contributions for every feature set."""
     from vibecomfy.model_assets import resolve_referenced_assets
@@ -1474,6 +1651,8 @@ def _lower_job_sample(state: dict[str, Any]) -> None:
         graph = state.get("placement_builder", build_generation_workflow)(state["inputs"])
     except ValueError as exc:
         raise CompilationError(str(exc)) from exc
+    if len(state.get("passes", ())) > 1:
+        _chain_sampling_passes(graph, state)
     active, unresolved = resolve_referenced_assets(graph)
     if unresolved:
         raise CompilationError(f"H3 model requirements are unresolved: {unresolved!r}")
@@ -1527,10 +1706,12 @@ def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
             "expected_graph_output_duration": prefix_timing.requested_output_duration}
         prefix_capabilities = {"source_binding": "source_video", "source_node": "99", "source_field": "video",
                                "prefix_context": graph.metadata["prefix_context"]}
+    passes = state.get("pass_receipts")
+    pass_capabilities = ({"passes": passes, "pass_count": len(passes)} if passes else {})
     return _compile_manifest(request=request, destination=destination, resource_root=resource,
         workflow_inputs=workflow_inputs, asset_bindings=paths, profile_id="h3_av.native.v2",
         continuation_timing=continuation_timing,
-        capabilities={"operation": "transform", **prefix_capabilities,
+        capabilities={"operation": "transform", **prefix_capabilities, **pass_capabilities,
             **({"bridge_context": graph.metadata["bridge_context"]} if state.get("bridge") is not None else {}),
             "reference_capacity": IMAGE_REFERENCE_CAPACITY, "references": len(images),
             "reference_order": [media[row["occurrence"]]["asset"] for row in images],
@@ -1830,6 +2011,13 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     except (ValueError, KeyError, TypeError) as exc:
         label = f"{video_owners[0]['id']}: " if continuation else ""
         raise CompilationError(label + str(exc)) from exc
+    from .spec import H3SpecError, resolve_declared_passes
+    try:
+        passes = resolve_declared_passes(job.get('passes'), job['sampling'])
+    except H3SpecError as exc:
+        raise CompilationError(str(exc)) from exc
+    if len(passes) > 1:
+        _validate_declared_passes(passes, sockets)
     destination.mkdir(parents=True, exist_ok=True)
     if adapters:
         # Preserve the admitted adapter's authored-control refusals before any
@@ -1845,6 +2033,11 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
              "destination": destination, "source_latent": source_latent, 'socket_assembly': sockets,
              "prefix": continuation, "bridge": bridge,
              "still_canvas": still_canvas, "bindings": bindings}
+    if len(passes) > 1:
+        # The base graph keeps only the shared lowerings; each pass reapplies
+        # its own sampler-phase fills on the finished chain.
+        state['generation_sockets'] = _without_sampler_phase(sockets)
+        state['passes'] = passes
     _lower_job_model(state)
     _lower_job_references(state)
     _lower_job_masks(state)

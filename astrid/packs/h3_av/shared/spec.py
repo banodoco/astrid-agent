@@ -76,6 +76,118 @@ class SamplingPass:
     preserve_reads: str = "original_source"
 
 
+# Per-pass fields an explicit record may override; every other sampling field,
+# the model and its adapters stay shared because one graph loads one model.
+PASS_SAMPLING_FIELDS = ("seed", "steps", "sampler", "scheduler")
+PASS_INIT_OUTPUTS = ("latent", "decoded")
+PASS_RECORD_FIELDS = frozenset({"id", "init", "sampling", "providers"})
+
+
+@dataclass(frozen=True)
+class PassInit:
+    """Earlier pass whose latent or decoded media starts this pass."""
+    pass_id: str
+    output: str
+
+
+@dataclass(frozen=True)
+class DeclaredPass:
+    """One admitted job ``passes[]`` entry with its shared defaults resolved."""
+    id: str
+    init: PassInit | None  # None starts from the job's empty target latent
+    sampling: Mapping[str, Any]  # seed, steps, sampler, scheduler after overrides
+    overrides: tuple[str, ...]  # fields this pass set explicitly
+    providers: tuple[str, ...]  # providers whose sampler-phase fills apply here
+
+    def record(self) -> dict[str, Any]:
+        return {"id": self.id,
+                "init": None if self.init is None else {"pass": self.init.pass_id, "output": self.init.output},
+                "sampling": dict(self.sampling), "overrides": list(self.overrides),
+                "providers": list(self.providers)}
+
+
+def resolve_declared_passes(records: Any, shared: Mapping[str, Any]) -> tuple[DeclaredPass, ...]:
+    """Resolve a job's declared pass list once, before any graph exists.
+
+    One pass keeps the existing job unchanged: its record is never validated
+    further and never narrows the job's shared settings. A longer list runs in
+    the declared order. Each ``init`` names an earlier pass, so a forward,
+    self-referencing or cyclic reference is refused; settings and providers are
+    never inherited between passes, only from the job's shared defaults.
+    """
+    rows = list(records or ())
+    if len(rows) <= 1:
+        row = rows[0] if rows and isinstance(rows[0], Mapping) else {}
+        return (DeclaredPass(str(row.get("id", "pass-1")), None,
+                             {key: shared[key] for key in PASS_SAMPLING_FIELDS if key in shared}, (), ()),)
+    ids: list[str] = []
+    for index, row in enumerate(rows):
+        path = f"job.passes[{index}]"
+        if not isinstance(row, Mapping):
+            _fail("pass_record", "A pass record must be an object", path, "Declare each pass as {id, init?, sampling?, providers?}")
+        unknown = sorted(set(row) - PASS_RECORD_FIELDS)
+        if unknown:
+            _fail("pass_record", f"{path} has unsupported fields {unknown}", path,
+                  f"Use only {sorted(PASS_RECORD_FIELDS)}")
+        ident = row.get("id")
+        if not isinstance(ident, str) or not ident.strip() or ident != ident.strip():
+            _fail("pass_id", "A pass needs a nonblank id without surrounding whitespace", f"{path}.id", "Name the pass")
+        if ident in ids:
+            _fail("duplicate_pass", f"Duplicate pass id {ident!r}", f"{path}.id", "Use distinct pass ids")
+        ids.append(ident)
+    inits: dict[str, str | None] = {}
+    for row in rows:
+        init = row.get("init")
+        inits[row["id"]] = init.get("pass") if isinstance(init, Mapping) else None
+    result: list[DeclaredPass] = []
+    for index, row in enumerate(rows):
+        path = f"job.passes[{index}]"
+        init = row.get("init")
+        resolved_init = None
+        if init is not None:
+            if (not isinstance(init, Mapping) or set(init) != {"pass", "output"}
+                    or init["output"] not in PASS_INIT_OUTPUTS or not isinstance(init["pass"], str)):
+                _fail("pass_init", "init must be {pass, output} with output latent or decoded", f"{path}.init",
+                      "Name an earlier pass and its latent or decoded output, or omit init")
+            source = init["pass"]
+            if source not in ids:
+                _fail("pass_init", f"{row['id']} reads unknown pass {source!r}", f"{path}.init.pass",
+                      "Name a pass declared earlier in passes[]")
+            if ids.index(source) >= index:
+                chain, cursor = [row["id"]], source
+                while cursor is not None and cursor not in chain:
+                    chain.append(cursor)
+                    cursor = inits.get(cursor)
+                cyclic = cursor == row["id"]
+                chain.append(row["id"])
+                kind = "cyclic" if cyclic else "forward"
+                _fail("pass_init_order", f"{kind} init reference: {row['id']} reads {source!r}, which does not run before it"
+                      + (f" ({' -> '.join(chain)})" if cyclic else ""), f"{path}.init.pass",
+                      "A pass may read only a pass declared before it")
+            resolved_init = PassInit(source, init["output"])
+        sampling = row.get("sampling", {})
+        if not isinstance(sampling, Mapping) or set(sampling) - set(PASS_SAMPLING_FIELDS):
+            _fail("pass_sampling", f"{path}.sampling may set only {list(PASS_SAMPLING_FIELDS)}", f"{path}.sampling",
+                  "Move model, adapter and guidance changes to the job's shared settings")
+        for key, value in sampling.items():
+            valid = (isinstance(value, int) and not isinstance(value, bool) and value >= (0 if key == "seed" else 1)
+                     if key in ("seed", "steps") else isinstance(value, str) and bool(value.strip()))
+            if not valid:
+                _fail("pass_sampling", f"{path}.sampling.{key} is not a valid {key}", f"{path}.sampling.{key}",
+                      "Use a non-negative seed, a positive step count or a nonblank name")
+        providers = row.get("providers", ())
+        if (isinstance(providers, (str, bytes)) or not isinstance(providers, (list, tuple))
+                or not all(isinstance(item, str) and item for item in providers)
+                or len(set(providers)) != len(providers)):
+            _fail("pass_providers", f"{path}.providers must list distinct provider ids", f"{path}.providers",
+                  "Name each provider once, or omit providers to apply none in this pass")
+        result.append(DeclaredPass(
+            row["id"], resolved_init,
+            {**{key: shared[key] for key in PASS_SAMPLING_FIELDS if key in shared}, **sampling},
+            tuple(key for key in PASS_SAMPLING_FIELDS if key in sampling), tuple(providers)))
+    return tuple(result)
+
+
 @dataclass(frozen=True)
 class H3Spec:
     prompt: str

@@ -87,6 +87,19 @@ def _runtime_bindings(compilation: Mapping[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def _declared_pass_view(preparation: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Inspection view of a job's declared pass list; empty for the single pass."""
+    from .spec import H3SpecError, resolve_declared_passes
+
+    job = preparation.get("job")
+    if not isinstance(job, Mapping) or len(job.get("passes") or ()) < 2:
+        return []
+    try:
+        return [item.record() for item in resolve_declared_passes(job["passes"], job["sampling"])]
+    except H3SpecError:
+        return []  # compilation reports the refusal; the plan keeps its derived view
+
+
 def plan_request(
     request: H3Request, *, asset_map: Mapping[str, str] | None = None, out_dir: str | Path,
 ) -> dict[str, Any]:
@@ -284,6 +297,7 @@ def plan_request(
     warnings = [{"code": "h3.plan.gpu_unqualified",
                  "message": "CPU planning does not establish GPU compatibility or model quality"}]
     warnings.extend({"code": "h3.plan.preparation_warning", **row} for row in preparation.get("warnings", []))
+    declared = _declared_pass_view(preparation)
     compiled: dict[str, Any] = {}
     try:
         if preparation_error is not None:
@@ -316,8 +330,10 @@ def plan_request(
         "bindings": {"assets": preparation["assets"], "regions": regions,
                      "runtime": _runtime_bindings(compiled)},
         "timing": timing, "previews": previews,
-        "pass_count": 1 if joint_still or (request.value["version"] == 2 and compiled) else len(passes),
-        "passes": ([{"operations": [asdict(item.operation) for item in passes],
+        "pass_count": len(declared) if declared else (
+            1 if joint_still or (request.value["version"] == 2 and compiled) else len(passes)),
+        "passes": (declared if declared else
+                   [{"operations": [asdict(item.operation) for item in passes],
                      "reads": "source" if spec.source else "none"}]
                    if joint_still or (request.value["version"] == 2 and compiled)
                    else (pass_views or [asdict(item) for item in passes])),
