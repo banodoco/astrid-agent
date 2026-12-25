@@ -2748,8 +2748,21 @@ def test_remote_storage_refusal_renders_only_bounded_capacity_facts(tmp_path, co
     from astrid.packs.runpod import failure_diagnostics as fd
 
     frame = fd.MARK + json.dumps({'code': code, 'category': 'model', **counts}) + '\n'
+
+    def return_archive(_remote, local):
+        """The pod's one archive out, carrying the report its command printed."""
+        import io
+        import tarfile
+
+        report = frame.encode()
+        with tarfile.open(local, "w") as payload:
+            info = tarfile.TarInfo(rm.REPORT_NAME)
+            info.size = len(report)
+            payload.addfile(info, io.BytesIO(report))
+
     ops = SimpleNamespace(job_poll=lambda _job: {'exit_code': 2},
-                          exec=lambda *_args: (0, frame, 'PRIVATE_PROVIDER_BODY'))
+                          exec=lambda *_args: (0, frame, 'PRIVATE_PROVIDER_BODY'),
+                          get=return_archive)
     lease = SimpleNamespace(state=None, claim=SimpleNamespace(ops=ops))
     run = SimpleNamespace(lease=lease, job_id='job', directory='/job', progress=[],
                           remote_root='/run', scratch=tmp_path, task_id='task-storage')
