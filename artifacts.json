@@ -92,7 +92,7 @@
     "astrid/packs/rendering/ui/transcript/TranscriptPanel.tsx": "sha256:2f315298851f579bce16c9a72253d1df37c0f772e05833d5f151f6d5c034dea4",
     "astrid/packs/rendering/ui/transcript/extension.tsx": "sha256:870ef0dadec02b41246161fdd74653756a26fc5d53c4458d7221af67202bee1e",
     "astrid/packs/rendering/ui/video-editor/entry.json": "sha256:ae53de8e3eb3b8fe6157a18f7bdaabda7d0f6886a120f45482e05c982a6523b0",
-    "astrid/tools/catalog.json": "sha256:1c4d0a486b0f717b71f67b42246249dc314b4eb73de37c0a816cabea2bef3042",
+    "astrid/tools/catalog.json": "sha256:2ec396cafb0b6a9a3326b3e241d5171513d779d849f06030327b5c0ac9974311",
     "cli-surface.json": "sha256:38a27cad6b9bdbfc006d1ef0e5570f535e88165115ed734fa32cf0eadf0e82c5",
     "remotion/public/fonts/DepartureMono-Regular.woff2": "sha256:5b4fed1daa90708aa9c6ee1190abca9dc22164a1c1def0020386e46b61038cfb",
     "remotion/public/fonts/FONT_PROVENANCE.md": "sha256:f67cf424fcb63d4fc17e5cef0e4dbeea837aae1eb3f1eb1e081170c5822e2eec",
@@ -115,5 +115,5 @@
     "schemas/public-boundary/fixtures/redaction.json": "sha256:d827821a8b1c1bd9b50fa695550deeb770175e283b9949635d1c85ee03bece46"
   },
   "producer": "astrid-agent",
-  "version": "sha256:d6d12d5bbd9b95a1a7c4aa01592083d5ba4663d88b5bdb73356bd0e4c8a8fedc"
+  "version": "sha256:b5655d6d9bcfaf67bb1abcbfe1e9b35769ffc873503e255efeb5585bfa5e9aa6"
 }
