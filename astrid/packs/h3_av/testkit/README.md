@@ -63,6 +63,14 @@ footprint`, independently of surface enumeration. Cost is **additional** evaluat
 the kit compares `1 + sum(effective footprint.cost[0])` with actual DiT-core
 calls, including direct calls which bypass PyTorch module hooks.
 
+## Packs whose nodes need ComfyUI's V3 API
+
+`engine.json` pins `av`: `comfy_api.latest` imports it, and a pack written against that API (the Dials package in
+ComfyUI-MAINodes is one) cannot be imported without it. The lane still has no torchaudio (the PyPI wheel does not
+import beside CPU torch), no importable `server` module and no unobserved `aiohttp.web`; an adapter that needs
+them stands them in itself and says so. `tests/fixtures/h3_mainodes_derope/testkit/dial_rack.py` is the worked
+example, and `tests/packs/h3_av/test_hp_8.py` measures the Dial Rack of the pinned MAINodes copy with it.
+
 ## Measurements and refusals
 
 The receipt records exact surfaces, real model calls, conditioning metadata keys,

@@ -1,0 +1,56 @@
+{
+  "api": 1,
+  "version": "0.1.0",
+  "summary": "Beta \u2014 Exact Recover (select the first frame of each hold)",
+  "example": "See the Exact Recover section in docs/SKILL.md.",
+  "effects": "none",
+  "status": "experimental",
+  "sockets": [
+    "media"
+  ],
+  "nodes": [],
+  "ports": {},
+  "parameters_schema": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "clocks": {},
+  "footprint": {
+    "writes": [],
+    "requirements": [],
+    "refuses": [],
+    "cost": 0,
+    "runtime_hooks": [],
+    "self_clocking": false,
+    "node_classes": [
+      "H3ExactRecover"
+    ],
+    "noise_mask": false
+  },
+  "dependencies": [],
+  "capabilities": {},
+  "actions": [],
+  "media": {
+    "wire_type": "IMAGE",
+    "at": "after_decode",
+    "time_map": "inverts",
+    "exactness": "exact"
+  },
+  "data_points": [
+    {
+      "asset": "data/model_profile.json",
+      "sha256": "f6d5cc781b9d040c223e8e8ec0416abcac0b63820ef6e4f109af0b3e9411e462",
+      "license": "GPL-3.0-or-later"
+    }
+  ],
+  "intent": {
+    "line": "Beta \u2014 Return a stretched clip to its real length by exact frame selection",
+    "choose_when": "After a de-rope second pass: take the first frame of every hold group, so each returned frame is a frame the pass produced.",
+    "gives_up": "Needs the time map the same stretch emitted. Selection only: nothing is interpolated, resized or retimed, and the pass output still never owns a kept frame."
+  },
+  "templates": [
+    "docs/templates/de-rope-a-clip.md"
+  ],
+  "skill_section": "docs/SKILL.md#exact-recover"
+}

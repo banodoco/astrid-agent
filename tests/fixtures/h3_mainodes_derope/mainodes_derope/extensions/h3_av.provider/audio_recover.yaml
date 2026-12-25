@@ -1,0 +1,56 @@
+{
+  "api": 1,
+  "version": "0.1.0",
+  "summary": "Beta \u2014 Audio Recover (soft, phase vocoder)",
+  "example": "See the Audio Recover section in docs/SKILL.md.",
+  "effects": "none",
+  "status": "experimental",
+  "sockets": [
+    "media"
+  ],
+  "nodes": [],
+  "ports": {},
+  "parameters_schema": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "clocks": {},
+  "footprint": {
+    "writes": [],
+    "requirements": [],
+    "refuses": [],
+    "cost": 0,
+    "runtime_hooks": [],
+    "self_clocking": false,
+    "node_classes": [
+      "H3AudioRecover"
+    ],
+    "noise_mask": false
+  },
+  "dependencies": [],
+  "capabilities": {},
+  "actions": [],
+  "media": {
+    "wire_type": "AUDIO",
+    "at": "after_decode",
+    "time_map": "inverts",
+    "exactness": "soft"
+  },
+  "data_points": [
+    {
+      "asset": "data/model_profile.json",
+      "sha256": "f6d5cc781b9d040c223e8e8ec0416abcac0b63820ef6e4f109af0b3e9411e462",
+      "license": "GPL-3.0-or-later"
+    }
+  ],
+  "intent": {
+    "line": "Beta \u2014 Return the regenerated audio to its real length, softly",
+    "choose_when": "After a de-rope second pass whose audio was generated at the stretched length.",
+    "gives_up": "Soft: each hold run is compressed with a phase vocoder, so the length is exact but the samples are not the source samples. Soft audio cannot feed a kept audio span."
+  },
+  "templates": [
+    "docs/templates/de-rope-a-clip.md"
+  ],
+  "skill_section": "docs/SKILL.md#audio-recover"
+}

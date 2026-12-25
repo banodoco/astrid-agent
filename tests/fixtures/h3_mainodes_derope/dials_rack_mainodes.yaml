@@ -1,0 +1,236 @@
+{
+  "api": 1,
+  "version": "0.1.0",
+  "summary": "Beta \u2014 Dial Rack (unprovisioned typed loader contract)",
+  "example": "See docs/SKILL.md#dial-rack.",
+  "effects": "none",
+  "status": "experimental",
+  "sockets": [
+    "model"
+  ],
+  "nodes": [
+    {
+      "repository": "https://github.com/banodoco/poms_packs.git",
+      "commit": "02b4e01a49f265da765d62a9c9d5459f64387893",
+      "classes": [
+        "AstridDialsLoadAdmittedDial"
+      ]
+    },
+    {
+      "repository": "https://github.com/matlowai/ComfyUI-MAINodes.git",
+      "commit": "e019112ad20cdec3b1483c68fc1aefff401d2452",
+      "classes": [
+        "MAIDialRack"
+      ]
+    }
+  ],
+  "ports": {
+    "model": "MODEL",
+    "rack": "STRING",
+    "dials.dial_0": "DIAL",
+    "curve_audio": "AUDIO",
+    "MODEL": "MODEL"
+  },
+  "parameters_schema": {
+    "type": "object",
+    "properties": {
+      "dial_asset": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "contribution",
+          "entry"
+        ],
+        "properties": {
+          "contribution": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]*\\.[a-z][a-z0-9_-]*$"
+          },
+          "entry": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]*$"
+          }
+        }
+      },
+      "curve": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "occurrence"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "occurrence": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "asset"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "asset": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        ]
+      }
+    },
+    "required": [
+      "dial_asset"
+    ],
+    "additionalProperties": false
+  },
+  "clocks": {},
+  "footprint": {
+    "writes": [
+      {
+        "surface": "weights:diffusion_model.condition_proj.bias",
+        "mode": "additive",
+        "scope": "global"
+      },
+      {
+        "surface": "wrapper:diffusion_model/mai_dial_post",
+        "mode": "chain",
+        "scope": "global"
+      }
+    ],
+    "requirements": [],
+    "refuses": [],
+    "cost": 0,
+    "node_classes": [
+      "AstridDialsLoadAdmittedDial",
+      "MAIDialRack"
+    ],
+    "noise_mask": false
+  },
+  "dependencies": [],
+  "capabilities": {
+    "dials.rack": {
+      "family": "Process",
+      "shared_fields": {},
+      "params": {
+        "dial_asset": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "contribution",
+            "entry"
+          ],
+          "properties": {
+            "contribution": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_-]*\\.[a-z][a-z0-9_-]*$"
+            },
+            "entry": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_-]*$"
+            }
+          }
+        },
+        "curve": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": [
+                "occurrence"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "occurrence": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "asset"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "asset": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          ]
+        }
+      },
+      "limits": {
+        "reason": "Option A2: typed loader contract only. The exact loader subtree and standalone rack are not admitted as worker custom-node sources; selection must fail the maintained host source-pin check before graph execution or claim. Fixed wired row is a CPU contract witness; no real rack sampling or footprint measurement claimed.",
+        "scope": "One fixed global unit-strength wired row; optional explicit audio occurrence binding proves the typed port, not time-curve execution. No Hold Map, filenames, arbitrary rack JSON or per-branch controls.",
+        "footprint_status": "Measured from the ComfyUI-MAINodes copy of the Dials package, which provides the Dial Rack whenever MAINodes is installed (ComfyUI-Dials ownership.py): one rack of a pre dial and a post dial on the tiny real H3, receipts in tests/fixtures/h3_mainodes_derope/receipts/dial_rack.json. Not a host installation receipt.",
+        "full_rack_source": "source-contract.json"
+      },
+      "conflicts": [],
+      "node_requirements": [],
+      "status": "unavailable",
+      "source_kind": "node_schema",
+      "source_ref": "https://github.com/matlowai/ComfyUI-MAINodes/blob/e019112ad20cdec3b1483c68fc1aefff401d2452/dials/nodes.py#L61-L175",
+      "footprint": {
+        "writes": [],
+        "requirements": [],
+        "refuses": [],
+        "cost": 0
+      }
+    }
+  },
+  "actions": [],
+  "intent": {
+    "line": "Beta \u2014 Steer a shot with an admitted dial",
+    "choose_when": "Choose a library contribution and entry identity for a soft steering direction.",
+    "gives_up": "Option A2: typed loader contract only. The exact loader subtree and standalone rack are not admitted as worker custom-node sources; selection must fail the maintained host source-pin check before graph execution or claim. Fixed wired row is a CPU contract witness; no real rack sampling or footprint measurement claimed."
+  },
+  "templates": [
+    "docs/templates/steer-a-shot-with-a-dial.md"
+  ],
+  "skill_section": "docs/SKILL.md#dial-rack",
+  "lowerings": [
+    {
+      "id": "apply",
+      "socket": "model",
+      "anchor": "before_sample",
+      "node": {
+        "repository": "https://github.com/matlowai/ComfyUI-MAINodes.git",
+        "commit": "e019112ad20cdec3b1483c68fc1aefff401d2452",
+        "class": "MAIDialRack"
+      },
+      "inputs": {
+        "model": {
+          "source": "model"
+        },
+        "rack": {
+          "value": "[{\"input\":\"dial_0\",\"strength\":1}]"
+        },
+        "dials.dial_0": {
+          "admitted_asset": "dial_asset",
+          "expected_type": "DIAL",
+          "loader": {
+            "repository": "https://github.com/banodoco/poms_packs.git",
+            "commit": "02b4e01a49f265da765d62a9c9d5459f64387893",
+            "class": "AstridDialsLoadAdmittedDial",
+            "input": "file",
+            "output": "dial"
+          }
+        },
+        "curve_audio": {
+          "audio_occurrence": "curve"
+        }
+      },
+      "outputs": [
+        "MODEL"
+      ],
+      "output": "MODEL"
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "repository": "https://github.com/matlowai/ComfyUI-MAINodes.git",
+  "commit": "e019112ad20cdec3b1483c68fc1aefff401d2452",
+  "license": "GPL-3.0-or-later",
+  "license_url": "https://github.com/matlowai/ComfyUI-MAINodes/blob/e019112ad20cdec3b1483c68fc1aefff401d2452/LICENSE",
+  "object_info": {
+    "pack_slug": "ComfyUI-MAINodes",
+    "git_commit": "e019112ad20cdec3b1483c68fc1aefff401d2452",
+    "classes": [
+      "H3AudioRecover",
+      "H3ExactRecover",
+      "H3JerkOracle",
+      "H3TimeSmear"
+    ]
+  },
+  "not_exposed": {
+    "H3TrueClock": "assigns MiniMaxH3Model.rope_freqs on the class (motion.py:1915), refused by the pack test kit",
+    "H3DyRoPE": "assigns MiniMaxH3Model.rope_freqs on the class (motion.py:2235), refused by the pack test kit"
+  },
+  "profiles": {
+    "data_point": "data/model_profile.json",
+    "off": [
+      "MAINODES_MODELS_JSON",
+      "<user dir>/mainodes_models.json",
+      "sidecar files",
+      "X0 Tap dumps"
+    ]
+  }
+}
