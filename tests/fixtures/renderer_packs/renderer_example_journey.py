@@ -38,7 +38,9 @@ def stage_source(work: Path) -> Path:
     modules = ROOT / "remotion/node_modules"
     if modules.is_dir():
         # Reuse the installed dependency tree, not a second version of the code.
-        (source / "remotion/node_modules").symlink_to(modules, target_is_directory=True)
+        # Hard links, not a symlink: the admission gate refuses a Remotion package
+        # that resolves outside its own project.
+        shutil.copytree(modules, source / "remotion/node_modules", symlinks=True, copy_function=os.link)
     return source
 
 
@@ -46,9 +48,16 @@ def environment(source: Path, work: Path) -> dict[str, str]:
     env = dict(os.environ)
     for key in ("ASTRID_PACKS_PATH", "ASTRID_SELECTED_PACK_MAP", "ASTRID_VERIFIED_PACK_RELOCATIONS"):
         env.pop(key, None)
+    node = env.get("ASTRID_NODE_EXECUTABLE") or shutil.which("node")
+    assert node, "the CR-6 renderer journey needs the pinned Node on PATH"
+    env["ASTRID_NODE_EXECUTABLE"] = str(Path(node).expanduser().resolve(strict=True))
     env.update(PYTHONPATH=str(source), PYTHONDONTWRITEBYTECODE="1",
                ASTRID_RUNTIME_DATA_ROOT=str(work / "data"),
-               ASTRID_REMOTION_PROJECT_DIR=str(source / "remotion"))
+               ASTRID_REMOTION_PROJECT_DIR=str(source / "remotion"),
+               # The renderer admits Remotion only with the selected Agent's
+               # Runtime-pinned timeline schema (docs/reference/render-adapter.md).
+               ASTRID_TIMELINE_SCHEMA_PYTHONPATH=str(
+                   source / "astrid/core/timeline/schema/timeline-config.schema.json"))
     return env
 
 
@@ -218,7 +227,7 @@ def browser_credential(daemon, work: Path) -> Path:
     with urllib.request.urlopen(request, timeout=30) as response:
         assert response.status == 201
     target = work / "browser-credential.json"
-    with target.open("x", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
+    with open(target, "x", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
         json.dump({"version": 1, "scope": "astrid", "actor_id": actor, "token": token}, stream)
     return target
 
@@ -249,6 +258,7 @@ def verify_film(client, exported, work: Path) -> dict:
 def serve(work: Path) -> None:
     from astrid.core.execution.generic_host import GenericPackHost, RuntimeProtocolClient
     from astrid.sdk.client import AstridClient
+    from astrid.sdk.host_bootstrap import _prepare_render_validation
     from tests.helpers.runtime import new_runtime_daemon
 
     descriptor = discovered()
@@ -257,9 +267,19 @@ def serve(work: Path) -> None:
     (work / "discovery.json").write_text(json.dumps(descriptor, indent=2))
     daemon = new_runtime_daemon(work / "realm", support_root=work / "support",
                                 authoring_profile="astrid").start()
+    # Remotion admission needs this launch's owned validation, exactly as the
+    # Runtime prepares it before launching its own pack host in a source run.
+    prepared = dict(os.environ)
+    assert _prepare_render_validation(ROOT, prepared, work / "render-validation", sys.executable,
+                                      (ROOT / "astrid/packs",)) is not None, \
+        "the harness must provision Remotion launch validation"
+    os.environ.update(prepared)
     host = None
     try:
-        host = GenericPackHost(pack_roots=[ROOT / "astrid/packs/rendering"],
+        # The install-root discovery context the Runtime's local worker launches
+        # the host with (its profile's pack_root is <checkout>/astrid/packs), so
+        # the packs the film's owners live in are admitted, not only rendering's.
+        host = GenericPackHost(pack_roots=[ROOT / "astrid/packs"],
             client=RuntimeProtocolClient(daemon.endpoint, daemon.worker_token),
             executor_id="astrid-pack-host", attempt_root=work / "attempts")
         host.discover()
