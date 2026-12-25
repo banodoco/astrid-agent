@@ -81,12 +81,12 @@ POLICY_OPENINGS = {
         "astrid/core/generation/backends/comfy_target.py",
         "open_comfy_http",
         "urllib.request.HTTPSHandler",
-    ): (1, "cdafb657bc9b41c9236239b3b0e3d49ae6d2488d3044d0871a94dfad78617493"),
+    ): (1, "f5ecf53916ef5a9fe5258207fdad478f504026dcfa680c420dc567f18c196e8d"),
     (
         "astrid/core/generation/backends/comfy_target.py",
         "open_comfy_http",
         "urllib.request.build_opener",
-    ): (1, "cdafb657bc9b41c9236239b3b0e3d49ae6d2488d3044d0871a94dfad78617493"),
+    ): (1, "f5ecf53916ef5a9fe5258207fdad478f504026dcfa680c420dc567f18c196e8d"),
     ("astrid/core/generation/backends/openai.py", "_request_json", "urllib.request.urlopen"): (
         1,
         "2913ce0e966270cd9cc6aed4ac2a100546a4d9707c0ee5937abc96a32de9b65e",

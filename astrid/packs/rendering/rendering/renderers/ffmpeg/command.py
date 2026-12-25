@@ -391,26 +391,26 @@ def build_filter_graph(
             filters.append("[vbase][voverlay]overlay=0:0:format=auto[vout]")
             spine = "vout"
     if copy_video_input is None:
-        for k, overlay in enumerate(inputs.text_overlays):
+        for k, text_overlay in enumerate(inputs.text_overlays):
             # ffmpeg's fade filter treats duration=0 as nb_frames (default
             # 25), so each side is emitted only when its duration is
             # positive; a no-envelope overlay composites instantly.
             steps = [f"[{len(asset_keys) + k}:v]format=rgba"]
-            if overlay.fade_in > 0:
+            if text_overlay.fade_in > 0:
                 steps.append(
-                    f"fade=t=in:st={overlay.at:.6f}:d={overlay.fade_in:.6f}:alpha=1"
+                    f"fade=t=in:st={text_overlay.at:.6f}:d={text_overlay.fade_in:.6f}:alpha=1"
                 )
-            if overlay.fade_out > 0:
+            if text_overlay.fade_out > 0:
                 steps.append(
-                    f"fade=t=out:st={overlay.end - overlay.fade_out:.6f}:"
-                    f"d={overlay.fade_out:.6f}:alpha=1"
+                    f"fade=t=out:st={text_overlay.end - text_overlay.fade_out:.6f}:"
+                    f"d={text_overlay.fade_out:.6f}:alpha=1"
                 )
             filters.append(",".join(steps) + f"[ov{k}]")
             last = k == len(inputs.text_overlays) - 1
             spine_out = ("vlayered" if layered_spine else "vout") if last else f"vout{k + 1}"
             filters.append(
                 f"[{spine}][ov{k}]overlay=0:0:"
-                f"enable='between(t,{overlay.at:.6f},{overlay.end:.6f})':"
+                f"enable='between(t,{text_overlay.at:.6f},{text_overlay.end:.6f})':"
                 f"format=auto[{spine_out}]"
             )
             spine = spine_out

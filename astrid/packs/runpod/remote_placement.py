@@ -133,6 +133,9 @@ class DigestMismatch(RemotePlacementError):
 class PodOps(Protocol):
     """What the wrapper may do to one claimed pod (HTTPS agent surface)."""
 
+    #: The job's one meter (``phase_timing.PhaseTiming``), when the caller supplied one.
+    meter: Any
+
     def exec(self, command: str, timeout: float = 600) -> tuple[int, str, str]: ...
 
     def put(self, local: Path, remote: str) -> None: ...

@@ -443,7 +443,7 @@ def _run_generation_session() -> int:
         try:
             with _job_streams(payload.get("log_dir")), _job_progress(payload.get("progress_path")):
                 returncode = _run_payload(payload)
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - one job's failure is reported as a frame; the loop keeps serving
             import traceback
 
             detail = traceback.format_exc()

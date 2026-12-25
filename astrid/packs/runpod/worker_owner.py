@@ -38,7 +38,7 @@ from astrid.core.execution.warm_hold import (
 )
 
 from .control_plane import publish_deadline
-from .pod_watchdog import PodWatchdogError
+from .pod_watchdog import PodWatchdogError, sync_deadline
 from .provider import account_gate, async_provider_call, provider_budget
 from .worker_preparation import (
     AcquisitionUnresolvedError,

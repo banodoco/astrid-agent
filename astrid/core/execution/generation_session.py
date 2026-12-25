@@ -365,6 +365,15 @@ class RuntimeTaskWaitMixin:
     when it is absent.
     """
 
+    if TYPE_CHECKING:
+        # ``RuntimeProtocolClient`` supplies this Runtime surface; declared here so the
+        # mixin's ``wait_for_work`` path type-checks.
+        generated: Any
+        executor_id: str | None
+
+        def _authenticate_worker(self, executor_id: str) -> str: ...
+        def _current_runtime_epoch(self, *, deadline: float | None = None) -> int: ...
+
     def supports_task_waits(self) -> bool:
         """Whether this Runtime waits for work itself, instead of the host polling.
 
@@ -404,6 +413,52 @@ class GenerationSessionMixin:
     the host's own managed tool session, capability registry and claim-loop
     bookkeeping, and the serving-slot loop that drives them.
     """
+
+    if TYPE_CHECKING:
+        # ``GenericPackHost`` supplies this host surface; declared here so the mixin's
+        # methods type-check exactly as they did in place.
+        client: Any
+        capabilities: Any
+        managed_tool_session: Any
+        _handoff_accounting_owner: GenericPackHost
+        _target_bindings: Any
+        executor_id: str | None
+        runtime_state: dict[str, Any]
+        source_epoch: str
+        max_concurrency: int
+        attempt_root: Path | None
+        _shutdown: threading.Event
+        _claim_loop_lock: threading.Lock
+        _registration_refresh_deadline: float
+        _registration_refresh_blocked: bool
+        _runtime_registration_fence: str | None
+        _remotion_full_preflight: dict[str, tuple[str, dict[str, Any]]]
+        _handoff_condition: threading.Condition
+
+        def discover(self) -> tuple[CapabilityRecord, ...]: ...
+        def _preflight(self, capability_id: str | None = None, *,
+                       full_remotion: bool) -> tuple[CapabilityRecord, ...]: ...
+        def prepare_wan_session(
+            self, *, owner_dir: str | Path, root: str | Path, python: str | Path,
+            source_digest: str, config_digest: str, readiness_timeout: float,
+            release_timeout: float, init_options: Mapping[str, Any] | None = None,
+        ) -> SessionBinding: ...
+        def _wan_session_context(self, task_data: Mapping[str, Any]) -> dict[str, Any]: ...
+        def _open_managed_task_session(
+            self, *, capability: CapabilityDescriptor, binding: SessionBinding, adapter: Any,
+        ) -> None: ...
+        def _new_claim_slot(self) -> GenericPackHost: ...
+        def _track_process(self, process: subprocess.Popen) -> None: ...
+        def _untrack_process(self, process: subprocess.Popen) -> None: ...
+        def _observe_machines(self, now: float) -> None: ...
+        def _latch_cleanup_uncertainty(self, reason: str) -> None: ...
+        def _renew_executor_registration(
+            self, *, idle: bool = True, deliberate: bool = False,
+            source_inventory: Mapping[str, tuple[str, str]] | None = None,
+        ) -> None: ...
+        def acknowledge_pack_refresh(self) -> bool: ...
+        def _record_pack_refresh_failure(self, reason: str) -> None: ...
+        def _pack_refresh_delay(self) -> float: ...
 
     def _init_session_state(self) -> None:
         """Install the SP-3/SP-15 serving state the claim loop and job inbox read."""

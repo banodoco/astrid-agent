@@ -4213,7 +4213,7 @@ def _wait_for_kernel_task_loop(
             time.sleep(delay)
             try:
                 return bool(supports_wait(refresh=True))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - a refused refresh probe decides whether to retry
                 if getattr(exc, "code", None) not in {"transport_error", "transport_timeout"}:
                     return False
         return False
