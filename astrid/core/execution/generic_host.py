@@ -10400,12 +10400,11 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
             if child_bridge is None:
                 from astrid.core.pack.identity import pack_digest
 
-                captured_root = (Path(record.definition.metadata["pack_root"])
-                                 if record.captured_from is not None else Path(record.source_root))
+                pack_id = record.definition.metadata.get("source_pack", pack_root.name)
                 argv = [sys.executable, "-m", "astrid.core.execution.generic_host_worker",
                         "--pack-command", json.dumps({
-                            "pack_id": captured_root.name, "root": str(captured_root),
-                            "source_digest": pack_digest(captured_root), "argv": argv[1:]})]
+                            "pack_id": pack_id, "root": str(pack_root),
+                            "source_digest": pack_digest(pack_root), "argv": argv[1:]})]
             worker_index = argv.index("astrid.core.execution.generic_host_worker") + 1
             argv[worker_index:worker_index] = ["--external-source-fd", str(source_channel.fileno())]
             # The descriptor proves Runtime selection/custody; execution reads raw source.
