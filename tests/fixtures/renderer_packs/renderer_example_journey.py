@@ -54,6 +54,11 @@ def environment(source: Path, work: Path) -> dict[str, str]:
     env.update(PYTHONPATH=str(source), PYTHONDONTWRITEBYTECODE="1",
                ASTRID_RUNTIME_DATA_ROOT=str(work / "data"),
                ASTRID_REMOTION_PROJECT_DIR=str(source / "remotion"),
+               # The staged tree is a checkout copy, not an installed distribution:
+               # without .git its profile would auto-detect as "installed", and an
+               # installed registry probe resolves astrid from the interpreter's
+               # editable install (the real worktree) rather than this staged root.
+               ASTRID_HOST_EXECUTION_PROFILE="source",
                # The renderer admits Remotion only with the selected Agent's
                # Runtime-pinned timeline schema (docs/reference/render-adapter.md).
                ASTRID_TIMELINE_SCHEMA_PYTHONPATH=str(
@@ -264,7 +269,6 @@ def serve(work: Path) -> None:
     descriptor = discovered()
     subprocess.run([sys.executable, str(ROOT / "scripts/gen_element_catalog.py")],
                    cwd=ROOT, check=True, stdout=sys.stderr)
-    (work / "discovery.json").write_text(json.dumps(descriptor, indent=2))
     daemon = new_runtime_daemon(work / "realm", support_root=work / "support",
                                 authoring_profile="astrid").start()
     # Remotion admission needs this launch's owned validation, exactly as the
