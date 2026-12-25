@@ -10223,7 +10223,33 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
             uploaded.append(uploaded_row)
         return uploaded
 
-    def _run_command_definition(self, record: CapabilityRecord, inputs: Mapping[str, Any], output_root: Path, attempt: Path, *, cancelled=None, authority_context: Mapping[str, Any] | None = None, admission: Mapping[str, Any] | None = None, network_broker: _NetworkBrokerContext | None = None, storage_estimate: Mapping[str, int] | None = None, child_bridge: Any | None = None, allow_runtime_connection: bool = True, import_binding: Mapping[str, Any] | None = None) -> Any:
+    def _managed_step_environment(self, record: CapabilityRecord, inputs: Mapping[str, Any],
+                                  identity: Mapping[str, Any] | None) -> dict[str, str]:
+        """Issue one managed service step for this request and return its child env fragment.
+
+        Only the host issues an approval, and only for a capability that runs one
+        advertised managed operation. Everything else — an unmanaged selection,
+        an unsupported slot, an unbound reference or an unknown price — returns
+        no fragment, so the action keeps the ordinary provider route.
+        """
+        if record.id not in ("generation.generate_image", "generation.generate_audio"):
+            return {}
+        if not identity or not all(identity.get(name) for name in ("project_id", "task_id", "attempt_id", "fence")):
+            return {}
+        from astrid.core.execution import managed_service
+
+        fragment = managed_service.issue_for_request(inputs=inputs, identity=identity)
+        if not fragment:
+            return {}
+        # The child opens the same journal the host issued the approval into.
+        from astrid.sdk.storage_root import DATA_ROOT_ENV
+
+        root = filesystem.environ.get(DATA_ROOT_ENV)
+        if root:
+            fragment[DATA_ROOT_ENV] = root
+        return fragment
+
+    def _run_command_definition(self, record: CapabilityRecord, inputs: Mapping[str, Any], output_root: Path, attempt: Path, *, cancelled=None, authority_context: Mapping[str, Any] | None = None, admission: Mapping[str, Any] | None = None, network_broker: _NetworkBrokerContext | None = None, storage_estimate: Mapping[str, int] | None = None, child_bridge: Any | None = None, allow_runtime_connection: bool = True, import_binding: Mapping[str, Any] | None = None, managed_identity: Mapping[str, Any] | None = None) -> Any:
         """Run a manifest command without importing Astrid's project authority.
 
         Built-in pipeline steps and command capabilities are both runnable from
@@ -10380,6 +10406,7 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
                 ASTRID_INTERNAL_INVOCATION: "1",
                 **binding.env,
                 "ASTRID_PROGRESS_PATH": str(attempt / ".astrid-progress.json"),
+                **self._managed_step_environment(record, inputs, managed_identity),
             },
         )
         review_session = record.id == "editorial.human_review" and child_bridge is not None
@@ -13284,6 +13311,8 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
                         storage_estimate=storage_estimate,
                         child_bridge=child_bridge,
                         allow_runtime_connection=not private_runtime_context,
+                        managed_identity={"project_id": task_data.get("project_id"),
+                                          "task_id": task_id, "attempt_id": attempt_id, "fence": fence},
                         import_binding={
                             "task_id": task_id, "run_id": task_data.get("run_id"),
                             "attempt_id": attempt_id, "fence": fence, "runtime_epoch": claim_epoch,
