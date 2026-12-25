@@ -177,16 +177,6 @@ actions:
     metadata:
       generation_publication:
         modality: audio
-        variant_of:
-          type: object
-          description: Existing generation_id and variant_id to append this output
-            to.
-        primary:
-          type: string
-          enum:
-          - preserve
-          - promote
-          default: preserve
       output_result_manifest: true
       requires_timeline: false
       api_provider: multi
@@ -422,16 +412,6 @@ actions:
     metadata:
       generation_publication:
         modality: image
-        variant_of:
-          type: object
-          description: Existing generation_id and variant_id to append this output
-            to.
-        primary:
-          type: string
-          enum:
-          - preserve
-          - promote
-          default: preserve
       output_result_manifest: true
       requires_timeline: false
       api_provider: fal
@@ -1770,16 +1750,6 @@ actions:
     metadata:
       generation_publication:
         modality: video
-        variant_of:
-          type: object
-          description: Existing generation_id and variant_id to append this output
-            to.
-        primary:
-          type: string
-          enum:
-          - preserve
-          - promote
-          default: preserve
       output_result_manifest: true
       requires_timeline: false
       api_provider: multi

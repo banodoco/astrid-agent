@@ -152,8 +152,13 @@ def _selection(session, bundle, source):
 
 
 def _placement_commands(bundle, pin, verified, *, on, duration, track, clip_id, values=None,
-                        asset_alias=None):
-    """Build the shared native track and media placement recipe."""
+                        asset_alias=None, create_track=True):
+    """Build the shared native track and media placement recipe.
+
+    ``create_track`` lets a caller that already checked the track exists (a
+    generation destination) refuse instead of quietly creating it, so a track
+    deleted while a run was in flight is a reported failure, not a stray lane.
+    """
     kind = verified['media_type'].split('/', 1)[0]
     if kind not in ('image', 'video', 'audio'):
         raise TimelineEditError('verified media must be an image, video, or audio file')
@@ -187,6 +192,8 @@ def _placement_commands(bundle, pin, verified, *, on, duration, track, clip_id, 
         row.update({'from': 0, 'to': duration, 'speed': 1})
     commands = []
     if lane is None:
+        if not create_track:
+            raise TimelineEditError(f'track {track!r} does not exist on this timeline')
         commands.append({'schema_version': 1, 'op': 'track.create', 'version': '1',
                          'select': 'parent', 'args': {'row': stamp_new_track_appearance(
                              {'id': track, 'kind': expected_lane, 'label': track})}})
@@ -196,7 +203,7 @@ def _placement_commands(bundle, pin, verified, *, on, duration, track, clip_id, 
 
 
 def add_media(session, source, *, on, duration, track, clip_id, values,
-              idempotency_key, dry_run, via):
+              idempotency_key, dry_run, via, create_track=True):
     """Capture once, including IDs/import selection, then retry the original request.
 
     The editor's empty drop authors a parent clip, not a synthetic shot. A missing
@@ -236,7 +243,8 @@ def add_media(session, source, *, on, duration, track, clip_id, values,
     local_source = not isinstance(source, Mapping) and Path(source).expanduser().is_file()
     pin, verified = _selection(session, bundle, source)
     commands = _placement_commands(bundle, pin, verified, on=on, duration=duration,
-                                   track=track, clip_id=clip_id, values=values)
+                                   track=track, clip_id=clip_id, values=values,
+                                   create_track=create_track)
     # Capture/validate the entire batch before persisting its input descriptor.
     from .commands import execute
 

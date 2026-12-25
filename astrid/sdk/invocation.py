@@ -4637,6 +4637,7 @@ def invoke(
     recovery_path: Path | str | None = None,
     resume: bool = False,
     read_managed_outputs: bool = False,
+    variant_context: Mapping[str, Any] | None = None,
     _recovery: Any | None = None,
 ) -> InvocationResult:
     """Invoke a selected capability through Runtime or the installed host bridge.
@@ -4645,6 +4646,9 @@ def invoke(
     Inside an admitted action, a private host bridge handles child calls.
     ``child_key`` identifies one logical child (and requires that bridge);
     omitting it uses a stable key derived from exact capability and inputs.
+    ``variant_context`` is the already-resolved generation lineage a published
+    result appends to; it is resolved from a ``destination`` (Plan 37 G4) and
+    is never read from request inputs.
     """
     from . import _child_bridge
 
@@ -4781,25 +4785,6 @@ def invoke(
         # Apply caller/mode checks before delegated child dispatch as well as
         # top-level preflight. Child file custody still belongs to the bridge.
         _validate_render_input_mode(request_inputs)
-    variant_context: dict[str, Any] | None = None
-    variant_of_supplied = "variant_of" in request_inputs
-    primary_supplied = "primary" in request_inputs
-    variant_of = request_inputs.pop("variant_of", None)
-    primary = request_inputs.pop("primary", "preserve")
-    if (variant_of_supplied or primary_supplied) and intent_modality is None:
-        raise CapabilityValidationError(
-            "variant_of and primary are only accepted for generation capabilities"
-        )
-    _validate_variant_controls(
-        variant_of if variant_of_supplied else None,
-        primary,
-        modality=intent_modality,
-        primary_supplied=primary_supplied,
-    )
-    if variant_of is not None:
-        # Project resolution below may use the Runtime's durable selection;
-        # defer the read-only lineage lookup until that identity is known.
-        variant_context = {"variant_of": variant_of, "primary": primary}
     generation_intent: dict[str, Any] | None = None
     if "generation_intent" in request_inputs:
         if intent_modality is None and capability.id != "vibecomfy.run":
@@ -4910,14 +4895,6 @@ def invoke(
                     operation=f"{capability.capability_type} invocation"
                 )
             )
-    if variant_context is not None:
-        resolved_variant = _resolve_generation_variant(
-            _client,
-            project=project,
-            variant_of=variant_context["variant_of"],
-            primary=variant_context["primary"],
-        )
-        variant_context = resolved_variant
 
     # Media handles (reference names, prior outputs, digests) and the
     # generation ``references=[{ref, role}]`` sugar resolve here, inside the

@@ -899,12 +899,16 @@ class TimelineSession:
         return self.flush(idempotency_key=idempotency_key, dry_run=dry_run, via=via)
 
     def add_media(self, source, *, on, duration, track=None, clip_id=None, values=None,
-                  idempotency_key=None, dry_run=False, via='python'):
-        """Add verified media, choosing an audio or visual lane when omitted."""
+                  idempotency_key=None, dry_run=False, via='python', create_track=True):
+        """Add verified media, choosing an audio or visual lane when omitted.
+
+        ``create_track=False`` refuses a missing track instead of creating it.
+        """
         from .media_add import add_media
 
         return add_media(self, source, on=on, duration=duration, track=track, clip_id=clip_id,
-                         values=values, idempotency_key=idempotency_key, dry_run=dry_run, via=via)
+                         values=values, idempotency_key=idempotency_key, dry_run=dry_run, via=via,
+                         create_track=create_track)
 
     def retry(self, key, *, matches, dry_run=False, via='python'):
         """Replay an exact keyed request or resend its durable unknown-outcome flight.

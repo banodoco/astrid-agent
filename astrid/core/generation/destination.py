@@ -30,6 +30,8 @@ __all__ = [
     "parse",
     "resolve_variant",
     "preflight_timeline",
+    "placement_key",
+    "land",
     "INVALID_DESTINATION",
     "PROMOTE_NEEDS_VARIANT_OF",
     "UNKNOWN_GENERATION",
@@ -61,6 +63,19 @@ TRACK_KIND_MISMATCH = "track_kind_mismatch"
 INACTIVE_TRACK = "inactive_track"
 TIME_OUT_OF_RANGE = "time_out_of_range"
 SINGLE_OUTPUT_REQUIRED = "single_output_required"
+
+# Timeline-step outcomes in the ``destination`` result block (G4). ``placed``
+# means the clip is on the committed head; ``failed`` keeps the generation and
+# names the exact retry; ``not_requested`` means the request named no timeline.
+TIMELINE_PLACED = "placed"
+TIMELINE_FAILED = "failed"
+TIMELINE_NOT_REQUESTED = "not_requested"
+
+# The timeline step cannot be taken: the settled task carries no published
+# variant, or the settled output does not say how long it runs.
+GENERATION_RESULT_MISSING = "generation_result_missing"
+UNKNOWN_OUTPUT_DURATION = "unknown_output_duration"
+TIMELINE_EDIT_FAILED = "timeline_edit_failed"
 
 _OBJECT_ID = re.compile(r"sha256:[0-9a-f]{64}")
 
@@ -447,3 +462,283 @@ def preflight_timeline(
     else:
         length = None
     return TimelinePreflight(at=resolved, length=length)
+
+
+def placement_key(task_id: str) -> str:
+    """The one idempotency key the timeline step of *task_id* is placed under."""
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise CapabilityValidationError(
+            "a timeline placement needs the settled task id", details={"code": INVALID_DESTINATION}
+        )
+    # The Runtime's idempotency-key grammar admits only ``[A-Za-z0-9._~-]``, so
+    # the task identity is joined with ``-`` rather than a colon.
+    return "generate-destination-" + task_id
+
+
+def _error_code(error: BaseException) -> str:
+    """The stable refusal code a typed destination failure carries."""
+    from astrid.sdk.timeline._common import TimelineEditError
+
+    details = getattr(error, "details", None)
+    code = details.get("code") if isinstance(details, Mapping) else None
+    if isinstance(code, str) and code:
+        return code
+    return TIMELINE_EDIT_FAILED
+
+
+def _task_resource(client: Any, task_id: str) -> Mapping[str, Any]:
+    """Read one admitted task, result included, through the Runtime client."""
+    tasks = getattr(client, "tasks", None)
+    show = getattr(tasks, "show", None)
+    if not callable(show):
+        raise CapabilityPreconditionError("timeline placement requires a connected Runtime client")
+    task = _domain_result_data(show(task_id), operation="task readback")
+    if isinstance(task, Mapping) and isinstance(task.get("task"), Mapping):
+        # Some transports wrap the task resource; unwrap it once, keeping the
+        # run that owns it, which is where the project of the placement lives.
+        run = task.get("run")
+        task = dict(task["task"])
+        if not isinstance(task.get("project_id"), str) and isinstance(run, Mapping):
+            task["project_id"] = run.get("project_id")
+    if not isinstance(task, Mapping):
+        raise CapabilityPreconditionError("task readback returned an invalid resource")
+    return task
+
+
+def _task_value(task: Mapping[str, Any], name: str) -> Any:
+    """One task field, for either a mapping or a typed task resource."""
+    if isinstance(task, Mapping):
+        return task.get(name)
+    return getattr(task, name, None)
+
+
+def _settled_variant(task: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The published variant of a settled generation task, or ``None``.
+
+    ``generation.variant.append`` reports one appended variant; the first
+    ``generation.publish_v1`` selector reports the new generation's primary
+    variant (Runtime ``store.py``: the settlement result carries exactly one of
+    the two).
+    """
+    result = _task_value(task, "result")
+    result = result if isinstance(result, Mapping) else {}
+    appended = result.get("generation_variant")
+    if isinstance(appended, Mapping) and isinstance(appended.get("variant_id"), str):
+        metadata = appended.get("metadata")
+        policy = metadata.get("primary_policy") if isinstance(metadata, Mapping) else None
+        primary = policy if policy in {"preserve", "promote"} else "promote"
+        return {
+            "generation_id": appended.get("generation_id"),
+            "variant_id": appended["variant_id"],
+            "primary": primary,
+        }
+    published = result.get("generation_publish_v1")
+    publications = published.get("publications") if isinstance(published, Mapping) else None
+    for publication in publications if isinstance(publications, list) else ():
+        variants = publication.get("variants") if isinstance(publication, Mapping) else None
+        first = variants[0] if isinstance(variants, list) and variants else None
+        if isinstance(first, Mapping) and isinstance(first.get("variant_id"), str):
+            # A new generation's first variant is its primary one.
+            return {
+                "generation_id": first.get("generation_id"),
+                "variant_id": first["variant_id"],
+                "primary": "promote",
+            }
+    return None
+
+
+def _settled_modality(task: Mapping[str, Any], variant: Mapping[str, Any]) -> str | None:
+    """The generated modality, from the admitted intent or the settled output."""
+    intent = _task_value(task, "generation_intent")
+    intent = intent if isinstance(intent, Mapping) else {}
+    modality = intent.get("modality")
+    if isinstance(modality, str) and modality in {"image", "video", "audio"}:
+        return modality
+    spec = _task_value(task, "spec")
+    spec = spec.get("spec") if isinstance(spec, Mapping) else None
+    intent = spec.get("generation_intent") if isinstance(spec, Mapping) else None
+    modality = intent.get("modality") if isinstance(intent, Mapping) else None
+    if isinstance(modality, str) and modality in {"image", "video", "audio"}:
+        return modality
+    generation_type = variant.get("generation_type")
+    if isinstance(generation_type, str):
+        for known in ("image", "video", "audio"):
+            if generation_type.endswith(known):
+                return known
+    return None
+
+
+def _pinned_selection(client: Any, project: str, variant: Mapping[str, Any],
+                      object_id: str | None) -> dict[str, Any]:
+    """The Runtime's own immutable selection for one settled variant.
+
+    ``media_add`` accepts only a complete pinned selection, and that pin is what
+    proves the new clip references the appended variant's exact bytes.
+    """
+    from astrid.sdk.timeline_media_replacement import _plain
+
+    transport = getattr(getattr(client, "_remote", None), "_transport", None)
+    if not callable(getattr(transport, "get_project_media_selection", None)):
+        raise CapabilityPreconditionError(
+            "timeline placement requires a connected Runtime client with project media")
+    selected = _plain(transport.get_project_media_selection(project, {
+        "asset": variant["variant_id"],
+        "generation_id": variant["generation_id"],
+        "variant_id": variant["variant_id"],
+    }))
+    if not isinstance(selected, Mapping) or not isinstance(selected.get("object_id"), str):
+        raise CapabilityValidationError(
+            "the Runtime did not pin the appended variant as project media",
+            details={"code": GENERATION_RESULT_MISSING},
+        )
+    if object_id is not None and selected["object_id"] != object_id:
+        raise CapabilityValidationError(
+            "the appended variant's project media pin changed its object identity",
+            details={"code": TIMELINE_EDIT_FAILED},
+        )
+    return dict(selected)
+
+
+def _settled_duration(task: Mapping[str, Any], object_id: str | None) -> float | None:
+    """How long the settled output runs, when the settlement says so."""
+    result = _task_value(task, "result")
+    result = result if isinstance(result, Mapping) else {}
+    rows = result.get("outputs")
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, Mapping):
+            continue
+        if object_id is not None and row.get("digest") not in (object_id, None):
+            continue
+        duration = row.get("duration_seconds")
+        if isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration > 0:
+            return float(duration)
+    return None
+
+
+def _placed_clip_id(data: Any, variant_id: str) -> str | None:
+    """The id one accepted timeline commit gave the placement of *variant_id*."""
+    document = data.get("canonical_document") if isinstance(data, Mapping) else None
+    parent = document.get("parent_revision") if isinstance(document, Mapping) else None
+    payload = parent.get("payload") if isinstance(parent, Mapping) else None
+    clips = payload.get("clips") if isinstance(payload, Mapping) else None
+    if not isinstance(clips, list):
+        config = payload.get("config") if isinstance(payload, Mapping) else None
+        clips = config.get("clips") if isinstance(config, Mapping) else None
+    for clip in clips if isinstance(clips, list) else ():
+        if (isinstance(clip, Mapping) and clip.get("asset") == variant_id
+                and isinstance(clip.get("id"), str)):
+            return clip["id"]
+    return None
+
+
+def _retry_command(task_id: str, timeline: str, track: str, at: Any) -> str:
+    """The exact command that retries only the timeline step of *task_id*."""
+    return (
+        f"astrid generate land {task_id} --timeline {timeline} --track {track} --at {at}"
+    )
+
+
+def _timeline_block() -> dict[str, Any]:
+    return {
+        "status": TIMELINE_NOT_REQUESTED,
+        "clip_id": None,
+        "revision_id": None,
+        "reason": None,
+        "retry": None,
+    }
+
+
+def land(
+    client: Any,
+    task_id: str,
+    destination: Destination | Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Apply a settled ``generate`` call's timeline part, once, and report it.
+
+    Plan 37 (G4). The generation itself is never rolled back here: the append
+    or publication already committed atomically with the output in the Runtime
+    settlement transaction. This function reads the settled task's published
+    variant, places it on the named track and time through the timeline pack's
+    existing media add, and returns the ``destination`` result block —
+    ``{variant: {generation_id, variant_id, primary}, timeline: {status,
+    clip_id, revision_id, reason, retry}}``.
+
+    The placement is idempotent per task: it always uses
+    :func:`placement_key`, so a second ``land`` of the same task replays the
+    first accepted commit instead of adding a second clip, and an unknown
+    outcome keeps the session's flight for the next call to resend.
+
+    A refused or conflicting timeline commit leaves ``status`` ``failed``,
+    carries the timeline error code as ``reason`` and the exact retry command,
+    and still reports the variant the generation kept.
+    """
+    parsed = destination if isinstance(destination, Destination) else parse(destination)
+    task = _task_resource(client, task_id)
+    variant = _settled_variant(task)
+    block = {"variant": variant, "timeline": _timeline_block()}
+    if parsed.timeline is None:
+        return block
+    timeline = str(parsed.timeline["timeline"])
+    track = str(parsed.timeline["track"])
+    at = parsed.timeline["at"]
+    block["timeline"].update(status=TIMELINE_FAILED, retry=_retry_command(task_id, timeline, track, at))
+    project = _task_value(task, "project_id")
+    if variant is None or not isinstance(variant.get("variant_id"), str):
+        block["timeline"]["reason"] = GENERATION_RESULT_MISSING
+        return block
+    if not isinstance(project, str) or not project:
+        block["timeline"]["reason"] = INVALID_DESTINATION
+        return block
+    settled = _task_value(task, "result")
+    settled = settled if isinstance(settled, Mapping) else {}
+    raw_variant = settled.get("generation_variant")
+    object_id = raw_variant.get("object_id") if isinstance(raw_variant, Mapping) else None
+    modality = _settled_modality(task, variant)
+    try:
+        if modality is None:
+            raise CapabilityValidationError(
+                "the settled task does not say which modality it generated",
+                details={"code": GENERATION_RESULT_MISSING},
+            )
+        resolved = preflight_timeline(client, project, parsed, modality=modality, output_count=1)
+    except (CapabilityValidationError, CapabilityPreconditionError) as error:
+        block["timeline"]["reason"] = _error_code(error)
+        return block
+    length = resolved.length
+    if length is None:
+        length = _settled_duration(task, object_id)
+    if length is None:
+        block["timeline"]["reason"] = UNKNOWN_OUTPUT_DURATION
+        return block
+
+    from astrid.sdk.timeline._common import TimelineEditError
+    from astrid.sdk.timeline.sync import TimelineSession
+
+    try:
+        session = TimelineSession.open(project, timeline, client=client)
+        placed = session.add_media(
+            source=_pinned_selection(client, project, variant, object_id),
+            on=resolved.at,
+            duration=length,
+            track=track,
+            idempotency_key=placement_key(task_id),
+            create_track=False,
+        )
+    except (CapabilityValidationError, CapabilityPreconditionError, TimelineEditError, ValueError) as error:
+        block["timeline"]["reason"] = _error_code(error)
+        return block
+    data = placed.get("data") if isinstance(placed, Mapping) else None
+    status = data.get("status") if isinstance(data, Mapping) else None
+    if status not in {"accepted", "merged", "rebased"}:
+        block["timeline"]["reason"] = (
+            (data.get("reason") or data.get("status")) if isinstance(data, Mapping) else TIMELINE_EDIT_FAILED
+        )
+        return block
+    block["timeline"].update(
+        status=TIMELINE_PLACED,
+        clip_id=_placed_clip_id(data, variant["variant_id"]),
+        revision_id=data.get("accepted_revision_id"),
+        reason=None,
+        retry=None,
+    )
+    return block
