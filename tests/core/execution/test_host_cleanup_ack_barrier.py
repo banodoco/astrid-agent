@@ -127,8 +127,10 @@ def test_failed_cleanup_ack_does_not_release_exit_barrier(monkeypatch):
     client, server = socket.socketpair()
     preparation = host.LocalExecutionPreparation(operation_id="op", channel_id="ch")
     preparation._control_cleanup_done.clear()
+    # Linux authenticates the retained relay peer before each frame; this abort
+    # frame needs only a successful verification of that pinned peer.
     monkeypatch.setattr(custody.AuthenticatedCleanupActor, "private_peer",
-                        staticmethod(lambda sock: SimpleNamespace()))
+                        staticmethod(lambda sock: SimpleNamespace(verify=lambda: {"pid": 1, "uid": 0})))
     monkeypatch.setattr(preparation, "dispatch", lambda frame: {"status": "cleaned"})
     def fail_send(sock, reply):
         raise BrokenPipeError("closed cleanup receiver")
