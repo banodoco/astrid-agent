@@ -158,7 +158,7 @@ def test_stage1_capability_parity_is_explicit_and_family_proven(tmp_path: Path) 
     # The reviewed census is 44 bundled pack actions (astrid/packs, as the
     # generated capability index lists them) plus the 7 runtime-owned core
     # hivemind executors. The 56 this replaces predates Plan 32 retiring the h3
-    # stage actions and folding comfy_wrap into one comfyui-keyed engine.
+    # stage actions and folding the retired ComfyUI wrapper name into one comfyui-keyed engine.
     assert report["discovered_count"] == 51
     discovered_ids = {record.id for record in records}
     assert discovered_ids <= set(host.matrix)
