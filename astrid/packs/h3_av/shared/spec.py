@@ -8,6 +8,7 @@ request grammar. It describes intent and ordered dependencies, never GPU proof.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from typing import Any, Mapping, NoReturn
@@ -80,7 +81,11 @@ class SamplingPass:
 # the model and its adapters stay shared because one graph loads one model.
 PASS_SAMPLING_FIELDS = ("seed", "steps", "sampler", "scheduler")
 PASS_INIT_OUTPUTS = ("latent", "decoded")
-PASS_RECORD_FIELDS = frozenset({"id", "init", "sampling", "providers"})
+PASS_RECORD_FIELDS = frozenset({"id", "init", "sampling", "providers", "budget", "actions"})
+PASS_BUDGET_FIELDS = ("max_frames", "max_model_calls")
+PASS_ACTION_FIELDS = frozenset({"id", "action", "after", "emits"})
+PASS_ACTION_EMITS = ("hold_map", "data")
+_ACTION_ID = re.compile(r"^[a-z][a-z0-9_-]*\.[a-z][a-z0-9_-]*$")
 
 
 @dataclass(frozen=True)
@@ -91,6 +96,22 @@ class PassInit:
 
 
 @dataclass(frozen=True)
+class PassAction:
+    """An admitted action that reads an earlier pass's output before this pass runs.
+
+    ``after`` names the pass whose output the action reads; ``emits`` is the
+    data it hands this pass (a hold map retimes the pass, anything else is data).
+    """
+    id: str
+    action: str
+    after: str
+    emits: str
+
+    def record(self) -> dict[str, Any]:
+        return {"id": self.id, "action": self.action, "after": self.after, "emits": self.emits}
+
+
+@dataclass(frozen=True)
 class DeclaredPass:
     """One admitted job ``passes[]`` entry with its shared defaults resolved."""
     id: str
@@ -98,12 +119,19 @@ class DeclaredPass:
     sampling: Mapping[str, Any]  # seed, steps, sampler, scheduler after overrides
     overrides: tuple[str, ...]  # fields this pass set explicitly
     providers: tuple[str, ...]  # providers whose sampler-phase fills apply here
+    budget: Mapping[str, int] | None = None  # consented ceiling: max_frames, max_model_calls
+    actions: tuple[PassAction, ...] = ()  # run before this pass, each after an earlier pass
 
     def record(self) -> dict[str, Any]:
-        return {"id": self.id,
-                "init": None if self.init is None else {"pass": self.init.pass_id, "output": self.init.output},
-                "sampling": dict(self.sampling), "overrides": list(self.overrides),
-                "providers": list(self.providers)}
+        row = {"id": self.id,
+               "init": None if self.init is None else {"pass": self.init.pass_id, "output": self.init.output},
+               "sampling": dict(self.sampling), "overrides": list(self.overrides),
+               "providers": list(self.providers)}
+        if self.budget is not None:
+            row["budget"] = dict(self.budget)
+        if self.actions:
+            row["actions"] = [action.record() for action in self.actions]
+        return row
 
 
 def resolve_declared_passes(records: Any, shared: Mapping[str, Any]) -> tuple[DeclaredPass, ...]:
@@ -139,6 +167,7 @@ def resolve_declared_passes(records: Any, shared: Mapping[str, Any]) -> tuple[De
     for row in rows:
         init = row.get("init")
         inits[row["id"]] = init.get("pass") if isinstance(init, Mapping) else None
+    action_ids: set[str] = set()
     result: list[DeclaredPass] = []
     for index, row in enumerate(rows):
         path = f"job.passes[{index}]"
@@ -181,10 +210,45 @@ def resolve_declared_passes(records: Any, shared: Mapping[str, Any]) -> tuple[De
                 or len(set(providers)) != len(providers)):
             _fail("pass_providers", f"{path}.providers must list distinct provider ids", f"{path}.providers",
                   "Name each provider once, or omit providers to apply none in this pass")
+        budget = None
+        if "budget" in row:
+            budget = row["budget"]
+            if (not isinstance(budget, Mapping) or set(budget) != set(PASS_BUDGET_FIELDS)
+                    or any(type(budget[key]) is not int or budget[key] < 1 for key in PASS_BUDGET_FIELDS)):
+                _fail("pass_budget", f"{path}.budget must be exactly {list(PASS_BUDGET_FIELDS)} as positive integers",
+                      f"{path}.budget", "Declare the largest frame count and model-call count you consent to for this pass")
+            budget = {key: budget[key] for key in PASS_BUDGET_FIELDS}
+        actions = row.get("actions", ())
+        if isinstance(actions, (str, bytes)) or not isinstance(actions, (list, tuple)):
+            _fail("pass_action", f"{path}.actions must be a list", f"{path}.actions",
+                  "Declare each action as {id, action, after, emits}")
+        parsed_actions = []
+        for position, action in enumerate(actions):
+            where = f"{path}.actions[{position}]"
+            if not isinstance(action, Mapping) or set(action) != PASS_ACTION_FIELDS:
+                _fail("pass_action", f"{where} must be exactly {sorted(PASS_ACTION_FIELDS)}", where,
+                      "Declare each action as {id, action, after, emits}")
+            if not isinstance(action["id"], str) or not action["id"].strip() or action["id"] != action["id"].strip():
+                _fail("pass_action", f"{where}.id needs a nonblank id without surrounding whitespace", f"{where}.id",
+                      "Name the action")
+            if action["id"] in action_ids:
+                _fail("pass_action", f"Duplicate action id {action['id']!r}", f"{where}.id", "Use distinct action ids")
+            action_ids.add(action["id"])
+            if not isinstance(action["action"], str) or _ACTION_ID.fullmatch(action["action"]) is None:
+                _fail("pass_action", f"{where}.action must be a qualified action id", f"{where}.action",
+                      "Name the provider's action as pack.action")
+            if action["after"] not in ids[:index]:
+                _fail("pass_action_order", f"{where} reads {action['after']!r}, which does not run before {row['id']}",
+                      f"{where}.after", "An action may read only a pass declared before the pass that consumes it")
+            if action["emits"] not in PASS_ACTION_EMITS:
+                _fail("pass_action", f"{where}.emits must be one of {list(PASS_ACTION_EMITS)}", f"{where}.emits",
+                      "Declare whether the action emits a hold map or other data")
+            parsed_actions.append(PassAction(action["id"], action["action"], action["after"], action["emits"]))
         result.append(DeclaredPass(
             row["id"], resolved_init,
             {**{key: shared[key] for key in PASS_SAMPLING_FIELDS if key in shared}, **sampling},
-            tuple(key for key in PASS_SAMPLING_FIELDS if key in sampling), tuple(providers)))
+            tuple(key for key in PASS_SAMPLING_FIELDS if key in sampling), tuple(providers),
+            budget, tuple(parsed_actions)))
     return tuple(result)
 
 

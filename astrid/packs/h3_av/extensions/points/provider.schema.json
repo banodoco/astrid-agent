@@ -723,6 +723,53 @@
         }
       }
     },
+    "workload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "windows",
+        "model_calls",
+        "pixels",
+        "tiles",
+        "scratch_bytes"
+      ],
+      "properties": {
+        "windows": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Most windows (loop iterations) one invocation runs; an unbounded loop has no valid declaration."
+        },
+        "model_calls": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Most extra model calls one window makes, beyond the pass's own sampler run."
+        },
+        "pixels": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Most pixels one window processes per frame."
+        },
+        "tiles": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Most tiles one window processes per frame."
+        },
+        "scratch_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Most scratch bytes one invocation holds at once."
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/properties/models/items"
+          },
+          "uniqueItems": true,
+          "description": "Additional models the action loads outside the sampled graph. They are shown in the dry run and covered by consent, but are not graph model pins."
+        }
+      },
+      "description": "The provider's bound on the work an invocation of its action, or its sockets in a pass, can cause. The pass budget and the dry run are computed from it."
+    },
     "models": {
       "type": "array",
       "items": {
