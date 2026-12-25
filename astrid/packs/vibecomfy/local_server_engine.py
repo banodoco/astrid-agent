@@ -193,13 +193,14 @@ def _live_preflight(bundle: Any, run_inputs: Mapping[str, Any] | None, url: str,
                     and isinstance(value, str) and value not in spec.choices
                     and _choice_scope(node["class_type"], name, value) == "environment_asset"):
                 missing_models.append(f"{value} ({node['class_type']}.{name}, node {node_id})")
-    if missing_nodes:
-        raise _gap_refusal(bundle.workflow, url, destination, nodes=missing_nodes, models=[])
-    if submit_first:
-        return provider
-    if missing_models:
+    if missing_nodes or (missing_models and not submit_first):
+        # A class the engine does not have still refuses here, on either lane:
+        # without its schema the prompt cannot be expressed, and ComfyUI never
+        # runs a class it lacks, so this reads in the preflight's own words.
         raise _gap_refusal(bundle.workflow, url, destination,
                            nodes=missing_nodes, models=missing_models)
+    if submit_first:
+        return provider
     errors = [issue.message for issue in issues if issue.severity == "error"]
     if errors:
         raise ProductionEngineError("ComfyUI workflow preflight failed: " + "; ".join(errors))
