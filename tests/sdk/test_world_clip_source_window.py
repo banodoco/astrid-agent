@@ -201,6 +201,140 @@ def test_slip_of_a_world_clip_without_to_uses_the_source_hold():
     assert (row['from'], row['to']) == (3, 7)
 
 
+def test_split_of_a_world_clip_writes_source_halves():
+    from astrid.sdk.timeline._split_commands import capture_clip_split
+
+    original = world_bundle()
+    plan = execute(original, [capture_clip_split(original, REF, on=3, right_id='right')])
+    left, right = plan.bundle['parent']['clips'][:2]
+    assert (left['id'], left['at'], left['from'], left['to'], left['hold']) == ('clip-a', 1, 2, 4, 2)
+    assert (right['id'], right['at'], right['from'], right['to'], right['hold']) == ('right', 3, 4, 6, 2)
+    assert left['clipType'] == right['clipType'] == WORLD
+    assert left['app'] == right['app'] == clip(original)['app']
+
+
+def test_split_of_a_world_clip_at_speed_writes_source_halves():
+    from astrid.sdk.timeline._split_commands import capture_clip_split
+
+    original = world_bundle(speed=2)
+    plan = execute(original, [capture_clip_split(original, REF, on=2, right_id='right')])
+    left, right = plan.bundle['parent']['clips'][:2]
+    assert (left['from'], left['to'], left['hold'], left['speed']) == (2, 4, 2, 2)
+    assert (right['at'], right['from'], right['to'], right['hold']) == (2, 4, 6, 2)
+
+
+def windowless_world_bundle(**changes):
+    original = world_bundle()
+    for rows in (original['parent']['clips'], original['parent']['config']['clips']):
+        rows[0].pop('from', None)
+        rows[0].pop('to', None)
+        rows[0].update(changes)
+    return original
+
+
+@pytest.mark.parametrize('changes,on,expected', [
+    ({}, 3, (0, 2, 4, 2, 2)),
+    ({'from': 2}, 3, (2, 4, 6, 2, 2)),
+    ({'from': None, 'to': None}, 3, (0, 2, 4, 2, 2)),
+    ({'speed': 2}, 2, (0, 2, 4, 2, 2)),
+    ({'from': 2, 'speed': 2}, 2, (2, 4, 6, 2, 2)),
+    ({'speed': .5}, 3, (0, 1, 4, 1, 3)),
+    ({}, 2.37, (0, 1.37, 4, 1.37, 2.63)),
+    ({'speed': 2}, 1.63, (0, 1.26, 4, 1.26, 2.74)),
+    ({'from': 2, 'speed': .5}, 2.37, (2, 2.685, 6, .685, 3.315)),
+    ({'to': 4}, 3, (0, 2, 4, 2, 2)),
+])
+def test_split_of_a_windowless_world_clip_derives_a_window_that_adds_up(changes, on, expected):
+    from astrid.core.timeline.duration import clip_end_frame, clip_start_frame
+    from astrid.sdk.timeline._split_commands import capture_clip_split
+
+    lo, mid, hi, left_hold, right_hold = expected
+    original = windowless_world_bundle(**changes)
+    plan = execute(original, [capture_clip_split(original, REF, on=on, right_id='right')])
+    left, right = plan.bundle['parent']['clips'][:2]
+    assert (left['id'], left['at']) == ('clip-a', 1)
+    assert (right['id'], right['at']) == ('right', on)
+    assert left['from'] == pytest.approx(lo)
+    assert left['to'] == pytest.approx(mid) == right['from']
+    assert right['to'] == pytest.approx(hi)
+    assert left['hold'] == pytest.approx(left_hold)
+    assert right['hold'] == pytest.approx(right_hold)
+    assert left['hold'] + right['hold'] == pytest.approx(clip(original)['hold'])
+    assert (right['to'] - right['from']) == pytest.approx(right['hold'])
+    assert left['clipType'] == right['clipType'] == WORLD
+    assert left['app'] == right['app'] == clip(original)['app']
+    fps = 30000 / 1001
+    assert clip_end_frame(left, fps) == clip_start_frame(right, fps)
+    assert clip_end_frame(right, fps) == clip_end_frame(clip(original), fps)
+
+
+@pytest.mark.parametrize('changes,match', [
+    ({'from': 8}, 'exceeds the scene duration'),
+    ({'hold': 11}, 'exceeds the scene duration'),
+    ({'app': {'liveScene': {}}}, 'manifest duration'),
+    ({'app': {'liveScene': {'packageBody': 'not json'}}}, 'manifest duration'),
+])
+def test_split_of_a_windowless_world_clip_refuses_an_unbounded_derived_window(changes, match):
+    from astrid.sdk.timeline._split_commands import capture_clip_split
+
+    original = windowless_world_bundle(**changes)
+    before = copy.deepcopy(original)
+    with pytest.raises(CommandError, match=match):
+        execute(original, [capture_clip_split(original, REF, on=3, right_id='right')])
+    assert original == before
+
+
+def test_split_of_a_windowless_world_clip_without_a_hold_is_refused():
+    from astrid.sdk.timeline._split_commands import capture_clip_split
+
+    original = windowless_world_bundle()
+    for rows in (original['parent']['clips'], original['parent']['config']['clips']):
+        rows[0].pop('hold', None)
+    before = copy.deepcopy(original)
+    with pytest.raises(CommandError, match='hold'):
+        execute(original, [capture_clip_split(original, REF, on=3, right_id='right')])
+    assert original == before
+
+
+def test_split_leaves_an_unsplit_windowless_world_clip_byte_identical():
+    from astrid.sdk.timeline._split_commands import capture_clip_split
+
+    original = windowless_world_bundle()
+    for rows in (original['parent']['clips'], original['parent']['config']['clips']):
+        rows[1].pop('asset', None)
+        rows[1].pop('from', None)
+        rows[1].pop('to', None)
+        rows[1].update({'clipType': WORLD, 'app': {'liveScene': scene()}, 'hold': 3, 'at': 6})
+    before_row = copy.deepcopy(
+        next(row for row in original['parent']['clips'] if row['id'] == 'clip-b'))
+    plan = execute(original, [capture_clip_split(original, REF, on=3, right_id='right')])
+    after_row = next(row for row in plan.bundle['parent']['clips'] if row['id'] == 'clip-b')
+    assert 'from' not in after_row and 'to' not in after_row
+    assert after_row == before_row
+    assert json.dumps(after_row) == json.dumps(before_row)
+
+
+def test_split_of_an_explicit_world_clip_keeps_its_window_spelling():
+    from astrid.sdk.timeline._split_commands import capture_clip_split
+
+    original = world_bundle()
+    plan = execute(original, [capture_clip_split(original, REF, on=3, right_id='right')])
+    left, right = plan.bundle['parent']['clips'][:2]
+    assert (left['from'], left['to'], right['from'], right['to']) == (2, 4, 4, 6)
+    assert type(right['to']) is int and json.dumps(right['to']) == '6'
+
+
+@pytest.mark.parametrize('changes', [{'to': 11, 'hold': 9}, {'app': {'liveScene': {}}}])
+def test_split_of_a_world_clip_refuses_unbounded_or_windowless_shapes(changes):
+    from astrid.sdk.timeline._split_commands import capture_clip_split
+
+    original = world_bundle(**changes)
+    before = copy.deepcopy(original)
+    with pytest.raises(CommandError):
+        execute(original, [capture_clip_split(original, REF, on=3, right_id='right')])
+    assert original == before
+
+
 def test_media_trim_is_unchanged(monkeypatch):
     original = bundle()
     monkeypatch.setattr(Clip, '_source_duration', lambda self: 10)

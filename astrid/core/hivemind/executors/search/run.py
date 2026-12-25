@@ -39,6 +39,14 @@ A phrase-ILIKE third pass is deliberately NOT implemented: with substring
 semantics a row containing the exact phrase also contains every token of it,
 so the OR pass already matches it — a phrase pass would be a redundant
 request with zero added recall.
+
+A scope that cannot answer must say so.  The JSON envelope carries ``status``
+(``ok`` / ``partial`` / ``error``) and ``errors`` (``{scope, kind, detail}``
+with ``kind`` one of ``surface_missing`` / ``timeout`` / ``error``; the
+vocabulary is the corpus-wide taxonomy settled on ``banodoco/hivemind#3``).
+A repeated statement timeout is reported as a timeout — it is never collapsed
+into an empty result set, because "the corpus could not be queried" and "the
+corpus has no match" are different answers.
 """
 
 from __future__ import annotations
@@ -530,7 +538,7 @@ def _run_scope(
             fetched = [row for row in fetched if _is_current_resource_head(row)]
         return [(table, row) for row in fetched]
 
-    def _or_robust() -> list[tuple[str, dict[str, Any]]]:
+    def _or_robust() -> tuple[list[tuple[str, dict[str, Any]]], dict[str, str] | None]:
         """Recency-ordered OR, bounded client-side, degrading to unordered.
 
         The backend ``order=created_at.desc`` sort is token-dependent
@@ -538,25 +546,36 @@ def _run_scope(
         ``hotshot``).  Bound the ordered attempt; on timeout or
         statement-timeout return the unordered pool (bounded) instead of
         failing the scope.
+
+        Returns ``(rows, failure)``.  When both shapes hit the backend budget
+        the scope reports a ``timeout`` failure instead of an empty pool: an
+        outage must not read as "no matches".
         """
         try:
-            return _fetch("or", ordered=True, timeout=_ORDERED_OR_TIMEOUT_S)
-        except (urllib.error.HTTPError, TimeoutError) as exc:
-            if isinstance(exc, urllib.error.HTTPError) and not _is_statement_timeout(exc):
+            return _fetch("or", ordered=True, timeout=_ORDERED_OR_TIMEOUT_S), None
+        except OSError as exc:
+            # OSError covers HTTPError, URLError and TimeoutError.
+            if not _is_timeout_failure(exc):
                 raise
             try:
-                return _fetch("or", ordered=False, timeout=_UNORDERED_OR_TIMEOUT_S)
-            except (urllib.error.HTTPError, TimeoutError) as retry_exc:
+                return _fetch("or", ordered=False, timeout=_UNORDERED_OR_TIMEOUT_S), None
+            except OSError as retry_exc:
                 # A token with no useful index selectivity can still hit the
                 # hosted PostgREST statement budget in both shapes.  This is
                 # a partial-scope miss, not a failed search: the resource
                 # scope (or any other requested scope) must still be allowed
                 # to return its matches.  Preserve hard HTTP failures while
-                # treating repeated statement/read timeouts as an empty
-                # message scope.
-                if isinstance(retry_exc, urllib.error.HTTPError) and not _is_statement_timeout(retry_exc):
+                # naming the repeated statement/read timeout.
+                if not _is_timeout_failure(retry_exc):
                     raise
-                return []
+                return [], _failure(table, FAILURE_TIMEOUT, _exc_detail(retry_exc))
+
+    def _extend_robust() -> None:
+        """Append the robust-OR rows and record a named failure, if any."""
+        or_rows, failure = _or_robust()
+        rows.extend(or_rows)
+        if failure is not None:
+            errors.append(failure)
 
     try:
         if table == "resources":
@@ -575,39 +594,141 @@ def _run_scope(
             if len(and_rows) < _AND_MIN_ROWS and elapsed_ms < _AND_MAX_MS:
                 try:
                     rows.extend(_fetch("or", ordered=False, timeout=_BODY_OR_TIMEOUT_S))
-                except (urllib.error.HTTPError, TimeoutError) as exc:
-                    if isinstance(exc, urllib.error.HTTPError) and not _is_statement_timeout(exc):
+                except OSError as exc:
+                    if not _is_timeout_failure(exc):
                         raise
                     rows.extend(_fetch("or", ordered=False, title_only=True))
         elif table == "message_feed":
             # Messages are OR-only (AND times out); use the robust OR.
-            rows.extend(_or_robust())
+            _extend_robust()
         elif table == "message_filters":
             # Thread-scoped messages: index-backed (schema/036), OR-only.
-            rows.extend(_or_robust())
+            _extend_robust()
         else:  # pragma: no cover - guarded by callers
             rows.extend(_fetch("or"))
     except urllib.error.HTTPError as exc:
-        errors.append(f"{table}: API error {exc.code} {exc.reason}")
+        errors.append(
+            _failure(table, _classify_failure(exc) or FAILURE_ERROR, _exc_detail(exc))
+        )
     except Exception as exc:  # URLError, JSON decode failure, socket errors
-        errors.append(f"{table}: {type(exc).__name__}: {exc}")
+        errors.append(
+            _failure(
+                table,
+                _classify_failure(exc) or FAILURE_ERROR,
+                f"{type(exc).__name__}: {exc}",
+            )
+        )
     return rows, errors
 
 
-def _is_statement_timeout(exc: urllib.error.HTTPError) -> bool:
-    """True when an HTTPError carries Postgres SQLSTATE 57014.
+# ---------------------------------------------------------------------------
+# Failure classification
+# ---------------------------------------------------------------------------
+#
+# One transport failure has exactly one meaning on the wire.  The vocabulary is
+# the corpus-wide taxonomy settled on ``banodoco/hivemind#3`` (amendment
+# ``P2``) so the lexical client here and the RPC client there name the same
+# condition with the same word:
+#
+#   * ``surface_missing`` — the deployed schema does not have the table,
+#     function or column this query needs (SQLSTATE ``42P01`` / ``42883`` /
+#     ``42703`` / ``3F000``, or the PostgREST schema-cache codes ``PGRST205`` /
+#     ``PGRST202``).  Retrying it is pointless; it needs a deploy, not a
+#     cheaper query shape.
+#   * ``timeout`` — the backend or the read hit its budget (SQLSTATE
+#     ``57014``, HTTP 408/504, ``TimeoutError``, ``URLError(TimeoutError)``).
+#   * ``error`` — anything else the scope could not serve.
 
-    PostgREST surfaces the backend statement timeout as HTTP 500 with the
-    SQLSTATE in the body — the query is valid, the backend just hit its 3s
-    statement budget.
+STATUS_OK = "ok"
+STATUS_PARTIAL = "partial"
+STATUS_ERROR = "error"
+
+FAILURE_SURFACE_MISSING = "surface_missing"
+FAILURE_TIMEOUT = "timeout"
+FAILURE_ERROR = "error"
+
+_FAILURE_LABELS = {
+    FAILURE_SURFACE_MISSING: "search surface missing (schema unapplied)",
+    FAILURE_TIMEOUT: "query timed out (not an empty result)",
+    FAILURE_ERROR: "search error",
+}
+
+# HTTP codes that mean "the gateway/read gave up", not "the request is wrong".
+_TIMEOUT_HTTP_CODES = frozenset({408, 504})
+
+_SURFACE_MISSING_RE = re.compile(
+    r"(42P01|42883|42703|3F000|PGRST20[25])"
+    r"|(relation|function|table|column|schema)\s+\"[^\"]+\"\s+does not exist",
+    re.IGNORECASE,
+)
+
+_TIMEOUT_TEXT_RE = re.compile(
+    r"57014|canceling statement due to statement timeout", re.IGNORECASE
+)
+
+
+def _http_error_body(exc: urllib.error.HTTPError) -> str:
+    """Return (and cache) the decoded response body of *exc*.
+
+    ``HTTPError.read`` is single-shot, and classification reads the body more
+    than once (SQLSTATE first, then the human-readable detail), so the first
+    read is cached on the exception object.
     """
-    if exc.code != 500:
-        return False
+    cached = getattr(exc, "_hivemind_body", None)
+    if isinstance(cached, str):
+        return cached
     try:
-        body = exc.read(800).decode("utf-8", errors="replace")
-    except Exception:  # pragma: no cover - defensive
-        return False
-    return '"57014"' in body or "canceling statement due to statement timeout" in body
+        raw = exc.read(2048)
+    except (OSError, ValueError):  # pragma: no cover - defensive: closed handle
+        return ""
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    setattr(exc, "_hivemind_body", text)
+    return text
+
+
+def _exc_detail(exc: BaseException) -> str:
+    """One-line, secret-free description of a transport failure."""
+    if isinstance(exc, urllib.error.HTTPError):
+        body = " ".join(_http_error_body(exc).split())[:200]
+        base = f"API error {exc.code} {exc.reason}"
+        return f"{base}: {body}" if body else base
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _classify_failure(exc: BaseException) -> str | None:
+    """Map *exc* to a wire failure kind, or None when it is not recognised.
+
+    ``None`` means "let the caller decide": a scope that cannot classify its
+    failure still reports it, as ``error``.
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        body = _http_error_body(exc)
+        if _SURFACE_MISSING_RE.search(body):
+            return FAILURE_SURFACE_MISSING
+        if exc.code in _TIMEOUT_HTTP_CODES or _TIMEOUT_TEXT_RE.search(body):
+            return FAILURE_TIMEOUT
+        return None
+    if isinstance(exc, TimeoutError):
+        return FAILURE_TIMEOUT
+    if isinstance(exc, urllib.error.URLError):
+        return FAILURE_TIMEOUT if isinstance(exc.reason, TimeoutError) else None
+    return None
+
+
+def _is_timeout_failure(exc: BaseException) -> bool:
+    """True when *exc* is a backend/read timeout rather than bad data."""
+    return _classify_failure(exc) == FAILURE_TIMEOUT
+
+
+def _failure(scope: str, kind: str, detail: str) -> dict[str, str]:
+    """Structured per-scope failure record carried in the JSON envelope."""
+    return {"scope": scope, "kind": kind, "detail": detail}
+
+
+def _failure_text(failure: dict[str, str]) -> str:
+    """Human-readable one-line rendering of a failure record."""
+    label = _FAILURE_LABELS.get(failure["kind"], failure["kind"])
+    return f"{failure['scope']}: {label}: {failure['detail']}"
 
 
 def _run_scopes(
@@ -623,10 +744,10 @@ def _run_scopes(
     author: str | None = None,
     thread: str | None = None,
     until: str | None = None,
-) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
-    """Run every scope in parallel; merge rows and per-scope errors."""
+) -> tuple[list[tuple[str, dict[str, Any]]], list[dict[str, str]]]:
+    """Run every scope in parallel; merge rows and name per-scope failures."""
     results: list[list[tuple[str, dict[str, Any]]]] = [[] for _ in scopes]
-    errors: list[list[str]] = [[] for _ in scopes]
+    errors: list[list[dict[str, str]]] = [[] for _ in scopes]
     kind_filters = kind_filters or {}
 
     def _work(index: int) -> None:
@@ -650,7 +771,13 @@ def _run_scopes(
             # A worker thread never propagates; record the failure so a dead
             # scope is a warning (or an error when every scope died), never a
             # silent empty success.
-            errors[index] = [f"{table}: {type(exc).__name__}: {exc}"]
+            errors[index] = [
+                _failure(
+                    table,
+                    _classify_failure(exc) or FAILURE_ERROR,
+                    f"{type(exc).__name__}: {exc}",
+                )
+            ]
 
     threads = [threading.Thread(target=_work, args=(i,)) for i in range(len(scopes))]
     for worker in threads:
@@ -661,7 +788,7 @@ def _run_scopes(
     rows: list[tuple[str, dict[str, Any]]] = []
     for batch in results:
         rows.extend(batch)
-    return rows, [message for batch in errors for message in batch]
+    return rows, [failure for batch in errors for failure in batch]
 
 
 # ---------------------------------------------------------------------------
@@ -1017,7 +1144,7 @@ def main(argv: list[str] | None = None) -> int:
         if kind_filter:
             kind_filters["resources"] = kind_filter
 
-    raw_rows, errors = _run_scopes(
+    raw_rows, failures = _run_scopes(
         scopes,
         sources=user_sources,
         since=args.since,
@@ -1031,8 +1158,15 @@ def main(argv: list[str] | None = None) -> int:
         thread=args.thread,
     )
 
-    if not raw_rows and errors:
-        output_json({"error": "; ".join(errors)}, args.out)
+    if not raw_rows and failures:
+        output_json(
+            {
+                "status": STATUS_ERROR,
+                "error": "; ".join(_failure_text(failure) for failure in failures),
+                "errors": failures,
+            },
+            args.out,
+        )
         return 2
 
     merged = _merge_results(
@@ -1043,8 +1177,10 @@ def main(argv: list[str] | None = None) -> int:
         offset=max(0, args.offset),
         sort=args.sort,
     )
-    if errors:
-        merged["warnings"] = errors
+    merged["status"] = STATUS_PARTIAL if failures else STATUS_OK
+    merged["errors"] = failures
+    if failures:
+        merged["warnings"] = [_failure_text(failure) for failure in failures]
     _annotate_paging(merged, max(1, args.limit), max(0, args.offset))
     output_json(merged, args.out)
     return 0

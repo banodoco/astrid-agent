@@ -1,4 +1,4 @@
-"""94-H: setup consumes the Release 16 manual route, not an installer."""
+"""94-H: setup consumes the Release 18 manual route, not an installer."""
 import copy
 import shlex
 from pathlib import Path
@@ -21,13 +21,13 @@ def guide(request):
 
 
 def test_no_target_guide_is_not_an_installer(guide):
-    branch = guide.split("**No target in Release 16 (Linux/CPU).**", 1)[1]
+    branch = guide.split("**No target in Release 18 (Linux/CPU).**", 1)[1]
     branch = " ".join(branch.split("For a closed Desktop", 1)[0].split())
     for phrase in (
         "`ladder.stopped_at` is `installed`",
         "`no_install_found`",
         "`next_action.who=person`",
-        "Managed ComfyUI install is not available in Release 16.",
+        "Managed ComfyUI install is not available in Release 18.",
         "manually install and start their own ComfyUI",
         "CPU mode on Linux without a GPU",
         "`available=false`",
@@ -47,7 +47,7 @@ def test_no_target_guide_is_not_an_installer(guide):
     assert "Lack of a GPU alone is not absence." in tail
     assert "for confirmed absence use the manual Linux/CPU route" in tail
     assert "not the managed engine instructions" in tail
-    assert "not a Release 16 setup fallback" in tail
+    assert "not a Release 18 setup fallback" in tail
     assert "Never rent a RunPod GPU automatically." in tail
 
 
@@ -68,7 +68,7 @@ def test_guide_matches_emitted_manual_action_and_recheck(
     assert action["who"] == "person" and action["argv"] is None
     assert action["alternative"]["available"] is False
     assert "requires_consent" not in action
-    assert "Managed ComfyUI install is not available in Release 16." in action["step"]
+    assert "Managed ComfyUI install is not available in Release 18." in action["step"]
     assert "CPU mode" in action["step"]
     assert " ".join(action["then_argv"][1:]) in guide
     parser = cli._parser()

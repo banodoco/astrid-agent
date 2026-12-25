@@ -450,6 +450,7 @@ def test_managed_result_leaves_one_output_file(
     )
 
     destination = output_root / "outputs" / "final.mp4"
+    assert hashlib.sha256(destination.read_bytes()).hexdigest() == payload["outputs"][0]["sha256"]
     assert [path for path in out.rglob("*")
             if path.is_file() and path.read_bytes() == original_bytes] == [destination]
     assert (destination.stat().st_dev, destination.stat().st_ino) == (

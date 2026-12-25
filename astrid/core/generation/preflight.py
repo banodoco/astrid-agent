@@ -669,10 +669,10 @@ def ladder_summary(ladder, *, url=None, installation=None):
 
 
 def _separate_copy():
-    # Release 16 has no qualified managed installer. A selected compute
+    # Release 18 has no qualified managed installer. A selected compute
     # witness is not installer availability; never construct install argv.
     return {"kind": "separate_copy", "owner": "plan-94", "available": False,
-            "step": "Managed ComfyUI install is not available in Release 16. "
+            "step": "Managed ComfyUI install is not available in Release 18. "
                     "For a separate copy, manually install and start your own ComfyUI."}
 
 
@@ -1267,10 +1267,6 @@ def validate_generation_request(
         CapabilityValidationError,
     )
 
-    if not isinstance(model, str) or not model.strip():
-        raise CapabilityValidationError(
-            "generation model must be a non-empty string"
-        )
     if not isinstance(mode, str) or not mode.strip():
         raise CapabilityValidationError(
             "generation mode must be a non-empty string"
@@ -1279,6 +1275,49 @@ def validate_generation_request(
         raise CapabilityValidationError(
             "generation execution must be one of the model's declared "
             "backends; provide execution='local' or execution='cloud'"
+        )
+    if execution == "codex" and (not isinstance(model, str) or not model.strip()):
+        # Catalog-free Codex: Codex drives its own image tool, so no
+        # catalog (model, mode) cell selects anything. Validate the mode
+        # and its required inputs directly; a supplied codex_model is the
+        # Codex model and is validated by the executor/backend.
+        codex_modes = ("t2i", "i2i", "edit", "inpaint", "outpaint", "upscale")
+        if modality is not None and modality != "image":
+            raise CapabilityValidationError(
+                f"Codex execution is an image backend, not a {modality} model"
+            )
+        if mode not in codex_modes:
+            raise CapabilityValidationError(
+                f"Codex mode {mode!r} is not available. "
+                f"Available modes: {', '.join(codex_modes)}"
+            )
+        codex_required = (
+            ("prompt",) if mode == "t2i" else ("prompt", "image_ref")
+        )
+        required = codex_required if required_features is None else required_features
+        request_inputs = inputs or {}
+        missing = [
+            feature
+            for feature in required
+            if _feature_is_missing(feature, request_inputs.get(feature))
+        ]
+        if missing:
+            joined = ", ".join(sorted(missing))
+            pronoun = "it" if len(missing) == 1 else "them"
+            raise CapabilityMissingInputError(
+                f"Codex mode {mode!r} requires: {joined}. "
+                f"Provide {pronoun} before admission and retry."
+            )
+        from types import SimpleNamespace
+
+        return None, SimpleNamespace(
+            requires=codex_required,
+            supports=codex_required,
+            backends={"codex": None},
+        )
+    if not isinstance(model, str) or not model.strip():
+        raise CapabilityValidationError(
+            "generation model must be a non-empty string"
         )
 
     try:

@@ -39,6 +39,7 @@ if __package__:
         M4_4A_PROVISIONAL_AGENT_REF,
         M4_4A_REQUIRED_AGENT_ANCESTORS,
         FIX17_BROWSER_LEGS,
+        FRESH_UPDATE_JOB_IDS,
         RELEASE13_WINDOWS_JOB_ID,
         RELEASE1_MODES,
         validate_job,
@@ -52,6 +53,7 @@ else:
         M4_4A_PROVISIONAL_AGENT_REF,
         M4_4A_REQUIRED_AGENT_ANCESTORS,
         FIX17_BROWSER_LEGS,
+        FRESH_UPDATE_JOB_IDS,
         RELEASE13_WINDOWS_JOB_ID,
         RELEASE1_MODES,
         validate_job,
@@ -1991,8 +1993,9 @@ def release1_manager_prerequisite(args: argparse.Namespace, evidence: Path) -> d
     if sys.platform == "linux":
         version = _manager_probe(["systemctl", "--user", "--version"], label="systemd --user")
         matched = re.search(r"\bsystemd\s+(\d+)\b", version)
-        if matched is None or int(matched.group(1)) < 254:
-            raise RuntimeError("Required native service manager systemd --user must be version 254 or newer")
+        # The Linux update worker no longer needs systemd-run --expand-environment=no (254); 249 is its floor.
+        if matched is None or int(matched.group(1)) < 249:
+            raise RuntimeError("Required native service manager systemd --user must be version 249 or newer")
         _manager_probe(["systemctl", "--user", "show-environment"], label="systemd --user session")
         manager = "systemd-user"
     elif sys.platform == "darwin":
@@ -3515,7 +3518,7 @@ def _execute_owned(args: argparse.Namespace, root: Path, data: Path,
         if not settled_sentinel["alive"]:
             raise RuntimeError("Unrelated sentinel exited before journey settlement")
         result["checks"]["unrelated_sentinel"] = "pass"
-        if (getattr(args, "job_id", None) in {"direct-linux-fresh", "direct-macos-fresh"}
+        if (getattr(args, "job_id", None) in FRESH_UPDATE_JOB_IDS
                 and args.leg == "fresh-install" and getattr(args, "mode", "direct") == "direct"):
             if __package__:
                 from . import journey_fresh_update

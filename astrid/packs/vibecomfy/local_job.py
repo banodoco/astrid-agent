@@ -658,3 +658,43 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
                         run_logs.declare(out, run_logs.LogDecl(
                             declaration.name, declaration.role, str(Path(run_logs.LOGS_DIR) / filename)))
             shutil.rmtree(job_dir, ignore_errors=True)
+
+
+#: Job inputs that name the shipped workflow of an entry-less (workflow-file) job.
+_WORKFLOW_INPUTS = ("source", "python")
+
+
+def run_dispatched_job(job: Mapping[str, Any]) -> dict[str, Any]:
+    """ComfyUI's half of a machine job the common runner dispatched to ``ComfyUIEngine.execute``.
+
+    The common runner (astrid.core.generation.local_job) has already verified the job file, its
+    admission and the selected engine; this only chooses ComfyUI's prepared, workflow-file or
+    named-entry path (Plan 12 E1).
+    """
+    from astrid.core.generation import entries
+
+    entry, inputs, out = job["entry"], dict(job["inputs"]), Path(job["out"])
+    common = {"align": job["align"], "code_approvals": job["code_approvals"],
+              "placement_class": job["placement_class"]}
+    local_admission = {"admit_build": job["admit_build"]} if job.get("admit_build") is not None else {}
+    task, attempt = job["task_identity"], job["attempt_identity"]
+    if job.get("execution") is not None:
+        return run_prepared_job(entry, inputs, dict(job["execution"]), dict(job["bindings"] or {}), out,
+                                task=task, attempt=attempt, mode=job.get("mode"), discovery=job["discovery"],
+                                **common, **local_admission)
+    # File inputs ride the job directory; they reach the run as its own file arguments.
+    if entry == "workflow":
+        shipped = next((inputs.pop(name) for name in _WORKFLOW_INPUTS if name in inputs), None)
+        if shipped is None:
+            raise JobFileError("a workflow-file job must ship its workflow")
+        files = {name: str(inputs.pop(name)) for name in ("managed_assets", "source_video") if name in inputs}
+        return run_owned_action(
+            Path(str(shipped)), out, task_identity=task, attempt_identity=attempt,
+            workflow_inputs=json.dumps(inputs, sort_keys=True), entry=None, **common, **files)
+    described = job.get("described")
+    if described is None:
+        raise JobFileError(f"entry {entry!r} is not available on this machine")
+    entries.bundle_path(described)  # the named entry ships its own bundle on this machine
+    files = {name: str(inputs.pop(name)) for name in ("managed_assets", "source_video") if name in inputs}
+    return run_named_entry(described, entry, inputs, files, out, task=task, attempt=attempt,
+                           mode=job.get("mode"), discovery=job["discovery"], **common, **local_admission)

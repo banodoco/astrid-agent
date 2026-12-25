@@ -813,3 +813,119 @@ def test_engine_custody_root_is_not_on_the_workspace_fuse_mount():
     for engine in ("comfyui",):
         assert not on_workspace(f"{rp.ENGINE_BASE}/{engine}")
     assert not on_workspace(rp.RunPodInstallation.root)
+
+
+# --- one bounded job on one claimed pod (the render worker's parent-owned seam) ---------------
+
+
+class JobOps:
+    """A pod agent whose one job exits after ``polls`` polls (never, when ``polls`` is None)."""
+
+    def __init__(self, polls=1, *, stop_state="cancelled", exit_code=0):
+        self.polls_left, self.stop_state, self.exit_code = polls, stop_state, exit_code
+        self.cancels: list[str] = []
+        self.started: list[str] = []
+
+    def job_start(self, command, *, job_id=None):
+        self.started.append(command)
+        return {"id": "job-1", "dir": "/jobs/job-1"}
+
+    def job_poll(self, job_id):
+        if self.cancels:
+            return {"id": job_id, "state": self.stop_state}
+        if self.polls_left is not None:
+            self.polls_left -= 1
+            if self.polls_left <= 0:
+                return {"id": job_id, "state": "exited", "exit_code": self.exit_code}
+        return {"id": job_id, "state": "running"}
+
+    def job_cancel(self, job_id):
+        self.cancels.append(job_id)
+        return {"id": job_id, "state": self.stop_state}
+
+
+def _no_sleep(_seconds):
+    return None
+
+
+def test_run_detached_job_returns_the_exit_record_without_stopping_a_finished_job():
+    ops = JobOps(polls=3, exit_code=7)
+
+    started, record = rp.run_detached_job(ops, "render", deadline_seconds=60, sleep=_no_sleep)
+
+    assert started["id"] == "job-1" and record["exit_code"] == 7
+    assert ops.cancels == []
+
+
+def test_run_detached_job_stops_and_confirms_the_job_on_cancellation():
+    ops = JobOps(polls=None)
+    calls = iter([False, False, True])
+
+    with pytest.raises(rp.JobCancelled):
+        rp.run_detached_job(ops, "render", deadline_seconds=60, cancelled=lambda: next(calls), sleep=_no_sleep)
+
+    assert ops.cancels == ["job-1"]
+
+
+def test_run_detached_job_stops_the_job_when_its_bound_elapses():
+    ops = JobOps(polls=None)
+    now = [0.0]
+
+    def clock():
+        now[0] += 10.0
+        return now[0]
+
+    with pytest.raises(rp.JobDeadlineExceeded):
+        rp.run_detached_job(ops, "render", deadline_seconds=25, clock=clock, sleep=_no_sleep)
+
+    assert ops.cancels == ["job-1"]
+
+
+def test_run_detached_job_never_reports_an_unproven_stop_as_a_clean_cancellation():
+    ops = JobOps(polls=None, stop_state="running")
+
+    with pytest.raises(rp.JobTerminationUnconfirmed):
+        rp.run_detached_job(ops, "render", deadline_seconds=60, cancelled=lambda: True, sleep=_no_sleep)
+
+    assert ops.cancels == ["job-1"]
+
+
+def test_ship_directory_extracts_a_digest_checked_archive_and_refuses_a_symlink(tmp_path):
+    class Pod:
+        def put(self, local, remote):
+            self.archive = Path(local).read_bytes()
+            self.remote = remote
+
+        def exec(self, command, timeout=600):
+            self.command = command
+            return 0, "", ""
+
+    tree = tmp_path / "tree"
+    (tree / "inner").mkdir(parents=True)
+    (tree / "inner" / "a.txt").write_text("a")
+    pod = Pod()
+
+    digest = rp.ship_directory(pod, tree, "/runs/r1", scratch=tmp_path / "scratch")
+
+    assert digest == _sha(pod.archive)
+    assert pod.remote == "/runs/r1.tar.gz" and digest in pod.command and "sha256sum -c" in pod.command
+    (tree / "escape").symlink_to("/etc/passwd")
+    with pytest.raises(rp.RemotePlacementError, match="symlink"):
+        rp.ship_directory(pod, tree, "/runs/r2", scratch=tmp_path / "scratch2")
+
+
+def test_fetch_file_requires_the_local_copy_to_equal_the_pods_digest(tmp_path):
+    class Pod:
+        def __init__(self, served):
+            self.served = served
+
+        def exec(self, command, timeout=600):
+            return 0, _sha(b"pod-bytes") + "  /remote/file\n", ""
+
+        def get(self, remote, local):
+            Path(local).write_bytes(self.served)
+
+    assert rp.fetch_file(Pod(b"pod-bytes"), "/remote/file", tmp_path / "ok") == _sha(b"pod-bytes")
+    with pytest.raises(rp.DigestMismatch):
+        rp.fetch_file(Pod(b"changed-in-transit"), "/remote/file", tmp_path / "bad")
+    assert not (tmp_path / "bad").exists()

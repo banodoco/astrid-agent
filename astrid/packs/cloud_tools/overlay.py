@@ -65,7 +65,7 @@ PROFILES_DIRNAME = "profiles"
 DEFAULT_COMFY_ROOT = "/comfy"
 #: The ComfyUI model roots an overlay may write into, relative to the mounted models Volume.
 MODEL_ROOTS = ("checkpoints", "clip", "clip_vision", "controlnet", "diffusion_models", "loras",
-               "model_patches", "sapiens2", "text_encoders", "vae")
+               "model_patches", "sapiens2", "text_encoders", "upscale_models", "vae", "audio_encoders")
 #: The engine image's own base packages: an overlay may never pin, replace or downgrade them.
 PROTECTED_PACKAGES = ("comfy-aimdo", "comfy-kitchen", "numpy", "torch", "torchaudio", "torchvision")
 #: ``uuid`` is in the standard library; custom nodes keep listing it as a dependency anyway.

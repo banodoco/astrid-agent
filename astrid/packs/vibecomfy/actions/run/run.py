@@ -832,7 +832,9 @@ def _after_outputs(spec: Any) -> Any:
         return None
     from astrid.core.generation import entries
 
-    row = next((r for r in entries.user_entries() if r["id"] == job["entry"] and r.get("hooks_declared")), None)
+    owner = job.get("owner")
+    row = next((r for r in entries.user_entries() if r["id"] == job["entry"] and r.get("hooks_declared")
+                and (owner is None or entries.owned_by(r, owner))), None)
     hooks = entries.entry_hooks(row) if row else {}
     if "after_outputs" not in hooks:
         raise AstridValueError(f"entry {job['entry']!r} declares no after_outputs hook")
@@ -1233,9 +1235,14 @@ def _run_and_settle(
             "inputs": {"values": workflow_input_bindings}, "warnings": [],
             "outputs": [{
                 "producer_output_id": f"{producer_run_id}:{row['ordinal']}",
-                "output_port": row["name"], "ordinal": row["ordinal"], "path": row["path"],
-                "media_type": row["media_type"], "bytes": (output_root / row["path"]).stat().st_size,
-                "sha256": hashlib.sha256((output_root / row["path"]).read_bytes()).hexdigest(),
+                "output_port": row["name"], "ordinal": row["ordinal"],
+                # Settle from the engine's own files so the ``artifacts`` inventory this
+                # run staged stays in place; the managed spool rebases these into
+                # ``outputs``. Reading them from ``artifacts`` moved that inventory away.
+                "path": sources[row["ordinal"]].relative_to(output_root).as_posix(),
+                "media_type": row["media_type"],
+                "bytes": sources[row["ordinal"]].stat().st_size,
+                "sha256": hashlib.sha256(sources[row["ordinal"]].read_bytes()).hexdigest(),
             } for row in outputs],
             "outcomes": {phase: {"status": "not_started" if phase == "publication" else "succeeded"}
                          for phase in ("execution", "retrieval", "verification", "publication")},

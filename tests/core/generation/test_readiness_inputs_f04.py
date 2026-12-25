@@ -206,6 +206,10 @@ def test_bound_down_human_target_never_switches_or_writes(monkeypatch, tmp_path)
 
 
 def test_no_wait_returns_the_exact_admission_receipt(monkeypatch):
+    # The cloud path resolves its provider credential before dispatch. The mocked
+    # _invoke never sends anything, so a dummy key satisfies the precondition
+    # without changing what this receipt test asserts.
+    monkeypatch.setenv('FAL_KEY', 'test-key')
     receipt = InvocationResult('generation.generate_image', 'executor', 'command', True,
                                kernel_task_id='task-1', kernel_run_id='run-1')
     calls = []

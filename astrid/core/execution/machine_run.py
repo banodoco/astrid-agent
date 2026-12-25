@@ -38,6 +38,16 @@ class MachineRunCancelled(MachineRunError):
     """The local run was cancelled; the remote job was stopped."""
 
 
+class MachineLifetimeUndeclared(MachineRunError):
+    """The job declares no positive finite ``max_lifetime_s``; no machine starts for it.
+
+    It lives here, beside ``MachineRunError``, because the generation.machine
+    protocol exists twice in a host: the copy the registry loads the host
+    adapter from, and the plain module every provider driver imports. Both
+    refuse an undeclared job with this one class.
+    """
+
+
 @dataclass(frozen=True)
 class MachineAttempt:
     """Host-admitted identity for one approved call (Plan 32 R18-1).

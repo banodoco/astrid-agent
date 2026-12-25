@@ -185,6 +185,17 @@ def _entry_help(description: dict[str, Any]) -> str:
              "Modes: " + ", ".join(description["modes"])]
     if description.get("license_notice"):
         lines.append(description["license_notice"])
+    if description.get("source") == "grouped":
+        lines.append("Owner: " + ", ".join(description.get("owners") or [description.get("pack")]))
+        for item in description["implementations"]:
+            marker = "*" if item["selected"] else " "
+            lines.append(f" {marker} {description['id']}@{item['id']}  {item['entry']}  engine={item['engine']}"
+                         f"  {item['availability']}" + (f": {item['reason']}" if item.get("reason") else ""))
+        problem = description.get("selection_error")
+        if problem:
+            lines.append(f"Selection: {problem['message']}")
+            if problem.get("fix"):
+                lines.append(f"  fix: {problem['fix']}")
     selected = description.get("mode")
     schemas = {selected: description} if selected else description.get("mode_descriptions", {})
     for mode, schema in schemas.items():
@@ -258,6 +269,24 @@ def _attached_workflow_endpoint(parsed: argparse.Namespace) -> str:
         raise ValueError(settings.ATTACHED_REFUSAL) from exc
 
 
+def _grouped_request(parsed: argparse.Namespace, values: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Resolve ``--entry TOOL[@IMPLEMENTATION]`` once, before any Runtime or provider is touched.
+
+    Returns the description the request continues with and the selection, which carries the
+    inputs renamed to the implementation's own ports. The tool's values go to the SDK unchanged:
+    it binds them by the same selection.
+    """
+    from astrid.core.generation import settings
+    from astrid.core.generation.entries import select_grouped, validate_grouped_inputs
+
+    pins = settings.read_snapshot(None).content.get('defaults', {})
+    selection = select_grouped(parsed.entry, kind=parsed.modality, mode=parsed.mode,
+                               engine=getattr(parsed, 'engine', None), pins=pins)
+    inputs = validate_grouped_inputs(selection, values)
+    return ({'id': selection['tool'], 'kind': selection['kind'], 'source': 'grouped',
+             'mode': selection['mode']}, {**selection, 'inputs': inputs})
+
+
 def _json_inputs(path: str) -> dict[str, Any]:
     def object_pairs(pairs):
         values = {}
@@ -319,7 +348,7 @@ def _parser(
         command.add_argument("--execution", action=_Once, help="Catalog execution backend, when explicitly selected.")
         command.add_argument(
             "--placement", action=_Once, default='auto', metavar="PLACEMENT",
-            help="auto (default), managed, a loopback ComfyUI URL, or runpod.",
+            help="auto (default), managed, a loopback ComfyUI URL, runpod or modal.",
         )
         command.add_argument("--approval-ref", action=_Once, metavar="DIGEST",
                              help="Host-issued approval digest for one paid per-call machine call; "
@@ -1021,8 +1050,10 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
                     description = describe_entry(parsed.workflow, mode=parsed.mode,
                         **({'intent': True} if parsed.intent else {}))
             else:
-                description = describe_entry(parsed.entry, mode=parsed.mode,
-                    **({'intent': True} if parsed.intent else {}))
+                from astrid.core.generation.entries import describe_grouped
+                description = (describe_grouped(parsed.entry, parsed.mode)
+                               or describe_entry(parsed.entry, mode=parsed.mode,
+                                                 **({'intent': True} if parsed.intent else {})))
         except (ValueError, KeyError) as exc:
             parser.error(str(exc))
         print(json.dumps(description, indent=2, sort_keys=True) if parsed.json
@@ -1119,12 +1150,19 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         from .entries import _EntryDiscovery
         discovery = timed_call("entry discovery", _EntryDiscovery)
 
+    selection = None
     if parsed.entry or parsed.inputs_json:
         try:
             from astrid.sdk.command_timing import timed_call
-            description, values = timed_call("entry lookup", discovery.resolve_entry_inputs,
-                selector, values,
-                mode=parsed.mode, kind=parsed.modality)
+
+            from .entries import grouped_rows_for
+            if parsed.entry and grouped_rows_for(selector):
+                # A grouped tool: the one selection every later step carries (describe, dry run, submission).
+                description, selection = timed_call("entry lookup", _grouped_request, parsed, values)
+            else:
+                description, values = timed_call("entry lookup", discovery.resolve_entry_inputs,
+                    selector, values,
+                    mode=parsed.mode, kind=parsed.modality)
         except (ValueError, KeyError, TypeError) as exc:
             if parser.json_errors:
                 from astrid.sdk.generation import GenerationInputError
@@ -1156,6 +1194,9 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
     }
     if parsed.entry:
         kwargs["entry"] = parsed.entry
+        if selection is not None:
+            # Submission re-resolves the tool and must land on what this command validated.
+            kwargs["expect_selection"] = selection['digest']
     else:
         kwargs["model"] = parsed.model
     for name in ("mode", "execution", "project", "out"):
@@ -1174,8 +1215,9 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         if discovery is not None:
             # An explicit entry is refused locally, with the invocation preflight a submission runs,
             # before a claimed machine is required. No facade or Runtime is touched on the way.
-            offline_request_preflight(selector, mode=kwargs.get('mode'), inputs=values,
-                                      discovery=discovery)
+            offline_request_preflight(
+                selection['entry'] if selection is not None else selector, mode=kwargs.get('mode'),
+                inputs=selection['inputs'] if selection is not None else values, discovery=discovery)
         _require_claimed_machine(parsed.placement)
     from .delivery import admitted_project, open_url_for
     admitted = None
@@ -1191,8 +1233,8 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         requirements = None
         if parsed.dry_run:
             from .entries import inspect_entry_inputs
-            row = discovery.find_entry(selector) if discovery is not None else None
-            requirements = inspect_entry_inputs(row, values)
+            row = discovery.find_entry(selection['entry'] if selection is not None else selector) if discovery is not None else None
+            requirements = inspect_entry_inputs(row, selection['inputs'] if selection is not None else values)
         if (parsed.dry_run and not (requirements and requirements.handle_ids)) or (_KIND_SPEC[parsed.modality].get('prompt_only_guard') and _prompt_only_video(
                 model=parsed.model, entry=parsed.entry, inputs=values)):
             # Let the facade refuse before opening a Runtime connection.

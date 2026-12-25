@@ -129,3 +129,53 @@ def test_codex_cli_forwards_provider_model(monkeypatch):
     assert captured["reasoning"] == "high"
     assert captured["prompt_mode"] == "verbatim"
     assert captured["extra_refs"] == [{"digest": "sha256:" + "a" * 64, "role": "shape guide"}]
+
+
+def test_codex_invocation_without_catalog_model_admits_and_binds(tmp_path):
+    captured = {}
+
+    class Tasks:
+        def create(self, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(ok=False, error={"message": "captured"}, data=None)
+
+    inputs = {"mode": "t2i", "execution": "codex", "prompt": "a boat", "count": 1}
+    cap = sdk.get_capability("generation.generate_image_codex", kind="executor")
+    _kernel_invoke(cap, kind="executor", project="project-id", inputs=dict(inputs), outputs={},
+                   _client=SimpleNamespace(tasks=Tasks()),
+                   storage_estimate={"scratch_bytes": 536870912, "output_bytes": 269484032})
+    assert captured["spec"]["params"] == inputs
+    assert "model" not in captured["spec"]["params"]
+
+    host = GenericPackHost(pack_roots=[Path("astrid/packs")], client=SimpleNamespace(get_object=lambda digest: b""))
+    host.discover()
+    record = host.capabilities[cap.id]
+    values = dict(inputs)
+    for port in record.definition.inputs:
+        if port.name not in values and port.default is not None:
+            values[port.name] = port.default
+    values.update(out=str(tmp_path / "outputs"), python_exec="python")
+    binding = expand_command(record.definition.command, record.definition.inputs, values,
+                             record.definition.metadata)
+    assert_provided_inputs_bound(binding, record.definition.inputs, values, record.definition.metadata)
+    assert "--model" not in binding.argv
+    assert "--codex-model" not in binding.argv
+    assert binding.argv[binding.argv.index("--prompt") + 1] == "a boat"
+
+
+def test_codex_public_invoke_without_catalog_model_dry_run():
+    result = sdk.invoke("generation.generate_image_codex", kind="executor", project="project-id",
+                        inputs={"mode": "t2i", "execution": "codex", "prompt": "a boat", "count": 1},
+                        dry_run=True)
+    assert result.ok
+
+
+def test_codex_public_invoke_without_model_still_requires_prompt_and_edit_ref():
+    from astrid.sdk.exceptions import CapabilityMissingInputError
+    with pytest.raises(CapabilityMissingInputError, match="prompt"):
+        sdk.invoke("generation.generate_image_codex", kind="executor", project="project-id",
+                   inputs={"mode": "t2i", "execution": "codex", "count": 1}, dry_run=True)
+    with pytest.raises(CapabilityMissingInputError, match="image_ref"):
+        sdk.invoke("generation.generate_image_codex", kind="executor", project="project-id",
+                   inputs={"mode": "edit", "execution": "codex", "prompt": "edit it", "count": 1},
+                   dry_run=True)
