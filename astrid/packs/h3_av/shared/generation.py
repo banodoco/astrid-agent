@@ -11,10 +11,10 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Mapping, TypedDict
+from typing import Any, Callable, Mapping, TypedDict
 
 from .engine_facts import facts
-from .timing import ContinuationTiming, frame_index, plan_continuation, smallest_h3_run_at_least
+from .timing import ContinuationTiming, SampledClock, frame_index, plan_continuation, smallest_h3_run_at_least
 
 
 class _BuilderSlotValues(TypedDict):
@@ -1117,6 +1117,7 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
         _binding_key,
         resolve_provider_parameters,
         validate_lowering_records,
+        validate_media_declaration,
         validate_socket_data,
         validate_socket_value,
     )
@@ -1126,6 +1127,7 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
     lowerings: list[dict[str, Any]] = []
     mask_claims: list[dict[str, Any]] = []
     parameters_by_owner: dict[str, Any] = {}
+    media: list[dict[str, Any]] = []
     assembly = {'arrangement': arrangement, 'frame_map': list(frame_map),
                 'lowerings': lowerings, 'mask_claims': mask_claims, 'parameters': parameters_by_owner,
                 'receipt_labels': _socket_receipt_labels(snapshot)}
@@ -1144,11 +1146,18 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
     for provider in providers:
         owner, fields = provider['id'], provider['fields']
         validate_lowering_records(owner, fields)
+        validate_media_declaration(owner, fields)
         implemented = {record['socket'] for record in fields.get('lowerings', ())}
         missing = set(fields.get('sockets', ())).intersection(SOCKET_OUTPUTS) - implemented
         if missing:
             raise ValueError(f"{owner}: selected socket {', '.join(sorted(missing))} has no lowering")
-        if not fields.get('lowerings') and not fields.get('mask_claims'):
+        declaration = fields.get('media')
+        if declaration is not None and declaration['exactness'] == 'soft':
+            kept = kept_audio_samples if declaration['wire_type'] == 'AUDIO' else kept_frames
+            if kept:
+                raise ValueError(f"{owner}: a soft media transform cannot feed a kept {'audio' if declaration['wire_type'] == 'AUDIO' else 'picture'} span; "
+                                 'declare it exact or leave the kept span out of the request')
+        if not fields.get('lowerings') and not fields.get('mask_claims') and declaration is None:
             continue
         parameters = resolve_provider_parameters(owner, fields,
             document['job_facts'].get('parameters', {}).get(owner, {}))
@@ -1160,6 +1169,8 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                     kept_frames=kept_frames, kept_audio_samples=kept_audio_samples,
                     path=f'{owner}.parameters.{name}')
         parameters_by_owner[owner] = parameters
+        if declaration is not None:
+            media.append({'provider': owner, **declaration})
         for record in fields.get('lowerings', ()):
             if record.get('branch') is not None and record['branch'] not in branch_ids:
                 raise ValueError(f"{owner}.{record['id']}: selected branch is absent")
@@ -1207,7 +1218,139 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                 raise ValueError(f'{owner}: mask strength must be between zero and one')
             mask_claims.append({'provider': owner, 'stream': claim['stream'],
                 'interval': parameters[claim['during']], 'strength': strength})
+    assembly['media'] = media
     return assembly
+
+
+# The media socket's runtime: a typed value passes through each declared
+# transform in provider order, and both ends are compared before the next
+# pass is dispatched. Retiming is only what the declaration and its time map say.
+MEDIA_PROPERTIES = {'IMAGE': ('fps', 'frames', 'width', 'height'),
+                    'AUDIO': ('sample_rate', 'channels', 'samples'),
+                    'LATENT': ('frames', 'width', 'height')}
+MEDIA_COUNT = {'IMAGE': 'frames', 'AUDIO': 'samples', 'LATENT': 'frames'}
+_MEDIA_SHAPE = ('width', 'height')
+
+
+@dataclass(frozen=True)
+class MediaValue:
+    """One typed media value and the properties both ends of a transform must agree on.
+
+    ``clock`` is the retiming the value currently carries (set by an emitting
+    transform); ``picks`` is the sampled slot an inverting transform returned
+    for each delivered frame.
+    """
+    wire_type: str
+    properties: Mapping[str, Any]
+    data: Any = None
+    clock: SampledClock | None = None
+    picks: tuple[int, ...] | None = None
+
+    def __post_init__(self):
+        names = MEDIA_PROPERTIES.get(self.wire_type)
+        if names is None:
+            raise ValueError(f'media wire {self.wire_type!r} must be one of {sorted(MEDIA_PROPERTIES)}')
+        if not isinstance(self.properties, Mapping) or set(self.properties) != set(names):
+            raise ValueError(f'{self.wire_type} media needs exactly the properties {list(names)}')
+        normal = {}
+        for name in names:
+            value = self.properties[name]
+            if name == 'fps':
+                if isinstance(value, bool) or not isinstance(value, (int, float, str, Fraction)):
+                    raise ValueError('media fps must be a positive number')
+                try:
+                    value = Fraction(str(value))
+                except (ValueError, ZeroDivisionError):
+                    raise ValueError('media fps must be a positive number') from None
+                if value <= 0:
+                    raise ValueError('media fps must be a positive number')
+            elif type(value) is not int or value < 1:
+                raise ValueError(f'media {name} must be a positive integer')
+            normal[name] = value
+        object.__setattr__(self, 'properties', normal)
+
+
+def _media_out_in(owner: str, entry: Mapping[str, Any], before: MediaValue,
+                  after: MediaValue) -> tuple[SampledClock | None, int | None, int | None]:
+    """The (clock, input frames, output frames) a declared retiming implies."""
+    time_map = entry['time_map']
+    if time_map == 'preserves':
+        if after.clock is not before.clock or after.picks is not None:
+            raise ValueError(f'{owner}: undeclared retiming: time_map preserves but the transform returned a time map')
+        return None, None, None
+    if time_map == 'emits':
+        clock = after.clock
+        if clock is None or clock is before.clock:
+            raise ValueError(f'{owner}: time_map emits but the transform returned no time map')
+        if before.clock is not None:
+            raise ValueError(f'{owner}: a retimed value cannot be retimed again; invert the earlier retiming first')
+        return clock, clock.canvas_frames, len(clock.reads) - clock.padding_frames
+    clock = before.clock
+    if clock is None:
+        raise ValueError(f'{owner}: time_map inverts but nothing was retimed, so there is no time map to invert')
+    if after.picks is None:
+        raise ValueError(f'{owner}: time_map inverts but the transform returned no inverse picks')
+    if after.clock is not None:
+        raise ValueError(f'{owner}: time_map inverts but the value still carries a time map')
+    try:
+        picks = clock.check_inverse(after.picks, path=f'{owner}.picks')
+    except ValueError as exc:
+        raise ValueError(f'{owner}: undeclared retiming: {exc}') from None
+    return clock, len(clock.reads) - clock.padding_frames, len(picks)
+
+
+def check_media_transform(owner: str, entry: Mapping[str, Any], before: MediaValue, after: MediaValue) -> None:
+    """Refuse a wrong wire, an undeclared retiming or an unsupported resize."""
+    wire = entry['wire_type']
+    for label, value in (('takes', before), ('returned', after)):
+        if value.wire_type != wire:
+            raise ValueError(f'{owner}: the media socket {label} {value.wire_type} but declares {wire}')
+    count, was, now = MEDIA_COUNT[wire], before.properties, after.properties
+    for name in MEDIA_PROPERTIES[wire]:
+        if name != count and now[name] != was[name]:
+            if name in _MEDIA_SHAPE:
+                raise ValueError(f'{owner}: unsupported resizing: {name} {was[name]} -> {now[name]}; the media socket keeps dimensions')
+            raise ValueError(f'{owner}: {name} {was[name]} -> {now[name]}; the media socket keeps {name}')
+    clock, source, delivered = _media_out_in(owner, entry, before, after)
+    if clock is None:
+        expected = was[count]
+    elif wire == 'AUDIO':
+        expected = Fraction(was[count] * delivered, source)
+        if expected.denominator != 1:
+            raise ValueError(f'{owner}: {was[count]} samples cannot follow a {source}->{delivered} frame time map exactly')
+        expected = int(expected)
+    else:
+        if was[count] != source:
+            raise ValueError(f'{owner}: the time map reads {source} {count} but the input has {was[count]}')
+        expected = delivered
+    if now[count] != expected:
+        kind = 'undeclared retiming' if clock is None else 'time map mismatch'
+        raise ValueError(f'{owner}: {kind}: {count} {was[count]} -> {now[count]}, declared time_map {entry["time_map"]} gives {expected}')
+
+
+def run_media_socket(assembly: Mapping[str, Any], *, at: str, value: MediaValue,
+                     transforms: Mapping[str, Callable[[MediaValue, Mapping[str, Any]], MediaValue]]) -> MediaValue:
+    """Pass ``value`` through every declared media transform for ``at``, in provider order.
+
+    Each hop is checked before the next runs, so a bad hop is refused before
+    the pass that would consume it is dispatched.
+    """
+    if at not in ('init', 'after_decode'):
+        raise ValueError(f"media socket position {at!r} must be init or after_decode")
+    if not isinstance(value, MediaValue):
+        raise ValueError('the media socket takes a MediaValue')
+    for entry in assembly.get('media', ()):
+        if entry['at'] != at or entry['wire_type'] != value.wire_type:
+            continue
+        owner = entry['provider']
+        if owner not in transforms:
+            raise ValueError(f'{owner}: the media socket has no transform to run at {at}')
+        result = transforms[owner](value, assembly.get('parameters', {}).get(owner, {}))
+        if not isinstance(result, MediaValue):
+            raise ValueError(f'{owner}: a media transform must return a MediaValue')
+        check_media_transform(owner, entry, value, result)
+        value = result
+    return value
 
 
 def _apply_socket_lowerings(assembly: Mapping[str, Any], socket: str, values: Mapping[str, Any], *,

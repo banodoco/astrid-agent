@@ -24,6 +24,11 @@ from referencing.exceptions import NoSuchResource, Unresolvable
 API_VERSION = 1
 SOCKETS = ('actions', 'conditioning', 'model', 'guider', 'sampler_wrap', 'loop', 'media')
 EXCLUSIVE_SOCKETS = ('guider', 'loop')
+# The media socket's typed declaration; each tuple is the schema's closed vocabulary.
+MEDIA_WIRES = ('IMAGE', 'AUDIO', 'LATENT')
+MEDIA_AT = ('init', 'after_decode')
+MEDIA_TIME_MAPS = ('emits', 'inverts', 'preserves')
+MEDIA_EXACTNESS = ('exact', 'soft')
 SURFACE = re.compile(r'^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$')
 QUALIFIED = re.compile(r'^[a-z][a-z0-9_-]*\.[a-z][a-z0-9_-]*$')
 
@@ -185,6 +190,29 @@ def validate_socket_value(value: Any, wire: str, label: str) -> None:
              or (wire == 'BOOLEAN' and type(value) is bool))
     if not valid:
         raise ValueError(f'{label}: literal value does not match {wire}; graph handles require a compiler source')
+
+
+def validate_media_declaration(owner: str, fields: Mapping[str, Any]) -> None:
+    """The media socket is a typed declaration; it never carries a node lowering.
+
+    The same wire enters and leaves the transform. ``time_map`` says whether it
+    emits a retiming, inverts one, or keeps the clock; ``exactness`` says whether
+    its pixels or samples are reproduced exactly or only approximately.
+    """
+    declared = 'media' in fields.get('sockets', ())
+    media = fields.get('media')
+    if not declared:
+        if media is not None:
+            raise ValueError(f'{owner}: a media declaration requires the media socket')
+        return
+    if not isinstance(media, Mapping) or set(media) != {'wire_type', 'at', 'time_map', 'exactness'}:
+        raise ValueError(f'{owner}: the media socket requires exactly wire_type, at, time_map and exactness')
+    for key, allowed in (('wire_type', MEDIA_WIRES), ('at', MEDIA_AT),
+                         ('time_map', MEDIA_TIME_MAPS), ('exactness', MEDIA_EXACTNESS)):
+        if media[key] not in allowed:
+            raise ValueError(f'{owner}: media {key} {media[key]!r} must be one of {list(allowed)}')
+    if any(row.get('socket') == 'media' for row in fields.get('lowerings', ())):
+        raise ValueError(f'{owner}: the media socket is executed from its declaration, not a node lowering')
 
 
 def validate_lowering_records(owner: str, fields: Mapping[str, Any]) -> None:
@@ -352,6 +380,7 @@ def assemble_snapshot(
         if len(set(sockets)) != len(sockets) or any(s not in SOCKETS for s in sockets):
             raise ValueError(f'{p.id}: invalid sockets')
         validate_lowering_records(p.id, p.fields)
+        validate_media_declaration(p.id, p.fields)
         for action in p.fields.get('actions', ()):
             if action.split('.', 1)[0] != p.provenance['pack']:
                 _refuse(p.id, action, 'preprocessing action must belong to its provider pack')
