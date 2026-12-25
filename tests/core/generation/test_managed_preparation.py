@@ -1672,3 +1672,156 @@ def test_installation_audit_probes_once_and_reads_each_pinned_source_once(monkey
     with pytest.raises(IntegrityError, match='revision differs from canonical pin'):
         prep._audit_installation(engine_runner._Runner(plan, context, adapter, deadline), receipt, plan.steps)
     assert prep.installation_audits == 2
+
+
+def _aligned_engine(tmp_path, monkeypatch, *, mutation=None, drift=False):
+    """Drive one managed align job on a real installed engine over the shared FakeContext.
+
+    ``mutation`` names the alignment command that changes the installed base: a
+    node restore (a dirty node receipt), an engine restart (a warm stamp under a
+    live supervisor), or a workflow requirement the installed base does not
+    hold. ``drift`` makes that mutation leave the base inconsistent with the
+    install receipt, which only a later audit can observe.
+    """
+    import sys
+    import types
+    from contextlib import nullcontext
+
+    from astrid.core.generation import engine_runner, entries, managed_preparation
+    from tests.core.generation.test_run_local import mod
+
+    fixture = _engine_fixture_module()
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    lockfile = scratch / 'managed-custom-nodes.lock'
+    receipt_path = fixture.ROOT + '/.astrid-engine/nodes.json'
+
+    class Context(fixture.FakeContext):
+        """The shared fake, serving this job's node receipt for the lock _prepare writes."""
+
+        def read_json(self, path, *, deadline):
+            if path == receipt_path:
+                lock = lockfile.read_bytes() if lockfile.exists() else b'\n'
+                return {'schema': 'astrid.managed-nodes-receipt.v1', 'dirty': mutation == 'node_restore',
+                        'lock_sha256': hashlib.sha256(lock).hexdigest(), 'packs': {}}
+            return super().read_json(path, deadline=deadline)
+
+    class Adapter(fixture.FakeAdapter):
+        def local_install_lock(self, root, *, deadline, cancelled=None, on_contention=None):
+            return nullcontext()
+
+    adapter, context = Adapter(), Context()
+    deadline = time.monotonic() + 45
+    context.deadline = deadline
+    plan = engine_runner.plan_install(context.recipe, root=fixture.ROOT, placement='local')
+    module = types.ModuleType('astrid.core.generation.engine_platforms')
+    module.platform_adapter = lambda key: adapter
+    module.LinuxPlatformAdapter = lambda key: adapter
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    engine_runner.install_engine(plan, context=context, adapter=adapter, deadline=deadline)
+    context.held = True  # the preparation holds the install lock the adapter granted
+
+    def drift_base():
+        context.sources[adapter.join(fixture.ROOT, 'runtime/ComfyUI')]['head'] = 'f' * 40
+
+    native, started, stops, invalidated = [], [], [], []
+    prep = ManagedEnginePreparation.__new__(ManagedEnginePreparation)
+    prep.task, prep.attempt, prep.mode = 'task', 'attempt', 'align'
+    prep.code_approvals, prep.placement_class = [], 'local'
+    prep.deadline, prep.cancelled = deadline, lambda: False
+    prep.device = prep.visibility = None
+    prep.root, prep.recipe = fixture.ROOT, context.recipe
+    prep.adapter, prep.context, prep.scratch = adapter, context, scratch
+    prep.logs_root = prep.on_phase = None
+    prep.uncertain = prep._preparing_engine = False
+
+    def native_step(program, *args, step='runtime_inspect'):
+        native.append(step)
+        if drift and step == {'node_restore': 'nodes_restore', 'changed_requirement': 'prepare'}.get(mutation):
+            drift_base()
+        return SimpleNamespace(stdout='{}', stderr='')
+
+    prep._native = native_step
+
+    def guard(workflow, runner, *, post):
+        prep._runtime_requirements = None
+        prep._runtime_launch_flags = []
+        prep._sync_packages = ['newpkg'] if mutation == 'changed_requirement' else []
+        prep._protected_packages = []
+
+    prep._guard_runtime = guard
+
+    def start_checked(runner):
+        started.append(runner)
+        runner.health = SimpleNamespace(healthy=True, object_info_sha256='d' * 64,
+                                        required_nodes_present=True, status='healthy')
+        return ('skipped', {}), ('skipped', {})
+
+    prep._start_checked_engine = start_checked
+    real_runner = engine_runner._Runner
+
+    def runner_factory(*args, **kwargs):
+        runner = real_runner(*args, **kwargs)
+        runner.launch_spec = lambda: {'argv': []}
+        runner.check_health = lambda: ('skipped', {})
+        runner.service_owner = 'supervisor-0'
+        return runner
+
+    monkeypatch.setattr(engine_runner, '_Runner', runner_factory)
+    manifest = {'engine': 'comfyui', 'base': None, 'models': [], 'extra': {'nodes': []},
+                'models_root': str(tmp_path / 'models')}
+    monkeypatch.setattr(managed_preparation, 'configured_models_root', lambda **kw: manifest['models_root'])
+    monkeypatch.setattr(managed_preparation, 'judge_declarations', lambda *args: (manifest, 'scratchpad'))
+    monkeypatch.setattr(entries, 'engine_table', lambda: {'comfyui': mod.ComfyUIEngine()})
+    monkeypatch.setattr(engine_runner, 'refresh_installed_launch', lambda *args, **kwargs: 'f' * 64)
+    if mutation == 'engine_restart':
+        from astrid.packs.runpod import control_plane
+
+        def stop_owned(*, deadline):
+            stops.append(deadline)
+            if drift:
+                drift_base()
+
+        context.service_client = SimpleNamespace(stop_owned=stop_owned)
+        monkeypatch.setattr(control_plane, 'install_stamp_exists', lambda root: True)
+        monkeypatch.setattr(control_plane, 'invalidate_install', lambda root, reason: invalidated.append(reason))
+
+    canonical = scratch / 'canonical/workflow.py'
+    canonical.parent.mkdir(parents=True)
+    canonical.write_text('# canonical CPU fixture')
+    source = tmp_path / 'workflow.json'
+    source.write_text('{}')
+
+    def run():
+        prep._prepare(source, execution_identity='execution', inputs={},
+                      canonical_workflow=SimpleNamespace(metadata={}, compile=lambda backend, *, run_inputs: {}),
+                      input_digests={})
+
+    return SimpleNamespace(prep=prep, run=run, native=native, started=started, stops=stops,
+                           invalidated=invalidated)
+
+
+def test_clean_alignment_audits_the_installation_once(tmp_path, monkeypatch):
+    """An alignment that changed nothing is attested by the one pass before it."""
+    lease = _aligned_engine(tmp_path, monkeypatch)
+    lease.run()
+    assert lease.prep.installation_audits == 1
+    assert 'nodes_restore' not in lease.native  # the clean lease ran no node restore
+
+
+@pytest.mark.parametrize('mutation', ['node_restore', 'engine_restart', 'changed_requirement'])
+def test_alignment_that_changed_the_installed_base_audits_again(tmp_path, monkeypatch, mutation):
+    """A node install, a restart or a changed requirement re-reads the base once more."""
+    lease = _aligned_engine(tmp_path, monkeypatch, mutation=mutation)
+    lease.run()
+    assert lease.prep.installation_audits == 2
+
+
+@pytest.mark.parametrize('mutation', ['node_restore', 'engine_restart', 'changed_requirement'])
+def test_alignment_mutation_that_drifted_the_base_fails_closed_before_the_engine(tmp_path, monkeypatch, mutation):
+    """The pass a mutation forces is the one that refuses a base the receipt no longer matches."""
+    lease = _aligned_engine(tmp_path, monkeypatch, mutation=mutation, drift=True)
+    with pytest.raises(IntegrityError, match='revision differs from canonical pin'):
+        lease.run()
+    assert lease.prep.installation_audits == 2  # the pass the mutation forced is the one that refused
+    assert lease.started == []                  # refused before the engine was started

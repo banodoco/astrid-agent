@@ -441,6 +441,10 @@ class ManagedEnginePreparation:
     # unless a mutation (node install, restart, changed requirement, dirty
     # marker) invalidates the recorded base and the job audits again.
     installation_audits = 0
+    # Whether the base an audit read still stands. Alignment runs after the
+    # first pass and clears this when it mutates, so the post-align
+    # attestation re-reads the base exactly when alignment changed it.
+    _installation_audit_current = False
 
     def __init__(self, *, task: str, attempt: str, mode: str, deadline: float, cancelled: Any, scratch: Path,
                  device: int | None = None, logs_root: Path | None = None, on_phase: Any = None,
@@ -827,7 +831,17 @@ class ManagedEnginePreparation:
                 runner.execute(step, readonly=True)
         if runner.locks != receipt.requirements_locks or runner.commits != receipt.source_commits:
             raise IntegrityError("managed installation evidence differs from its receipt")
+        self._installation_audit_current = True
         self.check()
+
+    def _note_installation_mutation(self) -> None:
+        """Record that alignment changed the installed base this job audits.
+
+        A node install, an engine restart, a changed requirement or a dirty
+        marker replaces what an earlier pass read, so the post-align
+        attestation reads the base again instead of trusting that pass.
+        """
+        self._installation_audit_current = False
 
     def _verify_alignment(self, workflow, runner, staged_digests, manifest, receipt):
         """Attest mutation results before executing the engine, and again after doctor."""
@@ -856,7 +870,11 @@ class ManagedEnginePreparation:
                 with suppress(Exception):
                     self.verification_seconds = getattr(self, "verification_seconds", 0.0) + time.monotonic() - started
         self._guard_runtime(workflow, runner, post=True)
-        self._audit_installation(runner, receipt, runner.plan.steps)
+        # One installation audit per job. The pass before alignment already
+        # read this base; only a mutation clears it, so an alignment that
+        # changed nothing is attested by that pass.
+        if not self._installation_audit_current:
+            self._audit_installation(runner, receipt, runner.plan.steps)
 
     def _begin_model_verification(self):
         from .model_verification import ModelVerification
@@ -1173,10 +1191,12 @@ print(json.dumps(compare_runtime(requirements,target=actual)))
                 # A recorded node receipt already attests this lock and every
                 # pack's commit: an unchanged warm lease runs no git and no pip.
                 return
+            self._note_installation_mutation()
             self._mark_nodes_receipt_dirty()
         if argv[0] in {"nodes", "prepare"}:
             from astrid.packs.runpod import control_plane
             if control_plane.install_stamp_exists(self.root):
+                self._note_installation_mutation()
                 control_plane.invalidate_install(self.root, "node_install")
                 # Packages/nodes can change under a live supervisor. Retire it
                 # through its authenticated client before the mutation starts.
@@ -1216,6 +1236,9 @@ print(json.dumps(compare_runtime(requirements,target=actual)))
                 "capsule_sha256": {str(path): expected for path, expected in self._canonical_members.items()},
                 "expected_requirements": self._runtime_requirements.to_dict() if self._runtime_requirements else None,
                 "sync_packages": self._sync_packages}
+            if self._sync_packages:
+                # Alignment installs packages the audited base does not hold.
+                self._note_installation_mutation()
             self.native_preparation = json.loads(self._native(native_preparation_program(), json.dumps(request),
                                                               step="prepare").stdout)
         else:
