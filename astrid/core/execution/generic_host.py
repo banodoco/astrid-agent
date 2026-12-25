@@ -7066,6 +7066,29 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             # The slot stays poisoned and occupied, as after any unverified release.
             self._latch_cleanup_uncertainty(f"{warm[0]} session failed to release after idle: {exc}")
 
+    def _job_inbox(self) -> Any:
+        """This host's job inbox, built once the pod publishes its directory (SP-3).
+
+        The protocol and its consumer live with the rented job's transport
+        (``astrid/packs/runpod/admitted_job.py``): the frame is what a job that
+        cannot start an interpreter hands over, and the host is the process that
+        performs the one admission. Hosts without a support root — and every host
+        whose inbox directory does not exist — have none.
+        """
+        consumer = self._job_inbox_consumer
+        if consumer is not None:
+            return consumer
+        support_root = self.job_inbox_support_root
+        if support_root is None:
+            return None
+        from astrid.packs.runpod.admitted_job import INBOX_DIRNAME, HostJobInbox
+
+        root = Path(support_root) / INBOX_DIRNAME
+        if not root.is_dir():
+            return None
+        self._job_inbox_consumer = consumer = HostJobInbox(root)
+        return consumer
+
     def prepare_wan_session(
         self, *, owner_dir: str | Path, root: str | Path, python: str | Path,
         source_digest: str, config_digest: str, readiness_timeout: float,

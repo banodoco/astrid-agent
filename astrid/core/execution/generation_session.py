@@ -729,29 +729,6 @@ class GenerationSessionMixin:
             self._waiting_for_work = False
             wake.set()
 
-    def _job_inbox(self) -> Any:
-        """This host's job inbox, built once the pod publishes its directory (SP-3).
-
-        The protocol and its consumer live with the rented job's transport
-        (``astrid/packs/runpod/admitted_job.py``): the frame is what a job that
-        cannot start an interpreter hands over, and the host is the process that
-        performs the one admission. Hosts without a support root — and every host
-        whose inbox directory does not exist — have none.
-        """
-        consumer = self._job_inbox_consumer
-        if consumer is not None:
-            return consumer
-        support_root = self.job_inbox_support_root
-        if support_root is None:
-            return None
-        from astrid.packs.runpod.admitted_job import INBOX_DIRNAME, HostJobInbox
-
-        root = Path(support_root) / INBOX_DIRNAME
-        if not root.is_dir():
-            return None
-        self._job_inbox_consumer = consumer = HostJobInbox(root)
-        return consumer
-
     def _serve_job_inbox(self) -> None:
         """Admit at most one job frame a caller published to this host (SP-3 claim 1).
 
