@@ -5,6 +5,7 @@ import json
 import pytest
 
 from astrid.core.execution import generic_host
+from astrid.core.execution import terminal_publication
 from astrid.core.execution.generic_host import RuntimeProtocolClient
 from astrid_runtime_client import WorkspaceClient
 from astrid_runtime_client.generated import ApiError
@@ -58,7 +59,7 @@ def test_runtime_refusal_ends_publication_loop_with_the_runtime_reason(settlemen
     """A Runtime RPC refusal is a verdict: the handshake fails closed, never spins."""
     case = settlement_case
     case.mode = "replay"
-    monkeypatch.setattr(generic_host, "_TERMINAL_RECONCILE_MAX_REFUSALS", 2, raising=False)
+    monkeypatch.setattr(terminal_publication, "TERMINAL_RECONCILE_MAX_REFUSALS", 2)
     refusals = []
 
     def transport(method, path, headers, body):

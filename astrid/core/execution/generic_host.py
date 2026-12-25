@@ -98,6 +98,7 @@ from astrid.core.execution import (
     measured_hivemind_custody,
     rented_render,
     retained_scratch,
+    terminal_publication as _terminal_publication,
 )
 from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
 from astrid.core.execution.storage_envelope import (
@@ -270,7 +271,6 @@ from astrid.core.execution.provider_route_grant import (
 )
 from astrid.core.execution.task_scope import TaskScopeUnresolved
 from astrid.core.execution.task_scope import spawn as spawn_task_scope
-from astrid.core.execution.terminal_publication import publish_before_cleanup
 from astrid.core.execution.terminal_result import serialize_terminal_result
 from astrid.core.execution.thumbnail_settlement import generation_thumbnail_outputs
 from astrid.core.execution.warm_hold import DEFAULT_IDLE_SECONDS, WarmHolds, WarmLease, idle_seconds
@@ -334,38 +334,6 @@ class _RuntimeOperationFailure(Protocol):
     """Writable metadata on coded exceptions from any Runtime client."""
 
     runtime_operation: str
-
-
-def _runtime_authority_refusal(error: BaseException, *, operation: str) -> str | None:
-    """Only a typed refusal of this authority is a lifecycle verdict."""
-    if isinstance(error, HostLeaseLost):
-        return str(error)
-    operation = getattr(error, "runtime_operation", operation)
-    code = getattr(error, "code", None)
-    if code in {"lease_fenced", "unauthorized", "forbidden"} or (
-            code == "not_found" and operation in {"task", "heartbeat", "settle", "fail"}):
-        return f"Runtime refused {operation}: {code}"
-    return None
-
-
-# The generated Runtime client raises a coded error only for an answer it
-# received; its transport faults carry one of these codes, and a host-side
-# failure carries none at all. Neither is a Runtime verdict.
-_RUNTIME_TRANSPORT_FAULT_CODES = frozenset({"transport_error", "transport_timeout"})
-
-
-def _runtime_publication_refusal(error: BaseException, *, operation: str) -> str | None:
-    """Name a Runtime answer that refused the operation, never a transport fault.
-
-    A coded error is the Runtime refusing this exact request. An unanswered or
-    unreadable RPC keeps the existing custody and replay behaviour instead.
-    """
-    code = getattr(error, "code", None)
-    if not isinstance(code, str) or not code or code in _RUNTIME_TRANSPORT_FAULT_CODES:
-        return None
-    status = getattr(error, "status", None)
-    suffix = f" (HTTP {status})" if isinstance(status, int) and status > 0 else ""
-    return f"Runtime refused {operation} with {code}{suffix}"
 
 
 class TerminalPublicationRejected(HostError):
@@ -628,10 +596,6 @@ _DEFAULT_EXECUTION_POLICY = ExecutionGuardPolicy()
 _LEASE_POLL_SECONDS = _DEFAULT_EXECUTION_POLICY.authority_window_seconds / 60
 _TERMINAL_RECONCILE_POLL_SECONDS = 0.25
 _TERMINAL_RECOVERY_MAX_ATTEMPTS = 5
-# A refused terminal publication is a Runtime verdict, not an outage: replaying
-# it can never settle the attempt. After this many refusals the reconcile loop
-# cedes one fenced failure carrying the Runtime's own reason.
-_TERMINAL_RECONCILE_MAX_REFUSALS = 5
 
 
 class HostCancelled(HostError):
@@ -3113,9 +3077,9 @@ def _interactive_review_authority(
                 validate()
             except Exception as exc:
                 unknown = (observe_fault("interactive_authority_exception", exc) if observe_fault
-                           else _runtime_authority_refusal(exc, operation="task") is None)
+                           else _terminal_publication.runtime_authority_refusal(exc, operation="task") is None)
                 if not unknown:
-                    raise HostLeaseLost(_runtime_authority_refusal(exc, operation="task")) from exc
+                    raise HostLeaseLost(_terminal_publication.runtime_authority_refusal(exc, operation="task")) from exc
             else:
                 if observe_fault:
                     observe_fault("interactive_authority_recovered", None)
@@ -5762,7 +5726,7 @@ class RuntimeProtocolClient:
                         return self._verify_terminal_evidence_readback(task_id, expected_result, None)
                     except Exception:
                         pass
-                reason = _runtime_authority_refusal(exc, operation=operation)
+                reason = _terminal_publication.runtime_authority_refusal(exc, operation=operation)
                 if reason is not None:
                     refusal = HostLeaseLost(reason)
                     refusal.code = getattr(exc, "code", None)
@@ -11371,8 +11335,8 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
             try:
                 result = self._handoff_settlement_call(operation, *args, **kwargs)
             except Exception as exc:
-                if _runtime_authority_refusal(exc, operation=("settle" if operation == self.client.settle else "fail")):
-                    record_publication_refusal(exc)
+                if refusals.record_authority_refusal(
+                        exc, operation=("settle" if operation == self.client.settle else "fail")):
                     raise terminal["error"] from exc
                 # The protocol adapter classifies mutation errors itself. Its
                 # raw errors may come from readback, which cannot prove rejection.
@@ -11518,43 +11482,10 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
             except Exception:  # noqa: BLE001 - diagnostics must not change attempt behavior
                 pass
 
-        def record_publication_refusal(error):
-            reason = _runtime_authority_refusal(error, operation="settle")
-            record_lease_diagnostic("publication_refused", error=error, verdict="lease_lost")
-            terminal.update(recorded=True, status="failed", settled=False, retain_spool=True,
-                            error=HostLeaseLost(reason), disposition="authority_refused")
-            terminal.pop("publication_pending", None)
-            terminal.pop("evidence_pending", None)
-
-        def cede_refused_publication(code, error, refusals):
-            """Surface a bounded Runtime refusal as this attempt's terminal verdict.
-
-            The Runtime answered and refused the frozen terminal publication, so
-            replaying it can never settle this attempt. One fenced, evidence-free
-            failure carries the Runtime's own reason as that verdict; the spool
-            stays as its recovery evidence, and a lost ACK is recorded instead of
-            re-entering the refusal it just bounded.
-            """
-            reason = (f"Runtime refused terminal publication after {refusals} attempts: "
-                      f"{code}: {error}")
-            record_lease_diagnostic("publication_refused", error=error, verdict="publication_refused")
-            terminal.setdefault("evidence_warnings", []).append(reason)
-            terminal["reconciliation_warning"] = reason
-            terminal.update(status="failed", settled=False, retain_spool=True,
-                            error=AstridError(reason, code=code),
-                            disposition="publication_refused")
-            try:
-                response = self._handoff_settlement_call(
-                    self.client.fail, str(data["id"]), lease_token, reason,
-                    retryable=False, attempt_id=exact_attempt, fence=exact_fence,
-                    structured_error={"code": "reconciliation_required"})
-            except Exception as exc:  # noqa: BLE001 - the recorded reason is the verdict
-                terminal["reporting_error"] = exc
-            else:
-                terminal["completion"] = response
-            terminal["recorded"] = True
-            print(f"generic host: ceded refused terminal publication for {data['id']}: {code}",
-                  file=sys.stderr, flush=True)
+        # Coded Runtime refusals of the frozen publication stay bounded (RS1.3b).
+        refusals = _terminal_publication.RefusalCustody(
+            terminal, record_lease_diagnostic, self._handoff_settlement_call, self.client.fail,
+            data, lease_token, exact_attempt, exact_fence)
 
         def ensure_failure(error):
             if (terminal.get("recorded") or terminal.get("evidence_pending")
@@ -11615,7 +11546,7 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
             record_lease_diagnostic(category if error is not None else "observing",
                                     current=current, error=error, condition=condition)
             operation = "heartbeat" if category.startswith("heartbeat") else "task"
-            refused = _runtime_authority_refusal(error, operation=operation) is not None
+            refused = _terminal_publication.runtime_authority_refusal(error, operation=operation) is not None
             if refused and not terminal.get("publication_pending"):
                 force_abort("timeout" if lifetime.expired() else "lease_lost")
             return not refused
@@ -11960,11 +11891,6 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
             """Retain exact publication replay until a Runtime verdict or explicit cancellation."""
             delay = _TERMINAL_RECONCILE_POLL_SECONDS
             announced_rejection = False
-            # Runtime answers that refused the frozen publication. A refusal is
-            # a verdict this host can surface but never settle by replaying, so
-            # the retry is bounded (RS1.3b). An unanswered RPC is a transport
-            # fault, not a refusal, and keeps the existing custody semantics.
-            refusals = 0
             # True once Runtime itself records this attempt's terminal verdict:
             # only then is the host-owned spool no longer needed for recovery.
             runtime_verdict = False
@@ -12057,15 +11983,10 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
                                             settled=terminal.get("pending_status") == "succeeded",
                                             settlement=response)
                 except Exception as exc:  # noqa: BLE001 - retain custody through Runtime outages
-                    if _runtime_authority_refusal(exc, operation="task"):
-                        record_publication_refusal(exc)
+                    if refusals.record_authority_refusal(exc):
                         break
-                    refusal = _runtime_publication_refusal(exc, operation="task")
-                    if refusal is not None:
-                        refusals += 1
                     terminal["reporting_error"] = exc
-                    if refusal is not None and refusals >= _TERMINAL_RECONCILE_MAX_REFUSALS:
-                        cede_refused_publication(refusal, exc, refusals)
+                    if refusals.note_refusal(exc):
                         break
                 if not terminal.get("recorded"):
                     time.sleep(delay)
@@ -13734,7 +13655,7 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
                     _terminal["ensure_failure"](_terminal["error"])
                 except BaseException as reporting_error:
                     _terminal["reporting_error"] = reporting_error
-            publish_before_cleanup(self._write_task_result, _terminal, pump_stop, pump_thread, cleanup_errors)
+            _terminal_publication.publish_before_cleanup(self._write_task_result, _terminal, pump_stop, pump_thread, cleanup_errors)
             if child_bridge is not None:
                 child_bridge.revoke()
                 with self._process_lock:
