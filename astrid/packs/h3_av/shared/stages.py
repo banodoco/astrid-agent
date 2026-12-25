@@ -331,6 +331,9 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
             from .generation import contribution_receipt_labels
             labels = contribution_receipt_labels(snapshot)
         view["contribution_receipt_labels"] = deepcopy(labels)
+        if assembly.get("media"):
+            # What each transform keeps exact and what it only approximates (soft).
+            view["media_transforms"] = deepcopy(assembly["media"])
     return view
 
 

@@ -594,10 +594,24 @@ def _validate_output_prefix(media: list[dict[str, Any]], duration: Any, *,
     raise H3RequestError("output.lead_in is valid only for a continuation; generation output must declare size")
 
 
+def _declared_passes(rows: Any, settings: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Admit the authored ``passes`` list as plain JSON, checked once against the shared settings."""
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, Mapping) for row in rows):
+        raise H3RequestError("passes must be a non-empty array of pass objects", field="passes",
+                             fix="Declare each pass as {id, init?, sampling?, denoise?, providers?, budget?, actions?, repeat?}")
+    try:
+        declared = json.loads(json.dumps(rows, allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        raise H3RequestError(f"passes must be plain JSON: {exc}", field="passes", fix="Use JSON values only") from exc
+    from .spec import resolve_declared_passes
+    resolve_declared_passes(declared, settings)
+    return declared
+
+
 def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] | None = None) -> H3Request:
     if "_derived_pass_view" in raw:
         raise H3RequestError("derived pass view cannot be executed: rebuild it from the full request")
-    _unknown(raw, {"version", "prompt", "duration", "media", "settings", "output"}, "request")
+    _unknown(raw, {"version", "prompt", "duration", "media", "settings", "output", "passes"}, "request")
     if raw.get("version") != 2: raise H3RequestError("version must be 2")
     prompt = raw.get("prompt")
     if isinstance(prompt, list) and prompt and all(isinstance(segment, Mapping) for segment in prompt):
@@ -852,6 +866,8 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
                 location = f"prompt[{index}].text: " if isinstance(prompt, list) else ""
                 raise H3RequestError(f"{location}<{kind} {ordinal}> names no reference; placed items and guides have no prompt tags")
     value = {"version": 2, "prompt": prompt, "duration": duration, "media": occurrences, "settings": settings, "profile": PROFILE, "output_count": 1}
+    if "passes" in raw:
+        value["passes"] = _declared_passes(raw["passes"], settings)
     value["canvas"] = {"width": width, "height": height}
     if lead_in != DEFAULT_LEAD_IN:
         value["output"] = {"lead_in": lead_in}

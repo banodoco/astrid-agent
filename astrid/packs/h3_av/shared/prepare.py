@@ -762,7 +762,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
         placed=tuple(placed), grants=tuple(grants), conditioning=tuple(conditioning), prompt=prompt,
         model={"base": settings.get("model"), "adapters": [settings["adapter"]] if settings.get("adapter") else []},
         sampling={**{key: val for key, val in settings.items() if key not in {"model", "adapter"}}, "seed": pass_seed},
-        passes=({"id": "pass-1"},),
+        passes=tuple(value["passes"]) if value.get("passes") else ({"id": "pass-1"},),
         branches=({"id": "omni", "encoder": "Omni"},)))
     # Keep historical no-guide jobs byte-compatible.
     job.pop("guides", None)

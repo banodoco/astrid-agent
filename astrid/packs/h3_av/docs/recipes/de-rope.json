@@ -1,0 +1,93 @@
+{
+  "template": {
+    "namespace": "h3",
+    "name": "de-rope",
+    "purpose": "Generate a clip, then re-denoise a time-stretched copy of its fast motion and recover the real length. Needs the mainodes_derope provider pack installed and admitted by the host.",
+    "holes": [
+      {
+        "name": "duration",
+        "type": "number",
+        "help": "Total output duration in seconds.",
+        "source": {
+          "set": "duration"
+        }
+      },
+      {
+        "name": "prompt",
+        "type": "string",
+        "help": "Describe the action and sound; the second pass re-denoises the same clip.",
+        "source": {
+          "set": "prompt"
+        }
+      },
+      {
+        "name": "denoise_start",
+        "type": "number",
+        "help": "Where the second pass starts on the noise schedule, above 0 and at most 1; lower keeps more of the first pass.",
+        "source": {
+          "set": "denoise_start"
+        }
+      },
+      {
+        "name": "max_frames",
+        "type": "integer",
+        "help": "The most frames the stretched second pass may sample. A stretch can run well past the clip: the dry run shows the planned frames against this ceiling.",
+        "source": {
+          "set": "max_frames"
+        }
+      },
+      {
+        "name": "max_model_calls",
+        "type": "integer",
+        "help": "The most model calls the second pass may make; this is the ceiling you consent to.",
+        "source": {
+          "set": "max_model_calls"
+        }
+      }
+    ]
+  },
+  "request": {
+    "version": 2,
+    "duration": {
+      "$hole": "duration"
+    },
+    "prompt": {
+      "$hole": "prompt"
+    },
+    "media": [],
+    "settings": {},
+    "passes": [
+      {
+        "id": "base"
+      },
+      {
+        "id": "derope",
+        "init": {
+          "pass": "base",
+          "output": "decoded"
+        },
+        "denoise": {
+          "start": {
+            "$hole": "denoise_start"
+          }
+        },
+        "budget": {
+          "max_frames": {
+            "$hole": "max_frames"
+          },
+          "max_model_calls": {
+            "$hole": "max_model_calls"
+          }
+        },
+        "actions": [
+          {
+            "id": "jerk",
+            "action": "mainodes_derope.jerk_oracle",
+            "after": "base",
+            "emits": "hold_map"
+          }
+        ]
+      }
+    ]
+  }
+}

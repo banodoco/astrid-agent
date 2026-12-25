@@ -84,6 +84,8 @@ points, not snippets to copy into the skill:
 - [fixed-audio-redub](recipes/fixed-audio-redub.json): edit a mouth against a
   supplied audio slice; [shot-fixed-audio-redub](recipes/shot-fixed-audio-redub.json)
   gets the source occurrence, line and selected voice slice from a shot plan.
+- [de-rope](recipes/de-rope.json) and [refine](recipes/refine.json): two passes in
+  one job; de-rope needs the mainodes_derope pack, refine nothing extra.
 
 Recipes are JSON files with a `template` and a v2 `request`; each hole marker
 is a whole value, `{"$hole": "name"}`. Fill `--set NAME=JSON` with JSON values,
@@ -101,3 +103,17 @@ resolved assets, boundaries and warnings. `--write FILE` saves a filled request;
 reopen it through normal request admission with the same asset map before
 submitting through the same entry without `--dry-run` when ready. A dry run proves admission, not visual or voice quality. A submission without `--dry-run` waits; if you admit with `--no-wait`, follow each task with `astrid tasks follow <task> --project <P>` in the background instead of polling `astrid tasks show`, so a failed job is never missed. H3 inference
 requires a qualified RunPod worker; see [compute profiles](../../../../docs/reference/compute-profiles.md).
+
+## Passes, budgets and soft audio
+
+A request may declare `passes[]`: ordered sampler runs in one job. A later pass
+starts from an earlier pass's latent or decoded output, may re-denoise from a
+later point on the schedule, and may run a provider's action on an earlier
+pass's output. A provider comes from an installed pack the host admits; using
+one edits nothing in H3. Edits and continuations still take two jobs: declared
+passes refuse them. In the dry run, `build_plan.resolved_job_view.budget` lists
+each pass's ceiling of frames and model calls against its planned work, and
+`build_plan.resolved_job_view.media_transforms` marks each transform exact or
+soft. A stretch can grow a pass far past the clip: set the ceiling you will pay
+for. Kept frames come from the source; recovered audio is soft, an approximation
+of the first pass's sound, so listen to it before use.

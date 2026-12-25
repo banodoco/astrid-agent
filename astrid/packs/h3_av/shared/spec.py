@@ -81,7 +81,7 @@ class SamplingPass:
 # the model and its adapters stay shared because one graph loads one model.
 PASS_SAMPLING_FIELDS = ("seed", "steps", "sampler", "scheduler")
 PASS_INIT_OUTPUTS = ("latent", "decoded")
-PASS_RECORD_FIELDS = frozenset({"id", "init", "sampling", "providers", "budget", "actions", "repeat"})
+PASS_RECORD_FIELDS = frozenset({"id", "init", "sampling", "denoise", "providers", "budget", "actions", "repeat"})
 PASS_BUDGET_FIELDS = ("max_frames", "max_model_calls")
 PASS_REPEAT_FIELDS = ("count", "carry")
 MAX_REPEAT_COUNT = 16  # windows one pass may run as; each is a full sampler run
@@ -140,6 +140,7 @@ class DeclaredPass:
     budget: Mapping[str, int] | None = None  # consented ceiling: max_frames, max_model_calls
     actions: tuple[PassAction, ...] = ()  # run before this pass, each after an earlier pass
     repeat: PassRepeat | None = None  # the last pass may run as bounded overlapping windows
+    denoise: Mapping[str, Any] | None = None  # {start} or {knots}: the schedule this pass samples from
 
     def record(self) -> dict[str, Any]:
         row = {"id": self.id,
@@ -152,6 +153,8 @@ class DeclaredPass:
             row["actions"] = [action.record() for action in self.actions]
         if self.repeat is not None:
             row["repeat"] = self.repeat.record()
+        if self.denoise is not None:
+            row["denoise"] = dict(self.denoise)
         return row
 
 
@@ -234,6 +237,15 @@ def resolve_declared_passes(records: Any, shared: Mapping[str, Any]) -> tuple[De
                 or len(set(providers)) != len(providers)):
             _fail("pass_providers", f"{path}.providers must list distinct provider ids", f"{path}.providers",
                   "Name each provider once, or omit providers to apply none in this pass")
+        denoise = None
+        if "denoise" in row:
+            from .generation import resolve_denoise
+            try:
+                resolve_denoise(row["denoise"], steps={**shared, **sampling}["steps"])
+            except ValueError as exc:
+                _fail("pass_denoise", f"{path}.denoise: {exc}", f"{path}.denoise",
+                      "Declare denoise as {start: 0.55} or as one descending knot per step")
+            denoise = dict(row["denoise"])
         budget = None
         if "budget" in row:
             budget = row["budget"]
@@ -295,7 +307,7 @@ def resolve_declared_passes(records: Any, shared: Mapping[str, Any]) -> tuple[De
             row["id"], resolved_init,
             {**{key: shared[key] for key in PASS_SAMPLING_FIELDS if key in shared}, **sampling},
             tuple(key for key in PASS_SAMPLING_FIELDS if key in sampling), tuple(providers),
-            budget, tuple(parsed_actions), repeat))
+            budget, tuple(parsed_actions), repeat, denoise))
     return tuple(result)
 
 

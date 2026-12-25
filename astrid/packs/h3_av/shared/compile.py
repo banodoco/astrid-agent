@@ -1548,7 +1548,7 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
     from vibecomfy.templates import node
     from vibecomfy.workflow_context import bind_workflow, reset_workflow
 
-    from .generation import _apply_socket_lowerings
+    from .generation import _apply_socket_lowerings, lower_pass_sigmas, resolve_denoise
     from .windows import plan_windows
 
     if state.get('still_canvas'):
@@ -1625,13 +1625,15 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
                     for row in sockets.get('lowerings', ()) if row['provider'] in declared.providers]}
                 model = _apply_socket_lowerings(pass_sockets, 'model', {'model': model_source},
                                                 anchor='before_sample')['model']
-                if (declared.sampling['steps'] == shared['steps']
+                if (declared.denoise is None and declared.sampling['steps'] == shared['steps']
                         and declared.sampling['scheduler'] == shared['scheduler'] and model == model0):
                     sigmas = Handle(schedule_id, 0, 'SIGMAS')
                 else:
-                    sigmas = BasicScheduler(model=model, scheduler=declared.sampling['scheduler'],
-                                            steps=declared.sampling['steps'], denoise=1.0,
-                                            _id=f'schedule::{window_id}').out('SIGMAS')
+                    steps = declared.sampling['steps']
+                    sigmas = lower_pass_sigmas(
+                        model=model, scheduler=declared.sampling['scheduler'], steps=steps,
+                        denoise=resolve_denoise(declared.denoise, steps=steps),
+                        video_shift=shared.get('video_shift', 12.0), node_id=f'schedule::{window_id}').out('SIGMAS')
                 if declared.sampling['sampler'] == shared['sampler']:
                     selected = Handle(sampler_id, 0, 'SAMPLER')
                 else:

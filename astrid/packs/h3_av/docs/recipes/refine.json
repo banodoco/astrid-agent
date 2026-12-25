@@ -1,0 +1,74 @@
+{
+  "template": {
+    "namespace": "h3",
+    "name": "refine",
+    "purpose": "Generate a clip, then re-denoise its decoded picture and sound in a second pass from a later point on the schedule, with its own seed.",
+    "holes": [
+      {
+        "name": "duration",
+        "type": "number",
+        "help": "Total output duration in seconds.",
+        "source": {
+          "set": "duration"
+        }
+      },
+      {
+        "name": "prompt",
+        "type": "string",
+        "help": "Describe the action and sound; both passes read the same prompt.",
+        "source": {
+          "set": "prompt"
+        }
+      },
+      {
+        "name": "denoise_start",
+        "type": "number",
+        "help": "Where the second pass starts on the noise schedule, above 0 and at most 1; lower keeps more of the first pass.",
+        "source": {
+          "set": "denoise_start"
+        }
+      },
+      {
+        "name": "refine_seed",
+        "type": "integer",
+        "help": "Non-negative seed for the second pass; the first pass keeps the shared seed.",
+        "source": {
+          "set": "refine_seed"
+        }
+      }
+    ]
+  },
+  "request": {
+    "version": 2,
+    "duration": {
+      "$hole": "duration"
+    },
+    "prompt": {
+      "$hole": "prompt"
+    },
+    "media": [],
+    "settings": {},
+    "passes": [
+      {
+        "id": "base"
+      },
+      {
+        "id": "refine",
+        "init": {
+          "pass": "base",
+          "output": "decoded"
+        },
+        "sampling": {
+          "seed": {
+            "$hole": "refine_seed"
+          }
+        },
+        "denoise": {
+          "start": {
+            "$hole": "denoise_start"
+          }
+        }
+      }
+    ]
+  }
+}
