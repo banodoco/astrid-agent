@@ -298,6 +298,10 @@ def test_audio_facade_is_symmetric_and_forwards_resolved_inputs(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    # The cloud path resolves its provider credential before dispatch; the mocked
+    # invoke below never sends anything, so a dummy key satisfies the precondition
+    # without changing any assertion.
+    monkeypatch.setenv("FAL_KEY", "test-key")
     import astrid
     import astrid.sdk as sdk
     from astrid.core.generation import GENERATION_RESULT_KEY
