@@ -55,7 +55,11 @@ def environment(source: Path, work: Path) -> dict[str, str]:
     env.update(PYTHONPATH=str(source), PYTHONDONTWRITEBYTECODE="1",
                ASTRID_RUNTIME_DATA_ROOT=str(work / "data"),
                ASTRID_REMOTION_PROJECT_DIR=str(source / "remotion"),
-               ASTRID_TIMELINE_SCHEMA_PYTHONPATH=str(schema))
+               ASTRID_TIMELINE_SCHEMA_PYTHONPATH=str(schema),
+               # The disposable source tree carries no ``.git``, so the host
+               # launcher would otherwise infer the installed profile and run
+               # the installed registry validation; this is a source checkout.
+               ASTRID_HOST_EXECUTION_PROFILE="source")
     return env
 
 
@@ -262,6 +266,34 @@ def serve(work: Path) -> None:
     subprocess.run([sys.executable, str(ROOT / "scripts/gen_element_catalog.py")],
                    cwd=ROOT, check=True, stdout=sys.stderr)
     (work / "discovery.json").write_text(json.dumps(descriptor, indent=2))
+    # The host runs in-process here, so this process is the launch owner and
+    # must publish the production Remotion launch proof itself: there is no
+    # separate ``--defer-remotion-validation`` host launch to carry it, and a
+    # proof runner that only supplies environment variables cannot qualify.
+    # Mirror tests/helpers/remotion_validation: one standalone context, an
+    # absolute Node, and no loader or interpreter-startup overrides (which the
+    # runtime refuses; ``environment()`` above injects PYTHONDONTWRITEBYTECODE).
+    from astrid.core.env_vars import ASTRID_NODE_EXECUTABLE
+    from astrid.core.rendering.remotion_runtime import prepare_remotion_validation
+    from tests.helpers.remotion_validation import _LOADER_INTERPRETER_OVERRIDES
+
+    validation_environment = {
+        name: value for name, value in os.environ.items()
+        if not name.startswith(("DYLD_", "LD_"))
+        and name not in _LOADER_INTERPRETER_OVERRIDES
+        and name != "PYTHONDONTWRITEBYTECODE"
+    }
+    validation_environment[ASTRID_NODE_EXECUTABLE] = str(
+        Path(validation_environment[ASTRID_NODE_EXECUTABLE]).expanduser().resolve(strict=True))
+    reference = prepare_remotion_validation(
+        artifact_directory=work / "remotion-validation",
+        host_environment=validation_environment,
+        python_executable=sys.executable,
+        launch_id=secrets.token_hex(16),
+        contexts={"standalone": dict(validation_environment)},
+    )
+    os.environ.update(validation_environment)
+    os.environ.update(reference)
     daemon = new_runtime_daemon(work / "realm", support_root=work / "support",
                                 authoring_profile="astrid").start()
     host = None
