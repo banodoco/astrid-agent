@@ -1068,7 +1068,7 @@ class AuthenticatedCleanupActor:
         except BaseException as error:
             try:
                 retained.close()
-            except BaseException as close_error:
+            except (OSError, RuntimeError) as close_error:
                 error.add_note(f"native peer close also failed: {close_error}")
             raise
 
@@ -1091,10 +1091,36 @@ class AuthenticatedCleanupActor:
     def __exit__(self, _kind, primary, _tb) -> None:
         try:
             self.close()
-        except BaseException as close_error:
+        except (OSError, RuntimeError) as close_error:
             if primary is None:
                 raise
             primary.add_note(f"native peer close also failed: {close_error}")
+
+
+def verify_control_peer(actor: AuthenticatedCleanupActor | None, frame: Mapping[str, object]) -> None:
+    """Refuse host-control work that is not from the retained original Runtime peer."""
+    if actor is None or not sys.platform.startswith("linux"):
+        return
+    verified = actor.verify()
+    if frame.get("command") == "prepare_local_execution":
+        owner = frame.get("runtime_owner")
+        if not isinstance(owner, Mapping) or any(
+                owner.get(key) != verified.get(key) or type(owner.get(key)) is not type(verified.get(key))
+                for key in ("pid", "uid", "birth_id")):
+            raise CustodyError("local preparation is not from original Runtime peer")
+
+
+def release_control_peer(actor: object, error: BaseException | None) -> BaseException | None:
+    """Close the retained peer, folding a close failure into the caller's control error."""
+    if not isinstance(actor, AuthenticatedCleanupActor):
+        return error
+    try:
+        actor.close()
+    except (OSError, RuntimeError) as close_error:
+        if error is None:
+            return close_error
+        error.add_note(f"native peer close also failed: {close_error}")
+    return error
 
 
 class RetainedChildActor:

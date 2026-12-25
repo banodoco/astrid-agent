@@ -60,6 +60,7 @@ from runtime_protocol.errors import ConflictError
 
 from astrid.core.execution import execution_contract_helpers as _contract_helpers
 from astrid.core.execution import machine_host_custody as _machine_host_custody
+from astrid.core.execution import optional_packages as _optional_packages
 from astrid.core.execution.execution_contract_helpers import (
     _admitted_spec_envelope,
     _assert_verified_placement_binding,
@@ -7843,7 +7844,7 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
             required_packages = record.matrix.get("required_packages") or record.definition.metadata.get(
                 "required_packages", adapter.required_packages
             )
-            missing_packages = [package for package in (required_packages or ()) if importlib.util.find_spec(str(package)) is None]
+            missing_packages = _optional_packages.unavailable_packages(required_packages or ())
             checks["packages"] = {"ok": not missing_packages, "missing": missing_packages}
             # Only the final Remotion compositor needs the JavaScript render
             # tree. Other rendering-pack executors are offline Python/FFmpeg
@@ -17032,35 +17033,20 @@ class LocalExecutionPreparation:
             return {**abort_bound, "status": "unresolved", "custody_capabilities": self.known_custody_capabilities(),
                     "error_code": "cleanup_unresolved"}
 
-    @staticmethod
-    def _verify_linux_control_peer(actor, frame: Mapping[str, Any]) -> None:
-        """Authenticate the retained original Runtime before dispatching work."""
-        verified = actor.verify()
-        if frame.get("command") == "prepare_local_execution":
-            owner = frame.get("runtime_owner")
-            if not isinstance(owner, Mapping) or any(
-                    owner.get(k) != verified.get(k) or type(owner.get(k)) is not type(verified.get(k))
-                    for k in ("pid", "uid", "birth_id")):
-                raise HostError("local preparation is not from original Runtime peer")
-
     def serve_control(self, descriptor: int) -> threading.Thread:
         if descriptor < 3:
             raise HostError("local host-control descriptor is invalid")
         def serve():
+            from astrid.core.execution import custody_broker as custody_module
             control = socket.socket(fileno=descriptor)
-            actor = None
             try:
-                from astrid.core.execution import custody_broker as custody_module
-
                 # This is the retained Runtime relay -> host channel. It does
                 # not authenticate B; it pins the real relay peer so protected
                 # relay designation/transition evidence can be checked later.
-                actor = custody_module.AuthenticatedCleanupActor.private_peer(control)
-                self._retained_relay_actor = actor
+                self._retained_relay_actor = custody_module.AuthenticatedCleanupActor.private_peer(control)
                 while True:
                     frame = _read_activation_frame(control, limit=1024 * 1024)
-                    if sys.platform.startswith("linux"):
-                        self._verify_linux_control_peer(actor, frame)
+                    custody_module.verify_control_peer(self._retained_relay_actor, frame)
                     if frame.get("command") == "abort_local_execution":
                         # Every cleanup protocol owns the CLI exit barrier,
                         # including native cleanup before a claim host exists.
@@ -17095,28 +17081,15 @@ class LocalExecutionPreparation:
             except BaseException as exc:
                 self.control_error = exc
             finally:
-                try:
-                    if actor is not None and sys.platform.startswith("linux"):
-                        actor.close()
-                except BaseException as exc:
-                    if self.control_error is None:
-                        self.control_error = exc
-                    else:
-                        self.control_error.add_note(f"native peer close also failed: {exc}")
-                finally:
-                    control.close()
+                self.control_error = custody_module.release_control_peer(self._retained_relay_actor,
+                                                                         self.control_error)
+                control.close()
         thread = threading.Thread(target=serve, name="astrid-host-control", daemon=True)
         thread.start()
         return thread
 
     def wait_for_shutdown_cleanup(self) -> None:
         self._control_cleanup_done.wait()
-
-
-
-
-
-
 
 
 
