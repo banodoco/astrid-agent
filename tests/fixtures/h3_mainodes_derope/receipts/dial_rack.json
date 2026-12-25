@@ -1,0 +1,172 @@
+{
+  "what": "Dial Rack footprint measured on the tiny real H3 (pack test kit, CPU) from the ComfyUI-MAINodes copy of the Dials package",
+  "ownership": "ComfyUI-Dials ownership.py: MAINodes provides the Dial Rack when installed",
+  "source": {
+    "repository": "https://github.com/matlowai/ComfyUI-MAINodes.git",
+    "commit": "e019112ad20cdec3b1483c68fc1aefff401d2452",
+    "blobs": {
+      "__init__.py": "d2fea7192447d0f1aa0d337838acb4671a805048",
+      "motion.py": "5419df1b088eea4bb18d839020cb2a6e0cc51ab3",
+      "model_profiles.py": "43def7000a1de0dc17b4273a4bd1d88f03262410",
+      "dials/__init__.py": "ea95b30565ce43426e33a31824d20873da18c880",
+      "dials/analysis.py": "0e3f91259a0d1592929cab3a18160edf3c1be0be",
+      "dials/blocks.py": "9b44d415bffa17eaea4ac2236487de370b2f033d",
+      "dials/core.py": "0e746aed255482d5d66834c326b72608288bf941",
+      "dials/editor.py": "782c75f151bad232c92445ab836ad4b4fc621dd5",
+      "dials/envelopes.py": "ad087f8590040dd18d8117f2bc6ce722085fc7bf",
+      "dials/nodes.py": "21becf7c3dd44b313928d70ba10df0b3023b6309",
+      "dials/presets.py": "7aa94b17cb99747142702cc8fb9f330750e954ee",
+      "dials/routes.py": "c5e3c7271f6dcfca6e70a13a28f667aa177e2a1e",
+      "dials/timecurve.py": "a0000bb5b727fff1d9262769e78a8e2aa6b9104c"
+    }
+  },
+  "engine": {
+    "comfyui": {
+      "repository": "https://github.com/Comfy-Org/ComfyUI.git",
+      "revision": "6bfaacc67c2103481e5f0c84d75257cd0581d86a"
+    },
+    "packages": {
+      "torch": "2.10.0+cpu",
+      "comfy-kitchen": "0.2.35",
+      "comfy-aimdo": "0.5.5",
+      "transformers": "4.57.6",
+      "einops": "0.8.2",
+      "safetensors": "0.7.0",
+      "scipy": "1.17.0",
+      "torchsde": "0.2.6",
+      "torchvision": "0.25.0+cpu",
+      "av": "19.1.0"
+    }
+  },
+  "scenarios": {
+    "both": "one rack holding a pre dial and a post dial: the union the rack provider declares",
+    "pre": "a rack holding one pre dial",
+    "post": "a rack holding one post dial"
+  },
+  "measurements": {
+    "both": {
+      "status": "verified compiles",
+      "snapshot_digest": "26af5089ec2879493d4a66e3e778d9a7ee2c163e7c93d953f32fdf9ea4652458",
+      "surfaces": [
+        "weights:diffusion_model.condition_proj.bias",
+        "wrapper:diffusion_model/mai_dial_post"
+      ],
+      "model_calls": 1,
+      "baseline_model_calls": 1,
+      "output_matches_baseline": false,
+      "http_routes": [
+        "GET /mainodes/dials/catalog",
+        "GET /mainodes/dials/editor",
+        "GET /mainodes/dials/file",
+        "GET /mainodes/dials/info",
+        "GET /mainodes/dials/presets",
+        "GET /mainodes/dials/presets/{name}",
+        "GET /mainodes/dials/profile",
+        "POST /mainodes/dials/editor/export",
+        "POST /mainodes/dials/geometry",
+        "POST /mainodes/dials/info",
+        "POST /mainodes/dials/interactions",
+        "POST /mainodes/dials/presets/{name}"
+      ],
+      "output_shapes": [
+        [
+          1,
+          24,
+          1,
+          2,
+          2
+        ],
+        [
+          1,
+          32,
+          2,
+          1
+        ]
+      ],
+      "worker_routes_reachable": false,
+      "runtime_hooks": []
+    },
+    "pre": {
+      "status": "verified compiles",
+      "snapshot_digest": "7ecb6e36146a5997d1597a0af5683387450595c94c13297f3cd8e7a1bd8534a1",
+      "surfaces": [
+        "weights:diffusion_model.condition_proj.bias"
+      ],
+      "model_calls": 1,
+      "baseline_model_calls": 1,
+      "output_matches_baseline": true,
+      "http_routes": [
+        "GET /mainodes/dials/catalog",
+        "GET /mainodes/dials/editor",
+        "GET /mainodes/dials/file",
+        "GET /mainodes/dials/info",
+        "GET /mainodes/dials/presets",
+        "GET /mainodes/dials/presets/{name}",
+        "GET /mainodes/dials/profile",
+        "POST /mainodes/dials/editor/export",
+        "POST /mainodes/dials/geometry",
+        "POST /mainodes/dials/info",
+        "POST /mainodes/dials/interactions",
+        "POST /mainodes/dials/presets/{name}"
+      ],
+      "output_shapes": [
+        [
+          1,
+          24,
+          1,
+          2,
+          2
+        ],
+        [
+          1,
+          32,
+          2,
+          1
+        ]
+      ],
+      "worker_routes_reachable": false,
+      "runtime_hooks": []
+    },
+    "post": {
+      "status": "verified compiles",
+      "snapshot_digest": "fe148b6d1a3c549657feee48d761bceb51958b5172dea363a9eb1c66647e6cb4",
+      "surfaces": [
+        "wrapper:diffusion_model/mai_dial_post"
+      ],
+      "model_calls": 1,
+      "baseline_model_calls": 1,
+      "output_matches_baseline": false,
+      "http_routes": [
+        "GET /mainodes/dials/catalog",
+        "GET /mainodes/dials/editor",
+        "GET /mainodes/dials/file",
+        "GET /mainodes/dials/info",
+        "GET /mainodes/dials/presets",
+        "GET /mainodes/dials/presets/{name}",
+        "GET /mainodes/dials/profile",
+        "POST /mainodes/dials/editor/export",
+        "POST /mainodes/dials/geometry",
+        "POST /mainodes/dials/info",
+        "POST /mainodes/dials/interactions",
+        "POST /mainodes/dials/presets/{name}"
+      ],
+      "output_shapes": [
+        [
+          1,
+          24,
+          1,
+          2,
+          2
+        ],
+        [
+          1,
+          32,
+          2,
+          1
+        ]
+      ],
+      "worker_routes_reachable": false,
+      "runtime_hooks": []
+    }
+  }
+}

@@ -1,0 +1,82 @@
+{
+  "api": 1,
+  "version": "0.1.0",
+  "summary": "Beta \u2014 Jerk Oracle (de-rope hold map)",
+  "example": "See the Jerk Oracle section in docs/SKILL.md.",
+  "effects": "none",
+  "status": "experimental",
+  "sockets": [
+    "actions"
+  ],
+  "nodes": [],
+  "ports": {},
+  "parameters_schema": {
+    "type": "object",
+    "properties": {
+      "q": {
+        "type": "number",
+        "minimum": 0.5,
+        "maximum": 0.99,
+        "default": 0.75
+      },
+      "d_max": {
+        "type": "integer",
+        "minimum": 2,
+        "maximum": 8,
+        "default": 4
+      },
+      "ramp": {
+        "type": "boolean",
+        "default": true
+      },
+      "bridge": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 20,
+        "default": 8
+      }
+    },
+    "additionalProperties": false
+  },
+  "clocks": {},
+  "footprint": {
+    "writes": [],
+    "requirements": [],
+    "refuses": [],
+    "cost": 0,
+    "runtime_hooks": [],
+    "self_clocking": false,
+    "node_classes": [
+      "H3JerkOracle"
+    ],
+    "noise_mask": false
+  },
+  "dependencies": [],
+  "capabilities": {},
+  "actions": [
+    "mainodes_derope.jerk_oracle"
+  ],
+  "workload": {
+    "windows": 1,
+    "model_calls": 0,
+    "pixels": 0,
+    "tiles": 0,
+    "scratch_bytes": 536870912
+  },
+  "data_points": [
+    {
+      "asset": "data/model_profile.json",
+      "sha256": "f6d5cc781b9d040c223e8e8ec0416abcac0b63820ef6e4f109af0b3e9411e462",
+      "license": "GPL-3.0-or-later"
+    }
+  ],
+  "intent": {
+    "line": "Beta \u2014 Find where a clip moves too fast and plan its de-rope stretch",
+    "choose_when": "A clip has a burst of fast motion that the base pass ropes; run it as an action after the base pass so a second pass can stretch only the hot frames.",
+    "gives_up": "Reads motion from the base pass latent, so it needs a finished base pass; plans the stretch only, and a hot span costs real extra frames. CPU proof only, with no claim about motion quality."
+  },
+  "templates": [
+    "docs/templates/de-rope-a-clip.md"
+  ],
+  "skill_section": "docs/SKILL.md#jerk-oracle"
+}

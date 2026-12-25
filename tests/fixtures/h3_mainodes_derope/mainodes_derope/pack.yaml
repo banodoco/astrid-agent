@@ -1,0 +1,83 @@
+{
+  "schema_version": 3,
+  "pack_api": "2.0",
+  "id": "mainodes_derope",
+  "name": "MAINodes de-rope",
+  "version": "0.1.0",
+  "status": "experimental",
+  "visibility": "visible",
+  "domain": "generation",
+  "stability": "experimental",
+  "support": "project",
+  "permissions": [],
+  "description": "Optional H3 de-rope proof pack: Jerk Oracle, Time Smear, Exact Recover and Audio Recover from ComfyUI-MAINodes at one pinned commit. CPU proof only; no quality or live claim.",
+  "keywords": [
+    "h3",
+    "de-rope",
+    "mainodes",
+    "comfyui"
+  ],
+  "dependencies": {
+    "packs": [
+      "h3_av"
+    ]
+  },
+  "agent": {
+    "purpose": "Provide the four pinned MAINodes de-rope steps to an H3 job with two or more passes.",
+    "do_not_use_for": "True Clock, DyRoPE, sidecar or dump profiles, environment-variable model profiles, a single pass, or any claim about motion quality.",
+    "normal_entrypoints": []
+  },
+  "documentation": {
+    "kind": "skill",
+    "path": "docs/SKILL.md"
+  },
+  "resources": [
+    {
+      "kind": "documentation",
+      "path": "docs/templates/de-rope-a-clip.md"
+    },
+    {
+      "kind": "profile",
+      "path": "node-source.json"
+    },
+    {
+      "kind": "profile",
+      "path": "data/model_profile.json"
+    },
+    {
+      "kind": "implementation",
+      "path": "runners.py"
+    }
+  ],
+  "actions": {
+    "jerk_oracle": {
+      "name": "Jerk Oracle (beta)",
+      "version": "0.1.0",
+      "description": "Reads a base pass latent and emits the per-frame hold map a later pass stretches by. Runs the pinned MAINodes H3JerkOracle on CPU; plans only and writes no file.",
+      "invocation": {
+        "kind": "python",
+        "path": "actions/jerk_oracle.py",
+        "function": "run_jerk_oracle"
+      },
+      "inputs": [],
+      "outputs": [],
+      "metadata": {
+        "adapter_family": "cpu",
+        "resource_keys": [
+          "cpu"
+        ],
+        "project_scope": "optional"
+      },
+      "resources": [
+        {
+          "kind": "implementation",
+          "path": "runners.py"
+        },
+        {
+          "kind": "implementation",
+          "path": "actions/jerk_oracle.py"
+        }
+      ]
+    }
+  }
+}

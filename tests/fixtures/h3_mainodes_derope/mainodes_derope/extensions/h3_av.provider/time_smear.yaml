@@ -1,0 +1,61 @@
+{
+  "api": 1,
+  "version": "0.1.0",
+  "summary": "Beta \u2014 Time Smear (stretch frames by holds)",
+  "example": "See the Time Smear section in docs/SKILL.md.",
+  "effects": "none",
+  "status": "experimental",
+  "sockets": [
+    "media"
+  ],
+  "nodes": [],
+  "ports": {},
+  "parameters_schema": {
+    "type": "object",
+    "properties": {
+      "expand_to_end": {
+        "type": "boolean",
+        "default": true
+      }
+    },
+    "additionalProperties": false
+  },
+  "clocks": {},
+  "footprint": {
+    "writes": [],
+    "requirements": [],
+    "refuses": [],
+    "cost": 0,
+    "runtime_hooks": [],
+    "self_clocking": false,
+    "node_classes": [
+      "H3TimeSmear"
+    ],
+    "noise_mask": false
+  },
+  "dependencies": [],
+  "capabilities": {},
+  "actions": [],
+  "media": {
+    "wire_type": "IMAGE",
+    "at": "init",
+    "time_map": "emits",
+    "exactness": "exact"
+  },
+  "data_points": [
+    {
+      "asset": "data/model_profile.json",
+      "sha256": "f6d5cc781b9d040c223e8e8ec0416abcac0b63820ef6e4f109af0b3e9411e462",
+      "license": "GPL-3.0-or-later"
+    }
+  ],
+  "intent": {
+    "line": "Beta \u2014 Stretch a clip by integer frame holds before the second pass",
+    "choose_when": "A second pass should re-denoise a stretched copy of the clip, with the stretch given by a hold map.",
+    "gives_up": "Lengthens the clip to the next 17k+5 length, which the pass budget must allow; the time map it emits is the only way back to the real length."
+  },
+  "templates": [
+    "docs/templates/de-rope-a-clip.md"
+  ],
+  "skill_section": "docs/SKILL.md#time-smear"
+}

@@ -1,0 +1,16 @@
+{
+  "minimax-h3": {
+    "block": 1,
+    "cap_seconds": null,
+    "fps": 24,
+    "hold_scale": 1,
+    "latent": null,
+    "legal": [
+      17,
+      5
+    ],
+    "measured": true,
+    "name": "MiniMax-H3",
+    "note": "native: the oracle's holds are in H3 frames already; smear pads to 17k+5"
+  }
+}
