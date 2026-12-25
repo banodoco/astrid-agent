@@ -1168,6 +1168,12 @@ actions:
       name: profile
       required: false
       type: json
+    - description: Bounce only the timeline's mixed audio as a lossless WAV, with
+        no picture and no Chromium/Remotion launch; the renderer reads the timeline
+        read-only. Pair with range for a partial-range excerpt.
+      name: audio_only
+      required: false
+      type: boolean
     - description: Plain output filename with no separators or traversal. Defaults
         to hype.mp4. A timeline stamped metadata.astrid_layer.alpha=true may request
         .mov for ProRes 4444/PCM output; an explicit profile must match that alpha
@@ -1315,6 +1321,9 @@ actions:
           optional: true
         - input: profile
           flag: --profile
+          optional: true
+        - input: audio_only
+          flag: --audio-only
           optional: true
         - input: output_name
           flag: --output-name

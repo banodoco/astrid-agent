@@ -39,6 +39,20 @@ def test_the_renderer_declares_native_window_support() -> None:
     assert capabilities["supports_full_timeline"] is True
 
 
+def test_the_renderer_declares_lossless_audio_profiles() -> None:
+    """The audio-only bounce is declared, so a caller can hear the mix alone.
+
+    ``rendering.ffmpeg`` mixes the timeline's audio in-process; declaring the
+    lossless ``audio/wav``/``audio/flac`` profiles is what lets a request ask
+    for the mix with no picture and no Chromium/Remotion launch (#5332/#1392).
+    """
+    capabilities = yaml.safe_load(RENDERER_YAML.read_text(encoding="utf-8"))["capabilities"]
+    profiles = capabilities["output_profiles"]
+    assert "video/mp4" in profiles
+    assert "audio/wav" in profiles
+    assert "audio/flac" in profiles
+
+
 def test_a_window_is_accepted_and_reported_as_evidence(tmp_path: Path) -> None:
     report = _evaluate(tmp_path, _timeline(), _assets(tmp_path), request=_request(tmp_path, window=WINDOW))
     assert report.supported, report.reasons

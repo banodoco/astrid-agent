@@ -899,6 +899,17 @@ def _configure_render(subparser: argparse.ArgumentParser) -> None:
             "metadata.astrid_layer.alpha=true may request .mov for ProRes 4444/PCM output."
         ),
     )
+    subparser.add_argument(
+        "--audio-only",
+        dest="audio_only",
+        action="store_true",
+        default=None,
+        help=(
+            "Bounce only the timeline's mixed audio as a lossless WAV, with no "
+            "picture and no Chromium/Remotion launch. Pair with --range START END "
+            "for a partial-range excerpt; the mix is read read-only."
+        ),
+    )
     completion = subparser.add_mutually_exclusive_group()
     completion.add_argument(
         "--wait",
