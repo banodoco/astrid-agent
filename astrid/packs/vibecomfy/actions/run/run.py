@@ -1301,7 +1301,12 @@ def main(argv: list[str] | None = None) -> int:
                         recovery_command="python3 -m astrid executors run vibecomfy.run --help",
                     )
                 )
-            _run_and_settle(
+            # The pack action's declared entrypoint is the rented machine's
+            # dispatch; it runs the same one execution path the local host runs
+            # (SP-25), so the transport is the only difference.
+            from astrid.packs.vibecomfy.production_engine import run_dispatched_execution
+
+            run_dispatched_execution(
                 workflow_path,
                 args.out,
                 task_identity=args.task_identity,

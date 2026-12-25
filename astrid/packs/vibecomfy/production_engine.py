@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import tempfile
 from collections.abc import Mapping
@@ -54,6 +55,84 @@ class ProductionRunResult:
 
 
 _LAST_PRODUCTION_RESULT: ProductionRunResult | None = None
+
+
+#: SP-25 — one execution path. The local host (the App and the agent, reached
+#: through ``astrid.packs.vibecomfy.local_job``) and the rented machine's
+#: resident executor (which runs the pack action's declared command entrypoint,
+#: ``astrid.packs.vibecomfy.actions.run.run.main``) both execute a dispatched
+#: job through :func:`run_dispatched_execution`; only the transport that reaches
+#: it differs. Each function of the path records itself in order, so a test can
+#: assert that both transports execute the same functions after dispatch.
+#:
+#: Recording is off unless ``ASTRID_EXECUTION_TRACE`` names a file, so a
+#: production job pays nothing for it.
+EXECUTION_TRACE_ENV = "ASTRID_EXECUTION_TRACE"
+
+
+def record_execution_step(step: str) -> None:
+    """Append one function of the one execution path to the shared trace."""
+    path = os.environ.get(EXECUTION_TRACE_ENV)
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(step + "\n")
+
+
+def run_dispatched_execution(
+    workflow_path: str | Path,
+    destination: str | Path,
+    *,
+    task_identity: str | None,
+    attempt_identity: str | None = None,
+    execution_identity: str = "-",
+    align: str | None = None,
+    comfy_url: str = "",
+    comfy_output_dir: str = "",
+    readiness_profile_path: str = "-",
+    readiness_profile_hash: str = "-",
+    source_video: str = "",
+    source_video_node: str = "99",
+    source_video_widget: str = "video",
+    managed_assets: str = "",
+    workflow_inputs: str = "{}",
+    execution_request: Any = None,
+    manifest: Mapping[str, Any] | None = None,
+    entry: str | None = None,
+    after_outputs_job: Any = "{}",
+) -> dict[str, Any]:
+    """The one execution path: run one already-dispatched job.
+
+    ``local_job`` (the App's and the agent's local host) calls this, and so does
+    the pack action's declared entrypoint that the resident executor runs for a
+    rented job. The arguments are the job's own; the transport — an in-process
+    call or the executor's worker frame — is the only difference.
+    """
+    record_execution_step("run_dispatched_execution")
+    from astrid.packs.vibecomfy.actions.run import run as run_action
+
+    record_execution_step("_run_and_settle")
+    return run_action._run_and_settle(
+        Path(workflow_path),
+        Path(destination),
+        task_identity=task_identity,
+        execution_identity=execution_identity,
+        attempt_identity=attempt_identity or "-",
+        readiness_profile_path=readiness_profile_path,
+        readiness_profile_hash=readiness_profile_hash,
+        source_video=source_video,
+        source_video_node=source_video_node,
+        source_video_widget=source_video_widget,
+        managed_assets=managed_assets,
+        workflow_inputs=workflow_inputs,
+        comfy_url=comfy_url,
+        comfy_output_dir=comfy_output_dir,
+        execution_request=execution_request,
+        align=align,
+        manifest=manifest,
+        entry=entry,
+        after_outputs_job=after_outputs_job,
+    )
 
 
 def _workflow_comfyui_version_requirement(resolved: Any) -> str | None:
@@ -786,6 +865,7 @@ def _run_profile_result(
         raise ProductionEngineError("comfy_url requires the local_server profile")
     from astrid.core.generation.engine_readiness import current_comfy_provenance
 
+    record_execution_step("_run_profile_result")
     provenance = current_comfy_provenance()
     if provenance is not None:
         provenance.workflow(resolved)
@@ -794,6 +874,7 @@ def _run_profile_result(
             raise ProductionEngineError("local_server cannot use a readiness profile")
         from astrid.packs.vibecomfy.local_server_engine import run_local_server
 
+        record_execution_step("run_local_server")
         return run_local_server(
             resolved, destination, comfy_url=comfy_url, comfy_output_dir=comfy_output_dir,
             task_identity=task_identity, attempt_identity=attempt_identity, run_inputs=run_inputs,
@@ -873,6 +954,7 @@ def run_workflow_path(
     """
     if not isinstance(task_identity, str) or not task_identity.strip():
         raise ProductionEngineError("production engine task_identity is required")
+    record_execution_step("run_workflow_result_path")
     if endpoint_transport is not None:
         raise ProductionEngineError("endpoint_transport was removed with the checkout route")
     destination_path = Path(destination).expanduser().resolve()

@@ -95,11 +95,11 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
     )
     from astrid.core.generation.managed_preparation import preparation_scope
     from astrid.core.generation.target_inventory import POD_STOP
-    from astrid.packs.vibecomfy.actions.run import run as run_action
     from astrid.packs.vibecomfy.production_engine import (
         _canonical_bundle_value,
         load_workflow_path,
         loaded_workflow_execution_identity,
+        run_dispatched_execution,
         workflow_members,
     )
 
@@ -281,7 +281,10 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
                         raise ValueError("owned execution assets changed during preparation")
                 except (OSError, ValueError) as exc:
                     raise JobInputError(f"admitted execution inputs are invalid: {exc}") from exc
-            return run_action._run_and_settle(workflow, out, task_identity=task_identity,
+            # The local host runs the job through the one execution path the
+            # rented machine's resident executor uses too; only the transport
+            # differs (SP-25).
+            return run_dispatched_execution(workflow, out, task_identity=task_identity,
                 attempt_identity=attempt_identity, execution_identity=identity,
                 align=align, comfy_url=report["endpoint"], **kwargs)
     except BaseException as original_error:
