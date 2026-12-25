@@ -39,4 +39,4 @@ resources:
   - kind: template
     path: templates/palette-reference.json
   - kind: extension
-    path: extensions/steerable_motion.provider/palette.yaml
+    path: extensions/h3_av.provider/palette.yaml

@@ -12,11 +12,11 @@ from astrid.core.generation import cli, entries
 from astrid.core.generation.engine_facts import comfyui_facts
 from astrid.core.pack.identity import pack_digest
 from astrid.core.pack.transaction import read_group
+from astrid.packs.h3_av.shared.contributions import host_library_inputs, host_provider_inputs, thaw
 from tests.core.pack.test_transaction import Repository, accepted_refresh, install
-from tests.helpers.steerable_motion import HOST, host_dependency, import_module
 
 ID = "toy_library.sample"
-POINT = f"{HOST}.library"
+POINT = "h3_av.library"
 INTENT = {
     "line": "Choose a prepared sample",
     "choose_when": "A pinned sample is useful.",
@@ -44,19 +44,16 @@ def _row(document):
     return rows[0]
 
 
-# Seven discovery passes, each of which now import-scans the external host: about four minutes
-# on a hosted-speed machine, measured 21 Dec 2026.
-@pytest.mark.timeout(600)
-def test_real_group_library_reaches_describe_and_removal_restores_baseline(tmp_path, monkeypatch, capsys, steerable_motion_host):
-    contributions = import_module(steerable_motion_host, "providers.contributions")
+def test_real_group_library_reaches_describe_and_removal_restores_baseline(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("ASTRID_PACKS_PATH", raising=False)
     monkeypatch.setattr(cli, "_open_client", lambda: pytest.fail("intent opened a Runtime client"))
     baseline = entries.describe_entry("h3", intent=True)
     normal = entries.describe_entry("h3")
     repo = Repository(tmp_path / "library-repository")
-    repo.write_pack("toy_library", "toy sample bytes\n", dependencies=(HOST,))
+    repo.write_pack("toy_library", "toy sample bytes\n", dependencies=("h3_av",))
     pack = repo.work / "packs/toy_library"
     fields = _fields(hashlib.sha256((pack / "payload.txt").read_bytes()).hexdigest())
-    path = pack / "extensions" / POINT / "sample.yaml"
+    path = pack / "extensions/h3_av.library/sample.yaml"
     path.parent.mkdir(parents=True)
     path.write_text(yaml.safe_dump({"api": 1, "summary": "A pinned toy library.",
         "example": "Choose a sample.", "version": "1.0.0", "status": "experimental",
@@ -71,7 +68,7 @@ def test_real_group_library_reaches_describe_and_removal_restores_baseline(tmp_p
         {"kind": "asset", "path": "payload.txt"},
         {"kind": "documentation", "path": "docs/skill.md"},
         {"kind": "template", "path": "templates/sample.json"},
-        {"kind": "extension", "path": f"extensions/{POINT}/sample.yaml"},
+        {"kind": "extension", "path": "extensions/h3_av.library/sample.yaml"},
     ]
     manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False))
     repo.publish()
@@ -80,15 +77,14 @@ def test_real_group_library_reaches_describe_and_removal_restores_baseline(tmp_p
     consent = []
     installed = install(repo, collection, packs={"toy_library": "packs/toy_library"},
         expected_digests={"toy_library": pack_digest(pack)},
-        consent=lambda preview: consent.append(preview) or True, refresh=accepted_refresh,
-        **host_dependency(steerable_motion_host))
+        consent=lambda preview: consent.append(preview) or True, refresh=accepted_refresh)
     assert consent and set(installed.paths) == {"toy_library"}
     registry = ExtensionRegistry().load()
     contribution = registry.resolve(POINT, ID)
     engine = comfyui_facts(registry)
-    library, = contributions.host_library_inputs(engine)
-    assert library["id"] == ID and contributions.thaw(library["fields"]) == fields
-    assert not contributions.host_provider_inputs(engine).contributions
+    library, = host_library_inputs(engine)
+    assert library["id"] == ID and thaw(library["fields"]) == fields
+    assert not host_provider_inputs(engine).contributions
     with pytest.raises(TypeError):
         library["fields"]["entries"]["sample"]["metadata"]["description"] = "changed"
     identity = read_group(collection).admissions["toy_library"]
@@ -118,9 +114,7 @@ def test_real_group_library_reaches_describe_and_removal_restores_baseline(tmp_p
     assert entries.describe_entry("h3") == normal
 
 
-def test_library_projection_requires_paired_admitted_identity_and_is_detached(steerable_motion_host):
-    contributions = import_module(steerable_motion_host, "providers.contributions")
-    thaw = contributions.thaw
+def test_library_projection_requires_paired_admitted_identity_and_is_detached():
     fields = _fields("a" * 64)
     facts = {"pack_id": "toy_library", "group_identity": {"sourceDigest": "b" * 64},
              "status": "experimental"}
@@ -137,7 +131,7 @@ def test_library_projection_requires_paired_admitted_identity_and_is_detached(st
         "toy_library.bad_digest": {**details, "digest": "wrong"},
         "toy_library.bad_identity": details,
     })
-    library, = contributions.host_library_inputs(engine)
+    library, = host_library_inputs(engine)
     assert library["id"] == ID
     assert thaw(library["fields"]) == fields
     fields["entries"]["sample"]["metadata"]["bounds"].append(1.0)

@@ -21,6 +21,7 @@ import binascii
 import hashlib
 import io
 import json
+import importlib
 import math
 import multiprocessing
 import os
@@ -37,6 +38,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from astrid.core.contracts.errors import AstridError
+from astrid.packs.generation.extensions.points.machine_protocol import TaggedMachine
 
 from .failure_reason import Reason, attach_reason, installation_reason
 from .failure_receipt import checkpoint_refusal
@@ -170,6 +172,7 @@ class ClaimSpec:
     max_spend_eur: float = DEFAULT_MAX_SPEND_EUR
     deadline_seconds: int = DEFAULT_DEADLINE_SECONDS
     pod_id: str | None = None  # attach to a given handle instead of allocating
+    image: str | None = None  # the approved, digest-pinned worker image the provider must deploy
 
 
 @dataclass(frozen=True)
@@ -411,6 +414,114 @@ def manifest_command(out_dir: str, python: str = f"{POD_VENV}/bin/python") -> st
     return f"echo {encoded} | base64 -d | {python} - {shlex.quote(out_dir)}"
 
 
+# ----------------------------------------------------------------------------
+# One bounded job on one claimed pod (the render worker's parent-owned seam)
+# ----------------------------------------------------------------------------
+
+
+class JobCancelled(RemotePlacementError):
+    """The caller's cancellation stopped a detached pod job."""
+
+
+class JobDeadlineExceeded(RemotePlacementError):
+    """A detached pod job ran past its bound and was stopped."""
+
+
+class JobTerminationUnconfirmed(RemotePlacementError):
+    """A detached pod job could not be proven stopped; only releasing the pod ends it."""
+
+
+def ship_directory(ops: PodOps, local_root: Path, remote_root: str, *, scratch: Path) -> str:
+    """Put one directory tree on the pod as one digest-checked archive, extracted under ``remote_root``.
+
+    Returns the archive's sha256. Symlinks are refused: nothing outside the tree can ride along.
+    """
+    local_root = Path(local_root)
+    scratch = Path(scratch)
+    scratch.mkdir(parents=True, exist_ok=True)
+    archive = scratch / "ship.tar.gz"
+    with tarfile.open(archive, "w:gz", compresslevel=1) as bundle:
+        for path in sorted(local_root.rglob("*")):
+            if path.is_symlink():
+                raise RemotePlacementError(f"refusing to ship a symlink: {path.relative_to(local_root)}")
+            bundle.add(path, arcname=path.relative_to(local_root).as_posix(), recursive=False,
+                       filter=_root_owned)
+    digest = sha256_file(archive)
+    remote_archive = f"{remote_root}.tar.gz"
+    ops.put(archive, remote_archive)
+    code, stdout, stderr = ops.exec(
+        f"mkdir -p {shlex.quote(remote_root)} && "
+        f"printf '%s  %s\\n' {digest} {shlex.quote(remote_archive)} | sha256sum -c - >/dev/null && "
+        f"tar -xzf {shlex.quote(remote_archive)} -C {shlex.quote(remote_root)} && "
+        f"rm -f {shlex.quote(remote_archive)}", 600)
+    if code != 0:
+        raise DigestMismatch(f"shipped archive failed verification on the pod (exit {code}): "
+                             f"{(stderr or stdout)[-400:]}")
+    return digest
+
+
+def fetch_file(ops: PodOps, remote: str, local: Path) -> str:
+    """Get one pod file and prove the local copy equals the pod's own sha256; returns it."""
+    local = Path(local)
+    local.parent.mkdir(parents=True, exist_ok=True)
+    code, stdout, stderr = ops.exec(f"sha256sum -- {shlex.quote(remote)}", 600)
+    fields = stdout.split()
+    if code != 0 or not fields or len(fields[0]) != 64:
+        raise RemotePlacementError(f"pod file {remote!r} cannot be digested: {(stderr or stdout)[-400:]}")
+    ops.get(remote, local)
+    if not local.is_file() or local.is_symlink() or sha256_file(local) != fields[0]:
+        local.unlink(missing_ok=True)
+        raise DigestMismatch(f"fetched file {local.name!r} does not match the pod's digest")
+    return fields[0]
+
+
+def stop_detached_job(ops: PodOps, job_id: str) -> None:
+    """Stop one detached job and confirm it ended; raise if the pod cannot prove it."""
+    try:
+        stopped = ops.job_cancel(job_id)
+        state = stopped.get("state")
+        if state not in ("exited", "cancelled"):
+            state = ops.job_poll(job_id).get("state")
+    except Exception as exc:  # noqa: BLE001 - the caller must see an unproven stop, never a clean one
+        raise JobTerminationUnconfirmed(f"pod job {job_id} stop was not confirmed: {type(exc).__name__}") from exc
+    if state not in ("exited", "cancelled"):
+        raise JobTerminationUnconfirmed(f"pod job {job_id} is {state!r} after a stop request")
+
+
+def run_detached_job(ops: PodOps, command: str, *, deadline_seconds: float,
+                     cancelled: Callable[[], bool] | None = None, poll_seconds: float = 1.0,
+                     clock: Callable[[], float] = time.monotonic,
+                     sleep: Callable[[float], None] = time.sleep) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
+    """Start one detached job, wait for it, and own its termination.
+
+    The parent decides when the job ends: a cancellation or an elapsed bound stops
+    the job and confirms the stop before the matching exception leaves. Returns the
+    start receipt and the final ``exited`` record.
+    """
+    if not math.isfinite(deadline_seconds) or deadline_seconds <= 0:
+        raise RemotePlacementError("a pod job needs a positive finite deadline")
+    started = ops.job_start(command)
+    job_id = str(started["id"])
+    deadline = clock() + deadline_seconds
+    try:
+        while True:
+            record = ops.job_poll(job_id)
+            state = record.get("state")
+            if state == "exited":
+                return started, record
+            if state in ("missing", "cancelled"):
+                raise RemotePlacementError(f"pod job {job_id} is {state}")
+            if cancelled is not None and cancelled():
+                raise JobCancelled(f"pod job {job_id} was cancelled")
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise JobDeadlineExceeded(f"pod job {job_id} exceeded its {deadline_seconds:g}s bound")
+            sleep(min(poll_seconds, remaining))
+    except BaseException:
+        stop_detached_job(ops, job_id)
+        raise
+
+
 @dataclass
 class RemoteRun:
     """Mutable bookkeeping for one wrapper run."""
@@ -488,7 +599,8 @@ class RemotePlacement:
                         installation: RunPodInstallation | None = None,
                         checkpoint: Callable[[Mapping[str, Any]], None] | None = None,
                         reuse_snapshot: Mapping[str, Any] | None = None,
-                        volume: Mapping[str, Any] | None = None) -> RemoteRun:
+                        volume: Mapping[str, Any] | None = None,
+                        now: float | None = None) -> RemoteRun:
         """Bootstrap/install an exact existing claim for ordinary prepared work.
 
         Claim/admission/release stay with their existing journal and Runtime
@@ -510,8 +622,15 @@ class RemotePlacement:
         try:
             from .pod_watchdog import IDENTITY_LOG_PATH, IDENTITY_MARK, write_deadline
             saved = (claim.handle or {}).get("self_stop")
-            write_deadline(claim.ops, saved["deadline"] if saved else time.time() + deadline_seconds,
-                           saved["generation"] if saved else 1)
+            current_time = time.time() if now is None else now
+            deadline = saved["deadline"] if saved else current_time + deadline_seconds
+            write_deadline(claim.ops, deadline, saved["generation"] if saved else 1)
+            # The pod also stops itself (Plan 133 M6), at the same deadline as
+            # its watchdog. This timer needs no host and no API key, so it holds
+            # when the client is gone; a pod that cannot arm it is refused here
+            # and released by the caller.
+            self._exec_ok(state, self_termination_command(deadline - current_time), "pod self-termination arming",
+                         timeout=10)
             # Keep the first-start report before bootstrap/install can fail or
             # later engine-log slices exclude the watchdog's earlier line.
             code, report, _ = self._exec(
@@ -1315,6 +1434,69 @@ def _bounded_https_call_child(send: Any, pod_id: str, token: str, deadline: floa
             pass
     finally:
         send.close()
+
+
+# --- Machine lifetime (Plan 133 M6): the pod stops itself; a reaper sweeps --------#
+
+ACTIVE_POD_STATUSES = frozenset({"RUNNING", "PROVISIONING", "STARTING"})
+
+
+def self_termination_command(seconds: float) -> str:
+    """Arm, on the pod, its own removal once its declared lifetime has passed.
+
+    ``runpodctl remove pod`` needs only the pod's ``RUNPOD_POD_ID``, so the
+    timer holds when the host that claimed the pod is gone and when the pod's
+    API key cannot write. The command fails (exit 97) on a pod without
+    ``runpodctl``, so the caller never believes an unarmed pod is protected.
+    """
+    if isinstance(seconds, bool) or not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("self-termination needs a positive finite lifetime in seconds")
+    return (
+        "command -v runpodctl >/dev/null || exit 97; "
+        "setsid nohup sh -c 'sleep " + str(math.ceil(seconds))
+        + "; exec runpodctl remove pod \"$RUNPOD_POD_ID\"' </dev/null >/dev/null 2>&1 &")
+
+
+class RunPodReaper:
+    """The ``MachineReaper`` over one RunPod account's pods.
+
+    ``runpod_lifecycle.machine_tag.list_tagged_pods(api_key)`` returns the
+    account's pods that carry a valid Astrid machine tag, each with its
+    ``machine_tag`` and ``age_seconds``; every other pod is never listed, so
+    never stopped. ``runpod_lifecycle.api.terminate_pod(pod_id=...,
+    api_key=...)`` removes one and returns only once the provider confirms it
+    is gone. A tagged pod whose age the provider does not report is refused
+    rather than judged young or old.
+    """
+
+    def __init__(self, api_key: str, *, clock: Callable[[], float] = time.time) -> None:
+        self._api_key = api_key
+        self._clock = clock
+
+    def list_tagged(self) -> list[TaggedMachine]:
+        machine_tag = importlib.import_module("runpod_lifecycle.machine_tag")
+
+        now = self._clock()
+        machines = []
+        for pod in machine_tag.list_tagged_pods(self._api_key):
+            if pod.get("desiredStatus") not in ACTIVE_POD_STATUSES:
+                continue
+            age = pod.get("age_seconds")
+            if age is None:
+                raise RemotePlacementError(f"RunPod pod {pod.get('id')!r} reports neither uptime nor creation time")
+            tag = pod["machine_tag"]
+            machines.append(TaggedMachine(str(pod.get("id") or ""), tag["job_id"], tag["max_lifetime_s"], now - age))
+        return machines
+
+    def stop(self, machine: TaggedMachine) -> bool:
+        api = importlib.import_module("runpod_lifecycle.api")
+        CleanupPendingError = importlib.import_module("runpod_lifecycle.errors").CleanupPendingError
+
+        try:
+            api.terminate_pod(pod_id=machine.id, api_key=self._api_key)
+        except CleanupPendingError:
+            return False
+        return True
 
 
 def connect_claimed_for_preparation(record: Mapping[str, Any]) -> Claim:

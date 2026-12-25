@@ -20,12 +20,10 @@ from astrid.core.extensions.registry import ExtensionRegistry
 from astrid.core.pack.identity import pack_digest, read_pin
 from astrid.core.pack.transaction import read_group
 from tests.core.pack.test_transaction import Repository, accepted_refresh, install
-from tests.helpers.steerable_motion import host_dependency
-
 
 
 @pytest.fixture
-def installed_provider(tmp_path, monkeypatch, steerable_motion_host):
+def installed_provider(tmp_path, monkeypatch):
     """Publish the maintained provider fixture as an exact real Git group."""
     source = Path(__file__).resolve().parents[3] / "tests/fixtures/h3_provider/fixture"
     repository = Repository(tmp_path / "provider-repository")
@@ -33,17 +31,19 @@ def installed_provider(tmp_path, monkeypatch, steerable_motion_host):
     shutil.copytree(source, candidate)
     manifest_path = candidate / "pack.yaml"
     manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
-    manifest["dependencies"] = {"packs": ["steerable_motion"]}
+    manifest["dependencies"] = {"packs": ["h3_av"]}
     manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
     repository.publish()
     digest = pack_digest(candidate)
     collection = Path.home() / "Astrid/packs"
+    # Do not let unrelated ambient roots supplement the installed group.
+    monkeypatch.delenv("ASTRID_PACKS_PATH", raising=False)
     consent = []
     result = install(
         repository, collection, packs={"fixture": "packs/fixture"},
         expected_digests={"fixture": digest},
         consent=lambda preview: consent.append(preview) or True,
-        refresh=accepted_refresh, **host_dependency(steerable_motion_host),
+        refresh=accepted_refresh,
     )
     assert consent, "the group must pass through ordinary consent"
     assert set(result.paths) == {"fixture"}
@@ -55,8 +55,8 @@ def installed_provider(tmp_path, monkeypatch, steerable_motion_host):
     assert snapshot.paths["fixture"] == installed
     assert snapshot.transaction_id and snapshot.revision >= 1
     registry = ExtensionRegistry().load()
-    contribution = registry.resolve("steerable_motion.provider", "fixture.palette")
-    assert contribution.path == installed / "extensions/steerable_motion.provider/palette.yaml"
+    contribution = registry.resolve("h3_av.provider", "fixture.palette")
+    assert contribution.path == installed / "extensions/h3_av.provider/palette.yaml"
     assert contribution.pack == "fixture"
     return SimpleNamespace(
         root=installed, collection=collection, pin=pin, digest=digest,
@@ -72,9 +72,9 @@ def test_group_install_remains_metadata_only_and_discoverable(installed_provider
 
     monkeypatch.setattr(registry_module, "_import_ref", forbidden)
     registry = ExtensionRegistry().load()
-    rows = registry.contributions("steerable_motion.provider")
+    rows = registry.contributions("h3_av.provider")
     assert [row.id for row in rows] == ["fixture.palette"]
-    assert registry.resolve("steerable_motion.provider", "fixture.palette") == installed_provider.contribution
+    assert registry.resolve("h3_av.provider", "fixture.palette") == installed_provider.contribution
     assert pack_digest(installed_provider.root) == installed_provider.digest
 
 
@@ -271,7 +271,7 @@ class Machine:
 
 class PerCall(Machine):
     def for_host(self, adapter): return self
-    def submit(self, job, *, cancelled): pass
+    def submit(self, job, *, cancelled, before_paid_call=None): pass
     def recover(self, attempt): pass
     def poll(self, call_id): pass
     def describe(self, call_id): pass
@@ -295,7 +295,7 @@ def machine_pack(tmp_path, monkeypatch):
     monkeypatch.delenv("ASTRID_PACKS_PATH", raising=False)
     collection = tmp_path / "selected"
 
-    def create(pack="cloud_tools", kind="alpha", *, entry="driver.py:MACHINE", lifecycle="retained"):
+    def create(pack="fixture_machine", kind="alpha", *, entry="driver.py:MACHINE", lifecycle="retained"):
         root = collection / pack
         folder = root / "extensions/generation.machine"
         folder.mkdir(parents=True)
@@ -412,7 +412,7 @@ def test_machine_admission_is_rechecked_before_import_and_owner_reuse(machine_pa
         assert fixture.marker.exists()
         with pytest.raises(ValueError, match="unsupported fixture engine"):
             host._host_target_bindings("alpha", policy={**fixture.policy, "engine": "wrong"})
-        monkeypatch.setattr(registry, "disabled_ids", lambda: frozenset({"cloud_tools.alpha"}))
+        monkeypatch.setattr(registry, "disabled_ids", lambda: frozenset({"fixture_machine.alpha"}))
         with pytest.raises(ValueError, match="disabled"):
             host._host_target_bindings("alpha", policy=fixture.policy)
         assert binding.observed == binding.closed == 0
@@ -532,7 +532,7 @@ def test_machine_rejects_untrusted_source_before_import(machine_pack, monkeypatc
     if reason == "ambiguous":
         other = machine_pack("neighbor")
     elif reason == "disabled":
-        monkeypatch.setattr(registry, "disabled_ids", lambda: frozenset({"cloud_tools.alpha"}))
+        monkeypatch.setattr(registry, "disabled_ids", lambda: frozenset({"fixture_machine.alpha"}))
     elif reason == "outside":
         monkeypatch.setenv("ASTRID_PACKS_PATH", str(fixture.root.parent))
         roots = (tmp_path / "not-selected",)
@@ -561,8 +561,8 @@ def test_machine_package_must_resolve_to_admitted_root_before_initializer(machin
     import astrid.packs
     from astrid.core.execution.target_provider import resolve_target_provider
 
-    fixture = machine_pack(entry="astrid.packs.cloud_tools.driver:MACHINE")
-    package = tmp_path / "shadow/cloud_tools"
+    fixture = machine_pack(entry="astrid.packs.fixture_machine.driver:MACHINE")
+    package = tmp_path / "shadow/fixture_machine"
     package.mkdir(parents=True)
     (package / "__init__.py").write_text(f"from pathlib import Path\nPath({str(fixture.marker)!r}).touch()\n")
     (package / "driver.py").write_bytes(fixture.driver.read_bytes())
@@ -588,7 +588,7 @@ def test_per_call_owner_is_never_observed_as_a_lease(machine_pack):
 
 
 @pytest.fixture
-def installed_metadata_statuses(tmp_path, monkeypatch, steerable_motion_host):
+def installed_metadata_statuses(tmp_path, monkeypatch):
     """One real admitted pack has independent stable, beta and deprecated rows."""
     from astrid.core.pack.install import PackInstallError
 
@@ -598,15 +598,15 @@ def installed_metadata_statuses(tmp_path, monkeypatch, steerable_motion_host):
     shutil.copytree(source, candidate)
     manifest_path = candidate / "pack.yaml"
     manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
-    manifest["dependencies"] = {"packs": ["steerable_motion"]}
-    original = candidate / "extensions/steerable_motion.provider/palette.yaml"
+    manifest["dependencies"] = {"packs": ["h3_av"]}
+    original = candidate / "extensions/h3_av.provider/palette.yaml"
     for key, status in (("palette_beta", "experimental"), ("palette_retired", "deprecated")):
         value = yaml.safe_load(original.read_text(encoding="utf-8"))
         value["status"] = status
         value["admit"] = "metadata_probe.py:admit"
         if status == "deprecated":
             value["deprecated"] = {"since": "2026-01-01", "use": "fixture.palette"}
-        relative = f"extensions/steerable_motion.provider/{key}.yaml"
+        relative = f"extensions/h3_av.provider/{key}.yaml"
         (candidate / relative).write_text(yaml.safe_dump(value, sort_keys=False), encoding="utf-8")
         manifest["resources"].append({"kind": "extension", "path": relative})
     # Importing or calling this declared provider code is never metadata discovery.
@@ -619,9 +619,9 @@ def installed_metadata_statuses(tmp_path, monkeypatch, steerable_motion_host):
     repository.publish()
     digest = pack_digest(candidate)
     collection = Path.home() / "Astrid/packs"
+    monkeypatch.delenv("ASTRID_PACKS_PATH", raising=False)
     options = dict(packs={"fixture": "packs/fixture"},
-                   expected_digests={"fixture": digest}, refresh=accepted_refresh,
-                   **host_dependency(steerable_motion_host))
+                   expected_digests={"fixture": digest}, refresh=accepted_refresh)
     consent = []
     with pytest.raises(PackInstallError) as refused:
         install(repository, collection, **options,
@@ -638,18 +638,16 @@ def installed_metadata_statuses(tmp_path, monkeypatch, steerable_motion_host):
     registry = ExtensionRegistry().load()
     expected = {"fixture.palette": "stable", "fixture.palette_beta": "experimental",
                 "fixture.palette_retired": "deprecated"}
-    contributions = {key: registry.resolve("steerable_motion.provider", key) for key in expected}
+    contributions = {key: registry.resolve("h3_av.provider", key) for key in expected}
     return SimpleNamespace(root=root, collection=collection, registry=registry,
                            contributions=contributions, expected=expected)
 
 
 def test_mixed_status_metadata_projects_without_selection_or_admit(
-        installed_metadata_statuses, steerable_motion_host, monkeypatch):
+        installed_metadata_statuses, monkeypatch):
     from astrid.core.extensions import registry as registry_module
     from astrid.core.generation.engine_facts import comfyui_facts
-    from tests.helpers.steerable_motion import import_module
-
-    host_provider_inputs = import_module(steerable_motion_host, "providers.contributions").host_provider_inputs
+    from astrid.packs.h3_av.shared.contributions import host_provider_inputs
 
     def forbidden(*_args, **_kwargs):
         pytest.fail("metadata discovery imported provider code")
@@ -657,7 +655,7 @@ def test_mixed_status_metadata_projects_without_selection_or_admit(
     monkeypatch.setattr(registry_module, "_import_ref", forbidden)
     installed = installed_metadata_statuses
     # The ordinary registry continues to hide beta contributions by default.
-    assert {row.id for row in installed.registry.contributions("steerable_motion.provider")} == {
+    assert {row.id for row in installed.registry.contributions("h3_av.provider")} == {
         "fixture.palette", "fixture.palette_retired"}
     engine = comfyui_facts(installed.registry)
     assert {key: row["status"] for key, row in engine.extension_facts.items()} == installed.expected

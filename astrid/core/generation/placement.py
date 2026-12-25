@@ -43,12 +43,18 @@ def _unknown_keys(raw: Mapping[str, Any], allowed: set[str], what: str) -> None:
 class PlacementPolicy:
     idle_timeout_s: float = float(DEFAULT_IDLE_SECONDS)
     gpu_types: tuple[str, ...] = ()
+    #: The bound one paid call may run for. None leaves the machine's declaration.
+    max_lifetime_s: float | None = None
     requested_idle_timeout_s: float | None = field(default=None, init=False, compare=False, repr=False)
+    requested_max_lifetime_s: float | None = field(default=None, init=False, compare=False, repr=False)
 
-    def __init__(self, idle_timeout_s: float | None = None, gpu_types: tuple[str, ...] = ()) -> None:
+    def __init__(self, idle_timeout_s: float | None = None, gpu_types: tuple[str, ...] = (),
+                 max_lifetime_s: float | None = None) -> None:
         object.__setattr__(self, "idle_timeout_s", float(DEFAULT_IDLE_SECONDS) if idle_timeout_s is None else idle_timeout_s)
         object.__setattr__(self, "gpu_types", gpu_types)
+        object.__setattr__(self, "max_lifetime_s", max_lifetime_s)
         object.__setattr__(self, "requested_idle_timeout_s", idle_timeout_s)
+        object.__setattr__(self, "requested_max_lifetime_s", max_lifetime_s)
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> "PlacementPolicy":
@@ -59,16 +65,23 @@ class PlacementPolicy:
         idle = raw.get("idle_timeout_s", cls.idle_timeout_s)
         if isinstance(idle, bool) or not isinstance(idle, (int, float)) or not math.isfinite(idle) or idle < 0:
             raise _refuse("idle_timeout_s must be a finite non-negative number", field_name="policy.idle_timeout_s")
+        lifetime = raw.get("max_lifetime_s")
+        if lifetime is not None and (isinstance(lifetime, bool) or not isinstance(lifetime, (int, float))
+                                     or not math.isfinite(lifetime) or lifetime <= 0):
+            raise _refuse("max_lifetime_s must be a finite positive number of seconds",
+                          field_name="policy.max_lifetime_s")
         gpus = raw.get("gpu_types", ())
         if isinstance(gpus, str) or not all(isinstance(item, str) and item for item in gpus):
             raise _refuse("gpu_types must be a list of GPU type names", field_name="policy.gpu_types")
-        return cls(float(idle) if "idle_timeout_s" in raw else None, tuple(gpus))
+        return cls(float(idle) if "idle_timeout_s" in raw else None, tuple(gpus),
+                   float(lifetime) if lifetime is not None else None)
 
     def as_mapping(self) -> dict[str, Any]:
         # Keep omission through resolution and serialization: a remote job
         # inherits its claim's hold unless a request or setting supplied one.
         return {"gpu_types": list(self.gpu_types), **(
-            {"idle_timeout_s": self.idle_timeout_s} if self.requested_idle_timeout_s is not None else {})}
+            {"idle_timeout_s": self.idle_timeout_s} if self.requested_idle_timeout_s is not None else {}), **(
+            {"max_lifetime_s": self.max_lifetime_s} if self.requested_max_lifetime_s is not None else {})}
 
 
 @dataclass(frozen=True)
@@ -475,12 +488,15 @@ def admit_placement(placement: Placement, *, repo: str | Path | None = None,
                     machine_kinds: tuple[str, ...] | None = None,
                     live_leases: LiveLeases | None = None) -> PlacementAdmission:
     """Validate metadata once. Listing hints never confer admission."""
+    # A placement is read by what it declares: a caller that hands over only the
+    # fields it knows (a mapping-backed or duck-typed placement) has no endpoint
+    # for a local one, exactly as an omitted field means absent on ``Placement``.
     if placement.kind == "attached":
-        if not placement.endpoint:
+        if not getattr(placement, "endpoint", None):
             raise _refuse("an attached placement needs an endpoint", field_name="endpoint")
         return PlacementAdmission(placement)
     if placement.kind == "local":
-        if placement.endpoint or placement.machine:
+        if getattr(placement, "endpoint", None) or getattr(placement, "machine", None):
             raise _refuse("a local placement takes a device, not an endpoint or machine", field_name="endpoint")
         return PlacementAdmission(placement)
     if getattr(placement, "device", None) is not None or getattr(placement, "endpoint", None):

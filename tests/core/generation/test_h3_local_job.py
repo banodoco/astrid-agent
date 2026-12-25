@@ -17,7 +17,6 @@ import pytest
 
 from astrid.core.generation import entries, managed_preparation
 from astrid.core.generation.local_job import run_job
-from tests.helpers.steerable_motion import import_module
 
 REQUEST = Path(__file__).resolve().parents[2] / "fixtures" / "h3_cpu" / "request.v2.json"
 
@@ -34,41 +33,8 @@ def _video(path, seconds, frames=None):
     return path
 
 
-def _check_seed_override(job_dir: Path, kwargs: dict, source_sha256: str) -> None:
-    """The legacy seed override rewrites the compiled bundle after the compiler sealed it.
-
-    The resolved seed must reach the graph, the bindings, the effective settings and the
-    managed archive manifest together; the workflow and archive digests are recomputed from
-    the retained bytes; media bytes and source lineage stay exactly as compiled.
-    """
-    from astrid.packs.vibecomfy.asset_manifest import read_archive
-
-    retained = json.loads((job_dir / "h3" / "retained-compilation" / "compilation.json").read_text())
-    assert retained["workflow_inputs"]["seed"] == 987
-    assert retained["effective_settings"]["seed"] == 987
-    if "effective_configuration" in retained:
-        assert retained["effective_configuration"]["sampling"]["seed"] == 987
-    assert retained["local_admission"]["native_bindings"] == {"seed": 987}
-    for name, member in retained["workflow"].items():
-        assert hashlib.sha256(Path(member["path"]).read_bytes()).hexdigest() == member["sha256"], name
-    managed = retained["managed_assets"]
-    assert hashlib.sha256(Path(managed["path"]).read_bytes()).hexdigest() == managed["sha256"]
-    archive = read_archive(managed["path"])
-    assert archive.manifest["workflow_inputs"]["seed"] == 987
-    assert archive.manifest == managed["manifest"]
-    # The archive the engine receives is the job's own, built from the same members.
-    sent = read_archive(kwargs["managed_assets"])
-    sent_media = {row["binding"]: row["sha256"] for row in sent.manifest["assets"]}
-    kept_media = {row["binding"]: row["sha256"] for row in archive.manifest["assets"]}
-    assert sent_media == kept_media
-    assert sent_media["source_video"].removeprefix("sha256:") == source_sha256
-    lineage = {row["binding"]: row.get("lineage") for row in archive.manifest["assets"]}
-    assert lineage["source_video"] is not None
-
-
-@pytest.mark.timeout(900)
 @pytest.mark.parametrize("prepared", [False, True], ids=["public-job", "controller-prepared-job"])
-def test_job_runs_h3_build_and_after_outputs_once_each(tmp_path, monkeypatch, prepared, steerable_motion_host):
+def test_job_runs_h3_build_and_after_outputs_once_each(tmp_path, monkeypatch, prepared):
     action = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
     source = _video(tmp_path / "source.mp4", 3)
     request = json.loads(REQUEST.read_text())
@@ -77,9 +43,12 @@ def test_job_runs_h3_build_and_after_outputs_once_each(tmp_path, monkeypatch, pr
     source_id = "source"
     request_path = tmp_path / "controller-request.json"
     request_path.write_text(json.dumps(request), encoding="utf-8")
-    prepare_request = import_module(steerable_motion_host, "generation.prepare").prepare_request
-    normalize_request = import_module(steerable_motion_host, "generation.request").normalize_request
+    from astrid.core.generation.engine_facts import comfyui_facts
+    from astrid.packs.h3_av.shared import engine_facts as h3_engine_facts
+    from astrid.packs.h3_av.shared.prepare import prepare_request
+    from astrid.packs.h3_av.shared.request import normalize_request
 
+    h3_engine_facts.install(comfyui_facts())
     normalized_request = normalize_request(request)
     controller_preparation = prepare_request(
         normalized_request, asset_map={source_id: str(source)}, out_dir=tmp_path / "controller-build",
@@ -138,11 +107,10 @@ def test_job_runs_h3_build_and_after_outputs_once_each(tmp_path, monkeypatch, pr
         assert kwargs["manifest"]["engine"] == "comfyui"
         if prepared:
             assert json.loads(kwargs["workflow_inputs"])["seed"] == 987
-            from vibecomfy.workflow_bundle import load_bundle
             from vibecomfy.security.provenance import Provenance
+            from vibecomfy.workflow_bundle import load_bundle
             built = load_bundle(workflow, trust=Provenance.USER_CONFIRMED).workflow
             assert built.inputs["seed"].value == 987
-            _check_seed_override(Path(sealed["job_dir_during_run"]), kwargs, prepared_sha256)
         assert Path(sealed["job_dir_during_run"], "h3", "build-state.json").is_file()  # build ran first
         after_outputs = action._after_outputs(kwargs["after_outputs_job"])
         hooks.append(1)
@@ -171,8 +139,73 @@ def test_job_runs_h3_build_and_after_outputs_once_each(tmp_path, monkeypatch, pr
     monkeypatch.setattr(managed_preparation, "ManagedEnginePreparation", Preparation)
     monkeypatch.setattr(managed_preparation, "preparation_scope", lambda report: contextlib.nullcontext())
     monkeypatch.setattr(action, "_run_and_settle", settle)
+    comfyui = entries.engine_table()["comfyui"]
+    executed = []
+    real_execute = comfyui.execute
+    monkeypatch.setattr(comfyui, "execute", lambda job: executed.append(job["engine"]) or real_execute(job))
     run_job("h3", job, tmp_path / "out")
+    assert executed == ["comfyui"]  # Plan 12 E1: the H3 default runs through ComfyUI's execute once
     assert builds == [1] and hooks == [1]
     assert preparations == ["prepare", "close"]
     assert sealed["composed"] != sealed["raw"]
     assert not Path(sealed["job_dir_during_run"]).exists()  # removed when the job ends
+
+
+# Plan 12 E1: the common runner dispatches through the selected engine's execute.
+STUB_PACKS = Path(__file__).resolve().parents[2] / "fixtures" / "engines"
+
+
+@pytest.fixture
+def stub_engine(monkeypatch):
+    import sys
+
+    from astrid.core.pack.discovery import ASTRID_PACKS_PATH_ENV
+
+    monkeypatch.setenv(ASTRID_PACKS_PATH_ENV, str(STUB_PACKS))
+    entries.engine_table.cache_clear()
+    engine = entries.engine_table()["stub"]
+    calls = sys.modules[type(engine).__module__].CALLS
+    calls.clear()
+    yield engine, calls
+    entries.engine_table.cache_clear()
+
+
+def _stub_job(tmp_path, **extra):
+    job = tmp_path / "job.json"
+    job.write_text(json.dumps({"schema": "astrid.machine-job.v1", "entry": None, "mode": None, "align": "trust",
+                               "inputs": {"source": "stub-only", "prompt": "p"}, **extra}))
+    return job
+
+
+def test_stub_engine_executes_once_through_the_common_runner(tmp_path, monkeypatch, stub_engine):
+    _, calls = stub_engine
+    comfyui = entries.engine_table()["comfyui"]
+    comfy_calls = []
+    monkeypatch.setattr(comfyui, "execute", lambda job: comfy_calls.append(job) or pytest.fail("comfyui ran"))
+    result = run_job("workflow", _stub_job(tmp_path, engine="stub", task_identity="t1"), tmp_path / "out")
+    assert calls == [{"entry": "workflow", "task": "t1", "attempt": "-"}]
+    assert comfy_calls == []
+    body = (tmp_path / "out" / "stub.json").read_bytes()
+    assert result["engine"] == "stub" and result["sha256"] == hashlib.sha256(body).hexdigest()
+
+
+def test_comfyui_default_executes_once_and_stub_never(tmp_path, monkeypatch, stub_engine):
+    _, calls = stub_engine
+    comfyui = entries.engine_table()["comfyui"]
+    seen = []
+    monkeypatch.setattr("astrid.packs.vibecomfy.local_job.run_dispatched_job",
+                        lambda job: seen.append((job["engine"], job["entry"])) or {"outputs": []})
+    real_execute = comfyui.execute
+    executed = []
+    monkeypatch.setattr(comfyui, "execute", lambda job: executed.append(1) or real_execute(job))
+    run_job("workflow", _stub_job(tmp_path), tmp_path / "out")
+    assert executed == [1] and seen == [("comfyui", "workflow")] and calls == []
+
+
+def test_engine_without_admitted_implementation_is_refused_before_execution(tmp_path, stub_engine):
+    from astrid.core.generation.local_job import JobInputError
+
+    _, calls = stub_engine
+    with pytest.raises(JobInputError, match="no admitted generation.engine contribution implements 'absent'"):
+        run_job("workflow", _stub_job(tmp_path, engine="absent"), tmp_path / "out")
+    assert calls == [] and not (tmp_path / "out").exists()

@@ -25,6 +25,11 @@ PRESERVED_EXECUTOR_IDS = [
     "training.pool_build",
 ]
 
+# One canonical orchestrator per pack that ships orchestrators.
+PRESERVED_ORCHESTRATOR_IDS = [
+    "h3_av.transform",
+]
+
 
 @pytest.fixture(scope="module")
 def executor_registry():
@@ -58,11 +63,14 @@ def test_preserved_executor_id_resolves(public_id, executor_registry):
     assert executor.metadata.get("source_pack") == public_id.split(".", 1)[0]
 
 
-def test_no_pack_ships_a_local_orchestrator(orchestrator_registry):
-    # h3_av.transform, the last built-in local orchestrator, left with the
-    # steerable_motion pack: every shipped capability is an executor action.
-    assert orchestrator_registry.as_mapping() == {}
-    assert orchestrator_registry.list() == []
+@pytest.mark.parametrize("public_id", PRESERVED_ORCHESTRATOR_IDS)
+def test_preserved_orchestrator_id_resolves(public_id, orchestrator_registry):
+    orchestrator = orchestrator_registry.get(public_id)
+    assert orchestrator is not None, f"{public_id!r} did not resolve"
+    assert orchestrator.id == public_id
+    assert (
+        orchestrator.metadata.get("source_pack") == public_id.split(".", 1)[0]
+    )
 
 
 def test_retired_iteration_prepare_is_not_registered(executor_registry):

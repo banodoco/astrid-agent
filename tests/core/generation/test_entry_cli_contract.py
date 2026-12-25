@@ -76,7 +76,7 @@ def _description(source="catalog", kind="image", mode="t2i"):
     row = {"id": source, "kind": kind, "source": source, "modes": modes,
            "mode": mode, "inputs": fields}
     if source == "action":
-        row["action"] = "example.transform"
+        row["action"] = "h3_av.transform"
     return row
 
 
@@ -293,3 +293,16 @@ def test_real_named_tts_sdk_maps_prompt_and_refuses_duplicate_before_target(monk
             facade.audio(entry='audio/qwen3_tts_custom_voice', mode='tts',
                          prompt='Hello from Astrid.', text=text, placement='local', dry_run=True)
     assert len(captured) == 1
+
+
+def test_inputs_json_merges_with_cli_edit_image_ref(monkeypatch, tmp_path):
+    """#583: `--inputs-json FILE --edit IMG` keeps the CLI edit as image_ref, never last-wins."""
+    file = tmp_path / "inputs.json"
+    file.write_text(json.dumps({"prompt": "paint a star"}))
+    parsed = SimpleNamespace(
+        inputs_json=str(file), input=[], named_prompt=None, prompt=None, negative_prompt=None,
+        image_ref="edit.png", video_ref=None, audio_ref=None, width=None, height=None, seed=None,
+        frames=None, fps=None, steps=None, guidance_scale=None)
+    values = cli._values(parsed)
+    assert values["image_ref"] == "edit.png"
+    assert values["prompt"] == "paint a star"

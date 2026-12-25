@@ -6,9 +6,14 @@ from __future__ import annotations
 import base64
 import inspect
 import json
+import math
 import mimetypes
+import os
+import subprocess
+import tempfile
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -184,6 +189,16 @@ class ClaudeClient(Protocol):
 
 
 class GeminiClient(Protocol):
+    def describe_media(
+        self,
+        *,
+        model: str,
+        media_path: Path,
+        prompt: str,
+        response_schema: dict[str, Any],
+        duration_seconds: float | None = None,
+    ) -> dict[str, Any]: ...
+
     def describe_video(
         self,
         *,
@@ -221,6 +236,151 @@ def _is_transient_error(exc: Exception) -> bool:
     message = f"{type(exc).__name__}: {exc}".lower()
     markers = ("timeout", "tempor", "connection", "rate limit", "overloaded", "unavailable", "429", "500", "502", "503", "504")
     return any(marker in message for marker in markers)
+
+
+# --- Gemini multimodal media parts (video and audio) -------------------------
+
+#: Extensions Gemini's audio encoder accepts, mapped to the MIME type it
+#: tokenizes them as. ``.opus`` and ``.oga`` are Ogg containers.
+AUDIO_MIME_TYPES = {
+    ".flac": "audio/flac",
+    ".wav": "audio/wav",
+    ".mp3": "audio/mp3",
+    ".m4a": "audio/mp4",
+    ".mp4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/ogg",
+}
+VIDEO_MIME_TYPES = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
+    ".webm": "video/webm",
+    ".avi": "video/x-msvideo",
+}
+
+#: A clip shorter than this emits too few audio tokens for the model to
+#: describe it at all — it reports timestamps it cannot hear — so a short take
+#: is repeated into an audition clip of at least ``GEMINI_AUDITION_SECONDS``.
+GEMINI_MIN_AUDIO_SECONDS = 2.0
+GEMINI_AUDITION_SECONDS = 4.0
+
+
+def media_mime_type(path: str | Path) -> str:
+    """The MIME type of one multimodal part: ``video/*``, ``audio/*`` or a guess."""
+    name = str(path)
+    suffix = Path(name).suffix.lower()
+    if suffix in AUDIO_MIME_TYPES:
+        return AUDIO_MIME_TYPES[suffix]
+    if suffix in VIDEO_MIME_TYPES:
+        return VIDEO_MIME_TYPES[suffix]
+    guessed, _encoding = mimetypes.guess_type(name)
+    return guessed or "application/octet-stream"
+
+
+def is_audio_media(path: str | Path) -> bool:
+    return media_mime_type(path).startswith("audio/")
+
+
+def short_audio_repeats(
+    seconds: float | None,
+    *,
+    minimum: float = GEMINI_MIN_AUDIO_SECONDS,
+    target: float = GEMINI_AUDITION_SECONDS,
+) -> int:
+    """How many times to repeat one take so Gemini's encoder can hear it.
+
+    ``1`` means the clip is already long enough (or its length is unknown). A
+    shorter clip is repeated into an audition clip of at least ``target``
+    seconds and never fewer than two takes, which keeps the whole take inside
+    one encoder window while giving the model enough tokens to describe it.
+    """
+    if seconds is None or not math.isfinite(seconds) or seconds <= 0 or seconds >= minimum:
+        return 1
+    return max(2, math.ceil(target / seconds))
+
+
+def audio_audition_args(
+    src: str | Path,
+    dst: str | Path,
+    *,
+    repeats: int,
+    sample_rate: int = 48000,
+) -> list[str]:
+    """ffmpeg argv for one repeat-padded audition clip (lossless FLAC out)."""
+    if repeats < 1:
+        raise ValueError("a repeat count must be at least 1")
+    inputs: list[str] = []
+    for _ in range(repeats):
+        inputs += ["-i", str(src)]
+    graph = "".join(f"[{index}:a:0]" for index in range(repeats)) + f"concat=n={repeats}:v=0:a=1[a]"
+    return ["ffmpeg", "-nostdin", "-v", "error", "-y", *inputs, "-filter_complex", graph,
+            "-map", "[a]", "-ar", str(sample_rate), "-c:a", "flac", str(dst)]
+
+
+def gemini_vertex_settings(env: Mapping[str, str] | None = None) -> dict[str, str] | None:
+    """The Vertex AI settings a deployment declared, or ``None`` for the API-key path.
+
+    A Vertex deployment authenticates with the OAuth access token in
+    ``GOOGLE_CLOUD_ACCESS_TOKEN`` and names its project in ``GOOGLE_CLOUD_PROJECT``;
+    the endpoint comes from ``GOOGLE_VERTEX_LOCATION`` (``GOOGLE_CLOUD_LOCATION``
+    is honoured too) and defaults to ``global``. The token itself is never
+    returned, logged or echoed — callers read it from the environment only at
+    the point of use.
+    """
+    source = os.environ if env is None else env
+    token = str(source.get("GOOGLE_CLOUD_ACCESS_TOKEN") or "").strip()
+    project = str(source.get("GOOGLE_CLOUD_PROJECT") or "").strip()
+    if not token or not project:
+        return None
+    location = str(
+        source.get("GOOGLE_VERTEX_LOCATION") or source.get("GOOGLE_CLOUD_LOCATION") or ""
+    ).strip()
+    return {"project": project, "location": location or "global"}
+
+
+def _probe_duration_seconds(path: Path) -> float | None:
+    """The media's duration in seconds, or ``None`` when it cannot be probed."""
+    try:
+        from astrid.core.media import ffprobe_metadata_strict
+
+        return ffprobe_metadata_strict(Path(path)).duration_seconds
+    except Exception:  # noqa: BLE001 - an unreadable probe just skips the padding
+        return None
+
+
+def _media_part_for_upload(
+    media_path: Path,
+    *,
+    duration_seconds: float | None = None,
+) -> tuple[Path, tempfile.TemporaryDirectory[str] | None]:
+    """The file a multimodal request uploads, repeat-padded when it is a short audio take."""
+    source = Path(media_path)
+    if not is_audio_media(source):
+        return source, None
+    seconds = duration_seconds if duration_seconds is not None else _probe_duration_seconds(source)
+    repeats = short_audio_repeats(seconds)
+    if repeats == 1:
+        return source, None
+    workspace: tempfile.TemporaryDirectory[str] = tempfile.TemporaryDirectory(
+        prefix="astrid-gemini-audition-"
+    )
+    padded = Path(workspace.name) / f"{source.stem}-audition.flac"
+    proc = subprocess.run(
+        audio_audition_args(source, padded, repeats=repeats),
+        capture_output=True, text=True, timeout=600,
+    )
+    if proc.returncode != 0 or not padded.is_file():
+        workspace.cleanup()
+        raise AstridError(
+            f"could not repeat the {seconds:.3f}s audio take {repeats}x for Gemini: "
+            f"{(proc.stderr or '').strip()[-300:]}",
+            recovery_command="check that ffmpeg can read the clip, or pass a longer take",
+        )
+    return padded, workspace
 
 
 def build_claude_client(env_file: Path | None = None) -> ClaudeClient:
@@ -314,11 +474,35 @@ def _sanitize_gemini_schema(node: Any) -> Any:
     return node
 
 
-def build_gemini_client(env_file: Path | None = None) -> GeminiClient:
+def build_gemini_client(
+    env_file: Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> GeminiClient:
+    """A Gemini client that describes one media part (video or audio) as JSON.
+
+    A deployment that declares a project and an OAuth access token
+    (``GOOGLE_CLOUD_PROJECT`` + ``GOOGLE_CLOUD_ACCESS_TOKEN``) is served by
+    Vertex AI; otherwise the API-key path (``GEMINI_API_KEY``, or the shared
+    ``astrid.env``) is used. The token is read from the environment where it is
+    used and is never logged, returned or placed in a debug payload.
+    """
     from google import genai
     from google.genai import types
 
-    sdk_client = genai.Client(api_key=CredentialsScope.get_local("gemini", env_file=env_file))
+    environ = dict(os.environ if env is None else env)
+    vertex = gemini_vertex_settings(environ)
+    if vertex is None:
+        sdk_client = genai.Client(api_key=CredentialsScope.get_local("gemini", env_file=env_file))
+    else:
+        from google.oauth2.credentials import Credentials
+
+        sdk_client = genai.Client(
+            vertexai=True,
+            project=vertex["project"],
+            location=vertex["location"],
+            credentials=Credentials(token=environ["GOOGLE_CLOUD_ACCESS_TOKEN"].strip()),
+        )
 
     class _GeminiVideoClient:
         def describe_video(
@@ -329,20 +513,44 @@ def build_gemini_client(env_file: Path | None = None) -> GeminiClient:
             prompt: str,
             response_schema: dict[str, Any],
         ) -> dict[str, Any]:
+            return self.describe_media(
+                model=model,
+                media_path=video_path,
+                prompt=prompt,
+                response_schema=response_schema,
+            )
+
+        def describe_media(
+            self,
+            *,
+            model: str,
+            media_path: Path,
+            prompt: str,
+            response_schema: dict[str, Any],
+            duration_seconds: float | None = None,
+        ) -> dict[str, Any]:
             sanitized_schema = _sanitize_gemini_schema(response_schema)
             debug_context = _start_debug_log(
                 "gemini",
                 {
                     "model": model,
-                    "video_path": str(video_path),
+                    "media_path": str(media_path),
+                    "media_mime_type": media_mime_type(media_path),
                     "prompt": prompt,
                     "response_schema": sanitized_schema,
                 },
             )
             for attempt in range(2):
                 upload_name: str | None = None
+                audition: tempfile.TemporaryDirectory[str] | None = None
                 try:
-                    uploaded = sdk_client.files.upload(file=str(video_path))
+                    # A short audio take is repeated into an audition clip: below
+                    # ~2 s Gemini's encoder emits too few tokens and the model
+                    # reports timestamps it cannot hear at all.
+                    part_path, audition = _media_part_for_upload(
+                        Path(media_path), duration_seconds=duration_seconds
+                    )
+                    uploaded = sdk_client.files.upload(file=str(part_path))
                     upload_name = getattr(uploaded, "name", None)
                     # Uploads are async — the file stays in PROCESSING for up
                     # to a minute on longer clips and generate_content rejects
@@ -355,7 +563,7 @@ def build_gemini_client(env_file: Path | None = None) -> GeminiClient:
                         if state.endswith("FAILED"):
                             raise AstridError(
                                 f"Gemini upload entered FAILED state: {upload_name}",
-                                recovery_command="retry the upload; verify the video file is valid and accessible",
+                                recovery_command="retry the upload; verify the media file is valid and accessible",
                             )
                         if time.monotonic() > deadline:
                             raise AstridError(
@@ -381,6 +589,7 @@ def build_gemini_client(env_file: Path | None = None) -> GeminiClient:
                         payload={
                             "attempt": attempt + 1,
                             "upload_name": upload_name,
+                            "uploaded_media_mime_type": media_mime_type(part_path),
                             "sdk_response": _jsonable(response),
                             "parsed_payload": payload,
                         },
@@ -408,6 +617,8 @@ def build_gemini_client(env_file: Path | None = None) -> GeminiClient:
                             sdk_client.files.delete(name=upload_name)
                         except Exception:
                             pass
+                    if audition is not None:
+                        audition.cleanup()
             raise AstridError(
                 "Gemini request exhausted retries",
                 recovery_command="check your network connection and API key, then retry",

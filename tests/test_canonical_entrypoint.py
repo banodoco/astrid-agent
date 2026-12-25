@@ -92,7 +92,7 @@ def test_shots_product_cli_imports_without_canonical_entrypoint_guard(
     assert excinfo.value.code == 2
 
 @pytest.mark.parametrize('capability,required', [
-    ('vibecomfy.import', ['source', 'workflow_id']),
+    ('h3_av.transform', ['request', 'asset_map']),
     ('runpod.exec', ['pod_handle']),
     ('uninstalled.action', []),
 ])

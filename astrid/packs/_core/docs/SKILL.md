@@ -48,7 +48,7 @@ for the guides and how to sync them.
 For the exact distinction between managed setup, bring-your-own engines, and
 remote workers, see the [platform and execution matrix](../../../../docs/reference/where-things-run.md).
 A ComfyUI the user already runs is the `attached` placement of the generation
-skill; H3 (`steerable_motion`) inference currently requires a RunPod worker.
+skill; H3 (`h3_av`) inference currently requires a RunPod worker.
 For batch timeline edits, narration and beats, or exact-value approval, load
 `timeline-series`, `timeline-narrated`, or `timeline-review` by skill name.
 

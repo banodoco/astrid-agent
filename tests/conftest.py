@@ -154,6 +154,30 @@ def real_live_probe():
 
 
 @pytest.fixture
+def restore_generic_host_stop_handlers(monkeypatch, request):
+    """In-process CLI tests must leave the pytest process able to receive interrupts."""
+    import signal
+
+    from astrid.core.execution import generic_host
+
+    install = generic_host.platform.install_stop_handlers
+
+    def install_for_test(callback):
+        previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        restore = install(callback)
+
+        def restore_and_check():
+            restore()
+            for sig, handler in previous.items():
+                assert signal.getsignal(sig) is handler, sig
+
+        request.addfinalizer(restore_and_check)
+        return restore
+
+    monkeypatch.setattr(generic_host.platform, "install_stop_handlers", install_for_test)
+
+
+@pytest.fixture
 def owned_process_groups():
     """Own process groups explicitly launched by this test until teardown."""
     owner = ProcessGroups()
@@ -384,7 +408,9 @@ def generation_settings_store():
     settings.set_store_factory(None)
 
 
-from tests.helpers.steerable_motion import (  # noqa: E402,F401 - fixtures shared by the tests that run the stock generator
-    steerable_motion_collection,
-    steerable_motion_host,
-)
+@pytest.fixture(autouse=True)
+def _h3_engine_facts():
+    """h3_av imports nothing from Astrid; its host installs the engine facts (production: each run.py)."""
+    from astrid.core.generation.engine_facts import comfyui_facts
+    from astrid.packs.h3_av.shared import engine_facts
+    engine_facts.install(comfyui_facts())

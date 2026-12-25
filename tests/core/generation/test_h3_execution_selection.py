@@ -20,10 +20,8 @@ from astrid.core.generation.local_job import JobInputError
 from astrid.packs.vibecomfy import local_job, production_engine
 from astrid.packs.vibecomfy.asset_manifest import read_archive
 from tests.core.generation import test_build_commitment_worker as worker_control
-from tests.helpers.admitted_build import admitted_build  # noqa: F401  (fixture)
-from tests.helpers.steerable_motion import import_module
 
-pytestmark = pytest.mark.timeout(900)
+admitted_build = worker_control.admitted_build
 
 
 def _retained_files(bundle):
@@ -72,7 +70,7 @@ def _reseal_archive(archive, change, values):
     read_archive(archive)  # A normal, locally self-consistent replacement.
 
 
-def _observe_and_change(monkeypatch, tmp_path, change, steerable_motion_host):
+def _observe_and_change(monkeypatch, tmp_path, change):
     action = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
     original_build = entries.build_entry
     original_requirements = entries.requirements
@@ -97,10 +95,10 @@ def _observe_and_change(monkeypatch, tmp_path, change, steerable_motion_host):
             seen["changed"].append(change)
             assert _retained_files(bundle) == retained
         if change == "cold-worker" and kwargs.get("execution_context") is not None:
-            engine_facts = import_module(steerable_motion_host, "h3.engine_facts")
+            from astrid.packs.h3_av.shared import engine_facts
 
-            # A fresh worker installs its own engine facts; it must not need
-            # the ones this test process already holds.
+            # Hooks install their private pack namespace. A fresh worker must
+            # not need the test suite's unrelated normal-namespace fixture.
             monkeypatch.setattr(engine_facts, "_FACTS", None)
         return built
 
@@ -220,8 +218,8 @@ def _observe_and_change(monkeypatch, tmp_path, change, steerable_motion_host):
     "late-seed", "late-prompt", "late-source", "asset-bytes", "asset-binding", "archive-input",
 ])
 def test_resealed_selected_execution_refuses_before_preparation_and_publication(
-        admitted_build, tmp_path, monkeypatch, change, steerable_motion_host):
-    seen = _observe_and_change(monkeypatch, tmp_path, change, steerable_motion_host)
+        admitted_build, tmp_path, monkeypatch, change):
+    seen = _observe_and_change(monkeypatch, tmp_path, change)
     with pytest.raises(JobInputError, match="(execution|admitted|build commitment)"):
         worker_control.test_machine_job_binds_rebuilt_h3_and_returned_output_to_current_admission(
             admitted_build, tmp_path, monkeypatch, "none")
@@ -233,8 +231,8 @@ def test_resealed_selected_execution_refuses_before_preparation_and_publication(
 
 
 def test_owned_asset_change_during_preparation_refuses_before_execution(
-        admitted_build, tmp_path, monkeypatch, steerable_motion_host):
-    seen = _observe_and_change(monkeypatch, tmp_path, "preparation-asset-bytes", steerable_motion_host)
+        admitted_build, tmp_path, monkeypatch):
+    seen = _observe_and_change(monkeypatch, tmp_path, "preparation-asset-bytes")
     with pytest.raises(JobInputError, match="(execution|admitted|build commitment)"):
         worker_control.test_machine_job_binds_rebuilt_h3_and_returned_output_to_current_admission(
             admitted_build, tmp_path, monkeypatch, "none")
@@ -250,8 +248,8 @@ def test_owned_asset_change_during_preparation_refuses_before_execution(
     "cold-worker",
 ])
 def test_admitted_execution_selection_preserves_honest_native_bindings(
-        admitted_build, tmp_path, monkeypatch, change, steerable_motion_host):
-    seen = _observe_and_change(monkeypatch, tmp_path, change, steerable_motion_host)
+        admitted_build, tmp_path, monkeypatch, change):
+    seen = _observe_and_change(monkeypatch, tmp_path, change)
     worker_control.test_machine_job_binds_rebuilt_h3_and_returned_output_to_current_admission(
         admitted_build, tmp_path, monkeypatch, "none")
     assert seen["changed"] == []
@@ -268,7 +266,7 @@ def test_admitted_execution_selection_preserves_honest_native_bindings(
 
 @pytest.mark.parametrize("boundary", ["before-compose", "before-return"])
 def test_settlement_rechecks_execution_members_without_replacing_admitted_expectation(
-        admitted_build, tmp_path, monkeypatch, boundary, steerable_motion_host):
+        admitted_build, tmp_path, monkeypatch, boundary):
     from astrid.core.execution.build_commitment import retain_context
     from astrid.core.generation.engine_facts import comfyui_facts
 
@@ -284,8 +282,9 @@ def test_settlement_rechecks_execution_members_without_replacing_admitted_expect
                              task_id="task-1", attempt_id="attempt-1").for_role("vibecomfy_run:0")
     bundle = Path(built["bundle"])
     retained = _retained_files(bundle)
-    compose = import_module(steerable_motion_host, "generation.compose")
-    verify = import_module(steerable_motion_host, "generation.verify")
+    pack = hooks["after_outputs"].__globals__["_PACK"]
+    compose = importlib.import_module(f"{pack}.shared.compose")
+    verify = importlib.import_module(f"{pack}.shared.verify")
     original_compose, original_verify = compose.compose_candidate, verify.verify_candidate
     composed, verified = [], []
 

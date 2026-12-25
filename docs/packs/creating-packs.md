@@ -420,7 +420,11 @@ class _PerCallDriver:
     def describe(self, call_id):
         return {"id": call_id, "placement": "burst", "machine": "example_cloud.burst"}
 
-    def submit(self, job, *, cancelled):
+    def submit(self, job, *, cancelled, before_paid_call=None):
+        # ``cancelled`` is only read. ``before_paid_call`` is the host's paid
+        # boundary and runs once, immediately before the provider call.
+        if before_paid_call is not None:
+            before_paid_call()
         key = job.attempt.key
         call_id = _CALLS.get(key)
         if call_id is None:
@@ -528,8 +532,8 @@ class _PerCall:
     def describe(self, call_id):
         return self._driver().describe(call_id)
 
-    def submit(self, job, *, cancelled):
-        return self._driver().submit(job, cancelled=cancelled)
+    def submit(self, job, *, cancelled, before_paid_call=None):
+        return self._driver().submit(job, cancelled=cancelled, before_paid_call=before_paid_call)
 
     def recover(self, attempt):
         return self._driver().recover(attempt)
@@ -591,12 +595,18 @@ The two lifecycles differ in policy and in driver calls:
 | | `retained` (`rented`) | `per_call` (`burst`) |
 |---|---|---|
 | Host binding | `for_host(adapter, *, begin, done)` | `for_host(adapter)` with the admitted attempt |
-| Job start | `claim(job, *, cancelled)` then `start(lease, job, *, cancelled)` | `submit(job, *, cancelled)` once, by the journal winner |
+| Job start | `claim(job, *, cancelled)` then `start(lease, job, *, cancelled)` | `submit(job, *, cancelled, before_paid_call)` once, by the journal winner. `cancelled` is a read-only stop flag; the driver calls `before_paid_call()` once, immediately before the provider call, and a paid policy carries one `max_lifetime_s` bound |
 | Lease options | `machine`, idle and keep-warm policy keys are accepted | Refused: `machine`, `lease`, keep-warm and idle options fail in placement admission and in `validate_policy`, before any binding |
 | Existing machine | `machine` names one of the account's existing machines (`existing` or `existing-machine` in the example). `validate_policy` and `claim` each refuse an unknown selector before any lease, and an explicit selector never acquires a machine; only a job without one acquires a new machine for its lease. `describe(lease)` reports the lease `id`, `placement`, `machine` and the `machine_id` its handle names; the host refuses a claimed lease whose machine is not the selected one | Not applicable: `machine` is a refused lease option |
 | Uncertain submit | Not applicable | `recover(attempt)` looks up the same durable call ID by attempt; it never resubmits |
 | Cancellation | `cancel(run)` returns `True`, or a receipt mapping `{"id": <job_id>, "state": "cancelled"}` (or `"exited"`) whose `id` matches the run's nonempty `job_id` string; any other reply fails and releases cold. The host reads `job_id` from the mapping `start` returned, or from a `job_id` attribute on an attribute handle | `cancel(call_id)` returns `True` |
 | End | `release(lease, warm)`, then the host's `done(lease)` hook | No lease operations and no warm finalizer |
+
+A per-call job that declares `paid: true` must be approved before it runs
+(`--approval-ref` and, optionally, `--max-lifetime`), and its policy always
+carries one `max_lifetime_s`: the caller's bound, or the default in
+`machine_protocol`. A refusal before the driver crosses `before_paid_call()` is
+an ordinary failure; only a failure after it is an uncertain submission.
 
 A caller selects a machine by its contribution key, with the pack root as an
 extra pack root when the pack is not installed:
@@ -617,6 +627,81 @@ way, before any binding or lease; it never falls back to acquiring a machine.
 The credential for kind `<kind>` is read through the binding's scoped
 credentials callable as `<KIND>_KEY` (for example `BURST_KEY`); secrets never
 enter the manifest.
+
+### Generation engines
+
+A pack can supply its own execution engine by contributing to the
+`generation.engine` point. The contribution is a distinct pack ID and a
+declared `entry` (`<file>.py:<SYMBOL>`); the host resolves the admitted
+contribution, checks its source custody and then calls its bound engine. An
+engine whose routes are already qualified also declares `recipes:` rows, one
+`platform`/`path`/`sha256` per supported platform, under the pack's
+`packs/<owner>/` prefix.
+
+An action declares its entry against that engine by nesting a `generation_entry`
+block under the action's `metadata`, alongside `pack_id`, `runtime_file` and
+`runtime_module`. The declaration is the action's public id, `kind`, the
+`modes` it serves and its ordered `inputs`.
+
+Until the route is qualified, declare it unavailable through
+`extensions.astrid.generation_availability` rather than omitting it — an
+omitted route is a silent gap, not a refusal. The example below is one minimal
+engine, `example_engine`, that qualifies no route; the machine contract above
+and this engine contract share the same admission and custody rules. The
+test-only second engine in `tests/fixtures/engines/stub_engine/` replays this
+shape through the shipped local path
+(`tests/integrations/test_remote_machine_job_seam_cpu.py`).
+
+`example_engine/pack.yaml`:
+
+```yaml
+schema_version: 3
+id: example_engine
+name: Example Engine
+version: 1.0.0
+pack_api: '2.0'
+permissions: []
+documentation: {kind: none, reason: Minimal engine-contract example}
+dependencies: {packs: [generation]}
+actions:
+  generate_video:
+    name: Generate Video
+    metadata:
+      pack_id: example_engine
+      runtime_file: actions/generate_video/run.py
+      runtime_module: astrid.packs.example_engine.actions.generate_video.run
+      generation_entry:
+        id: example_engine.generate_video
+        kind: video
+        modes:
+          - t2v
+        inputs:
+          - prompt
+          - model
+          - frames
+          - fps
+          - seed
+extensions:
+  astrid:
+    generation_availability:
+      actions:
+        example_engine.generate_video:
+          available: false
+          error:
+            code: generation_route_unqualified
+            message: example_engine.generate_video is unavailable because this
+              generation route has not been qualified
+```
+
+`example_engine/extensions/generation.engine/example_engine.yaml`:
+
+```yaml
+api: 1
+summary: Run one generation job on a fictional engine with no provider imports.
+example: astrid generation engines
+effects: edit
+entry: example_engine.py:ENGINE
+```
 
 ## Other `pack.yaml` fields
 

@@ -10,22 +10,19 @@ from types import SimpleNamespace
 import pytest
 
 from astrid.core.generation import entries
+from astrid.core.generation.engine_facts import comfyui_facts
 from astrid.core.generation.local_job import run_job
-from astrid.packs.vibecomfy.local_job import JobInputError, _admitted_transport
+from astrid.packs.vibecomfy.local_job import JobInputError, _validate_h3_prepared_handoff
 from tests.core.generation.test_h3_local_job import REQUEST, _video
-from tests.helpers.steerable_motion import import_module
-
-
-def _validate_prepared_handoff(inputs, files):
-    """The admitted H3 pack's own worker-side handoff check."""
-    _admitted_transport(entries.find_entry("h3")).validate_prepared_source(inputs, files)
 
 
 @pytest.fixture
-def frozen_source(tmp_path: Path, steerable_motion_host) -> dict[str, object]:
-    prepare_request = import_module(steerable_motion_host, "generation.prepare").prepare_request
-    normalize_request = import_module(steerable_motion_host, "generation.request").normalize_request
+def frozen_source(tmp_path: Path) -> dict[str, object]:
+    from astrid.packs.h3_av.shared import engine_facts
+    from astrid.packs.h3_av.shared.prepare import prepare_request
+    from astrid.packs.h3_av.shared.request import normalize_request
 
+    engine_facts.install(comfyui_facts())
     source = _video(tmp_path / "source.mp4", 3)
     document = json.loads(REQUEST.read_text(encoding="utf-8"))
     del document["continuation"]
@@ -79,12 +76,13 @@ def _worker_inputs(frozen_source: dict[str, object], *, include_handoff: bool = 
 def test_h3_worker_refuses_prepared_source_without_handoff(frozen_source: dict[str, object]) -> None:
     inputs, files = _worker_inputs(frozen_source, include_handoff=False)
     with pytest.raises(JobInputError, match="requires a frozen prepared-source handoff"):
-        _validate_prepared_handoff(inputs, files)
+        _validate_h3_prepared_handoff(inputs, files)
 
 
 def test_h3_worker_refuses_direct_source_job_without_handoff(
     frozen_source: dict[str, object], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
+    import astrid.packs.vibecomfy.extensions  # noqa: F401  (register H3)
 
     source = frozen_source["source"]
     request_path = frozen_source["request_path"]
@@ -113,7 +111,7 @@ def test_h3_worker_refuses_prepared_source_digest_mismatch(
     inputs, files = _worker_inputs(frozen_source)
     Path(frozen_source["source_path"]).write_bytes(b"tampered prepared source")
     with pytest.raises(JobInputError, match="prepared source digest mismatch"):
-        _validate_prepared_handoff(inputs, files)
+        _validate_h3_prepared_handoff(inputs, files)
 
 
 def test_h3_worker_refuses_managed_source_descriptor_mismatch(
@@ -124,15 +122,13 @@ def test_h3_worker_refuses_managed_source_descriptor_mismatch(
     envelope["managed_source"] = {**envelope["managed_source"], "sha256": "0" * 64}
     Path(frozen_source["envelope_path"]).write_text(json.dumps(envelope), encoding="utf-8")
     with pytest.raises(JobInputError, match="managed-source descriptor digest mismatch"):
-        _validate_prepared_handoff(inputs, files)
+        _validate_h3_prepared_handoff(inputs, files)
 
 
 def test_h3_worker_trusts_sealed_measurement_without_probing_again(
     frozen_source: dict[str, object], monkeypatch: pytest.MonkeyPatch,
-    steerable_motion_host,
 ) -> None:
-    engine_facts = import_module(steerable_motion_host, "h3.engine_facts")
-    prepare = import_module(steerable_motion_host, "generation.prepare")
+    from astrid.packs.h3_av.shared import engine_facts, prepare
 
     run = subprocess.run
     calls = []
@@ -165,10 +161,8 @@ def test_h3_worker_trusts_sealed_measurement_without_probing_again(
 
 def test_controller_checks_conformed_source_rate_once(
     frozen_source: dict[str, object], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-    steerable_motion_host,
 ) -> None:
-    conform = import_module(steerable_motion_host, "generation.conform")
-    prepare = import_module(steerable_motion_host, "generation.prepare")
+    from astrid.packs.h3_av.shared import conform, prepare
 
     calls = []
     check = prepare._check_source_av_rate
@@ -188,13 +182,17 @@ def test_controller_checks_conformed_source_rate_once(
 
 def test_h3_worker_build_consumes_frozen_source_without_reconforming(
     frozen_source: dict[str, object], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-    steerable_motion_host,
 ) -> None:
+    import astrid.packs.vibecomfy.extensions  # noqa: F401  (register H3)
+    from astrid.packs.h3_av.shared import engine_facts
+
+    engine_facts.install(comfyui_facts())
     inputs, _files = _worker_inputs(frozen_source)
     entry = entries.find_entry("h3")
     build_hook = entries.entry_hooks(entry)["build"]
-    # The hooks import the pack's modules by name; patch the instance they use.
-    conform = import_module(steerable_motion_host, "generation.conform")
+    # The contribution loader deliberately imports its pack under a private
+    # namespace; patch the same module instance its worker build will use.
+    conform = build_hook.__globals__["_shared"]("conform")
 
     def unexpected_reconform(*_args, **_kwargs):
         pytest.fail("worker attempted to conform an already prepared source")

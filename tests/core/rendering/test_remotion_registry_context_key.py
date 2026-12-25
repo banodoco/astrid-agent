@@ -291,3 +291,43 @@ def test_windows_registry_context_keeps_windows_child_environment_only_on_window
 
     monkeypatch.setattr(runtime, "sys", SimpleNamespace(platform="linux", executable="python"))
     assert runtime._registry_context(windows, generator=True) == {}
+
+
+def test_installed_context_collapses_restatements_but_refuses_foreign_roots(tmp_path):
+    # Downstream launch layers restate the selected tree roots (the checkout
+    # on PYTHONPATH, the built-in packs collection on ASTRID_PACKS_PATH).
+    # Those spellings select the same corpus as their absence, so installed
+    # discovery must collapse them instead of refusing; a foreign root that
+    # survives normalization is still refused.
+    base = _key(_env(tmp_path, ASTRID_HOST_EXECUTION_PROFILE='installed'))
+    restated_pythonpath = _key(_env(tmp_path, ASTRID_HOST_EXECUTION_PROFILE='installed',
+                                    PYTHONPATH=str(REPO_ROOT)))
+    assert restated_pythonpath == base and 'PYTHONPATH' not in restated_pythonpath
+    restated_packs = _key(_env(tmp_path, ASTRID_HOST_EXECUTION_PROFILE='installed',
+                               ASTRID_PACKS_PATH=str(REPO_ROOT / 'astrid' / 'packs')))
+    assert restated_packs == base and 'ASTRID_PACKS_PATH' not in restated_packs
+    foreign = str(tmp_path / 'foreign')
+    for name in ('PYTHONPATH', 'ASTRID_PACKS_PATH'):
+        with pytest.raises(runtime.RemotionValidationError):
+            _key(_env(tmp_path, ASTRID_HOST_EXECUTION_PROFILE='installed', **{name: foreign}))
+
+
+def test_installed_registry_probe_collapses_restatements(tmp_path, monkeypatch):
+    python = '/selected/venv/bin/python'
+    environment = _env(tmp_path, ASTRID_HOST_EXECUTION_PROFILE='installed',
+                       PYTHONPATH=str(REPO_ROOT),
+                       ASTRID_PACKS_PATH=str(REPO_ROOT / 'astrid' / 'packs'))
+    captured = {}
+    observation = _installed_observation(tmp_path, python)
+    _bind_installed_fixture(tmp_path, monkeypatch)
+
+    def owned(argv, **kwargs):
+        captured.update(argv=argv, kwargs=kwargs)
+        return type('Result', (), {'returncode': 0, 'stdout': json.dumps(observation), 'stderr': ''})(), _completed_probe_receipt()
+
+    monkeypatch.setattr(runtime, '_owned_registry_probe', owned)
+    monkeypatch.setattr(runtime.tempfile, 'gettempdir', lambda: str(tmp_path))
+    result, _ = runtime._registry_probe(environment, python)
+    assert result == observation
+    assert 'PYTHONPATH' not in captured['kwargs']['env']
+    assert 'ASTRID_PACKS_PATH' not in captured['kwargs']['env']

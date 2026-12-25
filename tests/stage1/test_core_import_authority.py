@@ -367,3 +367,39 @@ def test_sdk_dry_run_is_manifest_only_and_does_not_load_runtime_authority(tmp_pa
         check=True,
     )
     assert result.stdout.splitlines() == ["True", "True", "[]", "False"]
+
+
+def test_sdk_orchestrator_dry_run_is_manifest_only(tmp_path: Path) -> None:
+    """Orchestrator previews use the same runtime-free admission boundary.
+
+    ``h3_av.transform`` is the only capability still registered as an
+    orchestrator; ``video_editing.hype`` is now an executor action.
+    """
+
+    root = Path(__file__).resolve().parents[2]
+    preview_root = tmp_path / "orchestrator-out"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; import astrid; from pathlib import Path; "
+                f"out = Path({str(preview_root)!r}); "
+                "preview = astrid.invoke('h3_av.transform', kind='orchestrator', "
+                "project='not-a-local-project', "
+                "inputs={'request': {}, 'asset_map': {}}, out=out, dry_run=True); "
+                "legacy = ('astrid.core.execution.executor.runner', "
+                "'astrid.core.execution.orchestrator.runner', 'astrid.core.project.run', "
+                "'astrid.core.project.guidance'); "
+                "print(preview.ok); print(preview.raw_result['plan']['steps']); "
+                "print([name for name in sys.modules if any(name == item or "
+                "name.startswith(item + '.') for item in legacy)]); "
+                "print(out.exists())"
+            ),
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == ["True", "[]", "[]", "False"]

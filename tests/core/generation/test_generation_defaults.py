@@ -16,7 +16,6 @@ def test_no_hard_coded_table_remains():
     assert not any(name.endswith("_DEFAULT_ENTRIES") for name in vars(generation))
 
 
-@pytest.mark.usefixtures("steerable_motion_host")
 def test_builtin_slots_resolve_as_before_and_video_is_h3():
     listing = defaults.listing()
     by_slot = {row["slot"]: row for row in listing["slots"]}
@@ -26,11 +25,11 @@ def test_builtin_slots_resolve_as_before_and_video_is_h3():
     assert by_slot["audio.tts"]["entry"] == "audio/qwen3_tts_custom_voice"
     assert by_slot["audio.music"]["entry"] == "audio/ace_step_1_5_t2a_song"
     assert by_slot["audio.sfx"]["entry"] == "audio/hunyuan_video_foley"
-    assert by_slot["video.i2v"]["entry"] == "h3" and by_slot["video.i2v"]["pack"] == "steerable_motion"
+    assert by_slot["video.i2v"]["entry"] == "h3" and by_slot["video.i2v"]["pack"] == "h3_av"
     assert by_slot["video.i2v"]["source"] == "pack default"
 
 
-def test_third_party_contribution_becomes_default_and_a_pin_overrides_it():
+def test_third_party_contribution_becomes_default_and_a_pin_overrides_it(monkeypatch):
     third = Candidate("acme", "acme-t2i", "image", "t2i", 99)
     offered = [Candidate("generation", "qwen-image-2.1-turbo", "image", "t2i", 30), third]
     entries = [{"pack": c.pack, "entry": c.entry, "kind": c.kind, "modes": {c.mode}} for c in offered]
@@ -38,6 +37,29 @@ def test_third_party_contribution_becomes_default_and_a_pin_overrides_it():
     pinned = defaults.resolve("image", "t2i", pins={"image.t2i": {"pack": "generation", "entry": "qwen-image-2.1-turbo"}},
                               candidates=offered, entries=entries)
     assert (pinned.entry, pinned.source) == ("qwen-image-2.1-turbo", "user pin")
+
+    # Two enabled packs offer one short id: the pin names its owner, and that owner survives to dispatch.
+    twin = [Candidate("acme", "shared-t2i", "image", "t2i", 99), Candidate("bolt", "shared-t2i", "image", "t2i", 10)]
+    twin_entries = [{"pack": c.pack, "entry": c.entry, "kind": c.kind, "modes": {c.mode}} for c in twin]
+    assert defaults.resolve("image", "t2i", pins={}, candidates=twin, entries=twin_entries).pack == "acme"
+    bolt = {"image.t2i": {"pack": "bolt", "entry": "shared-t2i"}}
+    owned = defaults.resolve("image", "t2i", pins=bolt, candidates=twin, entries=twin_entries)
+    assert (owned.pack, owned.entry, owned.source) == ("bolt", "shared-t2i", "user pin")
+    monkeypatch.setattr(defaults, "pack_candidates", lambda registry=None: twin)
+    monkeypatch.setattr(defaults, "known_entries", lambda registry=None, *, discovery=None, candidates=None: twin_entries)
+    snapshot = settings.Snapshot({"defaults": bolt}, 1, "runtime")
+    pinned_owner, order = defaults.dispatch_ids("image", "t2i", snapshot, discovery=None, automatic=True)
+    assert pinned_owner == ("bolt", "shared-t2i")
+    assert order == (("bolt", "shared-t2i"), ("acme", "shared-t2i"))
+    assert defaults.dispatch_ids("image", "t2i", snapshot, discovery=None, automatic=False)[0] is None
+    # Remove the pin's owner: the other pack's entry has the same id, and is never substituted for it.
+    monkeypatch.setattr(defaults, "known_entries",
+                        lambda registry=None, *, discovery=None, candidates=None: twin_entries[:1])
+    for resolve in (lambda: defaults.dispatch_ids("image", "t2i", snapshot, discovery=None, automatic=True),
+                    lambda: defaults.resolve("image", "t2i", pins=bolt, candidates=twin[:1], entries=twin_entries[:1])):
+        with pytest.raises(AstridError) as gone:
+            resolve()
+        assert gone.value.code == "generation_settings_invalid" and gone.value.field == "defaults.image.t2i"
 
 
 @pytest.mark.parametrize("pin, key", [

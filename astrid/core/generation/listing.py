@@ -106,6 +106,12 @@ def catalog_rows() -> list[dict[str, Any]]:
             if decision.get("available") is not True:
                 rows[-1]["availability"] = "unavailable"
                 rows[-1]["reason"] = decision.get("error", {}).get("message", "")
+    from astrid.core.generation.entries import _EntryDiscovery, grouped_entries
+    grouped_discovery = _EntryDiscovery()
+    for entry in grouped_entries():
+        for mode in entry["modes"]:
+            add(entry["id"], entry["kind"], mode, "grouped", entry["contribution"], "grouped-entry")
+            rows[-1].update(_grouped_row(entry, mode, grouped_discovery))
     for row in rows:
         record = None
         if row['source'] in {'catalog', 'catalog-alias', 'direct-image'}:
@@ -119,6 +125,116 @@ def catalog_rows() -> list[dict[str, Any]]:
         if record is not None and record.get('available') is not True:
             row.update(availability_projection(record))
     return sorted(rows, key=lambda row: (row["id"], row["kind"], row["mode"], row["backend"], row["source"], row["template"]))
+
+
+def operation_backend(execution: str, *, backends: Any = None) -> dict[str, Any]:
+    """The managed-operation policy one selected backend declares.
+
+    ``execution`` names a backend id, and only a backend that runs one
+    advertised provider operation carries a policy. A local or otherwise
+    unmanaged selection is refused here with the managed ids that exist, so the
+    preview never invents a provider for work that has none.
+    """
+    from astrid.core.contracts.errors import AstridError
+    from astrid.core.generation.backends.registry import load_default_generation_backend_registry
+
+    backends = backends if backends is not None else load_default_generation_backend_registry()
+    managed_ids = [item.backend_id for item in backends.descriptors() if item.operations is not None]
+    try:
+        descriptor = backends.get_descriptor(execution)
+    except KeyError as exc:
+        raise AstridError(
+            str(exc), code="unknown_generation_backend", field="execution",
+            valid_options=sorted(item.backend_id for item in backends.descriptors()),
+        ) from exc
+    if descriptor.operations is None:
+        raise AstridError(
+            f"generation backend {execution!r} is not a managed provider operation",
+            code="not_a_managed_operation", field="execution", valid_options=sorted(managed_ids),
+            fix="Select a managed backend, or drop the explicit execution and let the catalog decide.",
+        )
+    return {
+        "execution": descriptor.backend_id,
+        "provider": descriptor.operations.provider,
+        "credential": descriptor.operations.credential,
+        "destinations": list(descriptor.operations.destinations),
+    }
+
+
+def compatible_operations(execution: str, *, modality: str | None = None,
+                          registry: ModelRegistry | None = None,
+                          backends: Any = None) -> list[dict[str, Any]]:
+    """Every operation the selected backend serves, each bound to its own provider.
+
+    Only the catalog cells that declare *execution* are returned, and each one
+    carries the credential and the submit, poll and media destinations that
+    backend binds. A cell another backend serves is never included, so a
+    preview built from this list can only ever show compatible operations.
+    """
+    binding = operation_backend(execution, backends=backends)
+    registry = registry if registry is not None else ModelRegistry.load_default()
+    return [
+        {**binding, **operation}
+        for operation in registry.operations_for(execution, modality=modality)
+    ]
+
+
+def managed_operation(execution: str, *, model: str, mode: str, modality: str | None = None,
+                      registry: ModelRegistry | None = None, backends: Any = None) -> dict[str, Any]:
+    """One selected managed operation: its bound provider, credential and destinations.
+
+    A managed API accepts its own declared operations, so a request for a slot
+    the selected backend does not serve is refused here, before any contact,
+    naming the operations it does serve. ``digest`` identifies exactly this
+    binding, so a later submission can prove the model, endpoint or routes have
+    not changed since the preview.
+    """
+    import hashlib
+    import json as json_module
+
+    from astrid.core.contracts.errors import AstridError
+
+    operations = compatible_operations(execution, modality=modality, registry=registry, backends=backends)
+    cell = next((item for item in operations if item["model"] == model and item["mode"] == mode), None)
+    if cell is None:
+        supported = sorted(f"{item['model']}@{item['mode']}" for item in operations)
+        raise AstridError(
+            f"{execution} serves no operation {model!r} mode {mode!r}",
+            code="managed_operation_unsupported", field="execution", valid_options=supported,
+            fix=(f"Select one of the declared {execution} operations: " + ", ".join(supported) + ".")
+            if supported else f"{execution} declares no operation for this request.",
+        )
+    identity = {key: cell[key] for key in
+                ("execution", "provider", "credential", "destinations", "model", "mode", "endpoint")}
+    return {**cell, "digest": "sha256:" + hashlib.sha256(
+        json_module.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()}
+
+
+def _grouped_row(entry: dict[str, Any], mode: str, discovery: Any) -> dict[str, Any]:
+    """What ``generate list`` shows for one mode of a grouped tool: its owner and the implementation it selects.
+
+    This is the selection an explicit request for the tool makes, from the same function the dry run
+    and the submission use. When none can be made, the row names the choices or the reason instead.
+    """
+    from astrid.core.contracts.errors import AstridError
+    from astrid.core.generation.entries import build_selection, resolve_grouped_entry
+
+    row: dict[str, Any] = {"pack": entry["pack"], "selection": None}
+    try:
+        resolved = resolve_grouped_entry(entry["id"], mode=mode, pack=entry["pack"], _discovery=discovery)
+    except ValueError as exc:
+        return {**row, "availability": "unavailable", "reason": str(exc)}
+    row["implementations"] = [{key: item[key] for key in ("id", "entry", "engine", "availability")}
+                              for item in resolved["implementations"]]
+    try:
+        selection = build_selection(entry, mode=mode, _discovery=discovery, _resolved=resolved)
+    except AstridError as exc:
+        return {**row, "reason": exc.cause, "fix": exc.fix, "choices": list(exc.valid_options)}
+    for item in row["implementations"]:
+        item["selected"] = item["id"] == selection["implementation"]
+    return {**row, "selection": selection,
+            "reason": f"selects {selection['tool']}@{selection['implementation']} "
+                      f"({selection['entry']}, {selection['engine']})"}
 
 
 def runtime_placement_endpoint(client: Any = None) -> str | None:
@@ -189,6 +305,22 @@ class _InventoryClient(ComfyTargetClient):
         return self._inventory
 
 
+def _readiness_fix(exc: BaseException, fallback: str) -> str:
+    """The refusal's own install guidance, when it carries readiness issues.
+
+    Attached refusals already name the pack and commands for a missing node,
+    or the file and folder for a missing model; the listing row must not
+    flatten that to generic advice.
+    """
+    readiness = getattr(exc, "readiness", None)
+    if isinstance(readiness, dict):
+        messages = [issue["message"] for issue in readiness.get("issues", [])
+                    if isinstance(issue, dict) and issue.get("message")]
+        if messages:
+            return " ".join(messages)
+    return fallback
+
+
 def _local_readiness(row: dict[str, Any], registry: ModelRegistry,
                      target: ComfyTarget | None, schema: dict[str, Any] | None,
                      client: _InventoryClient | None = None) -> dict[str, Any]:
@@ -212,9 +344,10 @@ def _local_readiness(row: dict[str, Any], registry: ModelRegistry,
         if row["source"] == "ready-template" and row.get("registry_id"):
             try:
                 plan = resolve_comfy_models(client, registry, row["registry_id"], row["mode"])
-            except (ComfyModelMissing, KeyError, ValueError):
+            except (ComfyModelMissing, KeyError, ValueError) as exc:
                 return {**result, "reason": "required models missing or ambiguous",
-                        "fix": "Provide the catalog-declared model roles on the attached ComfyUI."}
+                        "fix": _readiness_fix(
+                            exc, "Provide the catalog-declared model roles on the attached ComfyUI.")}
             return {**result, "ready": True, "reason": "required model roles present (model bytes unverified)",
                     "fix": "", "models_present": sorted(plan["roles"].values()),
                     "model_roles": plan["roles"], "model_bytes": plan["model_bytes"]}
@@ -227,7 +360,8 @@ def _local_readiness(row: dict[str, Any], registry: ModelRegistry,
                 loaded = load_workflow_path(entries.bundle_path(entry), scratch, comfy_url=target.url)
                 entries.target_schema(entry, loaded.resolved.workflow, client)
         except (OSError, ValueError, KeyError, ProductionEngineError) as exc:
-            return {**result, "reason": str(exc), "fix": "Provide the workflow's required nodes and models on the attached ComfyUI."}
+            return {**result, "reason": str(exc), "fix": _readiness_fix(
+                exc, "Provide the workflow's required nodes and models on the attached ComfyUI.")}
         return {**result, "ready": True, "reason": "workflow nodes and model references present (model bytes unverified)",
                 "fix": "", "models_present": sorted({need["value"] for need in entry["needs"] if need.get("value")}),
                 "model_bytes": "unverified_target_inventory"}
@@ -246,7 +380,8 @@ def _local_readiness(row: dict[str, Any], registry: ModelRegistry,
         roles = sorted(exc.failures)
         requirements = [f"{role} ({' or '.join(spec.model_roles[role].names)})" for role in roles]
         return {**result, "reason": "required models missing or ambiguous", "missing_roles": roles,
-                "fix": "Provide exactly one declared choice per role in the attached ComfyUI: " + "; ".join(requirements) + "."}
+                "fix": _readiness_fix(exc, "Provide exactly one declared choice per role in the "
+                    "attached ComfyUI: " + "; ".join(requirements) + ".")}
     except Exception:  # Do not expose endpoint or resolver exception contents.
         return {**result, "reason": "target model probe unavailable",
                 "fix": "Check the attached ComfyUI /object_info model inventory."}
@@ -267,6 +402,12 @@ def generation_rows(kind: str | None = None) -> list[dict[str, Any]]:
         base = dict(row)
         if row["availability"] != "available":
             output.append({**base, "target": "declaration", "ready": False, "reason": row["reason"], "fix": row.get("fix") or "Use an implemented generation route; see the availability declaration.", "models_present": []})
+        elif row["source"] == "grouped-entry":
+            selected = row["selection"] is not None
+            output.append({**base, "target": "grouped", "ready": selected,
+                           "readiness_scope": "implementation_selection",
+                           "reason": row["reason"], "fix": "" if selected else (row.get("fix") or ""),
+                           "models_present": []})
         elif row["source"] == "action-entry":
             output.append({**base, "target": "action", "ready": False,
                            "readiness_scope": "requirements_unverified",

@@ -35,6 +35,7 @@ SAMPLED_PACK_ORDER = (
     "rendering",
     "runpod",
     "vibecomfy",
+    "h3_av",
 )
 
 

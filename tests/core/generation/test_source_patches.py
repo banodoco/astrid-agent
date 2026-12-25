@@ -22,10 +22,10 @@ def patch_context(tmp_path, monkeypatch):
     path = tmp_path / "source/nested/file.py"
     path.parent.mkdir(parents=True)
     path.write_bytes(before)
-    monkeypatch.setattr(target.recipes, "load_recipe", lambda *args: recipe)
+    monkeypatch.setattr(target.recipes, "load_recipe", lambda *args, **kwargs: recipe)
     monkeypatch.setattr(target.recipes, "recipe_digest", lambda recipe: "recipe")
     monkeypatch.setattr(target, "helper_manifest", lambda recipe: {})
-    monkeypatch.setattr(target.recipes, "_read_ref", lambda ref: (None, after))
+    monkeypatch.setattr(target.recipes, "_read_ref", lambda ref, **kwargs: (None, after))
     payload = {"schema": target._HELPER_SCHEMA, "engine": "fixture", "platform": recipe.platform,
                "root": str(tmp_path), "recipe_sha256": "recipe", "helper_sha256": target._sha({}),
                "source": "fixture"}

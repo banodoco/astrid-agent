@@ -198,8 +198,7 @@ def retained_host(retained, tmp_path, monkeypatch, real_runtime, tuple_sources):
     project_id = project.data["project_id"]
     owner.select_project(project_id, idempotency_key="select-project")
     packs = Path(__file__).resolve().parents[2] / "astrid" / "packs"
-    h3_pack = Path(os.environ["ASTRID_PACKS_PATH"]) / "steerable_motion"  # the pinned snapshot host (see conftest)
-    host = GenericPackHost(pack_roots=[packs / "vibecomfy", packs / "runpod", h3_pack],
+    host = GenericPackHost(pack_roots=[packs / name for name in ("vibecomfy", "runpod", "h3_av")],
         client=RuntimeProtocolClient(daemon.endpoint, daemon.worker_token),
         credential_source={"RUNPOD_RUNPOD_FAKE_CREDENTIAL": "fake-only"}, attempt_base=tmp_path / "attempts")
     host.discover()

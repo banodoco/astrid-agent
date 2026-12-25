@@ -101,9 +101,8 @@ def test_base_group_accepts_inactive_extra_without_host_marker_snapshot(repo, pa
 
 
 def install(repo: Repository, root: Path, *, packs=GROUP, revision=None, **kwargs):
-    kwargs.setdefault("python_packages", {})
     return install_group(source=repo.bare, revision=revision or repo.commit, packs=packs,
-                         packs_root=root, **kwargs)
+                         packs_root=root, python_packages={}, **kwargs)
 
 
 def group_bytes(root: Path) -> dict[str, bytes]:
@@ -433,19 +432,19 @@ def test_install_seals_retained_pack_without_extension_directory(
 
 def test_staged_admission_requires_dependency_on_bundled_noncore_owner(repo, packs_root, tmp_path):
     core = tmp_path / "core"
-    owner = core / "steerable_motion"
+    owner = core / "h3_av"
     owner.mkdir(parents=True)
-    (owner / "pack.yaml").write_text(manifest("steerable_motion"), encoding="utf-8")
+    (owner / "pack.yaml").write_text(manifest("h3_av"), encoding="utf-8")
     _provider_point(owner)
-    _provider_contribution(repo.work / "packs/alpha", "steerable_motion")
+    _provider_contribution(repo.work / "packs/alpha", "h3_av")
     repo.publish()
     owner_before = tree_snapshot(core)
     with pytest.raises(PackInstallError) as caught:
         install(repo, packs_root, core_root=core)
     assert caught.value.code == "invalid_extension"
-    assert "steerable_motion" in str(caught.value) and "dependencies.packs" in str(caught.value)
+    assert "h3_av" in str(caught.value) and "dependencies.packs" in str(caught.value)
     assert tree_snapshot(packs_root) == {}
-    repo.write_pack("alpha", "with-owner\n", dependencies=("shared", "steerable_motion"))
+    repo.write_pack("alpha", "with-owner\n", dependencies=("shared", "h3_av"))
     repo.publish()
     result = install(repo, packs_root, core_root=core)
     assert set(result.paths) == set(GROUP)
@@ -1972,6 +1971,12 @@ def test_real_cli_git_child_receives_only_declared_environment(
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/tmp/ambient-global-config")
     monkeypatch.setenv("GIT_TERMINAL_PROMPT", "1")
     monkeypatch.setenv("ASTRID_TEST_PARENT_SECRET", "must-not-reach-child")
+    # Network transport settings are the one deliberate pass-through (a proxy or a
+    # private CA is the only way out on many hosts); start from a known set of them.
+    for name in install_module._TRANSPORT_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.test:3128")
     monkeypatch.setattr("builtins.input", lambda _prompt: "yes")
 
     assert packs_cli_main(["update", "--source", repo.bare.as_uri(), "--revision", repo.commit,
@@ -1980,11 +1985,13 @@ def test_real_cli_git_child_receives_only_declared_environment(
     assert seen
     for command, env in seen:
         assert env is not None
-        # Exactly the declared keys: nothing from the parent, including GIT_*, HOME,
-        # proxy variables and SSH_AUTH_SOCK, reaches the git child.
+        # Exactly the declared keys plus the proxy: nothing else from the parent,
+        # including GIT_*, HOME and SSH_AUTH_SOCK, reaches the git child.
         assert set(env) == {"PATH", "HOME", "LC_ALL", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL",
-                            "GIT_TERMINAL_PROMPT", "GIT_ASKPASS", "GIT_NO_REPLACE_OBJECTS", "GIT_SSH_COMMAND"}
-        for leaked in ("GIT_CONFIG", "ASTRID_TEST_PARENT_SECRET", "HTTPS_PROXY", "HTTP_PROXY",
+                            "GIT_TERMINAL_PROMPT", "GIT_ASKPASS", "GIT_NO_REPLACE_OBJECTS", "GIT_SSH_COMMAND",
+                            "HTTPS_PROXY"}
+        assert env["HTTPS_PROXY"] == "http://proxy.example.test:3128"
+        for leaked in ("GIT_CONFIG", "ASTRID_TEST_PARENT_SECRET", "HTTP_PROXY",
                        "SSH_AUTH_SOCK", "USERPROFILE", "TEMP", "TMP"):
             assert leaked not in env
         # The child's PATH is the filtered resolver PATH: absolute entries only.
@@ -3001,6 +3008,61 @@ def test_write_into_new_generation_before_swap_back_is_kept_and_named(
     assert str(kept[0]) in str(caught.value)
 
 
+@pytest.mark.parametrize("operation", ["install", "update", "rollback"])
+@pytest.mark.parametrize("window_kind", ["new-file", "edited-file"])
+def test_write_into_installed_pack_before_swap_back_is_kept_and_named(
+        repo: Repository, packs_root: Path, monkeypatch: pytest.MonkeyPatch,
+        operation: str, window_kind: str) -> None:
+    """A write inside a pack this transaction itself installs, landing in the
+    newly published generation while the post-exchange check runs, must not be
+    deleted with the discarded generation when the exchange is swapped back.
+    The first (retained-area) write triggers the swap-back; the second write
+    is inside an installed pack id, so a retained-only comparison of the
+    discarded generation cannot see it."""
+    from astrid.core.pack import transaction
+
+    run = _seed_personal_and_operation(repo, packs_root, operation)
+    late = b"raced the exchange\n"
+    window = b"written into the installed pack before swap-back\n"
+    window_relative = ("alpha/window-user.txt" if window_kind == "new-file"
+                       else "alpha/payload.txt")
+    original_publish = transaction._publish
+    original_verify = transaction._verify_retained_collection
+    calls = 0
+    window_hits: list[Path] = []
+
+    def racing_publish(stage: Path, destination: Path) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            (packs_root / "personal" / "late.txt").write_bytes(late)
+        original_publish(stage, destination)
+
+    def verify(live: Path, changed, copied) -> None:
+        if ".astrid-retired" in Path(live).parts and not window_hits:
+            # Post-swap call: packs_root names the new generation now.
+            window_hits.append(Path(live))
+            (packs_root / window_relative).write_bytes(window)
+        original_verify(live, changed, copied)
+
+    monkeypatch.setattr(transaction, "_publish", racing_publish)
+    monkeypatch.setattr(transaction, "_verify_retained_collection", verify)
+    with pytest.raises(PackInstallError) as caught:
+        run()
+    assert caught.value.code == "collection_changed"
+    assert len(window_hits) == 1 and calls == 2
+    # Live is the old generation plus the write that triggered the swap-back.
+    assert (packs_root / "personal" / "late.txt").read_bytes() == late
+    live_window = packs_root / window_relative
+    assert not live_window.exists() or live_window.read_bytes() != window
+    # The discarded new generation is kept, not deleted, and the error names it.
+    kept = [p for p in (packs_root.parent / ".astrid-retired").iterdir()
+            if p.name.startswith("refused-")]
+    assert len(kept) == 1
+    assert (kept[0] / window_relative).read_bytes() == window
+    assert str(kept[0]) in str(caught.value)
+
+
 def test_unchanged_discarded_generation_is_still_removed_after_swap_back(
         repo: Repository, packs_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """LB-TXN r2 finding R2-1 (new): without a late write the discarded
@@ -3053,6 +3115,57 @@ def test_failed_swap_back_names_the_generation_holding_the_late_write(
     assert holder is not None
     assert (Path(holder) / "personal" / "late.txt").read_bytes() == b"raced\n"
     assert str(holder) in str(caught.value)
+
+
+def test_failed_directory_sync_after_swap_back_names_the_kept_generation(
+        repo: Repository, packs_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A directory-sync failure after a swapped-back publication kept a
+    modified generation: the GroupCommitError must name where it is kept."""
+    from astrid.core.pack import transaction
+
+    run = _seed_personal_and_operation(repo, packs_root, "update")
+    late = b"raced the exchange\n"
+    window = b"written into the new generation before the swap-back\n"
+    original_publish = transaction._publish
+    original_verify = transaction._verify_retained_collection
+    original_sync = transaction._sync_directory
+    calls = 0
+    window_hits: list[Path] = []
+    sync_failed: list[bool] = []
+
+    def racing_publish(stage: Path, destination: Path) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            (packs_root / "personal" / "late.txt").write_bytes(late)
+        original_publish(stage, destination)
+
+    def verify(live: Path, changed, copied) -> None:
+        if ".astrid-retired" in Path(live).parts and not window_hits:
+            window_hits.append(Path(live))
+            (packs_root / "personal" / "window.txt").write_bytes(window)
+        original_verify(live, changed, copied)
+
+    def failing_sync(path: Path) -> None:
+        target = Path(path)
+        if (not sync_failed and target.name == ".astrid-retired" and target.is_dir()
+                and [p for p in target.iterdir() if p.name.startswith("refused-")]):
+            sync_failed.append(True)
+            raise OSError("simulated directory sync failure")
+        original_sync(path)
+
+    monkeypatch.setattr(transaction, "_publish", racing_publish)
+    monkeypatch.setattr(transaction, "_verify_retained_collection", verify)
+    monkeypatch.setattr(transaction, "_sync_directory", failing_sync)
+    with pytest.raises(transaction.GroupCommitError) as caught:
+        run()
+    assert sync_failed
+    kept = [p for p in (packs_root.parent / ".astrid-retired").iterdir()
+            if p.name.startswith("refused-")]
+    assert len(kept) == 1
+    assert (kept[0] / "personal" / "window.txt").read_bytes() == window
+    assert str(kept[0]) in str(caught.value)
+    assert getattr(caught.value, "retained_root", None) == kept[0]
 
 
 def test_personal_pack_writers_take_exclusive_collection_custody(

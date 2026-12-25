@@ -75,7 +75,12 @@ dev = [
     "mutagen>=1.47",
     # The RunPod claim script is exercised by unit and Darwin CI tests. Pin
     # the lifecycle implementation because it is not published on PyPI.
-    "runpod-lifecycle @ git+https://github.com/banodoco/runpod-lifecycle.git@9f88ef7640bc664f697112d966ecefa123d44340",
+    "runpod-lifecycle @ git+https://github.com/banodoco/runpod-lifecycle.git@f96b87bf6f685acba8b2874c79c24f6f80afb066",
+    # The Modal SDK stays outside the hashed runtime lock until the release
+    # pin ruling. The cloud_tools `modal` machine imports it inside its
+    # admitted entry, refuses with setup instructions when it is absent, and
+    # is exercised against the intercepted SDK by tests/packs/cloud_tools.
+    "modal[api-proxy-support]==1.7.0",
     "mypy==1.17.0",
     "pytest==9.0.2",
     "pytest-cov==7.1.0",
@@ -99,6 +104,10 @@ dev = [
     # Offline wheel resource tests use the release build backend directly.
     "setuptools==80.9.0",
     "wheel==0.46.3",
+    # tests/core/generation/test_engine_release.py builds the pinned runpod-lifecycle wheel with
+    # --no-build-isolation, so its hatchling backend must be importable here; this is the version
+    # the RunPod engine lock pins (astrid/packs/runpod/lock-inputs/requirements.in).
+    "hatchling==1.33.0",
 ]
 
 [tool.setuptools]
@@ -186,6 +195,9 @@ astrid = [
     "packs/**/*.json",
     # Extension entry modules (generation.engine, workflows hooks) are loaded from the installed pack.
     "packs/**/extensions/**/*.py",
+    # Runtime mask resources used by the packaged LanPaint compiler.
+    "packs/h3_av/workflows/lanpaint_h3_av_generalized/mask_full_frame.png",
+    "packs/h3_av/workflows/lanpaint_h3_av_generalized/mask_preserve.png",
     # The accepted V3 local pack declares these seven ignored release assets
     # beneath its rendering root; keep the allow-list narrow and explicit.
     "packs/local/rendering/elements/effects/frame-overlay/assets/frame.png",
@@ -199,6 +211,9 @@ astrid = [
     # keep these exact directories/files narrow so no unrelated media enters
     # the wheel.
     "packs/rendering/actions/timeline_visualize/motion/element_motion.mjs",
+    # The worlds guide's build route for an installed package
+    # (node .../worlds/lantern-valley/build.mjs) needs its .mjs tooling in the wheel.
+    "packs/rendering/worlds/**/*.mjs",
     "packs/local/rendering/elements/effects/end-codex-transform/assets/*.png",
     "packs/local/rendering/elements/effects/end-codex-transform/assets/plate.mp4",
     "packs/local/rendering/elements/effects/end-mid-combined/assets/*.png",

@@ -2043,9 +2043,8 @@ raise SystemExit(cli.main())
 @pytest.mark.parametrize("mask", ["mask", {"asset": "mask"},
                                   {"asset": {"id": "mask", "modality": "image"}},
                                   {"asset": {"asset": "mask", "inspection": {"modality": "image"}}}])
-def test_public_v2_media_and_mask_assets_are_required(tmp_path, binding, mask, steerable_motion_host):
-    from tests.helpers.steerable_motion import import_module
-    normalize_v2 = import_module(steerable_motion_host, "generation.request_v2").normalize_v2
+def test_public_v2_media_and_mask_assets_are_required(tmp_path, binding, mask):
+    from astrid.packs.h3_av.shared.request_v2 import normalize_v2
     request = {"version": 2, "duration": 9, "prompt": "Edit the shot.", "media": [
         {"id": "shot", "asset": binding, "role": "timeline", "modality": "video", "at": 0,
          "range": [0, 9], "edit": [{"stream": "video", "during": [1, 2], "mask": mask}]},
@@ -2064,7 +2063,7 @@ def test_public_v2_media_and_mask_assets_are_required(tmp_path, binding, mask, s
     assert set(uploads) == set(remote.values())
 
 
-def test_review_video_infers_local_modality_without_authored_metadata(tmp_path, video, steerable_motion_host):
+def test_review_video_infers_local_modality_without_authored_metadata(tmp_path, video):
     source = tmp_path / "opaque-input"
     source.write_bytes(video)
     image = tmp_path / "still.png"
@@ -2072,13 +2071,12 @@ def test_review_video_infers_local_modality_without_authored_metadata(tmp_path, 
     request = {"version": 2, "duration": 9, "prompt": "Keep shot.", "media": [
         {"asset": "image", "role": "timeline", "at": 0},
         {"asset": {"id": "clip"}, "role": "timeline", "at": 0}]}
-    from tests.helpers.steerable_motion import import_module
-    normalize_v2 = import_module(steerable_motion_host, "generation.request_v2").normalize_v2
+    from astrid.packs.h3_av.shared.request_v2 import normalize_v2
     normalize_v2(request)
     assert ps.timeline_video_asset(request, {"image": image, "clip": source}) == "clip"
 
 
-def test_review_video_probes_generic_binary_object_asset(tmp_path, steerable_motion_host):
+def test_review_video_probes_generic_binary_object_asset(tmp_path):
     if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
         pytest.skip("ffmpeg/ffprobe not available")
     source = tmp_path / "source.bin"
@@ -2088,7 +2086,6 @@ def test_review_video_probes_generic_binary_object_asset(tmp_path, steerable_mot
     assert ps.probe_video(source)["frames"] == 24
     request = {"version": 2, "duration": 9, "prompt": "Keep the shot.", "media": [
         {"asset": {"id": "source"}, "role": "timeline", "at": 0}]}
-    from tests.helpers.steerable_motion import import_module
-    normalize_v2 = import_module(steerable_motion_host, "generation.request_v2").normalize_v2
+    from astrid.packs.h3_av.shared.request_v2 import normalize_v2
     normalize_v2(request)
     assert ps.timeline_video_asset(request, {"source": source}) == "source"

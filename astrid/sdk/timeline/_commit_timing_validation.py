@@ -530,6 +530,88 @@ def _restored_legacy_exemptions(
     return exemptions
 
 
+def _authenticated_shot_restore(candidate, source, records, key) -> bool:
+    """Whether guarded inverse/restore writes alone restored this exact shot clip."""
+    from ._command_state import State, overlaps
+
+    placements = [row for row in candidate.get("placements", [])
+                  if isinstance(row, Mapping) and row.get("shot_id") == key[1]]
+    if len(placements) != 1:
+        return False
+    ref = "occurrence:" + str(placements[0]["occurrence_id"]) + "/clip:" + str(key[2])
+    current, previous = State(candidate), State(source)
+    parent_pin = None
+    mapping = source.get("source_mapping")
+    document = mapping.get("_runtime_document") if isinstance(mapping, Mapping) else None
+    if isinstance(document, Mapping):
+        image = document.get("parent_revision") or {}
+        parent_pin = {name: image.get(name) for name in ("revision_id", "content_digest")}
+    restored = False
+    for record in records:
+        op = record.get("command", {}).get("op")
+        for write in record.get("writes", []):
+            site = (write.get("ref"), write.get("path"))
+            if op not in {"timeline.inverse", "timeline.restore"}:
+                if overlaps(site, (ref, ())):
+                    return False
+                continue
+            if site == ("timeline", []):
+                if (op == "timeline.restore" and parent_pin is not None
+                        and write.get("after") == {"state": "present", "value": parent_pin}):
+                    restored = True
+                continue
+            if overlaps(site, (ref, ())) and write.get("after") == current.get(*site) == previous.get(*site):
+                restored = True
+    return restored
+
+
+def _source_view_with_captures(candidate, source):
+    """A detached source view whose captures are the candidate's verified captures for its manifest pins."""
+    view = copy.deepcopy(dict(source))
+    mapping = view.get("source_mapping")
+    if not isinstance(mapping, dict):
+        return view
+    document = mapping.get("_runtime_document") or {}
+    manifest = document.get("dependency_manifest") or {}
+    pins = {json.dumps(pin, sort_keys=True, default=str) for pin in manifest.get("documents", [])
+            if isinstance(pin, Mapping)}
+    captures = list(mapping.get("pinned_documents", []))
+    have = {json.dumps(row.get("pin"), sort_keys=True, default=str) for row in captures
+            if isinstance(row, Mapping)}
+    candidate_mapping = candidate.get("source_mapping")
+    if isinstance(candidate_mapping, Mapping):
+        for capture in candidate_mapping.get("pinned_documents", []):
+            if not isinstance(capture, Mapping):
+                continue
+            pin_key = json.dumps(capture.get("pin"), sort_keys=True, default=str)
+            if pin_key in pins and pin_key not in have:
+                captures.append(copy.deepcopy(capture))
+                have.add(pin_key)
+    mapping["pinned_documents"] = captures
+    return view
+
+
+def _restored_shot_proof(candidate, source_bundles, restoration_records, new_words, key, clip, field, text):
+    """Exact before/after word proof for a clip restored from an authenticated source, or ``None``."""
+    if not restoration_records or not source_bundles:
+        return None
+    from ._shot_word_retime import ShotWordRetimeInputs, prove_shot_word_retime
+
+    for source in source_bundles:
+        if any(candidate.get(name) != source.get(name) for name in ("project_id", "timeline_id")):
+            continue
+        prior = dict(_legacy_rows(source)).get(key)
+        if prior is None or prior != clip:
+            continue
+        if not _authenticated_shot_restore(candidate, source, restoration_records, key):
+            continue
+        view = _source_view_with_captures(candidate, source)
+        proof = prove_shot_word_retime(new_words, ShotWordRetimeInputs(view), key, clip, prior, field, text)
+        if proof is not None:
+            return proof, view
+    return None
+
+
 def _timing_basis(bundle: Mapping[str, Any], owners: set[tuple[Any, ...]]) -> str:
     """Retain the physical owners and inputs of one timing dependency component."""
     parent = bundle["parent"]
@@ -820,7 +902,7 @@ def validate_candidate_timing(
     A new, changed or unattributable failure refuses as before. A clean commit runs no probe.
     """
     exemptions = _legacy_exemptions(candidate, baseline, source_bundles)
-    before_bindings, after_bindings = [], []
+    before_bindings, after_bindings, restored_before = [], [], []
     old_intervals, new_intervals = {}, {}
     if baseline is not None:
         from ._shot_word_retime import ShotWordRetimeInputs, prove_shot_word_retime
@@ -858,19 +940,37 @@ def validate_candidate_timing(
                         f"cannot verify shot word anchor after its source changed. {SHOT_WORD_ALTERNATIVE}"
                     )
                 proof = prove_shot_word_retime(new_words, old_words, key, clip, before.get(key), field, text)
+                restored_source = None
+                if proof is None and before.get(key) is None:
+                    found = _restored_shot_proof(candidate, source_bundles, restoration_records,
+                                                 new_words, key, clip, field, text)
+                    if found is not None:
+                        proof, restored_source = found
                 if proof is None:
                     continue
                 old, new, old_interval, new_interval = proof
-                before_bindings.append(old)
                 after_bindings.append(new)
-                old_intervals[old.target] = old_interval
                 new_intervals[new.target] = new_interval
+                if restored_source is None:
+                    before_bindings.append(old)
+                    old_intervals[old.target] = old_interval
+                else:
+                    restored_before.append((restored_source, old, old_interval, key, field))
     if before_bindings:
         selected = {(("shot", item.target[1], item.target[2]), item.field) for item in before_bindings}
         try:
             _validate_candidate_timing(baseline, baseline, False, (), (),
                                        _legacy_exemptions(baseline, baseline) - selected,
                                        before_bindings, old_intervals)
+        except (TimingCompileError, KeyError, TypeError, ValueError) as exc:
+            raise TimingCompileError(f"cannot verify the prior shot word anchor. {SHOT_WORD_ALTERNATIVE}") from exc
+    for restored_source, binding, interval, _key, field in restored_before:
+        selected = {(("shot", binding.target[1], binding.target[2]), field)}
+        try:
+            _validate_candidate_timing(
+                restored_source, restored_source, False, (), (),
+                _legacy_exemptions(restored_source, restored_source) - selected,
+                [binding], {binding.target: interval})
         except (TimingCompileError, KeyError, TypeError, ValueError) as exc:
             raise TimingCompileError(f"cannot verify the prior shot word anchor. {SHOT_WORD_ALTERNATIVE}") from exc
     spent: set[tuple[tuple[Any, ...], str]] = set()

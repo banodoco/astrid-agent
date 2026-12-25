@@ -1,0 +1,557 @@
+{
+  "capabilities": {
+    "audio_binding": "source_audio_from_source_video, audio_strength=0",
+    "conditioning": [
+      {
+        "input_binding": {
+          "binding": "reference_0",
+          "port": "ref_images.ref_image_0"
+        },
+        "modality": "image",
+        "occurrence": "occurrence-2",
+        "tag": "<Picture 1>",
+        "trim": null
+      },
+      {
+        "input_binding": {
+          "binding": "reference_1",
+          "port": "ref_images.ref_image_1"
+        },
+        "modality": "image",
+        "occurrence": "occurrence-3",
+        "tag": "<Picture 2>",
+        "trim": null
+      }
+    ],
+    "connected_model_assets": [
+      "minimax_h3_audio_vae_fp32.safetensors",
+      "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+      "minimax_h3_video_vae_int8_convrot.safetensors",
+      "pika_h3_flex_turbo_8step_hd_ref2va.safetensors",
+      "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+    ],
+    "edit_binding": {
+      "during_frames": [
+        36,
+        84
+      ],
+      "frame_load_cap": 120,
+      "refs": [
+        "ref-1",
+        "ref-2"
+      ],
+      "seed": 123456789,
+      "strength": 1.0
+    },
+    "effective_audio_tags": [],
+    "effective_reference_count": 2,
+    "effective_reference_order": [
+      "occurrence-2",
+      "occurrence-3"
+    ],
+    "expected_delivered_audio_spans": [
+      {
+        "samples": [
+          0,
+          240000
+        ],
+        "source": "source"
+      }
+    ],
+    "generation_timing": {
+      "duration": 5.0,
+      "fps": 24,
+      "raw_frames": 124,
+      "requested_frames": 120,
+      "trim_tail_frames": 4
+    },
+    "mask_binding": "per-frame video mask",
+    "operation": "transform",
+    "output_contract": "muxed_av_full_timeline",
+    "overrides": [
+      "model",
+      "steps",
+      "seed",
+      "sampler",
+      "guidance",
+      "turbo_lora",
+      "scheduler",
+      "cfg",
+      "video_shift",
+      "audio_shift"
+    ],
+    "public_generation": {
+      "internal_outputs": [],
+      "modality": "video",
+      "selectors": [
+        {
+          "ordinal": 0,
+          "required": true,
+          "selector": "main-0",
+          "variant_key": "original"
+        }
+      ]
+    },
+    "reference_capacity": 9,
+    "reference_modality_counts": {
+      "audio": 0,
+      "image": 2,
+      "video": 0
+    },
+    "reference_order": [
+      "blue-pill-ref",
+      "red-ref"
+    ],
+    "references": 2,
+    "requested_audio_grants": [],
+    "sampler_mask_precision": "native",
+    "source_binding": "source_video",
+    "source_frame_fit": {
+      "audio_tail": "silence",
+      "internal_tail_frames": 4,
+      "source_window_frames": 120,
+      "video_mask_tail": "preserve",
+      "video_tail": "repeat_last_selected_frame"
+    }
+  },
+  "compilation_digest": "52104eaf7ed2834b2c76430b7364068527c56d6f34b3eaa80b16f1490b0e7677",
+  "contribution_snapshot_digest": "7dfc89fbcc155153d8d70a03937227832c822a7f6e27a8eede7cb0408ce1554a",
+  "effective_settings": {
+    "audio_shift": 3.0,
+    "cfg": 1.0,
+    "model": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+    "sampler": "res_multistep",
+    "scheduler": "simple",
+    "seed": 123456789,
+    "steps": 8,
+    "turbo": {
+      "enabled": true,
+      "lora": "pika_flex_8step",
+      "strength": 1.0
+    },
+    "video_shift": 12.0
+  },
+  "kind": "h3_av_compilation",
+  "limitations": [
+    "native masked edit is CPU-verified only; spatial mode on ref2va plus Turbo is unproven on GPU",
+    "static boxes, image masks or per-frame mask video; active regions share one reference set and one seed",
+    "polygon masks and per-operation adapters are unsupported",
+    "long windows use one pass without automatic chunking",
+    "zero-reference requests assume MiniMaxH3ReferenceToVideo accepts no ref images (unverified)"
+  ],
+  "managed_assets": {
+    "manifest": {
+      "assets": [
+        {
+          "binding": "permission_mask_0",
+          "lineage": {
+            "filename": "resolved-mask.png",
+            "kind": "source_bytes",
+            "sha256": "sha256:60f587d2d6d543eac9de231150413e55bfafc1ce8362b95325abf3b40f3e7f9f"
+          },
+          "member": "assets/60f587d2d6d543ea-resolved-mask.png",
+          "sha256": "60f587d2d6d543eac9de231150413e55bfafc1ce8362b95325abf3b40f3e7f9f",
+          "size": 1379
+        },
+        {
+          "binding": "reference_0",
+          "lineage": {
+            "filename": "blue-pill-ref.png",
+            "kind": "source_bytes",
+            "sha256": "sha256:aa32099c9a542b5c8b936ad48cd181c170585c24f927a0aca87fa2fbddd16dcd"
+          },
+          "member": "assets/aa32099c9a542b5c-blue-pill-ref.png",
+          "sha256": "aa32099c9a542b5c8b936ad48cd181c170585c24f927a0aca87fa2fbddd16dcd",
+          "size": 361
+        },
+        {
+          "binding": "reference_1",
+          "lineage": {
+            "filename": "red-ref.png",
+            "kind": "source_bytes",
+            "sha256": "sha256:aa32099c9a542b5c8b936ad48cd181c170585c24f927a0aca87fa2fbddd16dcd"
+          },
+          "member": "assets/aa32099c9a542b5c-red-ref.png",
+          "sha256": "aa32099c9a542b5c8b936ad48cd181c170585c24f927a0aca87fa2fbddd16dcd",
+          "size": 361
+        },
+        {
+          "binding": "source_video",
+          "lineage": {
+            "filename": "matrix-clip.mkv",
+            "kind": "source_bytes",
+            "sha256": "sha256:cb48f65f1b2bfbd2df9be261526729ad47276f9a6b2ddf93e20180bafe70f014"
+          },
+          "member": "assets/cb48f65f1b2bfbd2-matrix-clip.mkv",
+          "sha256": "cb48f65f1b2bfbd2df9be261526729ad47276f9a6b2ddf93e20180bafe70f014",
+          "size": 18331724
+        },
+        {
+          "binding": "video_mask_0",
+          "lineage": {
+            "filename": "bounded-mask.mkv",
+            "kind": "source_bytes",
+            "sha256": "sha256:3413ad030aebbae5f861f51a840445b86c2f4a4fe03bf2b7a4409a848ceab58d"
+          },
+          "member": "assets/3413ad030aebbae5-bounded-mask.mkv",
+          "sha256": "3413ad030aebbae5f861f51a840445b86c2f4a4fe03bf2b7a4409a848ceab58d",
+          "size": 38114
+        }
+      ],
+      "kind": "vibecomfy_managed_assets",
+      "schema_version": 2,
+      "workflow_inputs": {
+        "guidance": 1.0,
+        "model": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "prompt": "The pill in the open palm is deep blue, not red; keep hand, lighting and motion identical.",
+        "reference_0": "aa32099c9a542b5c-blue-pill-ref.png",
+        "reference_1": "aa32099c9a542b5c-red-ref.png",
+        "sampler": "res_multistep",
+        "scheduler": "simple",
+        "seed": 123456789,
+        "source_video": "cb48f65f1b2bfbd2-matrix-clip.mkv",
+        "steps": 8,
+        "video_mask_0": "3413ad030aebbae5-bounded-mask.mkv"
+      }
+    },
+    "path": "<D>/out/managed-assets.zip",
+    "sha256": "1c27c39cbf11c30386335fd98b41798910f697a03f6813b126dc747a6614f1ca"
+  },
+  "manifest_path": "<D>/out/compilation.json",
+  "profile": "h3_av.native.v2",
+  "provider_requirements": {
+    "models": [
+      {
+        "name": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "sha256": "9255f52b6677845ad238f20dfaafa94727053694127ab7f255c048f0f9365779",
+        "size_bytes": 20970379616,
+        "subdir": "diffusion_models",
+        "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/e5eb578a89295337b8ff433a035929ce0279e0b6/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+      },
+      {
+        "name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "sha256": "bc2ced0fbea64757fa9acddccfc0b3f4819d1dcf1da6c124d690d368be283923",
+        "size_bytes": 27141342152,
+        "subdir": "text_encoders",
+        "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/e5eb578a89295337b8ff433a035929ce0279e0b6/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+      },
+      {
+        "name": "minimax_h3_video_vae_int8_convrot.safetensors",
+        "sha256": "52a2c8c73583c86e4f41cdcce3a6ad0ea562987bc0bf3d60a0cef5f5c8e60c0e",
+        "size_bytes": 2811065184,
+        "subdir": "vae",
+        "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/e5eb578a89295337b8ff433a035929ce0279e0b6/vae/minimax_h3_video_vae_int8_convrot.safetensors"
+      },
+      {
+        "name": "minimax_h3_audio_vae_fp32.safetensors",
+        "sha256": "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48",
+        "size_bytes": 605254808,
+        "subdir": "vae",
+        "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/e5eb578a89295337b8ff433a035929ce0279e0b6/vae/minimax_h3_audio_vae_fp32.safetensors"
+      },
+      {
+        "name": "pika_h3_flex_turbo_8step_hd_ref2va.safetensors",
+        "sha256": "dfe46d972408d1094053ff1f30c720bf16176ec334962009767ab0fff29e6de2",
+        "size_bytes": 3912311400,
+        "subdir": "loras",
+        "url": "https://huggingface.co/Pika-Labs/Pika-H3-Flex-Turbo-LoRA/resolve/dcacd93a50f714ba1cd61c7ca2cc5f65e9a1ec60/pika_h3_flex_turbo_8step_hd_ref2va.safetensors"
+      }
+    ],
+    "nodes": [
+      {
+        "classes": [
+          "H3V2VGranularFractionalDenoise"
+        ],
+        "commit": "361624fb406b63eb6694442eac6c895fc1533a70",
+        "repository": "https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git",
+        "source": "ComfyUI-H3-Motion-Context-MultiRef",
+        "source_kind": "astrid_rule",
+        "source_ref": "Plan 66 CC-2",
+        "when": "masked_edit"
+      },
+      {
+        "classes": [
+          "MiniMaxH3AudioVAECompatibility"
+        ],
+        "commit": "361624fb406b63eb6694442eac6c895fc1533a70",
+        "repository": "https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git",
+        "source": "ComfyUI-H3-Motion-Context-MultiRef",
+        "source_kind": "astrid_rule",
+        "source_ref": "Plan 66 CC-2",
+        "when": "generated_builder"
+      },
+      {
+        "classes": [
+          "VHS_LoadVideoFFmpeg"
+        ],
+        "commit": "4ee72c065db22c9d96c2427954dc69e7b908444b",
+        "repository": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git",
+        "source": "ComfyUI-VideoHelperSuite",
+        "source_kind": "astrid_rule",
+        "source_ref": "Plan 66 CC-2",
+        "when": "masked_edit"
+      },
+      {
+        "classes": [
+          "VHS_VideoCombine"
+        ],
+        "commit": "4ee72c065db22c9d96c2427954dc69e7b908444b",
+        "repository": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git",
+        "source": "ComfyUI-VideoHelperSuite",
+        "source_kind": "astrid_rule",
+        "source_ref": "Plan 66 CC-2",
+        "when": "generated_builder"
+      }
+    ],
+    "requirements": []
+  },
+  "providers": [
+    {
+      "api": 1,
+      "id": "h3_av.edit",
+      "provenance": {
+        "digest": "e9564e84eaacce33a898b15d8b4a766298da6eb12f19bf00d53fb8908e66bb9f",
+        "pack": "h3_av",
+        "version": "1"
+      }
+    },
+    {
+      "api": 1,
+      "id": "h3_av.guide",
+      "provenance": {
+        "digest": "a73b9aa7a593a363d9e87e8ec0159820268beeaef03b3200d96e251bbfa56bf6",
+        "pack": "h3_av",
+        "version": "1"
+      }
+    },
+    {
+      "api": 1,
+      "id": "h3_av.lora",
+      "provenance": {
+        "digest": "c076c72ec9e74730dc2db6ae21cc2dcb10a3d3f45cc2b30416a1b6afcce1c24e",
+        "pack": "h3_av",
+        "version": "1"
+      }
+    },
+    {
+      "api": 1,
+      "id": "h3_av.place",
+      "provenance": {
+        "digest": "c6dc1aef410489429e3b50bd15fe964ffb0c2120df7496f332af41c67fdf9c0f",
+        "pack": "h3_av",
+        "version": "1"
+      }
+    },
+    {
+      "api": 1,
+      "id": "h3_av.prompt",
+      "provenance": {
+        "digest": "02d6bf0ce7d9f15fd340266b04e35ba16f3c0b7e1e43bd2f4faca18c1a7fd738",
+        "pack": "h3_av",
+        "version": "1"
+      }
+    },
+    {
+      "api": 1,
+      "id": "h3_av.reference",
+      "provenance": {
+        "digest": "b2f708335dc36c2aae6b4d81dfeba3e0c47a0985a1b270d4d1f249e65e9b2eae",
+        "pack": "h3_av",
+        "version": "1"
+      }
+    },
+    {
+      "api": 1,
+      "id": "h3_av.settings",
+      "provenance": {
+        "digest": "d70ec9c208399f3079c7f042815f1b2580034523cc3e64a404bd50710ab411ff",
+        "pack": "h3_av",
+        "version": "1"
+      }
+    }
+  ],
+  "request_digest": "04a29e4c130fa5f68c4daef4beda4d70233ee7cdfc2cc687688d8a6ffd872392",
+  "schema_version": 1,
+  "size": {
+    "height": 576,
+    "width": 1024
+  },
+  "socket_assembly": {
+    "arrangement": "native",
+    "calls": [],
+    "frame_map": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      99,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109,
+      110,
+      111,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123
+    ],
+    "lowerings": [],
+    "mask_claims": [],
+    "parameters": {},
+    "receipt_labels": {
+      "combination_status": "untested",
+      "cost": {
+        "declared_evaluations_per_step": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "measured_additional_evaluations": null
+      },
+      "testkit": null
+    }
+  },
+  "status": "compiled",
+  "workflow": {
+    "source.json": {
+      "path": "<D>/out/workflow-bundle/source.json",
+      "sha256": "7b2369a260e81bb58e97f2d511d645b82e7b31f18abe9b3f18fdf78f3e3741b5"
+    },
+    "workflow.py": {
+      "path": "<D>/out/workflow-bundle/workflow.py",
+      "sha256": "83df9128432d6f8dddeed1dea2fb3d5fb3e2336693c1480b4f91b66366b8c060"
+    },
+    "workflow.vibe.json": {
+      "path": "<D>/out/workflow-bundle/workflow.vibe.json",
+      "sha256": "1dd9598f65ab4279f7b72851d7eb9cfba409fb874f7cbf620c17ce890f98e60b"
+    }
+  },
+  "workflow_inputs": {
+    "guidance": 1.0,
+    "model": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+    "prompt": "The pill in the open palm is deep blue, not red; keep hand, lighting and motion identical.",
+    "reference_0": "aa32099c9a542b5c-blue-pill-ref.png",
+    "reference_1": "aa32099c9a542b5c-red-ref.png",
+    "sampler": "res_multistep",
+    "scheduler": "simple",
+    "seed": 123456789,
+    "source_video": "cb48f65f1b2bfbd2-matrix-clip.mkv",
+    "steps": 8,
+    "video_mask_0": "3413ad030aebbae5-bounded-mask.mkv"
+  }
+}

@@ -1061,13 +1061,23 @@ def plan_filmstrip(
                 start, end = cut['start_frame'], cut['end_frame']
                 for frame, reason in ((start - 1, 'before_cut'), (start, 'after_cut'), (end - 1, 'before_cut'), (end, 'after_cut')):
                     add(frame, reason)
+        if mode == 'clips' and options.get('view') == 'contact':
+            # One tile per picture cut, at the cut's first frame: a layer
+            # clip starting inside a cut must not duplicate that cut's tile,
+            # and a cut with no picture clip (a gap) still gets its tile, so
+            # the tiles' cut numbers stay consecutive and agree with the
+            # timeline's cut table.
+            for cut in picture:
+                start, end = max(first, cut['start_frame']), min(stop, cut['end_frame'])
+                if start < end:
+                    add(start, 'clip_first')
         seen_shots = set()
         for clip in selected:
             start, end = spans[id(clip)]
             if end <= first or start >= stop:
                 continue
             visual = clip.get('kind') not in ('audio', 'voiceover', 'music', 'sound')
-            if visual and mode == 'clips':
+            if visual and mode == 'clips' and options.get('view') != 'contact':
                 add(max(first, start), 'clip_first')
             if mode == 'shots':
                 occurrence_key = clip.get('occurrence_id') or clip.get('shot_id')
@@ -1130,13 +1140,18 @@ def plan_filmstrip(
     coverage['event_moments'] = _event_coverage(relevant_events, reasons, first=first, stop=stop)
     cards = []
     def cut_of(frame):
+        found = None
         for cut in picture:
             if cut['start_frame'] <= frame < cut['end_frame']:
-                row = {key: cut[key] for key in ('index', 'start', 'end', 'clip_id', 'shot', 'say')}
-                if cut.get('sequence'):
-                    row['sequence'] = {'id': cut['sequence']['id'], 'steps': cut['sequence']['steps']}
-                return row
-        return None
+                # Back-to-back cuts can share a boundary frame after frame
+                # rounding; the later cut (the one starting here) owns it.
+                found = cut
+        if found is None:
+            return None
+        row = {key: found[key] for key in ('index', 'start', 'end', 'clip_id', 'shot', 'say')}
+        if found.get('sequence'):
+            row['sequence'] = {'id': found['sequence']['id'], 'steps': found['sequence']['steps']}
+        return row
     for frame, why in sorted(reasons.items()):
         time = Fraction(frame, 1) / fps
         active = [c for c in clips if spans[id(c)][0] <= frame < spans[id(c)][1]]

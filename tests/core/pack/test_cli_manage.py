@@ -145,6 +145,64 @@ def test_pending_pack_add_reports_only_the_known_transaction_state(tmp_path, mon
     assert capsys.readouterr().out.splitlines()[-1] == "The pack is installed. Host refresh is pending."
 
 
+def _run_add_with_install_result(tmp_path, monkeypatch, install_result):
+    import argparse
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(cli_manage, "_build_inputs", lambda *a, **k: ({}, None))
+    monkeypatch.setattr(cli_manage, "_validation_snapshot", lambda: ({}, {}))
+    monkeypatch.setattr(cli_manage, "_core_root", lambda: tmp_path)
+    monkeypatch.setattr(cli_manage, "_composition_roots", lambda *a, **k: ())
+    monkeypatch.setattr(cli_manage, "install_group", lambda **kwargs: install_result)
+    args = argparse.Namespace(pack_id="demo", subpath="demo", source=str(tmp_path / "src"),
+                              revision="a" * 40, packs_root=None, toolchain=None, yes=True)
+    assert cli_manage._handle_add(args) == 0
+
+
+def test_packs_add_reports_refreshed_when_host_acknowledged(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    _run_add_with_install_result(tmp_path, monkeypatch, SimpleNamespace(
+        paths={"demo": tmp_path / "packs" / "demo"}, transaction_id="tx", refresh_pending=False))
+
+    out = capsys.readouterr().out
+    lowered = out.lower()
+    assert "pending" not in lowered
+    assert "refreshed" in lowered or "acknowledged" in lowered
+
+
+def test_packs_add_reports_pending_when_host_has_not_acknowledged(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    _run_add_with_install_result(tmp_path, monkeypatch, SimpleNamespace(
+        paths={"demo": tmp_path / "packs" / "demo"}, transaction_id="tx", refresh_pending=True))
+
+    out = capsys.readouterr().out
+    assert "pending" in out.lower()
+    assert out.splitlines()[-1] == "The pack is installed. Host refresh is pending."
+
+
+def test_packs_add_reports_refreshed_when_acknowledged_after_install_returned(tmp_path, monkeypatch, capsys):
+    """The host clears the outbox after install_group's snapshot; the report must not say pending."""
+    import json
+    from types import SimpleNamespace
+
+    transaction_id = "a" * 32
+    root = tmp_path / "Astrid" / "packs"
+    root.mkdir(parents=True)
+    (root / ".group.json").write_text(json.dumps({
+        "version": 1, "revision": 1, "transaction_id": transaction_id,
+        "removals": [], "admissions": {}, "refresh": None,
+    }), encoding="utf-8")
+    _run_add_with_install_result(tmp_path, monkeypatch, SimpleNamespace(
+        paths={"demo": root / "demo"}, transaction_id=transaction_id, revision=1, refresh_pending=True))
+
+    out = capsys.readouterr().out
+    lowered = out.lower()
+    assert "pending" not in lowered
+    assert "refreshed" in lowered or "acknowledged" in lowered
+
+
 @pytest.mark.parametrize("approval", ["approved", "legacy", "foreign", "other_commit", "absent", "declined"])
 def test_explicit_add_reviews_exact_approved_companions(tmp_path, monkeypatch, capsys, approval):
     from astrid.core.pack.cli import main as packs_cli_main

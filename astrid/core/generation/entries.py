@@ -19,6 +19,10 @@ logger = logging.getLogger(__name__)
 _KINDS = frozenset({'image', 'video', 'audio'})
 # Mode tried first when an entry declares modes but the caller names none, per kind.
 _DEFAULT_MODE_CANDIDATES = {'image': ('t2i',), 'video': ('t2v',), 'audio': ('music',)}
+# The engine every local workflow declaration runs on. ``describe_entry`` states the same
+# default; ``find_entry`` carries it so a resolved entry declares its engine to callers
+# such as ``runpod_engine`` without re-deriving it from the source.
+WORKFLOW_ENGINE = 'comfyui'
 
 
 class MissingRequiredEntryInputsError(ValueError):
@@ -43,10 +47,7 @@ def user_entries() -> list[dict[str, Any]]:
             if row.get("kind") == "audio" and not row.get("modes")
             and any(need.get("code") == "audio_mode_unknown" for need in row.get("needs", []))
             else row for row in rows]
-    # A saved entry colliding with a contributed id is kept beside it, not
-    # silently shadowed: selection then refuses the ambiguity instead of
-    # running an entry whose admitted owner was never matched.
-    return rows + contributed_entries()
+    return rows + contributed_entries(exclude={row.get("id") for row in rows})
 
 
 def _yaml(path: Path) -> Any:
@@ -54,14 +55,24 @@ def _yaml(path: Path) -> Any:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
-def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
-    """Thin entries of every ``vibecomfy.workflows`` contribution, from each pack's manifests.
+def _admitted_workflow_manifests(registry: Any = None) -> set[Path]:
+    """The ``vibecomfy.workflows`` manifests the extension registry admits, as resolved paths.
 
-    Reads YAML only (no registry, no import, no hook). The registry still
-    validates a contribution wherever it is run. Inactive manifests
-    (``status: experimental``, the state the registry listing excludes) and
-    disabled contributions are not projected, and duplicate entry ids are
-    kept visible so selection can refuse the ambiguity.
+    The registry is the one source of admission: it applies the disabled, quarantined,
+    experimental, shadowed and runtime-failure filters. ``contributions`` reads declaration data
+    only, so asking it imports no contribution code.
+    """
+    from astrid.core.generation.workflows import POINT
+
+    return {contribution.path.resolve()
+            for contribution in _extension_registry(registry).contributions(POINT)}
+
+
+def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
+    """Thin entries of every admitted ``vibecomfy.workflows`` contribution, per pack manifest.
+
+    Reads YAML only (no import, no hook), but offers only what the extension registry admits:
+    a manifest it refuses is never offered here, whichever step later resolves the entry.
     """
     try:
         from astrid.core.extensions.scopes import contribution_roots
@@ -70,13 +81,14 @@ def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
         # Contributions are optional; preserve the prior empty projection if discovery fails.
         logger.debug('Could not discover workflow contribution roots', exc_info=True)
         return []
-    try:
-        from astrid.core.extensions.scopes import disabled_ids
-        disabled = disabled_ids()
-    except Exception:  # noqa: BLE001 - selection still re-admits through the registry
-        logger.debug('Could not read disabled workflow contributions', exc_info=True)
-        disabled = frozenset()
-    rows, seen = [], set(exclude)
+    # A saved entry shadows a contribution of the same id. Two contributions that share an id
+    # but belong to different packs are both kept: each is a distinct, qualified owner, and
+    # picking one silently would lose the other. The same pack seen again in a later root
+    # is that pack's own override, so it still yields to the first.
+    rows, excluded, owned = [], set(exclude), set()
+    # Admission is the registry's: a manifest it refuses (disabled, quarantined, experimental or
+    # shadowed) is never read, so selection is never offered a contribution the registry refuses.
+    admitted = _admitted_workflow_manifests()
     for root in roots:
         path = Path(root.path)
         if not path.is_dir():
@@ -90,6 +102,8 @@ def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
             if not folder.is_dir():
                 continue
             for manifest in sorted(folder.glob("*.y*ml")):
+                if manifest.resolve() not in admitted:
+                    continue
                 try:
                     data = _yaml(manifest)
                     ready = (manifest.parent / str(data["ready_root"])).resolve()
@@ -100,12 +114,9 @@ def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
                     continue
                 if not ready.is_relative_to(pack.resolve()):
                     continue
-                if data.get("status") == "experimental":
-                    continue
-                if f"{pack.name}.{manifest.stem}" in disabled:
-                    continue
                 for raw in listed:
-                    if not isinstance(raw, Mapping) or raw.get("id") in seen:
+                    if (not isinstance(raw, Mapping) or raw.get("id") in excluded
+                            or (pack.name, raw.get("id")) in owned):
                         continue
                     bundle = Path(str(raw.get("bundle", "")))
                     declared = [name for name in ("build", "after_outputs") if data.get(name)]
@@ -118,9 +129,23 @@ def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
                                  "bundle": str(bundle if bundle.is_absolute() else (ready / bundle).resolve()),
                                  "contribution": f"{pack.name}.{manifest.stem}", "contribution_scope": root.scope,
                                  "pack_root": str(pack.resolve())})
-                    # No per-id dedup: a second contribution declaring the same
-                    # entry id stays listed, and find_entry refuses it.
+                    owned.add((pack.name, raw.get("id")))
     return rows
+
+
+def entry_owner(row: Mapping[str, Any]) -> str | None:
+    """The pack that contributed ``row``; ``None`` for a saved, ready or catalog row."""
+    contribution = row.get('contribution')
+    return str(contribution).split('.', 1)[0] if contribution else None
+
+
+def owned_by(row: Mapping[str, Any], owner: str) -> bool:
+    """Whether ``row`` is offered by the pack ``owner`` of a qualified pin.
+
+    ``vibecomfy`` is the label a pin carries for a saved or ready entry, and ``known_entries``
+    also gives it to every contributed row, so it matches any workflow row.
+    """
+    return owner == 'vibecomfy' or (entry_owner(row) or 'vibecomfy') == owner
 
 
 def _ready_entry_rows(entry_id: str | None = None, *, registry: Any = None,
@@ -172,9 +197,12 @@ def _ready_entry_rows(entry_id: str | None = None, *, registry: Any = None,
         # Output declarations are stronger than a directory or broad capability.
         for out in item.get('public_outputs', []):
             value = str(out.get('output_type', '')).lower()
-            if 'video' in value or 'vhs_' in value: kinds.add('video')
-            elif 'audio' in value: kinds.add('audio')
-            elif 'image' in value: kinds.add('image')
+            if 'video' in value or 'vhs_' in value:
+                kinds.add('video')
+            elif 'audio' in value:
+                kinds.add('audio')
+            elif 'image' in value:
+                kinds.add('image')
         kind = next(iter(kinds)) if len(kinds) == 1 else None
         ambiguity = None if kind and modes else 'kind or mode requires review'
         registry_ids = {catalog_by_template[(item['id'], mode)] for mode in modes
@@ -296,10 +324,30 @@ def bundle_path(entry: dict[str, Any]) -> Path:
     return path / 'workflow.py' if path.is_dir() else path
 
 
-def find_entry(entry_id: str, *, _discovery: _EntryDiscovery | None = None) -> dict[str, Any] | None:
+def find_entry(entry_id: str, *, owner: str | None = None,
+               _discovery: _EntryDiscovery | None = None) -> dict[str, Any] | None:
+    """The one entry ``entry_id`` names; ``owner`` is the pack a qualified pin names, if any.
+
+    Two packs may contribute one short id. Without ``owner`` that is ambiguous and refused;
+    with it, only that pack's row matches, so the pin's owner is never swapped for another.
+
+    Packs are admitted once for this lookup: the nested scope is a no-op inside a
+    caller-owned scope, so a scoped generation request keeps its single walk and
+    observable edits; a standalone lookup gains the same one-walk bound without
+    retaining the inventory after it returns.
+    """
+    from astrid.core.pack.discovery import pack_discovery_scope
+
+    with pack_discovery_scope():
+        return _find_entry(entry_id, owner=owner, _discovery=_discovery)
+
+
+def _find_entry(entry_id: str, *, owner: str | None = None,
+                _discovery: _EntryDiscovery | None = None) -> dict[str, Any] | None:
     users = _discovery.users() if _discovery is not None else user_entries()
     declared = _discovery.actions() if _discovery is not None else action_entries()
-    matches = [entry for entry in users if entry['id'] == entry_id]
+    matches = [entry for entry in users if entry['id'] == entry_id
+               and (owner is None or owned_by(entry, owner))]
     actions = [entry for entry in declared if entry['id'] == entry_id]
 
     def ready_rows():
@@ -323,8 +371,11 @@ def find_entry(entry_id: str, *, _discovery: _EntryDiscovery | None = None) -> d
     if len(matches) > 1:
         raise ValueError(f'ambiguous workflow entry {entry_id!r}')
     if matches:
-        return {**matches[0], 'source': 'user-entry'}
-    return next(iter(ready_rows()), None)
+        return {**matches[0], 'source': 'user-entry', 'engine': WORKFLOW_ENGINE}
+    row = next(iter(ready_rows()), None)
+    # A resolved local workflow entry declares its engine, so callers never re-derive it
+    # from a source that is not present on a real row (``describe_entry`` states the same).
+    return None if row is None else {**row, 'engine': WORKFLOW_ENGINE}
 
 
 def _input_type(value: Any) -> str:
@@ -391,8 +442,13 @@ def _catalog_inputs(kind: str, spec: Any, mode: str | None = None) -> list[dict[
 
 
 def _ready_ids() -> set[str]:
-    """Read identities without building unrelated workflows."""
-    from vibecomfy import resources
+    """Read identities without building unrelated workflows; empty without the optional VibeComfy."""
+    try:
+        from vibecomfy import resources
+    except ModuleNotFoundError as exc:
+        if exc.name != 'vibecomfy':
+            raise
+        return set()
     return {item['id'] for item in resources.template_index()['templates']}
 
 
@@ -675,7 +731,7 @@ def describe_entry(entry_id: str, mode: str | None = None, *, registry: Any = No
         modes = entry['modes']
         if not modes or entry.get('kind') not in _KINDS:
             raise ValueError(f'entry {entry_id!r} kind or mode requires review')
-        base = {'id': entry_id, 'kind': entry['kind'], 'source': 'workflow', 'engine': 'comfyui',
+        base = {'id': entry_id, 'kind': entry['kind'], 'source': 'workflow', 'engine': WORKFLOW_ENGINE,
                 **({'default_mode': entry['default_mode']} if entry.get('default_mode') in modes else {}),
                 **({'license_notice': entry['license_notice']} if entry.get('license_notice') else {})}
         if entry.get('inputs') and entry.get('contribution'):
@@ -688,7 +744,7 @@ def describe_entry(entry_id: str, mode: str | None = None, *, registry: Any = No
     else:
         modes = list(catalog.modes)
         base = {'id': entry_id, 'kind': catalog.modality, 'source': 'catalog',
-                'engine': 'comfyui' if any('local' in spec.backends for spec in catalog.modes.values()) else None}
+                'engine': WORKFLOW_ENGINE if any('local' in spec.backends for spec in catalog.modes.values()) else None}
         schemas = {name: _catalog_inputs(catalog.modality, spec, name) for name, spec in catalog.modes.items()}
     if mode is not None and mode not in modes:
         raise ValueError(f'entry {entry_id!r} does not support mode {mode!r}')
@@ -725,6 +781,518 @@ def describe_entry(entry_id: str, mode: str | None = None, *, registry: Any = No
             description['capabilities'] = _entry_capabilities(entry)
     elif intent:
         description['intent_index'] = []
+    return description if _native else public_description(description)
+
+
+# The data-only point that lets one author entry bind two or more explicit native
+# implementations by qualified entry reference (Plan 17 PG17-1).
+GROUPED_ENTRIES_POINT = 'generation.grouped_entries'
+
+
+def _extension_registry(registry: Any) -> Any:
+    """The extension registry a grouped-entry read uses; the process default when none is given."""
+    if registry is not None:
+        return registry
+    from astrid.core.extensions.registry import ExtensionRegistry
+    return ExtensionRegistry().load()
+
+
+def grouped_entries(*, registry: Any = None) -> list[dict[str, Any]]:
+    """Every ``generation.grouped_entries`` declaration, in contribution order.
+
+    Reads the registry's validated data fields only: no contribution code is imported
+    and no workflow graph is loaded. ``contribution`` and ``pack`` name the manifest
+    the row came from.
+    """
+    rows = []
+    for contribution in _extension_registry(registry).contributions(GROUPED_ENTRIES_POINT):
+        for raw in contribution.fields.get('entries') or ():
+            rows.append({**raw, 'contribution': contribution.id, 'pack': contribution.pack,
+                         'ref': contribution.ref})
+    return rows
+
+
+def _pack_engines(registry: Any) -> dict[str, str]:
+    """The one engine each pack owns, named by its admitted ``generation.engine`` contribution."""
+    engines: dict[str, str] = {}
+    for contribution in registry.contributions('generation.engine'):
+        engines.setdefault(contribution.pack, contribution.id.rsplit('.', 1)[-1])
+    return engines
+
+
+def _implementation_engine(description: Mapping[str, Any], *, engines: Mapping[str, str]) -> str | None:
+    """An implementation's engine, derived from its resolved target entry.
+
+    A workflow entry declares its own engine. An action-backed entry names the pack
+    that owns the action, which is the pack that declares the engine contribution.
+    """
+    declared = description.get('engine')
+    if declared:
+        return str(declared)
+    action = description.get('action')
+    return engines.get(str(action).split('.', 1)[0]) if action else None
+
+
+def _implementation_model(description: Mapping[str, Any], *, entry_id: str) -> str:
+    """The model an implementation's resolved target runs, derived from that declaration.
+
+    A native entry names the model it runs as one of its own inputs (``wan2gp.generate_video``
+    declares ``model`` defaulting to ``wan-2.2``), so its entry id is not the model a reader needs.
+    A workflow entry is its own model identity: the catalog model a ready template binds
+    (``registry_id``) when it has one, else the entry id it is reached by. Nothing here loads a
+    graph or probes a target; the declaration decides.
+    """
+    for row in (description.get('mode_descriptions') or {'': {'inputs': description.get('inputs') or []}}).values():
+        for port in row.get('inputs') or ():
+            if port.get('name') == 'model':
+                declared = port.get('default')
+                if isinstance(declared, str) and declared:
+                    return declared
+    return str(description.get('registry_id') or entry_id)
+
+
+def _declared_ports(description: Mapping[str, Any]) -> dict[str, str]:
+    """Every port the target entry declares, across its modes, as name -> normalized type."""
+    ports: dict[str, str] = {}
+    for row in description['mode_descriptions'].values():
+        for port in row['inputs']:
+            ports.setdefault(port['name'], _input_type(port.get('type')))
+    return ports
+
+
+def resolve_grouped_entry(entry_id: str, *, registry: Any = None, mode: str | None = None,
+                          pack: str | None = None, _discovery: _EntryDiscovery | None = None) -> dict[str, Any]:
+    """One grouped entry with each implementation resolved to its qualified native entry.
+
+    ``registry`` is the extension registry the declarations are read from. ``pack`` names the
+    owner when several packs declare ``entry_id``; without it that is refused as ambiguous.
+    Refuses a duplicate implementation id, an implementation whose ``entry`` does not resolve,
+    and an input binding whose target port type differs from the declared type.
+    """
+    registry = _extension_registry(registry)
+    # One discovery serves every target, so the action and workflow inventories are read once.
+    discovery = _discovery or _EntryDiscovery()
+    matches = [row for row in grouped_entries(registry=registry)
+               if row['id'] == entry_id and (pack is None or row['pack'] == pack)]
+    if len(matches) > 1:
+        raise ValueError(f'ambiguous grouped entry {entry_id!r}: offered by '
+                         + ', '.join(sorted(row['pack'] for row in matches)))
+    if len(matches) != 1:
+        raise ValueError(f'unknown grouped entry {entry_id!r}')
+    row = matches[0]
+    declared = {port['name']: _input_type(port.get('type')) for port in row.get('inputs') or ()}
+    engines = _pack_engines(registry)
+    seen_ids: set[str] = set()
+    seen_targets: set[str] = set()
+    implementations = []
+    for raw in row['implementations']:
+        name, target = raw['id'], raw['entry']
+        if name in seen_ids:
+            raise ValueError(f'grouped entry {entry_id!r} repeats implementation {name!r}')
+        if target in seen_targets:
+            raise ValueError(f'grouped entry {entry_id!r} binds target {target!r} twice')
+        seen_ids.add(name)
+        seen_targets.add(target)
+        try:
+            description = describe_entry(target, mode=mode, _native=True, _discovery=discovery)
+        except (ValueError, KeyError) as exc:
+            raise ValueError(f'grouped entry {entry_id!r} implementation {name!r} '
+                             f'cannot resolve target {target!r}: {exc}') from exc
+        ports = _declared_ports(description)
+        bindings = {}
+        for port_name, target_port in raw['inputs'].items():
+            if port_name not in declared:
+                raise ValueError(f'grouped entry {entry_id!r} implementation {name!r} binds '
+                                 f'undeclared input {port_name!r}')
+            if target_port not in ports:
+                raise ValueError(f'grouped entry {entry_id!r} implementation {name!r} binds '
+                                 f'{port_name!r} to undeclared target input {target_port!r}')
+            if ports[target_port] != declared[port_name]:
+                raise ValueError(f'grouped entry {entry_id!r} implementation {name!r} binds '
+                                 f'{port_name!r} ({declared[port_name]}) to {target_port!r} '
+                                 f'({ports[target_port]})')
+            bindings[port_name] = target_port
+        implementations.append({'id': name, 'entry': target,
+                                'engine': _implementation_engine(description, engines=engines),
+                                'model': _implementation_model(description, entry_id=target),
+                                'mode': description.get('mode'), 'bindings': bindings,
+                                'availability': description.get('availability'),
+                                'reason': description.get('reason'), 'fix': description.get('fix')})
+    return {'id': entry_id, 'pack': row['pack'], 'contribution': row['contribution'], 'ref': row['ref'],
+            'kind': row['kind'], 'modes': list(row['modes']),
+            'inputs': list(row.get('inputs') or ()), 'implementations': implementations}
+
+
+# One selection serves ``generate list``, ``describe``, a dry run and the submission that follows
+# (Plan 17 PG17-2). It is resolved here once and carried as data, so no later step re-derives it
+# from a short id and lands on another owner.
+GROUPED_SEPARATOR = '@'
+
+
+def _selection_refusal(code: str, message: str, *, options: Sequence[str] = (), fix: str | None = None):
+    from astrid.core.contracts.errors import AstridError
+    return AstridError(message, code=code, valid_options=list(options), fix=fix)
+
+
+def _content_seal(path: Path) -> str:
+    """The digest of one file's exact content; a file that cannot be read seals as its own token."""
+    import hashlib
+    try:
+        return 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return 'unreadable'
+
+
+def _bundle_seal(entry: str, *, discovery: _EntryDiscovery, registry: Any = None) -> dict[str, str]:
+    """The seal of the workflow bundle ``entry`` binds: the manifest that declares it and its graph.
+
+    The target of a selected implementation is an ordinary workflow entry, and its graph is a file an
+    author can edit after a preview. Sealing that exact content, and the ``vibecomfy.workflows``
+    manifest that declares it, is what lets :func:`select_grouped` refuse a preview whose graph was
+    replaced rather than load the new one. An action-backed or catalog entry binds no bundle of its
+    own and seals empty.
+    """
+    row = next((row for row in discovery.users() if row['id'] == entry), None)
+    if row is None or not row.get('bundle'):
+        return {}
+    seal = {'graph': _content_seal(bundle_path(row))}
+    declared = row.get('contribution')
+    manifest = next((item for item in _extension_registry(registry).contributions('vibecomfy.workflows')
+                     if item.id == declared), None) if declared else None
+    if manifest is not None:
+        seal['manifest'] = _content_seal(manifest.path)
+    return seal
+
+
+def _selection_digest(selection: Mapping[str, Any]) -> str:
+    """The digest of what was selected: owner, manifest revision, implementation, target, bindings and bundle."""
+    import hashlib
+    body = {key: selection[key] for key in ('tool', 'pack', 'ref', 'implementation', 'entry', 'engine',
+                                            'mode', 'bindings', 'bundle')}
+    return 'sha256:' + hashlib.sha256(
+        json.dumps(body, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def split_grouped_selector(selector: str) -> tuple[str, str | None]:
+    """``TOOL`` or ``TOOL@IMPLEMENTATION`` as ``(tool, implementation or None)``."""
+    tool, _, named = selector.partition(GROUPED_SEPARATOR)
+    return tool, named or None
+
+
+def grouped_rows_for(selector: str, *, registry: Any = None, pack: str | None = None) -> list[dict[str, Any]]:
+    """Every grouped declaration the selector's tool names, one per owning pack."""
+    tool, _ = split_grouped_selector(selector)
+    return [row for row in grouped_entries(registry=registry)
+            if row['id'] == tool and (pack is None or row['pack'] == pack)]
+
+
+def _slot_modes(row: Mapping[str, Any], mode: str | None) -> list[str]:
+    return [mode] if mode is not None else list(row['modes'])
+
+
+def _pinned_owners(row: Mapping[str, Any], mode: str | None, pins: Mapping[str, Any]) -> set[str]:
+    """The packs a slot pin names for this tool's id, in any slot of the tool's kind and modes."""
+    owners = set()
+    for name in _slot_modes(row, mode):
+        pin = pins.get(f"{row['kind']}.{name}")
+        if isinstance(pin, Mapping) and pin.get('entry') == row['id'] and pin.get('pack'):
+            owners.add(str(pin['pack']))
+    return owners
+
+
+def _names_an_ordinary_entry(tool: str, *, discovery: _EntryDiscovery) -> bool:
+    """Whether an id other than a grouped tool already answers to ``tool``.
+
+    Every namespace an id can belong to is consulted: the saved, contributed and action entries
+    discovery reports, a catalog model through the request's own model registry, and a ready
+    template through its index. A grouped tool sharing an id with any of them would otherwise
+    answer an explicit ``entry=`` or ``model=`` request for that ordinary entry, so the request
+    refuses rather than silently choosing the tool (R1.3).
+    """
+    if any(row['id'] == tool for row in (*discovery.users(), *discovery.actions())):
+        return True
+    try:
+        discovery.registry.get(tool)
+    except KeyError:
+        pass
+    else:
+        return True
+    return tool in _ready_ids()
+
+
+def _own_tool(selector: str, *, kind: str, mode: str | None, registry: Any,
+              pins: Mapping[str, Any], pack: str | None, discovery: _EntryDiscovery) -> dict[str, Any]:
+    """The one declaration an explicit selector names.
+
+    A pin that names an owner for the tool's own slot is kept exactly: another pack's tool with
+    the same short id is never substituted for it, and a pin whose owner no longer offers the
+    tool refuses rather than falling back. An id that already names a catalog model, a ready
+    template, a saved or contributed workflow entry or an action entry is never answered by a
+    grouped tool, whichever selector named it; the request refuses and says what collided.
+    """
+    tool, _ = split_grouped_selector(selector)
+    rows = grouped_rows_for(selector, registry=registry)
+    if not rows:
+        raise _selection_refusal('generation_selection_unknown', f'unknown grouped entry {tool!r}')
+    if _names_an_ordinary_entry(tool, discovery=discovery):
+        raise _selection_refusal(
+            'generation_selection_ambiguous',
+            f'entry {tool!r} names both a grouped tool and an ordinary entry; nothing was chosen',
+            options=[f'{row["pack"]}/{tool}' for row in rows],
+            fix='rename the grouped tool or the ordinary entry so one id names one thing')
+    mismatched = [row for row in rows if row['kind'] != kind]
+    if mismatched and len(mismatched) == len(rows):
+        raise _selection_refusal('generation_selection_conflict',
+                                 f'entry {tool!r} is a {rows[0]["kind"]} tool, not {kind}',
+                                 fix=f'astrid generate {rows[0]["kind"]} --entry {tool}')
+    rows = [row for row in rows if row['kind'] == kind]
+    pinned = set().union(*(_pinned_owners(row, mode, pins) for row in rows))
+    offered = {row['pack'] for row in rows}
+    if pack is not None:
+        owners = {pack}
+    elif pinned:
+        owners = pinned
+    else:
+        owners = offered
+    if pinned and not pinned & offered:
+        raise _selection_refusal(
+            'generation_selection_stale',
+            f'the pinned owner of {tool!r} ({", ".join(sorted(pinned))}) no longer offers it; '
+            'nothing else was substituted',
+            options=sorted(f'{owner}/{tool}' for owner in offered),
+            fix=f'astrid generate defaults unset {kind} {mode or rows[0]["modes"][0]}')
+    chosen = [row for row in rows if row['pack'] in owners]
+    if len(chosen) > 1 or not chosen:
+        raise _selection_refusal(
+            'generation_selection_ambiguous',
+            f'entry {tool!r} is offered by several packs: {", ".join(sorted(offered))}; none is pinned',
+            options=sorted(f'{owner}/{tool}' for owner in offered),
+            fix=f'astrid generate defaults set {kind} {mode or rows[0]["modes"][0]} {tool} --pack PACK')
+    return chosen[0]
+
+
+def _choose_implementation(resolved: Mapping[str, Any], *, named: str | None,
+                           engine: str | None) -> tuple[dict[str, Any], str]:
+    tool = resolved['id']
+    implementations = resolved['implementations']
+    choices = [f'{tool}{GROUPED_SEPARATOR}{item["id"]}' for item in implementations]
+    if named is not None:
+        chosen = next((item for item in implementations if item['id'] == named), None)
+        if chosen is None:
+            raise _selection_refusal('generation_selection_unknown',
+                                     f'tool {tool!r} has no implementation {named!r}', options=choices,
+                                     fix=f'astrid generate describe --entry {tool}')
+        if engine is not None and chosen['engine'] != engine:
+            raise _selection_refusal(
+                'generation_selection_conflict',
+                f'implementation {named!r} of {tool!r} runs on {chosen["engine"]!r}, not {engine!r}',
+                options=choices, fix=f'drop --engine, or name an implementation that runs on {engine}')
+        return chosen, 'named'
+    pool = [item for item in implementations if item['availability'] == 'available'
+            and (engine is None or item['engine'] == engine)]
+    if not pool:
+        reasons = '; '.join(f'{item["id"]}: {item["reason"] or "not available"}' for item in implementations
+                            if engine is None or item['engine'] == engine)
+        raise _selection_refusal(
+            'generation_route_unqualified',
+            f'no implementation of {tool!r} qualifies' + (f' on engine {engine!r}' if engine else '')
+            + (f' ({reasons})' if reasons else ''), options=choices,
+            fix=f'astrid generate describe --entry {tool}')
+    if len(pool) > 1:
+        raise _selection_refusal(
+            'generation_selection_ambiguous',
+            f'{len(pool)} implementations of {tool!r} qualify and none is chosen: ' + ', '.join(choices),
+            options=[f'{tool}{GROUPED_SEPARATOR}{item["id"]}' for item in pool],
+            fix=f'name one, for example --entry {tool}{GROUPED_SEPARATOR}{pool[0]["id"]}')
+    return pool[0], ('engine' if engine else 'only qualifying')
+
+
+def _selection_mode(row: Mapping[str, Any], kind: str, mode: str | None) -> str | None:
+    if mode is not None:
+        if mode not in row['modes']:
+            raise _selection_refusal('generation_selection_conflict',
+                                     f'entry {row["id"]!r} does not support mode {mode!r}',
+                                     options=row['modes'],
+                                     fix=f'use one of the modes {row["id"]!r} supports: '
+                                         f'{", ".join(row["modes"])}')
+        return mode
+    if len(row['modes']) == 1:
+        return row['modes'][0]
+    return next((name for name in _DEFAULT_MODE_CANDIDATES[kind] if name in row['modes']), None)
+
+
+def build_selection(row: Mapping[str, Any], *, named: str | None = None, engine: str | None = None,
+                    mode: str | None = None, registry: Any = None, source: str = 'explicit',
+                    _discovery: _EntryDiscovery | None = None,
+                    _resolved: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The selection one grouped declaration yields: the tool, its owner, one implementation and why.
+
+    The selection names the model the chosen implementation runs beside the entry it is reached by
+    (see :func:`_implementation_model`): a native entry's id is an action, not the model it runs.
+
+    It also carries the seal of the bundle the implementation binds (see :func:`_bundle_seal`), so
+    the digest it is given covers the graph a preview was made against and not just its name.
+    """
+    mode = _selection_mode(row, row['kind'], mode)
+    discovery = _discovery or _EntryDiscovery()
+    try:
+        resolved = _resolved or resolve_grouped_entry(row['id'], registry=registry, mode=mode, pack=row['pack'],
+                                                      _discovery=discovery)
+    except ValueError as exc:
+        raise _selection_refusal(
+            'generation_selection_conflict', str(exc),
+            fix=f'fix the implementation binding {row["id"]!r} declares in the pack manifest, '
+                f'then rerun astrid generate describe --entry {row["id"]}') from exc
+    chosen, how = _choose_implementation(resolved, named=named, engine=engine)
+    selection = {'tool': resolved['id'], 'pack': resolved['pack'], 'contribution': resolved['contribution'],
+                 'ref': resolved['ref'], 'kind': resolved['kind'], 'implementation': chosen['id'],
+                 'entry': chosen['entry'], 'engine': chosen['engine'], 'model': chosen['model'],
+                 'mode': chosen['mode'] or mode,
+                 'bindings': dict(chosen['bindings']), 'bundle': _bundle_seal(chosen['entry'],
+                                                                              discovery=discovery,
+                                                                              registry=registry),
+                 'source': source, 'chosen_by': how}
+    selection['digest'] = _selection_digest(selection)
+    return selection
+
+
+def select_grouped(selector: str | None, *, kind: str, mode: str | None = None, engine: str | None = None,
+                   pins: Mapping[str, Any] | None = None, registry: Any = None,
+                   expect: str | None = None, _discovery: _EntryDiscovery | None = None) -> dict[str, Any] | None:
+    """Resolve the tool and implementation a request means; ``None`` when it names no grouped tool.
+
+    Order, as everywhere else: an explicit entry, then the user's slot pin, then the
+    highest-priority pack default. Slot resolution is :func:`defaults.resolve`, unchanged. A named
+    implementation (``TOOL@ID``) must exist exactly; ``engine`` narrows or conflicts, never
+    switches. When several implementations qualify and nothing declares a choice the refusal lists
+    them. ``expect`` is the digest an earlier preview returned: a different outcome refuses.
+    """
+    registry = _extension_registry(registry)
+    pins = pins or {}
+    discovery = _discovery or _EntryDiscovery()
+    if selector is None:
+        if mode is None or not any(row['kind'] == kind for row in grouped_entries(registry=registry)):
+            return None
+        from astrid.core.generation import defaults
+        slot = defaults.resolve(kind, mode, pins=pins, candidates=defaults.pack_candidates(registry),
+                                entries=defaults.known_entries(registry))
+        if slot.entry is None:
+            return None
+        rows = grouped_rows_for(slot.entry, registry=registry, pack=slot.pack)
+        if not rows:
+            return None
+        row, named, source = rows[0], None, slot.source
+    else:
+        if not grouped_rows_for(selector, registry=registry):
+            return None
+        named = split_grouped_selector(selector)[1]
+        row, source = _own_tool(selector, kind=kind, mode=mode, registry=registry, pins=pins, pack=None,
+                                discovery=discovery), 'explicit'
+    selection = build_selection(row, named=named, engine=engine, mode=mode, registry=registry, source=source,
+                                _discovery=discovery)
+    if expect is not None and expect != selection['digest']:
+        raise _selection_refusal(
+            'generation_selection_stale',
+            f'the selection changed after preview: previewed {expect}, now {selection["digest"]} '
+            f'({selection["tool"]} from {selection["pack"]}, implementation {selection["implementation"]}, '
+            f'binding {selection["entry"]})',
+            fix='run the dry run again and submit its selection')
+    return selection
+
+
+def selection_inputs(selection: Mapping[str, Any], values: Mapping[str, Any]) -> dict[str, Any]:
+    """The tool's input values renamed to the selected target's ports, by the declared bindings."""
+    bindings = selection['bindings']
+    unbound = sorted(name for name in values if name not in bindings)
+    if unbound:
+        raise ValueError(f"implementation {selection['implementation']!r} of {selection['tool']!r} "
+                         f"does not bind: {', '.join(unbound)}")
+    return {bindings[name]: value for name, value in values.items()}
+
+
+def grouped_slot_modes(kind: str, inputs: Mapping[str, Any], mode: str | None = None) -> tuple[str, ...]:
+    """The slot modes a request without an entry can mean, in the order ``resolve_entry_inputs`` tries them."""
+    if mode is not None:
+        return (mode,)
+    if inputs.get('image_ref') and inputs.get('image_end_ref'):
+        return ('flf',)
+    if inputs.get('video_ref'):
+        return ('v2v',)
+    if inputs.get('image_ref'):
+        return ('i2v',) if kind == 'video' else ('i2i', 'edit')
+    return _DEFAULT_MODE_CANDIDATES[kind]
+
+
+def validate_grouped_inputs(selection: Mapping[str, Any], values: Mapping[str, Any], *,
+                            registry: Any = None) -> dict[str, Any]:
+    """Check ``values`` against the tool's own declared inputs, then rename them to the target's ports."""
+    row = next(row for row in grouped_entries(registry=registry)
+               if row['id'] == selection['tool'] and row['pack'] == selection['pack'])
+    description = {'id': row['id'], 'source': 'grouped',
+                   'inputs': _declared_inputs({'inputs': list(row.get('inputs') or ())})}
+    return selection_inputs(selection, validate_inputs(description, values))
+
+
+def describe_grouped(selector: str, mode: str | None = None, *, registry: Any = None,
+                     pins: Mapping[str, Any] | None = None, engine: str | None = None,
+                     client: Any = None, _native: bool = False) -> dict[str, Any] | None:
+    """The author entry as ``describe`` shows it: its own inputs, every implementation and the selection.
+
+    ``None`` when the selector names no grouped tool. A selection that cannot be made (several
+    owners, several qualifying implementations) is reported as ``selection_error`` with its
+    choices rather than raised, so ``describe`` is the place those choices are read.
+    """
+    from astrid.core.contracts.errors import AstridError
+    registry = _extension_registry(registry)
+    discovery = _EntryDiscovery()
+    rows = grouped_rows_for(selector, registry=registry)
+    if not rows:
+        return None
+    if pins is None:
+        from astrid.core.generation import settings
+        pins = settings.read_snapshot(client).content.get('defaults', {})
+    tool, named = split_grouped_selector(selector)
+    kind = rows[0]['kind']
+    ports = _declared_inputs({'inputs': [{**port} for port in rows[0].get('inputs') or ()]})
+    modes = list(rows[0]['modes'])
+    selected_mode = mode if mode is not None else (modes[0] if len(modes) == 1 else None)
+    if selected_mode is not None and selected_mode not in modes:
+        raise ValueError(f'entry {tool!r} does not support mode {selected_mode!r}')
+    description: dict[str, Any] = {
+        'id': tool, 'kind': kind, 'source': 'grouped', 'engine': None, 'modes': modes, 'mode': selected_mode,
+        'pack': rows[0]['pack'], 'inputs': ports,
+        'mode_descriptions': {name: {'mode': name, 'inputs': ports} for name in modes}}
+    selection = None
+    try:
+        selection = select_grouped(selector, kind=kind, mode=selected_mode, engine=engine,
+                                   pins=pins, registry=registry, _discovery=discovery)
+    except AstridError as exc:
+        description['selection_error'] = {'code': exc.code, 'message': exc.cause,
+                                          'choices': list(exc.valid_options), 'fix': exc.fix}
+    owners = {row['pack'] for row in rows}
+    shown = [row for row in rows if selection is None or row['pack'] == selection['pack']]
+    description['implementations'] = []
+    for row in shown:
+        try:
+            resolved = resolve_grouped_entry(tool, registry=registry, mode=selected_mode, pack=row['pack'],
+                                             _discovery=discovery)
+        except ValueError as exc:
+            description.setdefault('selection_error', {'code': 'generation_selection_conflict',
+                                                       'message': str(exc), 'choices': [], 'fix': None})
+            continue
+        description['implementations'] += [
+            {key: item[key] for key in ('id', 'entry', 'engine', 'mode', 'bindings', 'availability', 'reason', 'fix')}
+            | {'pack': row['pack'], 'selected': bool(selection and selection['implementation'] == item['id']
+                                                     and selection['pack'] == row['pack'])}
+            for item in resolved['implementations']]
+    description['owners'] = sorted(owners)
+    description['selection'] = selection
+    chosen = next((item for item in description['implementations'] if item['selected']), None)
+    first = chosen or next(iter(description['implementations']), None)
+    unavailable = first is None or first['availability'] != 'available'
+    description.update(availability='unavailable' if unavailable and not chosen else 'available',
+                       reason=(first or {}).get('reason') if unavailable and not chosen else None,
+                       fix=(first or {}).get('fix') if unavailable and not chosen else None)
     return description if _native else public_description(description)
 
 
@@ -1047,11 +1615,14 @@ class _EntryDiscovery:
             self._pending_ready.remove(identity)
         return row
 
-    def find_entry(self, entry_id: str) -> dict[str, Any] | None:
-        if entry_id not in self._found:
+    def find_entry(self, entry_id: str, owner: str | None = None) -> dict[str, Any] | None:
+        key = entry_id if owner is None else f'{owner}/{entry_id}'
+        if key not in self._found:
             options = {'_discovery': self} if find_entry is _DEFAULT_FIND_ENTRY else {}
-            self._found[entry_id] = find_entry(entry_id, **options)
-        return self._found[entry_id]
+            if owner is not None:
+                options['owner'] = owner
+            self._found[key] = find_entry(entry_id, **options)
+        return self._found[key]
 
     def describe_entry(self, entry_id: str, *, mode: str | None = None, registry: Any = None,
                        _native: bool = False) -> dict[str, Any]:
@@ -1238,9 +1809,12 @@ RUNPOD_PLATFORM = "linux-x86_64-cu130"
 
 @lru_cache(maxsize=1)
 def runpod_engines() -> tuple[str, ...]:
-    """RunPod engines, from the generation.engine recipe rows for the RunPod platform."""
-    from astrid.core.generation.engine_recipe import _index_rows
-    return tuple(row["engine"] for row in _index_rows() if row["platform"] == RUNPOD_PLATFORM)
+    """RunPod engines: one name per generation.engine contribution with a RunPod recipe row.
+
+    Read from the recipe index, which refuses a name that more than one contribution declares.
+    """
+    from astrid.core.generation.engine_recipe import load_recipe_index
+    return tuple(entry.engine for entry in load_recipe_index().entries if entry.platform == RUNPOD_PLATFORM)
 
 
 @lru_cache(maxsize=1)
@@ -1251,7 +1825,10 @@ def engine_table() -> dict[str, Any]:
     table = {}
     for contribution in registry.contributions("generation.engine"):
         engine = registry.entry(contribution)
-        table[getattr(engine, "name", contribution.id.rsplit(".", 1)[-1])] = engine
+        name = getattr(engine, "name", contribution.id.rsplit(".", 1)[-1])
+        if name in table:  # Plan 12 E1: one admitted owner per engine name, never the last loaded
+            raise ValueError(f"two generation.engine contributions claim engine {name!r}")
+        table[name] = engine
     return table
 
 
@@ -1261,24 +1838,35 @@ def requirements(entry: Mapping[str, Any], inputs: Any = None) -> dict[str, Any]
     The entry's engine builds it and validates its own ``extra``.
     """
     carried = entry.get("requirements")
+    name = entry.get("engine")
     if isinstance(carried, Mapping) and {"engine", "base", "models", "extra"} <= set(carried):
+        if name and carried["engine"] != name:
+            raise ValueError(f"entry engine {name!r} differs from its carried {carried['engine']!r} manifest")
         return dict(carried)  # a described entry already carries its manifest
-    engine = engine_table().get(entry.get("engine") or "comfyui")
+    engine = engine_table().get(name or "comfyui")
     if engine is None:
         raise ValueError(f"no generation.engine contribution for {entry.get('engine')!r}")
     return engine.requirements(entry, inputs)
 
 
 def runpod_engine(entry: Mapping[str, Any] | None) -> str:
-    """Choose the preferred RunPod recipe; the machine aligns the job manifest."""
+    """Resolve one admitted RunPod recipe for the entry's declared engine.
+
+    The entry's declared identity wins; a single admitted recipe is
+    unambiguous without one. Never fall back to recipe order, so two
+    engines on one platform resolve by identity and an undecidable
+    request is refused instead of silently picking the first row.
+    """
     from astrid.core.contracts.errors import AstridError
     engines = runpod_engines()
-    if entry is not None and engines:
-        return engines[0]
+    declared = (entry or {}).get("engine")
+    chosen = declared if declared in engines else (engines[0] if declared is None and len(engines) == 1 else None)
+    if entry is not None and chosen is not None:
+        return chosen
     identifier = (entry or {}).get("id")
     raise AstridError(f"No RunPod engine is available for {identifier!r}; nothing was created.",
                       code="runpod_engine_unavailable", field="target",
-                      state_snapshot={"entry": identifier, "engines": list(engines)})
+                      state_snapshot={"entry": identifier, "engine": declared, "engines": list(engines)})
 
 
 def _workflow_description(entry: Mapping[str, Any]) -> dict[str, Any]:
@@ -1319,6 +1907,25 @@ def _shipped_node_provider_available(*, pending_target: Mapping[str, Any] | None
     return any(link.is_dir() and link.resolve() == source.resolve()
                for link in (comfy / 'custom_nodes' / 'vibecomfy_custom_nodes',
                             comfy / 'custom_nodes' / 'vibecomfy'))
+
+
+def _json_workflow_source(entry: Mapping[str, Any]) -> str | None:
+    """The entry's own ``.json`` workflow source, when it declares one.
+
+    Only a person's source file is useful here: the recheck command has to name
+    a path they can run it against.
+    """
+    for key in ('consent_source_path', 'bundle'):
+        value = entry.get(key)
+        if isinstance(value, str) and value.lower().endswith('.json'):
+            return value
+    return None
+
+
+def _deferred_machine_kind(target: Mapping[str, Any] | None) -> str | None:
+    """The machine kind a deferred target names; None for a local or attached target."""
+    placement = (target or {}).get('placement')
+    return placement if placement not in (None, 'local', 'attached') else None
 
 
 def _deferred_missing_node_classes(workflow: Any, *, pending_target: Mapping[str, Any] | None = None,
@@ -1450,9 +2057,35 @@ def target_schema(entry: dict[str, Any], workflow: Any, client: Any, *, engine: 
         if client is None:
             target = pending_target or {'engine': engine or 'comfyui', 'placement': 'local',
                                         'state': 'pending_host_readiness'}
-            fixes = [{'argv': ['vibecomfy', 'nodes', 'lookup', '--', name], 'scope': 'read_only',
-                      'details': {'action': 'Identify the providing pack before declaring its pinned source.'}}
-                     for name in missing_classes]
+            fixes = []
+            source = _json_workflow_source(entry)
+            machine = _deferred_machine_kind(target)
+            if missing_classes and source is not None and machine is not None:
+                # Read-only, and the only place that names this placement's whole
+                # requirement set; it installs nothing and approves nothing.
+                fixes.append({'argv': ['astrid', 'generate', 'requirements', source,
+                                       '--placement', machine, '--json'],
+                              'scope': 'read_only',
+                              'details': {'action': ('Preview this workflow\'s requirements for the '
+                                                     'selected machine before declaring a pinned source.')}})
+            fixes += [{'argv': ['vibecomfy', 'nodes', 'lookup', '--', name], 'scope': 'read_only',
+                       'details': {'action': 'Identify the providing pack before declaring its pinned source.'}}
+                      for name in missing_classes]
+            if missing_classes and source is not None and machine is not None:
+                # A class the offline index cannot resolve is declared by
+                # pinning its repository at an exact commit; `nodes lookup`
+                # names the pack, never the commit a target install pins.
+                declared = ','.join(missing_classes)
+                fixes.append({'scope': 'read_only',
+                              'details': {'who': 'agent',
+                                          'classes': missing_classes,
+                                          'action': (f'Declare the unregistered class(es) with a pinned import: '
+                                                     f'astrid generate import {source} --add '
+                                                     f'<repo>@<40-hex-commit>:{declared} — then recheck with '
+                                                     f'astrid generate requirements {source} '
+                                                     f'--placement {machine} --json.'),
+                                          'then_argv': ['astrid', 'generate', 'import', source, '--add',
+                                                        f'<repo>@<40-hex-commit>:{declared}']}})
         else:
             from .asset_gaps import align_argv
             target = getattr(client, 'generation_target', None)
@@ -1508,20 +2141,15 @@ def entry_hooks(entry: Mapping[str, Any], registry: Any = None) -> dict[str, Any
     """The ``build`` / ``after_outputs`` callables of a contributed entry, or ``{}``.
 
     Only entries whose YAML declares a hook (``hooks_declared``) touch the registry.
-    Resolution matches the exact admitted contribution (owner, point
-    contribution, entry, pack root and current bundle revision) and imports
-    that contribution's hooks only — an unrelated pack is never imported.
     """
     if not entry.get('hooks_declared'):
         return {}
     from astrid.core.extensions.registry import ExtensionRegistry
     from astrid.core.generation import workflows
-    registry = registry or ExtensionRegistry().load()
-    contribution = _entry_contribution(entry, registry)
-    if contribution is None:
-        return {}
-    return {name: fn for name in workflows.HOOKS
-            if (fn := workflows.hook(registry, contribution, name)) is not None}
+    for row in workflows.workflow_entries(registry or ExtensionRegistry().load()):
+        if row['id'] == entry['id'] and row.get('contribution') == entry.get('contribution'):
+            return dict(row.get('hooks') or {})
+    return {}
 
 
 def _entry_contribution(entry: Mapping[str, Any], registry: Any = None) -> Any:
@@ -1535,17 +2163,6 @@ def _entry_contribution(entry: Mapping[str, Any], registry: Any = None) -> Any:
         ):
             if entry.get('pack_root') and str(contribution.path.parents[2].resolve()) != entry['pack_root']:
                 return None
-            if entry.get('bundle'):
-                # The projected row must still be the admitted row: a manifest
-                # edited since projection (new ready root/bundle) is stale.
-                try:
-                    current = {row['id']: row for row in workflows.entries(contribution, with_inputs=True)}
-                except Exception:  # noqa: BLE001 - an unprojectable contribution admits nothing
-                    logger.debug('Could not project workflow contribution %s', contribution.id, exc_info=True)
-                    return None
-                row = current.get(entry['id'])
-                if row is None or Path(row['bundle']).resolve() != Path(entry['bundle']).resolve():
-                    return None
             return contribution
     return None
 

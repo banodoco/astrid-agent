@@ -122,6 +122,65 @@ class ElementRegistryTest(unittest.TestCase):
 
         self.assertEqual(alias_schema["properties"], {"from_alias": {"type": "boolean"}})
 
+    def test_warm_cached_alias_yields_to_a_newly_installed_exact_element(self) -> None:
+        """A newly installed exact element shadows a warm cached alias; no install, no rescan."""
+        from unittest import mock
+
+        from astrid.core.element import catalog
+        from astrid.core.element import registry as registry_module
+        from astrid.core.element.registry import clear_default_registry_cache
+        from astrid.sdk import timeline_address
+
+        with tempfile.TemporaryDirectory() as tmp:
+            packs = Path(tmp) / "packs"
+            alias_id = "warm-alias-provider"
+            exact_id = "warm-shared-clip-name"
+            first = write_pack_element(
+                packs / "first", "effects", alias_id, pack_id="first", label="Alias",
+            )
+            (first / "element.yaml").write_text(json.dumps({
+                "id": alias_id, "kind": "effect", "pack_id": "first",
+                "metadata": {"label": "Alias", "clipTypeAliases": [exact_id]},
+                "schema": {"type": "object", "properties": {"from_alias": {"type": "boolean"}}},
+                "defaults": {"from_alias": True},
+            }), encoding="utf-8")
+            finalize_v3_pack(packs / "first", [("effects", alias_id)])
+            for store in (timeline_address._SCHEMAS, timeline_address._SCHEMA_BINDINGS,
+                          timeline_address._SCHEMA_PROVIDER_HINTS):
+                store.pop(exact_id, None)
+            getattr(timeline_address, "_SCHEMA_ALIAS_FINGERPRINTS", {}).pop(exact_id, None)
+            with mock.patch.dict("os.environ", {"ASTRID_PACKS_PATH": str(packs)}):
+                clear_default_registry_cache()
+                try:
+                    alias_schema = timeline_address.element_schema(exact_id)
+                    self.assertEqual(alias_schema["properties"], {"from_alias": {"type": "boolean"}})
+                    # No install: the warm alias is reused without rescanning discovery.
+                    with mock.patch.object(registry_module, "discover_packs",
+                                           wraps=registry_module.discover_packs) as discover:
+                        self.assertIs(timeline_address.element_schema(exact_id), alias_schema)
+                        self.assertEqual(discover.call_count, 0)
+                    # Install an exact element with the alias's name in a new pack.
+                    second = write_pack_element(
+                        packs / "second", "effects", exact_id, pack_id="second", label="Exact",
+                    )
+                    (second / "element.yaml").write_text(json.dumps({
+                        "id": exact_id, "kind": "effect", "pack_id": "second",
+                        "metadata": {"label": "Exact"},
+                        "schema": {"type": "object", "properties": {"from_exact": {"type": "string"}}},
+                        "defaults": {},
+                    }), encoding="utf-8")
+                    finalize_v3_pack(packs / "second", [("effects", exact_id)])
+                    exact_schema = timeline_address.element_schema(exact_id)
+                finally:
+                    for store in (timeline_address._SCHEMAS, timeline_address._SCHEMA_BINDINGS,
+                                  timeline_address._SCHEMA_PROVIDER_HINTS):
+                        store.pop(exact_id, None)
+                    getattr(timeline_address, "_SCHEMA_ALIAS_FINGERPRINTS", {}).pop(exact_id, None)
+                    clear_default_registry_cache()
+                    catalog._clear_registry_cache()
+
+        self.assertEqual(exact_schema["properties"], {"from_exact": {"type": "string"}})
+
     def test_schema_lookup_uses_the_selected_definition_during_provider_exchange(self) -> None:
         from unittest import mock
 
@@ -209,6 +268,257 @@ class ElementRegistryTest(unittest.TestCase):
                     self.assertGreater(first_load_count, 0)
                     self.assertEqual(discover.call_count, first_load_count)
                 finally:
+                    clear_default_registry_cache()
+
+    def test_default_registry_notices_in_place_manifest_edit(self) -> None:
+        from unittest import mock
+
+        from astrid.core.element import registry as registry_module
+        from astrid.core.element.registry import clear_default_registry_cache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            packs = Path(tmp) / "packs"
+            write_pack_element(packs / "demo", "effects", "inplace-edit", pack_id="demo", label="Before")
+            finalize_v3_pack(packs / "demo", [("effects", "inplace-edit")])
+            manifest = packs / "demo" / "rendering" / "elements" / "effects" / "inplace-edit" / "element.yaml"
+            real_discover = registry_module.discover_packs
+            with mock.patch.dict("os.environ", {"ASTRID_PACKS_PATH": str(packs)}):
+                clear_default_registry_cache()
+                try:
+                    with mock.patch.object(registry_module, "discover_packs", wraps=real_discover) as discover:
+                        first = registry_module.load_default_registry()
+                        self.assertEqual(first.get("effects", "inplace-edit").metadata["label"], "Before")
+                        discovery_count = discover.call_count
+                        self.assertGreater(discovery_count, 0)
+                        # An unchanged root keeps serving the cached registry.
+                        second = registry_module.load_default_registry()
+                        self.assertEqual(second.get("effects", "inplace-edit").metadata["label"], "Before")
+                        self.assertEqual(discover.call_count, discovery_count)
+                        # An in-place manifest edit must be noticed by the next load.
+                        data = json.loads(manifest.read_text(encoding="utf-8"))
+                        data["metadata"]["label"] = "After!"
+                        manifest.write_text(json.dumps(data), encoding="utf-8")
+                        stamp = manifest.stat()
+                        os.utime(manifest, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
+                        third = registry_module.load_default_registry()
+                        self.assertEqual(third.get("effects", "inplace-edit").metadata["label"], "After!")
+                finally:
+                    clear_default_registry_cache()
+
+    def test_default_registry_notices_nested_component_removal_and_addition(self) -> None:
+        """Editing a nested non-manifest file refreshes the cached corpus (#1497)."""
+        from unittest import mock
+
+        from astrid.core.element import registry as registry_module
+        from astrid.core.element.registry import clear_default_registry_cache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            packs = Path(tmp) / "packs"
+            write_pack_element(packs / "demo", "effects", "nested-probe", pack_id="demo", label="Before")
+            finalize_v3_pack(packs / "demo", [("effects", "nested-probe")])
+            component = packs / "demo" / "rendering" / "elements" / "effects" / "nested-probe" / "component.tsx"
+            real_discover = registry_module.discover_packs
+            with mock.patch.dict("os.environ", {"ASTRID_PACKS_PATH": str(packs)}):
+                clear_default_registry_cache()
+                try:
+                    with mock.patch.object(registry_module, "discover_packs", wraps=real_discover) as discover:
+                        first = registry_module.load_default_registry()
+                        self.assertEqual(first.get("effects", "nested-probe").metadata["label"], "Before")
+                        discovery_count = discover.call_count
+                        self.assertGreater(discovery_count, 0)
+                        # An unchanged root keeps serving the cached registry.
+                        registry_module.load_default_registry()
+                        self.assertEqual(discover.call_count, discovery_count)
+                        # Removing the nested component invalidates the element.
+                        component.unlink()
+                        third = registry_module.load_default_registry()
+                        self.assertGreater(discover.call_count, discovery_count)
+                        with self.assertRaises(KeyError):
+                            third.get("effects", "nested-probe")
+                        discovery_count = discover.call_count
+                        # Restoring the nested component revives the element.
+                        component.write_text(
+                            "export default function Element() { return null; }\n",
+                            encoding="utf-8",
+                        )
+                        stamp = component.stat()
+                        os.utime(component, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
+                        fourth = registry_module.load_default_registry()
+                        self.assertGreater(discover.call_count, discovery_count)
+                        self.assertEqual(fourth.get("effects", "nested-probe").metadata["label"], "Before")
+                finally:
+                    clear_default_registry_cache()
+
+    def test_schema_cache_invalidates_when_nested_component_is_removed(self) -> None:
+        """A removed nested component stops the cached schema from validating (#1497)."""
+        from unittest import mock
+
+        from astrid.core.element.registry import clear_default_registry_cache
+        from astrid.sdk import timeline_address
+
+        with tempfile.TemporaryDirectory() as tmp:
+            packs = Path(tmp) / "packs"
+            element = "nested-schema-probe"
+            write_pack_element(
+                packs / "demo", "effects", element, pack_id="demo", label="Probe")
+            (packs / "demo" / "elements" / "effects" / element / "element.yaml").write_text(
+                json.dumps({
+                    "id": element, "kind": "effect", "pack_id": "demo",
+                    "metadata": {"label": "Probe"},
+                    "schema": {"type": "object", "properties": {"old": {"type": "boolean"}}},
+                    "defaults": {},
+                }), encoding="utf-8")
+            finalize_v3_pack(packs / "demo", [("effects", element)])
+            component = packs / "demo" / "rendering" / "elements" / "effects" / element / "component.tsx"
+            for store in (timeline_address._SCHEMAS, timeline_address._SCHEMA_BINDINGS,
+                          timeline_address._SCHEMA_PROVIDER_HINTS):
+                store.pop(element, None)
+            with mock.patch.dict("os.environ", {"ASTRID_PACKS_PATH": str(packs)}):
+                clear_default_registry_cache()
+                try:
+                    schema = timeline_address.element_schema(element)
+                    self.assertEqual(schema["properties"], {"old": {"type": "boolean"}})
+                    component.unlink()
+                    with self.assertRaises(timeline_address.ElementManifestInvalid):
+                        timeline_address.element_schema(element)
+                    component.write_text(
+                        "export default function Element() { return null; }\n",
+                        encoding="utf-8",
+                    )
+                    stamp = component.stat()
+                    os.utime(component, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
+                    restored = timeline_address.element_schema(element)
+                    self.assertEqual(restored["properties"], {"old": {"type": "boolean"}})
+                finally:
+                    for store in (timeline_address._SCHEMAS, timeline_address._SCHEMA_BINDINGS,
+                                  timeline_address._SCHEMA_PROVIDER_HINTS):
+                        store.pop(element, None)
+                    clear_default_registry_cache()
+
+    def test_schema_cache_observes_pack_root_removal_with_files_intact(self) -> None:
+        """A pack leaving the collection roots stops its cached schema validating (#1542).
+
+        Deregistering a pack (its root leaves the collection list) keeps its
+        files on disk, so bound-file identities still match; the cached exact
+        schema must still stop validating in the running process. An unchanged
+        root list keeps serving the cached schema object.
+        """
+        from unittest import mock
+
+        from astrid.core.element.registry import clear_default_registry_cache
+        from astrid.sdk import timeline_address
+
+        with tempfile.TemporaryDirectory() as tmp:
+            packs = Path(tmp) / "packs"
+            element = "root-removed-schema-probe"
+            write_pack_element(
+                packs / "demo", "effects", element, pack_id="demo", label="Probe")
+            finalize_v3_pack(packs / "demo", [("effects", element)])
+            stores = (timeline_address._SCHEMAS, timeline_address._SCHEMA_BINDINGS,
+                      timeline_address._SCHEMA_PROVIDER_HINTS)
+            for store in stores:
+                store.pop(element, None)
+            getattr(timeline_address, "_SCHEMA_COLLECTION_STAMPS", {}).pop(element, None)
+            with mock.patch.dict("os.environ", {"ASTRID_PACKS_PATH": str(packs)}):
+                clear_default_registry_cache()
+                try:
+                    schema = timeline_address.element_schema(element)
+                    self.assertEqual(schema["path"], str(
+                        packs / "demo" / "rendering" / "elements" / "effects" / element / "element.yaml"))
+                    # Unchanged roots keep the fast path: same cached object.
+                    self.assertIs(timeline_address.element_schema(element), schema)
+                    # The pack root leaves the collection list; its files remain.
+                    self.assertTrue((packs / "demo" / "pack.yaml").is_file())
+                    with mock.patch.dict("os.environ", {}, clear=False):
+                        os.environ.pop("ASTRID_PACKS_PATH", None)
+                        with self.assertRaises(timeline_address.ElementPackNotInstalled):
+                            timeline_address.element_schema(element)
+                finally:
+                    for store in stores:
+                        store.pop(element, None)
+                    getattr(timeline_address, "_SCHEMA_COLLECTION_STAMPS", {}).pop(element, None)
+                    clear_default_registry_cache()
+
+    def test_default_registry_ignores_writes_inside_excluded_dirs(self) -> None:
+        """Writes inside generated/vendored trees cause no rediscovery (#1497)."""
+        from unittest import mock
+
+        from astrid.core.element import registry as registry_module
+        from astrid.core.element.registry import clear_default_registry_cache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            packs = Path(tmp) / "packs"
+            write_pack_element(packs / "demo", "effects", "excluded-probe", pack_id="demo", label="Before")
+            finalize_v3_pack(packs / "demo", [("effects", "excluded-probe")])
+            pack_root = packs / "demo"
+            real_discover = registry_module.discover_packs
+            with mock.patch.dict("os.environ", {"ASTRID_PACKS_PATH": str(packs)}):
+                clear_default_registry_cache()
+                try:
+                    with mock.patch.object(registry_module, "discover_packs", wraps=real_discover) as discover:
+                        first = registry_module.load_default_registry()
+                        self.assertEqual(first.get("effects", "excluded-probe").metadata["label"], "Before")
+                        discovery_count = discover.call_count
+                        self.assertGreater(discovery_count, 0)
+                        # An unchanged root keeps serving the cached registry.
+                        registry_module.load_default_registry()
+                        self.assertEqual(discover.call_count, discovery_count)
+                        for excluded in (".venv", "venv", ".cache", ".pytest_cache", ".astrid"):
+                            junk_dir = pack_root / excluded
+                            junk_dir.mkdir(parents=True, exist_ok=True)
+                            (junk_dir / "junk.txt").write_text("junk\n", encoding="utf-8")
+                            registry_module.load_default_registry()
+                            self.assertEqual(
+                                discover.call_count, discovery_count,
+                                f"write inside {excluded}/ triggered rediscovery",
+                            )
+                finally:
+                    clear_default_registry_cache()
+
+    def test_schema_cache_invalidates_when_declared_asset_is_removed(self) -> None:
+        """A removed declared asset stops the cached schema from validating (#1497)."""
+        from unittest import mock
+
+        from astrid.core.element.registry import clear_default_registry_cache
+        from astrid.sdk import timeline_address
+
+        with tempfile.TemporaryDirectory() as tmp:
+            packs = Path(tmp) / "packs"
+            element = "asset-schema-probe"
+            element_root = write_pack_element(
+                packs / "demo", "effects", element, pack_id="demo", label="Probe")
+            (element_root / "assets").mkdir(parents=True, exist_ok=True)
+            (element_root / "assets" / "probe.txt").write_text("probe\n", encoding="utf-8")
+            (element_root / "element.yaml").write_text(
+                json.dumps({
+                    "id": element, "kind": "effect", "pack_id": "demo",
+                    "metadata": {"label": "Probe"},
+                    "schema": {"type": "object", "properties": {"old": {"type": "boolean"}}},
+                    "defaults": {},
+                    "assets": {"probe": "assets/probe.txt"},
+                }), encoding="utf-8")
+            finalize_v3_pack(packs / "demo", [("effects", element)])
+            asset = packs / "demo" / "rendering" / "elements" / "effects" / element / "assets" / "probe.txt"
+            for store in (timeline_address._SCHEMAS, timeline_address._SCHEMA_BINDINGS,
+                          timeline_address._SCHEMA_PROVIDER_HINTS):
+                store.pop(element, None)
+            with mock.patch.dict("os.environ", {"ASTRID_PACKS_PATH": str(packs)}):
+                clear_default_registry_cache()
+                try:
+                    schema = timeline_address.element_schema(element)
+                    self.assertEqual(schema["properties"], {"old": {"type": "boolean"}})
+                    asset.unlink()
+                    with self.assertRaises(timeline_address.ElementManifestInvalid):
+                        timeline_address.element_schema(element)
+                    asset.write_text("probe\n", encoding="utf-8")
+                    stamp = asset.stat()
+                    os.utime(asset, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
+                    restored = timeline_address.element_schema(element)
+                    self.assertEqual(restored["properties"], {"old": {"type": "boolean"}})
+                finally:
+                    for store in (timeline_address._SCHEMAS, timeline_address._SCHEMA_BINDINGS,
+                                  timeline_address._SCHEMA_PROVIDER_HINTS):
+                        store.pop(element, None)
                     clear_default_registry_cache()
 
     def test_element_schema_retries_after_element_is_installed_in_same_process(self) -> None:
@@ -496,3 +806,57 @@ def test_lookup_default_registry_omits_default_root_keyword(monkeypatch, retry, 
     assert calls == [expected_call]
     expected_root = project_root.resolve() if explicit_root else Path(element_registry.REPO_ROOT).resolve()
     assert published_keys == ([(str(expected_root), False, ())] if retry else [])
+
+
+def test_element_registry_kind_catalog_is_isolated_from_global(tmp_path):
+    """A plain registry cannot mutate the catalog of a published snapshot (#1588)."""
+    from copy import deepcopy
+
+    from astrid.core.element.registry import (
+        ElementRegistry,
+        ElementSource,
+        _element_kind_registry_for_packs,
+        load_source_elements,
+    )
+    from astrid.core.pack import ELEMENT_KIND_REGISTRY
+    from astrid.core.pack.registry import ElementKindDescriptor
+
+    probe = "isolation_probe"
+    saved_global = deepcopy(ELEMENT_KIND_REGISTRY.__dict__)
+    try:
+        # Discovery with no declared kinds must not hand out the global catalog.
+        discovered_kinds = _element_kind_registry_for_packs(())
+        published = ElementRegistry()
+        plain = ElementRegistry()
+        plain.element_kind_registry.register(ElementKindDescriptor(id=probe))
+
+        assert probe not in ELEMENT_KIND_REGISTRY.canonical_kinds()
+        assert probe not in discovered_kinds.canonical_kinds()
+        assert probe not in published.element_kind_registry.canonical_kinds()
+        assert probe not in ElementRegistry().element_kind_registry.canonical_kinds()
+
+        # Source loading with no explicit registry must not pick up the probe kind.
+        kind_root = tmp_path / probe / "probe-element"
+        kind_root.mkdir(parents=True)
+        (kind_root / "component.tsx").write_text(
+            "export default function Element() { return null; }\n", encoding="utf-8"
+        )
+        (kind_root / "element.yaml").write_text(
+            json.dumps(
+                {
+                    "id": "probe-element",
+                    "kind": probe,
+                    "metadata": {"label": "probe"},
+                    "schema": {"type": "object"},
+                    "defaults": {"enabled": True},
+                    "dependencies": {"js_packages": [], "python_requirements": []},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        source = ElementSource(name="probe", root=tmp_path, priority=10, editable=False)
+        assert load_source_elements(source) == ()
+    finally:
+        ELEMENT_KIND_REGISTRY.__dict__.clear()
+        ELEMENT_KIND_REGISTRY.__dict__.update(saved_global)

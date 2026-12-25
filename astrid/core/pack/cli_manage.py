@@ -32,6 +32,7 @@ from astrid.core.pack.transaction import (
     GroupCommitError,
     install_group,
     preview_companions,
+    read_group,
     rollback_group,
 )
 from astrid.installer._pack_cleanup import remove_pack_tree
@@ -320,6 +321,31 @@ def _build_inputs(source: str, revision: str | None, packs: Mapping[str, str],
 
 
 PACK_AVAILABLE_AFTER_HOST_START = "The pack is installed. Host refresh is pending."
+PACK_REFRESHED_BY_HOST = "The pack is installed. The host has refreshed; the refresh was acknowledged."
+
+
+def _host_refresh_still_pending(result: Any, root: Path) -> bool:
+    """Whether the running host still owes a refresh for this install.
+
+    The install result's snapshot predates this report and the host
+    acknowledges asynchronously by polling the committed outbox, so a
+    pending snapshot may already have been acknowledged. Re-read the
+    committed group: only this transaction (and revision, when the result
+    carries one) cleared counts as refreshed, so completion is never
+    claimed before acknowledgement.
+    """
+    if not result.refresh_pending:
+        return False
+    try:
+        current = read_group(root)
+    except Exception:  # noqa: BLE001 - an unreadable group cannot prove acknowledgement
+        return True
+    if current.refresh_pending or current.transaction_id is None:
+        return True
+    if current.transaction_id != getattr(result, "transaction_id", None):
+        return True
+    revision = getattr(result, "revision", None)
+    return revision is not None and current.revision != revision
 
 
 def _companion_decisions(args: argparse.Namespace, offered: Mapping[str, Mapping[str, str]]
@@ -460,8 +486,10 @@ def _handle_add(args: argparse.Namespace) -> int:
                 pass
         raise
     print(f"Installed {pack_id} at {result.paths[pack_id]} (transaction {result.transaction_id}).")
-    if result.refresh_pending:
+    if _host_refresh_still_pending(result, root):
         print(PACK_AVAILABLE_AFTER_HOST_START)
+    else:
+        print(PACK_REFRESHED_BY_HOST)
     return 0
 
 

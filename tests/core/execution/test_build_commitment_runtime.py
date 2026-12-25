@@ -8,15 +8,16 @@ from astrid.core.execution.build_commitment import (
     retain_context,
     verify_output_commitments,
 )
-from tests.helpers.admitted_build import admitted_build  # noqa: F401 - fixture
-from tests.helpers.steerable_motion import import_module
+from astrid.packs.h3_av.shared import stages
+from tests.packs.h3_av import test_rs1_custody
+
+admitted_build = test_rs1_custody.admitted_build
 
 
-def test_real_runtime_reopens_build_authority_and_binds_the_current_claim(admitted_build, steerable_motion_host, tmp_path):
+def test_real_runtime_reopens_build_authority_and_binds_the_current_claim(admitted_build, tmp_path):
     from runtime_protocol.service import RuntimeService
     from runtime_protocol.store import RealmStore
 
-    stages = import_module(steerable_motion_host, "generation.stages")
     _, state = admitted_build
     proposal = stages.build_commitment_proposal(state)
     expected = copy.deepcopy(proposal)

@@ -34,6 +34,7 @@ from astrid.sdk.client import AstridClient
 pytestmark = pytest.mark.integration  # real Runtime and the pinned VibeComfy checkout
 
 PACK = Path(__file__).resolve().parents[3] / "astrid" / "packs" / "vibecomfy"
+H3_PACK = PACK.parent / "h3_av"
 # The reviewed H3 fixture pairing, distinct from the generic image engine pin.
 H3_VIBECOMFY_REVISION = "4acc1525236294e3542890a4a3000a399841ba55"
 

@@ -24,8 +24,7 @@ class CanonicalAliasTest(unittest.TestCase):
 
         # Only actions that declare metadata.local_orchestrator are orchestrators.
         # video_editing workflows are host executors under the schema v3 pack.yaml.
-        # h3_av.transform was the last one; no built-in pack declares one now.
-        self.assertEqual(set(registry.as_mapping()), set())
+        self.assertEqual(set(registry.as_mapping()), {"h3_av.transform"})
         self.assertIsInstance(registry, OrchestratorRegistry)
 
     def test_executor_api_uses_canonical_implementation(self) -> None:

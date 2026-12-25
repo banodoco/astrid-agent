@@ -16,6 +16,8 @@
 | `generation.generate_speech` | Generate WAV speech from exact text with configurable Edge TTS voice settings. |
 | `generation.generate_video` | Generate videos from text prompts via local or cloud backends. v2: model→mode→backend with t2v/i2v/flf/v2v modes. |
 | `rendering.assemble_timeline` | Author a canonical two-child timeline from runtime-resolved visual outputs. |
+| `rendering.clip_check` | Check the renderer for a frozen clip. |
+| `rendering.clip_copy` | Render a frozen clip to transparent WebM and a contact sheet. |
 | `rendering.html_canvas_effect` | Scaffold a local Remotion HTML-in-canvas effect element. |
 | `rendering.render` | Render a hype timeline to opaque MP4 or explicitly stamped alpha MOV through the selected backend. |
 | `rendering.sprite_sheet` | Generate, slice, and preview GPT Image sprite sheets for batch image work. |
@@ -140,6 +142,9 @@ Attached readiness means the selected target advertises every exact catalog mode
 | gpt-image-1.5 | image | t2i | openai | available | — |
 | gpt-image-2 | image | edit | openai | available | — |
 | gpt-image-2 | image | t2i | openai | available | — |
+| h3 | video | i2v | local | available | — |
+| h3 | video | v2v | local | available | — |
+| h3 | video | video-edit | local | available | — |
 | hunyuan-foley-local | audio | sfx | local | available | — |
 | hunyuan-video-foley | audio | sfx | cloud | available | — |
 | ideogram-v4 | image | t2i | cloud | available | — |
@@ -223,6 +228,7 @@ Attached readiness means the selected target advertises every exact catalog mode
 | wan-2.2 | video | i2v | cloud | unavailable | wan-2.2 generation is unavailable because this model has not been qualified |
 | wan-2.2 | video | t2v | cloud | unavailable | wan-2.2 generation is unavailable because this model has not been qualified |
 | wan2gp.generate_video | video | — | — | unavailable | wan2gp.generate_video is unavailable because this generation route has not been qualified |
+| wan2gp.generate_video | video | t2v | action | unavailable | wan2gp.generate_video is unavailable because this generation route has not been qualified |
 | z-image | image | i2i | cloud | available | — |
 | z-image | image | i2i | codex | available | — |
 | z-image | image | i2i | local | available | — |

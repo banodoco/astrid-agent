@@ -91,7 +91,7 @@ def _capture_owned_launch(monkeypatch, captured: dict[str, Any]) -> None:
     monkeypatch.setattr(process_group, "verify_tree_absent", lambda process, **_kwargs: None)
 
 
-# h3_av.transform was the last local orchestrator; h3 is the ``h3`` entry of the one generate path (pack steerable_motion).
+# h3_av.transform was the last built-in local orchestrator; h3 is the ``h3`` entry of the one generate path.
 # The checks below now cover every built-in pack manifest, and any local orchestrator a pack declares.
 ALL_PACK_MANIFESTS = tuple(sorted(root / "pack.yaml" for root in PACK_ROOTS))
 
@@ -151,9 +151,7 @@ def test_h3_runs_through_vibecomfy_run_which_declares_the_import_environment() -
     payload = load_manifest_mapping(PACKS_ROOT / "vibecomfy" / "pack.yaml", manifest_kind="pack")
     run = payload["actions"]["run"]
 
-    assert not (PACKS_ROOT / "h3_av").exists()  # no built-in H3 generator remains
-    assert "actions" not in load_manifest_mapping(
-        REPO_ROOT / "tests/fixtures/steerable_motion/steerable_motion/pack.yaml", manifest_kind="pack")
+    assert "actions" not in load_manifest_mapping(PACKS_ROOT / "h3_av" / "pack.yaml", manifest_kind="pack")
     assert run["invocation"]["command"]["env"]["VIBECOMFY_HEADLESS"] == "1"
     assert {"ASTRID_H3_CANDIDATE_MANIFEST", "ASTRID_H3_T9_MODEL_SUBSTITUTE_PROFILE"} <= set(
         run["isolation"]["env_passthrough"])

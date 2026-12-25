@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -173,71 +172,6 @@ def entries(contribution: Any, *, with_inputs: bool = False) -> list[dict[str, A
     return rows
 
 
-# Content hashes of hook files already imported through ``hook`` (by resolved
-# path). ``_import_ref`` caches modules in ``sys.modules`` under a name derived
-# from the path alone, so a dependency rewritten at the same path would keep
-# serving the stale module. Evicting on a hash change makes the next import
-# reload the current revision; admission (``_require_current``) still runs first.
-_HOOK_FILE_HASHES: dict[str, str] = {}
-
-
-def _hook_file_digest(target: str) -> str | None:
-    try:
-        return hashlib.sha256(Path(target).read_bytes()).hexdigest()
-    except OSError:
-        return None
-
-
-def _evict_stale_hook_module(ref: Any) -> None:
-    if ref.kind != "file":
-        return
-    digest = _hook_file_digest(ref.target)
-    if digest is None or _HOOK_FILE_HASHES.get(ref.target) == digest:
-        return
-    name = "_astrid_ext_" + hashlib.sha256(ref.target.encode("utf-8")).hexdigest()[:16]
-    sys.modules.pop(name, None)
-
-
-class _LazyHook:
-    """A declared hook presented without importing it.
-
-    Listing projects these; the real file is imported only when the hook is
-    called (or its signature/attributes are inspected at call time), through
-    ``hook`` — which re-admits the exact contribution revision first. So an
-    unrelated pack whose import throws cannot break listing, and only
-    selecting that pack fails.
-    """
-
-    def __init__(self, registry: Any, contribution: Any, name: str) -> None:
-        self._registry = registry
-        self._contribution = contribution
-        self._name = name
-        self.__name__ = name
-        self.__qualname__ = name
-
-    def _real(self) -> Callable[..., Any]:
-        fn = hook(self._registry, self._contribution, self._name)
-        assert fn is not None  # declared when this proxy was projected
-        return fn
-
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        return self._real()(*args, **kwargs)
-
-    def __getattr__(self, item: str) -> Any:
-        if item in ("_registry", "_contribution", "_name"):
-            raise AttributeError(item)
-        return getattr(self._real(), item)
-
-    @property
-    def __signature__(self) -> Any:  # type: ignore[override]
-        import inspect
-
-        return inspect.signature(self._real())
-
-    def __repr__(self) -> str:
-        return f"<lazy workflow hook {self._name} of {self._contribution.id}>"
-
-
 def hook(registry: Any, contribution: Any, name: str) -> Callable[..., Any] | None:
     """Import the named hook lazily, or None when the contribution declares none."""
     if name not in HOOKS + CONTROLLER_HOOKS:
@@ -253,13 +187,7 @@ def hook(registry: Any, contribution: Any, name: str) -> Callable[..., Any] | No
     from astrid.core.extensions.refs import parse_ref
     ref = parse_ref(text, base_dir=contribution.path.parent, pack_root=_pack_root(contribution),
                     allow_module=False)
-    _evict_stale_hook_module(ref)
-    fn = _import_ref(ref)
-    if ref.kind == "file":
-        digest = _hook_file_digest(ref.target)
-        if digest is not None:
-            _HOOK_FILE_HASHES[ref.target] = digest
-    return fn
+    return _import_ref(ref)
 
 
 def hooks(registry: Any, contribution: Any) -> dict[str, Callable[..., Any]]:
@@ -277,17 +205,10 @@ def register_ready_roots(registry: Any, plugin_api: Callable[[], Any]) -> list[P
 
 
 def workflow_entries(registry: Any) -> list[dict[str, Any]]:
-    """Every admitted contributed entry, projected without importing any hook.
-
-    Rows carry lazy hook placeholders for the declared engine hooks; calling
-    one imports that contribution's hook only (see ``_LazyHook``). This is the
-    listing shape shared with the pack-relationship and public-capability
-    projections: discoverable records, never admitted calls.
-    """
+    """Every contributed entry, carrying its contribution id and hooks for the engine."""
     rows = []
     for contribution in contributions(registry):
-        declared = {name: _LazyHook(registry, contribution, name)
-                    for name in HOOKS if contribution.fields.get(name)}
+        declared = hooks(registry, contribution)
         for row in entries(contribution, with_inputs=True):
             evidence = contribution.fields.get("producer_evidence")
             if evidence is not None and (

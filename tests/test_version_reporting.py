@@ -28,6 +28,8 @@ def test_version_is_read_from_project_metadata() -> None:
 
 
 def test_astrid_version_flag_does_not_launch_omp(capsys, monkeypatch) -> None:
+    monkeypatch.setattr(version_module, "_git_commit", lambda: None, raising=False)
+    monkeypatch.setattr(version_module, "_installed_release", lambda: None, raising=False)
     monkeypatch.setattr(omp_agent, "replace_process", lambda *_args: (_ for _ in ()).throw(AssertionError("OMP launched")))
 
     assert omp_agent.main(["--version"]) == 0
@@ -35,13 +37,60 @@ def test_astrid_version_flag_does_not_launch_omp(capsys, monkeypatch) -> None:
 
 
 def test_explicit_agent_version_flag_uses_astrid_version(capsys, monkeypatch) -> None:
+    monkeypatch.setattr(version_module, "_git_commit", lambda: None, raising=False)
+    monkeypatch.setattr(version_module, "_installed_release", lambda: None, raising=False)
     monkeypatch.setattr(omp_agent, "replace_process", lambda *_args: (_ for _ in ()).throw(AssertionError("OMP launched")))
 
     assert omp_agent.main(["agent", "--version"]) == 0
     assert capsys.readouterr().out == f"astrid/{__version__}\n"
 
 
-def test_gateway_version_flag_uses_the_same_astrid_version(capsys) -> None:
+def test_gateway_version_flag_uses_the_same_astrid_version(capsys, monkeypatch) -> None:
+    monkeypatch.setattr(version_module, "_git_commit", lambda: None, raising=False)
+    monkeypatch.setattr(version_module, "_installed_release", lambda: None, raising=False)
+
+    assert gateway_main(["--version"]) == 0
+    assert capsys.readouterr().out == f"astrid/{__version__}\n"
+
+
+def test_version_flag_includes_git_commit_when_available(capsys, monkeypatch) -> None:
+    monkeypatch.setattr(version_module, "_git_commit", lambda: "abc1234", raising=False)
+    monkeypatch.setattr(version_module, "_installed_release", lambda: None, raising=False)
+    monkeypatch.setattr(omp_agent, "replace_process", lambda *_args: (_ for _ in ()).throw(AssertionError("OMP launched")))
+
+    assert omp_agent.main(["--version"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith(f"astrid/{__version__}")
+    assert "abc1234" in out
+
+
+def test_gateway_version_flag_includes_git_commit_when_available(capsys, monkeypatch) -> None:
+    monkeypatch.setattr(version_module, "_git_commit", lambda: "abc1234", raising=False)
+    monkeypatch.setattr(version_module, "_installed_release", lambda: None, raising=False)
+
+    assert gateway_main(["--version"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith(f"astrid/{__version__}")
+    assert "abc1234" in out
+
+
+def test_version_flag_includes_installed_release_when_recorded(capsys, monkeypatch) -> None:
+    monkeypatch.setattr(version_module, "_git_commit", lambda: None, raising=False)
+    monkeypatch.setattr(version_module, "_installed_release", lambda: 18, raising=False)
+
+    assert gateway_main(["--version"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith(f"astrid/{__version__}")
+    assert "18" in out
+
+
+def test_version_flag_without_build_identity_prints_clean_version(capsys, monkeypatch) -> None:
+    monkeypatch.setattr(version_module, "_git_commit", lambda: None, raising=False)
+    monkeypatch.setattr(version_module, "_installed_release", lambda: None, raising=False)
+    monkeypatch.setattr(omp_agent, "replace_process", lambda *_args: (_ for _ in ()).throw(AssertionError("OMP launched")))
+
+    assert omp_agent.main(["--version"]) == 0
+    assert capsys.readouterr().out == f"astrid/{__version__}\n"
     assert gateway_main(["--version"]) == 0
     assert capsys.readouterr().out == f"astrid/{__version__}\n"
 

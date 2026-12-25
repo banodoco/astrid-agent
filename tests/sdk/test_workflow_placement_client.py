@@ -176,7 +176,7 @@ def test_omitted_client_keeps_ambient_store_and_sequential_clients_are_isolated(
 def test_two_output_source_reaches_the_placement_store(monkeypatch, tmp_path):
     """Every declared sink is admitted; a two-output source is no longer refused up front."""
     source = tmp_path / "sam-audio-separation.api.json"
-    shutil.copyfile(Path(__file__).parents[1] / "fixtures/steerable_motion/steerable_motion/docs/workflows" / source.name, source)
+    shutil.copyfile(Path(__file__).parents[2] / "astrid/packs/h3_av/docs/workflows" / source.name, source)
     resolved = []
 
     def get_user_app_state(_key):

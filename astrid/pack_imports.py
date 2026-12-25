@@ -122,22 +122,6 @@ def _pack_module_path(pack_dir: Path, module: str) -> Path | None:
     return current
 
 
-def _loaded_from(module: object, root: Path) -> bool:
-    """True when an already-imported module's files all sit under *root*.
-
-    A pack's own modules, once its hooks have run, are not an installed
-    package the pack could be shadowing.
-    """
-    places = [getattr(module, "__file__", None), *(getattr(module, "__path__", None) or ())]
-    places = [place for place in places if place]
-    if not places:
-        return False
-    try:
-        return all(Path(place).resolve().is_relative_to(root) for place in places)
-    except OSError:
-        return False
-
-
 def _host_can_import(name: str, *, pack_root: Path) -> bool:
     """True when the host interpreter could import top-level *name* without this pack.
 
@@ -146,15 +130,12 @@ def _host_can_import(name: str, *, pack_root: Path) -> bool:
     imported. A pack-root module with such a name is a decoy: the installed
     package can load at run time instead of the scanned pack file.
     """
-    if name in sys.builtin_module_names:
+    if name in sys.modules or name in sys.builtin_module_names:
         return True
     try:
         root = pack_root.resolve(strict=True)
     except OSError:
         root = pack_root
-    loaded = sys.modules.get(name)
-    if loaded is not None and not _loaded_from(loaded, root):
-        return True
     # A product pack's own folder is on sys.path when a worker runs ``python run.py``
     # inside it (the rendering worker does).  Its private ``rendering`` package is not
     # an installed dependency a pack could be shadowing: skip those folders.

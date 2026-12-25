@@ -700,13 +700,8 @@ def _t9_child_dispatch(
     task_identity: str,
     attempt_identity: str,
     execution_identity: str,
-    entry: str | None = None,
 ):
-    """Select the pinned, explicit synthetic fixture in this action child only.
-
-    The fixture's checks run on the admitted generator's own modules, found
-    through the entry this child executes.
-    """
+    """Select the pinned, explicit synthetic fixture in this action child only."""
     selected = os.environ.get("ASTRID_H3_T9_MODEL_SUBSTITUTE_PROFILE")
     if selected is None:
         return None
@@ -723,19 +718,10 @@ def _t9_child_dispatch(
     if (profile_hash != "sha256:" + hashlib.sha256(profile_bytes).hexdigest()
             or json.loads(profile_bytes) != readiness_profile):
         raise AstridValueError("T9 child readiness profile differs from the paired Worker bytes")
-    from astrid.core.generation import entries
     from astrid.core.generation.engine_facts import comfyui_facts
-    from astrid.packs.vibecomfy.local_job import JobInputError, pack_module
+    from astrid.packs.h3_av.shared import engine_facts, generation
 
-    described = entries.find_entry(entry) if entry else None
-    if not described or not described.get("pack_root"):
-        raise AstridValueError("T9 child requires the admitted generator entry")
-    try:
-        engine_facts = pack_module(Path(described["pack_root"]), "h3.engine_facts")
-        generation = pack_module(Path(described["pack_root"]), "h3.generation")
-    except (ImportError, JobInputError) as exc:
-        raise AstridValueError(f"T9 child cannot load the admitted generator: {exc}") from exc
-    # The generator imports nothing from Astrid; this child is its host, so it installs the engine facts.
+    # h3_av imports nothing from Astrid; this child is its host, so it installs the engine facts.
     engine_facts.install(comfyui_facts())
 
     # Reuse the strict synthetic model/candidate/fixture inventory checks;
@@ -846,7 +832,9 @@ def _after_outputs(spec: Any) -> Any:
         return None
     from astrid.core.generation import entries
 
-    row = next((r for r in entries.user_entries() if r["id"] == job["entry"] and r.get("hooks_declared")), None)
+    owner = job.get("owner")
+    row = next((r for r in entries.user_entries() if r["id"] == job["entry"] and r.get("hooks_declared")
+                and (owner is None or entries.owned_by(r, owner))), None)
     hooks = entries.entry_hooks(row) if row else {}
     if "after_outputs" not in hooks:
         raise AstridValueError(f"entry {job['entry']!r} declares no after_outputs hook")
@@ -997,7 +985,6 @@ def _run_and_settle(
     synthetic = _t9_child_dispatch(
         readiness_profile, profile_path=readiness_profile_path, profile_hash=readiness_profile_hash,
         task_identity=task_identity, attempt_identity=attempt_identity, execution_identity=execution_identity,
-        entry=entry,
     )
 
     from astrid.core.generation.managed_preparation import read_preparation
@@ -1248,9 +1235,14 @@ def _run_and_settle(
             "inputs": {"values": workflow_input_bindings}, "warnings": [],
             "outputs": [{
                 "producer_output_id": f"{producer_run_id}:{row['ordinal']}",
-                "output_port": row["name"], "ordinal": row["ordinal"], "path": row["path"],
-                "media_type": row["media_type"], "bytes": (output_root / row["path"]).stat().st_size,
-                "sha256": hashlib.sha256((output_root / row["path"]).read_bytes()).hexdigest(),
+                "output_port": row["name"], "ordinal": row["ordinal"],
+                # Settle from the engine's own files so the ``artifacts`` inventory this
+                # run staged stays in place; the managed spool rebases these into
+                # ``outputs``. Reading them from ``artifacts`` moved that inventory away.
+                "path": sources[row["ordinal"]].relative_to(output_root).as_posix(),
+                "media_type": row["media_type"],
+                "bytes": sources[row["ordinal"]].stat().st_size,
+                "sha256": hashlib.sha256(sources[row["ordinal"]].read_bytes()).hexdigest(),
             } for row in outputs],
             "outcomes": {phase: {"status": "not_started" if phase == "publication" else "succeeded"}
                          for phase in ("execution", "retrieval", "verification", "publication")},

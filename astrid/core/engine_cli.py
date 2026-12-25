@@ -21,7 +21,7 @@ from astrid.core.generation.engine_contracts import (
     EngineError, RecipeValidationError, UnsafePathError, UnsupportedPlacement, UnsupportedPlatform,
     custody_diagnostics, custody_message, engine_reason,
 )
-from astrid.core.generation.engine_recipe import load_recipe
+from astrid.core.generation.engine_recipe import load_recipe, load_recipe_selection
 from astrid.core.generation.engine_runner import (
     _disk_anchor, engine_status, install_engine, plan_install,
 )
@@ -41,6 +41,7 @@ def _parser():
         command.add_argument('engine', help='Engine ID, for example comfyui')
         command.add_argument('--platform', default='linux-x86_64-cu130',
                              help='Target platform (default: linux-x86_64-cu130)')
+        command.add_argument('--selection-sha256', help='Require the exact contribution from a verified preview')
         command.add_argument('--placement', choices=('local', 'runpod'), default='local',
                              help='Target placement (default: local)')
         command.add_argument('--root', help='Absolute target-native root (local default: registered root, ASTRID_ENGINE_ROOT, or ~/.astrid-data/engines/ENGINE; RunPod default: /root/astrid/engines/ENGINE; required for Windows)')
@@ -62,15 +63,15 @@ def _default_backend(*, engine, platform, placement, root, deadline):
                                 root=root, deadline=deadline)
 
 
-def _root(args):
+def _root(args, engine):
     if args.root is not None:
         return args.root
     if args.platform.startswith('windows-'):
         raise RecipeValidationError('A target-native --root is required for Windows')
     if args.placement == 'runpod':
-        return '/root/astrid/engines/' + args.engine
+        return '/root/astrid/engines/' + engine
     from .generation.engine_local_endpoint import default_engine_root
-    return default_engine_root(args.engine)
+    return default_engine_root(engine)
 
 
 class CustodyNotOwnerOnly(UnsafePathError):
@@ -94,7 +95,7 @@ def _custody_preflight(root):
 def _plain(value):
     if is_dataclass(value):
         return {field.name: _plain(getattr(value, field.name)) for field in fields(value)
-                if field.name != 'managed_offer_sha256' or getattr(value, field.name) is not None}
+                if field.name != 'admission' and (field.name != 'managed_offer_sha256' or getattr(value, field.name) is not None)}
     if isinstance(value, Mapping):
         return {key: _plain(item) for key, item in value.items()}
     if isinstance(value, (tuple, list)):
@@ -189,7 +190,7 @@ def _managed_root_state(plan, deadline, *, locked=False):
         return 'unknown', None
 
 
-def _managed_preview(plan, recipe, seconds, *, deadline=None, locked=False):
+def _managed_preview(plan, recipe, seconds, *, deadline=None, locked=False, selection=None):
     """Return an inert offer; live free bytes are observations, not consent identity."""
     offer = {'schema': 'astrid.engine-managed-offer.v1', 'available': False,
              'offer_sha256': None, 'location': plan.root, 'cost_usd': 0,
@@ -284,7 +285,12 @@ def _managed_preview(plan, recipe, seconds, *, deadline=None, locked=False):
         return offer
     # The previous working copy remains allocated, so current free space
     # already excludes it. Never subtract it again or credit deletion.
-    identity = {'schema': offer['schema'], 'plan': _plain(plan), 'previous_root': previous,
+    # `owner` is selection provenance, not recipe content: it is excluded from the
+    # canonical recipe serialization, so it is already subsumed by `recipe_sha256` in
+    # the plan. Binding it here would only invalidate an outstanding --apply token for
+    # a byte-identical offer, with no discriminating power gained.
+    plan_identity = {key: item for key, item in _plain(plan).items() if key != 'owner'}
+    identity = {'schema': offer['schema'], 'plan': plan_identity, 'previous_root': previous,
                 'receipt_sha256': receipt_sha, 'measured_seconds': elapsed,
                 'estimated_seconds': estimate, 'deadline_seconds': seconds,
                 'retained_working_copy_sample_bytes': previous_bytes,
@@ -307,8 +313,10 @@ def _managed_preview(plan, recipe, seconds, *, deadline=None, locked=False):
         offer['reason'] = 'insufficient_disk'
     else:
         offer.update(available=True, reason=None,
-                     apply_argv=['astrid', 'engines', 'install', plan.engine, '--platform', plan.platform,
+                     apply_argv=['astrid', 'engines', 'install', f'{recipe.owner}.{recipe.engine}',
+                                 '--platform', plan.platform,
                                  '--placement', 'local', '--root', plan.root, '--deadline', str(seconds),
+                                 *(['--selection-sha256', selection] if selection is not None else []),
                                  '--apply', digest])
     return offer
 
@@ -327,8 +335,19 @@ def main(argv=None, *, backend_factory=None):
         args = _parser().parse_args(argv)
         if not math.isfinite(args.deadline) or args.deadline <= 0 or args.deadline > 604800:
             raise RecipeValidationError('deadline must be greater than zero and at most 604800 seconds')
-        recipe = load_recipe(args.engine, args.platform)
-        plan = plan_install(recipe, root=_root(args), placement=args.placement,
+        # R279.2 Option A: a bare-engine run (no `.` in the engine id) with no explicit
+        # --selection-sha256 resolves the recipe alone, as main did; the qualified
+        # `<owner>.<engine>` form and any pinned selection still bind the previewed
+        # contribution. `load_recipe_selection` byte-reads every requirements.packaged_lock,
+        # which the bootstrap bundle cannot carry.
+        if args.selection_sha256 is not None or '.' in args.engine:
+            recipe, selection = load_recipe_selection(args.engine, args.platform)
+            if args.selection_sha256 is not None and args.selection_sha256 != selection:
+                raise RecipeValidationError('engine selection differs from preview')
+        else:
+            recipe = load_recipe(args.engine, args.platform)
+            selection = None
+        plan = plan_install(recipe, root=_root(args, recipe.engine), placement=args.placement,
                             models_root=getattr(args, 'models_root', None))
         if args.command == 'install':
             # Plan 32 T5h: an install is model-free, so no model bytes are required. Sources and
@@ -346,9 +365,12 @@ def main(argv=None, *, backend_factory=None):
                 else:
                     disk.update(free_bytes=free, status='ok' if free >= required else 'blocked')
             if args.dry_run:
-                offer = _managed_preview(plan, recipe, args.deadline)
-                print(json.dumps({'plan': _plain(plan), 'recipe': _plain(recipe), 'disk_check': disk,
-                                  'managed_offer': offer}, sort_keys=True, ensure_ascii=False))
+                offer = _managed_preview(plan, recipe, args.deadline, selection=selection)
+                payload = {'plan': _plain(plan), 'recipe': _plain(recipe), 'disk_check': disk,
+                           'managed_offer': offer}
+                if selection is not None:
+                    payload['selection_sha256'] = selection
+                print(json.dumps(payload, sort_keys=True, ensure_ascii=False))
                 return 0
             if args.apply is not None:
                 if args.root is None:
@@ -359,7 +381,7 @@ def main(argv=None, *, backend_factory=None):
                         and offer.get('completed_offer_sha256') == args.apply):
                     print(json.dumps({'status': 'already_installed', 'location': plan.root,
                                       'basis': 'install_receipt', 'live_verified': False,
-                                      'next_argv': ['astrid', 'engines', 'status', plan.engine,
+                                      'next_argv': ['astrid', 'engines', 'status', args.engine,
                                                     '--platform', plan.platform, '--placement', 'local',
                                                     '--root', plan.root]}, sort_keys=True))
                     return 0
@@ -393,7 +415,7 @@ def main(argv=None, *, backend_factory=None):
             if args.placement == 'local' and args.root is not None and result.status == 'installed':
                 # Run-path resolution (action run, the pack host) finds this install without an env var.
                 from .generation.engine_local_endpoint import record_engine_root
-                record_engine_root(args.engine, plan.root)
+                record_engine_root(plan.engine, plan.root)
         else:
             result = engine_status(args.engine, platform=args.platform, placement=args.placement,
                                    root=plan.root, context=context, deadline=deadline)
