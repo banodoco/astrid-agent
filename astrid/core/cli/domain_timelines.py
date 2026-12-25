@@ -844,7 +844,7 @@ def _configure_render(subparser: argparse.ArgumentParser) -> None:
         "--range", nargs=2, metavar=("START", "END"), default=None,
         help="Render the half-open timeline window START END in seconds without editing the timeline.",
     )
-    subparser.add_argument("--clip", metavar="ID", help="Render one renderer-owned clip copy; exclusive with --range and --draft.")
+    subparser.add_argument("--clip", metavar="ID", help="Render one renderer-owned clip copy; exclusive with --range, --draft and --audio-only.")
     subparser.add_argument(
         "ref",
         nargs="?",
@@ -906,8 +906,10 @@ def _configure_render(subparser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "Bounce only the timeline's mixed audio as a lossless WAV, with no "
-            "picture and no Chromium/Remotion launch. Pair with --range START END "
-            "for a partial-range excerpt; the mix is read read-only."
+            "picture and no Chromium/Remotion launch; always rendered by "
+            "rendering.ffmpeg. Pair with --range START END for a partial-range "
+            "excerpt; the timeline is read, never changed. For FLAC, pass a "
+            "--profile whose container is flac, or an --output-name ending in .flac."
         ),
     )
     completion = subparser.add_mutually_exclusive_group()

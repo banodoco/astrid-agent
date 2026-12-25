@@ -553,6 +553,8 @@ def listen_media(
     moved or related. The default prompt is blind and non-leading; a caller
     may override it with *prompt*. Short takes are padded by the client
     itself (``GeminiClient.describe_media``), so a <2 s SFX clip is audible.
+    A missing or timed-out ffmpeg is reported as a structured ``unavailable``
+    failure and the provider is never contacted.
     """
     if project is None:
         return _failure("validation_error", "media listen requires a project", field="project")
@@ -589,6 +591,8 @@ def listen_media(
         return _failure("validation_error", str(exc))
     except (AstridError, RuntimeError) as exc:
         return _failure("unavailable", str(exc))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return _failure("unavailable", f"audio measurement is unavailable: {exc}")
     return DomainResult.success({
         "media": {"object_id": object_id, "filename": filename,
                   "media_type": source.get("media_type"), "digest": source.get("digest")},

@@ -222,7 +222,19 @@ def _required(value: Any, label: str) -> Any:
 def _profile_from_probe(
     probe: MediaProbe,
     ownership: AudioOwnership,
+    *,
+    requested: RenderProfile | None = None,
 ) -> RenderProfile:
+    """The profile an output declares: the requested one for a bounce, else the probed picture's."""
+
+    if requested is not None and requested.is_audio_only:
+        # A bounce has no picture stream to read a profile from; it is the mix
+        # the request asked for, and nothing else.
+        if probe.has_video_stream or not probe.has_audio_stream:
+            raise RuntimeError(
+                "the audio-only bounce did not contain exactly its rendered audio stream"
+            )
+        return requested
     if not probe.has_video_stream:
         raise RuntimeError("ffprobe did not report a video stream")
     if ownership is AudioOwnership.RENDERED and not probe.has_audio_stream:
@@ -372,7 +384,8 @@ def _render_in_discovery_scope(
     output_path = outputs_dir / request.output_name
     outputs_dir.mkdir(parents=True, exist_ok=True)
     output_path.unlink(missing_ok=True)
-    render_path = "filter_graph"
+    audio_only = request.profile is not None and request.profile.is_audio_only
+    render_path = "audio_only" if audio_only else "filter_graph"
     try:
         if specialization_spec is not None:
             audio_reactive_colour.render(specialization_spec, output_path)
@@ -383,8 +396,13 @@ def _render_in_discovery_scope(
                 timeline_data = json.loads(
                     timeline_path.read_text(encoding="utf-8")
                 )
-                text_overlays = _text_overlay_specs(
-                    timeline_data, rasterize_dir=Path(overlay_tmp)
+                # A bounce writes no picture, so no text is rasterized for it.
+                text_overlays = (
+                    ()
+                    if audio_only
+                    else _text_overlay_specs(
+                        timeline_data, rasterize_dir=Path(overlay_tmp)
+                    )
                 )
                 argv = build_render_command(
                     request,
@@ -393,14 +411,15 @@ def _render_in_discovery_scope(
                     scratch_dir=Path(overlay_tmp),
                     support_report=report,
                 )
-                if "concat" in argv[: argv.index("-i") + 1]:
-                    render_path = "concat_copy"
-                elif argv[argv.index("-c:v") + 1] == "copy":
-                    render_path = "stream_copy"
+                if not audio_only:
+                    if "concat" in argv[: argv.index("-i") + 1]:
+                        render_path = "concat_copy"
+                    elif argv[argv.index("-c:v") + 1] == "copy":
+                        render_path = "stream_copy"
                 subprocess.run(argv, check=True)
         try:
             probe = ffprobe_metadata_strict(output_path)
-            probed_profile = _profile_from_probe(probe, ownership)
+            probed_profile = _profile_from_probe(probe, ownership, requested=request.profile)
         except (MediaProbeError, RuntimeError) as exc:
             raise_invalid_artifact_error(
                 backend=BACKEND_ID,
