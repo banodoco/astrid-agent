@@ -142,10 +142,11 @@ def complete_step(
     """Complete one managed step and return ``(terminal reply, first acceptance)``.
 
     The call ID is acknowledged durably before the first poll, so a restart
-    reattaches to it instead of submitting again. Polling stops by returning;
-    only :func:`stop_wait`/provider cancellation reserve a durable stop. The
-    terminal reply is accepted exactly once: a replay reports ``False`` and the
-    caller imports nothing.
+    reattaches to it instead of submitting again. Abandoning the wait
+    (:func:`stop_wait`) leaves the durable record untouched; only
+    :func:`confirm_cancel` reserves and confirms a stop. The terminal reply is
+    accepted into the store exactly once: a replay reports ``False``, so a
+    caller can tell a first completion from a resumed one.
     """
     call_id = submit_remote_step(
         step, journal, transport,
@@ -157,12 +158,14 @@ def complete_step(
     return reply, first
 
 
-def stop_wait(transport: ManagedProviderTransport, call_id: str) -> None:
+def stop_wait(call_id: str) -> None:
     """Stop waiting for a call without claiming it was cancelled at the provider.
 
     Stopping the wait leaves the durable record untouched: the provider call
     still exists and a later attempt reattaches to the same ID. This is
-    deliberately *not* cancellation.
+    deliberately *not* cancellation, which only :func:`confirm_cancel` may
+    reserve and confirm; nothing is sent, so the admitted call ID is all it
+    needs.
     """
     if not isinstance(call_id, str) or not call_id.strip():
         raise ManagedServiceRefused("a stopped wait still requires the admitted call ID")

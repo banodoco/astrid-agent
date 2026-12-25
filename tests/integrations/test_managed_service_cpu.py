@@ -1,6 +1,7 @@
 """Plan 25 API2. Both managed requests complete through the real actions and the C25-03 store.
 
-The provider is a $0 interception: the real adapters run against a request/response
+The provider is a $0 interception: the real ``generation.generate_image`` and
+``generation.generate_audio`` actions run in-process against a request/response
 fixture over the shared ``HttpClient``, and the only credential present is the
 fixture one. Everything else is real — the catalogue rows, ``FalBackend`` /
 ``WavespeedBackend`` submit and poll code, ``astrid.core.util.http``'s split
@@ -16,14 +17,19 @@ zero contact.
 from __future__ import annotations
 
 import hashlib
+import importlib
+import io
 import json
 import sqlite3
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
+from PIL import Image
 
 from astrid.core.execution import managed_service
+from astrid.core.execution.machine_attempts import SubmissionUncertain
 from astrid.core.execution.managed_service import (
     ManagedProviderTransport,
     ManagedServiceRefused,
@@ -33,10 +39,10 @@ from astrid.core.execution.managed_service import (
     issue_for_request,
     stop_wait,
 )
-from astrid.core.execution.machine_attempts import SubmissionUncertain
 from astrid.core.execution.remote_step import RemoteStepRefused
 from astrid.core.generation.backends import fal, wavespeed
 from astrid.core.model_catalog.registry import ModelRegistry
+from astrid.core.util import http as http_module
 from astrid.core.util.http import HttpClient
 
 pytestmark = pytest.mark.integration  # the host boundary and the real action adapters run together
@@ -57,7 +63,16 @@ class Provider:
         self.cancelled: list[str] = []
 
     def authorize(self, request) -> bool:
-        return request.get_header("Authorization") in (f"Key {FAL_KEY}", f"Bearer {WAVESPEED_KEY}")
+        """Only the fixture credential may reach a provider endpoint.
+
+        The media download carries no credential: it is the provider's own
+        public URL, not a provider API call, so only that one host is reached
+        without one.
+        """
+        header = request.get_header("Authorization")
+        if header is None:
+            return urlsplit(request.full_url).hostname == "cdn.example"
+        return header in (f"Key {FAL_KEY}", f"Bearer {WAVESPEED_KEY}")
 
 
 @pytest.fixture
@@ -124,14 +139,34 @@ def _wavespeed_transport(provider: Provider, media: bytes):
     return transport
 
 
-def _bound(host_state: Path, *, provider: str, inputs: dict[str, Any]) -> managed_service.BoundStep:
-    """Issue one host approval for a request and bind it from the child environment."""
+def _bound(host_state: Path, *, provider: str, inputs: dict[str, Any],
+           monkeypatch: pytest.MonkeyPatch | None = None) -> managed_service.BoundStep:
+    """Issue one host approval for a request and bind it from the child environment.
+
+    With ``monkeypatch`` the fragment is also handed to the child through its
+    environment, which is how the real action receives the step it must bind.
+    """
     fragment = issue_for_request(inputs=inputs, identity=IDENTITY, account_id="fixture-account")
     assert managed_service.MANAGED_STEP_ENV in fragment
+    if monkeypatch is not None:
+        monkeypatch.setenv(managed_service.MANAGED_STEP_ENV, fragment[managed_service.MANAGED_STEP_ENV])
     bound = bind_environment(fragment)
     assert bound is not None
     assert bound.step.approval.provider == provider
     return bound
+
+
+def _png_bytes(size: tuple[int, int] = (2, 2)) -> bytes:
+    """A real, tiny PNG, so the action's own metadata embedding runs for real."""
+    buffer = io.BytesIO()
+    Image.new("RGB", size, (12, 34, 56)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _action(monkeypatch: pytest.MonkeyPatch, name: str) -> Any:
+    """Import one generation action the way its runtime entrypoint reaches it."""
+    monkeypatch.setenv("ASTRID_INTERNAL_INVOCATION", "1")
+    return importlib.import_module(f"astrid.packs.generation.actions.{name}.run")
 
 
 def _journal_rows(host_state: Path, table: str) -> list[tuple]:
@@ -199,6 +234,95 @@ def test_wavespeed_music_completes_through_the_real_action_with_only_one_credent
     assert bound.step.approval.provider == "wavespeed"
 
 
+def test_the_real_image_action_completes_the_approved_request_and_publishes_one_asset(
+        host_state, tmp_path, monkeypatch):
+    """Host approval, real action, real fal submit/poll and the host store, together."""
+    media = _png_bytes()
+    provider = Provider()
+    inputs = {
+        "execution": "cloud", "model": "flux-dev", "mode": "t2i",
+        "prompt": "a serene mountain lake at dawn", "seed": 42, "size": "1024x1024",
+        "guidance_scale": 3.5, "steps": 20,
+    }
+    bound = _bound(host_state, provider="fal", inputs=inputs, monkeypatch=monkeypatch)
+    monkeypatch.setattr(http_module, "_default_client",
+                        HttpClient(transport=_fal_transport(provider, media)))
+
+    out = tmp_path / "action-out"
+    result = _action(monkeypatch, "generate_image").generate_core([
+        "--model", "flux-dev", "--mode", "t2i", "--execution", "cloud",
+        "--prompt", "a serene mountain lake at dawn", "--seed", "42",
+        "--size", "1024x1024", "--guidance-scale", "3.5", "--steps", "20",
+        "--out", str(out),
+    ])
+
+    # The approved request and nothing else: one submit, one poll, one retrieval.
+    assert [(call["method"], call["url"]) for call in provider.calls] == [
+        ("POST", "https://queue.fal.run/fal-ai/flux/dev"),
+        ("GET", "https://queue.fal.run/fal-ai/flux/dev/requests/flux-offline-call-1/status"),
+        ("GET", "https://queue.fal.run/fal-ai/flux/dev/requests/flux-offline-call-1"),
+        ("GET", "https://cdn.example/flux-offline.png"),
+    ]
+    assert provider.accepted == {"flux-offline-call-1": dict(bound.step.approval.outbound)}
+    # The action publishes its one asset, carrying the admitted call on its receipt.
+    assert result.request_id == "flux-offline-call-1"
+    published = list(out.rglob("*.png"))
+    assert len(published) == 1
+    with Image.open(published[0]) as asset:
+        assert asset.size == (2, 2)
+        assert asset.text["astrid_request_id"] == "flux-offline-call-1"
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert manifest["request_id"] == "flux-offline-call-1"
+    assert manifest["outputs"][0]["content_hash"] == (
+        "sha256:" + hashlib.sha256(published[0].read_bytes()).hexdigest())
+    # One submission, and one acceptance of its reply, are durable in the host store.
+    assert _journal_rows(host_state, "attempts")[0][4] == "flux-offline-call-1"
+    assert len(_journal_rows(host_state, "remote_replies")) == 1
+
+
+def test_the_real_audio_action_completes_the_approved_request_and_publishes_one_asset(
+        host_state, tmp_path, monkeypatch):
+    """The same composition for the WaveSpeed music operation."""
+    media = b"ID3\x03\x00synthetic-managed-wavespeed-media"
+    provider = Provider()
+    inputs = {
+        "execution": "wavespeed", "model": "minimax-music-3.0", "mode": "music",
+        "prompt": "upbeat synth-pop chorus",
+        "lyrics_prompt": "[verse] softly the world begins to breathe", "instrumental": False,
+    }
+    _bound(host_state, provider="wavespeed", inputs=inputs, monkeypatch=monkeypatch)
+    monkeypatch.setattr(http_module, "_default_client",
+                        HttpClient(transport=_wavespeed_transport(provider, media)))
+
+    out = tmp_path / "action-out"
+    result = _action(monkeypatch, "generate_audio").generate_core([
+        "--model", "minimax-music-3.0", "--mode", "music", "--execution", "wavespeed",
+        "--prompt", "upbeat synth-pop chorus", "--seed", "11",
+        "--lyrics-prompt", "[verse] softly the world begins to breathe",
+        "--out", str(out),
+    ])
+
+    assert [(call["method"], call["url"]) for call in provider.calls] == [
+        ("POST", "https://api.wavespeed.ai/api/v3/minimax/music-3.0"),
+        ("GET", "https://api.wavespeed.ai/api/v3/predictions/music-offline-call-1/result"),
+        ("GET", "https://cdn.example/music-offline.mp3"),
+    ]
+    assert provider.accepted == {"music-offline-call-1": {
+        "prompt": "upbeat synth-pop chorus",
+        "lyrics": "[verse] softly the world begins to breathe",
+        "is_instrumental": False,
+    }}
+    assert result.request_id == "music-offline-call-1"
+    published = list(out.rglob("*.mp3"))
+    assert len(published) == 1 and published[0].read_bytes() == media
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert manifest["request_id"] == "music-offline-call-1"
+    assert manifest["outputs"][0]["content_hash"] == (
+        "sha256:" + hashlib.sha256(media).hexdigest())
+    assert _journal_rows(host_state, "attempts")[0][4] == "music-offline-call-1"
+    assert len(_journal_rows(host_state, "remote_replies")) == 1
+
+
 def test_a_lost_submit_acknowledgement_stays_uncertain_with_no_resubmit_or_import(host_state, tmp_path):
     media = b"\x89PNG\r\n\x1a\nnever-imported"
     provider = Provider(lose_submit_response=True)
@@ -257,7 +381,6 @@ def test_restart_resumes_by_call_id_with_one_submission_and_one_imported_asset(h
 
 
 def test_confirmed_cancellation_is_recorded_and_stopping_the_wait_is_not(host_state):
-    provider = Provider()
     bound = _bound(host_state, provider="fal", inputs={
         "execution": "cloud", "model": "flux-dev", "mode": "t2i", "prompt": "cancel", "seed": 2,
     })
@@ -269,7 +392,7 @@ def test_confirmed_cancellation_is_recorded_and_stopping_the_wait_is_not(host_st
                   outbound=dict(bound.step.approval.outbound), input_digests=bound.input_digests)
 
     # Stopping the wait leaves no durable stop: the provider call still exists and a poll may resume.
-    stop_wait(submitting, call_id)
+    stop_wait(call_id)
     assert [row[5] for row in _journal_rows(host_state, "attempts")] == [None]
 
     # A confirmed cancellation reserves the stop, confirms it with the provider, then fences replies.
@@ -281,7 +404,8 @@ def test_confirmed_cancellation_is_recorded_and_stopping_the_wait_is_not(host_st
     )
     confirm_cancel(bound.step, bound.journal, transport, call_id)
     assert cancelled == [call_id]
-    assert _journal_rows(host_state, "attempts")[0][5] == call_id
+    # The stop is reserved and then confirmed durably, distinct from merely returning from the wait.
+    assert _journal_rows(host_state, "attempts")[0][5] == "confirmed"
 
 
 def test_a_managed_request_without_a_known_price_or_with_a_reference_is_refused_before_transfer(host_state):
@@ -315,6 +439,41 @@ def test_host_binds_routes_and_credentials_to_the_selected_backend_before_contac
     wavespeed_policy = generic_host._bind_routes_to_backend(record, policy, "wavespeed")
     assert wavespeed_policy["allowed_destinations"] == ["api.wavespeed.ai:443"]
     assert "FAL_KEY" in generic_host._unbound_backend_credentials("wavespeed")
+
+
+def test_the_host_issues_one_approval_for_the_selected_managed_operation(host_state):
+    """The host hands the child exactly the approval the action binds, and nothing else."""
+    from astrid.core.execution.generic_host import GenericPackHost
+    from astrid.sdk.storage_root import DATA_ROOT_ENV
+
+    host = GenericPackHost.__new__(GenericPackHost)
+    record = type("R", (), {"id": "generation.generate_image"})()
+    inputs = {"execution": "cloud", "model": "flux-dev", "mode": "t2i", "prompt": "issued", "seed": 5}
+
+    fragment = host._managed_step_environment(record, inputs, dict(IDENTITY))
+    # The child opens the same host state the approval was written into.
+    assert fragment[DATA_ROOT_ENV] == str(host_state)
+    issued = bind_environment(fragment)
+    assert issued is not None and issued.step.approval.operation == "flux-dev.t2i"
+
+    # A local selection is not a managed operation, and another capability is never approved.
+    assert host._managed_step_environment(record, {**inputs, "execution": "local"}, dict(IDENTITY)) == {}
+    video = type("R", (), {"id": "generation.generate_video"})()
+    assert host._managed_step_environment(video, inputs, dict(IDENTITY)) == {}
+    assert host._managed_step_environment(record, inputs, None) == {}
+
+    # A request the host cannot bind — an unknown price, or bytes it has not hashed — is refused
+    # rather than run on the unmanaged route behind the approval.
+    with pytest.raises(ManagedServiceRefused):
+        host._managed_step_environment(record, {**inputs, "model": "minimax-h3", "mode": "t2v"},
+                                       dict(IDENTITY))
+    with pytest.raises(ManagedServiceRefused):
+        host._managed_step_environment(
+            record,
+            {"execution": "cloud", "model": "z-image", "mode": "i2i", "prompt": "referenced",
+             "image_ref": "/tmp/reference.png"},
+            dict(IDENTITY),
+        )
 
 
 def test_the_observable_broker_refuses_a_cross_provider_route_with_zero_contact():

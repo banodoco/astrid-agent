@@ -10228,9 +10228,11 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
         """Issue one managed service step for this request and return its child env fragment.
 
         Only the host issues an approval, and only for a capability that runs one
-        advertised managed operation. Everything else — an unmanaged selection,
-        an unsupported slot, an unbound reference or an unknown price — returns
-        no fragment, so the action keeps the ordinary provider route.
+        advertised managed operation. An unmanaged selection, another capability
+        or a missing attempt identity issues nothing, so the action keeps its
+        ordinary route. A request that names the managed operation but cannot be
+        bound — an unknown price, or bytes the host has not hashed — is refused
+        here, before any provider contact.
         """
         if record.id not in ("generation.generate_image", "generation.generate_audio"):
             return {}
