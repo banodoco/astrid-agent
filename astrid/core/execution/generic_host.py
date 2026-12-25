@@ -348,6 +348,26 @@ def _runtime_authority_refusal(error: BaseException, *, operation: str) -> str |
     return None
 
 
+# The generated Runtime client raises a coded error only for an answer it
+# received; its transport faults carry one of these codes, and a host-side
+# failure carries none at all. Neither is a Runtime verdict.
+_RUNTIME_TRANSPORT_FAULT_CODES = frozenset({"transport_error", "transport_timeout"})
+
+
+def _runtime_publication_refusal(error: BaseException, *, operation: str) -> str | None:
+    """Name a Runtime answer that refused the operation, never a transport fault.
+
+    A coded error is the Runtime refusing this exact request. An unanswered or
+    unreadable RPC keeps the existing custody and replay behaviour instead.
+    """
+    code = getattr(error, "code", None)
+    if not isinstance(code, str) or not code or code in _RUNTIME_TRANSPORT_FAULT_CODES:
+        return None
+    status = getattr(error, "status", None)
+    suffix = f" (HTTP {status})" if isinstance(status, int) and status > 0 else ""
+    return f"Runtime refused {operation} with {code}{suffix}"
+
+
 class TerminalPublicationRejected(HostError):
     """A Runtime validation/conflict response with verified nonterminal custody."""
 
@@ -608,6 +628,10 @@ _DEFAULT_EXECUTION_POLICY = ExecutionGuardPolicy()
 _LEASE_POLL_SECONDS = _DEFAULT_EXECUTION_POLICY.authority_window_seconds / 60
 _TERMINAL_RECONCILE_POLL_SECONDS = 0.25
 _TERMINAL_RECOVERY_MAX_ATTEMPTS = 5
+# A refused terminal publication is a Runtime verdict, not an outage: replaying
+# it can never settle the attempt. After this many refusals the reconcile loop
+# cedes one fenced failure carrying the Runtime's own reason.
+_TERMINAL_RECONCILE_MAX_REFUSALS = 5
 
 
 class HostCancelled(HostError):
@@ -11502,6 +11526,36 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
             terminal.pop("publication_pending", None)
             terminal.pop("evidence_pending", None)
 
+        def cede_refused_publication(code, error, refusals):
+            """Surface a bounded Runtime refusal as this attempt's terminal verdict.
+
+            The Runtime answered and refused the frozen terminal publication, so
+            replaying it can never settle this attempt. One fenced, evidence-free
+            failure carries the Runtime's own reason as that verdict; the spool
+            stays as its recovery evidence, and a lost ACK is recorded instead of
+            re-entering the refusal it just bounded.
+            """
+            reason = (f"Runtime refused terminal publication after {refusals} attempts: "
+                      f"{code}: {error}")
+            record_lease_diagnostic("publication_refused", error=error, verdict="publication_refused")
+            terminal.setdefault("evidence_warnings", []).append(reason)
+            terminal["reconciliation_warning"] = reason
+            terminal.update(status="failed", settled=False, retain_spool=True,
+                            error=AstridError(reason, code=code),
+                            disposition="publication_refused")
+            try:
+                response = self._handoff_settlement_call(
+                    self.client.fail, str(data["id"]), lease_token, reason,
+                    retryable=False, attempt_id=exact_attempt, fence=exact_fence,
+                    structured_error={"code": "reconciliation_required"})
+            except Exception as exc:  # noqa: BLE001 - the recorded reason is the verdict
+                terminal["reporting_error"] = exc
+            else:
+                terminal["completion"] = response
+            terminal["recorded"] = True
+            print(f"generic host: ceded refused terminal publication for {data['id']}: {code}",
+                  file=sys.stderr, flush=True)
+
         def ensure_failure(error):
             if (terminal.get("recorded") or terminal.get("evidence_pending")
                     or terminal.get("pending_status") == "cancelled"
@@ -11906,6 +11960,11 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
             """Retain exact publication replay until a Runtime verdict or explicit cancellation."""
             delay = _TERMINAL_RECONCILE_POLL_SECONDS
             announced_rejection = False
+            # Runtime answers that refused the frozen publication. A refusal is
+            # a verdict this host can surface but never settle by replaying, so
+            # the retry is bounded (RS1.3b). An unanswered RPC is a transport
+            # fault, not a refusal, and keeps the existing custody semantics.
+            refusals = 0
             # True once Runtime itself records this attempt's terminal verdict:
             # only then is the host-owned spool no longer needed for recovery.
             runtime_verdict = False
@@ -12001,7 +12060,13 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
                     if _runtime_authority_refusal(exc, operation="task"):
                         record_publication_refusal(exc)
                         break
+                    refusal = _runtime_publication_refusal(exc, operation="task")
+                    if refusal is not None:
+                        refusals += 1
                     terminal["reporting_error"] = exc
+                    if refusal is not None and refusals >= _TERMINAL_RECONCILE_MAX_REFUSALS:
+                        cede_refused_publication(refusal, exc, refusals)
+                        break
                 if not terminal.get("recorded"):
                     time.sleep(delay)
                     delay = min(delay * 2, 5.0)
