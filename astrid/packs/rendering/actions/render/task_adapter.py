@@ -345,7 +345,11 @@ class RenderExportTaskAdapter:
             )
         requires_remotion = bool(remotion_reasons) or requested_selector == REMOTION_SELECTOR
         if requires_remotion:
-            _LOG.info("Remotion runtime needed because: %s", remotion_reasons[0])
+            _LOG.info(
+                "Remotion runtime needed (%d reason(s)): %s",
+                len(remotion_reasons),
+                ", ".join(remotion_reasons) or f"explicit selector {requested_selector}",
+            )
         remotion_status = (
             remotion_runtime_status(require_explicit_project=True)
             if requires_remotion
