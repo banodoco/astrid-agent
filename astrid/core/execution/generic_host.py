@@ -6381,6 +6381,21 @@ def _local_machine(inputs: Mapping[str, Any]) -> dict[str, Any]:
             "device": device if device not in (None, "") else "auto"}
 
 
+def _runpod_job_inbox(support_root: Path) -> Any | None:
+    """The pod job-inbox consumer under this host's support root, or None when unpublished.
+
+    The protocol and its consumer live with the rented job's transport
+    (``astrid/packs/runpod/admitted_job.py``); this module is the kernel-to-pack
+    composition edge, so the import stays here.
+    """
+    from astrid.packs.runpod.admitted_job import INBOX_DIRNAME, HostJobInbox
+
+    root = Path(support_root) / INBOX_DIRNAME
+    if not root.is_dir():
+        return None
+    return HostJobInbox(root)
+
+
 def _machine_align_mode(task: Mapping[str, Any]) -> str:
     """The align mode a rented machine runs: the admitted one, else align (an empty machine has nothing to check)."""
     intent = _task_generation_intent(task)
@@ -7065,29 +7080,6 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
         except Exception as exc:
             # The slot stays poisoned and occupied, as after any unverified release.
             self._latch_cleanup_uncertainty(f"{warm[0]} session failed to release after idle: {exc}")
-
-    def _job_inbox(self) -> Any:
-        """This host's job inbox, built once the pod publishes its directory (SP-3).
-
-        The protocol and its consumer live with the rented job's transport
-        (``astrid/packs/runpod/admitted_job.py``): the frame is what a job that
-        cannot start an interpreter hands over, and the host is the process that
-        performs the one admission. Hosts without a support root — and every host
-        whose inbox directory does not exist — have none.
-        """
-        consumer = self._job_inbox_consumer
-        if consumer is not None:
-            return consumer
-        support_root = self.job_inbox_support_root
-        if support_root is None:
-            return None
-        from astrid.packs.runpod.admitted_job import INBOX_DIRNAME, HostJobInbox
-
-        root = Path(support_root) / INBOX_DIRNAME
-        if not root.is_dir():
-            return None
-        self._job_inbox_consumer = consumer = HostJobInbox(root)
-        return consumer
 
     def prepare_wan_session(
         self, *, owner_dir: str | Path, root: str | Path, python: str | Path,
