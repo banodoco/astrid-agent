@@ -86,6 +86,7 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
     import tempfile
     import threading
     import time
+    from dataclasses import replace
 
     from astrid.core.generation.engine_contracts import DeadlineExceeded
     from astrid.core.generation.engine_preparation import (
@@ -97,6 +98,7 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
     from astrid.core.generation.target_inventory import POD_STOP
     from astrid.packs.vibecomfy.production_engine import (
         _canonical_bundle_value,
+        _workflow_content_digest,
         load_workflow_path,
         loaded_workflow_execution_identity,
         run_dispatched_execution,
@@ -166,6 +168,12 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
             members = {"python": workflow, "companion": workflow.with_suffix(".vibe.json"),
                        "source": workflow.with_name("source.json")}
             digests = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in members.items()}
+            # The pinned Runtime re-derives the identity of the very file it
+            # launches and refuses one that changed. That file is the python the
+            # conversion emitted, so the identity this job admits is that file's:
+            # rebind the loader result the conversion already produced to it
+            # rather than loading the same bytes a second time.
+            loaded = replace(loaded, workflow_content_digest=_workflow_content_digest(workflow))
         identity = loaded_workflow_execution_identity(loaded)
         if expected_execution_identity is not None and identity != expected_execution_identity:
             raise JobInputError("workflow execution identity differs from the admitted request")

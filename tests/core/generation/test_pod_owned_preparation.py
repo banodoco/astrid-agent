@@ -204,7 +204,13 @@ def test_json_workflow_is_emitted_once_and_loaded_once(tmp_path, monkeypatch):
 
     def load(path, scratch, **kwargs):
         loads.append(str(path))
-        return SimpleNamespace(resolved=SimpleNamespace(python_path=converted / 'workflow.py'))
+        # The real loader returns the canonical bundle its one UI conversion
+        # emitted, with that bundle's identity; the job rebinds only the content
+        # digest, to the emitted python it is about to execute.
+        return production_engine.LoadedWorkflow(
+            resolved=SimpleNamespace(python_path=converted / 'workflow.py'),
+            model_id='converted', template_id='converted', workflow_identity='converted',
+            workflow_revision='converted', workflow_content_digest='sha256:' + '0' * 64)
 
     monkeypatch.setattr(production_engine, 'load_workflow_path', load)
     monkeypatch.setattr(workflow_bundle, 'emit_bundle_with_candidate',
