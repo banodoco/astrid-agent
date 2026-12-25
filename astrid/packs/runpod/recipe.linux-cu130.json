@@ -4,7 +4,7 @@
   "platform": "linux-x86_64-cu130",
   "pins": {
     "path": "packs/runpod/pins.json",
-    "sha256": "eafd051bdcbbb96a90991e78b87a76a1ed7806a6d58aa39d2517e4698e059784"
+    "sha256": "47f872f93b5c91f05b6ebfda96b3f5a52d0d17aa7ec9a9970e389da67eae27bb"
   },
   "source_bindings": [
     {
