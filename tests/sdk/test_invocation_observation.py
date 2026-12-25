@@ -410,6 +410,27 @@ def test_wait_reports_state_and_waiting_reason_changes_to_stderr(monkeypatch, ca
     assert "running" in captured.err
 
 
+def test_wait_reports_every_step_the_runtime_reports_without_polling_for_it(monkeypatch, capsys):
+    """A warm job's engine steps reach the caller as the Runtime reports them."""
+    steps = [
+        {**_task("running"), "progress": {"phase": "run", "current": step, "total": 4, "percent": step * 25.0}}
+        for step in range(1, 5)
+    ]
+    tasks = iter([*steps, _task("succeeded")])
+    client = SimpleNamespace(tasks=SimpleNamespace(show=lambda _: _result(next(tasks))))
+    monkeypatch.setattr(invocation.time, "sleep", lambda _: None)
+
+    result, ok, _ = invocation._wait_for_kernel_task_loop(
+        client, task_id=TASK_ID, run_id=RUN_ID, timeout_seconds=10, poll_seconds=0.001
+    )
+
+    captured = capsys.readouterr()
+    assert ok and result["state"] == "completed"
+    # One line per reported step, in the order the engine reported them.
+    step_lines = [line for line in captured.err.splitlines() if "running" in line]
+    assert [line.split()[2] for line in step_lines] == ["25%", "50%", "75%", "100%"]
+
+
 def test_wait_heartbeat_for_non_runpod(monkeypatch, capsys):
     now = [0.0]
     tasks = iter([{**_task("queued"), "waiting_reason": "waiting_for_gpu"},

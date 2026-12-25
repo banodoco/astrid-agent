@@ -3656,6 +3656,22 @@ def _queued_task_holders(task: Mapping[str, Any], *, include_registered: bool = 
     return [], "registered host occupancy is unavailable or reports no active task"
 
 
+def _reported_progress(task: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
+    """The progress the Runtime reports for a task, as one comparable token.
+
+    A caller following a warm job sees its engine's steps because a new step is
+    a new observation — not because a heartbeat happened to be due. Read from
+    the same place the observation view does, so the two never disagree.
+    """
+    progress = task.get("progress")
+    if not isinstance(progress, Mapping):
+        result = task.get("result")
+        progress = result.get("progress") if isinstance(result, Mapping) else None
+    if not isinstance(progress, Mapping) or not progress:
+        return ()
+    return tuple(sorted((str(key), str(value)) for key, value in progress.items()))
+
+
 def _wait_for_kernel_task_loop(
     client: Any,
     *,
@@ -3790,7 +3806,9 @@ def _wait_for_kernel_task_loop(
         state = str(task.get("state") or task.get("status") or "").lower()
         now = time.monotonic()
         reason = task.get("waiting_reason") or task.get("blocked_reason")
-        signature = (state, reason)
+        # A new step is a new observation: the caller watching a warm job sees
+        # each one the engine reports, not only the ones a heartbeat catches.
+        signature = (state, reason, _reported_progress(task))
         queued_diagnostic_due = (
             state in {"queued", "waiting"} and now - started >= 10
             and not queued_diagnostic_emitted

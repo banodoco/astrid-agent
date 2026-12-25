@@ -52,6 +52,13 @@ EVENT_STREAM_ROUTES = frozenset({EVENT_STREAM_PATH})
 EVENT_STREAM_TIMEOUT_SECONDS = 10.0
 _MAX_EVENT_BYTES = 1024 * 1024
 _TERMINAL_EVENT_TYPES = frozenset({"execution_success", "execution_error", "execution_interrupted"})
+# ComfyUI's binary event frames (``protocol.py``): four bytes of event type,
+# then what that type carries. A latent preview is one of these, so a reader
+# that only parses text drops every preview — and mistakes it for corruption.
+_PREVIEW_IMAGE = 1
+_PREVIEW_IMAGE_WITH_METADATA = 4
+_PREVIEW_MIME_TYPES = {1: "image/jpeg", 2: "image/png"}
+_MAX_PREVIEW_BYTES = 8 * 1024 * 1024
 
 
 def scoped_object_info_classes(classes: Iterable[str]) -> list[str] | None:
@@ -197,6 +204,52 @@ def _decode_event(raw: object) -> dict[str, Any]:
     return event
 
 
+def _decode_preview_frame(raw: bytes) -> dict[str, Any]:
+    """One ComfyUI binary frame as the preview event it carries.
+
+    ``PREVIEW_IMAGE`` is an image format then the encoded image;
+    ``PREVIEW_IMAGE_WITH_METADATA`` is a JSON metadata blob (which names the
+    prompt when the engine knows it) then the encoded image.
+    """
+    if len(raw) < 4:
+        raise ValueError("Comfy binary event frame is truncated")
+    event_type = int.from_bytes(raw[:4], "big")
+    if event_type == _PREVIEW_IMAGE:
+        if len(raw) < 8:
+            raise ValueError("Comfy preview frame is truncated")
+        image_type = int.from_bytes(raw[4:8], "big")
+        return {"type": "preview", "data": {
+            "image": raw[8:], "image_type": _PREVIEW_MIME_TYPES.get(image_type, "application/octet-stream"),
+        }}
+    if event_type == _PREVIEW_IMAGE_WITH_METADATA:
+        if len(raw) < 8:
+            raise ValueError("Comfy preview frame is truncated")
+        length = int.from_bytes(raw[4:8], "big")
+        if len(raw) < 8 + length:
+            raise ValueError("Comfy preview frame metadata is truncated")
+        try:
+            metadata = json.loads(raw[8:8 + length].decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ValueError("Comfy preview frame metadata is not JSON") from None
+        if not isinstance(metadata, dict):
+            raise ValueError("Comfy preview frame metadata is not an object")
+        return {"type": "preview", "data": {**metadata, "image": raw[8 + length:]}}
+    raise ValueError(f"unsupported Comfy binary event type {event_type}")
+
+
+def decode_frame(raw: object) -> dict[str, Any]:
+    """One engine frame as an event: JSON text, or the preview a binary frame carries.
+
+    Every frame the engine sends is one of these two, so a reader that decodes
+    through here neither mistakes a preview for a malformed frame nor drops it.
+    """
+    if isinstance(raw, (bytes, bytearray)):
+        if len(raw) > _MAX_PREVIEW_BYTES:
+            raise ValueError("Comfy preview frame is too large")
+        return _decode_preview_frame(bytes(raw))
+    return _decode_event(raw)
+
+
 def _is_terminal_event(event: Mapping[str, Any], prompt_id: str) -> bool:
     """Whether this event says the attempt's prompt reached its end.
 
@@ -232,10 +285,13 @@ class ComfyEventStream:
     transport failure, never a hang.
     """
 
-    def __init__(self, url: str, *, client_id: str, transport: Any = None) -> None:
+    def __init__(self, url: str, *, client_id: str, transport: Any = None, on_event: Any = None) -> None:
         self.url = url
         self.client_id = client_id
         self._transport = transport or _connect_event_socket
+        # Every event read on this subscription is handed to the observer as it
+        # arrives, so the caller follows the prompt while it runs.
+        self.on_event = on_event
         self._socket: Any = None
 
     @property
@@ -251,20 +307,26 @@ class ComfyEventStream:
             raise ValueError("Comfy event transport returned no event reader")
         self._socket = socket
 
-    def wait_for_prompt(self, prompt_id: str, *, deadline: float) -> None:
+    def wait_for_prompt(self, prompt_id: str, *, deadline: float, on_event: Any = None) -> None:
         """Return once the engine announces this prompt's terminal event.
 
-        Events for another prompt, and progress events for this one, are read
-        and discarded: only this attempt's own identity ends the wait.
+        Every event read on the way — this prompt's progress steps, the preview
+        frames it is showing, another prompt's events — is handed to the
+        observer as it arrives, so the caller follows the run instead of
+        hearing only that it ended. Only this attempt's own terminal event ends
+        the wait.
         """
         prompt_id = _safe_identity(prompt_id, what="prompt identity")
         if self._socket is None:
             raise ValueError("Comfy event stream is not subscribed")
+        observer = on_event if on_event is not None else self.on_event
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Comfy event stream deadline exceeded")
-            event = _decode_event(self._socket.recv(timeout=remaining))
+            event = decode_frame(self._socket.recv(timeout=remaining))
+            if observer is not None:
+                observer(event)
             if _is_terminal_event(event, prompt_id):
                 # The subscription lives exactly as long as the prompt it was
                 # opened for: nothing waits on this socket again.
@@ -352,18 +414,22 @@ class ComfyTargetClient:
 
     def open_event_stream(self, *, client_id: str | None = None,
                           timeout: float = EVENT_STREAM_TIMEOUT_SECONDS,
-                          transport: Any = None) -> ComfyEventStream:
+                          transport: Any = None,
+                          on_event: Any = None) -> ComfyEventStream:
         """Subscribe to this engine's events, before the attempt submits.
 
         The subscription is the completion path: the engine pushes the event
-        that ends this prompt, and the history is read once afterwards. A
-        caller whose route has no socket keeps the history poll instead.
+        that ends this prompt, and the history is read once afterwards. Every
+        event read on the way — each progress step, each preview — reaches
+        ``on_event`` as it arrives. A caller whose route has no socket keeps
+        the history poll instead.
         """
         identity = _safe_identity(client_id or uuid.uuid4().hex, what="event client identity")
         stream = ComfyEventStream(
             event_stream_url(self.http_origin, identity),
             client_id=identity,
             transport=transport or self._event_transport,
+            on_event=on_event,
         )
         stream.subscribe(timeout=timeout)
         return stream
