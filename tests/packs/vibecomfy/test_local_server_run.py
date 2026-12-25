@@ -67,7 +67,8 @@ def comfy(tmp_path, monkeypatch):
     user_output.mkdir()
     state = SimpleNamespace(schema=schema, calls=[], prompts=[], pending=False,
                             output=user_output, histories={}, output_hashes={}, history_images=None,
-                            history_node_outputs=None, rejection=None)
+                            history_node_outputs=None, rejection=None, rejections=[],
+                            node_errors=None, drop_prompt=False)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -113,8 +114,11 @@ def comfy(tmp_path, monkeypatch):
             state.calls.append(("POST", self.path, body))
             if self.path == "/prompt":
                 state.prompts.append(body["prompt"])
-                if state.rejection is not None:
-                    self.send(state.rejection, status=400)
+                # A ``rejection`` refuses every prompt; ``rejections`` refuses the
+                # next prompts in turn, so a job can meet a refusal and then be run.
+                rejection = state.rejections.pop(0) if state.rejections else state.rejection
+                if rejection is not None:
+                    self.send(rejection, status=400)
                     return
                 prompt_id = f"ours-{len(state.prompts)}"
                 filename = f"astrid_{len(state.prompts)}.png"
@@ -127,7 +131,14 @@ def comfy(tmp_path, monkeypatch):
                     "outputs": outputs,
                     "status": {"status_str": "success", "completed": True, "messages": []},
                 }
-                self.send({"prompt_id": prompt_id, "number": len(state.prompts), "node_errors": {}})
+                if state.drop_prompt:
+                    # The engine queued this prompt and the acknowledgement was lost.
+                    self.close_connection = True
+                    return
+                # ``node_errors`` beside an accepted envelope is ComfyUI's answer for
+                # a graph whose valid branches it queued and whose rest it rejected.
+                self.send({"prompt_id": prompt_id, "number": len(state.prompts),
+                           "node_errors": state.node_errors or {}})
             else:
                 self.send({})
 
@@ -356,6 +367,97 @@ def test_rejected_submit_refuses_a_missing_model_in_the_preflight_words(comfy, t
     assert len(comfy.prompts) == 1
     assert str(submitted.value) == str(preflight.value)
     assert submitted.value.code == preflight.value.code == "missing_model"
+
+
+def _attested_engine(monkeypatch, *, mode="align"):
+    """Astrid's own record attesting this engine for the task's requirements (D2/D9)."""
+    prepared = {"placement": "managed", "mode": mode,
+                "alignment": {"mode": mode, "status": "ready", "verified": True},
+                "manifest": {"models": []}, "execution_identity": "execution"}
+    monkeypatch.setattr("astrid.core.generation.managed_preparation.read_preparation",
+                        lambda **_kwargs: prepared)
+    return prepared
+
+
+def test_missing_model_on_an_attested_engine_refuses_in_the_preflight_words(comfy, tmp_path, monkeypatch):
+    """A missing model refuses, and in the preflight's words however it is found."""
+    comfy.schema["SeedImage"]["input"]["required"]["asset"] = [["other.safetensors"]]
+    with pytest.raises(production_engine.ProductionEngineError) as unchecked:
+        _run_local_server(comfy, tmp_path, "unchecked")
+    assert not comfy.prompts
+    # The engine lists the file and refuses the prompt it is asked to run: an
+    # attested engine submits first, so ComfyUI's own refusal is the authority.
+    comfy.schema["SeedImage"]["input"]["required"]["asset"] = [["installed.safetensors"]]
+    comfy.rejection = _COMFY_MISSING_MODEL
+    _attested_engine(monkeypatch)
+    with pytest.raises(production_engine.ProductionEngineError) as submitted:
+        _run_local_server(comfy, tmp_path, "submitted")
+    assert len(comfy.prompts) == 2  # the prompt, then the one documented retry (D9)
+    assert str(submitted.value) == str(unchecked.value)
+    assert submitted.value.code == unchecked.value.code == "missing_model"
+
+
+def test_a_refusal_is_retried_only_on_an_attested_engine(comfy, tmp_path, monkeypatch):
+    comfy.rejection = _COMFY_MISSING_MODEL
+    with pytest.raises(production_engine.ProductionEngineError) as unchecked:
+        _run_local_server(comfy, tmp_path, "unchecked")
+    assert len(comfy.prompts) == 1  # no attestation: ComfyUI's refusal is final
+    _attested_engine(monkeypatch)
+    with pytest.raises(production_engine.ProductionEngineError) as attested:
+        _run_local_server(comfy, tmp_path, "attested")
+    assert len(comfy.prompts) == 3  # the prompt, its retry, and the retry's refusal
+    assert str(attested.value) == str(unchecked.value)
+
+
+@pytest.mark.parametrize("refusals", [1, 2])
+def test_attested_engine_retries_a_refused_prompt_exactly_once(comfy, tmp_path, monkeypatch, refusals):
+    _attested_engine(monkeypatch)
+    comfy.rejections = [_COMFY_MISSING_MODEL] * refusals
+    if refusals == 1:
+        assert _run_local_server(comfy, tmp_path, f"retry-{refusals}")
+    else:
+        with pytest.raises(production_engine.ProductionEngineError,
+                           match=r"missing models: installed.safetensors"):
+            _run_local_server(comfy, tmp_path, f"retry-{refusals}")
+    assert len(comfy.prompts) == 2  # the prompt, and exactly one retry
+
+
+def test_partly_valid_graph_is_stopped_and_never_resubmitted(comfy, tmp_path, monkeypatch):
+    """ComfyUI queued this graph's valid branches: they are stopped, never resubmitted."""
+    _attested_engine(monkeypatch)
+    comfy.node_errors = _COMFY_MISSING_MODEL["node_errors"]
+    with pytest.raises(production_engine.ProductionEngineError) as refused:
+        _run_local_server(comfy, tmp_path, "partial")
+    assert refused.value.code == "missing_model"
+    assert len(comfy.prompts) == 1  # an accepted envelope is never resubmitted (SP-42)
+    assert [call[2] for call in comfy.calls if call[0] == "POST" and call[1] == "/queue"] \
+        == [{"delete": ["ours-1"]}]
+
+
+def test_lost_prompt_acceptance_is_never_resubmitted(comfy, tmp_path, monkeypatch):
+    """An unconfirmed acceptance is reconciled, never replaced by a second job (SP-42)."""
+    from vibecomfy.errors import QueueError
+
+    _attested_engine(monkeypatch)
+    comfy.drop_prompt = True
+    with pytest.raises(QueueError, match="prompt acceptance unknown"):
+        _run_local_server(comfy, tmp_path, "lost")
+    assert len(comfy.prompts) == 1
+    assert not [call for call in comfy.calls if call[0] == "POST" and call[1] == "/queue"]
+
+
+def test_a_refusal_the_resolver_cannot_name_is_not_retried(comfy, tmp_path, monkeypatch):
+    """Any other error ComfyUI reports is a failure: it is never retried around."""
+    from vibecomfy.errors import QueueError
+
+    _attested_engine(monkeypatch)
+    comfy.rejection = {"error": {"type": "prompt_outputs_failed_validation",
+                                 "message": "Prompt outputs failed validation",
+                                 "details": "the graph is invalid", "extra_info": {}},
+                       "node_errors": {}}
+    with pytest.raises(QueueError, match="Workflow queue failed"):
+        _run_local_server(comfy, tmp_path, "unnameable")
+    assert len(comfy.prompts) == 1
 
 
 @pytest.mark.parametrize('default_image', ['original.png', ''])
