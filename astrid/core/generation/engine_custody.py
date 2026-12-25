@@ -33,6 +33,7 @@ from runtime_protocol import platform as native
 
 from astrid.core.execution.process_group import (
     process_birth_identity, held_child_birth_identity, _zombie_birth_identity,
+    linux_birth_scope,
 )
 
 from . import engine_recipe as recipes
@@ -676,16 +677,25 @@ def _owner_process_state(marker):
     if not isinstance(process, dict) or set(process) != {"pid", "birth_id"}:
         return "unknown", "none"
     pid, birth = process["pid"], process["birth_id"]
-    if (type(pid) is not int or pid <= 0 or not isinstance(birth, str)
-            or re.fullmatch(r"[0-9a-f-]{36}:[0-9]+", birth) is None):
+    if type(pid) is not int or pid <= 0 or not isinstance(birth, str):
         return "unknown", "none"
-    current = process_birth_identity()
-    if not current:
+    if not sys.platform.startswith("linux"):
+        # Windows and Darwin record a ``ps lstart`` token, not the Linux scope.
         return "unknown", "none"
-    if birth.split(":")[0] != current.split(":")[0]:
+    scope = linux_birth_scope(birth)
+    if scope is None:
+        # Only the complete canonical scope names an incarnation; the retired
+        # ``<boot_id>:<ticks>`` token carries no PID namespace and proves nothing.
+        return "unknown", "none"
+    current = linux_birth_scope(process_birth_identity())
+    if current is None:
+        return "unknown", "none"
+    if scope[1] != current[1]:  # kernel boot id
         return "dead", "boot_id"
     observed = process_birth_identity(pid) or process_birth_identity(pid)
     if observed:
+        # Both are validated canonical scopes, so equal tokens share start
+        # ticks, boot and PID namespace: one incarnation.
         return ("alive" if observed == birth else "dead"), "pid_start_ticks"
     # The shared helper deliberately collapses absent, zombie and unreadable.
     # Only ENOENT or a witnessed zombie disambiguates death from failed reads.
