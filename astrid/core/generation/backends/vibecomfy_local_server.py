@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import time
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError
 
 from ..vibecomfy_runtime_root import vibecomfy_runtime_root
 from .comfy_target import (
@@ -25,15 +27,48 @@ __all__ = [
 ]
 
 
+def _comfy_rejection_body(exc: HTTPError) -> dict[str, Any] | None:
+    """Read a refused prompt body once, leaving it readable for ComfyUI's own report.
+
+    ``HTTPError.read`` is bound to the response when the error is built, so the
+    file object and the bound reader both take a fresh copy of the body: the
+    runtime's queue-failure report reads the same refusal after this.
+    """
+    raw = exc.read()
+    if not raw:
+        return None
+    exc.fp = io.BytesIO(raw)
+    exc.read = exc.fp.read
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 class TargetRuntimeClient:
-    """Adapt the selected G22 client to VibeComfy's existing async runner."""
+    """Adapt the selected G22 client to VibeComfy's existing async runner.
+
+    ComfyUI is the validator of last resort, so the structured refusal it answers
+    a refused ``/prompt`` with is kept here — the 400 body, or the ``node_errors``
+    beside an accepted envelope — for the engine to report in Astrid's words
+    instead of ComfyUI's payload.
+    """
 
     def __init__(self, client: ComfyTargetClient) -> None:
         self.client = client
         self.server_url = client.http_origin
+        self.rejection: dict[str, Any] | None = None
 
     async def _post_prompt(self, prompt: dict[str, Any]) -> Any:
-        return await asyncio.to_thread(self.client.submit_prompt, {"prompt": prompt})
+        try:
+            result = await asyncio.to_thread(self.client.submit_prompt, {"prompt": prompt})
+        except HTTPError as exc:
+            self.rejection = _comfy_rejection_body(exc)
+            raise
+        if isinstance(result, dict) and result.get("node_errors"):
+            self.rejection = result
+        return result
 
     async def history(self, prompt_id: str) -> Any:
         return await asyncio.to_thread(self.client.history, prompt_id)

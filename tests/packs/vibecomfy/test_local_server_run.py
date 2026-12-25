@@ -67,15 +67,15 @@ def comfy(tmp_path, monkeypatch):
     user_output.mkdir()
     state = SimpleNamespace(schema=schema, calls=[], prompts=[], pending=False,
                             output=user_output, histories={}, output_hashes={}, history_images=None,
-                            history_node_outputs=None)
+                            history_node_outputs=None, rejection=None)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
 
-        def send(self, payload):
+        def send(self, payload, status=200):
             data = json.dumps(payload).encode()
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -113,6 +113,9 @@ def comfy(tmp_path, monkeypatch):
             state.calls.append(("POST", self.path, body))
             if self.path == "/prompt":
                 state.prompts.append(body["prompt"])
+                if state.rejection is not None:
+                    self.send(state.rejection, status=400)
+                    return
                 prompt_id = f"ours-{len(state.prompts)}"
                 filename = f"astrid_{len(state.prompts)}.png"
                 Image.new("RGB", (16, 16), (len(state.prompts), 10, 20)).save(user_output / filename)
@@ -285,6 +288,74 @@ def test_missing_model_fails_before_queueing(comfy, tmp_path, choices):
             comfy_url=comfy.url, comfy_output_dir=str(comfy.output), profile_id="local_server",
         )
     assert not comfy.prompts
+
+
+# ComfyUI's own refusals of POST /prompt (execution.validate_prompt): a class it
+# does not have, and a loader value outside the files it can list. Both arrive as
+# status 400 naming the class, and for a value the input and value it received.
+_COMFY_MISSING_CLASS = {
+    "error": {"type": "missing_node_type",
+              "message": "Node 'AstridDefinitelyMissingNode' not found. The custom node may not be installed.",
+              "details": "Node ID '#1'",
+              "extra_info": {"node_id": "1", "class_type": "AstridDefinitelyMissingNode",
+                             "node_title": "AstridDefinitelyMissingNode"}},
+    "node_errors": {},
+}
+_COMFY_MISSING_MODEL = {
+    "error": {"type": "prompt_outputs_failed_validation", "message": "Prompt outputs failed validation",
+              "details": "asset: 'installed.safetensors' not in (list of length 1)", "extra_info": {}},
+    "node_errors": {"1": {
+        "errors": [{"type": "value_not_in_list", "message": "Value not in list",
+                    "details": "asset: 'installed.safetensors' not in (list of length 1)",
+                    "extra_info": {"input_name": "asset", "input_config": None,
+                                   "received_value": "installed.safetensors"}}],
+        "dependent_outputs": [], "class_type": "SeedImage"}},
+}
+
+
+def _run_local_server(comfy, tmp_path, name):
+    return production_engine.run_workflow_result_path(
+        comfy.workflow, tmp_path / name / "outputs", task_identity="task-1",
+        comfy_url=comfy.url, comfy_output_dir=str(comfy.output), profile_id="local_server",
+    )
+
+
+def test_rejected_submit_refuses_a_missing_node_pack_in_the_preflight_words(comfy, tmp_path):
+    workflow = _workflow()
+    workflow["nodes"][0].update(
+        type="AstridDefinitelyMissingNode",
+        properties={"Node name for S&R": "AstridDefinitelyMissingNode"},
+        widgets_values=[],
+    )
+    comfy.workflow.write_text(json.dumps(workflow))
+    with pytest.raises(production_engine.ProductionEngineError) as preflight:
+        _run_local_server(comfy, tmp_path, "preflight")
+    assert not comfy.prompts
+    # The same graph against a server that lists the class, then refuses the prompt itself.
+    comfy.schema["AstridDefinitelyMissingNode"] = {
+        "input": {"required": {}}, "output": ["IMAGE"], "output_name": ["IMAGE"], "output_node": False,
+    }
+    comfy.rejection = _COMFY_MISSING_CLASS
+    with pytest.raises(production_engine.ProductionEngineError) as submitted:
+        _run_local_server(comfy, tmp_path, "submitted")
+    assert len(comfy.prompts) == 1  # the prompt really reached ComfyUI
+    assert str(submitted.value) == str(preflight.value)
+    assert submitted.value.code == preflight.value.code == "missing_node_pack"
+
+
+def test_rejected_submit_refuses_a_missing_model_in_the_preflight_words(comfy, tmp_path):
+    comfy.schema["SeedImage"]["input"]["required"]["asset"] = [["other.safetensors"]]
+    with pytest.raises(production_engine.ProductionEngineError) as preflight:
+        _run_local_server(comfy, tmp_path, "preflight")
+    assert not comfy.prompts
+    # The same graph against a server that lists the file, then refuses the prompt itself.
+    comfy.schema["SeedImage"]["input"]["required"]["asset"] = [["installed.safetensors"]]
+    comfy.rejection = _COMFY_MISSING_MODEL
+    with pytest.raises(production_engine.ProductionEngineError) as submitted:
+        _run_local_server(comfy, tmp_path, "submitted")
+    assert len(comfy.prompts) == 1
+    assert str(submitted.value) == str(preflight.value)
+    assert submitted.value.code == preflight.value.code == "missing_model"
 
 
 @pytest.mark.parametrize('default_image', ['original.png', ''])

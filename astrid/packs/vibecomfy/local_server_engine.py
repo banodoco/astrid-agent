@@ -82,7 +82,6 @@ def _live_preflight(bundle: Any, run_inputs: Mapping[str, Any] | None, url: str,
     engine again. Dry run, readiness, listings and download planning keep the
     full `/object_info` check.
     """
-    from vibecomfy.node_packs import missing_packs_for_workflow, resolve_node_packs
     from vibecomfy.schema.validate import (
         _choice_scope,
         validate_api_against_schema,
@@ -186,37 +185,8 @@ def _live_preflight(bundle: Any, run_inputs: Mapping[str, Any] | None, url: str,
                     and _choice_scope(node["class_type"], name, value) == "environment_asset"):
                 missing_models.append(f"{value} ({node['class_type']}.{name}, node {node_id})")
     if missing_nodes or missing_models:
-        packs, _unresolved = missing_packs_for_workflow(
-            bundle.workflow, lockfile_path=destination / "custom_nodes.lock"
-        )
-        # The helper excludes classes known to the agent's offline schemas;
-        # they may still be absent from this user's live server.
-        packs = list({pack.name: pack for pack in [
-            *packs, *resolve_node_packs(set(missing_nodes), lockfile_path=destination / "custom_nodes.lock"),
-        ]}.values())
-        nodes = [
-            name + "".join(f" (pack {pack.name})" for pack in packs if name in pack.classes)
-            for name in missing_nodes
-        ]
-        gaps = []
-        if nodes:
-            gaps.append("missing nodes: " + ", ".join(nodes))
-        if missing_models:
-            gaps.append("missing models: " + ", ".join(missing_models))
-        from astrid.core.generation.asset_gaps import attached_asset_readiness
-        readiness = attached_asset_readiness(
-            getattr(bundle.workflow, 'metadata', {}).get('registry_id'),
-            nodes=missing_nodes, models=missing_models,
-            lockfile_path=destination / "custom_nodes.lock",
-        )
-        error = ProductionEngineError(
-            f"ComfyUI at {url}: {'; '.join(gaps)}. "
-            + ' '.join(issue['message'] for issue in readiness['issues']) +
-            ". See 'Missing nodes and models' in the VibeComfy skill (packs/vibecomfy/docs/SKILL.md)."
-        )
-        error.readiness = readiness
-        error.code = readiness['issues'][0]['code']
-        raise error
+        raise _gap_refusal(bundle.workflow, url, destination,
+                           nodes=missing_nodes, models=missing_models)
     errors = [issue.message for issue in issues if issue.severity == "error"]
     if errors:
         raise ProductionEngineError("ComfyUI workflow preflight failed: " + "; ".join(errors))
@@ -452,6 +422,40 @@ def _managed_result_error(result: Any) -> ProductionEngineError:
     return error
 
 
+def _gap_refusal(workflow: Any, url: str, destination: Path, *, nodes, models) -> ProductionEngineError:
+    """The typed refusal for the node classes and model files a workflow needs.
+
+    One home for the message: the live preflight raises it before queueing, and a
+    prompt ComfyUI refuses is translated into the same classes and files (see
+    ``_submit_refusal``), so neither path can drift from the other.
+    """
+    from astrid.core.generation.asset_gaps import attached_gap_refusal
+
+    refusal = attached_gap_refusal(url=url, workflow=workflow, nodes=nodes, models=models,
+                                   lockfile_path=destination / "custom_nodes.lock")
+    error = ProductionEngineError(refusal['message'])
+    error.readiness = refusal['readiness']
+    error.code = refusal['code']
+    return error
+
+
+def _submit_refusal(runtime_client: Any, workflow: Any, url: str,
+                    destination: Path) -> ProductionEngineError | None:
+    """ComfyUI refused this attempt's prompt: raise the refusal a preflight would have raised.
+
+    The engine keeps the structured refusal its ``/prompt`` call received, so a
+    missing node class or model file that ComfyUI reports is refused in exactly
+    the words the live preflight uses. Any other refusal, or none, reads as None
+    and the caller keeps ComfyUI's own report.
+    """
+    from astrid.core.generation.asset_gaps import comfy_validation_gaps
+
+    nodes, models = comfy_validation_gaps(getattr(runtime_client, 'rejection', None))
+    if not nodes and not models:
+        return None
+    return _gap_refusal(workflow, url, destination, nodes=nodes, models=models)
+
+
 def run_local_server(
     resolved: Any, destination: Path, *, comfy_url: str, comfy_output_dir: str,
     task_identity: str, attempt_identity: str | None, run_inputs: Mapping[str, Any] | None,
@@ -477,6 +481,9 @@ def run_local_server(
     if attempt_identity is not None:
         validate_identity(attempt_identity)
     bundle = _canonical_bundle_value(resolved)
+    # The admitted workflow names every gap, whether the live preflight found it
+    # or ComfyUI itself refused this attempt's derived prompt.
+    admitted_workflow = bundle.workflow
     values = _workflow_comfy_configuration(bundle)
     values.update({
         "runtime_root": str(vibecomfy_runtime_root(destination)),
@@ -495,6 +502,7 @@ def run_local_server(
     from astrid.core.generation.managed_preparation import read_preparation
     prepared = read_preparation(task=task_identity, attempt=attempt_identity, endpoint=url)
     client = ComfyTargetClient(ComfyTarget(url, "attached"))
+    runtime_client = TargetRuntimeClient(client)
     custody = _trust_from_environment(bundle)
     from astrid.core.generation.target_inventory import declared_rows
     provider = _live_preflight(bundle, run_inputs, url, destination, client=client, target_custody=custody,
@@ -566,7 +574,7 @@ def run_local_server(
             try:
                 result = run_sync(
                     record, bundle, server_url=url, config=config, schema_provider=provider,
-                    server_client=TargetRuntimeClient(client),
+                    server_client=runtime_client,
                     artifact_client=AttachedArtifacts(client, legacy_output_directory=output_directory),
                     **({"run_context": context} if context is not None else {}),
                 )
@@ -626,6 +634,9 @@ def run_local_server(
                     'local_server prompt cleanup failed after attempt error at %s', destination, exc_info=True,
                 )
                 exc.add_note(f"local_server prompt cleanup failed: {cleanup_error}")
+            refusal = _submit_refusal(runtime_client, admitted_workflow, url, destination)
+            if refusal is not None:
+                raise refusal from exc
             if "vibecomfy schema refresh" in str(exc) or getattr(exc, "next_action", None) == "vibecomfy schema refresh":
                 # local_server is always the person's own ComfyUI: never point at align, which writes to the managed engine.
                 fix = ("update ComfyUI if the node is part of ComfyUI, or install its custom node pack in your "
