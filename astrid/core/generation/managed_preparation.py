@@ -687,6 +687,11 @@ class ManagedEnginePreparation:
             action, _ = self._time_engine(lambda: runner.start(readonly=True))
             if action != "skipped" or runner.service_owner != warm["engine_owner_id"]:
                 raise IntegrityError("warm managed engine owner changed")
+            # The start is the last moment before the job runs, so compare the
+            # witness again: a model edited after the first compare (SP-41) or an
+            # engine incarnation that changed with the start is refused here, not
+            # by the next preparation.
+            self._verify_alignment(*self._alignment_verification)
             # Alignment changed nothing on this warm job, so its one audit
             # (before align) already stands. Re-probing here would repeat the
             # environment probe and every source read for no new evidence.

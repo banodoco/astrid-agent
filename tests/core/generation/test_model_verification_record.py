@@ -81,12 +81,12 @@ def record(model):
     return records[0]
 
 
-def vibecomfy_receipt(model):
+def vibecomfy_receipt(model, info=None):
     """Write the exact receipt format produced by pinned VibeComfy.verify()."""
     canonical = str(model.path.resolve())
     key = hashlib.sha256(canonical.encode('utf-8')).hexdigest()
     path = model.path.parent / '.vibecomfy/model-verification' / f'{key}.json'
-    info = model.path.stat()
+    info = model.path.stat() if info is None else info
     value = {'schema_version': 1, 'path': canonical,
              'expected_sha256': model.row['sha256'], 'actual_sha256': model.row['sha256'],
              'expected_size_bytes': info.st_size,
@@ -121,6 +121,69 @@ def test_vibecomfy_receipt_accepts_dev_only_difference(model):
     model.verify()
     assert model.reads == []
     assert model.prep._model_verification.skipped == 1
+
+
+def witnessed_descriptor(monkeypatch, model, **override):
+    """Serve the model's open descriptor a resolution-less or metadata-poor stat.
+
+    ``_TargetFiles.file_fact`` inspects the open descriptor, so the fake is installed
+    on ``os.fstat`` with the real device, inode and mode: the open-descriptor
+    cross-check still passes and only the witness has to refuse the record.
+    """
+    original = os.fstat
+    real = model.path.stat()
+    values = {'st_mode': real.st_mode, 'st_nlink': 1, 'st_dev': real.st_dev, 'st_ino': real.st_ino,
+              'st_size': real.st_size, 'st_mtime_ns': real.st_mtime_ns, 'st_ctime_ns': real.st_ctime_ns}
+    values.update(override)
+    fake = SimpleNamespace(**values)
+
+    def fstat(fd):
+        current = original(fd)
+        return fake if current.st_ino == fake.st_ino else current
+
+    monkeypatch.setattr(target.os, 'fstat', fstat)
+    return fake
+
+
+@pytest.mark.parametrize('metadata', ['mtime-whole-second', 'ctime-unavailable'])
+def test_receipt_does_not_license_unwitnessable_metadata(model, monkeypatch, metadata):
+    """SP-41 finding: a VibeComfy receipt is gated by the same witness as the Astrid
+    record, so metadata with no resolution, or none at all, re-hashes instead of
+    licensing a hit -- the receipt agrees with the stat it was written from, so only
+    the witness can refuse it."""
+    from astrid.core.generation import model_verification as mv
+
+    real = model.path.stat()
+    override = ({'st_mtime_ns': real.st_mtime_ns // 10 ** 9 * 10 ** 9}
+                if metadata == 'mtime-whole-second' else {'st_ctime_ns': 0})
+    info = witnessed_descriptor(monkeypatch, model, **override)
+    assert mv._witnessable(info) is False
+    vibecomfy_receipt(model, info)
+    model.verify()
+    assert model.reads
+    assert model.prep._model_verification.hashed == 1
+    assert model.prep._model_verification.skipped == 0
+    assert model.prep._model_verification.files == [
+        {'path': model.path.name, 'outcome': 'hashed_changed'}]
+    # The v3 record that hash wrote cannot witness that stat either, so the next
+    # preparation reads the bytes again rather than trusting the promoted receipt.
+    model.reads.clear()
+    preparation(model.root)._verify_models(model.manifest)
+    assert model.reads
+
+
+def test_matching_receipt_witness_still_reuses_and_moves_the_mtime(model):
+    """SP-41 counter-case: with identity, size and high-resolution mtime/ctime all
+    available, the same receipt reuses the verified bytes and the promoted record
+    keeps serving after a later preparation."""
+    vibecomfy_receipt(model)
+    model.verify()
+    assert model.reads == []
+    assert model.prep._model_verification.skipped == 1
+    model.reads.clear()
+    preparation(model.root)._verify_models(model.manifest)
+    assert model.reads == []
+    assert json.loads(record(model).read_text())['sha256'] == model.row['sha256']
 
 
 @pytest.mark.parametrize('damage', ['schema_version', 'path', 'expected_sha256', 'actual_sha256',

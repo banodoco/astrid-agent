@@ -30,8 +30,11 @@ and ignores st_dev by design for persistent-volume remounts. This is a slightly
 weaker witness inside the same trusted same-user boundary, and a remount does not
 force a re-hash wherever such a receipt exists. Both trade-offs were accepted by
 the orchestrator under the owner's 14 Nov ruling; the 22 Dec 2026 fast-lane
-guardrail tightens the Astrid record above and leaves this receipt path as a
-remaining claim on Plan 54 SP-41.
+guardrail tightens the Astrid record above, and the same witness gates the receipt:
+where inode, mtime_ns or ctime_ns is unavailable or resolution-less the receipt
+licenses nothing and the file re-hashes. Its missing ctime and ignored st_dev are
+what remains of the accepted trade-off, so a receipt is still only ever a first
+witness for a file this process has not recorded.
 
 Model verification records optimize re-verification for trusted writers on reliable storage
 metadata. They are not tamper-proof evidence against code running as the engine's user (ComfyUI
@@ -162,7 +165,9 @@ class _VerificationRecord:
         # A VibeComfy receipt binds only (inode, size, mtime_ns), so it may supply a
         # first witness but never overturn an existing record: a named in-place edit
         # restores those fields while ctime moves, and a receipt has no ctime to check.
-        if matches and not existed:
+        # It cannot witness a coarse filesystem either, where a whole-second timestamp
+        # hides every rewrite, so metadata without resolution re-hashes instead.
+        if matches and not existed and _witnessable(info):
             self.verification.skipped += 1
             self._outcome('trusted_vibecomfy_receipt')
             self._write(info, self.declared_sha256)

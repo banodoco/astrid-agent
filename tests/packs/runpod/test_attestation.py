@@ -21,7 +21,7 @@ from astrid.core.generation import engine_runner, managed_preparation
 from astrid.core.generation.engine_recipe import load_recipe
 from astrid.core.generation.managed_preparation import ManagedEnginePreparation
 from astrid.packs.runpod import attestation as a
-from astrid.packs.runpod import machine, remote_placement as rp
+from astrid.packs.runpod import control_plane, machine, remote_placement as rp
 
 
 @pytest.fixture
@@ -223,9 +223,9 @@ def warm_case(tmp_path, monkeypatch):
         timing = PhaseTiming()
         for step in state.steps:
             if step["step"] == "attestation":
-                machine._attestation_timing(timing, step["status"], step["reason"])
+                control_plane.attestation_timing(timing, step["status"], step["reason"])
         decision = a._read(job.with_name("attestation.json"))
-        machine._attestation_timing(timing, decision["decision"], decision["reason"])
+        control_plane.attestation_timing(timing, decision["decision"], decision["reason"])
         case.last = SimpleNamespace(report=report, state=state, job=job, selection=selection,
                                     timing=timing.block(), decision=decision)
         return case.last
@@ -446,7 +446,10 @@ else:
     for name in ("ready", "prepared"):
         Path(paths[name]).write_text("{}")
     monkeypatch.setattr(machine, "pod_paths", lambda: paths)
+    # The generated command builds its attestation entry point from the placement's
+    # own POD_VENV, not the machine's imported binding, so both must be the fake.
     monkeypatch.setattr(machine, "POD_VENV", str(venv))
+    monkeypatch.setattr(rp, "POD_VENV", str(venv))
     monkeypatch.setattr(machine, "finish_command", lambda _: "true")
     monkeypatch.setattr(machine, "manifest_command", lambda _: "true")
     monkeypatch.setenv("ASTRID_ENGINE_ROOT", str(c.root))
