@@ -1,0 +1,6 @@
+{
+  "version": 2,
+  "prompt": "Use the swatch card in <Picture 1>.",
+  "duration": 1,
+  "media": [{"asset": "card.png", "role": "reference", "modality": "image"}]
+}

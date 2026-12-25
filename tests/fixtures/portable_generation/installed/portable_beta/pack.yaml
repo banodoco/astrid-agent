@@ -1,0 +1,44 @@
+schema_version: 3
+id: portable_beta
+name: Portable Beta fixture
+version: 1.1.0
+pack_api: '2.3'
+description: CPU test provider with an ordinary preprocessing action and no H3 lowering.
+permissions:
+  - id: project_files
+    reason: Writes a generated gradient strip image only inside the assigned output directory.
+dependencies:
+  packs: [h3_av]
+documentation:
+  kind: none
+  reason: Test fixture; contribution points to its editorial fixture section.
+actions:
+  make_strip:
+    name: Make gradient strip
+    version: 1.1.0
+    description: Make a deterministic PNG reference as an ordinary preprocessing action.
+    invocation:
+      kind: python
+      path: actions/make_strip.py
+      function: run
+    inputs: []
+    outputs:
+      - name: image
+        type: file
+        mode: create
+        path_template: '{out}/strip.png'
+        artifact_type: image/png
+    metadata:
+      adapter_family: cpu
+      resource_keys: [cpu]
+      project_scope: optional
+    resources:
+      - kind: implementation
+        path: actions/make_strip.py
+resources:
+  - kind: documentation
+    path: docs/portable_beta.md
+  - kind: template
+    path: templates/strip-reference.json
+  - kind: extension
+    path: extensions/h3_av.provider/strip.yaml
