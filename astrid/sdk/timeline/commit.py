@@ -166,6 +166,59 @@ def bundle_from_document(document):
     return bundle
 
 
+def _retain_shot_sources(reopened, retained):
+    """Keep the retained per-shot provenance under a reopened bundle's local identities.
+
+    Opening a bundle records, for each occurrence-local shot, the exact source image it
+    was copied from.  Reopening a shared closure re-derives those identities from the
+    published document, which would report a modified copy's own new revision as its
+    source and so read as a changed source for every rule that compares the two.
+    """
+    sources = reopened.get("source_mapping", {}).get("shots", {})
+    for local, origin in list(sources.items()):
+        source = retained.get(origin.get("shot_id")) if isinstance(origin, Mapping) else None
+        if source is not None:
+            sources[local] = copy.deepcopy(source)
+
+
+def _reopen_identities(bundle, candidate):
+    """Read a baseline through the candidate's canonical per-occurrence identities.
+
+    A shared placement reopens one published source under a per-occurrence identity, so
+    the baseline must answer for the same identities: every candidate occurrence is
+    answered by the baseline's declaration of the source it references, and by the
+    baseline's own placement for that occurrence when the baseline had one.
+    """
+    origins = candidate.get("source_mapping", {}).get("shots", {})
+    shots = bundle.get("shots", {})
+    sources = bundle.get("source_mapping", {}).get("shots", {})
+    rows = bundle.get("placements", [])
+    by_occurrence = {row.get("occurrence_id"): row for row in rows}
+    reopened_shots, reopened_sources, reopened_rows = {}, {}, []
+    for row in candidate.get("placements", []):
+        local = row.get("shot_id")
+        origin = origins.get(local) if isinstance(local, str) else None
+        physical = origin.get("shot_id") if isinstance(origin, Mapping) else None
+        if not isinstance(physical, str) or physical not in shots:
+            continue
+        reopened_shots[local] = copy.deepcopy(shots[physical])
+        if physical in sources:
+            reopened_sources[local] = copy.deepcopy(sources[physical])
+        peer = by_occurrence.get(row.get("occurrence_id"))
+        if peer is None:
+            peer = next((item for item in rows if item.get("shot_id") == physical), None)
+        if isinstance(peer, Mapping):
+            peer = copy.deepcopy(peer)
+            peer["occurrence_id"] = row.get("occurrence_id")
+            peer["shot_id"] = local
+            reopened_rows.append(peer)
+    reopened = copy.deepcopy(bundle)
+    reopened["shots"] = reopened_shots
+    reopened["source_mapping"]["shots"] = reopened_sources
+    reopened["placements"] = reopened_rows
+    return reopened
+
+
 def _inverse_media_removals(records, bundle):
     """Only accepted edges can prove that a retained pin was introduced by writes."""
     from ._collections import AcceptedRecords, arrange, restoration_orders
@@ -1528,6 +1581,9 @@ class RuntimeCommitService:
                 from astrid.sdk.timeline.validation import validate_final_candidate
 
                 validation_bundle = plan.bundle
+                validation_baseline = (closures[restored_from['revision_id']]
+                                       if restored_from is not None
+                                       else bundle if current == base else head_bundle)
                 shared_inverse = (
                     len(plan.records) == 1
                     and plan.records[0]['command']['op'] == 'timeline.inverse'
@@ -1545,14 +1601,18 @@ class RuntimeCommitService:
                     validation_bundle = bundle_from_document(document_from_bundle(plan.bundle))
                     validation_bundle['source_mapping']['pinned_documents'] = copy.deepcopy(
                         plan.bundle['source_mapping'].get('pinned_documents', []))
+                    _retain_shot_sources(validation_bundle,
+                                         plan.bundle['source_mapping'].get('shots', {}))
+                    # The baseline is compared through the same per-occurrence identities.
+                    validation_baseline = _reopen_identities(validation_baseline,
+                                                             validation_bundle)
                 validate_final_candidate(
                     validation_bundle,
                     before_canonical_reopen=plan.bundle if validation_bundle is not plan.bundle else None,
                     # A source copy is Runtime-authenticated content; it is checked for shape only.
                     authenticated_copy=bool(plan.records) and all(
                         record['command']['op'] == 'timeline.duplicate' for record in plan.records),
-                    baseline=(closures[restored_from['revision_id']] if restored_from is not None
-                              else bundle if current == base else head_bundle),
+                    baseline=validation_baseline,
                     schema_inputs=schema_inputs,
                     snapshot_loader=lambda verified, objects, admission: _retained_element_object(
                         port, verified, objects, admission),
