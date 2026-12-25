@@ -426,9 +426,12 @@ def test_wait_reports_every_step_the_runtime_reports_without_polling_for_it(monk
 
     captured = capsys.readouterr()
     assert ok and result["state"] == "completed"
-    # One line per reported step, in the order the engine reported them.
+    # One line per reported step, in the order the engine reported them. The line
+    # now names the run phase before the progress token, so read the engine's
+    # percent by its own spelling rather than by a fixed token position.
     step_lines = [line for line in captured.err.splitlines() if "running" in line]
-    assert [line.split()[2] for line in step_lines] == ["25%", "50%", "75%", "100%"]
+    assert [next(token for token in line.split() if token.endswith("%")) for line in step_lines] == \
+        ["25%", "50%", "75%", "100%"]
 
 
 def test_wait_heartbeat_for_non_runpod(monkeypatch, capsys):
