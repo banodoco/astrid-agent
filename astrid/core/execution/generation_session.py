@@ -42,16 +42,22 @@ from astrid.core.execution.managed_tool_session import (
     SessionBinding,
     StaleAdmissionError,
 )
-from astrid.core.execution.pipe_io import PipeReader, PipeWriter, close_pipe_workers
-from astrid.core.execution.process_group import (
-    _process_snapshot,
-    popen_owned_group,
-    release_group as _release_owned_group,
-    verify_tree_absent,
-)
-
 if TYPE_CHECKING:
     from astrid.core.execution.generic_host import CapabilityRecord, GenericPackHost
+    from astrid.core.execution.pipe_io import PipeReader, PipeWriter
+
+
+def _host():
+    """The host module, resolved lazily.
+
+    The extracted machinery resolves its collaborators through ``generic_host``'s
+    globals exactly as it did in place, so a module-level substitution (a test
+    patches ``generic_host.popen_owned_group``) still takes effect. Resolved
+    lazily because ``generic_host`` imports this module while it is still
+    executing.
+    """
+    from astrid.core.execution import generic_host
+    return generic_host
 
 
 def _generation_job_frame(*, record: CapabilityRecord, task_data: Mapping[str, Any],
@@ -69,13 +75,11 @@ def _generation_job_frame(*, record: CapabilityRecord, task_data: Mapping[str, A
     route ran — and one progress contract too: the per-invocation worker is
     launched with the same file named in its environment.
     """
-    from astrid.core.execution.generic_host import _json_safe
-
     return {
         "remotion_host_fd": None,
         "capability_kind": "executor",
         "capability_id": record.id,
-        "request": _json_safe({
+        "request": _host()._json_safe({
             "out": str(output_root),
             "inputs": inputs,
             "project": task_data.get("project_id"),
@@ -85,8 +89,8 @@ def _generation_job_frame(*, record: CapabilityRecord, task_data: Mapping[str, A
             "run_root": str(attempt),
             "invocation": "runtime",
         }),
-        "definition": _json_safe(record.definition.to_dict()),
-        "admission": _json_safe(admission),
+        "definition": _host()._json_safe(record.definition.to_dict()),
+        "admission": _host()._json_safe(admission),
         "result_path": str(Path(attempt) / ".astrid-capability-result.json"),
         "log_dir": str(attempt),
         "progress_path": str(Path(attempt) / ".astrid-progress.json"),
@@ -161,14 +165,14 @@ class _ManagedGenerationChildAdapter:
         # retained job; the flag is fixed at start, as the cold worker's is.
         environment[ASTRID_INTERNAL_INVOCATION] = "1"
         environment = engine_process_env(environment, str(owner_dir))
-        self.process = popen_owned_group(
+        self.process = _host().popen_owned_group(
             [self.spec["python"], "-X", "utf8", "-m", "astrid.core.execution.generic_host_worker", "--generation-session"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._diagnostic,
             env=environment, pass_fds=(fd,), cwd=owner_dir,
         )
         self.track(self.process)
-        self._pipe_reader = PipeReader(self.process.stdout)
-        self._pipe_writer = PipeWriter(self.process.stdin)
+        self._pipe_reader = _host().PipeReader(self.process.stdout)
+        self._pipe_writer = _host().PipeWriter(self.process.stdin)
         deadline = time.monotonic() + self.readiness_timeout
         self._write({"birth": self.binding.process_birth_id}, deadline)
         frame = self._read(deadline)
@@ -187,7 +191,7 @@ class _ManagedGenerationChildAdapter:
                 if self.process.poll() is not None:
                     raise HostError("generation child exited before job")
             if self._pipe_writer is None:
-                self._pipe_writer = PipeWriter(self.process.stdin)
+                self._pipe_writer = _host().PipeWriter(self.process.stdin)
             try:
                 self._pipe_writer.write(data, deadline=deadline, guard=guard)
             except TimeoutError as error:
@@ -197,7 +201,7 @@ class _ManagedGenerationChildAdapter:
         if self.process is None or self.process.stdout is None:
             raise HostError("generation child is absent")
         if self._pipe_reader is None:
-            self._pipe_reader = PipeReader(self.process.stdout)
+            self._pipe_reader = _host().PipeReader(self.process.stdout)
         def guard():
             if self.fenced.is_set():
                 raise HostError("generation job cancelled or fenced")
@@ -235,8 +239,6 @@ class _ManagedGenerationChildAdapter:
         ``op=cancel`` and stops the *next* job; a job already executing owns the
         interpreter until it finishes (SP-5 owns the fenced-cancel proof).
         """
-        from astrid.core.execution.generic_host import _json_safe
-
         if not self._command_lock.acquire(blocking=False):
             raise HostError("generation child already has an executing job")
         try:
@@ -248,7 +250,7 @@ class _ManagedGenerationChildAdapter:
             self._terminal_frame = None
             deadline = time.monotonic() + timeout
             self._write({"birth": self.binding.process_birth_id, "op": "run",
-                         "identity": identity, "payload": _json_safe(payload)}, deadline)
+                         "identity": identity, "payload": _host()._json_safe(payload)}, deadline)
             while True:
                 if cancelled() and not self._cancel_requested:
                     self._write({"birth": self.binding.process_birth_id, "op": "cancel",
@@ -302,8 +304,6 @@ class _ManagedGenerationChildAdapter:
             return {"ok": False, "cancelled": False, "reason": reason}
 
     def release(self, *, reason: str) -> dict[str, Any]:
-        from astrid.core.execution.generic_host import _terminate_process_group
-
         self.fence(reason=reason)
         process = self.process
         if process is not None:
@@ -314,16 +314,16 @@ class _ManagedGenerationChildAdapter:
                                     time.monotonic() + self.release_timeout)
                         process.wait(timeout=self.release_timeout)
                     except (OSError, ValueError, HostError, TimeoutError, subprocess.TimeoutExpired):
-                        _terminate_process_group(process, grace_seconds=self.release_timeout)
-                _release_owned_group(process)
+                        _host()._terminate_process_group(process, grace_seconds=self.release_timeout)
+                _host()._release_owned_group(process)
             finally:
                 if process.poll() is not None:
-                    close_pipe_workers(self._pipe_reader, self._pipe_writer, timeout=self.release_timeout)
+                    _host().close_pipe_workers(self._pipe_reader, self._pipe_writer, timeout=self.release_timeout)
             # Close() or a clean leader exit alone cannot prove group release.
             if sys.platform == "win32":
-                verify_tree_absent(process)
+                _host().verify_tree_absent(process)
             else:
-                snapshot = _process_snapshot()
+                snapshot = _host()._process_snapshot()
                 if not snapshot:
                     raise HostError("generation child release census unavailable")
                 if sys.platform == "darwin":
@@ -427,9 +427,7 @@ class GenerationSessionMixin:
         cleanup latch and watches the inbox a rented job publishes its one job
         frame into (Plan 54 SP-3 claim 1).
         """
-        from astrid.core.execution.generic_host import BUSY_NAME
-
-        self.busy_path = support_root / BUSY_NAME
+        self.busy_path = support_root / _host().BUSY_NAME
         self.job_inbox_support_root = support_root
 
     def prepare_generation_session(
@@ -648,6 +646,16 @@ class GenerationSessionMixin:
         return {key: value for key, value in network_admission.items()
                 if key not in {"task_id", "attempt_id", "fence", "network_nonce", "allowed_routes"}}
 
+    def _bind_local_machine(self, terminal: dict[str, Any], inputs: Mapping[str, Any], machine_policy: Any,
+                            capability_id: str, engine_preparation: Any) -> None:
+        """Record the local managed machine for a local managed-pack job, if any."""
+        if machine_policy is not None or capability_id != "vibecomfy.run":
+            return
+        terminal["machine"] = _host()._local_machine(inputs)
+        if engine_preparation is not None:
+            terminal["machine"].update(placement="managed", machine="local",
+                id=engine_preparation.root, device=engine_preparation.visibility if engine_preparation.visibility is not None else "auto")
+
     def _run_generation_session(
         self, *, record: CapabilityRecord, task_id: str, task_data: Mapping[str, Any],
         inputs: Mapping[str, Any], output_root: Path, attempt: Path, managed_token: AdmissionToken,
@@ -685,8 +693,6 @@ class GenerationSessionMixin:
         Eligibility is observed outside claim/attempt custody and rechecked at
         claim; this never claims, so no attempt fence or lease is touched.
         """
-        from astrid.core.execution.generic_host import _claim_field, _configured_claim_target, _is_withdrawn
-
         if not self._uses_task_waits():
             return None
         if self._shutdown.is_set():
@@ -695,7 +701,7 @@ class GenerationSessionMixin:
             if not self.capabilities:
                 self.discover()
             capability_ids = sorted(r.id for r in self._preflight(full_remotion=False)
-                                    if r.ready and not _is_withdrawn(r))
+                                    if r.ready and not _host()._is_withdrawn(r))
         # An empty list means all capabilities to Runtime, never no authority.
         if not capability_ids:
             self._shutdown.wait(max(0.0, timeout_seconds))
@@ -705,15 +711,15 @@ class GenerationSessionMixin:
         wake.set()
         try:
             result = self.client.wait_for_work(executor_id=self.executor_id, capability_ids=capability_ids,
-                target=_configured_claim_target(), timeout_seconds=max(0.0, min(25.0, timeout_seconds)))
-            if self._shutdown.is_set() or _claim_field(result, "reason") == "shutdown":
+                target=_host()._configured_claim_target(), timeout_seconds=max(0.0, min(25.0, timeout_seconds)))
+            if self._shutdown.is_set() or _host()._claim_field(result, "reason") == "shutdown":
                 return False
-            hints = _claim_field(result, "capability_ids")
+            hints = _host()._claim_field(result, "capability_ids")
             if hints is None:
                 hints = capability_ids
             if not isinstance(hints, list) or any(cap not in capability_ids for cap in hints):
                 raise HostError("malformed eligible-work capability hint")
-            return _claim_field(result, "available") is True
+            return _host()._claim_field(result, "available") is True
         except Exception:
             if self._shutdown.is_set():
                 return False
