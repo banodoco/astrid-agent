@@ -267,6 +267,74 @@ def test_job_naming_two_disagreeing_engines_is_refused_before_execution(tmp_path
         run_job("workflow", job_path, tmp_path / 'out')
 
 
+def _engineless_job(tmp_path):
+    """A standalone v1 workflow job naming no engine in any of the runner's three sources.
+
+    A shipped ``execution`` keeps the entry description (the third source) out of the runner's
+    choice, and the document carries neither ``admission.engine_ref`` nor ``engine``.
+    """
+    workflow = tmp_path / 'workflow.py'
+    workflow.write_text("# engine-less workflow: no engine is named anywhere\n")
+    document = {
+        "schema": "astrid.machine-job.v1", "entry": "workflow", "mode": None, "align": "trust",
+        "task_identity": "task", "attempt_identity": "attempt", "code_approvals": [],
+        "inputs": {"python": str(workflow)}, "bindings": {},
+        "execution": {"python": str(workflow)},
+    }
+    assert "admission" not in document and "engine" not in document
+    job_path = tmp_path / 'job.json'
+    job_path.write_text(json.dumps(document))
+    return document, job_path
+
+
+def _observe_every_engine(monkeypatch):
+    """Count every contributed engine's execute calls; each still runs its own real execute.
+
+    ComfyUI's real execute then dispatches to its run; that run alone is stood in, so no engine
+    install is needed and a job that wrongly reaches an engine completes instead of failing there.
+    """
+    monkeypatch.setattr("astrid.packs.vibecomfy.local_job.run_dispatched_job",
+                        lambda job: {"outputs": []})
+    seen = []
+    for name, engine in entries.engine_table().items():
+        real = engine.execute
+        monkeypatch.setattr(engine, "execute", lambda job, name=name, real=real: seen.append(
+            (name, job["engine"], job["entry"])) or real(job))
+    return seen
+
+
+def test_engineless_standalone_job_defaults_to_comfyui_and_executes_once(tmp_path, monkeypatch):
+    """An engine-less standalone v1 local job (``trusted=False``) still runs, on ComfyUI.
+
+    Nothing binds this document to a worker, so the explicit ``comfyui`` compatibility default
+    stands (``astrid/sdk/generation.py:2460``): ComfyUI's own execute runs exactly once, under
+    the default's name, and no other engine executes.
+    """
+    _, job_path = _engineless_job(tmp_path)
+    monkeypatch.delenv(MachineJob.WORKER_DIGEST_ENV, raising=False)
+    executed = _observe_every_engine(monkeypatch)
+    assert run_job("workflow", job_path, tmp_path / 'out') == {"outputs": []}
+    assert executed == [("comfyui", "comfyui", "workflow")], "the default must reach ComfyUI once"
+
+
+def test_engineless_controller_bound_job_is_refused_before_any_execution(tmp_path, monkeypatch):
+    """The same engine-less document, bound by the controller, fails closed (``trusted=True``).
+
+    The transport exports the digest of the document it ships (runpod ``machine.py``); a bound
+    worker job that names no engine is refused before any engine executes or writes output. Only
+    the binding differs from the standalone case above.
+    """
+    document, job_path = _engineless_job(tmp_path)
+    monkeypatch.setenv(MachineJob.WORKER_DIGEST_ENV, MachineJob.worker_digest(document))
+    executed = _observe_every_engine(monkeypatch)
+    out = tmp_path / 'out'
+    out.mkdir()
+    with pytest.raises(JobInputError, match="no admitted generation.engine"):
+        run_job("workflow", job_path, out)
+    assert executed == [], "the refused worker job reached an engine execute"
+    assert not any(out.iterdir()), "the refused worker job produced output"
+
+
 STUB_PACKS = Path(__file__).resolve().parents[1] / "fixtures" / "engines"
 
 

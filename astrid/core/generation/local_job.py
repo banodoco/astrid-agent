@@ -188,11 +188,16 @@ def _run_job(entry: str, job: dict[str, Any], out: str | Path, *, mode: str | No
 
 def _selected_engine(job: dict[str, Any], described: dict[str, Any] | None, *,
                      trusted: bool) -> tuple[str, Any]:
-    """The admitted generation.engine for this job, refused before any execution when absent.
+    """The one generation.engine for this job, from its admission, its document or its entry.
 
-    A controller-bound worker job (``trusted``) must carry its engine: an absent one is refused
-    rather than silently defaulting to ComfyUI, which is how a legacy worker document that dropped
-    ``policy["engine"]`` used to run the wrong engine. A standalone v1 local job keeps the default.
+    An engine absent from all three sources is not refused universally; the trust scope decides.
+    ``trusted=True`` (a controller-bound worker job) must carry its engine: an absent one is refused
+    before any execution rather than silently defaulting to ComfyUI, which is how a legacy worker
+    document that dropped ``policy["engine"]`` used to run the wrong engine. ``trusted=False`` (a
+    standalone v1 local job) is not refused: it retains the explicit ``"comfyui"`` compatibility
+    default, matching ``astrid/sdk/generation.py:2460``, where the SDK prepares only ComfyUI
+    workflows and defaults ``remote_engine`` the same way; such a document names no engine in any
+    source yet legitimately runs once on that default.
     """
     from astrid.core.generation import entries
     from astrid.core.generation.targets import canonical_engine
