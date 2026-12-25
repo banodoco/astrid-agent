@@ -206,6 +206,58 @@ def test_listen_propagates_a_missing_row(capsys, monkeypatch) -> None:
     assert gemini.calls == []
 
 
+def _failing_ffmpeg(failure: Exception) -> Any:
+    """A ``subprocess.run`` stand-in that fails ffmpeg but lets ffprobe through."""
+    real_run = subprocess.run
+
+    def run(argv, *args, **kwargs):
+        if Path(argv[0]).name == "ffmpeg":
+            raise failure
+        return real_run(argv, *args, **kwargs)
+
+    return run
+
+
+@needs_ffmpeg
+def test_listen_reports_unavailable_when_ffmpeg_cannot_start(tmp_path: Path, capsys, monkeypatch) -> None:
+    src = _audio(tmp_path / "sfx.flac")
+    client = _FakeClient({"M-aud": _audio_row(src)})
+    gemini = _FakeGemini()
+    monkeypatch.setattr(
+        domain_media.subprocess, "run",
+        _failing_ffmpeg(FileNotFoundError(2, "No such file or directory", "ffmpeg")),
+    )
+
+    rc, out = _run_listen(client, gemini, ["listen", "--project", "P", "M-aud", "--json"],
+                          capsys, monkeypatch)
+    envelope = json.loads(out)
+
+    assert rc == 1 and envelope["ok"] is False
+    assert envelope["error"]["code"] == "unavailable"
+    assert gemini.calls == []
+    assert _verbs(client) == ["show", "read_bytes"]
+
+
+@needs_ffmpeg
+def test_listen_reports_unavailable_when_ffmpeg_times_out(tmp_path: Path, capsys, monkeypatch) -> None:
+    src = _audio(tmp_path / "sfx.flac")
+    client = _FakeClient({"M-aud": _audio_row(src)})
+    gemini = _FakeGemini()
+    monkeypatch.setattr(
+        domain_media.subprocess, "run",
+        _failing_ffmpeg(subprocess.TimeoutExpired(["ffmpeg"], 600)),
+    )
+
+    rc, out = _run_listen(client, gemini, ["listen", "--project", "P", "M-aud", "--json"],
+                          capsys, monkeypatch)
+    envelope = json.loads(out)
+
+    assert rc == 1 and envelope["ok"] is False
+    assert envelope["error"]["code"] == "unavailable"
+    assert gemini.calls == []
+    assert _verbs(client) == ["show", "read_bytes"]
+
+
 def test_listen_requires_a_ref(capsys) -> None:
     client = _FakeClient({})
     with pytest.raises(SystemExit) as excinfo:
