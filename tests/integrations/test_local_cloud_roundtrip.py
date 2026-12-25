@@ -31,13 +31,11 @@ from __future__ import annotations
 
 import hashlib
 import importlib
-import io
 import json
 from pathlib import Path
 from typing import Any
 
 import pytest
-from PIL import Image
 
 from astrid.core.execution import managed_service
 from astrid.core.execution.generic_host import GenericPackHost
@@ -172,23 +170,25 @@ def _without_remotion(monkeypatch: pytest.MonkeyPatch) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _local_image(monkeypatch: pytest.MonkeyPatch, out: Path) -> Path:
-    """Generate one image on this machine through the real ``generate_image`` action.
+def _local_clip(monkeypatch: pytest.MonkeyPatch, out: Path) -> Path:
+    """Generate one clip on this machine through the real ``generate_video`` action.
 
-    Only the local VibeComfy workflow is a double: it writes a real PNG the way
-    the pinned engine would, and the action's own manifest and publication run.
+    Only the local VibeComfy workflow is a double: it writes a real, playable
+    mp4 the way the pinned engine would, and the action's own manifest and
+    publication run for real.
     """
-    produced = out / "images" / "local_000.png"
+    produced = out / "videos" / "local_000.mp4"
     produced.parent.mkdir(parents=True, exist_ok=True)
-    produced.write_bytes(_png_bytes((16, 16)))
+    _ffmpeg("-f", "lavfi", "-i", "testsrc=size=160x90:rate=10:duration=1",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an", str(produced))
     monkeypatch.setattr(VibeComfyBackend, "prepare_catalog_workflow",
                         lambda self, entry, mode, params, resolve_target=False: (_Workflow(), None, None))
     monkeypatch.setattr(VibeComfyBackend, "_run_workflow",
                         lambda self, workflow, schema_provider=None: _WorkflowResult(produced))
     monkeypatch.setenv("ASTRID_INTERNAL_INVOCATION", "1")
-    run = importlib.import_module("astrid.packs.generation.actions.generate_image.run")
+    run = importlib.import_module("astrid.packs.generation.actions.generate_video.run")
     result = run.generate_core([
-        "--model", "z-image", "--mode", "t2i", "--execution", "local",
+        "--model", "ltx-2.3", "--mode", "t2v", "--execution", "local",
         "--prompt", "a lantern in fog", "--seed", "7", "--out", str(out),
     ])
     return Path(result.image_paths[0])
@@ -252,12 +252,12 @@ def test_local_generation_then_rented_render_reopens_the_same_project(tmp_path, 
 
     # 1. Local generation: a clip produced by this machine's installed engine.
     out = tmp_path / "local-gen"
-    image = _local_image(monkeypatch, out)
+    clip = _local_clip(monkeypatch, out)
     manifest = json.loads((out / "manifest.json").read_text())
-    image_asset = project.store(image.read_bytes(), media_type="image/png")
-    project.place("local-image", image_asset, track="V1", clip_type="image", at=0, hold=1)
-    project.receipt(kind="generation.generate_image", execution="local", media_id=image_asset["media_id"],
-                    digest=image_asset["content_sha256"], outbound=[])
+    clip_asset = project.store(clip.read_bytes(), media_type="video/mp4")
+    project.place("local-clip", clip_asset, track="V1", clip_type="media", at=0, hold=1)
+    project.receipt(kind="generation.generate_video", execution="local", media_id=clip_asset["media_id"],
+                    digest=clip_asset["content_sha256"], outbound=[])
     before = project.revision()
     project.save()
 
@@ -273,20 +273,22 @@ def test_local_generation_then_rented_render_reopens_the_same_project(tmp_path, 
     assert hashlib.sha256(video).hexdigest() == facts["digest"].removeprefix("sha256:")
     row = next(row for row in payload["outputs"] if row.get("role") == "result")
     project.receipt(kind="rendering.render", destination="rented", digest=row["digest"], outbound=[])
+    project.save()
 
     # 3. Restart: the project reopens and the combination still resolves.
     reopened = project.reopen()
     assert reopened.revision() == before, "a render never mutates the saved revision"
-    assert reopened.assets["local-image"]["content_sha256"] == image_asset["content_sha256"]
+    assert reopened.assets["local-clip"]["content_sha256"] == clip_asset["content_sha256"]
     _reopened_values, reopened_authority = _prepare_managed_render_inputs(
         {"timeline_ref": "main", "destination": "rented", "output_name": "mixed.mp4"},
         project=PROJECT, _client=reopened.admission_runtime())
-    assert reopened_authority["parent_content_digest"][:32] in json.dumps(reopened.config)
-    assert reopened.config["clips"][0]["asset"] == "local-image"
+    # The pinned revision is unchanged by the round trip and the restart.
+    assert reopened_authority["parent_content_digest"] == authority["parent_content_digest"]
+    assert reopened.config["clips"][0]["asset"] == "local-clip"
 
-    # Counts and identity: one generated image, one settled render, no managed transfer.
-    assert manifest["outputs"][0]["content_hash"] == reopened.assets["local-image"]["content_sha256"]
-    assert [row["kind"] for row in reopened.receipts] == ["generation.generate_image", "rendering.render"]
+    # Counts and identity: one generated clip, one settled render, no managed transfer.
+    assert manifest["outputs"][0]["content_hash"] == "sha256:" + reopened.assets["local-clip"]["content_sha256"]
+    assert [row["kind"] for row in reopened.receipts] == ["generation.generate_video", "rendering.render"]
     assert all(row["outbound"] == [] for row in reopened.receipts)
 
 
@@ -322,10 +324,11 @@ def test_rented_generation_then_local_render_reopens_the_same_project(tmp_path, 
     payload, video = _settled_video(runtime)
     assert payload["result"]["renderer_selection"]["selector"] == "rendering.ffmpeg"
     assert payload["result"]["renderer_selection"]["chosen_by"] == "host"
-    assert host.render_rental is None  # a local destination never rents
+    assert "rented_render" not in payload["result"]  # a local destination never rents
     row = next(row for row in payload["outputs"] if row.get("role") == "result")
     assert row["filename"] == "mixed.mp4"
     project.receipt(kind="rendering.render", destination="local", digest=row["digest"], outbound=[])
+    project.save()
 
     # 3. Restart: the project reopens and the combination still resolves.
     reopened = project.reopen()

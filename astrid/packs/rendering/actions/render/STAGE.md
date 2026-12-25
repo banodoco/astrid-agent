@@ -224,6 +224,14 @@ refuses `range`, `profile`, `delivery_audio`, `review`, backend configuration
 and element resources before any transfer, because the worker child does not
 carry them.
 
+**Mixing destinations in one project.** A project may render some cuts locally
+and others on the rented worker; the destination is chosen per render and the two
+never conflict. A render reads the frozen timeline and never writes it, so the
+project's revision and its media identities are unchanged afterwards. Reopening
+the project after a restart resolves the same timeline, the same media and the
+same digest-pinned render plan, so a local cut and its rented counterpart can be
+compared like for like.
+
 ## Inputs
 
 | Name            | Type   | Required | Description |
