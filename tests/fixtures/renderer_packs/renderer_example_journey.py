@@ -270,30 +270,24 @@ def serve(work: Path) -> None:
     # must publish the production Remotion launch proof itself: there is no
     # separate ``--defer-remotion-validation`` host launch to carry it, and a
     # proof runner that only supplies environment variables cannot qualify.
-    # Mirror tests/helpers/remotion_validation: one standalone context, an
-    # absolute Node, and no loader or interpreter-startup overrides (which the
-    # runtime refuses; ``environment()`` above injects PYTHONDONTWRITEBYTECODE).
-    from astrid.core.env_vars import ASTRID_NODE_EXECUTABLE
-    from astrid.core.rendering.remotion_runtime import prepare_remotion_validation
-    from tests.helpers.remotion_validation import _LOADER_INTERPRETER_OVERRIDES
+    #
+    # Use the product's own launch path (``_prepare_render_validation``), not a
+    # single ``standalone`` context: the render is dispatched to a *worker*
+    # child, so the artifact must carry the exact worker projection the host
+    # will hand it. A lone ``{"standalone": ...}`` context (what
+    # tests/helpers/remotion_validation uses for an in-process render) fails the
+    # worker with ``worker Remotion readiness context is unavailable: missing or
+    # invalid launch validation``.
+    from astrid.core.rendering import remotion_runtime
+    from astrid.sdk.host_bootstrap import _prepare_render_validation
 
-    validation_environment = {
-        name: value for name, value in os.environ.items()
-        if not name.startswith(("DYLD_", "LD_"))
-        and name not in _LOADER_INTERPRETER_OVERRIDES
-        and name != "PYTHONDONTWRITEBYTECODE"
-    }
-    validation_environment[ASTRID_NODE_EXECUTABLE] = str(
-        Path(validation_environment[ASTRID_NODE_EXECUTABLE]).expanduser().resolve(strict=True))
-    reference = prepare_remotion_validation(
-        artifact_directory=work / "remotion-validation",
-        host_environment=validation_environment,
-        python_executable=sys.executable,
-        launch_id=secrets.token_hex(16),
-        contexts={"standalone": dict(validation_environment)},
-    )
-    os.environ.update(validation_environment)
-    os.environ.update(reference)
+    validation_environment = dict(os.environ)
+    launch = _prepare_render_validation(ROOT, validation_environment, work / "runtime-support",
+        sys.executable, (ROOT / "astrid/packs/rendering", ROOT / "astrid/packs/hello_renderer"))
+    assert launch is not None, "the proof run could not qualify its Remotion runtime"
+    os.environ.update({name: validation_environment[name]
+                       for name in remotion_runtime._REF_ENV_KEYS
+                       if name in validation_environment})
     daemon = new_runtime_daemon(work / "realm", support_root=work / "support",
                                 authoring_profile="astrid").start()
     host = None
