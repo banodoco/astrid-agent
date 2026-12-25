@@ -14,10 +14,12 @@ startup error, after admission, when the installation is otherwise ready.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
 import shutil
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Protocol, TYPE_CHECKING
+from typing import Any, Callable, Mapping, Protocol, Sequence, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from astrid.packs.runpod.prepared_task import PreparedWorkerSelection
@@ -1663,6 +1665,75 @@ def select_generation_target(target: str, *, repo=None, runpod_owner: RunPodGene
         argv = ['astrid', 'generate', 'targets', '--placement', selector]
         raise generation_error(exc, target=snapshot,
             fixes=[{'argv': argv, 'scope': 'read_only', 'details': {'guidance': exc.fix}}]) from exc
+
+
+MACHINE_WORK_SCHEMA = "astrid.machine-work.v1"
+
+
+def _machine_asset_value(asset: Mapping[str, Any], field: str) -> Any:
+    """A manifest row's non-empty value for ``field``, or None when it declares nothing."""
+    value = asset.get(field)
+    return value if value is not None and not (isinstance(value, str) and not value) else None
+
+
+def machine_work_plan(*, entry: str | None, engine: str, platform: str,
+                      assets: Sequence[Mapping[str, Any]] = (),
+                      installed: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """What one job makes its machine download and install, from declarations only.
+
+    ``assets`` are the job manifest's rows — the same rows ``astrid generate
+    align`` fetches on the machine; ``installed`` is the claim's installation
+    receipt snapshot, or None before a machine has one. The row's own
+    declaration and the recipe's packaged model lock decide provenance: a
+    declared model is priced for download when it names a source or the lock
+    pins that exact destination, and its digest and size fall back to the lock's
+    pin. One that names no source at all cannot be fetched on a locked machine,
+    so it is refused here — with the same ``missing_model`` readiness the local
+    path raises — before any claim is made.
+
+    Reads declarations only: no machine observation, no network and no write,
+    so it is safe (and cheap) before a paid claim and a warm job re-reads its
+    own claim instead of asking the machine.
+    """
+    from .asset_gaps import asset_readiness
+    from .engine_contracts import EngineError
+    from .engine_recipe import load_recipe, load_recipe_model_lock
+
+    recipe = load_recipe(engine, platform)
+    try:
+        locked = {row.destination: row for row in load_recipe_model_lock(engine, platform).models}
+    except (EngineError, OSError, ValueError):
+        locked = {}
+    rows, absent = [], []
+    for asset in assets:
+        name, subdir = asset.get("name"), asset.get("subdir") or ""
+        destination = f"{subdir}/{name}" if subdir not in ("", ".") else str(name)
+        pinned = locked.get(destination)
+        url = _machine_asset_value(asset, "url") or (pinned.url if pinned is not None else None)
+        size = _machine_asset_value(asset, "size")
+        if size is None:
+            size = _machine_asset_value(asset, "size_bytes")
+        if size is None and pinned is not None:
+            size = pinned.bytes
+        if url is None and pinned is None:
+            absent.append(destination)
+            continue
+        rows.append({"name": str(name), "subdir": subdir, "destination": destination, "url": url,
+                     "sha256": _machine_asset_value(asset, "sha256") or (pinned.sha256 if pinned is not None else None),
+                     "size": int(size or 0)})
+    if absent:
+        raise GenerationReadinessError(asset_readiness(entry, models=sorted(set(absent))))
+    # The statement is what the workflow needs; whether this claim already has a
+    # machine is observation, so it stays out of the digest a warm job re-reads.
+    statement = {
+        "schema": MACHINE_WORK_SCHEMA, "entry": entry, "engine": engine, "platform": platform,
+        "download": {"models": rows, "bytes": sum(row["size"] for row in rows)},
+        "install": {"sources": [source.name for source in recipe.sources]},
+    }
+    plan = {**statement, "install": {**statement["install"], "installed": installed is not None}}
+    plan["digest"] = "sha256:" + hashlib.sha256(
+        json.dumps(statement, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return plan
 
 
 def require_generation_target_readiness(entry: Any, mode: str, client: Any) -> None:

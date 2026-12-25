@@ -2762,3 +2762,56 @@ def test_remote_storage_refusal_renders_only_bounded_capacity_facts(tmp_path, co
     assert str(caught.value) == message
     assert caught.value.code == (code if code == 'insufficient_storage' else None)
     assert getattr(caught.value, 'details', {}) == counts
+
+
+# ----------------------------------------------------------------------------
+# Plan 54 SP-23: the host states the job's download/install work before the claim
+# ----------------------------------------------------------------------------
+
+
+def test_a_job_needing_an_absent_model_is_refused_before_the_claim_is_paid(machine_case, monkeypatch):
+    """The host prices the manifest from the recipe/model lock; an unfetchable row refuses there."""
+    from astrid.core.generation import preflight
+
+    c = machine_case
+    _claim_machine(c)
+    creates, execs = c.creates, len(c.pod.exec_log)
+    monkeypatch.setattr(rm, "_job_manifest_rows",
+                        lambda *a, **k: ({"name": "absent.safetensors", "subdir": "vae"},))
+    monkeypatch.setattr(c.host, "acquire",
+                        lambda *a, **k: pytest.fail("the job acquired a machine it could not provision"))
+    with pytest.raises(preflight.GenerationReadinessError) as caught:
+        c.machine.claim(c.job())
+    issues = caught.value.readiness["issues"]
+    assert [issue["code"] for issue in issues] == ["missing_model"]
+    assert issues[0]["details"]["model"] == "vae/absent.safetensors"
+    assert "astrid generate align" in issues[0]["message"]
+    # Nothing was claimed and nothing was asked of the machine.
+    assert c.creates == creates and len(c.pod.exec_log) == execs
+
+
+def test_a_warm_claim_records_the_job_work_once_and_never_asks_the_machine(machine_case, monkeypatch):
+    """A warm job re-reads the claim's own statement instead of checking the machine."""
+    c = machine_case
+    _claim_machine(c)
+    asset = {"name": "qwen3vl_8b_int8_convrot.safetensors", "subdir": "text_encoders"}
+    monkeypatch.setattr(rm, "_job_manifest_rows", lambda *a, **k: (asset,))
+    statement = c.machine._require().installation.work_plan((asset,))
+    assert statement["download"]["bytes"] > 0 and statement["digest"].startswith("sha256:")
+
+    first = c.job(1)
+    run_on_machine(c.machine, first, destination=first.scratch / "outputs", cancelled=lambda: False,
+                   sleep=lambda s: None)
+    work = c.read()["lease"]["preparation"]["work"]
+    assert work == {"digest": statement["digest"], "download_bytes": statement["download"]["bytes"],
+                    "models": 1}
+
+    jobs, execs = len(c.pod.job_log), list(c.pod.exec_log)
+    second = c.job(2)
+    run_on_machine(c.machine, second, destination=second.scratch / "outputs", cancelled=lambda: False,
+                   sleep=lambda s: None)
+    # Confirmed once per claim: the warm job still runs (its own job and reset) and
+    # leaves the claim's statement unchanged.
+    assert len(c.pod.job_log) == jobs + 2 and c.read()["lease"]["preparation"]["work"] == work
+    # And the machine was never asked about the asset: no command names its file.
+    assert asset["name"] not in " ".join(execs + c.pod.exec_log)

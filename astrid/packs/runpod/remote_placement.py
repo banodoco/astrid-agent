@@ -213,6 +213,22 @@ class RunPodInstallation:
             raise RemotePlacementError("installation differs from the accepted recipe/model/source tuple")
         return plan
 
+    def work_plan(self, manifest_rows: Sequence[Mapping[str, Any]] = (), *,
+                  installed: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """What a job on this accepted installation makes the machine download and install.
+
+        Re-checks the accepted tuple (recipe, model lock, source pins), then
+        prices the job's manifest rows against the packaged model lock and the
+        claim's installation receipt. Declarations only: it observes no machine
+        and starts no paid step, so a caller may run it before the claim to
+        refuse a workflow it could not provision.
+        """
+        from astrid.core.generation import preflight
+
+        self.plan()
+        return preflight.machine_work_plan(entry=None, engine=self.engine, platform=self.platform,
+                                           assets=manifest_rows, installed=installed)
+
     def model_bytes(self, manifest_rows: Sequence[Mapping[str, Any]] = ()) -> int:
         """Bytes the volume must have free: the job manifest's rows only, never the whole model lock.
 
