@@ -1535,6 +1535,11 @@ def test_generate_facade_maps_contract_failures_and_openai_route(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    # The explicit openai/cloud execution resolves its provider credential before
+    # dispatch; no request is ever sent, so dummy keys satisfy the precondition
+    # without changing any assertion.
+    monkeypatch.setenv("FAL_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     astrid = _import_public_module()
     sdk = importlib.import_module("astrid.sdk")
     from astrid.core.generation import GENERATION_RESULT_KEY
@@ -1695,6 +1700,10 @@ def test_generate_video_reconstructs_typed_result_from_generation_payload(
 ) -> None:
     """``astrid.generate.video(...)`` must return a typed ``GenerationResult``
     with ``.video_paths``, ``.path``, and ``.run_dir`` populated."""
+    # The cloud path resolves its provider credential before dispatch; the mocked
+    # invoke below never sends anything, so a dummy key satisfies the precondition
+    # without changing any assertion.
+    monkeypatch.setenv("FAL_KEY", "test-key")
     astrid = _import_public_module()
     sdk = importlib.import_module("astrid.sdk")
     from astrid.core.generation import GENERATION_RESULT_KEY
@@ -1774,6 +1783,10 @@ def test_generate_facade_rejects_missing_generation_result_key_for_image(
 ) -> None:
     """When the executor payload lacks ``GENERATION_RESULT_KEY`` entirely,
     the facade must raise ``CapabilityRuntimeError`` with the key name."""
+    # The cloud path resolves its provider credential before dispatch; the mocked
+    # invoke below never sends anything, so a dummy key satisfies the precondition
+    # without changing any assertion.
+    monkeypatch.setenv("FAL_KEY", "test-key")
     astrid = _import_public_module()
     sdk = importlib.import_module("astrid.sdk")
     from astrid.core.generation import GENERATION_RESULT_KEY
@@ -1808,6 +1821,10 @@ def test_generate_facade_rejects_non_mapping_payload(
 ) -> None:
     """When the executor ``raw_result`` is not a mapping, the facade
     must raise ``CapabilityRuntimeError``."""
+    # The cloud path resolves its provider credential before dispatch; the mocked
+    # invoke below never sends anything, so a dummy key satisfies the precondition
+    # without changing any assertion.
+    monkeypatch.setenv("FAL_KEY", "test-key")
     astrid = _import_public_module()
     sdk = importlib.import_module("astrid.sdk")
 
@@ -1840,6 +1857,10 @@ def test_generate_facade_rejects_non_mapping_generation_payload(
 ) -> None:
     """When the executor payload is not a mapping, the facade must raise
     ``CapabilityRuntimeError`` with a clear message."""
+    # The cloud path resolves its provider credential before dispatch; the mocked
+    # invoke below never sends anything, so a dummy key satisfies the precondition
+    # without changing any assertion.
+    monkeypatch.setenv("FAL_KEY", "test-key")
     astrid = _import_public_module()
     sdk = importlib.import_module("astrid.sdk")
 
@@ -1872,6 +1893,10 @@ def test_generate_facade_handles_from_dict_on_minimal_payload(
 ) -> None:
     """Even a minimal GenerationResult dict (no image_paths, no model_actual)
     should be reconstructable via ``from_dict()``."""
+    # The cloud path resolves its provider credential before dispatch; the mocked
+    # invoke below never sends anything, so a dummy key satisfies the precondition
+    # without changing any assertion.
+    monkeypatch.setenv("FAL_KEY", "test-key")
     astrid = _import_public_module()
     sdk = importlib.import_module("astrid.sdk")
     from astrid.core.generation import GENERATION_RESULT_KEY
@@ -1932,6 +1957,10 @@ def test_generate_facade_handles_error_generation_result(
     """When the executor returns an ok GenerationResult payload but the
     nested GenerationResult has an error, the facade must still reconstruct
     it without raising."""
+    # The cloud path resolves its provider credential before dispatch; the mocked
+    # invoke below never sends anything, so a dummy key satisfies the precondition
+    # without changing any assertion.
+    monkeypatch.setenv("FAL_KEY", "test-key")
     astrid = _import_public_module()
     sdk = importlib.import_module("astrid.sdk")
     from astrid.core.contracts.exec_error import ExecError
@@ -1985,6 +2014,10 @@ def test_generate_facade_rejects_str_generation_result_value(
 ) -> None:
     """When ``GENERATION_RESULT_KEY`` value is a string (not a dict or
     GenerationResult), the facade must raise ``CapabilityRuntimeError``."""
+    # The cloud path resolves its provider credential before dispatch; the mocked
+    # invoke below never sends anything, so a dummy key satisfies the precondition
+    # without changing any assertion.
+    monkeypatch.setenv("FAL_KEY", "test-key")
     astrid = _import_public_module()
     sdk = importlib.import_module("astrid.sdk")
     from astrid.core.generation import GENERATION_RESULT_KEY
@@ -2122,6 +2155,10 @@ def test_image_explicit_mode_validated_against_model(
     tmp_path: Path,
 ) -> None:
     """An explicit mode that the model supports passes validation."""
+    # The cloud path resolves its provider credential before dispatch; the mocked
+    # invoke below never sends anything, so a dummy key satisfies the precondition
+    # without changing any assertion.
+    monkeypatch.setenv("FAL_KEY", "test-key")
     astrid = _import_public_module()
     sdk = importlib.import_module("astrid.sdk")
     fake_invoke, seen = _make_success_invoke(astrid, tmp_path)
@@ -2211,6 +2248,10 @@ def test_image_explicit_execution_validated_against_backends(
     tmp_path: Path,
 ) -> None:
     """An explicit execution that matches the available backends passes."""
+    # The cloud path resolves its provider credential before dispatch; the mocked
+    # invoke below never sends anything, so a dummy key satisfies the precondition
+    # without changing any assertion.
+    monkeypatch.setenv("FAL_KEY", "test-key")
     astrid = _import_public_module()
     sdk = importlib.import_module("astrid.sdk")
     fake_invoke, seen = _make_success_invoke(astrid, tmp_path)
