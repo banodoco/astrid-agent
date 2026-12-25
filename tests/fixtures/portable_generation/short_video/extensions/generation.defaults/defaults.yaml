@@ -1,0 +1,6 @@
+api: 1
+summary: Offers the portable short-video tool as the video.t2v default.
+example: astrid generate defaults
+effects: none
+defaults:
+  - {kind: video, mode: t2v, entry: short_video, priority: 50}

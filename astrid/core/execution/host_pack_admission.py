@@ -27,6 +27,52 @@ _FROZEN_RENDER_TARGETS = frozenset(
 )
 
 
+def _verified_project_element_keys(
+    snapshot: Mapping[str, Any], task_data: Mapping[str, Any] | None,
+) -> set[tuple[str, str, str, str]]:
+    """Selection keys of frozen ``CARRIER`` rows that still verify as admitted project elements.
+
+    A film clip may name a project element that travels inside the frozen
+    snapshot's ``app[CARRIER]`` rather than a host-discovered filesystem pack.
+    Only a row that revalidates through the scoped document-object port exempts
+    its exact reference; a missing or tampered row keeps failing closed through
+    ordinary discovery (``inventory`` + ``_require_renderer_origin``).
+    """
+    from astrid.core.element import project_packs
+    from astrid.core.rendering.project_elements import selection_key, selections
+
+    config = snapshot.get("config") if isinstance(snapshot, Mapping) else None
+    if not isinstance(config, Mapping):
+        return set()
+    project_id = task_data.get("project_id") if isinstance(task_data, Mapping) else None
+    verified: set[tuple[str, str, str, str]] = set()
+    for row in selections(config):
+        if not isinstance(row, Mapping):
+            continue
+        if project_id is not None and row.get("project") != project_id:
+            continue
+        ref = row.get("reference")
+        try:
+            project_packs.admitted_element_snapshot_descriptor(
+                row["realm"], row["project"], ref, row["verified"], row["snapshot"])
+            verified.add(selection_key(ref))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return verified
+
+
+def _is_verified_project_element(
+    element: Mapping[str, Any], verified: set[tuple[str, str, str, str]],
+) -> bool:
+    """Whether a film clip's ``elementRef`` names a still-verified admitted project element."""
+    from astrid.core.rendering.project_elements import selection_key
+
+    try:
+        return selection_key(element) in verified
+    except (KeyError, TypeError):
+        return False
+
+
 def selected_pack_map(host, record, *, task_data: Mapping[str, Any] | None = None) -> dict[str, dict[str, str]]:
     """M2-05 resource-selection seam: live roots for the selected dependency closure.
 
@@ -92,6 +138,7 @@ def selected_pack_map(host, record, *, task_data: Mapping[str, Any] | None = Non
             if not isinstance(clips, list):
                 raise ValueError("clips must be an array")
             if film:
+                verified_elements = _verified_project_element_keys(snapshot, task_data)
                 owners = set()
                 for clip in clips:
                     element = clip.get("elementRef") if isinstance(clip, Mapping) else None
@@ -99,6 +146,11 @@ def selected_pack_map(host, record, *, task_data: Mapping[str, Any] | None = Non
                         owner = element.get("packId") if isinstance(element, Mapping) else None
                         if not isinstance(owner, str) or not owner:
                             raise ValueError("film element has no pack owner")
+                        # An admitted project element travels in the frozen
+                        # CARRIER, not a discovered filesystem pack; every
+                        # other owner keeps the inventory custody gate.
+                        if _is_verified_project_element(element, verified_elements):
+                            continue
                         owners.add(owner)
             else:
                 matches = [clip for clip in clips if isinstance(clip, Mapping) and clip.get("id") == inputs.get("clip")]

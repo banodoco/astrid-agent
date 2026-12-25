@@ -19,6 +19,7 @@ from astrid.core.pack.discovery import discover_pack_metadata
 from astrid.core.pack.identity import pack_digest
 from astrid.core.pack.imports import admit_renderer_source
 from astrid.packs.rendering.actions.render import task_adapter
+from tests.core import test_project_packs
 from tests.packs.rendering.test_python_element_adapter import _write_pack
 from tests.test_generic_host import FakeRuntime
 
@@ -186,3 +187,91 @@ def test_film_admission_does_not_widen_unbound_or_other_actions(film_host):
     assert host._selected_pack_map(record, task_data=unbound) == ordinary
     other = SimpleNamespace(id="rendering.timeline_prepare_import", definition=record.definition)
     assert host._selected_pack_map(other, task_data=claim) == ordinary
+
+
+# --- R325.1: an admitted project element is a film owner carried inside the
+# frozen snapshot (``app[CARRIER]``), not a host-discovered filesystem pack.
+# The exemption is per exact verified reference; any other ``elementRef`` and
+# any missing or tampered CARRIER row keeps failing closed through the
+# ordinary inventory + renderer-origin custody gates.
+
+configured_project_pack = test_project_packs.configured
+
+
+def _admitted_project_element(configured, project_id):
+    """One real admitted project element and the frozen config that carries it."""
+    import base64
+
+    from astrid.core.element import project_packs
+    from astrid.core.rendering import project_elements
+
+    test_project_packs.seed(project_id)
+    record = project_packs.admit_project_pack("realm", project_id)["elements"][0]
+    ref = {key: record["descriptor"][key] for key in ("packId", "kind", "id", "revision")}
+
+    def verified_document(project, pin):
+        row = copy.deepcopy(configured.rows[project, pin["document_id"]])
+        return {"pin": pin, "document": {**row, "project_id": project}}
+
+    def verified_object(project, pin, object_id):
+        row = configured.rows[project, pin["document_id"]]
+        descriptor = next(a["snapshot_object"] for a in row["content"]["admissions"]
+                          if a["snapshot_object"]["object_id"] == object_id)
+        data = configured.media.objects[project, object_id]
+        return {**descriptor, "bytes_base64": base64.b64encode(data).decode("ascii")}
+
+    client = SimpleNamespace(documents=configured, media=configured.media)
+    client.get_project_verified_document = verified_document
+    client.get_project_verified_document_object = verified_object
+    config = {"clips": [{"id": "film-element", "clipType": "effect-layer", "track": "video",
+                         "from": 0, "to": 1, "elementRef": ref}]}
+    return ref, project_elements.resolve_project_elements(config, project=project_id, client=client)
+
+
+def _claim_for_config(world, config, *, project_id):
+    snapshot = {"config": config, "registry": {"assets": {}}}
+    payload = json.dumps(snapshot, sort_keys=True).encode()
+    digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+    world.runtime.objects[digest[7:]] = payload
+    return {"id": "film-task", "attempt_id": "film-attempt", "fence": 1,
+            "capability": "rendering.render", "project_id": project_id,
+            "input_object_ids": [digest], "spec": {"spec": {"inputs": {
+                "timeline_snapshot_ref": {"digest": digest, "source_kind": "revision"},
+                "timeline_authority": {"project_id": project_id, "timeline_id": "film-timeline",
+                                       "parent_revision_id": "film-revision", "config_version": 1},
+            }}}}
+
+
+def test_film_claim_exempts_verified_project_element_carrier(film_host, configured_project_pack):
+    world = film_host
+    ref, config = _admitted_project_element(configured_project_pack, "film-project")
+    claim = _claim_for_config(world, config, project_id="film-project")
+    selected = world.host._selected_pack_map(world.record, task_data=claim)
+    assert set(selected) == {"rendering"}
+    assert ref["packId"] not in selected
+
+
+@pytest.mark.parametrize("failure", ["tampered", "unlisted", "absent", "other-project"])
+def test_film_claim_refuses_unverified_project_element(
+    film_host, configured_project_pack, failure,
+):
+    import base64
+
+    from astrid.core.rendering.project_elements import CARRIER
+
+    world = film_host
+    ref, config = _admitted_project_element(configured_project_pack, "film-project")
+    project_id = "film-project"
+    if failure == "tampered":
+        row = config["app"][CARRIER][0]
+        row["snapshot"] = {**row["snapshot"],
+                           "bytes_base64": base64.b64encode(b"tampered").decode("ascii")}
+    elif failure == "unlisted":
+        config["clips"][0]["elementRef"] = {**ref, "revision": "sha256:" + "0" * 64}
+    elif failure == "absent":
+        config["app"].pop(CARRIER)
+    else:
+        project_id = "other-project"
+    claim = _claim_for_config(world, config, project_id=project_id)
+    with pytest.raises(HostError, match="is not discovered"):
+        world.host._selected_pack_map(world.record, task_data=claim)
