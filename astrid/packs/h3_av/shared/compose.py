@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import wave
 import zipfile
 from array import array
 from contextlib import contextmanager
+from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
@@ -2184,6 +2186,196 @@ def _validate_bridge_generated_coverage(preparation: Mapping[str, Any], video: P
             raise CompositionError("bridge generated audio is short; no PCM padding is allowed")
 
 
+# ---------------------------------------------------------------------------
+# Per-pass provenance and exact ownership on the world clock.
+#
+# Passes sample on retimed (stretched, padded) clocks. Whatever the request
+# keeps is owned by the source, so after the last inverse has returned the
+# world length, kept pictures and samples are restored from the source bytes.
+# A pass output is never a witness for a kept span, however closely it matches.
+# ---------------------------------------------------------------------------
+_PIN = re.compile(r"(?:sha256:)?[0-9a-f]{64}|[0-9a-f]{40}")
+_TRANSFORM_FIELDS = ("provider", "wire_type", "at", "time_map", "exactness")
+
+
+def _canonical_digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _row_digest(row: Mapping[str, Any]) -> str:
+    return _canonical_digest({key: value for key, value in row.items() if key != "digest"})
+
+
+def pass_receipt_rows(passes: Sequence[Mapping[str, Any]], *, source_sha256: str,
+                      transforms: Mapping[str, Sequence[Mapping[str, Any]]] | None = None) -> list[dict[str, Any]]:
+    """One receipt row per declared pass: seed, settings, inputs, transforms and their pins.
+
+    ``passes`` are the compiled pass records (``id``, ``init``, ``sampling``).
+    A pass without ``init`` reads the source canvas; otherwise it reads an
+    earlier pass's output. Every transform names the media-socket declaration
+    it ran under and the pin of the provider code that ran.
+    """
+    transforms = dict(transforms or {})
+    if not isinstance(source_sha256, str) or not _PIN.fullmatch(source_sha256):
+        raise CompositionError("pass receipt needs the source digest")
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for record in passes:
+        ident = record.get("id") if isinstance(record, Mapping) else None
+        if not isinstance(ident, str) or not ident or ident in seen:
+            raise CompositionError("pass receipt needs a unique non-empty id for every pass")
+        sampling = record.get("sampling")
+        seed = sampling.get("seed") if isinstance(sampling, Mapping) else None
+        if type(seed) is not int or seed < 0:
+            raise CompositionError(f"{ident}: pass receipt needs the pass's integer seed")
+        init = record.get("init")
+        if init is None:
+            inputs = [{"role": "canvas", "owner": "source", "sha256": source_sha256}]
+        elif isinstance(init, Mapping) and init.get("pass") in seen:
+            inputs = [{"role": "init", "owner": f"pass:{init['pass']}", "output": init.get("output")}]
+        else:
+            raise CompositionError(f"{ident}: init must name an earlier pass")
+        rows.append({"id": ident, "seed": seed,
+                     "settings": {key: value for key, value in sampling.items() if key != "seed"},
+                     "inputs": inputs,
+                     "transforms": [dict(item) for item in transforms.pop(ident, ())]})
+        seen.add(ident)
+    if transforms:
+        raise CompositionError(f"transforms name unknown passes: {sorted(transforms)}")
+    for row in rows:
+        row["digest"] = _row_digest(row)
+    check_pass_rows(rows)
+    return rows
+
+
+def check_pass_rows(rows: Any) -> list[Mapping[str, Any]]:
+    """Refuse pass rows that were edited, reordered or lack a transform pin."""
+    if not isinstance(rows, list) or not rows:
+        raise CompositionError("a pass receipt needs at least one pass row")
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, Mapping) or set(row) != {"id", "seed", "settings", "inputs", "transforms", "digest"}:
+            raise CompositionError("a pass row needs exactly id, seed, settings, inputs, transforms and digest")
+        ident = row["id"]
+        if not isinstance(ident, str) or not ident or ident in seen:
+            raise CompositionError("pass rows need unique non-empty ids")
+        if type(row["seed"]) is not int or row["seed"] < 0:
+            raise CompositionError(f"{ident}: seed must be a non-negative integer")
+        if not isinstance(row["settings"], Mapping) or not isinstance(row["inputs"], list) or not row["inputs"]:
+            raise CompositionError(f"{ident}: a pass row needs its settings and inputs")
+        for item in row["inputs"]:
+            owner = item.get("owner") if isinstance(item, Mapping) else None
+            if owner == "source":
+                if not isinstance(item.get("sha256"), str) or not _PIN.fullmatch(item["sha256"]):
+                    raise CompositionError(f"{ident}: a source input needs its digest")
+            elif not (isinstance(owner, str) and owner.startswith("pass:") and owner[5:] in seen):
+                raise CompositionError(f"{ident}: an input must be the source or an earlier pass")
+        if not isinstance(row["transforms"], list):
+            raise CompositionError(f"{ident}: transforms must be a list")
+        for item in row["transforms"]:
+            if (not isinstance(item, Mapping) or any(not isinstance(item.get(field), str) for field in _TRANSFORM_FIELDS)
+                    or not isinstance(item.get("pin"), str) or not _PIN.fullmatch(item["pin"])):
+                raise CompositionError(f"{ident}: every transform needs its declaration and a pinned provider")
+        if row["digest"] != _row_digest(row):
+            raise CompositionError(f"{ident}: pass row digest does not match its content")
+        seen.add(ident)
+    return rows
+
+
+def _runs(indices: Sequence[int]) -> list[list[int]]:
+    runs: list[list[int]] = []
+    for index in sorted(indices):
+        if runs and index == runs[-1][1]:
+            runs[-1][1] += 1
+        else:
+            runs.append([index, index + 1])
+    return runs
+
+
+@dataclass(frozen=True)
+class WorldComposition:
+    """Frames and samples on the world clock, plus who owns each kept span."""
+
+    frames: tuple[bytes, ...]
+    samples: bytes | None
+    ownership: dict[str, Any]
+
+
+def restore_world_clock(*, clock: Any, picks: Sequence[int], pass_frames: Sequence[bytes],
+                        source_frames: Sequence[bytes], kept_frames: Sequence[int] = (),
+                        pass_samples: bytes | None = None, source_samples: bytes | None = None,
+                        kept_samples: Sequence[Sequence[int]] = (), channels: int = 1,
+                        path: str = "world") -> WorldComposition:
+    """Return the world-length clip with kept content restored from the source.
+
+    ``picks`` is the last inverse, already chained through every earlier map;
+    ``clock`` is the composed clock it inverts. Generated positions come from
+    the final pass's frames at those picks. Kept frames (canvas frames) and
+    kept sample ranges ``[start, end)`` (per-channel sample indices) are copied
+    from ``source_*`` after that inverse, so whatever the passes did to them,
+    including a corrupted intermediate pixel or sample, cannot reach delivery.
+    """
+    try:
+        picks = clock.check_inverse(list(picks), path=f"{path}.picks")
+    except ValueError as exc:
+        raise CompositionError(str(exc)) from exc
+    if len(pass_frames) != len(clock.reads):
+        raise CompositionError(f"{path}: the final pass has {len(pass_frames)} frames for {len(clock.reads)} sampled slots")
+    if len(source_frames) != clock.canvas_frames:
+        raise CompositionError(f"{path}: the source has {len(source_frames)} frames for a {clock.canvas_frames}-frame world clock")
+    first = clock.canvas_frames - len(picks)
+    kept = sorted(set(kept_frames))
+    if any(type(frame) is not int or not first <= frame < clock.canvas_frames for frame in kept):
+        raise CompositionError(f"{path}: kept frames must be integer world frames in [{first}, {clock.canvas_frames})")
+    recovered = [pass_frames[pick] for pick in picks]
+    if any(len(frame) != len(source_frames[first + index]) for index, frame in enumerate(recovered)):
+        raise CompositionError(f"{path}: a pass frame differs in size from the source picture")
+    kept_set = set(kept)
+    frames = tuple(source_frames[first + index] if first + index in kept_set else frame
+                   for index, frame in enumerate(recovered))
+    ownership: dict[str, Any] = {
+        "first_frame": first, "frames": len(frames),
+        "video": [{"frames": span, "owner": "source",
+                   "sha256": _frames_digest(source_frames[span[0]:span[1]])} for span in _runs(kept)],
+        "audio": []}
+    samples = None
+    if pass_samples is not None or source_samples is not None or kept_samples:
+        if pass_samples is None or source_samples is None:
+            raise CompositionError(f"{path}: audio needs both the source and the final pass samples")
+        width = channels * 2
+        if type(channels) is not int or channels < 1 or len(pass_samples) != len(source_samples) or len(source_samples) % width:
+            raise CompositionError(f"{path}: source and pass samples must be equal whole {channels}-channel 16-bit frames")
+        total = len(source_samples) // width
+        spans = [list(span) for span in kept_samples]
+        spans.sort()
+        if any(len(span) != 2 or type(span[0]) is not int or type(span[1]) is not int or not 0 <= span[0] < span[1] <= total
+               for span in spans) or any(a[1] > b[0] for a, b in zip(spans, spans[1:])):
+            raise CompositionError(f"{path}: kept sample ranges must be ordered, disjoint and inside {total} samples")
+        out = bytearray(pass_samples)
+        for start, end in spans:
+            out[start * width:end * width] = source_samples[start * width:end * width]
+            ownership["audio"].append({"samples": [start, end], "owner": "source", "channels": channels,
+                                       "sha256": hashlib.sha256(source_samples[start * width:end * width]).hexdigest()})
+        samples = bytes(out)
+    return WorldComposition(frames, samples, ownership)
+
+
+def _frames_digest(frames: Sequence[bytes]) -> str:
+    digest = hashlib.sha256()
+    for frame in frames:
+        digest.update(len(frame).to_bytes(8, "big"))
+        digest.update(frame)
+    return digest.hexdigest()
+
+
+def build_pass_receipt(rows: Sequence[Mapping[str, Any]], ownership: Mapping[str, Any]) -> dict[str, Any]:
+    """The portable pass receipt composition records beside the candidate."""
+    check_pass_rows(list(rows))
+    return {"kind": "h3_av_pass_receipt", "schema_version": 1, "passes": [dict(row) for row in rows],
+            "ownership": json.loads(json.dumps(ownership))}
+
+
 def compose_candidate(
     *,
     preparation: Mapping[str, Any],
@@ -2192,11 +2384,20 @@ def compose_candidate(
     baseline: str | Path | None = None,
     out_dir: str | Path,
     preservation_evidence: Mapping[str, Any] | None = None,
+    pass_receipt: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compose one candidate and publish custody plus preservation evidence."""
+    """Compose one candidate and publish custody plus preservation evidence.
+
+    ``pass_receipt`` (see ``build_pass_receipt``) is validated and recorded
+    in the manifest so verification and later readers need no compiled graph.
+    """
 
     if preparation.get("status") == "orchestration_only":
         raise CompositionError("orchestration-only preparation cannot be composed; use a compiled pass preparation")
+    if pass_receipt is not None:
+        if not isinstance(pass_receipt, Mapping) or pass_receipt.get("kind") != "h3_av_pass_receipt":
+            raise CompositionError("pass receipt is not an H3 pass receipt")
+        check_pass_rows(pass_receipt.get("passes"))
     if preparation.get("status") == "requires_resolution":
         raise CompositionError("cannot compose a request whose mask schedule requires resolution")
     if preparation.get("status") != "prepared":
@@ -2387,6 +2588,7 @@ def compose_candidate(
                 "candidate": candidate_coverage,
             },
             "provenance": dict(provenance) if isinstance(provenance, Mapping) else {},
+            **({"pass_receipt": json.loads(json.dumps(pass_receipt))} if pass_receipt is not None else {}),
             "status": "composed",
         }
         manifest_path = destination / "composition-manifest.json"
@@ -2395,4 +2597,5 @@ def compose_candidate(
         return manifest
 
 
-__all__ = ["CompositionError", "compose_candidate", "_probe", "_sample_digest"]
+__all__ = ["CompositionError", "WorldComposition", "build_pass_receipt", "check_pass_rows", "compose_candidate",
+           "pass_receipt_rows", "restore_world_clock", "_probe", "_sample_digest"]

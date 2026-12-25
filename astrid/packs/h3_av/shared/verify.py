@@ -7,11 +7,13 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from .compose import (
     CompositionError,
     _audio_witness,
+    _frames_digest,
+    check_pass_rows,
     _exact_delivery_owners,
     _guard_unprepared_static_permissions,
     _mask_segment_evidence,
@@ -264,6 +266,89 @@ def _verify_provenance(preparation: Mapping[str, Any], composition: Mapping[str,
             raise VerificationError("composition asset provenance does not match preparation")
 
 
+def _verify_pass_receipt(composition: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The pass receipt composition recorded, checked against the composed source."""
+    receipt = composition.get("pass_receipt")
+    if receipt is None:
+        return None
+    if not isinstance(receipt, Mapping) or receipt.get("kind") != "h3_av_pass_receipt":
+        raise VerificationError("composition pass receipt is not an H3 pass receipt")
+    try:
+        rows = check_pass_rows(receipt.get("passes"))
+    except CompositionError as exc:
+        raise VerificationError(str(exc)) from exc
+    source = composition.get("source")
+    source_sha = source.get("sha256") if isinstance(source, Mapping) else None
+    for row in rows:
+        for item in row["inputs"]:
+            if item["owner"] == "source" and source_sha is not None and item["sha256"] != source_sha:
+                raise VerificationError(f"{row['id']}: pass input is not the composed source")
+    ownership = receipt.get("ownership")
+    if not isinstance(ownership, Mapping):
+        raise VerificationError("pass receipt has no ownership record")
+    for stream in ("video", "audio"):
+        for run in ownership.get(stream, ()):
+            if not isinstance(run, Mapping) or run.get("owner") != "source":
+                raise VerificationError(f"kept {stream} owned by {run.get('owner') if isinstance(run, Mapping) else run!r} "
+                                        "cannot be exact; only the source can own a kept span")
+    return receipt
+
+
+def verify_world_ownership(ownership: Mapping[str, Any], *, source_frames: Sequence[bytes],
+                           final_frames: Sequence[bytes], source_samples: bytes | None = None,
+                           final_samples: bytes | None = None) -> dict[str, Any]:
+    """Prove every kept frame and sample in the final clip is the source's bytes.
+
+    ``final_frames`` start at ``ownership['first_frame']``. The expected bytes
+    always come from the source, and the digests the receipt recorded must be
+    reproduced from it, so a pass output (however it was produced or how
+    closely it matches) is never accepted as the witness of a kept span.
+    """
+    if not isinstance(ownership, Mapping):
+        raise VerificationError("ownership record is missing")
+    first, count = ownership.get("first_frame"), ownership.get("frames")
+    if type(first) is not int or type(count) is not int or first < 0 or len(final_frames) != count:
+        raise VerificationError("final clip does not have the frame range the receipt declares")
+    checked = {"video": [], "audio": []}
+    for run in ownership.get("video", ()):
+        if not isinstance(run, Mapping):
+            raise VerificationError("kept frame record is malformed")
+        span = run.get("frames")
+        if run.get("owner") != "source":
+            raise VerificationError(f"kept frames owned by {run.get('owner')!r} cannot be exact; only the source can own a kept span")
+        if (not isinstance(span, list) or len(span) != 2 or type(span[0]) is not int or type(span[1]) is not int
+                or not first <= span[0] < span[1] <= first + count or span[1] > len(source_frames)):
+            raise VerificationError("kept frame range is outside the final clip")
+        expected = list(source_frames[span[0]:span[1]])
+        if _frames_digest(expected) != run.get("sha256"):
+            raise VerificationError(f"kept frames {span} do not match the source digest the receipt recorded")
+        for frame in range(*span):
+            if final_frames[frame - first] != source_frames[frame]:
+                raise VerificationError(f"kept frame {frame} is not byte-identical to the source")
+        checked["video"].append(list(span))
+    for run in ownership.get("audio", ()):
+        if not isinstance(run, Mapping):
+            raise VerificationError("kept sample record is malformed")
+        if run.get("owner") != "source":
+            raise VerificationError(f"kept samples owned by {run.get('owner')!r} cannot be exact; only the source can own a kept span")
+        if source_samples is None or final_samples is None:
+            raise VerificationError("kept samples need the source and the final samples")
+        channels, span = run.get("channels"), run.get("samples")
+        if (type(channels) is not int or channels < 1 or not isinstance(span, list) or len(span) != 2
+                or type(span[0]) is not int or type(span[1]) is not int or not 0 <= span[0] < span[1]):
+            raise VerificationError("kept sample range is malformed")
+        width = channels * 2
+        expected = source_samples[span[0] * width:span[1] * width]
+        if len(expected) != (span[1] - span[0]) * width or len(final_samples) < span[1] * width:
+            raise VerificationError("kept sample range is outside the final clip")
+        if hashlib.sha256(expected).hexdigest() != run.get("sha256"):
+            raise VerificationError(f"kept samples {span} do not match the source digest the receipt recorded")
+        if final_samples[span[0] * width:span[1] * width] != expected:
+            raise VerificationError(f"kept samples {span} are not byte-identical to the source")
+        checked["audio"].append(list(span))
+    return {"status": "source_owned_byte_identical", "owner": "source", **checked}
+
+
 def verify_candidate(
     *,
     preparation: Mapping[str, Any],
@@ -294,6 +379,7 @@ def verify_candidate(
     if composition.get("status") != "composed":
         raise VerificationError("composition is not settled")
     _verify_provenance(preparation, composition)
+    pass_receipt = _verify_pass_receipt(composition)
     candidate_info = composition.get("candidate")
     if not isinstance(candidate_info, Mapping):
         raise VerificationError("composition is missing candidate evidence")
@@ -478,10 +564,11 @@ def verify_candidate(
             **({"exact_delivery": exact_delivery} if exact_delivery is not None else {}),
         },
         "provenance": composition.get("provenance", {}),
+        **({"pass_receipt": pass_receipt} if pass_receipt is not None else {}),
         "coverage": actual_coverage,
         "lifecycle": {"prepared": True, "composed": True, "verified": True},
         "status": "verified",
     }
 
 
-__all__ = ["VerificationError", "verify_candidate"]
+__all__ = ["VerificationError", "verify_candidate", "verify_world_ownership"]
