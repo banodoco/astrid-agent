@@ -61,12 +61,15 @@ class TargetRuntimeClient:
     history entry once instead of polling it.
     """
 
-    def __init__(self, client: ComfyTargetClient) -> None:
+    def __init__(self, client: ComfyTargetClient, *, on_event: Any = None) -> None:
         self.client = client
         self.server_url = client.http_origin
         self.rejection: dict[str, Any] | None = None
         # This attempt's subscription, opened before the prompt is submitted.
         self.events: ComfyEventStream | None = None
+        # The run's observer: every event read on that subscription — each
+        # progress step, each preview — is handed to it as it arrives.
+        self.on_event = on_event
 
     async def _post_prompt(self, prompt: dict[str, Any]) -> Any:
         self._subscribe_before_submit()
@@ -82,21 +85,23 @@ class TargetRuntimeClient:
     def _subscribe_before_submit(self) -> None:
         """Open the event socket, or leave this attempt on the history poll."""
         try:
-            self.events = self.client.open_event_stream()
+            self.events = self.client.open_event_stream(on_event=self.on_event)
         except Exception:  # noqa: BLE001 -- a route with no socket keeps the history poll
             self.events = None
 
-    async def await_prompt_completion(self, prompt_id: str, *, deadline: float) -> None:
+    async def await_prompt_completion(self, prompt_id: str, *, deadline: float, on_event: Any = None) -> None:
         """Return once the engine announces this prompt's terminal event.
 
-        Every read on the subscription is bounded by ``deadline``. A caller
-        whose attempt has no subscription gets ``PushUnavailable`` and polls
-        the engine's history instead.
+        Every event read on the way is handed to ``on_event`` — this call's
+        observer, else the one this attempt was opened with — so the caller
+        follows the run instead of hearing only that it ended. Every read is
+        bounded by ``deadline``. A caller whose attempt has no subscription
+        gets ``PushUnavailable`` and polls the engine's history instead.
         """
         stream = self.events
         if stream is None:
             raise _push_unavailable("no engine event subscription was opened before this prompt")
-        await asyncio.to_thread(stream.wait_for_prompt, prompt_id, deadline=deadline)
+        await asyncio.to_thread(stream.wait_for_prompt, prompt_id, deadline=deadline, on_event=on_event)
 
     async def history(self, prompt_id: str) -> Any:
         return await asyncio.to_thread(self.client.history, prompt_id)

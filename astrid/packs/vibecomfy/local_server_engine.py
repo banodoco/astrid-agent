@@ -591,9 +591,14 @@ def run_local_server(
     retries_left = 1 if attested else 0
     try:
         os.environ.update(pins)
+        from astrid.core.generation.progress import write_event
         while True:
             client = ComfyTargetClient(ComfyTarget(url, "attached"))
-            runtime_client = TargetRuntimeClient(client)
+            # ComfyUI's own progress and preview events reach the caller through
+            # this attempt's subscription: each step lands in the progress file
+            # the host forwards, so the command line, the SDK and the App follow
+            # the job instead of only learning that it ended.
+            runtime_client = TargetRuntimeClient(client, on_event=write_event)
             provider = _live_preflight(bundle, run_inputs, url, destination, client=client,
                                        target_custody=custody, prepared_models=prepared_models,
                                        submit_first=attested)

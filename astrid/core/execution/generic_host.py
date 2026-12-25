@@ -1091,10 +1091,12 @@ def _generation_job_frame(*, record: CapabilityRecord, task_data: Mapping[str, A
     This is SP-3's per-job command: the payload ``invoke_capability`` writes for a
     per-invocation worker — the admitted definition, the job's inputs, the
     admission and the result file the job must write — plus the job's own log
-    directory. Handing it to ``_ManagedGenerationChildAdapter.invoke`` is the
-    whole cost of starting a warm job; no interpreter is started for it. The
-    child runs it in-process and writes ``result_path``, so the host reads one
-    result contract whichever route ran.
+    directory and the progress file this job publishes to. Handing it to
+    ``_ManagedGenerationChildAdapter.invoke`` is the whole cost of starting a
+    warm job; no interpreter is started for it. The child runs it in-process and
+    writes ``result_path``, so the host reads one result contract whichever
+    route ran — and one progress contract too: the per-invocation worker is
+    launched with the same file named in its environment.
     """
     return {
         "remotion_host_fd": None,
@@ -1114,6 +1116,7 @@ def _generation_job_frame(*, record: CapabilityRecord, task_data: Mapping[str, A
         "admission": _json_safe(admission),
         "result_path": str(Path(attempt) / ".astrid-capability-result.json"),
         "log_dir": str(attempt),
+        "progress_path": str(Path(attempt) / ".astrid-progress.json"),
     }
 
 

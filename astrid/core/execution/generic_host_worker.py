@@ -364,6 +364,28 @@ def _job_streams(log_dir: str | os.PathLike[str] | None):
         os.close(saved[1])
 
 
+@contextmanager
+def _job_progress(raw_path: Any):
+    """Name this job's progress file for its engine, then restore the parent's.
+
+    The per-invocation worker is launched with the variable already set; the
+    retained interpreter serves many jobs, so each job binds its own file here
+    and the next job cannot inherit the last one's.
+    """
+    if not isinstance(raw_path, str) or not raw_path:
+        yield
+        return
+    previous = os.environ.get("ASTRID_PROGRESS_PATH")
+    os.environ["ASTRID_PROGRESS_PATH"] = raw_path
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("ASTRID_PROGRESS_PATH", None)
+        else:
+            os.environ["ASTRID_PROGRESS_PATH"] = previous
+
+
 def _run_generation_session() -> int:
     """Serve generation jobs on this retained interpreter until the host closes it.
 
@@ -412,7 +434,7 @@ def _run_generation_session() -> int:
                                              "error": "generation job payload is not an object"})
             continue
         try:
-            with _job_streams(payload.get("log_dir")):
+            with _job_streams(payload.get("log_dir")), _job_progress(payload.get("progress_path")):
                 returncode = _run_payload(payload)
         except BaseException:
             import traceback
