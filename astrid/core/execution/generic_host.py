@@ -58,6 +58,7 @@ from runtime_protocol.dirfd import filesystem as filesystem
 from runtime_protocol.errors import ConflictError
 
 from astrid.core.execution import execution_contract_helpers as _contract_helpers
+from astrid.core.execution import local_engine_fence
 from astrid.core.execution import machine_host_custody as _machine_host_custody
 from astrid.core.execution import optional_packages as _optional_packages
 from astrid.core.execution.execution_contract_helpers import (
@@ -6560,11 +6561,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
         # Every later successful registration republishes its current identity.
         self._ready_marker_path: Path | None = None
         self._ready_marker_context: dict[str, Any] = {}
-        # Set by the host entrypoint.  Unresolved-cleanup notes are recorded
-        # here so that `astrid doctor` can show them from another process.
-        # The record itself never gates admission; a clean-up failure that
-        # follows a local managed job's reported result does, through
-        # ``_local_engine_fence`` below.
+        # Set by the host entrypoint; `astrid doctor` reads these unresolved-cleanup notes.
         self.cleanup_latch_path: Path | None = None
         self.evidence_status_path: Path | None = None
         self._evidence_observation_binding: dict[str, Any] = {}
@@ -6584,10 +6581,6 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
         # Queued tasks already reported as unclaimable, as (task_id, reason).
         self._reported_blocked_claims: dict[str, str] = {}
         self._last_cleanup_receipt: dict[str, Any] | None = None
-        # The local managed engine's own fence, set when a job's clean-up could
-        # not be confirmed after its result was reported.  It lives on the
-        # accounting owner so every serving slot refuses the next job.
-        self._local_engine_fence: str | None = None
         # Handoff observes the real claim/registration/attempt/settlement path.
         # The condition is held only while checking the gate and publishing
         # counters; Runtime and provider RPCs always happen after it is released.
@@ -6950,38 +6943,6 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
         if self.cleanup_latch_path is not None:
             write_cleanup_latch(self.cleanup_latch_path, notes=list(self._unresolved_task_scopes),
                                 since=datetime.now(timezone.utc).isoformat(timespec="seconds"))
-
-    def _fence_local_engine_after_result(self, reason: str) -> None:
-        """Fence the next job after a clean-up failure that followed the result.
-
-        The local managed job's result is already durable at the Runtime by the
-        time ``ManagedEnginePreparation.close`` runs, so the doubt is neither
-        withdrawn nor re-run as that job's failure.  What it means is that this
-        machine cannot be shown clean: the preparation kept the installation
-        lock because its owned command or prompt drainage was never confirmed, so
-        a later job that prepared here could run against, or mutate, an
-        installation whose last job never drained.  The control plane's answer is
-        that no further local managed job is served from this host until it is
-        restarted or the installation is recovered explicitly.  ``astrid
-        doctor`` keeps showing the same doubt through the cleanup latch; this
-        fence is what stops the next job.
-        """
-        note = reason or "local managed clean-up failed after the result was reported"
-        owner = self._handoff_accounting_owner
-        if getattr(owner, "_local_engine_fence", None) is None:
-            owner._local_engine_fence = note
-
-    def _local_engine_fence_reason(self) -> str | None:
-        """Why this host serves no further local managed job, or ``None``."""
-        return getattr(self._handoff_accounting_owner, "_local_engine_fence", None)
-
-    def _refuse_fenced_local_engine(self) -> None:
-        fence = self._local_engine_fence_reason()
-        if fence is not None:
-            raise HostError(
-                f"local managed engine is fenced: {fence}; restart the host or "
-                "recover the installation before the next job"
-            )
 
     def _cleanup_ephemeral_attempt_or_latch(self, root: Path) -> None:
         """Delete one owned root; on failure record the doubt and re-raise."""
@@ -11317,10 +11278,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             return False
         if policy.get("kind", "local") != "local":
             return False
-        # A job whose clean-up after its result could not be confirmed fences the
-        # installation: refuse the next job by name rather than prepare an engine
-        # whose last job never drained.
-        self._refuse_fenced_local_engine()
+        local_engine_fence.refuse_if_fenced(self)
         try:
             if "idle_timeout_s" in policy:
                 idle_seconds(DEFAULT_IDLE_SECONDS, requested=policy["idle_timeout_s"])
@@ -13804,8 +13762,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                         cleanup_errors.append(f"managed release: {exc}")
             try:
                 if engine_preparation is not None:
-                    engine_preparation.close(execution_root=root / "outputs",
-                        worker_drained=command_cleanup_error is None and not bool(self._active_processes))
+                    engine_preparation.close(execution_root=root / "outputs", worker_drained=command_cleanup_error is None and not bool(self._active_processes))
             except Exception as exc:
                 retain_attempt = True
                 # Keep the live lock object reachable. Releasing it while an
@@ -13817,8 +13774,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                     retained = self._uncertain_engine_preparations = []
                 retained.append(engine_preparation)
                 self._latch_cleanup_uncertainty("managed preparation cleanup is unconfirmed")
-                self._fence_local_engine_after_result(
-                    f"managed preparation clean-up is unconfirmed: {type(exc).__name__}")
+                local_engine_fence.fence_after_result(self, f"managed preparation clean-up is unconfirmed: {type(exc).__name__}")
                 cleanup_errors.append(f"managed preparation release: {exc}")
             try:
                 if session_hold is not None:
