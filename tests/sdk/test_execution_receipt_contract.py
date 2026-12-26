@@ -96,10 +96,10 @@ def _rented(root: Path, *, fetched: dict | None = None, outcome: str = SETTLED,
     )
 
 
-def _local(root: Path, *, result: dict | None = None, outcome: str = SETTLED,
+def _local(*, result: dict | None = None, outcome: str = SETTLED,
            request: dict = REQUEST) -> dict:
     return local_job.execution_receipt(
-        result, out=root, request=request, task_identity=TASK_ID,
+        result, request=request, task_identity=TASK_ID,
         attempt_identity=ATTEMPT_ID, outcome=outcome,
     )
 
@@ -109,7 +109,7 @@ def _receipts(root: Path) -> dict[str, dict]:
     _publish(root)
     return {
         RENTED_TRANSPORT: _rented(root, fetched=_rented_fetched(root)),
-        LOCAL_TRANSPORT: _local(root, result=_local_result(root)),
+        LOCAL_TRANSPORT: _local(result=_local_result(root)),
     }
 
 
@@ -222,7 +222,7 @@ def test_content_digest_equality_is_pinned(tmp_path) -> None:
     manifest = _local_result(tmp_path)
     receipts = {
         RENTED_TRANSPORT: _rented(tmp_path, fetched=_rented_fetched(tmp_path)),
-        LOCAL_TRANSPORT: _local(tmp_path, result=manifest),
+        LOCAL_TRANSPORT: _local(result=manifest),
     }
     for name in OUTPUTS:
         produced = (tmp_path / name).read_bytes()
@@ -233,22 +233,56 @@ def test_content_digest_equality_is_pinned(tmp_path) -> None:
             row = next(entry for entry in receipt["outputs"] if entry["path"] == name)
             assert row["size_bytes"] == len(produced)
 
-    # Replacing the bytes moves the digest: two different outputs can never
-    # collapse onto one identity.
+    # Replacing the bytes moves their digest: two different outputs can never
+    # collapse onto one identity. The local transport records the digest its
+    # run verified at the store boundary and never reads the bytes again
+    # (RS1.12), so the same manifest still settles with the same identity even
+    # though the file on disk has changed.
     changed = tmp_path / OUTPUTS[0]
     changed.write_bytes(changed.read_bytes() + b"!")
     assert content_digest(changed.read_bytes()) != _digests(receipts[RENTED_TRANSPORT])[OUTPUTS[0]]
-    # The manifest that declared the old bytes can no longer settle.
-    with pytest.raises(ExecutionReceiptError, match="content_hash"):
-        _local(tmp_path, result=manifest)
+    assert _digests(_local(result=manifest))[OUTPUTS[0]] == _digests(receipts[LOCAL_TRANSPORT])[OUTPUTS[0]]
 
 
-def test_local_manifest_hash_must_match_the_bytes_it_declares(tmp_path) -> None:
+def test_local_receipt_adopts_the_runs_verified_declarations(tmp_path) -> None:
+    """RS1.12: the local receipt never re-reads output bytes.
+
+    The run that produced the manifest verified every published output against
+    its declaration at the store boundary (``validate_result_manifest``), then
+    moved those bytes into place. Composing the receipt touches no output bytes:
+    here the bytes are gone and the receipt is unchanged.
+    """
     _publish(tmp_path)
     manifest = _local_result(tmp_path)
-    manifest["outputs"][0]["content_hash"] = "sha256:" + "0" * 64
+    for name in OUTPUTS:
+        (tmp_path / name).unlink()
+    receipt = _local(result=manifest)
+    assert _digests(receipt) == {row["path"]: row["content_hash"] for row in manifest["outputs"]}
+    assert receipt == normalize_execution_receipt(receipt)
+
+
+def test_local_receipt_requires_each_output_to_declare_a_content_hash(tmp_path) -> None:
+    _publish(tmp_path)
+    manifest = _local_result(tmp_path)
+    del manifest["outputs"][0]["content_hash"]
     with pytest.raises(ExecutionReceiptError, match="content_hash"):
-        _local(tmp_path, result=manifest)
+        _local(result=manifest)
+
+
+def test_local_result_none_receipt_needs_a_non_publishing_outcome(tmp_path) -> None:
+    """RS1.13: the documented ``result=None`` local-receipt path.
+
+    A run that published no result manifest passes ``result=None``; the receipt
+    then carries no outputs, which the shared contract accepts only for a
+    non-publishing outcome. With the default ``settled`` outcome — the only one
+    ``run_owned_action`` composes — it is refused rather than silently empty.
+    """
+    _publish(tmp_path)
+    receipt = _local(result=None, outcome=NOT_FETCHED)
+    assert receipt["outputs"] == []
+    assert receipt == normalize_execution_receipt(receipt)
+    with pytest.raises(ExecutionReceiptError, match=SETTLED):
+        _local(result=None)
 
 
 @pytest.mark.parametrize("outcome", sorted(EXECUTION_LIFECYCLE_OUTCOMES))
@@ -260,7 +294,7 @@ def test_lifecycle_outcomes_are_one_contract(tmp_path, outcome) -> None:
             tmp_path, fetched=_rented_fetched(tmp_path) if published else None, outcome=outcome,
         ),
         LOCAL_TRANSPORT: _local(
-            tmp_path, result=_local_result(tmp_path) if published else None, outcome=outcome,
+            result=_local_result(tmp_path) if published else None, outcome=outcome,
         ),
     }
     for transport, receipt in receipts.items():

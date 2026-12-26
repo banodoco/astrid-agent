@@ -89,7 +89,8 @@ def job_harness(tmp_path, monkeypatch):
         if state['fail']:
             raise ValueError('job failed')
         # The job's result manifest declares the outputs a local receipt may carry;
-        # each row's content_hash is re-checked against the bytes under output_root.
+        # the receipt records each row's declared content_hash without re-reading
+        # the bytes, whose one hash-check is the run's store boundary (RS1.12).
         out = Path(args[1])
         payload = b'job output\n'
         (out / 'outputs').mkdir(parents=True, exist_ok=True)

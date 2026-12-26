@@ -17,7 +17,7 @@ class _RunState(TypedDict):
     failure: NotRequired[BaseException]
 
 
-def execution_receipt(result: Mapping[str, Any] | None, *, out: Path, request: Any = None,
+def execution_receipt(result: Mapping[str, Any] | None, *, request: Any = None,
                       task_identity: str, attempt_identity: str | None = None,
                       outcome: str = SETTLED) -> dict[str, Any]:
     """Compose and validate the shared execution receipt for one local run.
@@ -26,9 +26,16 @@ def execution_receipt(result: Mapping[str, Any] | None, *, out: Path, request: A
     implementation; this is only its adapter onto the one contract in
     :mod:`astrid.sdk.execution_receipt`. ``result`` is the run's returned
     envelope, whose universal result manifest declares each published output
-    and its ``content_hash``; those declarations are re-checked against the
-    bytes on disk, so the receipt never carries a digest the local run cannot
-    prove. A run that published no result manifest passes ``result=None``.
+    and its ``content_hash``. The run verified those declarations against the
+    published bytes once at its store boundary
+    (:func:`astrid.core._shared.result_manifest.validate_result_manifest`) and
+    moved those bytes into the output root, so the receipt records them without
+    reading an output again: a warm job hashes each output exactly once.
+
+    ``result=None`` is the run that published no result manifest. It is
+    constructible only with a non-publishing ``outcome`` (``released``,
+    ``reset_failed`` or ``not_fetched``); with the default ``settled`` outcome
+    the shared contract refuses a receipt that carries no verified output.
     """
     from astrid.sdk.execution_receipt import (
         LOCAL_TRANSPORT,
@@ -40,7 +47,7 @@ def execution_receipt(result: Mapping[str, Any] | None, *, out: Path, request: A
         request,
         transport=LOCAL_TRANSPORT,
         outcome=outcome,
-        outputs=() if result is None else output_digests_from_manifest(result, output_root=out),
+        outputs=() if result is None else output_digests_from_manifest(result),
         task_id=task_identity,
         attempt_id=None if attempt_identity in (None, "", "-") else attempt_identity,
     )
@@ -68,7 +75,7 @@ def run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_i
     return {
         **result,
         "execution_receipt": execution_receipt(
-            result, out=out, request=execution_request, task_identity=task_identity,
+            result, request=execution_request, task_identity=task_identity,
             attempt_identity=attempt_identity,
         ),
     }

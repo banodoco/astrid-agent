@@ -309,42 +309,41 @@ def output_digests_from_files(
 
 
 def output_digests_from_manifest(
-    manifest: Mapping[str, Any], *, output_root: str | Path
+    manifest: Mapping[str, Any],
 ) -> tuple[ExecutionOutputDigest, ...]:
-    """Digest the outputs a universal result manifest declares.
+    """Adopt the content digests a universal result manifest declares.
 
-    The manifest's own ``content_hash`` is the producing transport's witness;
-    it must equal the digest of the bytes now on disk, so a manifest edited in
-    flight is refused here rather than silently carried into a receipt.
+    A transport whose producing run already verified these bytes against their
+    declarations at its store boundary records the declarations here instead of
+    reading every output a second time on the warm path. The local job is that
+    transport: its run re-hashes each published output through
+    :func:`astrid.core._shared.result_manifest.validate_result_manifest` when it
+    settles, then moves those same bytes into the caller's output root, so the
+    manifest is the run's own witness. Only the manifest is read; a declaration
+    that is absent or malformed is refused, and the composed receipt still
+    passes the one shared :func:`normalize_execution_receipt`.
     """
     rows = _object(manifest, "result_manifest").get("outputs")
     if not isinstance(rows, (list, tuple)) or not rows:
         raise ExecutionReceiptError("result manifest declares no outputs")
-    root = Path(output_root)
     result: list[ExecutionOutputDigest] = []
     for index, value in enumerate(rows):
-        row = _object(value, f"result_manifest.outputs[{index}]")
-        relative = _text(row.get("path"), f"result_manifest.outputs[{index}].path")
+        field = f"result_manifest.outputs[{index}]"
+        row = _object(value, field)
+        relative = _text(row.get("path"), f"{field}.path")
         if Path(relative).is_absolute() or ".." in Path(relative).parts:
-            raise ExecutionReceiptError(
-                f"result_manifest.outputs[{index}].path must be output-root relative"
-            )
-        local = root / relative
-        digest = content_digest_file(local)
+            raise ExecutionReceiptError(f"{field}.path must be output-root relative")
         declared = row.get("content_hash")
-        if declared is not None:
-            declared_text = _text(declared, f"result_manifest.outputs[{index}].content_hash")
-            if not declared_text.startswith(CONTENT_DIGEST_PREFIX):
-                declared_text = CONTENT_DIGEST_PREFIX + declared_text
-            if declared_text != digest:
-                raise ExecutionReceiptError(
-                    f"result_manifest.outputs[{index}] content_hash differs from its bytes"
-                )
+        if declared is None:
+            raise ExecutionReceiptError(f"{field} must declare content_hash")
+        digest = _text(declared, f"{field}.content_hash")
+        if not digest.startswith(CONTENT_DIGEST_PREFIX):
+            digest = CONTENT_DIGEST_PREFIX + digest
         result.append(
             ExecutionOutputDigest(
                 path=relative,
                 content_digest=digest,
-                size_bytes=local.stat().st_size,
+                size_bytes=row.get("bytes"),
             )
         )
     return tuple(result)

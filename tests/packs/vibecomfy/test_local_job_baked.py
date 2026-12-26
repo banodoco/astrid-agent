@@ -113,12 +113,17 @@ def test_baked_launch_prepares_the_image_without_bypassing_alignment(tmp_path, m
     def execute(*args, **kwargs):
         seen["execution"] = (kwargs["align"], kwargs["comfy_url"], target_inventory.POD_ALIGN.get())
         out = Path(args[1])
+        payload = b"baked-output"
         (out / "artifacts").mkdir(parents=True, exist_ok=True)
-        (out / "artifacts" / "clip.mp4").write_bytes(b"baked-output")
+        (out / "artifacts" / "clip.mp4").write_bytes(payload)
         return {
             "schema_version": 2, "kind": "vibecomfy.run", "inputs": {"workflow": str(args[0])},
+            # A real run's manifest declares every output's digest and size; the local
+            # receipt records those declarations without re-reading the bytes (RS1.12).
             "outputs": [{"path": "artifacts/clip.mp4", "name": "vibecomfy_run", "ordinal": 0,
-                         "role": "result", "is_primary": True}],
+                         "role": "result", "is_primary": True,
+                         "content_hash": "sha256:" + hashlib.sha256(payload).hexdigest(),
+                         "bytes": len(payload)}],
             "created": "2026-01-01T00:00:00+00:00", "warnings": [],
         }
 
