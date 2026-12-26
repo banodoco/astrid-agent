@@ -300,9 +300,13 @@ def _review_filters(request: RenderRequest, inputs: RenderCommandInputs, scratch
     """Draw the review UI with FFmpeg, using files for untrusted label text."""
     if "review" not in request.metadata:
         return ()
-    from astrid.packs.rendering.rendering.renderers.ffmpeg.support import picture_frames
-    from astrid.packs.rendering.rendering.renderers.ffmpeg.text import _resolve_font_path, _wrap_lines
     from PIL import ImageFont
+
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.support import picture_frames
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.text import (
+        _resolve_font_path,
+        _wrap_lines,
+    )
 
     review = json.loads(request.metadata["review"])
     width, height, fps = timeline_canvas(inputs.timeline_data)

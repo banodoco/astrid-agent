@@ -341,6 +341,19 @@ class _RuntimeOperationFailure(Protocol):
     runtime_operation: str
 
 
+def _renew_after_task_read_fault(exc, renew_progress, lease_transport_fault, lifetime, force_abort) -> bool:
+    """Renew the lease on a transport read fault; True to re-read, False after aborting."""
+    if lease_transport_fault("task_read_exception", exc):
+        try:
+            renew_progress(liveness=True)
+            return True
+        except BaseException as renew_exc:  # noqa: BLE001 - a renew fault is a lifecycle verdict
+            if lease_transport_fault("heartbeat_exception", renew_exc):
+                return True
+    force_abort("timeout" if lifetime.expired() else "lease_lost")
+    return False
+
+
 class TerminalPublicationRejected(HostError):
     """A Runtime validation/conflict response with verified nonterminal custody."""
 
@@ -11789,18 +11802,9 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                 except BaseException as exc:
                     task_read_wait = time.monotonic() - task_read_started
                     log_lease_pump_event("task_read_gate", reason="read_failed", wait_seconds=task_read_wait)
-                    if lease_transport_fault("task_read_exception", exc):
-                        # A read fault is not evidence about the lease: renew on
-                        # the same guard a served read uses, then re-read.
-                        try:
-                            renew_progress(liveness=True)
-                        except BaseException as renew_exc:
-                            if lease_transport_fault("heartbeat_exception", renew_exc):
-                                continue
-                            force_abort("timeout" if lifetime.expired() else "lease_lost")
-                            return
+                    if _renew_after_task_read_fault(
+                            exc, renew_progress, lease_transport_fault, lifetime, force_abort):
                         continue
-                    force_abort("timeout" if lifetime.expired() else "lease_lost")
                     return
                 task_read_wait = time.monotonic() - task_read_started
                 if terminal.get("publication_pending") and (

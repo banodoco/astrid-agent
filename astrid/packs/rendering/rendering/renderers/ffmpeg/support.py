@@ -1726,7 +1726,9 @@ def support(
             fade_envelope = True
             break
     # A copied picture cannot be padded with black to the end of the sound.
-    from astrid.packs.rendering.rendering.renderers.ffmpeg.command import picture_and_render_end_frames
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.command import (
+        picture_and_render_end_frames,
+    )
 
     try:
         picture_end, render_end = picture_and_render_end_frames(timeline_data)
@@ -1808,7 +1810,9 @@ def _window_reasons(request: RenderRequest, timeline_data: Mapping[str, Any]) ->
             f"frame window runs at {window.fps_rational[0]}/{window.fps_rational[1]} fps "
             f"but the timeline renders at {fps} fps"
         ]
-    from astrid.packs.rendering.rendering.renderers.ffmpeg.command import picture_and_render_end_frames
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.command import (
+        picture_and_render_end_frames,
+    )
 
     try:
         _picture_end, render_end = picture_and_render_end_frames(timeline_data)

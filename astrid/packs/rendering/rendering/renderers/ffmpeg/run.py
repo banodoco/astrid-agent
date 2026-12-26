@@ -11,7 +11,7 @@ import argparse
 import json
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack  # noqa: E402
 from dataclasses import asdict, replace
 from fractions import Fraction
 from pathlib import Path
@@ -22,7 +22,7 @@ from astrid.pack_api import load_registry
 from astrid.pack_api import write_json_atomic
 from astrid.core.media import MediaProbe, MediaProbeError, ffprobe_metadata_strict
 from astrid.core.rendering.artifacts import validate_render_result
-from astrid.core.rendering.assets import AssetMaterializer, managed_asset_digest
+from astrid.core.rendering.assets import AssetMaterializer, managed_asset_digest  # noqa: E402
 from astrid.core.rendering.contracts import SCHEMA_VERSION
 from astrid.core.rendering.contracts import AudioOwnership, RenderProfile, RenderRequest, RenderResult, SupportReport, VideoArtifact
 from astrid.core.rendering.errors import (
@@ -478,7 +478,10 @@ def _render_in_discovery_scope(
 
     outputs_dir = workspace / "outputs"
     from astrid.packs.rendering.shared.rendering_backend import (
-        _alpha_output_name, _canonical_profile, _remotion_mux_profile, _review_output_profile,
+        _alpha_output_name,
+        _canonical_profile,
+        _remotion_mux_profile,
+        _review_output_profile,
     )
 
     alpha = report.features.get("alpha") is True
