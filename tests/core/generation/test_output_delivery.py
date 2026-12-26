@@ -315,3 +315,61 @@ def test_failed_generation_is_preserved_for_the_cli_failure_handler(tmp_path):
 
     result = SimpleNamespace(ok=False)
     assert deliver_generation(result, client=None, out=tmp_path / 'image.png') is result
+
+
+def test_one_digest_per_output_byte_and_a_store_file_never_exposed_for_writing(
+        tmp_path, monkeypatch):
+    """SP-14: ingestion, Runtime publication and delivery share one digest.
+
+    Every hashing boundary in the delivery path is counted (the SDK's open,
+    the store-view helper and the delivery module). Each output byte, and the
+    manifest's, must be hashed exactly once, and the store's file — the CAS
+    location the object seam attests — must keep its bytes, its inode and its
+    link count: delivery stays independent of it.
+    """
+    from astrid.core.generation import delivery as delivery_module
+    from astrid.sdk import media_open as media_open_module
+    from astrid.sdk import media_views as media_views_module
+
+    runtime = settled_media(filenames=('one.png', 'two.png'))
+    transport = runtime.client.media._client
+    attested = {}
+    for reference, data in runtime.objects.items():
+        digest = reference.removeprefix('sha256:')
+        path = tmp_path / 'cas' / 'sha256' / digest[:2] / digest[2:]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        path.chmod(0o444)
+        attested[reference] = path
+
+    def location(project, reference):
+        assert project == 'project-1'
+        return SimpleNamespace(ok=True, data={
+            'storage': 'runtime_cas', 'verified': True, 'digest': reference,
+            'local_path': str(attested[reference])})
+
+    transport.get_project_object_location = location
+
+    hashed: list[int] = []
+    real_sha256 = hashlib.sha256
+
+    def counting(data=b'', *args, **kwargs):
+        hashed.append(len(data))
+        return real_sha256(data, *args, **kwargs)
+
+    for module in (delivery_module, media_open_module, media_views_module):
+        monkeypatch.setattr(module, 'hashlib', SimpleNamespace(sha256=counting))
+
+    payload = delivery_module.deliver_generation(
+        runtime.payload, client=runtime.client, out=tmp_path / 'export', project='project-1')
+
+    assert sorted(hashed) == sorted(len(data) for data in runtime.objects.values())
+    delivered = [Path(path) for path in payload['image_paths']]
+    assert [path.read_bytes() for path in delivered] == [b'output 0', b'output 1']
+    for path in delivered:
+        assert path.stat().st_nlink == 1
+        assert all(path.stat().st_ino != store.stat().st_ino for store in attested.values())
+    for reference, store in attested.items():
+        assert store.read_bytes() == runtime.objects[reference]
+        assert store.stat().st_mode & 0o777 == 0o444
+        assert store.stat().st_nlink == 1

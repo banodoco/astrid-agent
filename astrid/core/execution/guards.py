@@ -52,7 +52,7 @@ DEFAULT_PROGRESS_CEILING_SECONDS = 24 * 60 * 60.0
 # Written by the pack host after each task and read by ``astrid doctor``.
 EVIDENCE_STATUS_NAME = "generic-host.evidence.json"
 _UNSEEN = object()
-_REPORTED_PROGRESS_KEYS = frozenset({"phase", "percent", "current", "total"})
+_REPORTED_PROGRESS_KEYS = frozenset({"phase", "percent", "current", "total", "preview"})
 
 
 def write_evidence_status(path: str | Path, payload: Mapping[str, Any]) -> None:

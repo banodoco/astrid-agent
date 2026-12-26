@@ -28,6 +28,9 @@ from .node_approvals import NodeApproval as NodeApproval
 
 SCHEMA = "astrid.managed-engine-preparation.v1"
 _ENGINE_STOP_TIMEOUT_SECONDS = 30.0
+_NODES_RECEIPT_SCHEMA = "astrid.managed-nodes-receipt.v1"
+_NODES_RECEIPT = ".astrid-engine/nodes.json"
+_COMMIT = re.compile(r"[0-9a-f]{40}")
 _PREPARATION_CONTEXT = ContextVar("astrid_managed_engine_preparation", default=None)
 _NATIVE_STEPS = frozenset({"runtime_inspect", "nodes_restore", "pip_bootstrap", "fetch", "prepare", "doctor", "node_probe"})
 # A preparation can outlive its Python call when a POST may still be accepted
@@ -77,15 +80,79 @@ def _recipe_node_patches(recipe: EngineRecipe) -> dict[str, list[SourcePatch]]:
     return patches_by_pack
 
 
-def _write_managed_nodes_lock(path: Path, nodes: list[dict[str, Any]], recipe: EngineRecipe) -> None:
-    """Write the selected node pins and their recipe-owned source patches."""
+def _read_pointer(path: Path, limit: int = 4096) -> str | None:
+    """Read one small Git pointer file; an oversized or unreadable one is unknown."""
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(limit + 1)
+    except OSError:
+        return None
+    if len(data) > limit:
+        return None
+    try:
+        return data.decode("utf-8").strip()
+    except UnicodeError:
+        return None
+
+
+def _checkout_commit(pack: Path) -> str | None:
+    """Read the commit a pack's checkout is at, straight from its Git files.
+
+    A node receipt must be comparable on an unchanged warm lease without running
+    the process that restore exists to avoid, so Git is never spawned here. Any
+    missing, malformed or unsafe fact is unknown, and the caller restores.
+    """
+    try:
+        marker = pack / ".git"
+        if marker.is_symlink():
+            return None
+        if marker.is_dir():
+            gitdir = marker
+        elif marker.is_file():
+            pointer = _read_pointer(marker)
+            if pointer is None or not pointer.startswith("gitdir: "):
+                return None
+            gitdir = pack / pointer[len("gitdir: "):]
+        else:
+            return None
+        head = _read_pointer(gitdir / "HEAD")
+        if head is None:
+            return None
+        if _COMMIT.fullmatch(head):
+            return head
+        if not head.startswith("ref: "):
+            return None
+        ref = head[len("ref: "):]
+        if not ref.startswith("refs/") or ".." in ref.split("/"):
+            return None
+        loose = gitdir / ref
+        if loose.is_file() and not loose.is_symlink():
+            value = _read_pointer(loose)
+            return value if value is not None and _COMMIT.fullmatch(value) else None
+        packed = _read_pointer(gitdir / "packed-refs", 65536)
+        for line in (packed or "").splitlines():
+            fields = line.split()
+            if len(fields) == 2 and fields[1] == ref and _COMMIT.fullmatch(fields[0]):
+                return fields[0]
+        return None
+    except OSError:
+        return None
+
+
+def _write_managed_nodes_lock(path: Path, nodes: list[dict[str, Any]], recipe: EngineRecipe) -> list[str]:
+    """Write the selected node pins and their recipe-owned source patches.
+
+    Return every pack's directory name in lock order, so the caller records and
+    re-checks exactly the packs this lock selects.
+    """
     patches_by_pack = _recipe_node_patches(recipe)
     sources = {source.name: source for source in recipe.sources}
-    lines = []
+    lines, names = [], []
     for node in nodes:
         name = Path(urlsplit(node["repo"]).path).name.removesuffix(".git")
         if not name or any(c.isspace() or c in "/\\" for c in name):
             raise IntegrityError("managed node name is invalid")
+        names.append(name)
         lines += [f"[nodepacks.{json.dumps(name)}]", f"url = {json.dumps(node['repo'])}",
                   f"commit = {json.dumps(node['commit'])}"]
         from vibecomfy.node_recipes import RECIPE_FIELDS, canonical_recipe
@@ -105,6 +172,7 @@ def _write_managed_nodes_lock(path: Path, nodes: list[dict[str, Any]], recipe: E
                                for patch in patches)
             lines.append(f"patches = [{values}]")
     path.write_text("\n".join(lines) + "\n")
+    return names
 
 
 def _doctor_error_payload(stdout: str) -> dict[str, Any]:
@@ -336,7 +404,6 @@ def judge_declarations(workflow, scratch, engine):
     from vibecomfy.workflow_bundle import (
         WorkflowBundleError,
         emit_bundle_with_candidate,
-        load_bundle,
     )
 
     canonical_path = Path(scratch) / "canonical" / "workflow.py"
@@ -349,7 +416,9 @@ def judge_declarations(workflow, scratch, engine):
         except WorkflowBundleError:
             if source_format == "scratchpad":
                 raise
-    selected = load_bundle(emitted.python_path, trust=Provenance.USER_CONFIRMED)
+    # The emitted bundle is this attempt's canonical CLI workflow; judge exactly
+    # what that one emission wrote rather than reading the file back.
+    selected = emitted
     selected.require_canonical_authority("managed engine alignment")
     if runtime_requirements_from_workflow(selected.workflow) != runtime_requirements_from_workflow(workflow):
         raise IntegrityError("managed CLI runtime requirements differ from the admitted workflow")
@@ -369,6 +438,15 @@ class ManagedEnginePreparation:
     The install lock excludes another host's preparation and installation while
     the HTTP worker runs. No worker receives this object or its control socket.
     """
+    # One installation audit per job: the probe and each source read run once
+    # unless a mutation (node install, restart, changed requirement, dirty
+    # marker) invalidates the recorded base and the job audits again.
+    installation_audits = 0
+    # Whether the base an audit read still stands. Alignment runs after the
+    # first pass and clears this when it mutates, so the post-align
+    # attestation re-reads the base exactly when alignment changed it.
+    _installation_audit_current = False
+
     def __init__(self, *, task: str, attempt: str, mode: str, deadline: float, cancelled: Any, scratch: Path,
                  device: int | None = None, logs_root: Path | None = None, on_phase: Any = None,
                  code_approvals=(), placement_class="local"):
@@ -499,10 +577,9 @@ class ManagedEnginePreparation:
         approved_nodes = target_approvals(declared_nodes, self.code_approvals,
                                         placement_class=self.placement_class)
         self._begin_model_verification()
-        staged_members = [workflow]
-        if workflow.suffix == ".py":
-            staged_members += [workflow.with_suffix(".vibe.json"), workflow.with_name("source.json")]
-        staged_digests = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in staged_members}
+        # The caller staged and hashed its members once, and carries that digest as
+        # the attempt's admitted identity: this preparation never reads or hashes
+        # them again. Only the emitted copy below is this attempt's own bytes.
         receipt_path = str(Path(self.root) / ".astrid-engine/install.json")
 
         def refuse_while_installing(holder_kind=None):
@@ -537,18 +614,7 @@ class ManagedEnginePreparation:
             raise EngineNotInstalled(self.recipe.engine, f"install status {receipt.status}, engine not healthy")
         require_current_receipt(receipt, plan, self.recipe)
         runner = _Runner(plan, self.context, self.adapter, self.deadline, device=self.device, visibility=self.visibility)
-        runner.step_id = "helper-identity"
-        if runner.helper("identity") != {"helper_sha256": runner.helper_sha256}:
-            raise IntegrityError("managed engine helper identity differs")
-        # These checks read the saved environment identities; they do not
-        # re-enter the install lock or require the HTTP service to be running.
-        for step in plan.steps:
-            if step.kind in {"source", "environment"}:
-                runner.execute(step, readonly=True)
-        if runner.locks != receipt.requirements_locks or runner.commits != receipt.source_commits:
-            raise IntegrityError("managed installation evidence differs from its receipt")
         self._runtime_requirements = None
-        self._guard_runtime(canonical_workflow, runner, post=False)
         manifest, source_format = judge_declarations(canonical_workflow, self.scratch, engine)
         approved_nodes = target_approvals(manifest["extra"]["nodes"], approved_nodes,
                                         placement_class=self.placement_class)
@@ -558,25 +624,28 @@ class ManagedEnginePreparation:
         native_members = list(canonical_path.parent.iterdir())
         self._canonical_members = {path: hashlib.sha256(path.read_bytes()).hexdigest()
                                    for path in native_members if path.is_file()}
-        staged_digests.update(self._canonical_members)
         manifest = {**manifest, "engine": DEFAULT_ENGINE, "models_root": configured_models_root(root=self.root)}
         self._has_declared_nodes = bool((manifest.get("extra") or {}).get("nodes"))
         commands_type = type(engine).requirements.__globals__["VibeComfyCommands"]
         self.scratch.mkdir(parents=True, exist_ok=True)
         lockfile = self.scratch / "managed-custom-nodes.lock"
-        _write_managed_nodes_lock(lockfile, (manifest.get("extra") or {}).get("nodes", []), self.recipe)
+        self._managed_node_packs = tuple(_write_managed_nodes_lock(
+            lockfile, (manifest.get("extra") or {}).get("nodes", []), self.recipe))
+        # Restore rewrites this lock with its own verification facts, so the node
+        # receipt records the digest of the declaration written here, never of
+        # whatever the restore left behind.
+        self._managed_nodes_lock_sha256 = hashlib.sha256(lockfile.read_bytes()).hexdigest()
         approval_file = self.scratch / "managed-code-approvals.json"
         approval_file.write_text(json.dumps(approved_nodes, sort_keys=True), encoding="utf-8")
         # Restore enriches its target lock with verification facts. Its mutable
         # rows are admitted again on the target; the approval set stays sealed.
         self._canonical_members[approval_file] = hashlib.sha256(approval_file.read_bytes()).hexdigest()
-        staged_digests[approval_file] = self._canonical_members[approval_file]
         if engine.commands is None:
             engine.commands = commands_type(str(canonical_path), str(lockfile), runner=self._command,
                 approvals=str(approval_file), placement_class=self.placement_class)
         self.check()
         self._alignment_runner = runner
-        self._alignment_verification = (canonical_workflow, runner, staged_digests, manifest, receipt)
+        self._alignment_verification = (canonical_workflow, runner, self._canonical_members, manifest, receipt)
         api = canonical_workflow.compile("api", run_inputs=json.loads(inputs.get("workflow_inputs") or "{}"))
         self._workflow_classes = sorted({node["class_type"] for node in api.values()})
         self._workflow_input_labels = tuple(
@@ -584,25 +653,54 @@ class ManagedEnginePreparation:
             for node_id, node in api.items()
             for name in node.get("inputs", {})
         )
-        if self.mode == "align":
-            self._preflight_model_storage(manifest)
+        warm = self._compare_warm_preparation(canonical_workflow, runner, manifest)
+        if warm is None:
+            runner.step_id = "helper-identity"
+            if runner.helper("identity") != {"helper_sha256": runner.helper_sha256}:
+                raise IntegrityError("managed engine helper identity differs")
+            self._audit_installation(runner, receipt, plan.steps)
+            self._guard_runtime(canonical_workflow, runner, post=False)
+            if self.mode == "align":
+                self._preflight_model_storage(manifest)
         callback = getattr(self, "on_phase", None)
         if callback is not None:
-            callback("align")
-        alignment = engine.align(manifest, self.mode, workflow=canonical_path)
+            callback("check" if warm is not None else "align")
+        alignment = engine.align(manifest, "check" if warm is not None else self.mode, workflow=canonical_path)
         if alignment.get("status") == "missing":
             raise IntegrityError("managed engine is missing declared models: " + ", ".join(alignment["missing"]))
         self.check()
         self._verify_alignment(*self._alignment_verification)
-        runner.step_id = "start"
-        if callback is not None:
-            callback("start_engine")
-        (start_action, start_facts), (health_action, health_facts) = self._start_checked_engine(runner)
-        receipt_sha256 = refresh_installed_launch(runner, raw, start_action=start_action, start_facts=start_facts,
-                                                  health_action=health_action, health_facts=health_facts, check=self.check)
+        if warm is None:
+            runner.step_id = "start"
+            if callback is not None:
+                callback("start_engine")
+            (start_action, start_facts), (health_action, health_facts) = self._start_checked_engine(runner)
+            receipt_sha256 = refresh_installed_launch(runner, raw, start_action=start_action, start_facts=start_facts,
+                                                      health_action=health_action, health_facts=health_facts, check=self.check)
+            health = {"healthy": True, "object_info_sha256": runner.health.object_info_sha256,
+                      "required_nodes_present": runner.health.required_nodes_present}
+            self._retain_warm_preparation(manifest, receipt_sha256, runner.service_owner, health)
+        else:
+            # Retain the authenticated peer on this preparation's client, so
+            # later idle release is still fenced to this exact supervisor.
+            self.engine_start_attempted = True
+            action, _ = self._time_engine(lambda: runner.start(readonly=True))
+            if action != "skipped" or runner.service_owner != warm["engine_owner_id"]:
+                raise IntegrityError("warm managed engine owner changed")
+            # The start is the last moment before the job runs, so compare the
+            # witness again: a model edited after the first compare (SP-41) or an
+            # engine incarnation that changed with the start is refused here, not
+            # by the next preparation.
+            self._verify_alignment(*self._alignment_verification)
+            # Alignment changed nothing on this warm job, so its one audit
+            # (before align) already stands. Re-probing here would repeat the
+            # environment probe and every source read for no new evidence.
+            receipt_sha256, health = warm["receipt_sha256"], dict(warm["health"])
+            self.engine_reused = True
+            # The report attests fulfilment of the requested policy. The timing
+            # event records that its unchanged alignment was checked, not run.
+            alignment = {**alignment, "mode": self.mode}
         self.check()
-        health = {"healthy": True, "object_info_sha256": runner.health.object_info_sha256,
-                  "required_nodes_present": runner.health.required_nodes_present}
         report: dict[str, Any] = {"schema": SCHEMA, "task_id": self.task, "attempt_id": self.attempt,
             "execution_identity": execution_identity, "inputs": dict(input_digests),
             "manifest": manifest, "manifest_sha256": digest(manifest),
@@ -618,6 +716,44 @@ class ManagedEnginePreparation:
             if getattr(self, "pip_bootstrap", None) is not None:
                 native_preparation["pip_bootstrap"] = self.pip_bootstrap
         return report
+
+    def _compare_warm_preparation(self, workflow, runner, manifest):
+        """Only a pod-owned job can reuse D2; local preparation keeps its checks."""
+        self._warm_attestation = self._attestation_context = None
+        if self.placement_class != "runpod":
+            return None
+        from astrid.packs.runpod import control_plane
+        from vibecomfy.runtime.dependencies import runtime_requirements_from_workflow
+
+        from .settings import model_trust_unchanged
+
+        context = control_plane.warm_context(self.root)
+        if context is None:
+            return None
+        requirements = runtime_requirements_from_workflow(workflow)
+        self._attestation_key = digest({"manifest": manifest,
+            "runtime": requirements.to_dict() if requirements is not None else None,
+            "launch": runner.launch_spec(), "visibility": self.visibility,
+            "approvals": self.code_approvals, "classes": self._workflow_classes,
+            "input_labels": self._workflow_input_labels})
+        self._attestation_context = context
+        warm, reason = control_plane.compare_warm(self.root, scope=context["scope"], installed=context["installed"],
+            entry_sha256=context["entry_sha256"], preparation_sha256=self._attestation_key)
+        if self.mode == "trust" or not model_trust_unchanged():
+            warm, reason = None, "full_verification"
+        self._warm_attestation = warm
+        control_plane.note_decision("check" if warm is not None else "full", reason)
+        return warm
+
+    def _retain_warm_preparation(self, manifest, receipt_sha256, owner, health):
+        context = getattr(self, "_attestation_context", None)
+        if context is not None and self.mode == "align":
+            from astrid.packs.runpod import control_plane
+            # The control plane's one update per engine start: the durable stamp.
+            control_plane.record_engine_start(
+                self.root, context, manifest=manifest,
+                preparation_sha256=self._attestation_key, receipt_sha256=receipt_sha256,
+                engine_owner_id=owner, health=health)
 
     def _start_checked_engine(self, runner):
         """Return matching start and health facts from the engine that passed the class check."""
@@ -682,6 +818,34 @@ class ManagedEnginePreparation:
                 self.engine_start_seconds = (None if elapsed is None or previous is None else
                                              previous + elapsed)
 
+    def _audit_installation(self, runner, receipt, steps):
+        """One installation audit: probe the environment and re-read every pinned source.
+
+        The install receipt already records what was installed, so a job that
+        changed nothing re-reads the base exactly once. A mutation (a node
+        install, a restart, a changed requirement or a dirty marker) invalidates
+        the record, and the next job's audit is what catches it.
+        """
+        from .engine_contracts import IntegrityError
+        self.check()
+        self.installation_audits += 1
+        for step in steps:
+            if step.kind in {"source", "environment"}:
+                runner.execute(step, readonly=True)
+        if runner.locks != receipt.requirements_locks or runner.commits != receipt.source_commits:
+            raise IntegrityError("managed installation evidence differs from its receipt")
+        self._installation_audit_current = True
+        self.check()
+
+    def _note_installation_mutation(self) -> None:
+        """Record that alignment changed the installed base this job audits.
+
+        A node install, an engine restart, a changed requirement or a dirty
+        marker replaces what an earlier pass read, so the post-align
+        attestation reads the base again instead of trusting that pass.
+        """
+        self._installation_audit_current = False
+
     def _verify_alignment(self, workflow, runner, staged_digests, manifest, receipt):
         """Attest mutation results before executing the engine, and again after doctor."""
         from .engine_contracts import IntegrityError
@@ -689,6 +853,16 @@ class ManagedEnginePreparation:
         if any(path.is_symlink() or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected
                for path, expected in staged_digests.items()):
             raise IntegrityError("managed alignment changed the canonical workflow bytes")
+        if getattr(self, "_warm_attestation", None) is not None:
+            from astrid.packs.runpod import control_plane
+            context = self._attestation_context
+            current, reason = control_plane.compare_warm(self.root, scope=context["scope"], installed=context["installed"],
+                entry_sha256=context["entry_sha256"], preparation_sha256=self._attestation_key)
+            if current != self._warm_attestation:
+                control_plane.note_decision("full", reason)
+                raise IntegrityError("warm managed attestation changed during preparation: " + reason)
+            self.check()
+            return
         if self.mode != "trust":
             self.verification_attempted = True
             started = time.monotonic()
@@ -699,12 +873,11 @@ class ManagedEnginePreparation:
                 with suppress(Exception):
                     self.verification_seconds = getattr(self, "verification_seconds", 0.0) + time.monotonic() - started
         self._guard_runtime(workflow, runner, post=True)
-        for step in runner.plan.steps:
-            if step.kind in {"source", "environment"}:
-                runner.execute(step, readonly=True)
-        if runner.locks != receipt.requirements_locks or runner.commits != receipt.source_commits:
-            raise IntegrityError("managed alignment changed the installed base")
-        self.check()
+        # One installation audit per job. The pass before alignment already
+        # read this base; only a mutation clears it, so an alignment that
+        # changed nothing is attested by that pass.
+        if not self._installation_audit_current:
+            self._audit_installation(runner, receipt, runner.plan.steps)
 
     def _begin_model_verification(self):
         from .model_verification import ModelVerification
@@ -931,12 +1104,107 @@ print(json.dumps(compare_runtime(requirements,target=actual)))
         except Exception:  # noqa: BLE001 - keeping logs must never change the step's failure
             return False
 
+    def _nodes_receipt_path(self) -> str:
+        return str(Path(self.root) / _NODES_RECEIPT)
+
+    def _custom_nodes_root(self) -> Path:
+        """The directory a node restore installs the locked packs into."""
+        comfyui = next(source.relative_path for source in self.recipe.sources if source.name == "comfyui")
+        return Path(self.adapter.join(self.root, comfyui, "custom_nodes"))
+
+    def _read_nodes_receipt(self) -> Any:
+        """Read the recorded node state; a missing, unsafe or malformed one is unknown."""
+        from .engine_contracts import DeadlineExceeded
+
+        try:
+            return self.context.read_json(self._nodes_receipt_path(), deadline=self.deadline)
+        except DeadlineExceeded:
+            raise
+        except Exception:  # noqa: BLE001 - anything unreadable falls back to a real restore
+            return None
+
+    def _nodes_restore_needed(self) -> bool:
+        """Whether this job must restore the locked node packs.
+
+        False only for a clean receipt that attests this exact lock and every
+        locked pack at its recorded commit, read without spawning Git. Every
+        other outcome restores: a missing, unsafe or malformed receipt, an
+        unknown pack, a moved commit, a changed lock digest, or a dirty marker
+        left by a restore that did not complete.
+        """
+        packs = getattr(self, "_managed_node_packs", None)
+        lock_sha256 = getattr(self, "_managed_nodes_lock_sha256", None)
+        if packs is None or lock_sha256 is None:
+            return True
+        receipt = self._read_nodes_receipt()
+        if (receipt is None or receipt.get("schema") != _NODES_RECEIPT_SCHEMA
+                or receipt.get("dirty") is not False or receipt.get("lock_sha256") != lock_sha256):
+            return True
+        recorded = receipt.get("packs")
+        if not isinstance(recorded, dict):
+            return True
+        return any(not isinstance(recorded.get(name), str) or not _COMMIT.fullmatch(recorded[name])
+                   or _checkout_commit(self._custom_nodes_root() / name) != recorded[name] for name in packs)
+
+    def _mark_nodes_receipt_dirty(self) -> None:
+        """Flip the dirty marker before a mutation, so an interrupted restore repeats.
+
+        The previous record's facts are kept, so the marker alone repeats the
+        restore rather than the loss of everything the receipt once attested.
+        """
+        if getattr(self, "_managed_nodes_lock_sha256", None) is None:
+            return
+        try:
+            marker = dict(self._read_nodes_receipt() or {})
+            marker.update({"schema": _NODES_RECEIPT_SCHEMA, "dirty": True})
+            self.context.ensure_dir(str(Path(self.root) / ".astrid-engine"), deadline=self.deadline)
+            self.context.write_json_atomic(self._nodes_receipt_path(), marker, deadline=self.deadline)
+        except Exception as error:  # noqa: BLE001 - unrecorded, the next job could skip a broken tree
+            raise IntegrityError("managed node receipt could not be invalidated before restore") from error
+
+    def _record_nodes_receipt(self) -> None:
+        """Record the lock digest, every restored pack's commit and a clean marker."""
+        packs = getattr(self, "_managed_node_packs", None)
+        lock_sha256 = getattr(self, "_managed_nodes_lock_sha256", None)
+        if packs is None or lock_sha256 is None:
+            return
+        commits = {}
+        for name in packs:
+            commit = _checkout_commit(self._custom_nodes_root() / name)
+            if commit is None:
+                # An unattestable pack keeps the dirty marker, so the next job restores.
+                return
+            commits[name] = commit
+        try:
+            self.context.write_json_atomic(self._nodes_receipt_path(),
+                {"schema": _NODES_RECEIPT_SCHEMA, "lock_sha256": lock_sha256, "dirty": False, "packs": commits},
+                deadline=self.deadline)
+        except Exception:  # noqa: BLE001 - the dirty marker stays, so the next job restores
+            import logging
+            logging.getLogger(__name__).debug("managed node receipt was not recorded", exc_info=True)
+
     def _command(self, argv):
         """Run the pinned CLI in its verified installation, through host custody."""
         from .engine_contracts import IntegrityError
         if any(path.is_symlink() or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected
                for path, expected in getattr(self, "_canonical_members", {}).items()):
             raise IntegrityError("managed CLI canonical capsule changed before command")
+        if argv[0] == "nodes":
+            if not self._nodes_restore_needed():
+                # A recorded node receipt already attests this lock and every
+                # pack's commit: an unchanged warm lease runs no git and no pip.
+                return
+            self._note_installation_mutation()
+            self._mark_nodes_receipt_dirty()
+        if argv[0] in {"nodes", "prepare"}:
+            from astrid.packs.runpod import control_plane
+            if control_plane.install_stamp_exists(self.root):
+                self._note_installation_mutation()
+                control_plane.invalidate_install(self.root, "node_install")
+                # Packages/nodes can change under a live supervisor. Retire it
+                # through its authenticated client before the mutation starts.
+                self.context.service_client.stop_owned(deadline=min(self.deadline, time.monotonic() + _ENGINE_STOP_TIMEOUT_SECONDS))
+                self._alignment_runner.service_owner = None
         if argv[0] == "nodes" and self.mode == "align" and getattr(self, "_has_declared_nodes", False):
             from astrid.packs.vibecomfy.native_preparation import native_pip_program
             primary = next(e for e in self.recipe.environments if e.name == self.recipe.primary_environment)
@@ -975,6 +1243,9 @@ print(json.dumps(compare_runtime(requirements,target=actual)))
                 "capsule_sha256": {str(path): expected for path, expected in self._canonical_members.items()},
                 "expected_requirements": self._runtime_requirements.to_dict() if self._runtime_requirements else None,
                 "sync_packages": self._sync_packages}
+            if self._sync_packages:
+                # Alignment installs packages the audited base does not hold.
+                self._note_installation_mutation()
             self.native_preparation = json.loads(self._native(native_preparation_program(), json.dumps(request),
                                                               step="prepare").stdout)
         else:
@@ -987,6 +1258,8 @@ print(json.dumps(compare_runtime(requirements,target=actual)))
                     if self._declare_storage_inventory():
                         error.add_note(f"see `astrid tasks logs {self.task}` (storage.inventory).")
                 raise
+            if argv[0] == "nodes":
+                self._record_nodes_receipt()
 
     def _doctor(self, argv):
         from astrid.packs.vibecomfy.native_preparation import native_doctor_program

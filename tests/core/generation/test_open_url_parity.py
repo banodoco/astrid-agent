@@ -25,8 +25,11 @@ def _completed_managed_result(tmp_path, project):
     local.write_bytes(data)
     row = {'object_id': 'obj-1', 'digest': 'sha256:' + hashlib.sha256(data).hexdigest(),
            'size': len(data), 'role': 'result', 'filename': 'first.png', 'project_id': project}
+    # The media boundary reports the identity it established when it read the
+    # bytes; delivery reuses it instead of hashing the view again.
     client = SimpleNamespace(media=SimpleNamespace(open=lambda *a, **k: SimpleNamespace(
-        ok=True, data={'local_path': str(local)}, error=None)))
+        ok=True, data={'local_path': str(local), 'content_identity': row['digest'],
+                       'size_bytes': row['size']}, error=None)))
     return {'task_id': 'task-1', 'manifest': {'outputs': [row]}}, client
 
 

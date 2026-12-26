@@ -1,0 +1,207 @@
+"""SP-15: a local Runtime admits and returns work without the caller/host polling.
+
+The card's CPU proof is "no sleep between admission and result".  Both the host
+that picks work up (``GenericPackHost``) and the caller that reads the result
+(``_wait_for_kernel_task_loop``) must consume one committed observation instead
+of sleeping between status reads whenever the Runtime negotiated the wait.
+"""
+from __future__ import annotations
+
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from astrid.core.execution import generic_host
+from astrid.core.execution.generic_host import GenericPackHost
+from astrid.sdk import invocation
+from astrid.sdk.contracts import DomainResult, ErrorObject
+from astrid.sdk.exceptions import CapabilityInvocationError
+from tests.core.execution.test_generic_host_claim_loop import Backend, Client, world
+
+
+# --- Result side: the caller blocks on the Runtime snapshot, never polls. ---
+
+def test_result_wait_has_no_status_or_output_poll_and_keeps_cursor(monkeypatch):
+    calls = []
+    task = {"task_id": "task", "run_id": "run", "attempt_id": "attempt", "state": "running"}
+    output = {"association_id": "managed", "object_id": "sha256:" + "1" * 64}
+    snapshots = iter([
+        {"task": task, "cursor": "before", "managed_outputs": {"items": []}},
+        {"task": {**task, "state": "succeeded", "result": {"outputs": [output]}},
+         "cursor": "after", "managed_outputs": {"items": [output]}},
+    ])
+
+    def wait(task_id, **kwargs):
+        calls.append((task_id, kwargs))
+        return next(snapshots)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("negotiated success path polled or slept")
+
+    client = SimpleNamespace(tasks=SimpleNamespace(show=forbidden, wait=wait,
+        supports_wait=lambda: True, list_managed_outputs=forbidden))
+    monkeypatch.setattr(invocation.time, "sleep", forbidden)
+    result, ok, attempt = invocation._wait_for_kernel_task_loop(client, task_id="task", run_id="run",
+        timeout_seconds=30, poll_seconds=10, read_managed_outputs=True, expects_outputs=True)
+    assert ok and attempt == "attempt" and result["managed_outputs"] == [output]
+    assert [item[1]["cursor"] for item in calls] == [None, "before"]
+    assert len(calls) == 2
+
+
+def test_terminal_snapshot_without_required_associations_is_refused_without_poll(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("missing committed association was hidden by a poll")
+
+    client = SimpleNamespace(tasks=SimpleNamespace(show=forbidden, supports_wait=lambda: True,
+        wait=lambda *args, **kwargs: {"task": {"task_id": "task", "state": "succeeded", "result": {}},
+                                     "cursor": "terminal", "managed_outputs": {"items": []}},
+        list_managed_outputs=forbidden))
+    monkeypatch.setattr(invocation.time, "sleep", forbidden)
+    with pytest.raises(CapabilityInvocationError, match="committed snapshot lists no managed outputs"):
+        invocation._wait_for_kernel_task_loop(client, task_id="task", run_id="run", timeout_seconds=30,
+            poll_seconds=1, read_managed_outputs=True, expects_outputs=True)
+
+
+def test_disconnected_subscription_reauthenticates_and_resumes_same_task_and_cursor(monkeypatch):
+    calls, authentications, delays = [], [], []
+    task = {"task_id": "task", "run_id": "run", "attempt_id": "attempt", "state": "running"}
+    output = {"association_id": "managed", "object_id": "sha256:" + "1" * 64}
+    observations = iter([
+        {"task": task, "cursor": "before", "managed_outputs": {"items": []}},
+        DomainResult.failure(ErrorObject("transport_error", "lost response", {})),
+        {"task": {**task, "state": "succeeded", "result": {"outputs": [output]}},
+         "cursor": "after-reconnect", "managed_outputs": {"items": [output]}},
+    ])
+
+    def wait(task_id, **kwargs):
+        calls.append((task_id, kwargs["cursor"]))
+        return next(observations)
+
+    def supported(*, refresh=False):
+        authentications.append(refresh)
+        return True
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("reconnect created work or replaced event waiting with polling")
+
+    tasks = SimpleNamespace(show=forbidden, create=forbidden, list_managed_outputs=forbidden,
+                            supports_wait=supported, wait=wait)
+    monkeypatch.setattr(invocation.time, "sleep", delays.append)
+    result, ok, attempt = invocation._wait_for_kernel_task_loop(SimpleNamespace(tasks=tasks),
+        task_id="task", run_id="run", timeout_seconds=30, poll_seconds=10,
+        read_managed_outputs=True, expects_outputs=True)
+    assert ok and attempt == "attempt" and result["managed_outputs"] == [output]
+    assert calls == [("task", None), ("task", "before"), ("task", "before")]
+    assert authentications == [False, True]
+    assert delays == [.05]
+
+
+@pytest.mark.parametrize("code", ["unauthorized", "wait_cancelled", "invalid_response"])
+def test_subscription_refusal_is_not_retried_as_a_disconnect(monkeypatch, code):
+    calls = []
+
+    def wait(*args, **kwargs):
+        calls.append((args, kwargs))
+        return DomainResult.failure(ErrorObject(code, "refused", {}))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("a refusal was polled or retried")
+
+    monkeypatch.setattr(invocation.time, "sleep", forbidden)
+    tasks = SimpleNamespace(show=forbidden, wait=wait, supports_wait=lambda: True)
+    result, ok, _ = invocation._wait_for_kernel_task_loop(SimpleNamespace(tasks=tasks),
+        task_id="task", run_id="run", timeout_seconds=30, poll_seconds=1)
+    assert not ok and result["error"]["details"]["code"] == code
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("code", ["transport_error", "transport_timeout"])
+def test_reconnect_attempts_are_bounded_and_do_not_redispatch(monkeypatch, code):
+    calls, authentications, delays = [], [], []
+
+    def wait(task_id, **kwargs):
+        calls.append((task_id, kwargs["cursor"]))
+        return DomainResult.failure(ErrorObject(code, "offline", {}))
+
+    def supported(*, refresh=False):
+        authentications.append(refresh)
+        return True
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("reconnect attempted another admission or status poll")
+
+    tasks = SimpleNamespace(show=forbidden, create=forbidden, supports_wait=supported, wait=wait)
+    monkeypatch.setattr(invocation.time, "sleep", delays.append)
+    result, ok, _ = invocation._wait_for_kernel_task_loop(SimpleNamespace(tasks=tasks),
+        task_id="task", run_id="run", timeout_seconds=30, poll_seconds=1)
+    assert not ok and result["kernel_task_id"] == "task"
+    assert calls == [("task", None)] * 4
+    assert authentications == [False, True, True, True]
+    assert delays == [.05, .1, .2]
+
+
+# --- Admission side: the host waits on the Runtime, never sleeps between claims. ---
+
+class WaitingClient(Client):
+    """A local Runtime that holds the host until work is eligible."""
+
+    def __init__(self, backend):
+        super().__init__(backend)
+        self.closed = False
+
+    def supports_task_waits(self):
+        return True
+
+    def fork_for_host_slot(self):
+        client = WaitingClient(self.backend)
+        self.backend.clients.append(client)
+        return client
+
+    def wait_for_work(self, *, capability_ids, timeout_seconds, **kwargs):
+        with self.backend.condition:
+            self.backend.wait_entered.set()
+            self.backend.condition.wait_for(lambda: self.closed or self.backend.tasks, timeout_seconds)
+            return {"available": bool(self.backend.tasks) and not self.closed,
+                    "capability_ids": list(capability_ids),
+                    "reason": "shutdown" if self.closed else "changed"}
+
+    def cancel_waits(self):
+        with self.backend.condition:
+            self.closed = True
+            self.backend.condition.notify_all()
+
+
+@pytest.mark.parametrize("capacity", [1, 2])
+def test_host_waits_without_empty_claims_or_success_path_sleep(world, monkeypatch, capacity):
+    backend = Backend(0)
+    backend.wait_entered = threading.Event()
+    backend.release.set()
+    host = GenericPackHost(pack_roots=[world], client=WaitingClient(backend), max_concurrency=capacity)
+    host.discover()
+    outcome = []
+
+    def run():
+        try:
+            outcome.append(host.run(max_tasks=capacity, poll_seconds=10))
+        except BaseException as error:
+            outcome.append(error)
+
+    monkeypatch.setattr(generic_host.time, "sleep", lambda _: pytest.fail("success path slept"))
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert backend.wait_entered.wait(1)
+        # The host is parked in the Runtime wait, not asking for absent work.
+        assert backend.claim_entries == 0
+        with backend.condition:
+            backend.tasks.extend(str(index) for index in range(capacity))
+            backend.condition.notify_all()
+        thread.join(2)
+        assert not thread.is_alive(), "claim waited for the old polling interval"
+        assert outcome and isinstance(outcome[0], list) and len(outcome[0]) == capacity
+        # Exactly one claim per delivered task: no empty polls in between.
+        assert backend.claim_entries == capacity
+    finally:
+        host.shutdown()
+        thread.join(3)

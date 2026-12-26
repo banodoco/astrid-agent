@@ -3,8 +3,33 @@ from __future__ import annotations
 
 import copy
 import re
+from typing import Any
 
+from astrid.core.generation.backends.comfy_target import scoped_object_info_classes
 from vibecomfy.schema.provider import TargetSchemaProvider as _TargetSchemaProvider
+
+
+class WorkflowSchemaCapture:
+    """The live schema read for one workflow: its node classes and nothing else.
+
+    ComfyUI regenerates each class's picker choices from the model folders that
+    class loads, so this asks for exactly the folders this workflow uses — and
+    so sees a model added to or removed from them — while the rest of the
+    installation is never listed. A class with no scoped address keeps the full
+    index read. The full check stays where it belongs: dry run, readiness,
+    listings and download planning read the index through
+    `ComfyTargetClient.object_info`.
+    """
+
+    def __init__(self, client: Any, workflow: Any) -> None:
+        self.client = client
+        self.classes = scoped_object_info_classes(
+            node.class_type for node in workflow.runtime_nodes().values())
+
+    def __call__(self) -> dict[str, Any]:
+        if self.classes is None:
+            return self.client.object_info()
+        return self.client.object_info_for(self.classes)
 
 
 class TargetSchemaProvider(_TargetSchemaProvider):
