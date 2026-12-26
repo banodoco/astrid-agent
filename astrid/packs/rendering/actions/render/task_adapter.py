@@ -28,6 +28,7 @@ from typing import Any, Callable, Iterator, Mapping, cast
 from astrid.core.env_vars import ASTRID_REMOTION_PROJECT_DIR
 from astrid.core.execution.executor.runner import ExecutorRunRequest, run_executor
 from astrid.core.rendering.routing import choose_renderer, remotion_requirements
+from astrid.core.rendering.routing import remotion_routing_reasons as remotion_routing_reasons
 from astrid.pack_api import load_default_registry, require_runtime_materialized_file
 
 _LOG = logging.getLogger(__name__)
