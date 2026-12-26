@@ -259,6 +259,47 @@ def _providers(answer: dict) -> list[str]:
     return [row["provider"] for row in answer["choices"]]
 
 
+def _host_manifest(world, *declared):
+    pack = {"schema_version": 3, "id": "steerable_motion", "name": "Video host",
+            "version": "1.0.0", "pack_api": "2.0",
+            "documentation": {"kind": "none", "reason": "Fixture."},
+            "agent": {"public_operations": list(declared)}}
+    _write(world.packs / "steerable_motion/pack.yaml", json.dumps(pack))
+
+
+def test_a_strict_workflow_can_publish_its_public_operation_once_in_the_host_manifest(world):
+    entry = world.entries[0]
+    strength, blend = entry.pop("operations")
+    _host_manifest(world, dict(strength, entry="h3", default=1), dict(blend, entry="other"))
+    described = _describe(world, "steerable_motion")
+    assert [row["operation"] for row in described["operations"]] == ["reference.strength"]
+    assert _calls(world.logs / "steerable_motion.log") == []
+    answer = _ask(world, component="image")
+    assert answer["status"] == CHOOSE
+    assert answer["schema"] == SHARED_CALLER_SCHEMA
+    assert _ask(world, operation="motion.blend")["status"] == UNAVAILABLE
+
+
+def test_a_public_operation_requires_the_admitted_entry_and_its_own_root(world):
+    entry = world.entries[0]
+    strength, _ = entry.pop("operations")
+    _host_manifest(world, dict(strength, entry="h3"), dict(strength, entry="undeclared"))
+    entry["id"] = "undeclared"
+    assert _ask(world, entry="undeclared")["status"] == UNAVAILABLE
+    entry["id"] = "h3"
+    entry["pack_root"] = str(world.packs / "different")
+    assert _ask(world)["status"] == UNAVAILABLE
+    assert _calls(world.logs / "steerable_motion.log") == []
+
+
+@pytest.mark.parametrize("bad", [{"version": False}, {"invented": 1}])
+def test_bad_public_operations_are_refused_before_any_host_call(world, bad):
+    strength, _ = world.entries[0].pop("operations")
+    _host_manifest(world, {**strength, "entry": "h3", **bad})
+    assert _ask(world)["status"] == UNAVAILABLE
+    assert _calls(world.logs / "steerable_motion.log") == []
+
+
 def test_static_listing_describes_the_host_entries_operations_and_contributions(world):
     described = _describe(world, "steerable_motion")
     assert described["contract_version"] == CAPABILITY_CONTRACT_VERSION
@@ -446,6 +487,49 @@ def test_preflight_applies_the_shot_context(world):
     assert "soundtrack" in unsupported["remedies"][0]["fix"]
 
 
+@pytest.mark.parametrize("given", [True, False])
+def test_preflight_excludes_a_provider_for_a_different_component(world, given):
+    provider = world.packs / "ramp/extensions/steerable_motion.provider/ramp.yaml"
+    _write(provider, _contribution("Video only.", operations=[
+        {"operation": "reference.strength", "version": 1, "components": ["video"]}]))
+    world.registry.load()
+    image = _ask(world, input_id="street", component="image" if given else "")
+    assert image["status"] == OK and _providers(image) == ["alternate.alternate"]
+    assert any("ramp.ramp" in row["reason"] and "image" in row["reason"] for row in image["limitations"])
+    assert "ramp.ramp" in _providers(_ask(world, input_id="motion", component="video"))
+
+
+@pytest.mark.parametrize("change", ["host", "point"])
+def test_a_changed_host_or_provider_point_invalidates_the_same_provider_bytes(world, change):
+    preview = _ask(world, component="image")
+    choice = next(row for row in preview["choices"] if row["provider"] == "ramp.ramp")
+    selected = {**_query(component="image"), "provider": choice["provider"], "digest": choice["digest"],
+                "selection_revision": preview["selection_revision"]}
+    if change == "host":
+        path = world.packs / "steerable_motion/extensions/steerable_motion.workflows/h3.yaml"
+        _write(path, path.read_text(encoding="utf-8").replace("video host entry", "revised video host entry"))
+    else:
+        _point(world.packs, "steerable_motion", "newpoint", "Replacement", protocol="protocol.py:Provider")
+        folder = world.packs / "ramp/extensions/steerable_motion.provider"
+        folder.rename(folder.with_name("steerable_motion.newpoint"))
+    world.registry.load()
+    current = _ask(world, component="image")
+    assert any(row["provider"] == choice["provider"] and row["digest"] == choice["digest"]
+               for row in current["choices"])
+    assert current["selection_revision"] != preview["selection_revision"]
+    result = recheck_selection(selected, registry=world.registry, index=world.index,
+                               entries=world.entries, group=world.group, shot=world.shot)
+    assert result["status"] == CONFLICT
+    assert "binding" not in result and "preview" in result["remedies"][0]["fix"]
+
+
+def test_preflight_refuses_duplicate_host_entries_before_calling_any_hook(world):
+    world.entries.append(dict(world.entries[0]))
+    answer = _ask(world)
+    assert answer["status"] == UNAVAILABLE and "ambiguous" in answer["remedies"][0]["reason"]
+    assert _calls(world.logs / "steerable_motion.log") == []
+
+
 def test_recheck_selection_accepts_a_current_preview_and_pins_the_binding(world):
     preview = _ask(world, input_id="street", component="image")
     digest = next(row["digest"] for row in preview["choices"] if row["provider"] == "ramp.ramp")
@@ -454,8 +538,13 @@ def test_recheck_selection_accepts_a_current_preview_and_pins_the_binding(world)
     rechecked = recheck_selection(selection, registry=world.registry, index=world.index,
                                   entries=world.entries, group=world.group, shot=world.shot)
     assert rechecked["status"] == OK
-    assert rechecked["binding"] == {"operation": "reference.strength", "version": 1,
-                                    "provider": "ramp.ramp", "digest": digest}
+    assert rechecked["binding"] == {
+        "host": "steerable_motion", "entry": "h3", "host_entry": preview["host_entry"],
+        "owner": "steerable_motion", "point": "steerable_motion.provider", "pack": "ramp",
+        "operation": "reference.strength", "version": 1, "provider": "ramp.ramp", "digest": digest,
+        "selection_revision": preview["selection_revision"],
+    }
+    assert preview["host_entry"]["contribution"] == "steerable_motion.h3"
     assert rechecked["revision"] == preview["selection_revision"]
 
 
