@@ -72,10 +72,13 @@ def runtime(tmp_path, monkeypatch, request):
         server = daemon.httpd
 
     def transport(method, path, headers, body):
+        if hasattr(body, 'read'):
+            body = body.read()
         body = body or b''
         request = (f'{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\n'
                    f'Content-Length: {len(body)}\r\n' +
-                   ''.join(f'{key}: {value}\r\n' for key, value in headers.items()) + '\r\n').encode() + body
+                   ''.join(f'{key}: {value}\r\n' for key, value in headers.items()
+                           if key.lower() != 'content-length') + '\r\n').encode() + body
         sock = MemorySocket(request)
         RuntimeHandler(sock, ('127.0.0.1', 1), server)
         response = HTTPResponse(MemorySocket(bytes(sock.output)))
@@ -94,10 +97,10 @@ def runtime(tmp_path, monkeypatch, request):
     monkeypatch.setattr(
         workspace_client,
         'GeneratedWorkspaceClient',
-        lambda endpoint, credential: (
-            WorkspaceClient(endpoint, credential, transport=transport)
+        lambda endpoint, credential, **kwargs: (
+            WorkspaceClient(endpoint, credential, transport=transport, **kwargs)
             if endpoint == 'http://127.0.0.1:1'
-            else WorkspaceClient(endpoint, credential)
+            else WorkspaceClient(endpoint, credential, **kwargs)
         ),
     )
     monkeypatch.setenv('ASTRID_RUNTIME_DATA_ROOT', str(tmp_path / 'client'))

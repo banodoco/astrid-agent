@@ -1628,6 +1628,19 @@ class TimelineSession:
                         _release_oversize(state, flight)
                         self.outbox.write(state)
                 raise CommitTooLarge(size=len(request_bytes(body)), limit=limit, cause=exc) from exc
+            if getattr(exc, "code", None) == "forbidden":
+                # A status-less Runtime authorization refusal is a definite
+                # refusal: the Runtime read and rejected the request, so the
+                # edit was not applied and the durable flight is kept
+                # byte-for-byte retryable, exactly as an unknown outcome is.
+                # Surface the exact transport refusal so the caller can
+                # re-authorize and confirm the saved request rather than
+                # recapturing it against a newer head or pin.
+                if isinstance(exc, WorkspaceClientError):
+                    raise
+                raise WorkspaceClientError(getattr(exc, "status", 403) or 403, "forbidden",
+                                           str(getattr(exc, "message", exc)),
+                                           details if isinstance(details, dict) else {}) from exc
             if isinstance(details, dict) and details.get("status") in {"conflict", "refused", "invalid"}:
                 failure = {"code": getattr(exc, "code", "conflict"), "message": str(getattr(exc, "message", exc)), "details": details}
                 save_pending = _save_pending_or_refuse(self, failure, body, flight, dry_run, idempotency_key, release_conflict, via=via)

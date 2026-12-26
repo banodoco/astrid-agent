@@ -1,0 +1,21 @@
+# Moving groups: exact (job family, id) pairs that fail on unchanged code with a specific message, from the
+# Release 15 baseline (astrid-dev releases/15/evidence/agent-ci-baseline-8807f820/README.md). A member that
+# fails with the group's message regex in every run is reported "moving" and does not fail the comparison; a
+# member that fails with a different message in any run is a new failure. Columns: group, job family, exact id
+# (no globs), message regex (matched against the FAILED row's message, which pytest truncates with "...").
+# Optional fifth column: expiry, UTC YYYY-MM-DDTHH:MMZ. A row is valid strictly before it; from then on its members
+# fail as new failures even when on the ceiling.
+# The comparison matches ids as they appear in the job family's results (darwin ids carry no "darwin:" prefix).
+# Groups whose members all passed at f7efe996 are dropped (a dropped group only makes the gate stricter):
+# pinokio-listener-owner, readiness-under-load, macos-render-deadline, registry-mtime-fence and
+# child-bridge-descriptor-flags. Only the integration id below still failed there (it is on the ceiling).
+group	job family	id	message regex
+shared-redo-archive	integration	tests/editing_conformance/test_historical_shared_redo_authority.py::test_shared_redo_rechecks_source_archive_at_acceptance	history_unavailable
+shared-redo-archive	integration	tests/editing_conformance/test_historical_shared_redo_authority.py::test_shared_redo_rechecks_source_archive_at_acceptance	store_membership_missing
+# darwin-render-custody: release-18-lead DECISION (b), astrid-dev #4341 comment 7670892715 (13 Dec 2026), approved
+# by the owner in the agent-green session. Exactly these 2 darwin ids, only with this message; tied to #4532 (custody
+# lock contention, R17 core Plan 38 card). It expires at the first of: that card landing (remove the rows then), the
+# Release 17 freeze (remove the rows then), or 2026-12-16T23:59Z (automatic, fail closed). Any other message on these
+# ids fails the gate. The hyperframes id is deliberately NOT included.
+darwin-render-custody	darwin native	tests/packs/test_audio_render.py::AudioRenderTest::test_rendered_mp4_contains_audio_stream	render service failed: candidate reconciliation budget ran out	2026-12-16T23:59Z
+darwin-render-custody	darwin native	tests/packs/test_text_card_render.py::TextCardRenderTest::test_text_card_render_smoke	render service failed: candidate reconciliation budget ran out	2026-12-16T23:59Z

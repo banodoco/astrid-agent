@@ -23,6 +23,7 @@ from astrid.core.execution.generic_host import GenericPackHost, HostError, _admi
 from astrid.core.generation.storage_policy import OPENAI_IMAGE_STORAGE_POLICY
 from tests.core.execution.test_generic_host_child_bridge_d18 import (
     PARENT,
+    V3_FIXTURE_HEADER,
     _claim_snapshot_task,
     _snapshot_task,
     bridge,
@@ -59,7 +60,8 @@ def _setup(world, *, root_object_ids=(), limits=None, allow_openai=True):
     (world.root / "actions").mkdir()
     (world.root / "actions/parent.py").write_text("def run():\n    return {}\n")
     (world.root / "pack.yaml").write_text(yaml.safe_dump({
-        "schema_version": 3, "id": "bridge", "name": "G07 parent", "version": "1.0.0",
+        "schema_version": 3, **V3_FIXTURE_HEADER,
+        "id": "bridge", "name": "G07 parent", "version": "1.0.0",
         "actions": {"parent": {"description": "Offline delegating parent", "inputs": [],
             "outputs": [], "invocation": {"kind": "python", "path": "actions/parent.py", "function": "run"}}},
     }))
@@ -305,7 +307,7 @@ def test_openai_authenticated_managed_jsonl_and_ref_order_reach_real_materializa
                                "created": 1}).encode()
             return data[:maximum]
 
-    def fake_urlopen(request, *, timeout):
+    def fake_urlopen(request, *, timeout, context=None):
         calls.append(request)
         assert request.full_url == "https://api.openai.com/v1/images/edits"
         assert request.get_header("Authorization") == "Bearer fake-g07"

@@ -32,10 +32,6 @@ def test_pack_intent_projection_keeps_creator_selection_clear() -> None:
             "entrypoints": ["wan2gp.generate_video", "wan2gp.validate_settings"],
             "intent": "explicitly selected",
         },
-        "fal": {
-            "entrypoints": ["fal.fal_foley", "fal.h3_video"],
-            "intent": "explicitly selected",
-        },
     }
 
     for pack_id, contract in expected.items():
@@ -45,16 +41,16 @@ def test_pack_intent_projection_keeps_creator_selection_clear() -> None:
         assert contract["intent"] in projected["purpose"]
         assert projected["required_context"] == ["docs/SKILL.md"]
 
-    fal = build_agent_index(pack_id="fal")
-    assert "never an automatic default provider" in fal["purpose"]
-    assert "automatic/default provider" in fal["do_not_use_for"]
+    # D10: the fal pack moved to poms_packs
+    # (config/astrid-beta-capabilities.json, "Moved to poms_packs") and is
+    # tested in its own repository; it must not project an agent index here.
+    assert build_agent_index(pack_id="fal") is None
 
 
 def test_only_declared_generation_actions_carry_generation_publication() -> None:
     declared = {
         "vibecomfy": {"video_enhance", "character_animation"},
         "wan2gp": {"generate_video"},
-        "fal": {"fal_foley", "h3_video"},
     }
 
     for pack_id, action_ids in declared.items():
@@ -77,6 +73,6 @@ def test_only_declared_generation_actions_carry_generation_publication() -> None
 
 
 def test_changed_pack_declarations_pass_pack_validation() -> None:
-    for pack_id in ("vibecomfy", "wan2gp", "fal"):
+    for pack_id in ("vibecomfy", "wan2gp"):
         errors, _warnings = validate_pack(ROOT / "astrid" / "packs" / pack_id)
         assert errors == [], f"{pack_id}: {errors}"

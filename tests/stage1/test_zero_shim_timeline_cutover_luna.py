@@ -176,10 +176,12 @@ def test_runaway_schema_host_and_migration_are_absent() -> None:
 
 
 def test_pack_workers_are_result_only_and_have_no_timeline_write_binding() -> None:
+    # D10: the iteration, editorial and video_editing pack actions moved to
+    # poms_packs, so this repository samples its own remaining pack workers.
     worker_paths = (
-        ROOT / "astrid/packs/video_editing/actions/cut/timeline_build.py",
-        ROOT / "astrid/packs/iteration/actions/assemble/run.py",
-        ROOT / "astrid/packs/editorial/actions/refine/run.py",
+        ROOT / "astrid/packs/rendering/actions/render/run.py",
+        ROOT / "astrid/packs/training/actions/training_run/run.py",
+        ROOT / "astrid/packs/generation/actions/generate_video/run.py",
     )
     forbidden = (
         "pack_write_gateway",

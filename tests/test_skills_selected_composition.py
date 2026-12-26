@@ -77,16 +77,25 @@ def test_missing_capability_refuses_before_process_or_acquisition(monkeypatch, t
 
 
 def test_capability_index_check_is_non_mutating(monkeypatch, tmp_path):
+    # D5: the former body drove a `--check` mode the script never had. The live non-mutation
+    # property is asserted against the real `--target` writer: when the target already carries the
+    # rendered block, `main()` writes nothing and the file stays byte-identical. `render_block` is
+    # pinned to a literal so the check reads no pack tree; the pack-scanning path is covered
+    # end-to-end by the doc-refs gate (scripts/reshape/check_doc_references.py).
+    block = f"{gen_capability_index.BEGIN_MARKER}\nROW\n{gen_capability_index.END_MARKER}"
+    monkeypatch.setattr(gen_capability_index, "render_block", lambda: block)
     target = tmp_path / "capabilities.md"
-    target.write_text("stale\n")
-    monkeypatch.setattr("sys.argv", ["gen_capability_index.py", "--check", "--target", str(target)])
-    assert gen_capability_index.main() == 1
-    assert target.read_text() == "stale\n"
-    target.write_text(gen_capability_index.update_skill("stale\n", gen_capability_index.render_block()))
+    target.write_text(gen_capability_index.update_skill("stale\n", block))
     before = target.read_bytes()
+    monkeypatch.setattr("sys.argv", ["gen_capability_index.py", "--target", str(target)])
     assert gen_capability_index.main() == 0
     assert target.read_bytes() == before
-    assert "pixel.sprites" not in before.decode()
+    # Non-vacuous: a target that lacks the block is written (so the no-write above is a real skip).
+    stale = tmp_path / "stale.md"
+    stale.write_text("stale\n")
+    monkeypatch.setattr("sys.argv", ["gen_capability_index.py", "--target", str(stale)])
+    assert gen_capability_index.main() == 0
+    assert stale.read_bytes() != b"stale\n"
 
 
 def test_tool_catalog_selection_preserves_declared_bindings():

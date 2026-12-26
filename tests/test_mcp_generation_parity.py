@@ -26,6 +26,7 @@ EXPECTED = {
     "generate_settings_set", "generate_settings_unset",  # Plan 20 phase 4
     "generate_install_comfyui",  # already exposed on release main
     "generate_templates_list", "generate_templates_show",  # Plan 66 CC-5
+    "generate_inspect", "generate_import",  # Plan 133: first-class inspect/import
 }
 
 
@@ -87,7 +88,8 @@ def test_phase_one_tools_list_and_parser_registration():
                          "generate_fetch_models", "generate_scan",  # Plan 20 phase 4
                          "generate_settings_set", "generate_settings_unset",  # Plan 20 phase 4
                          "generate_install_comfyui",  # already exposed on release main
-                         "generate_templates_list", "generate_templates_show"}  # Plan 66 CC-5
+                         "generate_templates_list", "generate_templates_show",  # Plan 66 CC-5
+                         "generate_inspect", "generate_import"}  # Plan 133: first-class inspect/import
     assert gen_names == {name for name in EXPECTED if name.startswith("generate_")}
 
     state = {"tools": tools, "prompts": {}}
@@ -217,6 +219,7 @@ def test_generate_schema_and_argv_for_all_leaves():
             "guidance_scale": "number", "negative_prompt": "string", "frames": "integer", "fps": "number",
             "input": "array", "engine": "string", "no_wait": "boolean", "consent": "array",
             "recovery_path": "string", "align": "string", "inputs": "object",
+            "approval_ref": "string", "max_lifetime": "number",  # Plan 32/133: --approval-ref/--max-lifetime
         }
         if name == "generate_image":
             expected_types["ref"] = "array"  # Retake: ordered extra Codex references
@@ -263,6 +266,7 @@ def test_generate_schema_and_argv_for_all_leaves():
         "seed": "integer", "frames": "integer", "fps": "number", "steps": "integer",
         "guidance_scale": "number", "dry_run": "boolean", "input": "array", "engine": "string",
         "no_wait": "boolean", "consent": "array", "recovery_path": "string", "inputs": "object",
+        "approval_ref": "string", "max_lifetime": "number",  # Plan 32/133: --approval-ref/--max-lifetime
     }
     assert re.fullmatch(schema["properties"]["consent"]["items"]["pattern"], "user_env")
     assert re.fullmatch(schema["properties"]["consent"]["items"]["pattern"], "paid") is None
@@ -601,7 +605,8 @@ def test_engine_install_success_and_coded_error_envelopes(monkeypatch):
 
     monkeypatch.setattr(engine_cli, "_default_backend", unexpected_execution)
     monkeypatch.setattr(engine_cli, "install_engine", unexpected_execution)
-    dry_run = mcp_server.call_tool(tools["engines_install"], {"engine": "e", "dry_run": True})
+    dry_run = mcp_server.call_tool(tools["engines_install"],
+                                   {"engine": "e", "dry_run": True, "selection_sha256": "a" * 64})
     assert dry_run["isError"] is False
     assert dry_run["structuredContent"] == {
         "plan": {"root": "/fake/engine", "platform": "linux-x86_64-cu130", "placement": "local", "engine": "e"},

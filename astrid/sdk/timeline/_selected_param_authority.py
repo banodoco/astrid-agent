@@ -18,7 +18,13 @@ def _association(record, select, source=None, boundary=None):
     from .commit import _document_pin
 
     def bound(expected):
-        if source is not None:
+        # Only a record that stored the physical binding for this key can be
+        # re-proved against the reconstructed closure. A native-only binding
+        # (a batch accepted before enforcement, together with its compiler
+        # effects) keeps the logical shape it was recorded with.
+        if source is not None and any(
+                binding['key'] == expected['key'] and 'physical_ref' in binding
+                for binding in record['bindings']):
             from ._commit_patch import canonical_site
 
             physical, path = canonical_site(source, expected['ref'], [])

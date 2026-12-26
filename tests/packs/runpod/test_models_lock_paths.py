@@ -3,7 +3,9 @@
 ``path`` is the path inside the Hugging Face repository (the resolve URL
 uses it); ``destination`` is the local install location. For the sources
 below the local install adds a directory prefix that the repository does
-not have, so ``path`` must not carry it (a prefixed path 404s).
+not have, so ``path`` must not carry it (a prefixed path 404s). A row may
+instead name a direct ``url`` source, with ``repository``, ``revision``
+and ``path`` null; the loader admits exactly one source form per row.
 """
 
 import json
@@ -29,6 +31,11 @@ def _models():
 def test_every_lock_path_is_repo_relative_and_safe():
     for m in _models():
         path = m["path"]
+        if path is None:
+            # A direct-URL source names no repository path (4a89391f8).
+            assert m["repository"] is None and m["revision"] is None, m["name"]
+            assert str(m.get("url", "")).startswith("https://"), m["name"]
+            continue
         assert path and not path.startswith("/"), m["name"]
         assert ".." not in PurePosixPath(path).parts, m["name"]
 
