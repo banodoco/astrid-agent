@@ -121,8 +121,10 @@ function SceneInstance({ document, component, frame, visible, width, height, onS
   });
 }
 
-export function SceneSurface({ source, sourceTime, width, height, view, worldTime, capture, onStatus, onReady, showStatus = false }: {
+export function SceneSurface({ source, sourceTime, width, height, view, worldTime, capture, onStatus, onReady, showStatus = false, background = '#111' }: {
   source: unknown; sourceTime: number; width: number; height: number;
+  /** Backdrop behind the scene surface. Renders over an alpha base pass 'transparent'. */
+  background?: string;
   /** The explorer's free view. Never set by the timeline preview or exports: the scene then draws its authored camera. */
   view?: SceneView;
   /** World time for the explorer (sourceTime equals it); never set by the timeline preview or exports. */
@@ -228,7 +230,7 @@ export function SceneSurface({ source, sourceTime, width, height, view, worldTim
     'data-desired-time': sourceTime.toFixed(3), 'data-source-time': displayedStatus?.sourceTime?.toFixed(3),
     'data-revision': requested.revision, 'data-desired-revision': requested.revision, 'data-displayed-revision': displayedStatus?.revision,
     ...(diagnostic ? { 'data-document': (currentCandidate ?? displayed)?.instance, 'data-request-id': status.requestId, 'data-exact-time': status.sourceTime, 'data-component': traceId(component.current, 'component') } : {}),
-    style: { position: 'relative', width, height, overflow: 'hidden', background: '#111' },
+    style: { position: 'relative', width, height, overflow: 'hidden', background },
   }, ...documents.map(document => createElement(SceneInstance, {
     key: document.instance, document, component: component.current,
     frame: document.request === requested ? frame.current : undefined,

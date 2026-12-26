@@ -376,7 +376,7 @@ def test_review_scaling_applies_only_to_default_review_and_passes_backend_scale(
     ]
 
 
-def test_remotion_review_uses_native_scale_flag(tmp_path: Path) -> None:
+def test_remotion_review_emits_exact_scale_precision(tmp_path: Path) -> None:
     timeline_path, assets_path = _write_inputs(tmp_path)
     project = _write_project(tmp_path)
     output_path = tmp_path / "review.mp4"
@@ -413,7 +413,13 @@ def test_remotion_review_uses_native_scale_flag(tmp_path: Path) -> None:
         )
 
     assert len(commands) == 1
-    assert "--scale=0.333333333333333" in commands[0]
+    # Remotion multiplies composition dimensions by --scale and rejects the
+    # float product at stitch time, so the scale must round-trip exactly;
+    # 1920 * 1/3 is 640.0 only for the full-precision double.
+    scale_arg = next(part for part in commands[0] if part.startswith("--scale="))
+    assert float(scale_arg.split("=", 1)[1]) == 1 / 3
+    assert 1920 * float(scale_arg.split("=", 1)[1]) == 640.0
+    assert 1080 * float(scale_arg.split("=", 1)[1]) == 360.0
 
 
 def test_support_treats_timeline_output_hint_as_informational_without_profile(
