@@ -135,7 +135,9 @@ def parse(value: Any) -> Destination:
     """Validate an arbitrary ``destination`` value against :data:`SCHEMA`."""
     if not isinstance(value, Mapping):
         raise CapabilityValidationError(
-            "destination must be an object", details={"code": INVALID_DESTINATION}
+            "destination must be a JSON object with any of 'variant_of', 'primary' or "
+            "'timeline'",
+            details={"code": INVALID_DESTINATION},
         )
     try:
         jsonschema.validate(instance=dict(value), schema=SCHEMA)
@@ -148,7 +150,7 @@ def parse(value: Any) -> Destination:
     primary = value.get("primary", "preserve")
     if primary == "promote" and variant_of is None:
         raise CapabilityValidationError(
-            "primary='promote' requires variant_of",
+            "primary='promote' needs a generation to promote; add 'variant_of' naming it",
             details={"code": PROMOTE_NEEDS_VARIANT_OF},
         )
     timeline = value.get("timeline")
@@ -178,7 +180,7 @@ def _domain_result_data(result: Any, *, operation: str) -> Any:
         if message is None and isinstance(error, Mapping):
             message = error.get("message")
         raise CapabilityPreconditionError(
-            f"{operation} failed: {message or 'Runtime returned no data'}"
+            f"{operation} failed: {message or 'no data returned'}"
         )
     return data
 
@@ -189,12 +191,15 @@ def _requested_variant(variant_of: Any) -> tuple[str, str | None]:
     if isinstance(variant_of, str):
         if not variant_of.strip():
             raise CapabilityValidationError(
-                "variant_of must name a generation", details={"code": INVALID_DESTINATION}
+                "variant_of must name a generation; pass a generation id or "
+                "{generation_id, variant_id}",
+                details={"code": INVALID_DESTINATION},
             )
         return variant_of, None
     if not isinstance(variant_of, Mapping):
         raise CapabilityValidationError(
-            "variant_of must be a generation id or {generation_id, variant_id}",
+            f"variant_of must be a generation id or {{generation_id, variant_id}}, "
+            f"not {variant_of!r}",
             details={"code": INVALID_DESTINATION},
         )
     generation_id = variant_of.get("generation_id")
@@ -243,12 +248,12 @@ def resolve_variant(
         if destination.primary == "preserve":
             return None
         raise CapabilityValidationError(
-            "primary='promote' requires variant_of",
+            "primary='promote' needs a generation to promote; add 'variant_of' naming it",
             details={"code": PROMOTE_NEEDS_VARIANT_OF},
         )
     if client is None:
         raise CapabilityPreconditionError(
-            "variant generation requests require a connected Runtime client"
+            "variant generation needs a running Astrid; start it and retry"
         )
     generation_id, requested_variant_id = _requested_variant(variant_of)
     generations = getattr(client, "generations", None)
@@ -264,14 +269,19 @@ def resolve_variant(
         )
     except CapabilityPreconditionError as error:
         raise CapabilityPreconditionError(
-            f"generation {generation_id!r} was not found",
+            f"generation {generation_id!r} was not found; run "
+            f"'astrid generate list --project {project}' to see this project's generations",
             details={"code": UNKNOWN_GENERATION},
         ) from error
     if not isinstance(generation, Mapping):
-        raise CapabilityPreconditionError("generation lookup returned an invalid resource")
+        raise CapabilityPreconditionError(
+            f"generation {generation_id!r} could not be read; run "
+            f"'astrid generate list --project {project}' to see this project's generations")
     owner = generation.get("project_id")
     if not isinstance(owner, str) or not owner:
-        raise CapabilityPreconditionError("generation lookup returned no project owner")
+        raise CapabilityPreconditionError(
+            f"generation {generation_id!r} could not be read; run "
+            f"'astrid generate list --project {project}' to see this project's generations")
     owner_matches = owner == project
     if not owner_matches:
         projects = getattr(client, "projects", None)
@@ -286,24 +296,30 @@ def resolve_variant(
                 }
     if not owner_matches:
         raise CapabilityPreconditionError(
-            "variant generation source belongs to a different project",
+            f"generation {generation_id!r} belongs to a different project; pass the project "
+            f"that owns it, not {project!r}",
             details={"code": OTHER_PROJECT},
         )
     version = generation.get("version")
     if isinstance(version, bool) or not isinstance(version, int) or version < 1:
-        raise CapabilityPreconditionError("generation lookup returned no valid current version")
+        raise CapabilityPreconditionError(
+            f"generation {generation_id!r} could not be read; run "
+            f"'astrid generate inspect {generation_id}' and retry")
     try:
         page = _domain_result_data(
             variants(project, generation_id), operation="generation variant lookup"
         )
     except CapabilityPreconditionError as error:
         raise CapabilityPreconditionError(
-            f"generation variant lookup for {generation_id!r} failed",
+            f"could not read the variants of generation {generation_id!r}; run "
+            f"'astrid generate inspect {generation_id}' and retry",
             details={"code": UNKNOWN_VARIANT},
         ) from error
     rows = page[0] if isinstance(page, (list, tuple)) and len(page) == 2 else page
     if not isinstance(rows, (list, tuple)):
-        raise CapabilityPreconditionError("generation variant lookup returned an invalid page")
+        raise CapabilityPreconditionError(
+            f"could not read the variants of generation {generation_id!r}; run "
+            f"'astrid generate inspect {generation_id}' and retry")
     if requested_variant_id is None:
         source = next(
             (row for row in rows if isinstance(row, Mapping) and _variant_is_primary(row)),
@@ -320,16 +336,20 @@ def resolve_variant(
         )
     if source is None:
         raise CapabilityPreconditionError(
-            f"generation variant {requested_variant_id or 'primary'!r} was not found",
+            f"generation {generation_id!r} has no variant "
+            f"{requested_variant_id or 'primary'!r}; run "
+            f"'astrid generate inspect {generation_id}' to list its variants",
             details={"code": UNKNOWN_VARIANT},
         )
     if source.get("generation_id") not in (None, generation_id):
-        raise CapabilityPreconditionError("generation variant belongs to a different generation")
+        raise CapabilityPreconditionError(
+            f"variant {requested_variant_id!r} belongs to generation "
+            f"{source.get('generation_id')!r}, not {generation_id!r}")
     source_object_id = source.get("object_id")
     if not isinstance(source_object_id, str) or not _OBJECT_ID.fullmatch(source_object_id):
         raise CapabilityPreconditionError(
-            "variant_of must reference a generation variant with a managed object"
-        )
+            f"variant {requested_variant_id or 'primary'!r} of generation {generation_id!r} "
+            f"has no saved media to place; choose a variant that has one")
     return {
         "generation_id": generation_id,
         "expected_version": version,
@@ -397,12 +417,13 @@ def preflight_timeline(
         return None
     if output_count != 1:
         raise CapabilityPreconditionError(
-            f"a timeline destination places exactly one output; this request has {output_count}",
+            f"a timeline destination places exactly one output; this request asks for "
+            f"{output_count}; ask for one output",
             details={"code": SINGLE_OUTPUT_REQUIRED},
         )
     if client is None:
         raise CapabilityPreconditionError(
-            "timeline destinations require a connected Runtime client"
+            "placing on a timeline needs a running Astrid; start it and retry"
         )
     timeline = destination.timeline["timeline"]
     track = destination.timeline["track"]
@@ -419,7 +440,8 @@ def preflight_timeline(
         session = TimelineSession.open(project, timeline, client=client)
     except TimelineEditError as error:
         raise CapabilityPreconditionError(
-            f"timeline {timeline!r} was not found in project {project!r}",
+            f"timeline {timeline!r} was not found in project {project!r}; run "
+            f"'astrid timeline list' to see its timelines",
             details={"code": UNKNOWN_TIMELINE},
         ) from error
     with session.outbox.locked():
@@ -439,12 +461,13 @@ def preflight_timeline(
     expected = "audio" if kind == "audio" else "visual"
     if lane.get("kind") != expected or lane.get("role", "output") != "output":
         raise CapabilityPreconditionError(
-            f"track {track!r} is not an {expected} output track on timeline {timeline!r}",
+            f"track {track!r} on timeline {timeline!r} does not carry {expected} output; "
+            f"pick a track that takes {expected} output",
             details={"code": TRACK_KIND_MISMATCH},
         )
     if not active(lane):
         raise CapabilityPreconditionError(
-            f"track {track!r} on timeline {timeline!r} is not active",
+            f"track {track!r} on timeline {timeline!r} is not active; use an active track",
             details={"code": INACTIVE_TRACK},
         )
 
@@ -475,7 +498,9 @@ def placement_key(task_id: str) -> str:
     """The one idempotency key the timeline step of *task_id* is placed under."""
     if not isinstance(task_id, str) or not task_id.strip():
         raise CapabilityValidationError(
-            "a timeline placement needs the settled task id", details={"code": INVALID_DESTINATION}
+            "a timeline placement needs the settled task id; pass the TASK_ID that generate "
+            "reported",
+            details={"code": INVALID_DESTINATION},
         )
     # The Runtime's idempotency-key grammar admits only ``[A-Za-z0-9._~-]``, so
     # the task identity is joined with ``-`` rather than a colon.
@@ -498,7 +523,8 @@ def _task_resource(client: Any, task_id: str) -> Mapping[str, Any]:
     tasks = getattr(client, "tasks", None)
     show = getattr(tasks, "show", None)
     if not callable(show):
-        raise CapabilityPreconditionError("timeline placement requires a connected Runtime client")
+        raise CapabilityPreconditionError(
+            "placing on a timeline needs a running Astrid; start it and retry")
     task = _domain_result_data(show(task_id), operation="task readback")
     if isinstance(task, Mapping) and isinstance(task.get("task"), Mapping):
         # Some transports wrap the task resource; unwrap it once, keeping the
@@ -508,7 +534,8 @@ def _task_resource(client: Any, task_id: str) -> Mapping[str, Any]:
         if not isinstance(task.get("project_id"), str) and isinstance(run, Mapping):
             task["project_id"] = run.get("project_id")
     if not isinstance(task, Mapping):
-        raise CapabilityPreconditionError("task readback returned an invalid resource")
+        raise CapabilityPreconditionError(
+            f"task {task_id!r} could not be read; check the id and retry")
     return task
 
 
@@ -587,7 +614,7 @@ def _pinned_selection(client: Any, project: str, variant: Mapping[str, Any],
     transport = getattr(getattr(client, "_remote", None), "_transport", None)
     if not callable(getattr(transport, "get_project_media_selection", None)):
         raise CapabilityPreconditionError(
-            "timeline placement requires a connected Runtime client with project media")
+            "placing on a timeline needs a running Astrid; start it and retry")
     selected = _plain(transport.get_project_media_selection(project, {
         "asset": variant["variant_id"],
         "generation_id": variant["generation_id"],
@@ -595,12 +622,12 @@ def _pinned_selection(client: Any, project: str, variant: Mapping[str, Any],
     }))
     if not isinstance(selected, Mapping) or not isinstance(selected.get("object_id"), str):
         raise CapabilityValidationError(
-            "the Runtime did not pin the appended variant as project media",
+            "the saved variant has no project media to place; run the generation again",
             details={"code": GENERATION_RESULT_MISSING},
         )
     if object_id is not None and selected["object_id"] != object_id:
         raise CapabilityValidationError(
-            "the appended variant's project media pin changed its object identity",
+            "the saved variant changed while it was being placed; run the generation again",
             details={"code": TIMELINE_EDIT_FAILED},
         )
     return dict(selected)
@@ -704,7 +731,7 @@ def land(
     try:
         if modality is None:
             raise CapabilityValidationError(
-                "the settled task does not say which modality it generated",
+                "the settled task did not record what it generated; run the generation again",
                 details={"code": GENERATION_RESULT_MISSING},
             )
         resolved = preflight_timeline(client, project, parsed, modality=modality, output_count=1)
