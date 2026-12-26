@@ -587,6 +587,9 @@ def resolve_element_clips(
             "from": 0,
             "to": seconds,
             "volume": 0,
+            # The runner that drew this window: the compositor needs it to
+            # choose the canvas the window's alpha is blended onto.
+            "windowRenderer": window.adapter,
         }
         replaced.update(id(clip) for clip in window.clips)
         records.append({

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -113,6 +113,27 @@ def _media_clip_groups(
     base = sorted([c for c in visual if not _is_static_hold_clip(c)], key=by_start)
     overlays = sorted([c for c in visual if _is_static_hold_clip(c)], key=by_start)
     return base, overlays, sorted(of_kind("audio"), key=by_start)
+
+
+def element_pass_picture(visual_clips: Sequence[Mapping[str, Any]]) -> bool:
+    """True when the picture is nothing but windows the element pass drew.
+
+    Such a window is the film's whole picture, and its alpha plane is blended
+    on black: the documented FFmpeg/Remotion delta
+    (``tests/packs/test_renderer_parity.py``). A window assembled by the
+    built-in world renderer keeps the resolved theme background instead,
+    exactly as media and native titles do, so it matches the whole-film
+    ``rendering.threejs`` render.
+    """
+
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import elements as element_pass
+    from astrid.packs.rendering.rendering.renderers.threejs.element import CLAIM
+
+    return bool(visual_clips) and all(
+        str(clip.get("asset", "")).startswith(element_pass.INTERMEDIATE_PREFIX)
+        and clip.get("windowRenderer") != CLAIM.id
+        for clip in visual_clips
+    )
 
 
 def picture_and_render_end_frames(timeline_data: Mapping[str, Any]) -> tuple[int, int]:
@@ -453,6 +474,12 @@ def build_filter_graph(
     alpha = _alpha_timeline(timeline_data)
     if alpha:
         background = "black@0"
+    elif element_pass_picture([*video_clips, *overlay_clips]):
+        # An element window keeps its alpha plane, so the layered canvas below
+        # it is what its transparent regions show. The element pass's own
+        # windows are the film's only picture, blended on black; media,
+        # native titles and assembled world windows keep the theme background.
+        background = "0x000000"
     pixel_format = "yuva444p10le" if alpha else "yuv420p"
 
     concat_copy = inputs.concat_list_path is not None
@@ -551,7 +578,7 @@ def build_filter_graph(
                    and registry["assets"][str(overlay_clips[0]["asset"])].get("resolution") == f"{width}x{height}")))
     # An element window is ProRes 4444 with alpha. The single-spine path below drops alpha
     # (whatever RGB sits under a transparent pixel would show), so a timeline with one is
-    # composed over the theme background on the layered path, which keeps the alpha.
+    # composed on the layered path, which keeps the alpha.
     from astrid.packs.rendering.rendering.renderers.ffmpeg.elements import INTERMEDIATE_PREFIX
     if alpha or inputs.review_filters or any(str(clip.get("asset", "")).startswith(INTERMEDIATE_PREFIX) for clip in all_visual):
         legacy = False
@@ -1045,6 +1072,7 @@ __all__ = [
     "build_render_command",
     "build_render_command_from_inputs",
     "concat_list_text",
+    "element_pass_picture",
     "picture_and_render_end_frames",
     "render_path",
     "resolve_render_command_inputs",
