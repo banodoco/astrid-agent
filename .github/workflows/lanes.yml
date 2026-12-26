@@ -267,8 +267,15 @@ jobs:
           test "$checked_out" = "$COMFYUI_REVISION"
           echo "- ComfyUI: $checked_out" >> "$GITHUB_STEP_SUMMARY"
 
+      # The same shard script the unit job runs: scripts/ci/run_shard.py owns the integration selector, the split and
+      # the Runtime binding. Both jobs install the pinned Runtime archive (this job also installs the checkout the tests
+      # put on sys.path), so the mode is archive; a proof host working from source passes --runtime-mode editable.
       - name: Integration tests (shard)
-        run: python -m pytest -v -rA --durations=40 -m "integration and not opt_in and not app_checkout" --splits 4 --group ${{ matrix.group }}
+        run: >-
+          python scripts/ci/run_shard.py
+          --suite integration --runtime-mode archive
+          --splits 4 --group ${{ matrix.group }}
+          --durations-path ""
 
       - name: Save pip cache on main or int branches (C-08)
         if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/int/') || (startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main'))) && steps.c08-agent-lanes-2.outputs.cache-hit != 'true' }}
@@ -378,8 +385,13 @@ jobs:
         run: npx remotion browser ensure
         working-directory: remotion
 
+      # Opt-in is one unsharded lane: --splits 1 keeps the script's default selector (opt_in) and drops the split flags.
       - name: Opt-in tests
-        run: python -m pytest -q -rA -m opt_in
+        run: >-
+          python scripts/ci/run_shard.py
+          --suite opt-in --runtime-mode archive
+          --splits 1 --group 1
+          --durations-path ""
 
   # The tests that need Astrid installed as a wheel (not editable, not the checkout): the wheel the release job builds,
   # installed into its own venv, with the Runtime and the Remotion project provisioned. pytest runs from that venv with

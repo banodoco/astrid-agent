@@ -428,6 +428,10 @@ jobs:
       - name: Install VibeComfy
         run: python -m pip install -e ./vibecomfy-checkout
 
+      # scripts/ci/run_shard.py is the one shard command: this job and an EC2 proof host call the same script, so the
+      # selector, split and Runtime binding cannot drift. Hosted runners install the pinned Runtime archive, so the
+      # mode is archive; the script verifies the imported Runtime is that archive before pytest starts and never falls
+      # back to an editable checkout. (An EC2 proof host working from source checkouts passes --runtime-mode editable.)
       - name: Unit tests (default lane shard)
         # Read the committed baseline for selection; write only this shard's
         # measured tests so the eight artifacts can be merged without stale entries.
@@ -435,8 +439,11 @@ jobs:
         # so one slow directory (tests/core/generation) piled into shard 1 whenever the baseline went stale.
         env:
           PYTHONUNBUFFERED: 1
-          ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS: 1
-        run: python -m pytest -v -rA --durations=40 --splits 8 --group ${{ matrix.group }} --splitting-algorithm least_duration --durations-path tests/.test_durations --store-durations --clean-durations
+        run: >-
+          python scripts/ci/run_shard.py
+          --suite unit --runtime-mode archive
+          --splits 8 --group ${{ matrix.group }}
+          --durations-path tests/.test_durations --store-durations
 
       - name: Upload measured test durations
         if: always()
