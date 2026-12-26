@@ -6389,21 +6389,6 @@ def _align_admission(task: Mapping[str, Any]) -> dict[str, str]:
     return admitted
 
 
-def _admit_darwin_custody_helper(process: subprocess.Popen) -> None:
-    """Report one owned helper to the Darwin custody peer, when one is served.
-
-    Admission is best-effort: a helper the custody exchange refuses (for example
-    one created before the peer bound) must still be tracked, so no admission
-    failure may escape into process tracking.
-    """
-    try:
-        from astrid.sdk.host_bootstrap import admit_darwin_custody_helper
-        admit_darwin_custody_helper(process)
-    except Exception:
-        _LOGGER.debug("Darwin custody admission refused for pid %s", process.pid, exc_info=True)
-        return
-
-
 class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
     """Discover, register, preflight, and execute pack capabilities."""
 
@@ -6946,9 +6931,8 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
             raise
 
     def _track_process(self, process: subprocess.Popen) -> None:
-        _admit_darwin_custody_helper(process)
-        with self._process_lock:
-            self._active_processes.add(process)
+        from astrid.sdk.host_bootstrap import track_owned_helper
+        track_owned_helper(process, self._active_processes, self._process_lock)
         # A signal can arrive between Popen and registration in the set.  Do
         # not let that small window leave an owned child running after host
         # shutdown has begun.
@@ -6960,9 +6944,8 @@ class GenericPackHost(MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
             self._active_processes.discard(process)
 
     def _track_host_lifetime_process(self, process: subprocess.Popen) -> None:
-        _admit_darwin_custody_helper(process)
-        with self._process_lock:
-            self._host_lifetime_processes.add(process)
+        from astrid.sdk.host_bootstrap import track_owned_helper
+        track_owned_helper(process, self._host_lifetime_processes, self._process_lock)
         if self._shutdown.is_set():
             raise HostError("host shutdown began during renderer child acquisition")
 

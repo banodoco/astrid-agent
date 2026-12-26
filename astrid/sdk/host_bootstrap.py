@@ -408,10 +408,9 @@ class _DarwinCustodyPeer:
 
     def send(self, command: list[Any]) -> None:
         with self._lock:
-            print("SEND", threading.current_thread().name, command, flush=True)
             self.channel.sendall(json.dumps(command, separators=(",", ":")).encode() + b"\n")
 
-    def receive(self) -> Any:
+    def receive(self, *, deadline: float | None = None) -> Any:
         """Read one framed message, serialized against every other exchange.
 
         The channel is shared by the host loop (bind/admit/freeze) and the serve
@@ -422,27 +421,34 @@ class _DarwinCustodyPeer:
         """
         while True:
             with self._lock:
-                print("RECV-enter", threading.current_thread().name, "pending=", bytes(self.pending), flush=True)
                 if b"\n" in self.pending:
                     line, _, self.pending = self.pending.partition(b"\n")
                     try:
-                        print("RECV-ret", threading.current_thread().name, line, flush=True)
                         return json.loads(line)
                     except ValueError as exc:
                         raise PackHostBootstrapError("Runtime custody exchange is not JSON") from exc
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise PackHostBootstrapError("Runtime custody acknowledgement timed out")
                 if select.select([self.channel], [], [], 0)[0]:
                     block = self.channel.recv(4096)
-                    print("RECV-read", threading.current_thread().name, block, flush=True)
                     if not block or len(self.pending) + len(block) > _CUSTODY_MAX_FRAME_BYTES:
                         raise PackHostBootstrapError("Runtime custody exchange lost or oversized")
                     self.pending.extend(block)
                     continue
-            print("RECV-park", threading.current_thread().name, flush=True)
-            select.select([self.channel], [], [])
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            if not select.select([self.channel], [], [], remaining)[0]:
+                raise PackHostBootstrapError("Runtime custody acknowledgement timed out")
 
     def _await_ack(self, kind: str) -> None:
-        if self.receive() != ["ack", self.attempt, kind]:
-            raise PackHostBootstrapError(f"Runtime refused the custody {kind}")
+        deadline = time.monotonic() + _CUSTODY_EXCHANGE_TIMEOUT_SECONDS
+        try:
+            if self.receive(deadline=deadline) != ["ack", self.attempt, kind]:
+                raise PackHostBootstrapError(f"Runtime refused the custody {kind}")
+        except (OSError, PackHostBootstrapError):
+            # A late acknowledgement has no request ID. Never reuse this
+            # exchange for another helper, even if local tracking continues.
+            self.phase = "failed"
+            raise
 
     def bind(self) -> None:
         """Bind this attempt to the published registration, then wait for its ack."""
@@ -460,7 +466,7 @@ class _DarwinCustodyPeer:
             # pid and parent_pid are pinned below; only pid, parent_pid and
             # start_sec must be positive — a legitimate start_usec may be zero.
             if value[0] <= 1 or value[1] != os.getpid() or value[0] in self.admissions \
-                    or any(item <= 0 for item in value[:3]):
+                    or value[2] <= 0 or not 0 <= value[3] < 1_000_000:
                 raise PackHostBootstrapError("Runtime custody admission is not this process's own child")
             self.send(["admit", self.attempt, value])
             self._await_ack("admit")
@@ -523,17 +529,39 @@ def admit_darwin_custody_helper(process: subprocess.Popen) -> None:
     peer.admit(process.pid, os.getpid(), identity["start_sec"], identity["start_usec"])
 
 
-def _start_darwin_custody_peer(*, state_path: Path, attempt: str | None) -> None:
+def track_owned_helper(process: subprocess.Popen, tracked: set[subprocess.Popen], lock) -> None:
+    """Keep local ownership even if the private peer has not bound yet.
+
+    Never wait on the peer while holding the process registry lock. The
+    caller checks for shutdown after registration under its existing policy.
+    """
+    try:
+        admit_darwin_custody_helper(process)
+    except Exception:
+        logging.getLogger(__name__).exception("Darwin custody admission refused for pid %s", process.pid)
+    finally:
+        with lock:
+            tracked.add(process)
+
+
+def _darwin_registration_digest(state_path: Path) -> str:
+    try:
+        return hashlib.sha256(state_path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise PackHostBootstrapError("Runtime custody registration is unavailable") from exc
+
+
+def _start_darwin_custody_peer(*, state_path: Path, attempt: str | None,
+                                published_digest: str | None = None) -> None:
     """Bind the Runtime's inherited custody channel and serve its teardown machine."""
     global _DARWIN_CUSTODY_PEER
     channel = _darwin_custody_channel()
     try:
         if not attempt or not re.fullmatch(r"[0-9a-f]{32}", attempt):
             raise PackHostBootstrapError("Runtime custody handoff names no pack host attempt")
-        try:
-            digest = hashlib.sha256(state_path.read_bytes()).hexdigest()
-        except OSError as exc:
-            raise PackHostBootstrapError("Runtime custody registration is unavailable") from exc
+        digest = _darwin_registration_digest(state_path)
+        if published_digest is not None and digest != published_digest:
+            raise PackHostBootstrapError("Runtime custody registration changed before binding")
         peer = _DarwinCustodyPeer(channel, attempt=attempt, registration=state_path, digest=digest)
         channel.settimeout(_CUSTODY_EXCHANGE_TIMEOUT_SECONDS)
         peer.bind()
@@ -549,12 +577,15 @@ def _start_darwin_custody_peer(*, state_path: Path, attempt: str | None) -> None
 
 def _serve_darwin_custody(peer: _DarwinCustodyPeer) -> None:
     """Run the custody exchange in its own thread; a broken exchange aborts the host."""
+    status = 1
     try:
         status = peer.serve()
-    except BaseException:
+    except (OSError, PackHostBootstrapError):
         traceback.print_exc()
-        status = 1
-    os._exit(status)
+    except BaseException:
+        logging.getLogger(__name__).exception("Unexpected Darwin custody failure")
+    finally:
+        os._exit(status)
 
 
 def _host_identity_matches(state: Mapping[str, Any]) -> bool:
@@ -2657,9 +2688,13 @@ def ensure_pack_host(
                 process_state["process_image"] = image
             _write_object(state_path, process_state)
             if _darwin_pack_host_service():
-                # The Runtime readies this pack-host only once the attempt binds the
-                # inherited custody channel; serve its teardown machine off the host loop.
-                _start_darwin_custody_peer(state_path=state_path, attempt=service_launch_id)
+                # The Runtime must take this lock nonblocking before acknowledging
+                # bind. Pin what we published, then yield the lock before waiting.
+                digest = _darwin_registration_digest(state_path)
+                platform.unlock_file(lock_handle.fileno())
+                acquired = False
+                _start_darwin_custody_peer(state_path=state_path, attempt=service_launch_id,
+                                           published_digest=digest)
             # Unwind the bootstrap lock before entering the worker loop. The
             # Runtime owns this process, including its eventual exit/restart.
             raise _ForegroundHost(argv, child_env, runtime_support if execution_origins else source_path)
