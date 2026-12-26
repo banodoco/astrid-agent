@@ -308,6 +308,44 @@ def test_update_and_rollback_keep_each_child_at_its_own_bundle_subpath(tmp_path)
     assert read_pin(root / "steerable_motion/PIN")["source"] == bundle.bare.as_uri()
 
 
+def test_a_companion_child_keeps_its_bundle_subpath_through_update_and_rollback(tmp_path):
+    bundle = Bundle(tmp_path / "bundle")
+    root = tmp_path / "home/Astrid/packs"
+    layout = resolve_bundle(bundle.bare, revision=bundle.commit)
+    pin = {"repo": str(bundle.bare), "commit": bundle.commit,
+           "digest_rule": "pack-tree-v1", "digest": layout.digests["nkd"]}
+    # The host is the only requested root; nkd joins as an approved recommended
+    # companion, so it is installed from its own subpacks/<id> source path.
+    first = install_bundle(source=bundle.bare, revision=bundle.commit, packs_root=root,
+                           pack_ids=(), python_packages={}, approved_pins={"nkd": pin},
+                           companions={"attempt_id": "companion-update-1", "revision": bundle.commit,
+                                       "confirmed": {"nkd": pin["digest"]}, "declined": {}})
+    child_source = f"{bundle.bare.as_uri()}#subpacks/nkd"
+    assert set(read_group(root).paths) == {"steerable_motion", "nkd"}
+    assert read_pin(root / "nkd/PIN")["source"] == child_source
+    original = pack_digest(root / "nkd")
+    host = pack_digest(root / "steerable_motion")
+
+    bundle.write_child("nkd", "nkd v2\n")
+    bundle.publish()
+    updated = resolve_bundle(bundle.bare, revision=bundle.commit)
+    receipts = []
+    changed = install_group(source=bundle.bare, revision=bundle.commit, packs=updated.roots(("nkd",)),
+                            bundle=updated, packs_root=root, python_packages={}, intent="update",
+                            on_prepared=receipts.append)
+    record, = receipts
+    assert (root / "nkd/payload.txt").read_text() == "nkd v2\n"
+    assert read_pin(root / "nkd/PIN")["source"] == child_source
+    assert pack_digest(root / "nkd") == updated.digests["nkd"]
+
+    rollback_group(packs_root=root, transaction_id=changed.transaction_id, pack_ids=record["pack_ids"],
+                   expected_pins=record["pins"], expected_previous=(first.transaction_id, first.revision))
+    assert read_pin(root / "nkd/PIN")["source"] == child_source
+    assert pack_digest(root / "nkd") == original
+    assert pack_digest(root / "steerable_motion") == host
+    assert read_pin(root / "steerable_motion/PIN")["source"] == bundle.bare.as_uri()
+
+
 def test_partial_legacy_rollback_keeps_every_untouched_independent_pin(tmp_path):
     repo = Repository(tmp_path / "repo")
     root = tmp_path / "home/Astrid/packs"

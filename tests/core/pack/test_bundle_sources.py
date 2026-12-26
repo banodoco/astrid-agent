@@ -134,6 +134,27 @@ def test_named_children_install_beside_the_host_from_their_own_subpaths(bundle, 
     assert pack_digest(packs_root / "nkd") == layout.digests["nkd"]
 
 
+def test_a_recommended_companion_installs_from_its_bundle_subpath(bundle, packs_root):
+    # The host is the only requested root; nkd joins as an approved recommended
+    # companion, so it must be fetched from its own subpacks/<id> source path.
+    layout = resolve_bundle(bundle.bare, revision=bundle.commit)
+    pin = {"repo": str(bundle.bare), "commit": bundle.commit,
+           "digest_rule": "pack-tree-v1", "digest": layout.digests["nkd"]}
+
+    result = install_bundle(source=bundle.bare, revision=bundle.commit, packs_root=packs_root,
+                            pack_ids=(), python_packages={}, approved_pins={"nkd": pin},
+                            companions={"attempt_id": "bundle-companion-1", "revision": bundle.commit,
+                                        "confirmed": {"nkd": pin["digest"]}, "declined": {}})
+
+    assert set(read_group(packs_root).paths) == {HOST, "nkd"}
+    assert set(result.default_addons.pack_ids) == {HOST, "nkd"}
+    # The host is staged without the source collection; nkd keeps its own subpath.
+    assert not (packs_root / HOST / "subpacks").exists()
+    assert read_pin(packs_root / "nkd" / "PIN")["source"] == f"{bundle.bare.as_uri()}#subpacks/nkd"
+    assert (packs_root / "nkd" / "payload.txt").read_text() == "nkd payload\n"
+    assert pack_digest(packs_root / "nkd") == layout.digests["nkd"]
+
+
 def test_a_child_that_nests_another_collection_is_refused(bundle):
     nested = bundle.child_root("nkd") / "subpacks" / "inner"
     nested.mkdir(parents=True)

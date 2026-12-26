@@ -560,6 +560,15 @@ def _materialize_bundle(source: str, revision: str | None, work: Path) -> tuple[
 def resolve_bundle(source: str | Path, *, revision: str | None = None) -> BundleLayout:
     """Resolve one reviewed bundle into its host pack and immediate children.
 
+    A bundle is authored as one repository whose root is the host pack and whose
+    ``subpacks/<id>/`` directory holds one immediate child per ``pack.yaml``.
+    Each child's directory name must equal the canonical ``id`` it declares, and
+    only that one level is read: a child that nests another ``subpacks``
+    collection is refused. The host is projected without the source collection,
+    so ``subpacks/`` is never installed as host payload, and every approved pack
+    is projected on its own so one child's bytes never move another's digest.
+    ``write_flat_release_tree`` writes the equivalent flat release tree.
+
     ``revision=None`` reads a local folder; otherwise ``source`` is a Git
     repository and ``revision`` a ref or full commit SHA. Only immediate
     ``subpacks/<id>/pack.yaml`` children are resolved, so ordinary repositories
