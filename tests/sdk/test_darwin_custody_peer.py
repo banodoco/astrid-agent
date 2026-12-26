@@ -109,13 +109,13 @@ def test_custody_channel_rejects_a_non_socket_descriptor(monkeypatch, tmp_path):
 
 
 def test_custody_channel_rejects_a_non_stream_channel(monkeypatch):
-    server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    try:
+    # Darwin does not support AF_UNIX/SOCK_SEQPACKET. Give the real custody
+    # reader a valid Unix descriptor of the wrong type on both platforms.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
         monkeypatch.setenv(host_bootstrap._DARWIN_SERVICE_LAUNCH_FD, str(client.detach()))
         with pytest.raises(host_bootstrap.PackHostBootstrapError, match="private stream channel"):
             host_bootstrap._darwin_custody_channel()
-    finally:
-        server.close()
+        assert host_bootstrap._DARWIN_SERVICE_LAUNCH_FD not in os.environ
 
 
 def test_custody_channel_adopts_the_inherited_stream(monkeypatch):
