@@ -58,6 +58,7 @@ from runtime_protocol.dirfd import filesystem as filesystem
 from runtime_protocol.errors import ConflictError
 
 from astrid.core.execution import execution_contract_helpers as _contract_helpers
+from astrid.core.execution import local_engine_fence
 from astrid.core.execution import machine_host_custody as _machine_host_custody
 from astrid.core.execution import optional_packages as _optional_packages
 from astrid.core.execution.execution_contract_helpers import (
@@ -6560,9 +6561,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
         # Every later successful registration republishes its current identity.
         self._ready_marker_path: Path | None = None
         self._ready_marker_context: dict[str, Any] = {}
-        # Set by the host entrypoint.  Unresolved-cleanup notes are recorded
-        # here so that `astrid doctor` can show them from another process.
-        # The record never gates admission.
+        # Set by the host entrypoint; `astrid doctor` reads these unresolved-cleanup notes.
         self.cleanup_latch_path: Path | None = None
         self.evidence_status_path: Path | None = None
         self._evidence_observation_binding: dict[str, Any] = {}
@@ -11279,6 +11278,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
             return False
         if policy.get("kind", "local") != "local":
             return False
+        local_engine_fence.refuse_if_fenced(self)
         try:
             if "idle_timeout_s" in policy:
                 idle_seconds(DEFAULT_IDLE_SECONDS, requested=policy["idle_timeout_s"])
@@ -13762,8 +13762,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                         cleanup_errors.append(f"managed release: {exc}")
             try:
                 if engine_preparation is not None:
-                    engine_preparation.close(execution_root=root / "outputs",
-                        worker_drained=command_cleanup_error is None and not bool(self._active_processes))
+                    engine_preparation.close(execution_root=root / "outputs", worker_drained=command_cleanup_error is None and not bool(self._active_processes))
             except Exception as exc:
                 retain_attempt = True
                 # Keep the live lock object reachable. Releasing it while an
@@ -13775,6 +13774,7 @@ class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSu
                     retained = self._uncertain_engine_preparations = []
                 retained.append(engine_preparation)
                 self._latch_cleanup_uncertainty("managed preparation cleanup is unconfirmed")
+                local_engine_fence.fence_after_result(self, f"managed preparation clean-up is unconfirmed: {type(exc).__name__}")
                 cleanup_errors.append(f"managed preparation release: {exc}")
             try:
                 if session_hold is not None:

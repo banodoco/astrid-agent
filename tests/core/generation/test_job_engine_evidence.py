@@ -271,6 +271,82 @@ def managed_host_job(host_case, tmp_path, monkeypatch):
     return case
 
 
+def _run_settled_managed_host_job(case, monkeypatch, tmp_path, *, cleanup_fails):
+    """Serve one settled local managed job whose own clean-up may be unconfirmed.
+
+    The engine preparation is a double (the local engine is never started); the
+    host's preparation, post-result clean-up ordering, evidence declaration and
+    admission are the real code under test.
+    """
+    from astrid.core._shared.result_manifest import build_manifest, write_manifest
+
+    class Preparation:
+        """The one engine preparation this job owns."""
+        visibility = None
+        recipe = SimpleNamespace(engine="comfyui", start=SimpleNamespace(port=1))
+
+        def __init__(self, **_kwargs):
+            self.root = str(tmp_path / "managed-engine")
+
+        def close(self, **_kwargs):
+            if cleanup_fails:
+                raise RuntimeError("owned prompt drainage was not confirmed")
+
+    monkeypatch.setattr(managed_preparation, "ManagedEnginePreparation", Preparation)
+    # The canonical input preflight is the engine's own boundary; this job is
+    # served by the plain child route, so no engine URL is bound.
+    monkeypatch.setattr(case.generic_host, "_prepare_vibecomfy_execution_identity",
+                        lambda inputs, scratch, readiness_profile, *, prepare_engine=None:
+                        ("identity", "model", "template", {}))
+
+    def execute(_record, _inputs, output_root, _attempt, **_kwargs):
+        (output_root / "answer.txt").write_text("ok", encoding="utf-8")
+        write_manifest(output_root / "manifest.json", build_manifest(
+            kind="vibecomfy.run", inputs={"mode": "precise", "seed": 17},
+            outputs=[{"name": "answer", "path": "answer.txt", "ordinal": 0,
+                      "media_type": "text/plain", "role": "result", "is_primary": True}],
+            created="2026-01-01T00:00:00+00:00"))
+        return SimpleNamespace(payload={}, process_id=12345, returncode=0)
+
+    monkeypatch.setattr(case.host, "_run_command_definition", execute)
+
+
+def test_local_managed_job_declares_evidence_then_fences_the_next_job(managed_host_job, monkeypatch, tmp_path):
+    """SP-16: the local path declares evidence and publishes the result, then cleans up.
+
+    A clean-up failure that follows the reported result is not that job's
+    failure -- the result is already durable -- so what it means is that this
+    machine cannot be shown clean.  The control plane's answer is the fence: the
+    next local managed job is refused by name instead of being prepared against
+    an installation whose last job never drained.
+    """
+    case = managed_host_job
+    _run_settled_managed_host_job(case, monkeypatch, tmp_path, cleanup_fails=True)
+
+    with pytest.raises(case.generic_host.HostError, match="owned cleanup incomplete"):
+        case.host.run_task(case.task, lease_token="lease-result")
+
+    # Evidence is still declared for the generation, and the result it describes
+    # was published before clean-up ran.
+    declarations = {decl.name for decl, _ in run_logs.read_declared(case.root / ".host-logs")}
+    assert {"engine", "run"} <= declarations
+    assert json.loads((case.root / "result.json").read_text())["status"] == "succeeded"
+    assert "answer" in [row["name"] for row in case.runtime.settlements[-1][2]["outputs"]]
+
+    # The next job is fenced rather than served by the unconfirmed installation.
+    with pytest.raises(case.generic_host.HostError, match="fenced"):
+        case.host.run_task(case.task, lease_token="lease-result-2")
+
+
+def test_confirmed_local_cleanup_leaves_the_next_job_served(managed_host_job, monkeypatch, tmp_path):
+    """The fence is a doubt about one installation, not a standing refusal."""
+    case = managed_host_job
+    _run_settled_managed_host_job(case, monkeypatch, tmp_path, cleanup_fails=False)
+
+    case.host.run_task(case.task, lease_token="lease-result")
+    assert json.loads((case.root / "result.json").read_text())["status"] == "succeeded"
+
+
 def test_managed_host_retains_engine_log_when_evidence_construction_fails(managed_host_job, monkeypatch):
     case = managed_host_job
     error = ValueError("original preparation failure")
