@@ -420,8 +420,14 @@ def test_stored_entrance_shape_passes_validate_timeline(_builtin_text_is_not_an_
     [{"id": "fade", "durationFrames": 8}, "fade"],
 )
 def test_composition_and_string_entrance_shapes_are_refused(shape, _builtin_text_is_not_an_element):
+    # The stored entrance is the object shape clip_fields.yaml declares
+    # ({type, duration, params}). The Runtime's shared TimelineConfig schema
+    # (astrid/core/timeline/schema/timeline-config.schema.json, pinned in
+    # runtime.lock.json) admits the legacy composition shape for render
+    # compatibility, so the field contract is the surface that refuses both
+    # non-stored shapes.
     with pytest.raises((ValueError, jsonschema.ValidationError)):
-        validate_timeline(_one_clip(shape), strict=False)
+        jsonschema.validate(shape, dict(FIELDS["entrance"].schema))
 
 
 def test_clip_without_entrance_passes_validate_timeline(_builtin_text_is_not_an_element):

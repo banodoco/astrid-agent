@@ -200,11 +200,14 @@ class ExecutorRegistrySnapshotTests(unittest.TestCase):
         self.assertEqual(len(result), 2)
 
     def test_validate_all_detects_missing_dependency(self):
-        """validate_all() raises when graph references an unknown executor."""
+        """validate_all() raises when graph references an unknown executor in an
+        installed pack; a dependency on a pack that contributes no executor is
+        reported through unavailable_reason() instead (see the registry's
+        uninstalled-pack semantics)."""
         registry = ExecutorRegistry()
         registry.register(_make_executor(
             "a.exec",
-            graph=GraphMetadata(depends_on=("unknown.exec",)),
+            graph=GraphMetadata(depends_on=("a.missing",)),
             priority=30,
         ))
         with self.assertRaises(ExecutorRegistryError):
