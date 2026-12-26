@@ -68,7 +68,7 @@
     "astrid/packs/rendering/shared/managed-media-policy.ts": "sha256:712fc4cb008226ff9578f37fb857dc62ae8601c8b4ad4e2de6687fbc24d9c8d5",
     "astrid/packs/rendering/shared/managed-media.tsx": "sha256:7e010dbd196c1c4dc00eaa40178e47b43ad4a8d203de8db536697b5137c23209",
     "astrid/packs/rendering/shared/readiness-image.tsx": "sha256:5fcf2539131fd75dfbedffb71b075bf165c840404a1036451dcf874ea486832f",
-    "astrid/packs/rendering/ui/threejs-live-editor/SceneSurface.tsx": "sha256:06e8f229ec96163d892873613b585708b0057d46e03443c470df38c01b891404",
+    "astrid/packs/rendering/ui/threejs-live-editor/SceneSurface.tsx": "sha256:92a4d6d12f9c5793f343207775c48517a2e63b7b89595b07409127fbd30705d2",
     "astrid/packs/rendering/ui/threejs-live-editor/authoring.ts": "sha256:48e1603ce9a3b0ebebe8ef554d37834dc2e2f1b1dcb8b5d8a6b6f329d5d37264",
     "astrid/packs/rendering/ui/threejs-live-editor/diagnostics.ts": "sha256:012c8d739dfddf33742e0479a19a59d0a1f1b7e618e1e3948a049b962080a022",
     "astrid/packs/rendering/ui/threejs-live-editor/explorer/Select.tsx": "sha256:ff70d6fc0da09549a39412e89b03b1d7950e8a700ce5954f19395fccdfc22528",
@@ -115,5 +115,5 @@
     "schemas/public-boundary/fixtures/redaction.json": "sha256:d827821a8b1c1bd9b50fa695550deeb770175e283b9949635d1c85ee03bece46"
   },
   "producer": "astrid-agent",
-  "version": "sha256:b5655d6d9bcfaf67bb1abcbfe1e9b35769ffc873503e255efeb5585bfa5e9aa6"
+  "version": "sha256:77df89b730f98d8b209028a7bd3d2b3cc375f7837a17c27feaacf5a70c6fe20f"
 }

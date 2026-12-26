@@ -606,7 +606,6 @@ def structural_reasons(
         if track.get("kind") == "visual":
             visual_clips_by_track.setdefault(str(clip.get("track")), []).append(clip)
 
-    base_ranges: list[_ClipRange] = []
     for track_id, track_clips in visual_clips_by_track.items():
         ranges: list[_ClipRange] = []
         for clip in track_clips:
@@ -654,32 +653,12 @@ def structural_reasons(
             if end >= cursor:
                 previous_element = is_element
             cursor = max(cursor, end)
-        base_ranges.extend(ranges)
     if element_ranges:
         reasons.extend(_text_below_element_reasons(clips, tracks, visual_track_ids, element_ranges, fps))
 
-    if not base_ranges and not element_ranges:
-        reasons.append("rendering.ffmpeg needs at least one visual media clip")
-    else:
-        # Element windows become media clips, so they extend the picture, and a
-        # timeline made of elements alone gets its picture from them.
-        cursor = max([bounds.end for bounds in base_ranges] + [end for _, end, _ in element_ranges])
-        # Audio clips may overlap and may end after the picture (Plan 136
-        # SWN-10): the command mixes them at their timeline positions and
-        # pads the picture with black to the end of the last clip.
-        media_coverage_end = cursor
-        for clip in clips:
-            if clip.get("clipType") != "text":
-                continue
-            try:
-                _, text_end = _text_window(clip)
-            except ValueError:
-                continue
-            if math.floor(text_end * fps + 0.5) > media_coverage_end:
-                reasons.append(
-                    f"Text clip {clip.get('id')!r} ends at {text_end:.6f}, beyond "
-                    f"the visual media coverage end {media_coverage_end / fps:.6f}"
-                )
+    # The compositor uses picture_frames for the theme background. Native
+    # titles can extend it beyond media, and an empty film has one frame.
+    # Audio can outlast the picture (Plan 136 SWN-10).
     return _dedupe(reasons)
 
 

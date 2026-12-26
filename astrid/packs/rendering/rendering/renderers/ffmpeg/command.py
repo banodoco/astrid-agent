@@ -115,14 +115,14 @@ def _media_clip_groups(
 def picture_and_render_end_frames(timeline_data: Mapping[str, Any]) -> tuple[int, int]:
     """Return ``(picture_end, render_end)`` in timeline frames.
 
-    The render lasts until the end of the last media clip on any track,
-    audio included, as Remotion's does (Plan 136 SWN-10): a sound that runs
-    past the picture plays over black from ``picture_end`` to ``render_end``.
+    Titles, elements and the empty theme background share the compositor's
+    picture clock. Audio may extend the render past that clock (Plan 136 SWN-10).
     """
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.support import picture_frames
 
     _width, _height, fps = timeline_canvas(timeline_data)
-    visual, overlays, audio = _media_clip_groups(timeline_data)
-    picture_end = max((clip_end_frame(clip, fps) for clip in [*visual, *overlays]), default=0)
+    _, _, audio = _media_clip_groups(timeline_data)
+    picture_end = picture_frames(timeline_data)
     audio_end = max((clip_end_frame(clip, fps) for clip in audio), default=0)
     return picture_end, max(picture_end, audio_end)
 
@@ -429,11 +429,10 @@ def build_filter_graph(
         track.get("id"): track for track in timeline_data.get("tracks", [])
     }
     video_clips, overlay_clips, audio_clips = _media_clip_groups(timeline_data)
-    from astrid.packs.rendering.rendering.renderers.ffmpeg.support import picture_frames
     from astrid.packs.rendering.rendering.renderers.ffmpeg.text import _parse_color
     from astrid.packs.rendering.shared.rendering_backend import _resolved_theme_for_render
 
-    visual_end = picture_frames(timeline_data)
+    visual_end, render_end = picture_and_render_end_frames(timeline_data)
     theme = _resolved_theme_for_render(inputs.timeline_path, inputs.theme_path, timeline_config=timeline_data)
     visual_theme = theme["visual"]
     red, green, blue, _alpha = _parse_color(
@@ -553,11 +552,7 @@ def build_filter_graph(
         # A window re-times the composed picture: stream copy cannot cut on an
         # arbitrary frame, so the graph always re-encodes it.
         copy_video_input = None
-    # The render runs to the end of the last clip on any track, audio
-    # included; the picture is padded with black after its own end.
-    picture_end = max(clip_end_frame(c, fps) for c in all_visual)
-    render_end = max([picture_end, *(clip_end_frame(c, fps) for c in audio_clips)])
-    pad_frames = render_end - picture_end
+    pad_frames = render_end - visual_end
     if pad_frames:
         if concat_copy:
             raise ValueError("a stream-copied cut list cannot be padded to the end of its audio")
@@ -654,8 +649,10 @@ def build_filter_graph(
             spine = spine_out
         if layered_spine and inputs.text_overlays:
             filters.append(f"[{spine}]fps={fps},trim=end_frame={visual_end},{_RGB_TO_TV_709},format={pixel_format},{_COLOUR_FRAMES}[vout]")
-        if pad_frames and not layered_spine:
-            # The layered spine's black base already runs to ``render_end``.
+        if pad_frames and (not layered_spine or inputs.text_overlays):
+            # Layered titles trim the picture to visual_end above. Restore the
+            # audio tail just as for a single spine. A title-free layered
+            # background already runs to render_end.
             if not filters[-1].endswith("[vout]"):
                 raise ValueError("the picture graph does not end in [vout]")
             filters[-1] = filters[-1][: -len("[vout]")] + "[vpicture]"
@@ -708,7 +705,7 @@ def build_filter_graph(
         filters.append(
             f"[afull]atrim=start_sample={round(window.start_frame * rate / fps)}:"
             f"end_sample={round(window.end_frame * rate / fps)},"
-            "setpts=PTS-STARTPTS[aout]"
+            "asetpts=PTS-STARTPTS[aout]"
         )
     return filters, copy_video_input
 

@@ -27,7 +27,7 @@ from typing import Any, Callable, Iterator, Mapping, cast
 
 from astrid.core.env_vars import ASTRID_REMOTION_PROJECT_DIR
 from astrid.core.execution.executor.runner import ExecutorRunRequest, run_executor
-from astrid.core.rendering.routing import choose_renderer, remotion_routing_reasons
+from astrid.core.rendering.routing import choose_renderer, remotion_requirements
 from astrid.pack_api import load_default_registry, require_runtime_materialized_file
 
 _LOG = logging.getLogger(__name__)
@@ -340,7 +340,6 @@ class RenderExportTaskAdapter:
             )
         from astrid.core.rendering.remotion_runtime import remotion_runtime_status
 
-        remotion_reasons = remotion_routing_reasons(config)
         # A task may name the renderer explicitly (the host forwards only a
         # selector the caller chose); otherwise the fixed routing policy decides.
         requested_selector = params.get("selector")
@@ -348,12 +347,19 @@ class RenderExportTaskAdapter:
             raise RenderExportRefused(
                 f"render_export selector must be {FFMPEG_SELECTOR} or {REMOTION_SELECTOR}"
             )
-        requires_remotion = bool(remotion_reasons) or requested_selector == REMOTION_SELECTOR
+        # Resolve the selected renderer before provisioning its dependencies.
+        # A Python element can require the element pass without browser capture.
+        try:
+            selector = requested_selector or choose_renderer(config, remotion_ok=True)[0]
+            remotion_reasons = remotion_requirements(config, selector)
+        except ValueError as exc:
+            raise RenderExportRefused(str(exc)) from exc
+        requires_remotion = bool(remotion_reasons)
         if requires_remotion:
             _LOG.info(
                 "Remotion runtime needed (%d reason(s)): %s",
                 len(remotion_reasons),
-                ", ".join(remotion_reasons) or f"explicit selector {requested_selector}",
+                ", ".join(remotion_reasons),
             )
         remotion_status = (
             remotion_runtime_status(require_explicit_project=True)
@@ -459,13 +465,6 @@ class RenderExportTaskAdapter:
                     "render_export output_filename must be a plain .mp4 filename"
                 )
             output_path = staging_dir / output_name
-            # Element-only refusals stay on FFmpeg, which renders just those
-            # clips with the Remotion runtime configured below.
-            selector = requested_selector or (
-                choose_renderer(config, remotion_ok=True)[0]
-                if requires_remotion
-                else FFMPEG_SELECTOR
-            )
             renderer_inputs: dict[str, Any] = {
                 "timeline": str(owned_timeline_path),
                 # The canonical executor manifest requires the immutable
