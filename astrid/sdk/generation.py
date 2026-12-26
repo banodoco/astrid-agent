@@ -387,8 +387,12 @@ def _generation_controls(*, engine, consent):
         except ValueError as exc:
             raise GenerationInputError(str(exc)) from exc
         # Plan 12 E1: an engine is valid when an admitted generation.engine implements it.
-        from astrid.core.generation.entries import engine_table
-        if not callable(getattr(engine_table().get(selected), 'execute', None)):
+        from astrid.core.generation.entries import DuplicateEngineError, engine_table
+        try:
+            table = engine_table()
+        except DuplicateEngineError as exc:
+            raise GenerationInputError(str(exc)) from exc
+        if not callable(getattr(table.get(selected), 'execute', None)):
             raise GenerationInputError(f'no admitted generation.engine contribution implements {selected!r}')
     from astrid.core.generation.consent import consent_scope
     if not isinstance(consent, (tuple, list)):

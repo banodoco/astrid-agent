@@ -1180,8 +1180,17 @@ actions:
       name: profile
       required: false
       type: json
+    - description: Bounce only the timeline's mixed audio as a lossless WAV (FLAC
+        when the output name ends in .flac or the profile names flac), with no
+        picture and no Chromium/Remotion launch. Always rendered by rendering.ffmpeg,
+        which reads the timeline read-only. Pair with range for a partial-range
+        excerpt.
+      name: audio_only
+      required: false
+      type: boolean
     - description: Plain output filename with no separators or traversal. Defaults
-        to hype.mp4. A timeline stamped metadata.astrid_layer.alpha=true may request
+        to hype.mp4, or to hype.wav for an audio_only bounce. A timeline stamped
+        metadata.astrid_layer.alpha=true may request
         .mov for ProRes 4444/PCM output; an explicit profile must match that alpha
         mux.
       name: output_name
@@ -1284,7 +1293,8 @@ actions:
       runtime_module: astrid.packs.rendering.actions.render.run
     name: Render
     outputs:
-    - description: ''
+    - description: The rendered timeline, an opaque MP4, a stamped alpha MOV, or
+        the audio_only WAV or FLAC bounce (its media_type is on the receipt).
       mode: create_or_replace
       name: video
       path_template: '{out}/{output_name}'
@@ -1296,8 +1306,8 @@ actions:
       path_template: '{out}/{output_name}.provenance.json'
       type: file
       artifact_type: metadata/provenance
-    short_description: Render a hype timeline to opaque MP4 or explicitly stamped
-      alpha MOV through the selected backend.
+    short_description: Render a hype timeline to opaque MP4, stamped alpha MOV,
+      or an audio-only WAV or FLAC bounce.
     version: '1.0'
     invocation:
       kind: command
@@ -1329,6 +1339,9 @@ actions:
           optional: true
         - input: profile
           flag: --profile
+          optional: true
+        - input: audio_only
+          flag: --audio-only
           optional: true
         - input: output_name
           flag: --output-name

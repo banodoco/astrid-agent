@@ -24,14 +24,18 @@ def require_admitted_engine(engine):
     """Plan 12 E1: refuse an engine no admitted generation.engine implements, before any claim."""
     if engine is None:
         return
-    from astrid.core.generation.entries import engine_table
+    from astrid.core.generation.entries import DuplicateEngineError, engine_table
     from astrid.core.generation.targets import canonical_engine
 
     try:
         name = canonical_engine(engine)
     except ValueError as exc:
         raise HostError(str(exc)) from exc
-    if not callable(getattr(engine_table().get(name), "execute", None)):
+    try:
+        table = engine_table()
+    except DuplicateEngineError as exc:
+        raise HostError(str(exc)) from exc
+    if not callable(getattr(table.get(name), "execute", None)):
         raise HostError(f"no admitted generation.engine contribution implements {name!r}")
 
 
