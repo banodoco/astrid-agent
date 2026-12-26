@@ -218,15 +218,8 @@ def _assert_resolved(case, state):
 
 def test_conflict_fails_exact_owner_without_conflicting_evidence(settlement_case):
     case = settlement_case
-    try:
-        r = _run(case)
-        print("DBG_RETURN", type(r), r)
-    except BaseException as e:
-        print("DBG_RAISE", type(e).__name__, str(e)[:500])
-        raise
-    print("DBG_WRITES", case.writes)
-    print("DBG_FAILURES", case.failures)
-    return
+    with pytest.raises(RuntimeError, match="output metadata does not match existing object"):
+        _run(case)
     _assert_resolved(case, "failed")
     assert len(case.writes) == len(case.failures) == 1
     attempt_id, body, key = case.failures[0]
