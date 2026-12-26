@@ -36,7 +36,7 @@ def test_blank_loader_checks_every_target_output_root(tmp_path, monkeypatch, sec
         runtime_nodes=lambda: {key: SimpleNamespace(class_type=node['class_type']) for key, node in api.items()},
         compile=lambda *args, **kwargs: api)
     bundle = SimpleNamespace(workflow=workflow)
-    client = SimpleNamespace(object_info=lambda: info)
+    client = SimpleNamespace(object_info=lambda: info, object_info_for=lambda classes: info)
     monkeypatch.setattr(local_server_engine, '_uploaded_media_targets', lambda *args: set())
     from vibecomfy.schema import validate
     monkeypatch.setattr(validate, 'validate_api_against_schema', lambda *args: [])

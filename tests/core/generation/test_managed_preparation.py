@@ -1290,6 +1290,251 @@ def test_nodes_restore_links_recipe_checkout_on_worker(tmp_path):
     assert calls[1][1] == ('nodes', 'restore')
 
 
+_RECEIPT = 'astrid.managed-nodes-receipt.v1'
+
+
+def _node_lock(packs):
+    """The managed node lock this workflow's approval pins produce."""
+    lines = []
+    for name, commit in packs.items():
+        lines += [f'[nodepacks."{name}"]', f'url = "https://example.test/{name}.git"',
+                  f'commit = "{commit}"']
+    return '\n'.join(lines) + '\n'
+
+
+def _install_node_checkout(custom_nodes, name, commit, *, detached=False, packed=False):
+    """The Git files a finished restore leaves for one pack, without running Git."""
+    import shutil
+    shutil.rmtree(custom_nodes / name, ignore_errors=True)
+    git = custom_nodes / name / '.git'
+    (git / 'refs/heads').mkdir(parents=True)
+    if detached:
+        (git / 'HEAD').write_text(commit + '\n')
+    else:
+        (git / 'HEAD').write_text('ref: refs/heads/main\n')
+        if packed:
+            (git / 'packed-refs').write_text(f'# pack-refs with: peeled fully-peeled sorted\n{commit} refs/heads/main\n')
+        else:
+            (git / 'refs/heads/main').write_text(commit + '\n')
+
+
+class _NodeLease:
+    """One managed engine root with its locked node packs, lock and node receipt."""
+
+    def __init__(self, tmp_path, packs):
+        self.root = tmp_path / 'engine'
+        self.custom_nodes = self.root / 'runtime/ComfyUI/custom_nodes'
+        self.custom_nodes.mkdir(parents=True)
+        self.packs = dict(packs)
+        for name, commit in self.packs.items():
+            _install_node_checkout(self.custom_nodes, name, commit)
+        self.lock = tmp_path / 'scratch/managed-custom-nodes.lock'
+        self.lock.parent.mkdir(parents=True, exist_ok=True)
+        self.lock.write_text(_node_lock(self.packs))
+        self.lock_sha256 = hashlib.sha256(self.lock.read_bytes()).hexdigest()
+        self.native = []
+        self.prep = self._preparation()
+        self.install_native()
+
+    def _preparation(self):
+        from astrid.core.generation._engine_target_files import _TargetFiles
+
+        files = _TargetFiles(str(self.root))
+        prep = ManagedEnginePreparation.__new__(ManagedEnginePreparation)
+        prep.root = str(self.root)
+        prep.mode = 'align'
+        prep.deadline = time.monotonic() + 60
+        prep.cancelled = lambda: False
+        prep.recipe = SimpleNamespace(
+            sources=[SimpleNamespace(name='vibecomfy', relative_path='runtime/vibecomfy'),
+                     SimpleNamespace(name='comfyui', relative_path='runtime/ComfyUI')],
+            environments=[SimpleNamespace(name='primary', relative_path='runtime/venv')],
+            primary_environment='primary')
+        prep.adapter = SimpleNamespace(join=lambda *parts: str(Path(*parts)),
+                                       venv_python=lambda path: str(Path(path) / 'bin/python'))
+        prep.context = SimpleNamespace(
+            read_json=lambda path, *, deadline: files.read_json(path, deadline=deadline),
+            write_json_atomic=lambda path, value, *, deadline: files.write_json_atomic(path, value, deadline=deadline),
+            ensure_dir=lambda path, *, deadline: files.ensure_dir(path, deadline=deadline))
+        prep._managed_node_packs = tuple(self.packs)
+        prep._managed_nodes_lock_sha256 = self.lock_sha256
+        prep._has_declared_nodes = bool(self.packs)
+        return prep
+
+    def relock(self, packs):
+        """One job's _prepare: write the locked declaration and capture its digest."""
+        self.packs = dict(packs)
+        self.lock.write_text(_node_lock(self.packs))
+        self.lock_sha256 = hashlib.sha256(self.lock.read_bytes()).hexdigest()
+        self.prep._managed_node_packs = tuple(self.packs)
+        self.prep._managed_nodes_lock_sha256 = self.lock_sha256
+
+    def install_native(self, hook=None):
+        def native(program, *args, step):
+            self.native.append(step)
+            if hook is not None:
+                return hook(program, *args, step=step)
+            return SimpleNamespace(stdout='{}' if step == 'pip_bootstrap' else '', stderr='')
+        self.prep._native = native
+
+    def job(self, lockfile=None):
+        """Run one job's node command against this lease and record what it ran."""
+        self.native = []
+        self.prep._command(['nodes', '--non-interactive', 'restore',
+                            '--lockfile', lockfile or str(self.lock)])
+        return list(self.native)
+
+    def receipt(self):
+        return json.loads((self.root / '.astrid-engine/nodes.json').read_text())
+
+
+def _forbid_processes(monkeypatch):
+    import subprocess
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('the node receipt must not spawn a process')
+
+    monkeypatch.setattr(subprocess, 'run', forbidden)
+    monkeypatch.setattr(subprocess, 'Popen', forbidden)
+
+
+def test_nodes_restore_records_receipt_then_a_second_job_runs_no_git_or_pip(tmp_path, monkeypatch):
+    """A restore records the lock digest, pack commits and a clean marker; a warm job runs nothing."""
+    lease = _NodeLease(tmp_path, {'ComfyUI-KJNodes': '1' * 40, 'rgthree-comfy': '2' * 40})
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+    assert lease.receipt() == {'schema': _RECEIPT, 'dirty': False,
+                               'lock_sha256': lease.lock_sha256, 'packs': dict(lease.packs)}
+    # Restore rewrites the lock it was given; the recorded declaration still decides the skip.
+    lease.lock.write_text('# Generated by vibecomfy nodes lock.\n'
+                          + ''.join(f'{name} {commit} https://example.test/{name}.git\n'
+                                    for name, commit in lease.packs.items()))
+    _forbid_processes(monkeypatch)
+    assert lease.job() == []
+
+
+def test_nodes_restore_repeats_for_a_moved_commit(tmp_path):
+    """A pack whose checkout moved off its recorded commit is restored and re-recorded."""
+    name = 'rgthree-comfy'
+    lease = _NodeLease(tmp_path, {name: '2' * 40})
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+    _install_node_checkout(lease.custom_nodes, name, '3' * 40)
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+    assert lease.receipt()['packs'] == {name: '3' * 40}
+
+
+def test_nodes_restore_marker_survives_an_interrupted_restore(tmp_path):
+    """A restore that stops mid-flight flips the dirty marker, so the same lease restores again."""
+    name = 'rgthree-comfy'
+    lease = _NodeLease(tmp_path, {name: '2' * 40})
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+    first_lock = lease.lock_sha256
+    # A later job locks one more pack; its restore is interrupted after the marker is written.
+    _install_node_checkout(lease.custom_nodes, 'ComfyUI-KJNodes', '1' * 40)
+    lease.relock({name: '2' * 40, 'ComfyUI-KJNodes': '1' * 40})
+
+    def interrupted(program, *args, step):
+        if len(lease.native) == 3:
+            raise IntegrityError('restore interrupted')
+        return SimpleNamespace(stdout='{}' if step == 'pip_bootstrap' else '', stderr='')
+
+    lease.install_native(hook=interrupted)
+    with pytest.raises(IntegrityError, match='restore interrupted'):
+        lease.job()
+    assert lease.receipt() == {'schema': _RECEIPT, 'dirty': True, 'packs': {name: '2' * 40},
+                               'lock_sha256': first_lock}
+    # Back on the first lock every recorded fact matches, so the marker alone restores.
+    lease.relock({name: '2' * 40})
+    lease.install_native()
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+    assert lease.receipt() == {'schema': _RECEIPT, 'dirty': False, 'packs': {name: '2' * 40},
+                               'lock_sha256': first_lock}
+
+
+def test_nodes_restore_repeats_for_a_pack_missing_from_the_receipt(tmp_path):
+    """A pack the receipt does not cover restores, even when the lock digest is unchanged."""
+    lease = _NodeLease(tmp_path, {'rgthree-comfy': '2' * 40})
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+    _install_node_checkout(lease.custom_nodes, 'ComfyUI-KJNodes', '1' * 40)
+    lease.prep._managed_node_packs = ('rgthree-comfy', 'ComfyUI-KJNodes')
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+    assert set(lease.receipt()['packs']) == {'rgthree-comfy', 'ComfyUI-KJNodes'}
+
+
+def test_nodes_restore_repeats_when_the_lock_digest_changed(tmp_path):
+    """A job that locks another pack restores, then records the wider lock."""
+    lease = _NodeLease(tmp_path, {'rgthree-comfy': '2' * 40})
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+    _install_node_checkout(lease.custom_nodes, 'ComfyUI-KJNodes', '1' * 40)
+    lease.relock({'rgthree-comfy': '2' * 40, 'ComfyUI-KJNodes': '1' * 40})
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+    assert lease.receipt()['lock_sha256'] == lease.lock_sha256
+
+
+@pytest.mark.parametrize('damage', ['deleted', 'malformed', 'other-lock', 'unreadable-pack', 'symlinked-git'])
+def test_nodes_restore_fails_closed_on_an_unusable_receipt(tmp_path, damage):
+    """Every missing, malformed, mismatched or unattestable fact restores instead of skipping."""
+    import shutil
+
+    name = 'rgthree-comfy'
+    lease = _NodeLease(tmp_path, {name: '2' * 40})
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+    receipt = lease.root / '.astrid-engine/nodes.json'
+    pack = lease.custom_nodes / name
+    if damage == 'deleted':
+        receipt.unlink()
+    elif damage == 'malformed':
+        receipt.write_text('{')
+    elif damage == 'other-lock':
+        receipt.write_text(json.dumps({**lease.receipt(), 'lock_sha256': '0' * 64}))
+    elif damage == 'unreadable-pack':
+        shutil.rmtree(pack / '.git')
+    else:
+        (pack / '.git').rename(pack / 'git-real')
+        (pack / '.git').symlink_to(pack / 'git-real', target_is_directory=True)
+    assert lease.job() == ['pip_bootstrap', 'nodes_restore', 'nodes_restore']
+
+
+@pytest.mark.parametrize('layout', ['ref', 'detached', 'packed-ref', 'gitdir-pointer'])
+def test_checkout_commit_reads_git_files_without_spawning_git(tmp_path, monkeypatch, layout):
+    """Every checkout shape a restore can leave resolves from Git's own files."""
+    from astrid.core.generation.managed_preparation import _checkout_commit
+
+    _forbid_processes(monkeypatch)
+    commit, pack = 'abc123' + '0' * 34, tmp_path / 'pack'
+    _install_node_checkout(tmp_path, 'pack', commit, detached=layout == 'detached', packed=layout == 'packed-ref')
+    if layout == 'gitdir-pointer':
+        (pack / '.git').rename(pack / 'real-git')
+        (pack / '.git').write_text('gitdir: real-git\n')
+    assert _checkout_commit(pack) == commit
+
+
+@pytest.mark.parametrize('state', ['no-git', 'empty-head', 'unknown-ref', 'short-commit', 'symlinked-git',
+                                   'escaped-ref', 'oversized-head'])
+def test_checkout_commit_refuses_unreadable_or_unsafe_git_state(tmp_path, monkeypatch, state):
+    """An unreadable or unsafe checkout is unknown, never a commit the receipt can trust."""
+    from astrid.core.generation.managed_preparation import _checkout_commit
+
+    _forbid_processes(monkeypatch)
+    pack = tmp_path / 'pack'
+    pack.mkdir()
+    if state != 'no-git':
+        (pack / '.git/refs/heads').mkdir(parents=True)
+    if state == 'empty-head':
+        (pack / '.git/HEAD').write_text('')
+    elif state == 'unknown-ref':
+        (pack / '.git/HEAD').write_text('ref: refs/heads/other\n')
+    elif state == 'short-commit':
+        (pack / '.git/HEAD').write_text('abc123\n')
+    elif state == 'symlinked-git':
+        (pack / '.git').rename(pack / 'real-git')
+        (pack / '.git').symlink_to(pack / 'real-git', target_is_directory=True)
+    elif state == 'escaped-ref':
+        (pack / '.git/HEAD').write_text('ref: refs/../../outside\n')
+    elif state == 'oversized-head':
+        (pack / '.git/HEAD').write_text('ref: refs/heads/' + 'x' * 8192 + '\n')
+    assert _checkout_commit(pack) is None
+
+
 @pytest.mark.parametrize('mode', ['align', 'check', 'trust'])
 def test_preparation_probes_compiled_classes_in_every_mode(fetch_volume, mode):
     c = fetch_volume
@@ -1369,3 +1614,267 @@ def test_fresh_engine_missing_workflow_class_fails_without_restart(doctor_case):
         c.prepare(prep)
     assert c.starts == ['executed'] and len(c.stops) == 1
     assert prep.engine_restarted is False
+
+
+def _engine_fixture_module():
+    """The shared runner fixtures (FakeContext/FakeAdapter/install helpers)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('sp19_runner_fixtures', Path(__file__).with_name('test_engine_runner.py'))
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
+    return fixture
+
+
+def _installed_engine(monkeypatch):
+    """A real installed engine over the shared FakeContext, with its receipt and runner."""
+    import sys
+    import types
+    from astrid.core.generation import engine_runner
+
+    fixture = _engine_fixture_module()
+    adapter, context = fixture.FakeAdapter(), fixture.FakeContext()
+    deadline = time.monotonic() + 45
+    context.deadline = deadline
+    plan = engine_runner.plan_install(context.recipe, root=fixture.ROOT, placement='local')
+    module = types.ModuleType('astrid.core.generation.engine_platforms')
+    module.platform_adapter = lambda key: adapter
+    module.LinuxPlatformAdapter = lambda key: adapter
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    receipt = engine_runner.install_engine(plan, context=context, adapter=adapter, deadline=deadline)
+    prep = ManagedEnginePreparation.__new__(ManagedEnginePreparation)
+    prep.deadline = deadline
+    prep.cancelled = lambda: False
+    return fixture, prep, context, adapter, plan, receipt, deadline
+
+
+def _audit_argv(context):
+    return [event[1] for event in context.events if event[0] == 'argv']
+
+
+def test_installation_audit_probes_once_and_reads_each_pinned_source_once(monkeypatch):
+    """One installation audit is one environment probe and three git reads per pinned source."""
+    from astrid.core.generation import engine_runner
+
+    fixture, prep, context, adapter, plan, receipt, deadline = _installed_engine(monkeypatch)
+    sources = [step.id for step in plan.steps if step.kind == 'source']
+    assert sources  # the recipe's pinned sources are what the audit re-reads
+    context.events.clear()
+    prep._audit_installation(engine_runner._Runner(plan, context, adapter, deadline), receipt, plan.steps)
+    argv = _audit_argv(context)
+    git = [a for a in argv if a[0] == 'git']
+    probes = [a for a in argv if a[0].endswith('/bin/python') and 'fake_environment' in a[-1]]
+    assert prep.installation_audits == 1
+    assert len(probes) == 1                                  # one environment probe
+    assert len(git) == 3 * len(sources)                      # remote get-url, status, rev-parse
+    assert len(git) <= 18 if len(sources) <= 6 else True     # the card's bound: six sources
+    # A mutation invalidates the record, so the audit runs again and refuses the drift.
+    context.sources[adapter.join(fixture.ROOT, 'runtime/ComfyUI')]['head'] = 'f' * 40
+    with pytest.raises(IntegrityError, match='revision differs from canonical pin'):
+        prep._audit_installation(engine_runner._Runner(plan, context, adapter, deadline), receipt, plan.steps)
+    assert prep.installation_audits == 2
+
+
+def _aligned_engine(tmp_path, monkeypatch, *, mutation=None, drift=False):
+    """Drive one managed align job on a real installed engine over the shared FakeContext.
+
+    ``mutation`` names the alignment command that changes the installed base: a
+    node restore (a dirty node receipt), an engine restart (a warm stamp under a
+    live supervisor), or a workflow requirement the installed base does not
+    hold. ``drift`` makes that mutation leave the base inconsistent with the
+    install receipt, which only a later audit can observe.
+    """
+    import sys
+    import types
+    from contextlib import nullcontext
+
+    from astrid.core.generation import engine_runner, entries, managed_preparation
+    from tests.core.generation.test_run_local import mod
+
+    fixture = _engine_fixture_module()
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    lockfile = scratch / 'managed-custom-nodes.lock'
+    receipt_path = fixture.ROOT + '/.astrid-engine/nodes.json'
+
+    class Context(fixture.FakeContext):
+        """The shared fake, serving this job's node receipt for the lock _prepare writes."""
+
+        def read_json(self, path, *, deadline):
+            if path == receipt_path:
+                lock = lockfile.read_bytes() if lockfile.exists() else b'\n'
+                return {'schema': 'astrid.managed-nodes-receipt.v1', 'dirty': mutation == 'node_restore',
+                        'lock_sha256': hashlib.sha256(lock).hexdigest(), 'packs': {}}
+            return super().read_json(path, deadline=deadline)
+
+    class Adapter(fixture.FakeAdapter):
+        def local_install_lock(self, root, *, deadline, cancelled=None, on_contention=None):
+            return nullcontext()
+
+    adapter, context = Adapter(), Context()
+    deadline = time.monotonic() + 45
+    context.deadline = deadline
+    plan = engine_runner.plan_install(context.recipe, root=fixture.ROOT, placement='local')
+    module = types.ModuleType('astrid.core.generation.engine_platforms')
+    module.platform_adapter = lambda key: adapter
+    module.LinuxPlatformAdapter = lambda key: adapter
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    engine_runner.install_engine(plan, context=context, adapter=adapter, deadline=deadline)
+    context.held = True  # the preparation holds the install lock the adapter granted
+
+    def drift_base():
+        context.sources[adapter.join(fixture.ROOT, 'runtime/ComfyUI')]['head'] = 'f' * 40
+
+    native, started, stops, invalidated = [], [], [], []
+    prep = ManagedEnginePreparation.__new__(ManagedEnginePreparation)
+    prep.task, prep.attempt, prep.mode = 'task', 'attempt', 'align'
+    prep.code_approvals, prep.placement_class = [], 'local'
+    prep.deadline, prep.cancelled = deadline, lambda: False
+    prep.device = prep.visibility = None
+    prep.root, prep.recipe = fixture.ROOT, context.recipe
+    prep.adapter, prep.context, prep.scratch = adapter, context, scratch
+    prep.logs_root = prep.on_phase = None
+    prep.uncertain = prep._preparing_engine = False
+
+    def native_step(program, *args, step='runtime_inspect'):
+        native.append(step)
+        if drift and step == {'node_restore': 'nodes_restore', 'changed_requirement': 'prepare'}.get(mutation):
+            drift_base()
+        return SimpleNamespace(stdout='{}', stderr='')
+
+    prep._native = native_step
+
+    def guard(workflow, runner, *, post):
+        prep._runtime_requirements = None
+        prep._runtime_launch_flags = []
+        prep._sync_packages = ['newpkg'] if mutation == 'changed_requirement' else []
+        prep._protected_packages = []
+
+    prep._guard_runtime = guard
+
+    def start_checked(runner):
+        started.append(runner)
+        runner.health = SimpleNamespace(healthy=True, object_info_sha256='d' * 64,
+                                        required_nodes_present=True, status='healthy')
+        return ('skipped', {}), ('skipped', {})
+
+    prep._start_checked_engine = start_checked
+    real_runner = engine_runner._Runner
+
+    def runner_factory(*args, **kwargs):
+        runner = real_runner(*args, **kwargs)
+        runner.launch_spec = lambda: {'argv': []}
+        runner.check_health = lambda: ('skipped', {})
+        runner.service_owner = 'supervisor-0'
+        return runner
+
+    monkeypatch.setattr(engine_runner, '_Runner', runner_factory)
+    manifest = {'engine': 'comfyui', 'base': None, 'models': [], 'extra': {'nodes': []},
+                'models_root': str(tmp_path / 'models')}
+    monkeypatch.setattr(managed_preparation, 'configured_models_root', lambda **kw: manifest['models_root'])
+    monkeypatch.setattr(managed_preparation, 'judge_declarations', lambda *args: (manifest, 'scratchpad'))
+    monkeypatch.setattr(entries, 'engine_table', lambda: {'comfyui': mod.ComfyUIEngine()})
+    monkeypatch.setattr(engine_runner, 'refresh_installed_launch', lambda *args, **kwargs: 'f' * 64)
+    if mutation == 'engine_restart':
+        from astrid.packs.runpod import control_plane
+
+        def stop_owned(*, deadline):
+            stops.append(deadline)
+            if drift:
+                drift_base()
+
+        context.service_client = SimpleNamespace(stop_owned=stop_owned)
+        monkeypatch.setattr(control_plane, 'install_stamp_exists', lambda root: True)
+        monkeypatch.setattr(control_plane, 'invalidate_install', lambda root, reason: invalidated.append(reason))
+
+    canonical = scratch / 'canonical/workflow.py'
+    canonical.parent.mkdir(parents=True)
+    canonical.write_text('# canonical CPU fixture')
+    source = tmp_path / 'workflow.json'
+    source.write_text('{}')
+
+    def run():
+        prep._prepare(source, execution_identity='execution', inputs={},
+                      canonical_workflow=SimpleNamespace(metadata={}, compile=lambda backend, *, run_inputs: {}),
+                      input_digests={})
+
+    return SimpleNamespace(prep=prep, run=run, native=native, started=started, stops=stops,
+                           invalidated=invalidated)
+
+
+def test_clean_alignment_audits_the_installation_once(tmp_path, monkeypatch):
+    """An alignment that changed nothing is attested by the one pass before it."""
+    lease = _aligned_engine(tmp_path, monkeypatch)
+    lease.run()
+    assert lease.prep.installation_audits == 1
+    assert 'nodes_restore' not in lease.native  # the clean lease ran no node restore
+
+
+@pytest.mark.parametrize('mutation', ['node_restore', 'engine_restart', 'changed_requirement'])
+def test_alignment_that_changed_the_installed_base_audits_again(tmp_path, monkeypatch, mutation):
+    """A node install, a restart or a changed requirement re-reads the base once more."""
+    lease = _aligned_engine(tmp_path, monkeypatch, mutation=mutation)
+    lease.run()
+    assert lease.prep.installation_audits == 2
+
+
+@pytest.mark.parametrize('mutation', ['node_restore', 'engine_restart', 'changed_requirement'])
+def test_alignment_mutation_that_drifted_the_base_fails_closed_before_the_engine(tmp_path, monkeypatch, mutation):
+    """The pass a mutation forces is the one that refuses a base the receipt no longer matches."""
+    lease = _aligned_engine(tmp_path, monkeypatch, mutation=mutation, drift=True)
+    with pytest.raises(IntegrityError, match='revision differs from canonical pin'):
+        lease.run()
+    assert lease.prep.installation_audits == 2  # the pass the mutation forced is the one that refused
+    assert lease.started == []                  # refused before the engine was started
+
+
+def test_preparation_carries_the_callers_member_digests_without_re_hashing_them(tmp_path, monkeypatch):
+    """SP-33: the attempt's admitted member digests are carried, never re-derived.
+
+    The caller staged and hashed each member once and hands those digests in as
+    the attempt's admitted identity. This preparation starts from that identity —
+    every hash it computes is over bytes of its own, never over an admitted
+    member — so a member is read and hashed once per job, not once per stage.
+    """
+    import sys
+    from astrid.core.generation import managed_preparation as mp
+
+    members = {}
+    for name in ('python', 'companion', 'source'):
+        members[name] = tmp_path / name
+        members[name].write_text(name)
+    digests = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in members.items()}
+    hashed = []
+    real_sha256 = hashlib.sha256
+
+    def counting_sha256(data=b'', *args, **kwargs):
+        if data:
+            hashed.append((sys._getframe(1).f_globals.get('__name__'), bytes(data)))
+        return real_sha256(data, *args, **kwargs)
+
+    class Admitted(Exception):
+        pass
+
+    class Lock:
+        def __enter__(self):
+            # Stop at the install lock: everything this preparation reads and
+            # hashes before it has now been observed.
+            raise Admitted
+        def __exit__(self, *args):
+            return False
+
+    engine = SimpleNamespace(workflow_requirements=lambda workflows: {'extra': {'nodes': []}})
+    monkeypatch.setattr(mp, '_preparation_engine', lambda name: engine)
+    prep = mp.ManagedEnginePreparation.__new__(mp.ManagedEnginePreparation)
+    prep.cancelled, prep.deadline = (lambda: False), time.monotonic() + 30
+    prep.root, prep.scratch, prep.logs_root = str(tmp_path / 'root'), tmp_path / 'scratch', None
+    prep.code_approvals, prep.placement_class = (), 'local'
+    prep.adapter = SimpleNamespace(local_install_lock=lambda *args, **kwargs: Lock())
+    monkeypatch.setattr(hashlib, 'sha256', counting_sha256)
+
+    with pytest.raises(Admitted):
+        prep._prepare(members['python'], execution_identity='execution',
+                      inputs={**members, 'workflow_inputs': '{}'},
+                      canonical_workflow=SimpleNamespace(metadata={}), input_digests=digests)
+
+    for path in members.values():
+        assert ('astrid.core.generation.managed_preparation', path.read_bytes()) not in hashed

@@ -323,6 +323,11 @@ class MachineReapMixin:
         def acknowledge_pack_refresh(self) -> bool: ...
         def _record_pack_refresh_failure(self, reason: str) -> None: ...
         def _pack_refresh_delay(self) -> float: ...
+        # Plan 54 SP-3/SP-15: the sequential loop admits a published job frame
+        # and parks on the Runtime's own wait exactly as the slot loop does.
+        def _serve_job_inbox(self) -> None: ...
+        def _uses_task_waits(self) -> bool: ...
+        def _wait_for_ready_work(self, timeout_seconds: float, *, capability_ids=None): ...
         def _renew_executor_registration(
             self, *, idle: bool = True, deliberate: bool = False,
             source_inventory: Mapping[str, tuple[str, str]] | None = None) -> None: ...
@@ -365,6 +370,8 @@ class MachineReapMixin:
         consecutive_claim_failures = 0
         pack_ack_at = 0.0
         while not self._shutdown.is_set() and (max_tasks is None or len(results) < max_tasks):
+            # A rented job's shell command publishes its one job frame here.
+            self._serve_job_inbox()
             # Idle point: no claim is in flight. Attempt the pack-refresh ack here, before
             # the claim, so a claim that keeps failing (blocked or fenced registration)
             # cannot skip the deliberate re-registration that clears the fence. `once`
@@ -379,6 +386,12 @@ class MachineReapMixin:
             try:
                 if time.monotonic() >= self._registration_refresh_deadline:
                     self._renew_executor_registration()
+                if not once and self._uses_task_waits():
+                    # Park on the Runtime's own wait between claims instead of
+                    # waking every poll_seconds to ask for absent work.
+                    maintenance = min(self._registration_refresh_deadline, pack_ack_at)
+                    if not self._wait_for_ready_work(min(25.0, max(0.0, maintenance - time.monotonic()))):
+                        continue
                 result = self.claim_once()
             except Exception as exc:
                 # ``--once`` is a diagnostic/test surface and must preserve the

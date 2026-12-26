@@ -65,6 +65,10 @@ def evidence_case(machine_case, monkeypatch):
         c.pod.files[f"{root}/out/logs/{rp.MANIFEST_NAME}"] = manifest
         stdout = result["dir"] + "/stdout"
         c.pod.files[stdout] += f"{rm.LOGS_MANIFEST_MARK}{_digest(manifest)}\n".encode()
+        # SP-4: the pod builds the job's one return archive at the very end of the
+        # run, after its declared logs and stdout marks exist. The controller reads
+        # the report, the result and the logs back through that one exchange.
+        c.pod.publish_return_archive(root, c.pod.files[stdout].decode())
         return result
 
     original_get = c.pod.get
@@ -134,8 +138,6 @@ def test_music_integrity_then_edit_completion(evidence_case, tmp_path, monkeypat
     def integrity_frame(command, timeout=600):
         nonlocal music_status_failed
         code, stdout, stderr = original_exec(command, timeout)
-        if command.startswith("tail -c") and command.endswith("/stdout"):
-            stdout += 'astrid-generation-failure:{"code":"integrity_failed","category":"integrity"}\n'
         if "engines status" in command and c.generated == ["cpu-music"] and not music_status_failed:
             music_status_failed = True
             return 0, '{"status":"failed","error_code":"source_changed","failed_step_id":"source"}', ""
@@ -148,6 +150,10 @@ def test_music_integrity_then_edit_completion(evidence_case, tmp_path, monkeypat
         return code, stdout, stderr
 
     monkeypatch.setattr(c.pod, "exec", integrity_frame)
+    # SP-4: the failing job's own report, read back from its one return archive,
+    # carries the failure frame the pod wrote to stdout.
+    monkeypatch.setattr(c.pod, "report_filter",
+                        lambda text: text + 'astrid-generation-failure:{"code":"integrity_failed","category":"integrity"}\n')
     canonical = c.placement._canonical_installed
     verifications = []
 
@@ -223,14 +229,14 @@ def test_failure_then_edit_completion(evidence_case, tmp_path, monkeypatch, fail
         elif failure_stage == "execution":
             c.pod.fail_jobs = {" generate cpu-image "}
         else:
-            original_get = c.pod.get
+            original_member = rm._ReturnArchive.get
 
-            def output_unavailable(remote, local):
-                if remote.endswith("/artifacts/cpu.png"):
+            def output_unavailable(self, remote, local):
+                if str(remote).endswith("/artifacts/cpu.png"):
                     raise OSError("output transfer unavailable")
-                return original_get(remote, local)
+                return original_member(self, remote, local)
 
-            patch.setattr(c.pod, "get", output_unavailable)
+            patch.setattr(rm._ReturnArchive, "get", output_unavailable)
         error, _, _ = _run(c, tmp_path / "first")
     c.pod.fail_jobs.clear()
     assert error is not None
@@ -261,21 +267,24 @@ def test_host_fetch_refusal_keeps_logs(evidence_case, tmp_path, monkeypatch, ref
     original = c.pod.exec
 
     def refuse(command, timeout=600):
-        code, stdout, stderr = original(command, timeout)
-        if command.startswith("cat ") and command.endswith("/stdout"):
-            if refusal == "missing_markers":
-                stdout = "\n".join(line for line in stdout.splitlines() if not line.startswith(rp.RESULT_MARK))
-            elif refusal == "bad_json":
-                stdout = "\n".join(rp.RESULT_MARK + "{" if line.startswith(rp.RESULT_MARK) else line
-                                   for line in stdout.splitlines())
-            elif refusal == "manifest":
-                stdout = "\n".join(rp.MANIFEST_MARK + "0" * 64 if line.startswith(rp.MANIFEST_MARK) else line
-                                   for line in stdout.splitlines())
         if refusal == "checkpoint" and "engines status" in command and c.generated:
             return 0, "null", ""
-        return code, stdout, stderr
+        return original(command, timeout)
+
+    # SP-4: what the controller reads is the report inside the job's one return
+    # archive, so each refusal is what that report says (or fails to say).
+    def report(text):
+        lines = text.splitlines()
+        if refusal == "missing_markers":
+            lines = [line for line in lines if not line.startswith(rp.RESULT_MARK)]
+        elif refusal == "bad_json":
+            lines = [rp.RESULT_MARK + "{" if line.startswith(rp.RESULT_MARK) else line for line in lines]
+        elif refusal == "manifest":
+            lines = [rp.MANIFEST_MARK + "0" * 64 if line.startswith(rp.MANIFEST_MARK) else line for line in lines]
+        return "\n".join(lines) + "\n"
 
     monkeypatch.setattr(c.pod, "exec", refuse)
+    monkeypatch.setattr(c.pod, "report_filter", report)
     error, _, _ = _run(c, tmp_path / "failures")
     assert error is not None
     receipt = _only(tmp_path / "failures")
@@ -313,7 +322,7 @@ def test_checkpoint_observation_survives_release_reverification(evidence_case, t
 @pytest.mark.parametrize("log_failure", ["transfer", "paid_expiry"])
 def test_log_collection_cannot_mask_host_refusal(evidence_case, tmp_path, monkeypatch, log_failure):
     c = evidence_case
-    original_exec, original_get = c.pod.exec, c.pod.get
+    original_get = c.pod.get
     original_release, before_expiry = c.machine.release, c.clock()
 
     def release(lease, warm, *, failure=None, stage="execution"):
@@ -322,22 +331,25 @@ def test_log_collection_cannot_mask_host_refusal(evidence_case, tmp_path, monkey
         c.clock.now = before_expiry
         return original_release(lease, warm, failure=failure, stage=stage)
 
-    def missing_markers(command, timeout=600):
-        code, stdout, stderr = original_exec(command, timeout)
-        if (command.startswith("cat ") and command.endswith("/stdout")
-                and c.generation_jobs and c.generation_jobs[-1] in command):
-            if log_failure == "paid_expiry":
-                c.clock.now = c.read()["lease"]["paid_expires_at"]
-            stdout = "\n".join(line for line in stdout.splitlines() if not line.startswith(rp.RESULT_MARK))
-        return code, stdout, stderr
+    def missing_markers(text):
+        # SP-4: the report the controller reads is the one inside the job's
+        # return archive, so a report without the result marker is the refusal.
+        return "\n".join(line for line in text.splitlines()
+                         if not line.startswith(rp.RESULT_MARK)) + "\n"
+
+    def expiry_at_the_report_read(remote, local):
+        if log_failure == "paid_expiry" and str(remote).endswith("/" + rm.RETURN_ARCHIVE_NAME):
+            c.clock.now = c.read()["lease"]["paid_expires_at"]
+        return original_get(remote, local)
 
     def unavailable(remote, local):
         if "/out/logs/" in remote:
             raise OSError("private transport body")
         return original_get(remote, local)
 
-    monkeypatch.setattr(c.pod, "exec", missing_markers)
+    monkeypatch.setattr(c.pod, "report_filter", missing_markers)
     monkeypatch.setattr(c.machine, "release", release)
+    monkeypatch.setattr(c.pod, "get", expiry_at_the_report_read)
     if log_failure == "transfer":
         monkeypatch.setattr(c.pod, "get", unavailable)
     error, _, _ = _run(c, tmp_path / "failures")

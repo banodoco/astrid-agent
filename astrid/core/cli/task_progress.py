@@ -219,6 +219,9 @@ def _progress_view(task: Mapping[str, Any], state: str) -> dict[str, Any]:
         "progress_unavailable_reason": progress_reason,
         "completed_units": completed,
         "total_units": total,
+        # The newest preview the engine pushed, named beside the progress file
+        # the host read it from; a caller renders the bytes it finds there.
+        "preview": progress.get("preview"),
         "current_speed": speed,
         "speed_unit": speed_unit if speed is not None else None,
         "speed_unavailable_reason": speed_reason,

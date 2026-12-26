@@ -219,6 +219,26 @@
           "positionals": [],
           "verbs": {}
         },
+        "listen": {
+          "flags": {
+            "--json": {
+              "required": false
+            },
+            "--model": {
+              "required": false
+            },
+            "--project": {
+              "required": true
+            },
+            "--prompt": {
+              "required": false
+            }
+          },
+          "positionals": [
+            "ref"
+          ],
+          "verbs": {}
+        },
         "mask": {
           "flags": {
             "--box": {
@@ -2903,6 +2923,9 @@
         },
         "render": {
           "flags": {
+            "--audio-only": {
+              "required": false
+            },
             "--audio-target": {
               "required": false
             },

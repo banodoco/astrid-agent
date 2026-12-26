@@ -234,6 +234,23 @@ def _select_capability(
     )
 
 
+def _declares_output_container(profiles: Sequence[Any], container: str) -> bool:
+    """Whether a renderer's declared output profiles name *container*.
+
+    Profiles are declared as MIME types (``video/mp4``, ``audio/wav``) or as a
+    bare container (``mp4``). A request names only the container, so compare
+    the bare form and every declared profile's MIME subtype instead of
+    assuming a ``video/`` prefix (which hid audio-only profiles).
+    """
+
+    for declared in profiles:
+        if not isinstance(declared, str):
+            continue
+        if declared == container or declared.rsplit("/", 1)[-1] == container:
+            return True
+    return False
+
+
 class RenderService:
     """Resolve, invoke, validate, finalize, and publish one timeline render.
 
@@ -901,13 +918,9 @@ class RenderService:
 
             if request.profile is not None:
                 profiles = capabilities.get("output_profiles")
-                expected_profiles = {
-                    request.profile.container,
-                    f"video/{request.profile.container}",
-                }
                 if not isinstance(profiles, list):
                     reasons.append("renderer does not declare static output profiles")
-                elif expected_profiles.isdisjoint(profiles):
+                elif not _declares_output_container(profiles, request.profile.container):
                     reasons.append(
                         f"output container {request.profile.container!r} is not statically supported"
                     )

@@ -14,7 +14,7 @@ import re
 import shutil
 import struct
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -23,6 +23,8 @@ from typing import Any
 from astrid.core.media import MediaProbe, ffprobe_metadata_strict
 from astrid.core.rendering.assets import AssetMaterializer
 from astrid.core.rendering.contracts import (
+    AUDIO_ONLY_CODECS,
+    NO_PICTURE_CODEC,
     SCHEMA_VERSION,
     AudioOwnership,
     RenderRequest,
@@ -1070,7 +1072,12 @@ def _profile_support_reasons(
 ) -> list[str]:
     """Fail closed when the requested profile deviates from what the FFmpeg
     backend actually produces (canvas dims/fps, codecs, pixel format, and
-    canonical audio rate/layout)."""
+    canonical audio rate/layout).
+
+    An audio-only profile is a bounce: the canvas is only the clock the mix
+    runs on, nothing is encoded as picture, and the container's lossless codec
+    replaces AAC.
+    """
     profile = request.profile
     if profile is None:
         return []
@@ -1082,14 +1089,19 @@ def _profile_support_reasons(
     from astrid.packs.rendering.shared.rendering_backend import _timeline_alpha
 
     alpha = _timeline_alpha(timeline_data)
+    audio_only = profile.is_audio_only
     checks = (
-        ("width", profile.width, width),
-        ("height", profile.height, height),
-        ("fps", profile.fps_rational, (fps, 1)),
-        ("time_base", profile.time_base, (1, 90000) if alpha or "review" in request.metadata else _mp4_time_base(Fraction(fps))),
-        ("container", profile.container, "mov" if alpha else "mp4"),
-        ("video_codec", profile.video_codec, "prores" if alpha else "h264"),
-        ("pixel_format", profile.pixel_format, "yuva444p12le" if alpha else "yuv420p"),
+        (("fps", profile.fps_rational, (fps, 1)),)
+        if audio_only
+        else (
+            ("width", profile.width, width),
+            ("height", profile.height, height),
+            ("fps", profile.fps_rational, (fps, 1)),
+            ("time_base", profile.time_base, (1, 90000) if alpha or "review" in request.metadata else _mp4_time_base(Fraction(fps))),
+            ("container", profile.container, "mov" if alpha else "mp4"),
+            ("video_codec", profile.video_codec, "prores" if alpha else "h264"),
+            ("pixel_format", profile.pixel_format, "yuva444p12le" if alpha else "yuv420p"),
+        )
     )
     for field, requested, produced in checks:
         if requested is None:
@@ -1124,17 +1136,35 @@ def _profile_support_reasons(
                 f"by rendering.ffmpeg (encoder default or stream-copy preserves "
                 f"source values; omit {field} to use defaults)"
             )
+    if audio_only:
+        for field in ("video_codec", "pixel_format"):
+            requested = getattr(profile, field)
+            if requested != NO_PICTURE_CODEC:
+                reasons.append(
+                    f"an audio-only bounce encodes no picture, but the requested "
+                    f"profile {field}={requested!r} (a bounce declares "
+                    f"{NO_PICTURE_CODEC!r})"
+                )
     if profile.has_audio:
         for field, requested, produced in (
             ("audio_sample_rate", profile.audio_sample_rate, 48000),
             ("audio_channel_layout", profile.audio_channel_layout, "stereo"),
-            ("audio_codec", profile.audio_codec, "pcm_s16le" if alpha else "aac"),
+            (
+                "audio_codec",
+                profile.audio_codec,
+                AUDIO_ONLY_CODECS[profile.container] if audio_only else ("pcm_s16le" if alpha else "aac"),
+            ),
         ):
             if requested is not None and requested != produced:
                 reasons.append(
                     f"requested profile {field}={requested!r} is not produced by "
                     f"rendering.ffmpeg (produces {produced!r})"
                 )
+    elif audio_only:
+        reasons.append(
+            "an audio-only bounce needs audio_codec, audio_sample_rate and "
+            "audio_channel_layout; omit --profile with --audio-only"
+        )
     return reasons
 
 
@@ -1285,6 +1315,211 @@ def _default_element_claim(clip: Mapping[str, Any]) -> Any:
     return renderer_for(clip)
 
 
+def _registry_reasons(
+    request: RenderRequest, assets: Mapping[str, Any]
+) -> tuple[list[str], Mapping[str, Any], Path]:
+    """The assets table and registry path, with any refusal of the registry itself."""
+    reasons: list[str] = []
+    table = _assets_table(assets)
+    if table is None:
+        reasons.append("assets registry must contain an assets object")
+        table = {}
+    assets_path = _registry_path(request)
+    if request.materialized_root is not None and assets_path.is_file():
+        try:
+            # The host has already staged and verified these objects. This
+            # defense-in-depth check proves the derived registry still points
+            # only inside that attempt-local root and that its digests match.
+            with AssetMaterializer(
+                assets_path,
+                materialized_objects=request.materialized_objects,
+                materialized_root=request.materialized_root,
+                allow_derived_files=True,
+            ):
+                pass
+        except Exception as exc:  # noqa: BLE001 - folded into support evidence
+            reasons.append(f"attempt-local managed assets are not renderable: {exc}")
+    return reasons, table, assets_path
+
+
+def _probed_clip_reasons(
+    media_clips: Sequence[Mapping[str, Any]],
+    tracks: Mapping[str, Mapping[str, Any]],
+    table: Mapping[str, Any],
+    assets_path: Path,
+    *,
+    probe_media: Probe,
+    binary_available: Mapping[str, bool],
+    probe_silence: SilenceProbe,
+    audio_only: bool = False,
+) -> tuple[list[str], dict[str, MediaProbe]]:
+    """Probe every media clip's source and refuse what this renderer cannot read.
+
+    A picture render needs each visual source's video stream and its bounds. An
+    audio-only bounce renders no picture and skips those two checks; it still
+    refuses audible embedded audio on a visual clip, which the mix would discard.
+    """
+    reasons: list[str] = []
+    probes: dict[str, MediaProbe] = {}
+    for clip in media_clips:
+        clip_id = clip.get("id")
+        asset_id = clip.get("asset")
+        if not isinstance(asset_id, str) or not asset_id:
+            reasons.append(f"Clip {clip_id!r} has no asset")
+            continue
+        entry = table.get(asset_id)
+        if not isinstance(entry, Mapping):
+            reasons.append(f"Clip {clip_id!r} references missing asset {asset_id!r}")
+            continue
+        try:
+            path = _asset_path(entry, asset_id=asset_id, assets_path=assets_path)
+        except (ValueError, FileNotFoundError) as exc:
+            reasons.append(str(exc))
+            continue
+        if asset_id not in probes and binary_available["ffprobe"]:
+            try:
+                probed = probe_media(path)
+                if not isinstance(probed, MediaProbe):
+                    raise TypeError("probe did not return MediaProbe")
+                probes[asset_id] = probed
+            except Exception as exc:
+                reasons.append(f"Asset {asset_id!r} cannot be probed: {exc}")
+
+        media_probe = probes.get(asset_id)
+        if media_probe is None:
+            continue
+        track = tracks.get(clip.get("track"), {})
+        kind = track.get("kind")
+        picture_clip = kind == "visual" and not audio_only
+        if picture_clip and not media_probe.has_video_stream:
+            reasons.append(
+                f"Visual clip {clip_id!r} source {asset_id!r} has no video stream"
+            )
+        if kind == "audio" and not media_probe.has_audio_stream:
+            reasons.append(
+                f"Audio clip {clip_id!r} source {asset_id!r} has no audio stream"
+            )
+        if kind == "visual" and media_probe.has_audio_stream:
+            try:
+                gain = effective_gain(track, clip)
+            except ValueError:
+                gain = 0.0
+            if gain != 0.0 and not _embedded_audio_is_silent(entry, path, probe_silence):
+                reasons.append(
+                    f"Visual clip {clip_id!r} requests embedded audio that rendering.ffmpeg would discard"
+                )
+        if _is_static_hold_clip(clip) or (kind == "visual" and audio_only):
+            continue
+        try:
+            _, source_to = _source_bounds(clip)
+        except ValueError:
+            continue
+        source_duration = _source_duration(entry, media_probe)
+        if source_duration is None:
+            reasons.append(
+                f"Asset {asset_id!r} has no probed duration for source-bound validation"
+            )
+        elif source_to > source_duration + _SOURCE_BOUND_TOLERANCE_SECONDS:
+            reasons.append(
+                f"Clip {clip_id!r} source bound {source_to:.6f} exceeds "
+                f"asset {asset_id!r} duration {source_duration:.6f}"
+            )
+    return reasons, probes
+
+
+def _audio_bounce_support(
+    request: RenderRequest,
+    timeline_data: Mapping[str, Any],
+    assets: Mapping[str, Any],
+    *,
+    reasons: list[str],
+    probe_media: Probe,
+    binary_available: Mapping[str, bool],
+    probe_silence: SilenceProbe,
+) -> SupportReport:
+    """Support evidence for a picture-less bounce of the mix.
+
+    Nothing of the picture is produced, so text, element and visual clips are
+    not judged as picture. The audio clips the mix reads are validated and
+    probed exactly as a picture render probes them.
+    """
+    reasons = list(reasons)
+    reasons.extend(_unapplied_timeline_reasons(timeline_data))
+    raw_tracks = timeline_data.get("tracks")
+    raw_clips = timeline_data.get("clips")
+    if not isinstance(raw_tracks, list):
+        reasons.append("timeline tracks must be an array")
+    if not isinstance(raw_clips, list):
+        reasons.append("timeline clips must be an array")
+    tracks = {
+        track.get("id"): track
+        for track in (raw_tracks if isinstance(raw_tracks, list) else [])
+        if isinstance(track, Mapping)
+    }
+    media_clips = [
+        clip
+        for clip in (raw_clips if isinstance(raw_clips, list) else [])
+        if isinstance(clip, Mapping) and is_media_clip(clip, tracks.get(clip.get("track"), {}))
+    ]
+    audio_clips = [
+        clip
+        for clip in media_clips
+        if tracks.get(clip.get("track"), {}).get("kind") == "audio"
+    ]
+    if not audio_clips:
+        reasons.append(
+            "an audio-only bounce needs an audio clip on an audio track; "
+            "the timeline has none"
+        )
+    for track in tracks.values():
+        if track.get("kind") == "audio":
+            reasons.extend(_validate_track_semantics(track))
+    for clip in audio_clips:
+        reasons.extend(_validate_clip_semantics(clip, tracks.get(clip.get("track"), {})))
+
+    registry_reasons, table, assets_path = _registry_reasons(request, assets)
+    reasons.extend(registry_reasons)
+    clip_reasons, _probes = _probed_clip_reasons(
+        media_clips, tracks, table, assets_path,
+        probe_media=probe_media, binary_available=binary_available,
+        probe_silence=probe_silence, audio_only=True,
+    )
+    reasons.extend(clip_reasons)
+
+    ownership, ownership_reasons = _requested_ownership(
+        request, has_audio_clips=bool(audio_clips)
+    )
+    reasons.extend(ownership_reasons)
+    reasons.extend(_profile_support_reasons(request, timeline_data))
+    reasons = _dedupe(reasons)
+    return SupportReport(
+        schema_version=SCHEMA_VERSION,
+        supported=not reasons,
+        reasons=reasons,
+        features={
+            # A bounce has no picture to copy, overlay or pass through Remotion.
+            "audio_only": True,
+            "media_only": False,
+            "full_timeline": request.window is None,
+            "windows": request.window is not None,
+            "sequential_audio": True,
+            "audio_reactive_colour": False,
+            "text_overlay": False,
+            "fade_envelope": False,
+            "whole_media": False,
+            "whole_media_optimization": False,
+            "stream_copy": False,
+            "concat_copy": False,
+            "static_image_overlay": False,
+            "element_pass": False,
+            "audio_ownership": ownership.value,
+        },
+        alternatives=[],
+        backend=BACKEND_ID,
+        backend_version=BACKEND_VERSION,
+    )
+
+
 def support(
     request: RenderRequest,
     timeline_data: Mapping[str, Any],
@@ -1337,6 +1572,16 @@ def support(
         reasons.append(str(exc))
     else:
         reasons.extend(_theme_canvas_reasons(request, timeline_data))
+    if request.profile is not None and request.profile.is_audio_only:
+        return _audio_bounce_support(
+            request,
+            timeline_data,
+            assets,
+            reasons=reasons,
+            probe_media=probe_media,
+            binary_available=binary_available,
+            probe_silence=probe_silence,
+        )
     reasons.extend(structural_reasons(timeline_data, allow_elements=True, element_claim=element_claim))
     elements = element_clips(timeline_data)
     if elements:
@@ -1393,25 +1638,8 @@ def support(
                 for clip in python_clips
             )
 
-    table = _assets_table(assets)
-    if table is None:
-        reasons.append("assets registry must contain an assets object")
-        table = {}
-    assets_path = _registry_path(request)
-    if request.materialized_root is not None and assets_path.is_file():
-        try:
-            # The host has already staged and verified these objects. This
-            # defense-in-depth check proves the derived registry still points
-            # only inside that attempt-local root and that its digests match.
-            with AssetMaterializer(
-                assets_path,
-                materialized_objects=request.materialized_objects,
-                materialized_root=request.materialized_root,
-                allow_derived_files=True,
-            ):
-                pass
-        except Exception as exc:  # noqa: BLE001 - folded into support evidence
-            reasons.append(f"attempt-local managed assets are not renderable: {exc}")
+    registry_reasons, table, assets_path = _registry_reasons(request, assets)
+    reasons.extend(registry_reasons)
     tracks = {
         track.get("id"): track
         for track in timeline_data.get("tracks", [])
@@ -1456,69 +1684,16 @@ def support(
     )
     reasons.extend(ownership_reasons)
 
-    probes: dict[str, MediaProbe] = {}
-    for clip in media_clips:
-        clip_id = clip.get("id")
-        asset_id = clip.get("asset")
-        if not isinstance(asset_id, str) or not asset_id:
-            reasons.append(f"Clip {clip_id!r} has no asset")
-            continue
-        entry = table.get(asset_id)
-        if not isinstance(entry, Mapping):
-            reasons.append(f"Clip {clip_id!r} references missing asset {asset_id!r}")
-            continue
-        try:
-            path = _asset_path(entry, asset_id=asset_id, assets_path=assets_path)
-        except (ValueError, FileNotFoundError) as exc:
-            reasons.append(str(exc))
-            continue
-        if asset_id not in probes and binary_available["ffprobe"]:
-            try:
-                probed = probe_media(path)
-                if not isinstance(probed, MediaProbe):
-                    raise TypeError("probe did not return MediaProbe")
-                probes[asset_id] = probed
-            except Exception as exc:
-                reasons.append(f"Asset {asset_id!r} cannot be probed: {exc}")
-
-        media_probe = probes.get(asset_id)
-        if media_probe is None:
-            continue
-        track = tracks.get(clip.get("track"), {})
-        kind = track.get("kind")
-        if kind == "visual" and not media_probe.has_video_stream:
-            reasons.append(
-                f"Visual clip {clip_id!r} source {asset_id!r} has no video stream"
-            )
-        if kind == "audio" and not media_probe.has_audio_stream:
-            reasons.append(
-                f"Audio clip {clip_id!r} source {asset_id!r} has no audio stream"
-            )
-        if kind == "visual" and media_probe.has_audio_stream:
-            try:
-                gain = effective_gain(track, clip)
-            except ValueError:
-                gain = 0.0
-            if gain != 0.0 and not _embedded_audio_is_silent(entry, path, probe_silence):
-                reasons.append(
-                    f"Visual clip {clip_id!r} requests embedded audio that rendering.ffmpeg would discard"
-                )
-        if _is_static_hold_clip(clip):
-            continue
-        try:
-            _, source_to = _source_bounds(clip)
-        except ValueError:
-            continue
-        source_duration = _source_duration(entry, media_probe)
-        if source_duration is None:
-            reasons.append(
-                f"Asset {asset_id!r} has no probed duration for source-bound validation"
-            )
-        elif source_to > source_duration + _SOURCE_BOUND_TOLERANCE_SECONDS:
-            reasons.append(
-                f"Clip {clip_id!r} source bound {source_to:.6f} exceeds "
-                f"asset {asset_id!r} duration {source_duration:.6f}"
-            )
+    clip_reasons, probes = _probed_clip_reasons(
+        media_clips,
+        tracks,
+        table,
+        assets_path,
+        probe_media=probe_media,
+        binary_available=binary_available,
+        probe_silence=probe_silence,
+    )
+    reasons.extend(clip_reasons)
 
     reactive = any(
         isinstance(clip, Mapping)

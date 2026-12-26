@@ -120,8 +120,14 @@ def _preview(data: bytes, *, media_type: str, limit: int) -> dict[str, Any] | No
     }
 
 
-def _materialize(data: bytes, *, filename: str, media_type: str, cache_root: str | Path | None,
-                 source: Path | None = None) -> tuple[str, str]:
+def _materialize(data: bytes, *, digest: str, filename: str, media_type: str,
+                 cache_root: str | Path | None) -> tuple[str, str]:
+    """Write one caller-local view of bytes whose digest is already established.
+
+    The bytes are the ones this module read and hashed once; a view is written
+    from them rather than re-read from the store, so no second pass over the
+    same content and no byte of the store's file is ever opened for writing.
+    """
     default_cache = cache_root is None
     if cache_root is None:
         try:
@@ -138,40 +144,22 @@ def _materialize(data: bytes, *, filename: str, media_type: str, cache_root: str
         extension = mimetypes.guess_extension(media_type, strict=False)
         if extension:
             clean_name += extension
-    target = root / (f"{hashlib.sha256(data).hexdigest()[:12]}-{clean_name}" if default_cache else clean_name)
+    target = root / (f"{digest[:12]}-{clean_name}" if default_cache else clean_name)
     # Never overwrite a caller's existing path.  The digest suffix makes the
     # disposable delivery deterministic enough to identify while preserving
     # ordinary filename extensions for host readers.
-    strategy = "verified-copy"
-    digest = hashlib.sha256(data).hexdigest()
     if target.exists():
         if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == digest:
-            if source is not None:
-                try:
-                    if os.path.samefile(target, source):
-                        from .media_views import clone_or_copy
-
-                        strategy = clone_or_copy(source, target, digest=digest)
-                    else:
-                        strategy = "verified-reuse"
-                except OSError:
-                    strategy = "verified-reuse"
-            else:
-                strategy = "verified-reuse"
-            return str(target), strategy
+            # The view already holds these bytes; nothing is rewritten.
+            return str(target), "verified-reuse"
         if default_cache:
             target = target.with_name(f"{target.stem}-{digest[:12]}{target.suffix}")
             if target.exists():
                 raise FileExistsError(f"media-open view path collision: {target}")
-    if source is not None:
-        from .media_views import clone_or_copy
-
-        strategy = clone_or_copy(source, target, digest=digest)
-    else:
-        temporary = target.with_name(f".{target.name}.tmp")
-        temporary.write_bytes(data)
-        os.replace(temporary, target)
-    return str(target), strategy
+    temporary = target.with_name(f".{target.name}.tmp")
+    temporary.write_bytes(data)
+    os.replace(temporary, target)
+    return str(target), "verified-copy"
 
 
 def _definition(client: Any, ref: Mapping[str, Any], *, project: str) -> DomainResult[Any]:
@@ -395,11 +383,9 @@ def open_reference(
     if materialize:
         if len(data) > max_bytes:
             return _failure("size_limit", "requested materialization exceeds its byte limit", size_bytes=len(data), max_bytes=max_bytes)
-        from .media_views import verified_cas_path
-
-        source = verified_cas_path(client, str(project), str(metadata.get("object_id") or object_id), size=len(data))
-        local_path, local_path_storage = _materialize(data, filename=filename, media_type=media_type,
-                                                      cache_root=cache_root, source=source)
+        # This read and its digest are the job's only pass over these bytes.
+        local_path, local_path_storage = _materialize(data, digest=actual_digest, filename=filename,
+                                                      media_type=media_type, cache_root=cache_root)
     return DomainResult.success({
         "kind": kind,
         "ref": reference,

@@ -17,6 +17,7 @@ import stat
 import sys
 import threading
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from types import ModuleType
@@ -71,13 +72,102 @@ def _read_captured_source(fd: int):
     return selected, contents
 
 
+def _selected_pack_identity(selected) -> tuple[Path, str]:
+    source_root = Path(selected["source"]["root"])
+    root = Path(selected.get("snapshot_root") or source_root).resolve(strict=True)
+    capability_id = selected["definition"].get("capability_id")
+    if not capability_id:
+        return root, source_root.name
+    pack_id, _, name = capability_id.rpartition(".")
+    if not pack_id or not name:
+        raise ValueError("external command differs from Runtime selection")
+    return root, pack_id
+
+
 def captured_pack_command(selected, argv: list[str]) -> str:
     """Encode a Runtime-selected Python command for the one ``--pack-command`` route."""
     from astrid.core.pack.identity import pack_digest
 
-    root = Path(selected.get("snapshot_root") or selected["source"]["root"])
-    return json.dumps({"pack_id": root.name, "root": str(root),
+    root, pack_id = _selected_pack_identity(selected)
+    return json.dumps({"pack_id": pack_id, "root": str(root),
                        "source_digest": pack_digest(root), "argv": list(argv)})
+
+
+def _captured_pack_relocation(record, pack_id: str, pack_root: Path, digest: str):
+    """Return the verified relocation for a record the host captured as a byte copy.
+
+    ``_relocate_pack_record`` binds a captured record to its private snapshot and
+    keeps the pre-capture record as ``captured_from``. Both roots and the snapshot
+    digest are exactly what ``validate_selected_pack_map`` re-checks, so a host
+    that already captured names them itself instead of waiting for the inherited
+    Runtime descriptor, which a ``--pack-command`` child may not be given.
+    """
+    original = getattr(record, "captured_from", None)
+    source = original.definition.metadata.get("pack_root") if original is not None else None
+    if not isinstance(source, str):
+        return None
+    source_root = Path(source).resolve()
+    if source_root == pack_root:
+        return None
+    entry = {"root": str(pack_root), "source_digest": digest}
+    return entry, {pack_id: {"original_root": str(source_root), **entry}}
+
+
+def pack_command_control(record, pack_root: Path, argv: list[str], *,
+                         selected_map=None, relocations=None) -> dict[str, Any]:
+    """Encode the host's one ``--pack-command`` control for a selected pack command.
+
+    A byte-copy capture (macOS) makes the private snapshot a second collection
+    owning the pack id, so every ``--pack-command`` route must carry the verified
+    relocation of that snapshot against the installed pack. The inherited Runtime
+    descriptor proves it for the child; a host capture proves it in the control.
+    """
+    from astrid.core.pack.identity import pack_digest
+
+    pack_root = Path(pack_root)
+    pack_id = str(record.definition.metadata.get("source_pack") or pack_root.name)
+    digest = pack_digest(pack_root)
+    control = {"pack_id": pack_id, "root": str(pack_root), "source_digest": digest, "argv": list(argv)}
+    if selected_map is not None:
+        control["map"] = dict(selected_map)
+        control["verified_relocations"] = dict(relocations or {})
+    captured = _captured_pack_relocation(record, pack_id, pack_root, digest)
+    if captured is None:
+        return control
+    entry, relocation = captured
+    control["map"] = {**(control.get("map") or {}), pack_id: entry}
+    control["verified_relocations"] = {**(control.get("verified_relocations") or {}), **relocation}
+    return control
+
+
+def _selected_pack_relocation(control: Mapping[str, Any], selected, root: Path):
+    """Return the selected-pack map and verified relocations for a pack command.
+
+    A Runtime-custodied launch reads the pack from its private snapshot. On hosts
+    whose capture copies bytes (macOS) that snapshot is a second collection, so the
+    namespace must be told the snapshot is a relocation of the installed pack; the
+    inherited Runtime descriptor carries both roots and is that custody proof. A
+    control that already carries verified relocations is authoritative; one that
+    names a snapshot without them is repaired from the descriptor rather than
+    accepted as a second collection.
+    """
+    selected_map = control.get("map")
+    relocations = control.get("verified_relocations")
+    if relocations:
+        return selected_map, relocations
+    if not isinstance(selected, Mapping):
+        return selected_map, relocations
+    snapshot_root = selected.get("snapshot_root")
+    source = selected.get("source")
+    source_root = source.get("root") if isinstance(source, Mapping) else None
+    if not isinstance(snapshot_root, str) or not isinstance(source_root, str):
+        return selected_map, relocations
+    original = Path(source_root).resolve()
+    if original == root:
+        return selected_map, relocations
+    entry = {"root": str(root), "source_digest": control["source_digest"]}
+    return ({**(selected_map or {}), control["pack_id"]: entry},
+            {control["pack_id"]: {"original_root": str(original), **entry}})
 
 
 def _run_pack_command(encoded: str, *, selected=None, bridge_fd: str | None = None) -> int:
@@ -94,8 +184,7 @@ def _run_pack_command(encoded: str, *, selected=None, bridge_fd: str | None = No
             or any(not isinstance(arg, str) for arg in control["argv"])):
         raise ValueError("invalid selected pack command")
     root = Path(control["root"]).resolve(strict=True)
-    if selected is not None and (root != Path(selected.get("snapshot_root") or selected["source"]["root"])
-            or not selected["definition"]["capability_id"].startswith(control["pack_id"] + ".")):
+    if selected is not None and (root, control["pack_id"]) != _selected_pack_identity(selected):
         raise ValueError("external command differs from Runtime selection")
     args = pack_command_args(control["argv"], control["pack_id"], root)
     # This digest belongs to this run, never to an install PIN or old scan.
@@ -104,8 +193,9 @@ def _run_pack_command(encoded: str, *, selected=None, bridge_fd: str | None = No
     script = (Path(args[0]) if Path(args[0]).is_absolute() else root / args[0]).resolve()
     module_path, path_names = (pack_module_path(script.relative_to(root))
                                if args[0] not in {"-m", "-c"} else (None, {}))
+    selected_map, relocations = _selected_pack_relocation(control, selected, root)
     install_pack_imports(control["pack_id"], root, path_names, source_digest=control["source_digest"],
-                         selected_map=control.get("map"), verified_relocations=control.get("verified_relocations"))
+                         selected_map=selected_map, verified_relocations=relocations)
     bridge = _install_inherited_bridge(bridge_fd) if bridge_fd is not None else None
     try:
         if "-B" in control["argv"]:
@@ -223,6 +313,11 @@ def _request_object(raw: Mapping[str, Any], *, kind: str, capability_id: str) ->
 
 def run(payload_path: str | Path, *, captured=None) -> int:
     payload = json.loads(Path(payload_path).read_text(encoding="utf-8"))
+    return _run_payload(payload, captured=captured)
+
+
+def _run_payload(payload: Mapping[str, Any], *, captured=None) -> int:
+    """Execute one admitted capability request and write its result file."""
     if not isinstance(payload, Mapping):
         raise ValueError("capability worker payload must be an object")
     kind = str(payload.get("capability_kind") or "")
@@ -318,6 +413,136 @@ def run(payload_path: str | Path, *, captured=None) -> int:
         encoding="utf-8",
     )
     return 0 if bool(getattr(result, "ok", False)) else 1
+
+
+_GENERATION_SESSION_FRAME_BYTES = 1048576
+
+
+def _write_generation_frame(stream: Any, frame: Mapping[str, Any]) -> None:
+    data = json.dumps(_json_value(frame), sort_keys=True).encode() + b"\n"
+    if len(data) > _GENERATION_SESSION_FRAME_BYTES:
+        raise ValueError("generation session frame exceeds its bound")
+    stream.write(data)
+    stream.flush()
+
+
+@contextmanager
+def _job_streams(log_dir: str | os.PathLike[str] | None):
+    """Run one job under its own fd 1/2 and working directory.
+
+    The frame stream is a separate descriptor, and the job's working directory
+    is its attempt directory — the same one the per-invocation worker is
+    launched in — so a relative declared output lands where the cold route puts
+    it. Both are restored before the next job's frame is served.
+    """
+    directory = Path(log_dir) if log_dir is not None else Path.cwd()
+    directory.mkdir(parents=True, exist_ok=True)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved = (os.dup(1), os.dup(2))
+    previous_cwd = os.getcwd()
+    stdout = (directory / ".astrid-job-stdout.log").open("ab", buffering=0)
+    stderr = (directory / ".astrid-job-stderr.log").open("ab", buffering=0)
+    try:
+        os.dup2(stdout.fileno(), 1)
+        os.dup2(stderr.fileno(), 2)
+        os.chdir(directory)
+        yield stdout, stderr
+    finally:
+        os.chdir(previous_cwd)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        stdout.close()
+        stderr.close()
+        os.dup2(saved[0], 1)
+        os.dup2(saved[1], 2)
+        os.close(saved[0])
+        os.close(saved[1])
+
+
+@contextmanager
+def _job_progress(raw_path: Any):
+    """Name this job's progress file for its engine, then restore the parent's.
+
+    The per-invocation worker is launched with the variable already set; the
+    retained interpreter serves many jobs, so each job binds its own file here
+    and the next job cannot inherit the last one's.
+    """
+    if not isinstance(raw_path, str) or not raw_path:
+        yield
+        return
+    previous = os.environ.get("ASTRID_PROGRESS_PATH")
+    os.environ["ASTRID_PROGRESS_PATH"] = raw_path
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("ASTRID_PROGRESS_PATH", None)
+        else:
+            os.environ["ASTRID_PROGRESS_PATH"] = previous
+
+
+def _run_generation_session() -> int:
+    """Serve generation jobs on this retained interpreter until the host closes it.
+
+    The host starts this process once, before admission. Each job arrives as one
+    frame and is executed in-process, so a warm job starts no Python and no
+    executor process; ``frames`` is a duplicate of the real stdout, so job
+    output cannot corrupt the control stream.
+    """
+    frames = os.fdopen(os.dup(1), "wb", 0)
+    cancelled = False
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return 0
+        try:
+            frame = json.loads(line)
+        except ValueError:
+            _write_generation_frame(frames, {"kind": "error", "error": "generation frame is not JSON"})
+            continue
+        if not isinstance(frame, Mapping):
+            _write_generation_frame(frames, {"kind": "error", "error": "generation frame is not an object"})
+            continue
+        birth, op = frame.get("birth"), frame.get("op")
+        if op is None:
+            _write_generation_frame(frames, {"kind": "ready", "pid": os.getpid(), "birth": birth})
+            continue
+        if op == "close":
+            return 0
+        if op == "cancel":
+            cancelled = True
+            _write_generation_frame(frames, {"kind": "cancel_requested", "identity": frame.get("identity"),
+                                             "birth": birth})
+            continue
+        if op != "run":
+            _write_generation_frame(frames, {"kind": "error", "birth": birth,
+                                             "error": f"unknown generation session op {op!r}"})
+            continue
+        identity = frame.get("identity")
+        if cancelled:
+            _write_generation_frame(frames, {"kind": "error", "identity": identity, "birth": birth,
+                                             "error": "generation job was cancelled before it started"})
+            continue
+        payload = frame.get("payload")
+        if not isinstance(payload, Mapping):
+            _write_generation_frame(frames, {"kind": "error", "identity": identity, "birth": birth,
+                                             "error": "generation job payload is not an object"})
+            continue
+        try:
+            with _job_streams(payload.get("log_dir")), _job_progress(payload.get("progress_path")):
+                returncode = _run_payload(payload)
+        except BaseException:  # noqa: BLE001 - one job's failure is reported as a frame; the loop keeps serving
+            import traceback
+
+            detail = traceback.format_exc()
+            traceback.print_exc()
+            _write_generation_frame(frames, {"kind": "error", "identity": identity, "birth": birth,
+                                             "error": "generation job failed: " + detail[-2000:]})
+            continue
+        _write_generation_frame(frames, {"kind": "result", "identity": identity, "birth": birth,
+                                         "returncode": returncode,
+                                         "result_path": payload.get("result_path")})
 
 
 def _run_wan_session_child() -> int:
@@ -430,6 +655,8 @@ if __name__ == "__main__":
                 raise ValueError("invalid selected pack bridge controls")
             raise SystemExit(_run_pack_command(sys.argv[2], selected=captured[0] if captured else None,
                                                bridge_fd=sys.argv[4] if len(sys.argv) == 5 else None))
+        if len(sys.argv) == 2 and sys.argv[1] == "--generation-session":
+            raise SystemExit(_run_generation_session())
         if len(sys.argv) == 3 and sys.argv[1] == "--python-command" and captured is None:
             raise SystemExit(_run_child_command(None, sys.argv[2]))
         if len(sys.argv) == 4 and sys.argv[1] in {"--child-command", "--renderer-command"}:
