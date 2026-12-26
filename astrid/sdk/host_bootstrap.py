@@ -15,6 +15,7 @@ import math
 import os
 import re
 import secrets
+import select
 import shlex
 import shutil
 import socket
@@ -400,21 +401,44 @@ class _DarwinCustodyPeer:
         self.admissions: dict[int, list[int]] = {}
         self.nonce: str | None = None
         self.phase = "starting"
+        # The channel is shared: the host loop drives bind/admit/freeze while the
+        # serve thread waits in receive().  Serialize every exchange so a parked
+        # serve-thread read can never consume a host-loop exchange's ack.
+        self._lock = threading.RLock()
 
     def send(self, command: list[Any]) -> None:
-        self.channel.sendall(json.dumps(command, separators=(",", ":")).encode() + b"\n")
+        with self._lock:
+            print("SEND", threading.current_thread().name, command, flush=True)
+            self.channel.sendall(json.dumps(command, separators=(",", ":")).encode() + b"\n")
 
     def receive(self) -> Any:
-        while b"\n" not in self.pending:
-            block = self.channel.recv(4096)
-            if not block or len(self.pending) + len(block) > _CUSTODY_MAX_FRAME_BYTES:
-                raise PackHostBootstrapError("Runtime custody exchange lost or oversized")
-            self.pending.extend(block)
-        line, _, self.pending = self.pending.partition(b"\n")
-        try:
-            return json.loads(line)
-        except ValueError as exc:
-            raise PackHostBootstrapError("Runtime custody exchange is not JSON") from exc
+        """Read one framed message, serialized against every other exchange.
+
+        The channel is shared by the host loop (bind/admit/freeze) and the serve
+        thread.  A blocking ``recv`` must never hold the lock — a serve thread
+        parked there would deadlock the host loop's next admit — so wait for
+        readability with ``select`` and take the lock only to consume buffered
+        bytes.
+        """
+        while True:
+            with self._lock:
+                print("RECV-enter", threading.current_thread().name, "pending=", bytes(self.pending), flush=True)
+                if b"\n" in self.pending:
+                    line, _, self.pending = self.pending.partition(b"\n")
+                    try:
+                        print("RECV-ret", threading.current_thread().name, line, flush=True)
+                        return json.loads(line)
+                    except ValueError as exc:
+                        raise PackHostBootstrapError("Runtime custody exchange is not JSON") from exc
+                if select.select([self.channel], [], [], 0)[0]:
+                    block = self.channel.recv(4096)
+                    print("RECV-read", threading.current_thread().name, block, flush=True)
+                    if not block or len(self.pending) + len(block) > _CUSTODY_MAX_FRAME_BYTES:
+                        raise PackHostBootstrapError("Runtime custody exchange lost or oversized")
+                    self.pending.extend(block)
+                    continue
+            print("RECV-park", threading.current_thread().name, flush=True)
+            select.select([self.channel], [], [])
 
     def _await_ack(self, kind: str) -> None:
         if self.receive() != ["ack", self.attempt, kind]:
@@ -422,22 +446,26 @@ class _DarwinCustodyPeer:
 
     def bind(self) -> None:
         """Bind this attempt to the published registration, then wait for its ack."""
-        self.send(["bind", self.attempt, self.digest])
-        self._await_ack("bind")
-        self.phase = "running"
+        with self._lock:
+            self.send(["bind", self.attempt, self.digest])
+            self._await_ack("bind")
+            self.phase = "running"
 
     def admit(self, pid: int, parent_pid: int, start_sec: int, start_usec: int) -> list[int]:
         """Record one helper admitted into this private session, Runtime-first."""
-        if self.phase != "running":
-            raise PackHostBootstrapError("Runtime custody admission outside the running phase")
-        value = [int(pid), int(parent_pid), int(start_sec), int(start_usec)]
-        if value[0] <= 1 or value[1] != os.getpid() or value[0] in self.admissions \
-                or any(item <= 0 for item in value):
-            raise PackHostBootstrapError("Runtime custody admission is not this process's own child")
-        self.send(["admit", self.attempt, value])
-        self._await_ack("admit")
-        self.admissions[value[0]] = value
-        return value
+        with self._lock:
+            if self.phase != "running":
+                raise PackHostBootstrapError("Runtime custody admission outside the running phase")
+            value = [int(pid), int(parent_pid), int(start_sec), int(start_usec)]
+            # pid and parent_pid are pinned below; only pid, parent_pid and
+            # start_sec must be positive — a legitimate start_usec may be zero.
+            if value[0] <= 1 or value[1] != os.getpid() or value[0] in self.admissions \
+                    or any(item <= 0 for item in value[:3]):
+                raise PackHostBootstrapError("Runtime custody admission is not this process's own child")
+            self.send(["admit", self.attempt, value])
+            self._await_ack("admit")
+            self.admissions[value[0]] = value
+            return value
 
     def _remove_registration(self) -> bool:
         """Drop this attempt's registration so no stale marker survives the host."""
@@ -451,17 +479,18 @@ class _DarwinCustodyPeer:
 
     def _freeze(self, nonce: str, digest: object) -> None:
         """Seal the running exchange, report every admitted helper, then settle."""
-        if self.phase != "running":
-            raise PackHostBootstrapError("Runtime custody exchange is out of order")
-        if digest != self.digest:
-            raise PackHostBootstrapError("Runtime custody freeze names another registration")
-        self.nonce, self.phase = nonce, "sealing"
-        self.send(["sealed", self.attempt, nonce])
-        for value in self.admissions.values():
-            self.send(["wait", self.attempt, [*value, 0]])
-            self._await_ack("wait")
-        self.send(["settled", self.attempt, nonce, self.digest, self._remove_registration()])
-        self.phase = "settled"
+        with self._lock:
+            if self.phase != "running":
+                raise PackHostBootstrapError("Runtime custody exchange is out of order")
+            if digest != self.digest:
+                raise PackHostBootstrapError("Runtime custody freeze names another registration")
+            self.nonce, self.phase = nonce, "sealing"
+            self.send(["sealed", self.attempt, nonce])
+            for value in self.admissions.values():
+                self.send(["wait", self.attempt, [*value, 0]])
+                self._await_ack("wait")
+            self.send(["settled", self.attempt, self.nonce, self.digest, self._remove_registration()])
+            self.phase = "settled"
 
     def serve(self) -> int:
         """Answer freeze/settle/exit until the Runtime releases this process."""

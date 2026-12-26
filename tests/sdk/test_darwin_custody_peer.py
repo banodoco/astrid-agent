@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -249,7 +250,9 @@ def test_start_binds_the_published_registration_and_defers_serving(monkeypatch, 
         def start(self) -> None:  # pragma: no cover - the real thread never runs in this test
             pass
 
-    monkeypatch.setattr(host_bootstrap, "threading", SimpleNamespace(Thread=_CapturedThread))
+    monkeypatch.setattr(
+        host_bootstrap, "threading",
+        SimpleNamespace(Thread=_CapturedThread, RLock=threading.RLock))
     monkeypatch.setenv(host_bootstrap._DARWIN_SERVICE_LAUNCH_FD, str(client.detach()))
     runner = threading.Thread(
         target=lambda: host_bootstrap._start_darwin_custody_peer(
@@ -272,6 +275,65 @@ def test_start_binds_the_published_registration_and_defers_serving(monkeypatch, 
         peer.channel.close()
     finally:
         server.close()
+
+
+def test_admit_while_serve_is_parked_keeps_its_own_ack(tmp_path):
+    """A host-loop admit must not lose its ack to the parked serve-thread read.
+
+    The serve thread blocks in receive() awaiting the Runtime's freeze while the
+    host loop admits helpers on the same channel. Only the admitting exchange may
+    consume its own ack; a zero start_usec is legitimate and must be admitted.
+    """
+    path, digest = _registration(tmp_path)
+    server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        peer = host_bootstrap._DarwinCustodyPeer(
+            client, attempt=ATTEMPT, registration=path, digest=digest)
+        served: dict[str, object] = {}
+
+        def serve() -> None:
+            try:
+                peer.bind()
+                served["status"] = peer.serve()
+            except BaseException as exc:  # surfaced to the test, never swallowed
+                served["error"] = exc
+
+        worker = threading.Thread(target=serve, daemon=True)
+        worker.start()
+        runtime = _RuntimeSide(server)
+        runtime.expect(["bind", ATTEMPT, digest])
+        runtime.send(["ack", ATTEMPT, "bind"])
+        # Let the serve thread park in receive() with no exchange in flight.
+        time.sleep(0.2)
+
+        admitted: dict[str, object] = {}
+
+        def admit() -> None:
+            try:
+                admitted["value"] = peer.admit(4242, os.getpid(), 17, 0)
+            except BaseException as exc:
+                admitted["error"] = exc
+
+        admitter = threading.Thread(target=admit, daemon=True)
+        admitter.start()
+        runtime.expect(["admit", ATTEMPT, [4242, os.getpid(), 17, 0]])
+        runtime.send(["ack", ATTEMPT, "admit"])
+        admitter.join(5)
+        assert not admitter.is_alive()
+        assert admitted == {"value": [4242, os.getpid(), 17, 0]}, admitted
+
+        runtime.send(["freeze", ATTEMPT, NONCE, digest])
+        runtime.expect(["sealed", ATTEMPT, NONCE])
+        runtime.expect(["wait", ATTEMPT, [4242, os.getpid(), 17, 0, 0]])
+        runtime.send(["ack", ATTEMPT, "wait"])
+        runtime.expect(["settled", ATTEMPT, NONCE, digest, True])
+        runtime.send(["exit", ATTEMPT, NONCE])
+        worker.join(5)
+        assert not worker.is_alive()
+        assert served == {"status": 0}, served
+    finally:
+        server.close()
+        client.close()
 
 
 def test_start_requires_a_pack_host_attempt(monkeypatch, tmp_path):
@@ -329,9 +391,8 @@ def _child_start(pid: int) -> tuple[int, int]:
     ticks = int(stat.rsplit(")", 1)[1].split()[19])
     boot = float(Path("/proc/stat").read_text(encoding="ascii").split("\nbtime ")[1].split()[0])
     seconds = boot + ticks / os.sysconf("SC_CLK_TCK")
-    # The peer admits only strictly positive start fields; keep the real value
-    # but never let a whole-second tick round to an inadmissible zero.
-    return int(seconds), max(1, int((seconds % 1) * 1_000_000))
+    # A real start_usec may legitimately be zero; the peer admits it.
+    return int(seconds), int((seconds % 1) * 1_000_000)
 
 
 def test_wired_helper_is_admitted_and_settles(monkeypatch, tmp_path):
@@ -401,10 +462,142 @@ def test_peer_refuses_a_non_positive_admission(tmp_path):
     peer = host_bootstrap._DarwinCustodyPeer(
         object(), attempt=ATTEMPT, registration=path, digest=digest)
     peer.phase = "running"
-    for value in ((0, os.getpid(), 17, 23), (4242, os.getpid(), 0, 23), (4242, os.getpid(), 17, 0)):
+    for value in ((0, os.getpid(), 17, 23), (4242, os.getpid(), 0, 23)):
         with pytest.raises(host_bootstrap.PackHostBootstrapError, match="own child"):
             peer.admit(*value)
     assert peer.admissions == {}
+
+
+def test_peer_admits_a_zero_start_usec(tmp_path):
+    path, digest = _registration(tmp_path)
+    server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        peer = host_bootstrap._DarwinCustodyPeer(
+            client, attempt=ATTEMPT, registration=path, digest=digest)
+        outcome, worker = _drive(peer, admissions=((4242, os.getpid(), 17, 0),))
+        runtime = _RuntimeSide(server)
+        runtime.expect(["bind", ATTEMPT, digest])
+        runtime.send(["ack", ATTEMPT, "bind"])
+        runtime.expect(["admit", ATTEMPT, [4242, os.getpid(), 17, 0]])
+        runtime.send(["ack", ATTEMPT, "admit"])
+        runtime.send(["freeze", ATTEMPT, NONCE, digest])
+        runtime.expect(["sealed", ATTEMPT, NONCE])
+        runtime.expect(["wait", ATTEMPT, [4242, os.getpid(), 17, 0, 0]])
+        runtime.send(["ack", ATTEMPT, "wait"])
+        runtime.expect(["settled", ATTEMPT, NONCE, digest, True])
+        runtime.send(["exit", ATTEMPT, NONCE])
+        worker.join(5)
+        assert not worker.is_alive()
+        assert outcome == {"status": 0}
+        assert peer.admissions == {4242: [4242, os.getpid(), 17, 0]}
+    finally:
+        server.close()
+        client.close()
+
+
+def test_admission_failure_does_not_abort_process_tracking(monkeypatch, tmp_path):
+    from astrid.core.execution.generic_host import GenericPackHost
+
+    path, digest = _registration(tmp_path)
+    server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    host = GenericPackHost(pack_roots=[])
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        monkeypatch.setattr(sys, "platform", "darwin")
+        # A peer that has not bound yet refuses every admission; the child must
+        # still be tracked.
+        peer = host_bootstrap._DarwinCustodyPeer(
+            client, attempt=ATTEMPT, registration=path, digest=digest)
+        monkeypatch.setattr(host_bootstrap, "_DARWIN_CUSTODY_PEER", peer)
+        monkeypatch.setattr(
+            host_bootstrap, "_capture_native_host_launch_identity",
+            lambda pid: {"pid": pid, "uid": os.getuid(), "pgid": pid,
+                         "start_sec": 17, "start_usec": 23})
+        host._track_process(child)
+        assert child.pid in {process.pid for process in host._active_processes}
+    finally:
+        child.terminate()
+        child.wait()
+        server.close()
+        client.close()
+
+
+def test_serve_thread_and_host_loop_share_the_channel_without_racing(monkeypatch, tmp_path):
+    from astrid.core.execution.generic_host import GenericPackHost
+
+    path, digest = _registration(tmp_path)
+    server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    host = GenericPackHost(pack_roots=[])
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        start_sec, start_usec = _child_start(child.pid)
+        monkeypatch.setattr(
+            host_bootstrap, "_capture_native_host_launch_identity",
+            lambda pid: {"pid": pid, "uid": os.getuid(), "pgid": pid,
+                         "start_sec": start_sec, "start_usec": start_usec})
+        monkeypatch.setattr(sys, "platform", "darwin")
+        peer = host_bootstrap._DarwinCustodyPeer(
+            client, attempt=ATTEMPT, registration=path, digest=digest)
+        monkeypatch.setattr(host_bootstrap, "_DARWIN_CUSTODY_PEER", peer)
+
+        runtime = _RuntimeSide(server)
+        runtime_failure: list[BaseException] = []
+
+        def drive_runtime() -> None:
+            try:
+                print("DRV expect bind", flush=True)
+                runtime.expect(["bind", ATTEMPT, digest])
+                runtime.send(["ack", ATTEMPT, "bind"])
+                print("DRV expect admit", flush=True)
+                runtime.expect(["admit", ATTEMPT, [child.pid, os.getpid(), start_sec, start_usec]])
+                runtime.send(["ack", ATTEMPT, "admit"])
+                print("DRV send freeze", flush=True)
+                runtime.send(["freeze", ATTEMPT, NONCE, digest])
+                runtime.expect(["sealed", ATTEMPT, NONCE])
+                print("DRV expect wait", flush=True)
+                runtime.expect(["wait", ATTEMPT, [child.pid, os.getpid(), start_sec, start_usec, 0]])
+                runtime.send(["ack", ATTEMPT, "wait"])
+                runtime.expect(["settled", ATTEMPT, NONCE, digest, True])
+                runtime.send(["exit", ATTEMPT, NONCE])
+                print("DRV done", flush=True)
+            except BaseException as exc:
+                import faulthandler as _fh
+                _fh.dump_traceback(all_threads=True)
+                print("DRIVER-FAILED", repr(exc), flush=True)
+                runtime_failure.append(exc)
+                # Unblock a main-thread admit still parked on this channel.
+                server.close()
+
+        driver = threading.Thread(target=drive_runtime, daemon=True)
+        driver.start()
+
+        # Bind on the main thread exactly as _start_darwin_custody_peer does, then
+        # park a serve thread in receive() while the main thread admits a helper.
+        peer.bind()
+        outcome: dict[str, object] = {}
+
+        def serve() -> None:
+            try:
+                outcome["status"] = peer.serve()
+            except BaseException as exc:
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=serve, daemon=True)
+        worker.start()
+        host._track_process(child)
+
+        driver.join(15)
+        worker.join(15)
+        assert not driver.is_alive()
+        assert not worker.is_alive()
+        assert runtime_failure == []
+        assert outcome == {"status": 0}
+        assert child.pid in {process.pid for process in host._active_processes}
+    finally:
+        child.terminate()
+        child.wait()
+        server.close()
+        client.close()
 
 
 def test_refused_admission_leaves_nothing_tracked_and_settle_removes_registration(tmp_path):
