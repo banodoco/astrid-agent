@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import json
 import logging
+import os
 import sys
 import tempfile
 import time
@@ -120,9 +121,23 @@ class _NonEmptyRef(_Once):
         super().__call__(parser, namespace, value, option_string)
 
 
+# The boundary B report link is a help-only detail. The requirements subparser
+# carries this placeholder and resolves it while rendering, so building the
+# parser — and the gateway's own census of its subcommands — never imports the
+# admission stack (Plan 54 SP-17).
+_REPORT_LINK = '__ASTRID_REPORT_LINK__'
+
+
 class _GenerationParser(argparse.ArgumentParser):
     json_errors = False
     requirements_errors = False
+
+    def format_help(self) -> str:
+        text = super().format_help()
+        if _REPORT_LINK in text:
+            from astrid.core.generation.requirements_admission import BETA_ISSUE_URL
+            text = text.replace(_REPORT_LINK, BETA_ISSUE_URL)
+        return text
 
     def error(self, message):
         if self.requirements_errors:
@@ -170,6 +185,17 @@ def _entry_help(description: dict[str, Any]) -> str:
              "Modes: " + ", ".join(description["modes"])]
     if description.get("license_notice"):
         lines.append(description["license_notice"])
+    if description.get("source") == "grouped":
+        lines.append("Owner: " + ", ".join(description.get("owners") or [description.get("pack")]))
+        for item in description["implementations"]:
+            marker = "*" if item["selected"] else " "
+            lines.append(f" {marker} {description['id']}@{item['id']}  {item['entry']}  engine={item['engine']}"
+                         f"  {item['availability']}" + (f": {item['reason']}" if item.get("reason") else ""))
+        problem = description.get("selection_error")
+        if problem:
+            lines.append(f"Selection: {problem['message']}")
+            if problem.get("fix"):
+                lines.append(f"  fix: {problem['fix']}")
     selected = description.get("mode")
     schemas = {selected: description} if selected else description.get("mode_descriptions", {})
     for mode, schema in schemas.items():
@@ -243,6 +269,24 @@ def _attached_workflow_endpoint(parsed: argparse.Namespace) -> str:
         raise ValueError(settings.ATTACHED_REFUSAL) from exc
 
 
+def _grouped_request(parsed: argparse.Namespace, values: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Resolve ``--entry TOOL[@IMPLEMENTATION]`` once, before any Runtime or provider is touched.
+
+    Returns the description the request continues with and the selection, which carries the
+    inputs renamed to the implementation's own ports. The tool's values go to the SDK unchanged:
+    it binds them by the same selection.
+    """
+    from astrid.core.generation import settings
+    from astrid.core.generation.entries import select_grouped, validate_grouped_inputs
+
+    pins = settings.read_snapshot(None).content.get('defaults', {})
+    selection = select_grouped(parsed.entry, kind=parsed.modality, mode=parsed.mode,
+                               engine=getattr(parsed, 'engine', None), pins=pins)
+    inputs = validate_grouped_inputs(selection, values)
+    return ({'id': selection['tool'], 'kind': selection['kind'], 'source': 'grouped',
+             'mode': selection['mode']}, {**selection, 'inputs': inputs})
+
+
 def _json_inputs(path: str) -> dict[str, Any]:
     def object_pairs(pairs):
         values = {}
@@ -304,7 +348,7 @@ def _parser(
         command.add_argument("--execution", action=_Once, help="Catalog execution backend, when explicitly selected.")
         command.add_argument(
             "--placement", action=_Once, default='auto', metavar="PLACEMENT",
-            help="auto (default), managed, a loopback ComfyUI URL, or runpod.",
+            help="auto (default), managed, a loopback ComfyUI URL, runpod or modal.",
         )
         command.add_argument("--approval-ref", action=_Once, metavar="DIGEST",
                              help="Host-issued approval digest for one paid per-call machine call; "
@@ -393,9 +437,9 @@ def _parser(
     command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[])
     command.add_argument('--json', action='store_true')
     if include_requirements:
-        # The one boundary B label's report link (RS1.5 boundary_status).
-        from .requirements_admission import BETA_ISSUE_URL as BETA_REPORT_URL
-        # Raw epilog: the report link must reach the reader unbroken.
+        # Raw epilog: the report link must reach the reader unbroken. It is the
+        # one boundary B label's report link (RS1.5 boundary_status), resolved
+        # when this help renders rather than when a request is parsed.
         command = sub.add_parser('requirements', help='Preview the exact requirements of a JSON workflow file '
                                  '(read-only), or apply an approved plan with --apply DIGEST.',
                                  formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -406,7 +450,7 @@ def _parser(
                                         'A failed, restarted or interrupted apply continues with --resume;\n'
                                         'a retry is never a new start.\n'
                                         'On macOS and Windows apply is a beta: the approval protection is not '
-                                        'yet proven there.\nReport problems at ' + BETA_REPORT_URL)
+                                        'yet proven there.\nReport problems at ' + _REPORT_LINK)
         command.add_argument('source', metavar='FILE', help='JSON workflow file (ENTRY and Python are not supported).')
         command.add_argument('--placement', action=_Once, default='auto')
         command.add_argument('--add', action='append', default=[], metavar='URL[@REF]')
@@ -449,13 +493,13 @@ def _parser(
     command.add_argument('--comfy-url', required=True)
     command.add_argument('--apply', metavar='PLAN_SHA256', help='Download exactly the plan with this digest.')
     command.add_argument('--json', action='store_true')
-    from os import environ
-
-    from astrid.core.generation import comfy_portable
+    # The portable installer's package and its file-lock dependency are heavy
+    # and are only needed by the command itself, so its user-local default is
+    # resolved at dispatch, not while building the parser the help path renders
+    # (Plan 54 SP-27).
     command = sub.add_parser('install-comfyui', help='Show, then on confirmation set up, a separate ComfyUI Portable install on this computer.',
                              description='Set up a separate ComfyUI Portable install on this computer at no cost.')
-    command.add_argument('--destination', type=Path,
-                         default=comfy_portable.default_destination(environ, sys.platform))
+    command.add_argument('--destination', type=Path, default=None)
     action = command.add_mutually_exclusive_group()
     action.add_argument('--apply', metavar='OFFER_SHA256', help='Install exactly the offer with this digest.')
     action.add_argument('--restore', metavar='ATTACHMENT_SHA256',
@@ -934,6 +978,8 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         return fetch_models_main(parsed)
     if parsed.modality == 'install-comfyui':
         from astrid.core.generation import comfy_portable
+        if parsed.destination is None:
+            parsed.destination = comfy_portable.default_destination(os.environ, sys.platform)
         return comfy_portable.main(parsed, stderr=sys.stderr)
     if parsed.modality == 'targets':
         return _targets_command(parsed)
@@ -1004,8 +1050,10 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
                     description = describe_entry(parsed.workflow, mode=parsed.mode,
                         **({'intent': True} if parsed.intent else {}))
             else:
-                description = describe_entry(parsed.entry, mode=parsed.mode,
-                    **({'intent': True} if parsed.intent else {}))
+                from astrid.core.generation.entries import describe_grouped
+                description = (describe_grouped(parsed.entry, parsed.mode)
+                               or describe_entry(parsed.entry, mode=parsed.mode,
+                                                 **({'intent': True} if parsed.intent else {})))
         except (ValueError, KeyError) as exc:
             parser.error(str(exc))
         print(json.dumps(description, indent=2, sort_keys=True) if parsed.json
@@ -1102,12 +1150,19 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         from .entries import _EntryDiscovery
         discovery = timed_call("entry discovery", _EntryDiscovery)
 
+    selection = None
     if parsed.entry or parsed.inputs_json:
         try:
             from astrid.sdk.command_timing import timed_call
-            description, values = timed_call("entry lookup", discovery.resolve_entry_inputs,
-                selector, values,
-                mode=parsed.mode, kind=parsed.modality)
+
+            from .entries import grouped_rows_for
+            if parsed.entry and grouped_rows_for(selector):
+                # A grouped tool: the one selection every later step carries (describe, dry run, submission).
+                description, selection = timed_call("entry lookup", _grouped_request, parsed, values)
+            else:
+                description, values = timed_call("entry lookup", discovery.resolve_entry_inputs,
+                    selector, values,
+                    mode=parsed.mode, kind=parsed.modality)
         except (ValueError, KeyError, TypeError) as exc:
             if parser.json_errors:
                 from astrid.sdk.generation import GenerationInputError
@@ -1139,6 +1194,9 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
     }
     if parsed.entry:
         kwargs["entry"] = parsed.entry
+        if selection is not None:
+            # Submission re-resolves the tool and must land on what this command validated.
+            kwargs["expect_selection"] = selection['digest']
     else:
         kwargs["model"] = parsed.model
     for name in ("mode", "execution", "project", "out"):
@@ -1157,8 +1215,9 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         if discovery is not None:
             # An explicit entry is refused locally, with the invocation preflight a submission runs,
             # before a claimed machine is required. No facade or Runtime is touched on the way.
-            offline_request_preflight(selector, mode=kwargs.get('mode'), inputs=values,
-                                      discovery=discovery)
+            offline_request_preflight(
+                selection['entry'] if selection is not None else selector, mode=kwargs.get('mode'),
+                inputs=selection['inputs'] if selection is not None else values, discovery=discovery)
         _require_claimed_machine(parsed.placement)
     from .delivery import admitted_project, open_url_for
     admitted = None
@@ -1174,8 +1233,8 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         requirements = None
         if parsed.dry_run:
             from .entries import inspect_entry_inputs
-            row = discovery.find_entry(selector) if discovery is not None else None
-            requirements = inspect_entry_inputs(row, values)
+            row = discovery.find_entry(selection['entry'] if selection is not None else selector) if discovery is not None else None
+            requirements = inspect_entry_inputs(row, selection['inputs'] if selection is not None else values)
         if (parsed.dry_run and not (requirements and requirements.handle_ids)) or (_KIND_SPEC[parsed.modality].get('prompt_only_guard') and _prompt_only_video(
                 model=parsed.model, entry=parsed.entry, inputs=values)):
             # Let the facade refuse before opening a Runtime connection.
@@ -1439,14 +1498,17 @@ def _main_with_errors(argv: list[str] | None = None) -> int:
     output = _generation_output.get()
     if output is None:
         output = sys.stdout
-    from astrid.core.generation.preflight import generation_error
-    from astrid.sdk.generation import _NO_MACHINE
     before: set[tuple[str | None, int | None]] = set()
-    from astrid.core.generation.placement import is_runpod_placement
     selected = argv[argv.index('--placement') + 1:][:1] if '--placement' in argv else []
     kind = selected[0] if selected else ''
     preview = argv[:1] == ['requirements']
-    runpod = not preview and is_runpod_placement(kind)
+    # Only a named placement needs the placement model, and only a failure needs
+    # the error bridge. Keeping both off the parse/help path is Plan 54 SP-27.
+    runpod = False
+    if kind and not preview:
+        from astrid.core.generation.placement import is_runpod_placement
+
+        runpod = is_runpod_placement(kind)
     if runpod:
         try:
             from astrid.core.generation.placement import _runpod_leases
@@ -1469,6 +1531,9 @@ def _main_with_errors(argv: list[str] | None = None) -> int:
         finally:
             _generation_output.reset(token)
     except (RuntimeError, ValueError, OSError, ImportError) as exc:
+        from astrid.core.generation.preflight import generation_error
+        from astrid.sdk.generation import _NO_MACHINE
+
         if preview:
             from astrid.core.generation.preflight import GenerationReadinessError
             # Only the already-sanitized preview/producer refusal crosses this

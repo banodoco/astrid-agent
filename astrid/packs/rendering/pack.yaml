@@ -1014,6 +1014,80 @@ actions:
       output_result_manifest: true
       estimated_scratch_bytes: 67108864
       estimated_output_bytes: 67108864
+  clip_check:
+    name: Check Clip Renderer
+    short_description: Check the renderer for a frozen clip.
+    description: Check a renderer against a frozen Runtime timeline revision without producing a clip copy.
+    version: '1.0'
+    inputs:
+    - {name: clip, type: string, required: true, description: Exact clip ID.}
+    - {name: renderer_pack, type: string, required: true, description: Declared renderer owner.}
+    - {name: renderer_pack_digest, type: string, required: true, description: Admitted renderer source digest.}
+    - {name: timeline_snapshot, type: json, required: false, description: Frozen resolved timeline.}
+    - {name: timeline_authority, type: json, required: true, description: Runtime revision authority.}
+    - {name: timeline, type: file, required: false, description: Host materialized timeline.}
+    - {name: assets_registry, type: file, required: false, description: Host materialized registry.}
+    outputs:
+    - {name: clip_identity, type: file, mode: create_or_replace, path_template: '{out}/clip-identity.json', artifact_type: metadata/provenance, description: Managed clip_identity.}
+    cache:
+      mode: none
+    isolation:
+      mode: subprocess
+      network: false
+      binaries: [ffmpeg]
+      requirements: []
+    metadata:
+      visibility: internal
+      requires_timeline: false
+      output_result_manifest: true
+      runtime_entrypoint: main
+      runtime_file: actions/render/task_adapter.py
+      runtime_module: astrid.packs.rendering.actions.render.task_adapter
+      auto_forward_skip: [timeline_snapshot, timeline_authority, renderer_pack, renderer_pack_digest]
+    invocation:
+      kind: command
+      command:
+        argv: ['{python_exec}', -m, astrid.packs.rendering.actions.render.task_adapter, --clip-mode, check, --timeline, '{timeline}', --assets, '{assets_registry}', --clip, '{clip}', --out, '{out}']
+    resources:
+    - {kind: implementation, path: actions/render/task_adapter.py}
+  clip_copy:
+    name: Render Clip Copy
+    short_description: Render a frozen clip to transparent WebM and a contact sheet.
+    description: Render one renderer-owned clip against a checked frozen Runtime revision.
+    version: '1.0'
+    inputs:
+    - {name: clip, type: string, required: true, description: Exact clip ID.}
+    - {name: renderer_pack, type: string, required: true, description: Declared renderer owner.}
+    - {name: renderer_pack_digest, type: string, required: true, description: Admitted renderer source digest.}
+    - {name: timeline_snapshot, type: json, required: false, description: Frozen resolved timeline.}
+    - {name: timeline_authority, type: json, required: true, description: Runtime revision authority.}
+    - {name: timeline, type: file, required: false, description: Host materialized timeline.}
+    - {name: assets_registry, type: file, required: false, description: Host materialized registry.}
+    - {name: expected_identity, type: string, required: true, description: Checked render identity.}
+    outputs:
+    - {name: clip_copy, type: file, mode: create_or_replace, path_template: '{out}/clip.webm', artifact_type: clip/visual, description: Managed clip_copy.}
+    - {name: contact_sheet, type: file, mode: create_or_replace, path_template: '{out}/contact-sheet.png', artifact_type: image, description: Managed contact_sheet.}
+    cache:
+      mode: none
+    isolation:
+      mode: subprocess
+      network: false
+      binaries: [ffmpeg]
+      requirements: []
+    metadata:
+      visibility: internal
+      requires_timeline: false
+      output_result_manifest: true
+      runtime_entrypoint: main
+      runtime_file: actions/render/task_adapter.py
+      runtime_module: astrid.packs.rendering.actions.render.task_adapter
+      auto_forward_skip: [timeline_snapshot, timeline_authority, renderer_pack, renderer_pack_digest]
+    invocation:
+      kind: command
+      command:
+        argv: ['{python_exec}', -m, astrid.packs.rendering.actions.render.task_adapter, --clip-mode, render, --timeline, '{timeline}', --assets, '{assets_registry}', --clip, '{clip}', --out, '{out}', --expected-identity, '{expected_identity}']
+    resources:
+    - {kind: implementation, path: actions/render/task_adapter.py}
   render:
     cache:
       always_run: false
@@ -1084,6 +1158,18 @@ actions:
       name: selector
       required: false
       type: string
+    - description: 'Optional render destination, independent of the renderer selector:
+        local runs the installed renderer here; rented stages the same canonical task
+        on the approved render worker. Omit for local. Any other value is refused with
+        the supported list before any transfer or spend.'
+      name: destination
+      required: false
+      type: string
+    - description: Admission-owned resolved destination plan (destination, approved
+        worker image, closed asset list and frozen pins); callers cannot supply it.
+      name: render_destination
+      required: false
+      type: json
     - description: JSON object keyed by qualified backend id with per-backend configuration.
         The facade forwards only the selected implementation's namespace.
       name: backend_config
@@ -1094,8 +1180,17 @@ actions:
       name: profile
       required: false
       type: json
+    - description: Bounce only the timeline's mixed audio as a lossless WAV (FLAC
+        when the output name ends in .flac or the profile names flac), with no
+        picture and no Chromium/Remotion launch. Always rendered by rendering.ffmpeg,
+        which reads the timeline read-only. Pair with range for a partial-range
+        excerpt.
+      name: audio_only
+      required: false
+      type: boolean
     - description: Plain output filename with no separators or traversal. Defaults
-        to hype.mp4. A timeline stamped metadata.astrid_layer.alpha=true may request
+        to hype.mp4, or to hype.wav for an audio_only bounce. A timeline stamped
+        metadata.astrid_layer.alpha=true may request
         .mov for ProRes 4444/PCM output; an explicit profile must match that alpha
         mux.
       name: output_name
@@ -1181,6 +1276,8 @@ actions:
       auto_forward_skip:
       - timeline_ref
       - expected_version
+      - destination
+      - render_destination
       - speech_annotations
       - speech_occurrences
       - source_audio_digest
@@ -1196,7 +1293,8 @@ actions:
       runtime_module: astrid.packs.rendering.actions.render.run
     name: Render
     outputs:
-    - description: ''
+    - description: The rendered timeline, an opaque MP4, a stamped alpha MOV, or
+        the audio_only WAV or FLAC bounce (its media_type is on the receipt).
       mode: create_or_replace
       name: video
       path_template: '{out}/{output_name}'
@@ -1208,8 +1306,8 @@ actions:
       path_template: '{out}/{output_name}.provenance.json'
       type: file
       artifact_type: metadata/provenance
-    short_description: Render a hype timeline to opaque MP4 or explicitly stamped
-      alpha MOV through the selected backend.
+    short_description: Render a hype timeline to opaque MP4, stamped alpha MOV,
+      or an audio-only WAV or FLAC bounce.
     version: '1.0'
     invocation:
       kind: command
@@ -1241,6 +1339,9 @@ actions:
           optional: true
         - input: profile
           flag: --profile
+          optional: true
+        - input: audio_only
+          flag: --audio-only
           optional: true
         - input: output_name
           flag: --output-name
@@ -1281,6 +1382,8 @@ actions:
       path: actions/render/audio_reactive_colour.py
     - kind: implementation
       path: actions/render/managed_timeline.py
+    - kind: implementation
+      path: actions/render/remote_render.py
     - kind: implementation
       path: actions/render/run.py
     - kind: implementation
@@ -1464,6 +1567,11 @@ rendering:
   effects/text-card:
     type: element
     path: rendering/elements/effects/text-card/element.yaml
+    resources:
+    - kind: implementation
+      path: rendering/elements/effects/text-card/component.tsx
+    - kind: support
+      path: shared/clip-effects.ts
   transitions/cross-fade:
     type: element
     path: rendering/elements/transitions/cross-fade/element.yaml

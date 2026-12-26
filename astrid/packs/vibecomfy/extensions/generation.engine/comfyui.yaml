@@ -6,7 +6,7 @@ entry: comfyui_engine.py:ENGINE
 recipes:
   - platform: linux-x86_64-cu130
     path: packs/runpod/recipe.linux-cu130.json
-    sha256: "afb346026e4371d46db339fdff60cf28487f78c597287ec12aefd80798fa308b"
+    sha256: "852219ccd3d310b617ca23df94c2d484d4615102324f10896191363ffb5a9ef5"
   - platform: windows-x86_64-cu130
     path: packs/vibecomfy/recipe.windows-cu130.json
-    sha256: "26241e3e7adcfb5cb03f558a31daf0f03c2498d727da72f890b5d27b13b71310"
+    sha256: "f0d07af7434c2e2d2962ecd8ff4f59ac6ded945a05c4d3dd4d7510c0054a50c5"

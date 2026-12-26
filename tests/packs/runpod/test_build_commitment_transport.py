@@ -50,7 +50,7 @@ def test_machine_job_serializer_preserves_optional_current_build_context(machine
         else:
             assert prepared == original_inputs
             assert "build_execution_context" not in serialized["execution"]
-        assert any(path.endswith("/job.json") for path in fixture.pod.put_log)
+        assert any(path.endswith("/job-inputs.tar") for path in fixture.pod.put_log)
         assert fixture.read()["lease"]["state"] == "idle"
     finally:
         fixture.host.release()

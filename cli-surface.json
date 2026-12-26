@@ -134,6 +134,29 @@
           ],
           "verbs": {}
         },
+        "frame": {
+          "flags": {
+            "--at": {
+              "required": true
+            },
+            "--dry-run": {
+              "required": false
+            },
+            "--idempotency-key": {
+              "required": false
+            },
+            "--json": {
+              "required": false
+            },
+            "--project": {
+              "required": true
+            }
+          },
+          "positionals": [
+            "ref"
+          ],
+          "verbs": {}
+        },
         "import": {
           "flags": {
             "--dry-run": {
@@ -194,6 +217,26 @@
             }
           },
           "positionals": [],
+          "verbs": {}
+        },
+        "listen": {
+          "flags": {
+            "--json": {
+              "required": false
+            },
+            "--model": {
+              "required": false
+            },
+            "--project": {
+              "required": true
+            },
+            "--prompt": {
+              "required": false
+            }
+          },
+          "positionals": [
+            "ref"
+          ],
           "verbs": {}
         },
         "mask": {
@@ -2880,10 +2923,16 @@
         },
         "render": {
           "flags": {
+            "--audio-only": {
+              "required": false
+            },
             "--audio-target": {
               "required": false
             },
             "--backend": {
+              "required": false
+            },
+            "--clip": {
               "required": false
             },
             "--delivery-audio": {

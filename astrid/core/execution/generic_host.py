@@ -32,7 +32,6 @@ import io
 import json
 import logging
 import mimetypes as mimetypes
-import queue
 import re
 import secrets as secrets_module
 import shutil
@@ -57,17 +56,40 @@ from urllib.parse import quote, urlsplit
 from runtime_protocol import platform
 from runtime_protocol.dirfd import filesystem as filesystem
 from runtime_protocol.errors import ConflictError
-from runtime_protocol.storage import free_disk_floor_bytes
 
 from astrid.core.execution import execution_contract_helpers as _contract_helpers
 from astrid.core.execution import machine_host_custody as _machine_host_custody
+from astrid.core.execution import optional_packages as _optional_packages
 from astrid.core.execution.execution_contract_helpers import (
     _admitted_spec_envelope,
     _assert_verified_placement_binding,
     _canonical_digest,
 )
+from astrid.core.execution.generation_session import (
+    GenerationSessionMixin,
+    RuntimeTaskWaitMixin,
+    _ManagedGenerationChildAdapter,
+    _generation_job_frame as _generation_job_frame,
+)
 from astrid.core.execution.host_errors import HostError
 from astrid.core.execution.host_matrix import load_matrix as _load_host_matrix
+from astrid.core.execution.host_pack_admission import (
+    capture_render_packs as _capture_render_packs,
+    selected_pack_map as _admission_selected_pack_map,
+)
+from astrid.core.execution.host_render_support import (
+    _command_visualize_lease,
+    _defer_readiness,
+    _invoke_visualize_lease,
+    _network_admission,
+    _prepare_action_environment,
+    _recompute_render_selection,
+    _refresh_render_record,
+    _remotion_selected,
+    _render_preflight,
+    _route_omitted_selector,
+)
+from astrid.core.execution.machine_reaper import MachineReapMixin
 from astrid.core.execution.pipe_io import PipeReader, PipeWriter, close_pipe_workers
 from astrid.core.execution.platform_helpers import (
     PROCESS_CONTROL_SUPPORT_ENV,
@@ -75,12 +97,18 @@ from astrid.core.execution.platform_helpers import (
     owned_by_current_user,
     process_control_support,
 )
+from astrid.core.execution import (
+    attempt_reclaim,
+    managed_step_support,
+    measured_hivemind_custody,
+    rented_render,
+    retained_scratch,
+)
 from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
-from astrid.core.execution.host_render_support import (
-    _route_omitted_selector, _defer_readiness, _command_visualize_lease,
-    _invoke_visualize_lease, _render_preflight, _remotion_selected,
-    _refresh_render_record, _recompute_render_selection,
-    _prepare_action_environment, _network_admission,
+from astrid.core.execution.storage_envelope import (
+    StorageEnvelopeError,
+    assert_free_disk_floor,
+    task_executed_remotely,
 )
 from astrid.core.execution.worker_admission import (
     _capability_digest,
@@ -268,7 +296,7 @@ from astrid.core.generation.vibecomfy_dependency import (
     dependency_pythonpath,
 )
 from astrid.core.rendering.assets import managed_asset_digest as managed_asset_digest
-from astrid.core.subprocess_env import build_child_subprocess_env
+from astrid.core.subprocess_env import build_child_subprocess_env, name_child_capture_area
 from astrid.core.util.secrets import load_local_api_key_with_source
 from astrid.sdk.execution_request import normalize_execution_request
 from astrid.sdk.workspace_client import WorkspaceClientError, validate_runtime_endpoint
@@ -379,7 +407,7 @@ def _persist_terminal_request(path: Path, request: Mapping[str, Any]) -> None:
     temporary.replace(path)
 
 
-class _RuntimeSourceCustody:
+class _RuntimeSourceCustody(measured_hivemind_custody.MeasuredHivemindCustody):
     """Retain the private launcher's bytes, never a caller's source claims."""
 
     def __init__(self, sources: Any):
@@ -441,6 +469,7 @@ class _RuntimeSourceCustody:
         self._workspace_uuid = preparation["profile"]["workspace_uuid"]
         self._launch_roots = [preparation["profile"].get("host_launch", {}).get("pack_root"),
                               *(source["root"] for source in value["sources"])]
+        self._retain_measured_hivemind(preparation["profile"])
         self._bound = True
         self.verify()
 
@@ -491,8 +520,7 @@ class _RuntimeSourceCustody:
         self.verify()
         source = self.source_for(record.source_root)
         if source is None:
-            builtin = self._launch_roots[0]
-            if builtin and record.source_root.is_relative_to(builtin):
+            if self._is_builtin_source(capability_kind, record):
                 return None
             raise HostError("external source has no Runtime owner grant")
         if _capability_digest(record.definition.to_dict()) != record.capability_digest:
@@ -633,14 +661,6 @@ def _generation_selector_declarations(
     return _naming_generation_selector_declarations(
         record, intent, output_port_resolver=_generation_output_port
     )
-
-
-class StorageEnvelopeError(HostError):
-    """A live attempt exceeded its admitted scratch/output envelope."""
-
-    def __init__(self, message: str, *, diagnostic: Mapping[str, Any]) -> None:
-        super().__init__(message)
-        self.diagnostic = dict(diagnostic)
 
 
 def _cleanup_ephemeral_attempt(root: Path) -> None:
@@ -1087,6 +1107,7 @@ class _ManagedWanChildAdapter:
 # release does to each; every other session is released when its task ends.
 _WARM_SESSION_ADAPTERS = {
     _ManagedWanChildAdapter: "child process ended",
+    _ManagedGenerationChildAdapter: "child process ended",
 }
 
 
@@ -1275,32 +1296,16 @@ def _completed_process_evidence(
     }
 
 
-def _snapshot_verified_render_outputs(output_root: Path, attempt_output_root: Path) -> Path:
-    """Copy a validated render receipt and its exact bytes before cleanup.
-
-    Descendant custody may remain uncertain after the original command exits.
-    Its mutable output paths cannot then supply the successful publication.
-    """
-    manifest_path = output_root / "manifest.json"
-    if manifest_path.is_symlink() or not manifest_path.is_file():
-        raise HostError("render result manifest receipt is unavailable")
-    try:
-        encoded = manifest_path.read_bytes()
-        manifest = json.loads(encoded)
-        if not isinstance(manifest, dict):
-            raise HostError("render result manifest must be an object")
-        validated = validate_result_manifest(manifest, staging_root=output_root)
-        snapshot = Path(tempfile.mkdtemp(prefix=".verified-render-", dir=attempt_output_root))
-        for output in validated.outputs:
-            destination = snapshot / output.path
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(output_root / output.path, destination)
-        (snapshot / "manifest.json").write_bytes(encoded)
-        # Catch a writer changing any source between validation and copy.
-        validate_result_manifest(manifest, staging_root=snapshot)
-    except (OSError, ValueError, AstridError) as exc:
-        raise HostError(f"render output verification failed: {exc}") from exc
-    return snapshot
+def _copy_into_attempt_outputs(output_root: Path, attempt_output_root: Path) -> Path:
+    """Copy final regular files (and the result manifest) into the attempt-local output spool."""
+    attempt_output_root.mkdir(parents=True, exist_ok=True)
+    for source in output_root.rglob("*"):
+        if source.is_symlink() or not source.is_file():
+            continue
+        destination = attempt_output_root / source.relative_to(output_root)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+    return attempt_output_root
 
 
 def _bind_host_owned_command_outputs(
@@ -1977,13 +1982,26 @@ def _required_env_names(record: "CapabilityRecord") -> tuple[str, ...]:
     return tuple(dict.fromkeys(values))
 
 
+# Moved to ``managed_step_support`` for the execution-size budget (astrid-dev#2324).
+_selected_managed_backend = managed_step_support.selected_managed_backend
+_unbound_backend_credentials = managed_step_support.unbound_backend_credentials
+_bind_routes_to_backend = managed_step_support.bind_routes_to_backend
+
+
 def _fixed_worker_environment(record: "CapabilityRecord", explicit_env: Mapping[str, str],
-                              configuration: Mapping[str, str]) -> dict[str, str]:
-    """Pure fixed configuration projection shared by launch and execution."""
+                              configuration: Mapping[str, str],
+                              *, execution: str | None = None) -> dict[str, str]:
+    """Pure fixed configuration projection shared by launch and execution.
+
+    ``execution`` binds the projection to one selected managed backend, so only
+    that backend's own credential is read from ``configuration``.
+    """
     declared = _required_secret_names(record)
+    unbound = _unbound_backend_credentials(execution)
     explicit = dict(explicit_env)
     explicit.update({name: value for name in _required_env_names(record)
-                     if name not in declared and (value := configuration.get(name))})
+                     if name not in declared and name not in unbound
+                     and (value := configuration.get(name))})
     for name in tuple(explicit):
         if name in declared:
             explicit.pop(name, None)
@@ -2280,6 +2298,10 @@ def _network_policy(record: "CapabilityRecord", inputs: Mapping[str, Any] | None
     if not isinstance(raw, Mapping):
         raise HostError(f"network_policy for {record.id!r} must be an object")
     policy = {str(key): value for key, value in raw.items()}
+    execution = _selected_managed_backend(inputs)
+    if execution is not None and (policy.get("allowed_destinations") is not None
+                                  or policy.get("allowed_routes") is not None):
+        policy = _bind_routes_to_backend(record, policy, execution)
     if record.id == "vibecomfy.run" and inputs and inputs.get("comfy_url"):
         from astrid.core.generation.backends.vibecomfy_local_server import validate_comfy_url
         url = validate_comfy_url(inputs["comfy_url"])
@@ -2291,7 +2313,7 @@ def _network_policy(record: "CapabilityRecord", inputs: Mapping[str, Any] | None
 
 def _provider_routes(record: "CapabilityRecord", inputs: Mapping[str, Any] | None = None) -> tuple[str, ...]:
     """Resolve the exact upstream routes admitted for one provider task."""
-    policy = _network_policy(record) or {}
+    policy = _network_policy(record, inputs) or {}
     routes = policy.get("allowed_routes", policy.get("allowed_destinations", ()))
     if isinstance(routes, str):
         routes = (routes,)
@@ -4242,7 +4264,7 @@ def _render_media_roots(root: Path) -> tuple[Path, ...]:
     """Keep render media out of the diagnostic evidence budget."""
     return tuple(
         path for path in root.iterdir()
-        if path.name in {"inputs", "managed-objects", "outputs", "render-inputs"}
+        if path.name in {"inputs", "managed-objects", "outputs", "render-inputs", rented_render.WORKER_STAGING}
         or any(marker in path.name for marker in _RENDERER_WORKSPACE_MARKERS)
     )
 
@@ -4279,27 +4301,13 @@ def _assert_live_storage_envelope(
     output_root: Path,
     *,
     storage_floor_exempt: bool = False,
+    remote_placement: bool = False,
 ) -> None:
     """Guard volume space without preventing machine observation or cleanup."""
     if storage_floor_exempt:
         return
-    floor = free_disk_floor_bytes()
-    for volume_path in dict.fromkeys((root, output_root)):
-        if not volume_path.exists():
-            volume_path = root
-        available = int(shutil.disk_usage(volume_path).free)
-        if available < floor:
-            raise StorageEnvelopeError(
-                f"task storage exhausted: {available / 1e9:.2f} GB free, "
-                f"below the {floor / 1e9:.2f} GB free-space reserve. Free disk space and try again.",
-                diagnostic={
-                    "guard": "free_disk_space",
-                    "category": "insufficient_storage",
-                    "available_bytes": available,
-                    "floor_bytes": floor,
-                    **_storage_envelope_measurement(root, output_root),
-                },
-            )
+    if not remote_placement:
+        assert_free_disk_floor(root, output_root, measure=_storage_envelope_measurement)
     if estimate is None:
         return
     log_roots = _collected_log_roots(output_root, root)
@@ -4347,7 +4355,10 @@ def _task_storage_envelope(
     """Measure usage before CAS upload and enforce bounded non-render packs."""
     if storage_floor_exempt:
         return None
-    _assert_live_storage_envelope(None, root, root / "outputs")
+    _assert_live_storage_envelope(
+        None, root, root / "outputs",
+        remote_placement=task_executed_remotely(task_data, admitted_task_spec=_admitted_task_spec),
+    )
     estimate = _task_storage_estimate(task_data)
     if estimate is None:
         return None
@@ -5074,7 +5085,7 @@ def _prepare_review_resume_input(client: Any, *, source_task_id: str, source_att
     return {"object_id": row["object_id"], "digest": row["object_id"], "filename": "review-state.json"}
 
 
-class RuntimeProtocolClient:
+class RuntimeProtocolClient(RuntimeTaskWaitMixin):
     """Host adapter composed over the generated workspace client.
 
     This class intentionally contains no HTTP implementation.  The generated
@@ -6370,6 +6381,21 @@ def _local_machine(inputs: Mapping[str, Any]) -> dict[str, Any]:
             "device": device if device not in (None, "") else "auto"}
 
 
+def _runpod_job_inbox(support_root: Path) -> Any | None:
+    """The pod job-inbox consumer under this host's support root, or None when unpublished.
+
+    The protocol and its consumer live with the rented job's transport
+    (``astrid/packs/runpod/admitted_job.py``); this module is the kernel-to-pack
+    composition edge, so the import stays here.
+    """
+    from astrid.packs.runpod.admitted_job import INBOX_DIRNAME, HostJobInbox
+
+    root = Path(support_root) / INBOX_DIRNAME
+    if not root.is_dir():
+        return None
+    return HostJobInbox(root)
+
+
 def _machine_align_mode(task: Mapping[str, Any]) -> str:
     """The align mode a rented machine runs: the admitted one, else align (an empty machine has nothing to check)."""
     intent = _task_generation_intent(task)
@@ -6392,7 +6418,7 @@ def _align_admission(task: Mapping[str, Any]) -> dict[str, str]:
     return admitted
 
 
-class GenericPackHost:
+class GenericPackHost(GenerationSessionMixin, managed_step_support.ManagedStepSupport, MachineReapMixin, attempt_reclaim.AttemptReclaimMixin):
     """Discover, register, preflight, and execute pack capabilities."""
 
     def __init__(
@@ -6444,6 +6470,7 @@ class GenericPackHost:
         self._admitted_pack_ids: set[str] = set()
         self._pack_refresh_failures = 0
         self._pack_refresh_reason = ""
+        self._init_session_state()
         self.client = client
         self.executor_id = executor_id
         self.recovery_blocked: list[dict[str, str]] = []
@@ -7321,6 +7348,7 @@ class GenericPackHost:
     def _observe_machines(self, now: float) -> None:
         """Throttle each retained owner independently, across all serving slots."""
         owner = self._handoff_accounting_owner
+        owner._machines_observed_at = now
         if not hasattr(owner, "_target_owners"):  # single-owner poll callers
             targets = ((owner, owner._target_bindings),)
         else:
@@ -7609,39 +7637,9 @@ class GenericPackHost:
         }
         return tuple(records[key] for key in sorted(records))
 
-    def _selected_pack_map(self, record: CapabilityRecord) -> dict[str, dict[str, str]]:
-        """M2-05 resource-selection seam: live roots for the selected dependency closure.
-
-        Discovery owns inventory and compatibility. This construction reads only
-        manifests and source trees reached by dependencies.packs from that inventory.
-        Packs without actions remain eligible dependencies.
-        """
-        from astrid.core.pack.identity import pack_digest
-        from astrid.core.pack.imports import validate_selected_pack_map
-        from astrid.core.pack.loader import _load_manifest_payload
-
-        if not record.definition.metadata.get("action_invocation"):
-            return {}
-        root = Path(str(record.definition.metadata["pack_root"])).resolve()
-        inventory = getattr(self, "_pack_source_roots", {})
-        selected: dict[str, dict[str, str]] = {}
-
-        def visit(pack_id: str, pack_root: Path) -> None:
-            if pack_id in selected:
-                return
-            selected[pack_id] = {"root": str(pack_root), "source_digest": pack_digest(pack_root)}
-            payload = _load_manifest_payload(pack_root / "pack.yaml")
-            for dependency in sorted(payload.get("dependencies", {}).get("packs", ())):
-                dependency_root = inventory.get(dependency)
-                if dependency_root is None:
-                    raise HostError(f"selected pack dependency {dependency!r} is unavailable")
-                visit(dependency, dependency_root)
-
-        visit(str(record.definition.metadata.get("source_pack") or root.name), root)
-        try:
-            return validate_selected_pack_map(selected, verify_digests=False)
-        except (OSError, ValueError) as exc:
-            raise HostError(str(exc)) from exc
+    def _selected_pack_map(self, record: CapabilityRecord, *, task_data: Mapping[str, Any] | None = None) -> dict[str, dict[str, str]]:
+        """M2-05 resource-selection seam; see host_pack_admission.selected_pack_map."""
+        return _admission_selected_pack_map(self, record, task_data=task_data)
 
     def admit(self, capability_kind: str, capability_id: str) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
         """Capture the exact definition and source epoch used by a task child."""
@@ -7876,7 +7874,7 @@ class GenericPackHost:
             required_packages = record.matrix.get("required_packages") or record.definition.metadata.get(
                 "required_packages", adapter.required_packages
             )
-            missing_packages = [package for package in (required_packages or ()) if importlib.util.find_spec(str(package)) is None]
+            missing_packages = _optional_packages.unavailable_packages(required_packages or ())
             checks["packages"] = {"ok": not missing_packages, "missing": missing_packages}
             # Only the final Remotion compositor needs the JavaScript render
             # tree. Other rendering-pack executors are offline Python/FFmpeg
@@ -9126,7 +9124,7 @@ class GenericPackHost:
         listener, binds the exact admission/route set, and supplies its
         endpoint only through the child environment.
         """
-        policy = _network_policy(record)
+        policy = _network_policy(record, inputs)
         descriptor = policy.get("broker") if isinstance(policy, Mapping) else None
         if not isinstance(descriptor, Mapping):
             return None
@@ -9667,7 +9665,7 @@ class GenericPackHost:
         allow_runtime_connection: bool = True,
         align: str | None = None,
         generation_entry: str | None = None,
-        managed_preparation: Mapping[str, Any] | None = None, remotion_selected: bool | None = None, deferred_readiness: list | None = None,
+        managed_preparation: Mapping[str, Any] | None = None, remotion_selected: bool | None = None, deferred_readiness: list | None = None, execution: str | None = None,
     ) -> tuple[dict[str, str], dict[str, str]]:
         """Build a redacted, manifest-scoped child environment.
 
@@ -9682,7 +9680,7 @@ class GenericPackHost:
             from astrid.core.rendering.remotion_runtime import ensure_remotion_validation
 
             ensure_remotion_validation()
-        declared = _required_secret_names(record)
+        declared = managed_step_support.bound_secret_names(_required_secret_names(record), execution)
         secrets = {
             name: value
             for name in declared
@@ -9740,7 +9738,7 @@ class GenericPackHost:
                     explicit["ASTRID_VIBECOMFY_CANDIDATE_KIND"] = "local_snapshot"
                     explicit["ASTRID_VIBECOMFY_CANDIDATE_REVISION"] = revision
                     explicit["ASTRID_VIBECOMFY_CANDIDATE_CONTENT_DIGEST"] = content_digest
-        explicit = _fixed_worker_environment(record, explicit, self.credential_source)
+        explicit = _fixed_worker_environment(record, explicit, self.credential_source, execution=execution)
         # Runtime-backed pack executors (notably timeline visualization) read
         # workspace facts from their isolated child process.  The host already
         # holds the explicit endpoint/worker credential used for task
@@ -10192,12 +10190,14 @@ class GenericPackHost:
             uploaded.append(uploaded_row)
         return uploaded
 
-    def _run_command_definition(self, record: CapabilityRecord, inputs: Mapping[str, Any], output_root: Path, attempt: Path, *, cancelled=None, authority_context: Mapping[str, Any] | None = None, admission: Mapping[str, Any] | None = None, network_broker: _NetworkBrokerContext | None = None, storage_estimate: Mapping[str, int] | None = None, child_bridge: Any | None = None, allow_runtime_connection: bool = True, import_binding: Mapping[str, Any] | None = None) -> Any:
+    def _run_command_definition(self, record: CapabilityRecord, inputs: Mapping[str, Any], output_root: Path, attempt: Path, *, cancelled=None, authority_context: Mapping[str, Any] | None = None, admission: Mapping[str, Any] | None = None, network_broker: _NetworkBrokerContext | None = None, storage_estimate: Mapping[str, int] | None = None, child_bridge: Any | None = None, allow_runtime_connection: bool = True, import_binding: Mapping[str, Any] | None = None, managed_identity: Mapping[str, Any] | None = None) -> Any:
         """Run a manifest command without importing Astrid's project authority.
 
         Built-in pipeline steps and command capabilities are both runnable from
         an attempt directory alone.
         """
+        if record.id == "rendering.render" and rented_render.is_rented(inputs):
+            return rented_render.run_rented_render(self, record, inputs, output_root, attempt, cancelled, import_binding)
         command_admission = dict(admission or {})
         align = command_admission.pop("align", None)
         generation_entry = command_admission.pop("entry", None)
@@ -10207,6 +10207,7 @@ class GenericPackHost:
         if command is None:
             raise HostError(f"capability {record.id!r} has no dispatchable command")
         pack_root = Path(str(record.definition.metadata.get("pack_root") or record.source_root)).resolve()
+        from .generic_host_worker import pack_command_control
         selected_command = _is_selected_command(record)
         if selected_command:
             from astrid.core.pack.imports import pack_command_args
@@ -10325,6 +10326,7 @@ class GenericPackHost:
         env, secrets = self._child_environment(
             record,
             attempt, **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
+            execution=_selected_managed_backend(inputs),
             authority_context=authority_context,
             admission=admission,
             network_broker=network_broker,
@@ -10346,6 +10348,7 @@ class GenericPackHost:
                 ASTRID_INTERNAL_INVOCATION: "1",
                 **binding.env,
                 "ASTRID_PROGRESS_PATH": str(attempt / ".astrid-progress.json"),
+                **self._managed_step_environment(record, inputs, managed_identity),
             },
         )
         review_session = record.id == "editorial.human_review" and child_bridge is not None
@@ -10419,25 +10422,16 @@ class GenericPackHost:
                 raise HostError("captured external commands require the admitted Python interpreter")
             inherited_fds += (source_channel.fileno(),)
             if child_bridge is None:
-                from astrid.core.pack.identity import pack_digest
-
-                captured_root = (Path(record.definition.metadata["pack_root"])
-                                 if record.captured_from is not None else Path(record.source_root))
-                argv = [sys.executable, "-m", "astrid.core.execution.generic_host_worker",
-                        "--pack-command", json.dumps({
-                            "pack_id": captured_root.name, "root": str(captured_root),
-                            "source_digest": pack_digest(captured_root), "argv": argv[1:]})]
+                argv = [sys.executable, "-m", "astrid.core.execution.generic_host_worker", "--pack-command",
+                        json.dumps(name_child_capture_area(env, pack_command_control(record, pack_root, argv[1:])))]
             worker_index = argv.index("astrid.core.execution.generic_host_worker") + 1
             argv[worker_index:worker_index] = ["--external-source-fd", str(source_channel.fileno())]
             # The descriptor proves Runtime selection/custody; execution reads raw source.
             if filesystem.environ.get('ASTRID_HOST_EXECUTION_PROFILE') != 'installed':
                 env["PYTHONPATH"] = filesystem.pathsep.join((*network_hook_roots, package_parent, *_dependency_pythonpath()))
         if selected_command:
-            control = {"pack_id": str(record.definition.metadata["source_pack"]), "root": str(pack_root),
-                       "source_digest": (admission or {}).get("source_digest") or _source_digest_for_roots((pack_root,)),
-                       "argv": selected_arguments,
-                       "map": selected_map,
-                       "verified_relocations": selected_relocations}
+            control = name_child_capture_area(env, pack_command_control(record, pack_root, selected_arguments,
+                                           selected_map=selected_map, relocations=selected_relocations))
             # pack_command_args accepts a leading -u; only the interpreter can
             # apply it (the worker re-applies -B itself), so carry it over.
             leading = list(selected_arguments)
@@ -10637,25 +10631,14 @@ class GenericPackHost:
                 raise HostError(f"capability {record.id!r} exited {returncode}: {detail}")
             if not isinstance(process_id, int) or process_id <= 0:
                 raise HostError(f"capability {record.id!r} child process_id is missing")
-            # The managed VibeComfy session must write inside its attested
-            # VibeComfy release root while running, but Astrid's settlement
-            # contract owns an attempt-local output spool. Copy final regular
-            # files (including the result manifest) back into that spool before
-            # harvesting so typed-output custody remains inside the attempt.
+            # The managed VibeComfy session writes inside its attested release root;
+            # settlement owns an attempt-local spool, so final regular files come back.
             if output_root != attempt_output_root:
-                attempt_output_root.mkdir(parents=True, exist_ok=True)
-                for source in output_root.rglob("*"):
-                    if source.is_symlink() or not source.is_file():
-                        continue
-                    relative = source.relative_to(output_root)
-                    destination = attempt_output_root / relative
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source, destination)
-                output_root = attempt_output_root
+                output_root = _copy_into_attempt_outputs(output_root, attempt_output_root)
                 values = {**values, "out": str(output_root)}
             producer_output_root = output_root
             if render_manifest_present:
-                output_root = _snapshot_verified_render_outputs(output_root, attempt_output_root)
+                output_root = rented_render.snapshot_verified_render_outputs(output_root, attempt_output_root)
                 values = {**values, "out": str(output_root)}
             try:
                 outputs = harvest_staged_outputs(
@@ -11059,9 +11042,9 @@ class GenericPackHost:
         execution_deadline: float,
         cancelled: Callable[[], bool],
     ) -> Any:
-        from astrid.packs.wan2gp.src.driver import compile_host_settings, materialize_host_result
+        from astrid.packs.wan2gp.local_job import materialize_host_result, residency_settings
 
-        settings = compile_host_settings(inputs)
+        settings = residency_settings(inputs)
         evidence = self.invoke_wan_session(
             managed_token,
             settings,
@@ -11331,6 +11314,7 @@ class GenericPackHost:
         terminal: dict[str, Any] = {
             "task": dict(data), "attempt_id": exact_attempt, "lifetime": lifetime,
             "pump_stop": stop, "cancel_signal": abort, "stage": "admission",
+            "keep_attempt": keep_attempt,
             "completion_lock": completion_lock,
             "lease_diagnostic": {
                 "schema_version": 1,
@@ -11937,6 +11921,9 @@ class GenericPackHost:
             """Retain exact publication replay until a Runtime verdict or explicit cancellation."""
             delay = _TERMINAL_RECONCILE_POLL_SECONDS
             announced_rejection = False
+            # True once Runtime itself records this attempt's terminal verdict:
+            # only then is the host-owned spool no longer needed for recovery.
+            runtime_verdict = False
             while not terminal.get("recorded"):
                 try:
                     snapshot = task_snapshot()
@@ -11953,6 +11940,12 @@ class GenericPackHost:
                                         settled=succeeded, settlement={"task": current}, retain_spool=not succeeded)
                         if owner_changed:
                             terminal["error"] = HostLeaseLost("Runtime publication attempt, fence or epoch changed")
+                        else:
+                            # Runtime -- not this host's own terminal mutation -- holds
+                            # the verdict, so its scratch is reclaimable once recorded.
+                            # A stopping host keeps the spool instead: it is the next
+                            # owner's recovery evidence (R11/H12/H15).
+                            runtime_verdict = not self._shutdown.is_set()
                         break
                     if state == "cancel_requested":
                         terminal["reconcile_cancel"] = True
@@ -12027,24 +12020,9 @@ class GenericPackHost:
                 if not terminal.get("recorded"):
                     time.sleep(delay)
                     delay = min(delay * 2, 5.0)
-            print(f"generic host: terminal publication recorded for {data['id']}", file=sys.stderr, flush=True)
-            terminal.pop("evidence_pending", None)
-            terminal.pop("publication_pending", None)
-            if terminal.get("status") == "succeeded":
-                for key in ("error", "forced", "minimal", "receipt_final"):
-                    terminal.pop(key, None)
-            terminal["write_attempted"] = False
-            self._write_task_result(terminal)
-            if terminal.get("reconciliation_warning") and terminal.get("receipt_final"):
-                # The forced receipt is final; add only the reconciliation outcome,
-                # atomically, without reopening artifact harvesting or other writers.
-                with completion_lock:
-                    receipt_path = terminal["root"] / "result.json"
-                    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-                    warnings = receipt.setdefault("warnings", [])
-                    if terminal["reconciliation_warning"] not in warnings:
-                        warnings.append(terminal["reconciliation_warning"])
-                    write_json_atomic(receipt_path, receipt)
+            self._finish_reconciled_publication(
+                terminal, task_id=data["id"], completion_lock=completion_lock,
+                runtime_verdict=runtime_verdict)
 
         def reject_publication(error):
             record_lease_diagnostic("publication_rejected", error=error, verdict="publication_rejected")
@@ -12288,53 +12266,10 @@ class GenericPackHost:
                     "deterministic admission failure was not recorded by Runtime"
                 ) from runtime_exc
             raise HostError(str(error)) from error
-        captured_record = None
-        captured_pack_map = None
-        verified_pack_relocations = {}
-        execution_source_digest = None
         try:
-            selected_generation = _selected_pack_generation(record)
-            if self._pack_capture is _portable_pack_capture and selected_generation is not None:
-                from astrid.core.pack.identity import pack_digest
-
-                source = selected_generation[2]
-                source_roots = _admitted_source_roots(record.source_root, record.definition)
-                run_source_digest = _run_source_digest(record)
-                selected = self._selected_pack_map(record)
-                pack_id = selected_generation[0]
-                expected = selected.get(pack_id, {}).get("source_digest") or pack_digest(source)
-                selected_generation = _terminal["pack_captures"].enter_context(
-                    self._pack_capture(selected_generation, expected_digest=expected))
-                snapshot = selected_generation[2]
-                relocated_roots = {path: snapshot / path.relative_to(source) for path in source_roots}
-                if _source_digest_for_roots(source_roots, captured_roots=relocated_roots) != run_source_digest:
-                    raise PackCaptureError("admitted capability source digest changed; snapshot digest mismatch")
-                record = _relocate_pack_record(record, source, snapshot)
-                captured_record = record
-                captured_pack_map = {}
-                for dependency, selection in selected.items():
-                    if dependency == pack_id:
-                        dependency_snapshot = snapshot
-                    else:
-                        dependency_record = SimpleNamespace(definition=SimpleNamespace(metadata={
-                            "source_pack": dependency, "pack_root": selection["root"],
-                        }))
-                        dependency_generation = _selected_pack_generation(dependency_record)
-                        captured = _terminal["pack_captures"].enter_context(
-                            self._pack_capture(dependency_generation, expected_digest=selection["source_digest"]))
-                        dependency_snapshot = captured[2]
-                    captured_pack_map[dependency] = {**selection, "root": str(dependency_snapshot)}
-                    # Only successful digest-authenticated capture grants this
-                    # exact relocation; ordinary selected maps grant no alias.
-                    verified_pack_relocations[dependency] = {
-                        "original_root": selection["root"],
-                        "root": str(dependency_snapshot),
-                        "source_digest": selection["source_digest"],
-                    }
-                # Child admission uses physical roots. Receipts retain the
-                # original admission digest, including legacy root labels.
-                execution_source_digest = _source_digest_for_roots(
-                    _admitted_source_roots(record.source_root, record.definition))
+            (record, captured_record, captured_pack_map, verified_pack_relocations,
+             execution_source_digest, selected_generation, run_source_digest) = _capture_render_packs(
+                self, record, task_data, _terminal)
             with (nullcontext() if captured_record is not None else self._pack_capture(selected_generation)):
                 if captured_record is None:
                     run_source_digest = _run_source_digest(record)
@@ -12554,6 +12489,7 @@ class GenericPackHost:
         managed_token = None
         managed_settled = False
         managed_opened = False
+
         self._requested_idle_seconds = ((execution_contract or {}).get("lifecycle") or {}).get("idle_timeout_seconds")
         execution_identity = ""
         model_id = "vibecomfy.run"
@@ -13192,21 +13128,11 @@ class GenericPackHost:
                     # workflow switch stays in the same owned session.
                     execution_identity=stable_session_identity,
                 )
-            if capability_id == "wan2gp.generate_video":
-                managed_binding = self.prepare_wan_session(**self._wan_session_context(task_data))
-                managed_adapter = self.managed_tool_session.current_adapter
-                managed_capability = CapabilityDescriptor(
-                    capability_id=capability_id,
-                    residency_support="unknown",
-                    resources_claimed=tuple(record.resource_keys),
-                    warm_reuse_expected=True,
-                )
-            else:
-                self._open_managed_task_session(
-                    capability=managed_capability,
-                    binding=managed_binding,
-                    adapter=managed_adapter,
-                )
+            # An admitted job that names a retained generation session is served
+            # by that one owned interpreter; a job without one keeps today's
+            # verified per-task route (``None`` here is not a failure).
+            managed_binding, managed_adapter, managed_capability, managed_generation = self._managed_session_for(
+                task_data, record, capability_id, (managed_binding, managed_adapter, managed_capability))
             managed_opened = True
             self.managed_tool_session.observe(managed_binding)
             managed_token = self.managed_tool_session.admit(
@@ -13259,14 +13185,18 @@ class GenericPackHost:
                         job_evidence.start_execution()
                 _terminal["publish_stage"]("execution")
                 render_child_pending = True
-                if capability_id != "wan2gp.generate_video":
+                # A retained Wan or generation child begins its own admission on
+                # the invocation; every other route dispatches it here.
+                if capability_id != "wan2gp.generate_video" and not managed_generation:
                     managed_adapter = self.managed_tool_session.adapter_for(managed_token, begin=True)
-                if machine_policy is None and capability_id == "vibecomfy.run":
-                    _terminal["machine"] = _local_machine(inputs)
-                    if engine_preparation is not None:
-                        _terminal["machine"].update(placement="managed", machine="local",
-                            id=engine_preparation.root, device=engine_preparation.visibility if engine_preparation.visibility is not None else "auto")
-                if capability_id == "wan2gp.generate_video":
+                self._bind_local_machine(_terminal, inputs, machine_policy, capability_id, engine_preparation)
+                worker_admission = self._worker_admission(network_admission, private_runtime_context)
+                if managed_generation:
+                    result = self._run_generation_session(
+                        record=record, task_id=task_id, task_data=task_data, inputs=inputs, output_root=output_root,
+                        attempt=root, managed_token=managed_token, admission=worker_admission,
+                        execution_deadline=execution_deadline, cancelled=cancelled)
+                elif capability_id == "wan2gp.generate_video":
                     result = self._run_wan_session(
                         inputs=inputs,
                         output_root=output_root,
@@ -13309,8 +13239,8 @@ class GenericPackHost:
                         storage_estimate=storage_estimate,
                         child_bridge=child_bridge,
                         allow_runtime_connection=not private_runtime_context,
-                        import_binding={
-                            "task_id": task_id, "run_id": task_data.get("run_id"),
+                        managed_identity={"project_id": task_data.get("project_id"), "task_id": task_id, "attempt_id": attempt_id, "fence": fence},
+                        import_binding={"task_id": task_id, "run_id": task_data.get("run_id"),
                             "attempt_id": attempt_id, "fence": fence, "runtime_epoch": claim_epoch,
                             **{key: task_data.get(key) or (
                                 spec.get("delegated_parent", {}).get(key)
@@ -13336,14 +13266,9 @@ class GenericPackHost:
                     # Dispatch through the process boundary.  The immutable
                     # admitted definition is serialized for the child so a
                     # registry reload cannot silently select a different pack.
-                    worker_admission = network_admission
-                    if private_runtime_context:
-                        worker_admission = {key: value for key, value in network_admission.items()
-                                            if key not in {"task_id", "attempt_id", "fence", "network_nonce", "allowed_routes"}}
                     deferred_readiness = []
                     worker_env, worker_secrets = self._child_environment(
-                        record, root, admission=network_admission, network_broker=network_broker, **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
-                        allow_runtime_connection=not private_runtime_context)
+                        record, root, admission=network_admission, network_broker=network_broker, **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}), execution=_selected_managed_backend(inputs), allow_runtime_connection=not private_runtime_context)
                     try:
                         result = self.invoke_capability(
                             capability_kind="executor",
@@ -13594,7 +13519,8 @@ class GenericPackHost:
                 "scratch_disposition": scratch_disposition,
                 "cleanup_path": str(root),
                 "retained_owner": retained_owner,
-                "retained_bytes": 0,
+                "retained_bytes": retained_scratch.published_retained_bytes(
+                    self, root, immutable_input_baseline, scratch_disposition),
                 "storage_envelope": storage_receipt,
             }
             payload["process_evidence"] = _completed_process_evidence(
@@ -13711,6 +13637,8 @@ class GenericPackHost:
                     recovery=getattr(original_error or exc, "recovery_command", ""),
                 )
             evidence_outputs, evidence_result = collect_terminal_evidence("failed", original_error)
+            evidence_result = retained_scratch.report_failed_retention(
+                self, evidence_result, root, immutable_input_baseline, keep_attempt, command_cleanup_error, _terminal)
             completion_call(self.client.fail,
                 task_id,
                 lease_token,
@@ -13891,15 +13819,11 @@ class GenericPackHost:
                     cleanup_errors.append(f"retained attempt disappeared: {root}")
                 else:
                     try:
-                        retained_bytes = self.execution_policy.evidence_bytes(
-                            root,
-                            immutable_inputs=immutable_input_baseline,
-                        )
                         cleanup_receipt.update(
                             {
                                 "status": "retained",
                                 "observed_exists": True,
-                                "bytes": retained_bytes,
+                                "bytes": retained_scratch.retained_bytes(self, root, immutable_input_baseline),
                             }
                         )
                     except Exception as exc:
@@ -14591,68 +14515,6 @@ class GenericPackHost:
                     self._record_recovery_blocked(path, message)
         self._publish_ready_registration(self._ready_marker_context.get("registration"))
 
-    def run(self, *, once: bool = False, poll_seconds: float = 1.0, max_tasks: int | None = None) -> list[Mapping[str, Any]]:
-        """Run the bounded worker claim loop; ``once`` is the test-friendly form."""
-        self._recover_terminal_requests()
-        if not once and self.max_concurrency > 1:
-            return self._run_claim_slots(poll_seconds=poll_seconds, max_tasks=max_tasks)
-        results: list[Mapping[str, Any]] = []
-        consecutive_claim_failures = 0
-        pack_ack_at = 0.0
-        while not self._shutdown.is_set() and (max_tasks is None or len(results) < max_tasks):
-            # Idle point: no claim is in flight. Attempt the pack-refresh ack here, before
-            # the claim, so a claim that keeps failing (blocked or fenced registration)
-            # cannot skip the deliberate re-registration that clears the fence. `once`
-            # leaves the outbox untouched.
-            now = time.monotonic()
-            if not once and now >= pack_ack_at:
-                try:
-                    self.acknowledge_pack_refresh()
-                except Exception as exc:  # noqa: BLE001 - the outbox stays pending and is retried
-                    self._record_pack_refresh_failure(f"{type(exc).__name__}: {exc}")
-                pack_ack_at = time.monotonic() + self._pack_refresh_delay()
-            try:
-                if time.monotonic() >= self._registration_refresh_deadline:
-                    self._renew_executor_registration()
-                result = self.claim_once()
-            except Exception as exc:
-                # ``--once`` is a diagnostic/test surface and must preserve the
-                # exact claim failure for its caller.  The registered daemon,
-                # however, is a durable worker: a transient coordinator fault
-                # must not tear down readiness and force every launcher-backed
-                # read to restart the host.  Back off exponentially, cap the
-                # delay, and log only the first and power-of-two failures so a
-                # sustained outage cannot fill the disk with traceback spam.
-                if once:
-                    raise
-                consecutive_claim_failures += 1
-                if consecutive_claim_failures == 1 or not (
-                    consecutive_claim_failures & (consecutive_claim_failures - 1)
-                ):
-                    print(
-                        "generic host claim failed "
-                        f"({consecutive_claim_failures} consecutive): "
-                        f"{type(exc).__name__}: {exc}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                base_delay = max(0.05, float(poll_seconds))
-                delay = min(30.0, base_delay * (2 ** min(consecutive_claim_failures - 1, 10)))
-                self._shutdown.wait(delay)
-                continue
-            consecutive_claim_failures = 0
-            if result is not None:
-                results.append(result)
-                if once:
-                    break
-                continue
-            if once:
-                break
-            if self._shutdown.is_set():
-                break
-            self._shutdown.wait(max(0.0, float(poll_seconds)))
-        return results
-
     def run_delegated_child(self, task: Mapping[str, Any], *, parent: Mapping[str, Any],
                             authority_client: Any, target: Mapping[str, Any], live: Any) -> Mapping[str, Any] | None:
         """Serve exactly one delegated child in an isolated host slot.
@@ -14747,143 +14609,6 @@ class GenericPackHost:
             setattr(slot, name, getattr(self, name))
 
         return slot
-
-    def _run_claim_slots(self, *, poll_seconds: float, max_tasks: int | None) -> list[Mapping[str, Any]]:
-        """Dispatch at most one attempt per isolated, reusable serving slot.
-
-        The coordinator alone renews registration. A slot is unavailable until
-        claim_once has returned, including lease pumping, settlement and owned
-        cleanup. In-flight claims reserve result allowance before acquisition.
-        """
-        if self.attempt_root is not None:
-            raise HostError("parallel serving requires attempt_base or ephemeral attempt roots")
-        if not self._claim_loop_lock.acquire(blocking=False):
-            raise HostError("generic host claim loop is already running")
-        completed: queue.SimpleQueue = queue.SimpleQueue()
-        active: dict[int, threading.Thread] = {}
-        results: list[Mapping[str, Any]] = []
-        failures: dict[int, int] = {}
-        retry_at: dict[int, float] = {}
-        refresh_retry_at = 0.0
-        refresh_failures = 0
-        pack_ack_at = 0.0
-        slots: tuple[GenericPackHost, ...] = ()
-        poll_delay = max(0.01, float(poll_seconds))
-
-        def serve(index: int) -> None:
-            try:
-                result = slots[index].claim_once()
-            except BaseException as exc:
-                completed.put((index, None, exc))
-            else:
-                completed.put((index, result, None))
-
-        def backoff(count: int) -> float:
-            return min(30.0, max(0.05, float(poll_seconds)) * (2 ** min(count - 1, 10)))
-
-        def report_failure(exc: BaseException, count: int) -> None:
-            if count == 1 or not (count & (count - 1)):
-                print(f"generic host claim failed ({count} consecutive): "
-                      f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-
-        try:
-            if self._shutdown.is_set() or (max_tasks is not None and max_tasks <= 0):
-                return results
-            # Do not create more retained sessions than a finite run can use.
-            count = min(self.max_concurrency, max_tasks) if max_tasks is not None else self.max_concurrency
-            slots = tuple(self._new_claim_slot() for _ in range(count))
-            self._claim_slots = slots
-            while not self._shutdown.is_set():
-                now = time.monotonic()
-                self._observe_machines(now)
-                while not completed.empty():
-                    index, result, exc = completed.get()
-                    active.pop(index).join()
-                    slot = slots[index]
-                    if exc is not None:
-                        if not isinstance(exc, Exception):
-                            raise exc
-                        failures[index] = failures.get(index, 0) + 1
-                        report_failure(exc, failures[index])
-                        retry_at[index] = now + backoff(failures[index])
-                    else:
-                        failures[index] = 0
-                        if result is not None:
-                            results.append(result)
-                        retry_at[index] = now if result is not None else now + poll_delay
-                if max_tasks is not None and len(results) >= max_tasks:
-                    break
-                if now >= pack_ack_at and not active:
-                    try:
-                        self.acknowledge_pack_refresh()
-                    except Exception as exc:  # noqa: BLE001 - the outbox stays pending and is retried
-                        self._record_pack_refresh_failure(f"{type(exc).__name__}: {exc}")
-                    pack_ack_at = time.monotonic() + self._pack_refresh_delay()
-                if now >= max(self._registration_refresh_deadline, refresh_retry_at):
-                    try:
-                        self._renew_executor_registration(idle=not active)
-                    except Exception as exc:
-                        refresh_failures += 1
-                        report_failure(exc, refresh_failures)
-                        refresh_retry_at = now + backoff(refresh_failures)
-                    else:
-                        refresh_failures = 0
-                        refresh_retry_at = 0.0
-                # A failed registration refresh blocks new claims while the
-                # existing attempts continue their independent lease pumps.
-                if refresh_failures == 0:
-                    for index, slot in enumerate(slots):
-                        if self._shutdown.is_set():
-                            break
-                        if index in active or now < retry_at.get(index, 0.0):
-                            continue
-                        if max_tasks is not None and len(results) + len(active) >= max_tasks:
-                            break
-                        slot.capabilities = dict(self.capabilities)
-                        slot.source_epoch = self.source_epoch
-                        slot.runtime_state = dict(self.runtime_state)
-                        with self._handoff_condition:
-                            slot._remotion_full_preflight = copy.deepcopy(self._remotion_full_preflight)
-                        try:
-                            slot.client.refresh_local_connection()
-                        except Exception as exc:
-                            failures[index] = failures.get(index, 0) + 1
-                            report_failure(exc, failures[index])
-                            retry_at[index] = now + backoff(failures[index])
-                            continue
-                        slot._runtime_registration_fence = self._runtime_registration_fence
-                        slot._registration_refresh_blocked = self._registration_refresh_blocked
-                        worker = threading.Thread(target=serve, args=(index,),
-                                                  name=f"astrid-claim-slot-{index}", daemon=True)
-                        active[index] = worker
-                        worker.start()
-                self._shutdown.wait(min(0.05, poll_delay))
-            return results
-        finally:
-            # Shutdown fences each slot's bridge/session/process census, then
-            # await one common deadline. Never discard a still-live owner.
-            # Fence all admissions first: an earlier session close may block
-            # while a sibling's outstanding claim returns with a new lease.
-            for slot in slots:
-                slot._shutdown.set()
-            cleanup_errors = []
-            for slot in slots:
-                try:
-                    slot.shutdown()
-                except Exception as exc:
-                    cleanup_errors.append(str(exc))
-            deadline = time.monotonic() + 5.0
-            for worker in active.values():
-                worker.join(timeout=max(0.0, deadline - time.monotonic()))
-            if any(worker.is_alive() for worker in active.values()):
-                cleanup_errors.append("serving slot did not terminate within five seconds")
-            if not cleanup_errors:
-                self._claim_slots = ()
-            else:
-                self._latch_cleanup_uncertainty("; ".join(cleanup_errors))
-            self._claim_loop_lock.release()
-            if cleanup_errors:
-                raise HostError("claim-loop cleanup incomplete: " + "; ".join(cleanup_errors))
 
     def persistent_supervisor(
         self,
@@ -16683,7 +16408,8 @@ class LocalExecutionPreparation:
         if _handoff_digest(launch) != profile["session_config_digest"]:
             raise HostError("host-only launch configuration digest differs")
         peer = self._retained_relay_actor
-        if peer is None or any(peer.verify().get(k) != request["runtime_owner"].get(k) for k in ("pid", "uid", "birth_id")):
+        verified = peer.verify() if peer is not None else {}
+        if peer is None or any(verified.get(k) != request["runtime_owner"].get(k) for k in ("pid", "uid", "birth_id")):
             raise HostError("host-only preparation is not from original Runtime peer")
         for name in ("profile_digest", "release_digest", "session_config_digest", "host_artifact_digest"):
             if not isinstance(profile[name], str) or not _ACTIVATION_DIGEST.fullmatch(profile[name]):
@@ -17179,16 +16905,16 @@ class LocalExecutionPreparation:
         if descriptor < 3:
             raise HostError("local host-control descriptor is invalid")
         def serve():
+            from astrid.core.execution import custody_broker as custody_module
             control = socket.socket(fileno=descriptor)
             try:
-                from astrid.core.execution import custody_broker as custody_module
-
                 # This is the retained Runtime relay -> host channel. It does
                 # not authenticate B; it pins the real relay peer so protected
                 # relay designation/transition evidence can be checked later.
                 self._retained_relay_actor = custody_module.AuthenticatedCleanupActor.private_peer(control)
                 while True:
                     frame = _read_activation_frame(control, limit=1024 * 1024)
+                    custody_module.verify_control_peer(self._retained_relay_actor, frame)
                     if frame.get("command") == "abort_local_execution":
                         # Every cleanup protocol owns the CLI exit barrier,
                         # including native cleanup before a claim host exists.
@@ -17223,6 +16949,8 @@ class LocalExecutionPreparation:
             except BaseException as exc:
                 self.control_error = exc
             finally:
+                self.control_error = custody_module.release_control_peer(self._retained_relay_actor,
+                                                                         self.control_error)
                 control.close()
         thread = threading.Thread(target=serve, name="astrid-host-control", daemon=True)
         thread.start()
@@ -17230,12 +16958,6 @@ class LocalExecutionPreparation:
 
     def wait_for_shutdown_cleanup(self) -> None:
         self._control_cleanup_done.wait()
-
-
-
-
-
-
 
 
 
@@ -18510,7 +18232,7 @@ def _cli_impl(managed_shutdowns: list[Any]) -> int:
             preparation._retain_producer_profile(producer_profile, source_closure_digest=closure)
     if support_root is not None:
         host.cleanup_latch_path = support_root / CLEANUP_LATCH_NAME
-        host.busy_path = support_root / BUSY_NAME
+        host.bind_support_root(support_root)
         _publish_busy(host.busy_path, 0)
         # A host killed mid-render leaves its task groups running: end them now.
         _scope_journal = support_root / "generic-host.task-scopes.json"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import select
 import signal
 import subprocess
@@ -126,6 +127,33 @@ def _process_snapshot() -> dict[int, _ProcessInfo]:
     return _failed_census("ps " + "; ".join(outcomes))
 
 
+_LINUX_BIRTH = re.compile(r"proc-start-ticks:([0-9]+);boot:([^;:]+);pidns:([1-9][0-9]*)")
+
+
+def linux_birth_scope(birth: Any) -> tuple[str, str, str] | None:
+    """Validate a complete Runtime Linux birth, never infer missing scope.
+
+    The old ``<boot_id>:<start_ticks>`` encoding and bare registry ticks are
+    diagnostic only; neither proves the PID namespace an incarnation ran in.
+    """
+    if not isinstance(birth, str):
+        return None
+    match = _LINUX_BIRTH.fullmatch(birth)
+    return match.groups() if match is not None else None
+
+
+def scoped_linux_identity(pid: int) -> Mapping[str, Any] | None:
+    """Runtime observation carrying the complete scope Agent custody requires."""
+    try:
+        identity = platform.process_identity(pid)
+    except (UnicodeError, ValueError, IndexError) as exc:
+        raise OSError("Linux process identity observation malformed") from exc
+    if identity is not None and (identity.get("pid") != pid
+                                 or linux_birth_scope(identity.get("birth_id")) is None):
+        raise OSError("Linux process identity scope unavailable")
+    return identity
+
+
 def _linux_process_record(path: Path, boot_id: str) -> tuple[_ProcessInfo, bytes]:
     """Read topology and start time together, without splitting the comm field.
 
@@ -149,7 +177,18 @@ def _linux_process_record(path: Path, boot_id: str) -> tuple[_ProcessInfo, bytes
         uid = int(uid_fields[2])  # ps uid/euid is the effective uid.
         if min(pid, ppid, pgid, session, uid) < 0 or pid == 0:
             raise ValueError(f"invalid /proc/{pid} topology")
-        return (_ProcessInfo(pid, ppid, pgid, boot_id + ":" + fields[19].decode("ascii"),
+        try:
+            pidns_inode = os.stat("ns/pid", dir_fd=directory).st_ino
+        except OSError:
+            # Another user's process hides its namespace from an unprivileged
+            # reader.  Keep the row (a read error is not exit proof) with the
+            # scope we could observe; the token is then diagnostic only.
+            pidns_inode = None
+        if pidns_inode is not None and pidns_inode <= 0:
+            raise ValueError(f"malformed /proc/{pid}/ns/pid")
+        return (_ProcessInfo(pid, ppid, pgid,
+                             platform.linux_birth_id(fields[19].decode("ascii"),
+                                                     boot_id=boot_id, pidns_inode=pidns_inode),
                              uid=uid, session=session), fields[0])
     finally:
         os.close(directory)
@@ -304,11 +343,11 @@ def describe_cleanup_latch(record: Mapping[str, Any]) -> str:
 
 
 def process_birth_identity(pid: int | None = None) -> str:
-    """Return the canonical PID-reuse token shared with remote worker ownership.
+    """Return the Runtime birth of a live process; unavailable is not death.
 
-    Linux exposes a kernel boot ID and process start tick in ``/proc``. Using
-    that pair lets the SSH-side owner and GenericPackHost attest the same
-    incarnation. Other platforms retain the existing ``ps lstart`` token.
+    Linux observes the canonical ``proc-start-ticks:<tick>;boot:<boot_id>;pidns:<inode>``
+    scope through the Runtime producer, so the SSH-side owner and GenericPackHost
+    attest the same incarnation. Other platforms retain the ``ps lstart`` token.
     """
     process_id = int(pid if pid is not None else os.getpid())
     if process_id <= 0:
@@ -318,18 +357,10 @@ def process_birth_identity(pid: int | None = None) -> str:
         return str(identity["birth_id"]) if identity is not None else ""
     if sys.platform.startswith("linux"):
         try:
-            with open("/proc/%d/stat" % process_id, encoding="ascii") as stream:
-                stat_fields = stream.read().rsplit(")", 1)[1].split()
-            if stat_fields[0] in {"Z", "X"}:
-                return ""
-            with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as stream:
-                boot_id = stream.read().strip()
-            start_ticks = stat_fields[19]
-            if not boot_id or not start_ticks.isdigit():
-                return ""
-            return boot_id + ":" + start_ticks
-        except (OSError, IndexError, UnicodeError):
+            identity = scoped_linux_identity(process_id)
+        except OSError:
             return ""
+        return str(identity["birth_id"]) if identity is not None else ""
     info = _process_snapshot().get(process_id)
     return info.birth if info is not None else ""
 
@@ -349,10 +380,11 @@ def _zombie_birth_identity(pid: int) -> str:
         with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as stream:
             boot_id = stream.read().strip()
         start_ticks = stat_fields[19]
-        if not boot_id or not start_ticks.isdigit():
+        pidns_inode = os.stat("/proc/%d/ns/pid" % pid).st_ino
+        if not boot_id or not start_ticks.isdigit() or pidns_inode <= 0:
             return ""
-        return boot_id + ":" + start_ticks
-    except (OSError, IndexError, UnicodeError):
+        return platform.linux_birth_id(start_ticks, boot_id=boot_id, pidns_inode=pidns_inode)
+    except (OSError, IndexError, UnicodeError, ValueError):
         return ""
 
 
@@ -517,17 +549,16 @@ def _retained_incarnation_exited(process: subprocess.Popen, pid: int, birth: str
 
 
 def _linux_later_birth(previous: str, current: str) -> bool:
-    """A later start tick in the same boot proves the old PID was reaped.
+    """A later start tick in the same boot and namespace proves the old PID was reaped.
 
     This proves nothing about ownership of the replacement, and cannot replace
     a retained child's wait/reap or a retained pidfd's own integrity checks.
     """
     if not sys.platform.startswith("linux"):
         return False
-    old, new = previous.split(":"), current.split(":")
-    return (len(old) == len(new) == 2 and bool(old[0]) and old[0] == new[0]
-            and old[1].isascii() and old[1].isdigit()
-            and new[1].isascii() and new[1].isdigit() and int(new[1]) > int(old[1]))
+    old, new = linux_birth_scope(previous), linux_birth_scope(current)
+    return (old is not None and new is not None and old[1:] == new[1:]
+            and int(new[0]) > int(old[0]))
 
 
 def _group_members_owned(

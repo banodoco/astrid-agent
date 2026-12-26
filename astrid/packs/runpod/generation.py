@@ -7,6 +7,7 @@ publication and cancellation; this adapter creates no task or output ledger.
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Mapping
 
@@ -87,6 +88,14 @@ def prepare_retained_generation(
         if (prior is not None and prior["state"] != "cleanup_complete" and prior_preparation is not None
                 and prior_preparation["state"] not in {"prepared", "stale_after_failure"}):
             raise PreparedWorkerError("retained preparation is unresolved; reconcile the same journal")
+        # Before the claim: from the recipe, the pinned model lock and this claim's
+        # installation receipt, say what the job makes the machine download or
+        # install, and refuse a declared model it cannot fetch. Nothing here
+        # touches the pod, so a warm job re-reads its own claim rather than
+        # asking the machine again; the plan is recorded on the claim once.
+        work = installation.work_plan(
+            manifest_rows,
+            installed=(prior_preparation.get("installed") if prior_preparation else None))
         if (prior is not None and prior["state"] != "cleanup_complete" and prior_preparation is not None
                 and prior.get("lease", {}).get("state") == "idle"):
             # Refuse warm reuse before the claim when custody that needs no pod
@@ -111,6 +120,10 @@ def prepare_retained_generation(
             "schema": "astrid.runpod.lease-preparation.v1", "state": "preparing",
             "operation_id": invocation.operation_id, "pod_id": claimed["pod_id"],
             "compatibility": dict(installation.compatibility), "bootstrap_digest": bootstrap_digest,
+            # The host's pre-claim statement of this job's download/install work,
+            # confirmed once per claim; later jobs on the claim read it back.
+            "work": {"digest": work["digest"], "download_bytes": work["download"]["bytes"],
+                     "models": len(work["download"]["models"])},
         }
 
         def save(**changes):
@@ -161,6 +174,9 @@ def prepare_retained_generation(
                 deadline_seconds=remaining, installation=installation,
                 checkpoint=lambda job: save(job=dict(job)),
                 reuse_snapshot=previous["installed"] if reuse else None,
+                requirements_sha256=hashlib.sha256(json.dumps(
+                    {"sources": sources, "models": manifest_rows}, sort_keys=True,
+                    separators=(",", ":")).encode()).hexdigest(),
                 # Only a pinned volume carries the engine environment snapshot.
                 volume=({"mount_path": preferences.mount_path, "size_gb": claimed.get("network_volume_size_gb")}
                         if storage.get("mode") == "volume" else None),

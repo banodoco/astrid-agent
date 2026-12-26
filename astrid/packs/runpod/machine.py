@@ -35,6 +35,8 @@ import os
 import re
 import secrets
 import shlex
+import shutil
+import tarfile
 import time
 import uuid
 from collections.abc import Iterable
@@ -44,20 +46,26 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Callable, Iterator, Mapping, NamedTuple
 
-from .failure_reason import Reason, installation_reason
-from .failure_receipt import checkpoint_refusal, failure_stage, verification_observation
+from . import control_plane
+from .failure_reason import Reason
+from .failure_receipt import failure_stage
 from .remote_placement import (
     MANIFEST_MARK,
     MANIFEST_NAME,
     POD_VENV,
+    REPORT_NAME,
     RESULT_MARK,
+    RETURN_ARCHIVE_NAME,
     RUNS_ROOT,
     Claim,
     DigestMismatch,
     RemotePlacement,
     RemotePlacementError,
     RemoteRun,
+    count_ops,
+    input_cache_command,
     manifest_command,
+    return_archive_command,
     sha256_file,
 )
 
@@ -66,6 +74,10 @@ _logger = logging.getLogger(__name__)
 KIND = "runpod"
 POLL_SECONDS = 15.0
 PROGRESS_NAME = "progress.json"
+#: The machine-policy key naming the pod's retained generation session (SP-3 RS1.6).
+GENERATION_SESSION_KEY = "generation_session"
+#: Bound on one registered transport admission before the controller reads back a failure.
+GENERATION_ADMISSION_SECONDS = 3600.0
 JOB_NAME = "job.json"
 MAX_PROGRESS_BYTES = 64 * 1024
 PROGRESS_KEYS = frozenset({"phase", "percent", "current", "total"})
@@ -88,34 +100,6 @@ class MachineCancelled(MachineError):
 
 class CustodyChanged(MachineError):
     """The warm machine's custody differs from this job's; warm reuse is refused."""
-
-
-def _installation_claim(owner: Any, lease: Any) -> dict[str, Any]:
-    """Keep the owner's exact fence and explain which checkpoint fence refused."""
-    from .worker_owner import RunPodWorkerOwnerError
-
-    try:
-        return owner.preparation_claim(lease.lease)
-    except RunPodWorkerOwnerError as error:
-        try:
-            record = owner._read() or {}
-        except (RunPodWorkerOwnerError, OSError, ValueError, KeyError, TypeError):
-            raise checkpoint_refusal(error, "checkpoint_custody_changed") from None
-        info = record.get("lease") or {}
-        if not record or not info:
-            reason = "checkpoint_custody_changed"
-        elif owner.clock() >= info.get("paid_expires_at", float("inf")):
-            reason = "checkpoint_paid_expired"
-        elif (owner.epoch != lease.lease.owner_epoch
-              or info.get("owner_epoch") != lease.lease.owner_epoch):
-            reason = "checkpoint_epoch_changed"
-        elif (record.get("operation_id") != lease.lease.operation_id
-              or info.get("generation") != lease.lease.generation
-              or info.get("invocation_id") != lease.lease.invocation_id):
-            reason = "checkpoint_invocation_changed"
-        else:
-            reason = "checkpoint_custody_changed"
-        raise checkpoint_refusal(error, reason)
 
 
 # ----------------------------------------------------------------------------
@@ -495,10 +479,20 @@ def generation_command(entry: str | None, remote_root: str, *, mode: str | None,
     active = json.dumps({**dict(active_job or {"run_id": remote_root.rsplit("/", 1)[-1]}), "run_dir": remote_root},
                         sort_keys=True)
     check_entry = entry if entry is not None and entry != WORKFLOW_FILE_ENTRY else ""
+    JOB_ENV = control_plane.JOB_ENV
+
+    attestation = control_plane.attestation_command()
+    job_file = shlex.quote(f"{remote_root}/{JOB_NAME}")
+    selection_file = shlex.quote(f"{remote_root}/selection/{SELECTION_MANIFEST}")
     finish = finish_command(remote_root)
+    report = shlex.quote(f"{remote_root}/{REPORT_NAME}")
     return (
         "set -u\n"
         f"finish_logs() {{ {finish}; }}\n"
+        # Every line the job prints is also its report inside the one return
+        # archive, so the controller reads the marks back from the archive.
+        f"report={report}\n"
+        'pod_mark() { tee -a "$report"; }\n'
         f"exec 9>>{p['lock']}\n"
         "flock -s 9 || exit 75\n"
         f"if [ ! -f {p['ready']} ] || [ ! -f {p['prepared']} ] || [ -e {p['active']} ]; then "
@@ -512,16 +506,189 @@ def generation_command(entry: str | None, remote_root: str, *, mode: str | None,
         f"export ASTRID_PROGRESS_PATH={shlex.quote(f'{remote_root}/{PROGRESS_NAME}')}\n"
         f"export {selection_env(remote_root)}\n"
         f"{extract_selection_command(remote_root)} || {{ finish_logs; exit 3; }}\n"
+        f"export {JOB_ENV}={job_file}\n"
+        f"if ! {attestation} entry {job_file} {selection_file}; then\n"
         f"{POD_VENV}/bin/astrid generate list --json > {listing} || {{ finish_logs; exit 3; }}\n"
         f"{POD_VENV}/bin/python -c {shlex.quote(_ENTRY_CHECK)} {listing} {shlex.quote(check_entry)} {shlex.quote(mode or '')} || {{ finish_logs; exit 3; }}\n"
+        "fi\n"
         f"{line} > {result}\n"
         "rc=$?\n"
-        "finish_logs\n"
+        f": > {report}\n"
+        f"{attestation} timing {job_file} | pod_mark\n"
+        "finish_logs | pod_mark\n"
         f"if [ $rc -ne 0 ]; then {POD_VENV}/bin/python -c "
         f"{shlex.quote(Path(__file__).with_name('failure_diagnostics.py').read_text(encoding='utf-8'))} "
-        f"{result} {shlex.quote(f'{remote_root}/{JOB_NAME}')}; exit $rc; fi\n"
-        f"printf '%s' {shlex.quote(RESULT_MARK)}; tr -d '\\n' < {result}; echo\n"
-        f"{manifest_command(f'{remote_root}/out')}\n"
+        f"{result} {job_file} | pod_mark; fi\n"
+        f"if [ $rc -eq 0 ]; then {{ printf '%s' {shlex.quote(RESULT_MARK)}; "
+        f"tr -d '\\n' < {result}; echo; }} | pod_mark; "
+        f"{manifest_command(f'{remote_root}/out')} | pod_mark; fi\n"
+        f"{return_archive_command(remote_root)} || rc=3\n"
+        "exit $rc\n"
+    )
+
+
+_GENERATION_SESSION_LAUNCH_FIELDS = ("root", "python", "owner_dir", "source_digest", "config_digest")
+_GENERATION_SESSION_ADMISSION_FIELDS = ("capability_id", "capability_digest", "input_object_ids")
+
+
+def retained_generation_session(policy: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The retained-generation-session tuple this job's own admission names, if any.
+
+    ``None`` — today's only production state — keeps the verified cold route:
+    the job runs ``astrid generate <entry> --placement local`` in its own
+    process. A complete tuple proves the job servable by the pack host's retained
+    generation child, so ``Machine.start`` ships the job as one admission to that
+    host instead of running it here. A tuple that is present but incomplete
+    raises, so a half-declared transport fails closed rather than silently
+    running cold.
+
+    The tuple is one mapping with two readers: the host's
+    ``generation_session_context`` reads the child's launch fields (``root``,
+    ``python``, ``owner_dir``, the source and config digests and the two
+    deadlines), and the pod command's admission names the Runtime identity
+    (``capability_id``, ``capability_digest``, ``input_object_ids``,
+    ``project_id``) it admits under.
+    """
+    raw = policy.get(GENERATION_SESSION_KEY)
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise MachineError("the retained generation session must be an object")
+    session: dict[str, Any] = {}
+    missing: list[str] = []
+    for name in (*_GENERATION_SESSION_LAUNCH_FIELDS, *_GENERATION_SESSION_ADMISSION_FIELDS):
+        value = raw.get(name)
+        if name == "input_object_ids":
+            if (not isinstance(value, list) or not value
+                    or any(not isinstance(row, str) or not row for row in value)):
+                missing.append(name)
+            else:
+                session[name] = list(value)
+            continue
+        if not isinstance(value, str) or not value.strip():
+            missing.append(name)
+        else:
+            session[name] = value
+    for name in ("readiness_timeout", "release_timeout"):
+        value = raw.get(name)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            missing.append(name)
+        else:
+            session[name] = float(value)
+    if missing:
+        raise MachineError("the retained generation session is incomplete: " + ", ".join(missing))
+    if isinstance(raw.get("project_id"), str) and raw["project_id"].strip():
+        session["project_id"] = raw["project_id"]
+    return session
+
+
+#: The here-document delimiter the job's frame is published under. The frame is one
+#: JSON document, and ``generation_admission_command`` refuses to publish one that
+#: contains this token, so the delimiter can never end the document early.
+_FRAME_HEREDOC = "ASTRID_HOST_JOB_FRAME_EOF"
+#: How often the waiting job rechecks the result the resident host writes.
+_FRAME_POLL_SECONDS = 0.2
+#: A job directory JSON cannot carry: a quote, a backslash or a non-printable byte.
+#: The pod agent's own directory never holds one; a path that does fails closed
+#: rather than recording a document the next reset cannot parse.
+_JOB_DIR_GUARD = r'''
+case "$job_dir" in
+  *[\"]*|*[\\]*|*[![:print:]]*) echo 'the pod job directory cannot be recorded' >&2; exit 75 ;;
+esac
+'''
+
+
+def generation_admission_command(remote_root: str, *, active_job: Mapping[str, Any] | None = None,
+                                 timeout: float = GENERATION_ADMISSION_SECONDS,
+                                 job_id: str | None = None) -> str:
+    """The retained job's one pod command: publish one frame, then wait. It starts nothing.
+
+    RS1.6: this replaces ``generation_argv``'s ``astrid generate … --placement
+    local`` — the process that ran the generation in itself — and the thin
+    admission client that replaced it. The job's admission is one frame
+    (``astrid.packs.runpod.admitted_job``) published into the inbox of the pod's
+    already-resident pack host: the host calls ``admit_task`` once with the job's
+    stored ``idempotency_key`` over the prepared connection the frame names,
+    observes the task and writes ``result.json`` here. No interpreter starts for
+    this job, and nothing in the cold command that only guarded the local run is
+    here: no entry attestation, no ``generate list`` and no entry check.
+
+    The reset lock, ``ready.json`` gate, ``active-job.json`` record, result marker
+    and log manifest are unchanged, so the controller reads the same
+    ``result.json`` and manifest on either route. ``active-job.json`` is written by
+    the shell here because only the job knows its own agent folder; the bytes are
+    the ones the cold route's ``_ACTIVE_WRITE`` writes.
+    """
+    from . import admitted_job
+
+    paths = pod_paths()
+    p = {key: shlex.quote(value) for key, value in paths.items()}
+    token = job_id or uuid.uuid4().hex
+    result = shlex.quote(f"{remote_root}/result.json")
+    job_file = shlex.quote(f"{remote_root}/{JOB_NAME}")
+    inbox = admitted_job.inbox_dir(paths["data_root"])
+    frame_path = inbox / f"{token}{admitted_job.FRAME_SUFFIX}"
+    frame = admitted_job.frame_text(admitted_job.job_frame(
+        job=f"{remote_root}/{JOB_NAME}", run_root=remote_root, result_path=f"{remote_root}/result.json",
+        prepared=paths["prepared"], timeout=timeout))
+    if _FRAME_HEREDOC in frame:
+        raise MachineError("the job frame cannot be published under its here-document delimiter")
+    # The job's own record. The job directory is inserted as a JSON string between
+    # two literal halves, and _JOB_DIR_GUARD has refused anything JSON cannot carry.
+    holder = "@@ASTRID_JOB_DIR@@"
+    document = json.dumps({**dict(active_job or {"run_id": remote_root.rsplit("/", 1)[-1]}),
+                           "run_dir": remote_root, "job_dir": holder}, sort_keys=True)
+    head, tail = document.split(holder)
+    partial_active = shlex.quote(f"{paths['active']}.partial")
+    partial_frame = shlex.quote(f"{frame_path}.partial")
+    partial_result = shlex.quote(f"{remote_root}/result.json.partial")
+    # A host that never answered leaves the outcome unknown: the frame may have been
+    # admitted by a host that then died, so the job is reported unsettled (SP-42) and
+    # never resubmitted here.
+    unreached = json.dumps(admitted_job.failed_result(
+        None, "the resident pack host did not answer within the transport deadline", status="unknown"),
+        sort_keys=True)
+    polls = max(1, int(float(timeout) / _FRAME_POLL_SECONDS))
+    finish = finish_command(remote_root)
+    report = shlex.quote(f"{remote_root}/{REPORT_NAME}")
+    return (
+        "set -u\n"
+        f"finish_logs() {{ {finish}; }}\n"
+        # Every line the job prints is also its report inside the one return
+        # archive, so the controller reads the marks back from the archive.
+        f"report={report}\n"
+        'pod_mark() { tee -a "$report"; }\n'
+        f"exec 9>>{p['lock']}\n"
+        "flock -s 9 || exit 75\n"
+        f"if [ ! -f {p['ready']} ] || [ ! -f {p['prepared']} ] || [ -e {p['active']} ]; then "
+        "echo 'the pod is not ready: a reset is pending' >&2; exit 75; fi\n"
+        "job_dir=$(cd -- \"$(dirname -- \"$0\")\" && pwd -P) || exit 75\n"
+        f"{_JOB_DIR_GUARD}"
+        "umask 077\n"
+        f"printf '%s%s%s' {shlex.quote(head)} \"$job_dir\" {shlex.quote(tail)} > {partial_active} && "
+        f"mv -f {partial_active} {p['active']} || exit 75\n"
+        f"mkdir -p {shlex.quote(str(inbox))} || exit 75\n"
+        f"cat > {partial_frame} <<'{_FRAME_HEREDOC}'\n{frame}{_FRAME_HEREDOC}\n"
+        f"mv -f {partial_frame} {shlex.quote(str(frame_path))} || exit 75\n"
+        "rc=0\n"
+        "polls=0\n"
+        f"while [ ! -s {result} ]; do\n"
+        "  polls=$((polls + 1))\n"
+        f"  if [ \"$polls\" -ge {polls} ]; then echo 'the resident pack host did not answer' >&2; rc=1; break; fi\n"
+        f"  sleep {_FRAME_POLL_SECONDS}\n"
+        "done\n"
+        f"if [ \"$rc\" -ne 0 ]; then printf '%s' {shlex.quote(unreached)} > {partial_result} && "
+        f"mv -f {partial_result} {result}; fi\n"
+        f": > {report}\n"
+        "finish_logs | pod_mark\n"
+        f"if [ \"$rc\" -ne 0 ]; then {POD_VENV}/bin/python -c "
+        f"{shlex.quote(Path(__file__).with_name('failure_diagnostics.py').read_text(encoding='utf-8'))} "
+        f"{result} {job_file} | pod_mark; fi\n"
+        f"if [ \"$rc\" -eq 0 ]; then {{ printf '%s' {shlex.quote(RESULT_MARK)}; "
+        f"tr -d '\\n' < {result}; echo; }} | pod_mark; "
+        f"{manifest_command(f'{remote_root}/out')} | pod_mark; fi\n"
+        f"{return_archive_command(remote_root)} || rc=3\n"
+        "exit $rc\n"
     )
 
 
@@ -529,18 +696,34 @@ def finish_command(remote_root: str, *, python: str = f"{POD_VENV}/bin/python") 
     """Best-effort declaration, collection and transfer manifest for pod job logs."""
     from astrid.core._shared import run_logs
 
-    source = shlex.quote(Path(run_logs.__file__).read_text(encoding="utf-8"))
+    from .remote_placement import _MANIFEST_SCRIPT
+
+    source = Path(run_logs.__file__).read_text(encoding="utf-8")
     interpreter = shlex.quote(python)
     out = f"{remote_root}/out"
     jobdir = '"$(dirname "$0")"'
-    commands = [
-        f"{interpreter} -c {source} declare {shlex.quote(out)} --name job.stdout --role stdout --path {jobdir}/stdout",
-        f"{interpreter} -c {source} declare {shlex.quote(out)} --name job.stderr --role stderr --path {jobdir}/stderr",
-        f"{interpreter} -c {source} declare {shlex.quote(out)} --name generation.stdout --role stdout --path {shlex.quote(f'{remote_root}/result.json')}",
-        f"{interpreter} -c {source} collect {shlex.quote(out)}",
-        f"{manifest_command(f'{out}/logs', interpreter)} | sed 's/^{MANIFEST_MARK}/LOGS_MANIFEST_SHA256=/'",
-    ]
-    return "( " + "; ".join(commands) + " ) 2>/dev/null || true"
+    program = (
+        "import sys, types\n"
+        "logs = types.ModuleType('_astrid_run_logs')\n"
+        "sys.modules[logs.__name__] = logs\n"
+        f"exec({source!r}, logs.__dict__)\n"
+        "out, jobdir, result = sys.argv[1:]\n"
+        "commands = [\n"
+        "    ['declare', out, '--name', 'job.stdout', '--role', 'stdout', '--path', jobdir + '/stdout'],\n"
+        "    ['declare', out, '--name', 'job.stderr', '--role', 'stderr', '--path', jobdir + '/stderr'],\n"
+        "    ['declare', out, '--name', 'generation.stdout', '--role', 'stdout', '--path', result],\n"
+        "    ['collect', out],\n"
+        "]\n"
+        "for command in commands:\n"
+        "    try:\n"
+        "        logs.main(command)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "sys.argv = [sys.argv[0], out + '/logs']\n"
+        f"exec({_MANIFEST_SCRIPT.replace(MANIFEST_MARK, LOGS_MANIFEST_MARK)!r}, {{}})\n"
+    )
+    return (f"( {interpreter} -c {shlex.quote(program)} {shlex.quote(out)} {jobdir} "
+            f"{shlex.quote(f'{remote_root}/result.json')} ) 2>/dev/null || true")
 
 
 LOGS_MANIFEST_MARK = "LOGS_MANIFEST_SHA256="
@@ -597,6 +780,14 @@ class MachineLease:
     preparation_state: str | None = None
     policy_notice: Mapping[str, Any] | None = None
 
+    def __post_init__(self) -> None:
+        # One shared meter: this job's collector counts every operation its ops make.
+        try:
+            if self.timing is not None:
+                self.claim.ops.meter = self.timing
+        except Exception:  # noqa: BLE001 - telemetry must never fail a claim
+            pass
+
 
 @dataclass
 class MachineRun:
@@ -612,6 +803,9 @@ class MachineRun:
     attempt_id: str | None = None
     #: The same host callback used during start, also checked during polling.
     cancelled: Callable[[], bool] | None = None
+    #: The pod host's retained child served this job (SP-3), so its ``result.json``
+    #: is that admitted task's own settlement record, not the local run's result.
+    retained: bool = False
 
 
 @contextmanager
@@ -641,6 +835,42 @@ def _cancellable(
         raise
     finally:
         lease.claim.ops = original_ops
+
+
+class _ReturnArchive:
+    """The job's unpacked return archive, addressed exactly like the pod transport.
+
+    ``_fetch_verified`` and the failure-log reader ask for the pod's remote
+    paths; the bytes come from the one archive the job built, so the controller's
+    custody checks are unchanged and a completed job costs one exchange.
+    """
+
+    def __init__(self, root: Path, remote_root: str, meter: Any = None) -> None:
+        self.root = Path(root)
+        self.remote_root = remote_root.rstrip("/")
+        self.meter = meter
+
+    def _count(self, name: str, n: int = 1) -> None:
+        """Keep the job's one meter: the archive served these bytes."""
+        if self.meter is not None:
+            try:
+                self.meter.count(name, n)
+            except Exception:  # noqa: BLE001 - a count must never fail a read
+                pass
+
+    def get(self, remote: str, local: Path) -> None:
+        name = str(remote)
+        if not name.startswith(self.remote_root + "/"):
+            raise MachineError(f"the return archive cannot serve {name!r}")
+        relative = Path(name[len(self.remote_root) + 1:])
+        if relative.is_absolute() or ".." in relative.parts:
+            raise MachineError(f"the return archive cannot serve {name!r}")
+        source = self.root / relative
+        if not source.is_file():
+            raise MachineError(f"the return archive does not carry {name!r}")
+        target = Path(local)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
 
 
 def _job_manifest_rows(entry: str | None, values: Any, *, mode: str | None = None,
@@ -673,6 +903,12 @@ def _job_manifest_rows(entry: str | None, values: Any, *, mode: str | None = Non
     return tuple(catalog.requirements(described, values).get("models", ()))
 
 
+class _ReaperAccount(NamedTuple):
+    """The reaper's view of the bound RunPod account: only the API key it authenticates with."""
+
+    api_key: str
+
+
 class RunPodMachine:
     """``claim``/``start``/``poll``/``cancel``/``fetch``/``release`` for one host-owned adapter.
 
@@ -692,6 +928,29 @@ class RunPodMachine:
                  observe_mounts: Callable[[str, str], Mapping[str, Any]] | None = None) -> "RunPodMachine":
         return type(self)(adapter, begin=begin, done=done,
                           observe_mounts=observe_mounts or getattr(adapter, "observe_mounts", None))
+
+    def binding(self, *, pack_roots: Any = None, holds: Any = None,
+                credentials: Callable[[str], str], environ: Mapping[str, str] | None = None) -> _ReaperAccount:
+        """The reaper's owner: the account API key, resolved through this provider's namespace.
+
+        The host binds this provider itself, with no admitted task (Plan 133 M8),
+        so only the credential the host's namespace resolves is read; no policy,
+        preferences or lease is consulted.
+        """
+        api_key = credentials("RUNPOD_API_KEY")
+        if not isinstance(api_key, str) or not api_key:
+            raise MachineError("the RunPod reaper requires the RUNPOD_API_KEY credential")
+        return _ReaperAccount(api_key)
+
+    def reaper(self, owner: _ReaperAccount, records: Any) -> Any:
+        """The reaper over the bound owner's RunPod account (see ``RunPodReaper``).
+
+        RunPod tags its own pods, so the host journal's ``records`` are not the
+        feed here: ``RunPodReaper`` lists the account's tagged pods directly.
+        """
+        from .remote_placement import RunPodReaper
+
+        return RunPodReaper(owner.api_key)
 
     def defer_cleanup(self, register: Callable[[Callable[[bool], None]], None]) -> None:
         """Let the host run verified cleanup after its terminal publication.
@@ -841,6 +1100,9 @@ class RunPodMachine:
                     **({"cancelled": cancelled} if cancelled is not None else {}),
                 )
                 _stamp(timing, "preparation_ended_at")
+                for step in prepared.state.steps:
+                    if step.get("step") == "attestation":
+                        control_plane.attestation_timing(timing, step["status"], step.get("reason", "unavailable"))
                 if timing is not None:
                     try:
                         timing.paid_started_at = float(prepared.lease.claim["lease"]["started_at"])
@@ -953,22 +1215,29 @@ class RunPodMachine:
         placement, state, ops = adapter.placement, lease.state, lease.claim.ops
         run_id = uuid.uuid4().hex
         remote_root = f"{RUNS_ROOT}/{run_id}"
-        placement._exec_ok(state, f"mkdir -p {shlex.quote(remote_root + '/in')} {shlex.quote(remote_root + '/out')}",
-                           "job directory")
         check_cancelled()
         staging = Path(job.scratch) / "machine"
         staging.mkdir(parents=True, exist_ok=True)
+
+        # One handoff archive replaces the per-file uploads: its directory entries
+        # replace the job-directory exec (Plan 132 CT-11a, re-derived from R17 CT-4).
+        members: list[tuple[str, Path]] = []
+
+        # Keep each job's existing input paths. Only immutable content identities cross jobs,
+        # scoped to this paid claim and verified on the pod before a member is skipped from the
+        # archive (Plan 132 CT-10 on R19).
+        def _remote_input(name: str, local: Path) -> str:
+            return f"in/{name}{''.join(local.suffixes)[-16:]}"
 
         for name, local in sorted(files.items()):
             check_cancelled()
             if name == "entry_inputs":
                 continue  # this controller-side envelope becomes the job's public inputs below
-            remote = f"{remote_root}/in/{name}{''.join(local.suffixes)[-16:]}"
+            remote = f"{remote_root}/{_remote_input(name, local)}"
             if admission:
                 admission["file_sha256"][remote] = admission["input_identity"][name]
-            placement._put_checked(state, local, remote)
-            check_cancelled()
             body["execution"][name] = remote
+            members.append((_remote_input(name, local), local))
         if job.entry and "entry_inputs" in files:
             from astrid.core.generation.job_inputs import read_archive
             def ship(local):
@@ -976,16 +1245,37 @@ class RunPodMachine:
                 remote = f"{remote_root}/in/entry-{local.name}"
                 if admission:
                     admission["file_sha256"][remote] = sha256_file(local)
-                placement._put_checked(state, local, remote)
-                check_cancelled()
+                members.append((f"in/entry-{local.name}", local))
                 return remote
             archive = files["entry_inputs"]
             body["inputs"] = read_archive(archive, staging / "entry-inputs", map_file=ship)
             if admission and sha256_file(archive) != admission["input_identity"]["entry_inputs"]:
                 raise MachineError("job entry inputs changed during staging")
+        # Every input the handoff carries is named by content: its digest is the only identity
+        # that crosses jobs, so a still the pod already holds under that digest is restored as
+        # this job's private copy instead of crossing the wire again. A changed still, a pod
+        # without the bytes (a reset or cold pod) and a failed restore each upload as today.
+        cache_root = f"{RUNS_ROOT}/.inputs/{lease.lease.operation_id}"
+        input_rows = [{"path": name, "sha256": sha256_file(local), "size": local.stat().st_size}
+                      for name, local in members]
+        ready = any(step.get("step") == "pod_ready" and step.get("status") == "ready"
+                    for step in state.steps)
+        reused = (placement.reuse_inputs(state, remote_root, cache_root, input_rows)
+                  if input_rows and lease.warm and ready else set())
+        store_rows = [row for row in input_rows if row["path"] not in reused]
+        members = [member for member in members if member[0] not in reused]
         from astrid.core.generation.settings import model_trust_unchanged
 
         body["generation_settings"] = {"models": {"trust_unchanged": model_trust_unchanged()}}
+        # A job whose own admission names a retained generation session is served
+        # by the pod host's warm child: the document carries the tuple the host
+        # reads (and the pod command admits under the job's stored key), and the
+        # command below hands the job over instead of running it. Absent — every
+        # job today — keeps the verified cold route. The tuple is part of the
+        # pinned document, so the worker digest still binds it.
+        session = retained_generation_session(job.policy)
+        if session is not None:
+            body[GENERATION_SESSION_KEY] = session
         record = lease.lease.claim
         size, mount = record.get("network_volume_size_gb"), record.get("volume_mount_path")
         if (record.get("network_volume_id") and type(size) is int and size > 0
@@ -998,24 +1288,60 @@ class RunPodMachine:
         local_job.write_text(json.dumps(body, sort_keys=True, indent=2) + "\n", encoding="utf-8")
         from .failure_diagnostics import graph_facts
         lease.node_ids, lease.node_names = graph_facts(job.inputs.get("source"))
-        check_cancelled()
-        placement._put_checked(state, local_job, f"{remote_root}/{JOB_NAME}")
+        members.append((JOB_NAME, local_job))
         check_cancelled()
         # The active pack selection and the user entry ship with the job; the
         # pod-side run resolves its entry from them only.
         archive, selection = build_selection(job.entry, staging)
-        check_cancelled()
-        placement._put_checked(state, archive, f"{remote_root}/{SELECTION_NAME}")
-        check_cancelled()
-        archive.unlink(missing_ok=True)
+        members.append((SELECTION_NAME, archive))
+
+        handoff = staging / "job-inputs.tar"
+        remote_handoff = f"{remote_root}/{handoff.name}"
+        try:
+            # Media is already compressed. Stream one archive with the same member
+            # paths and job envelope, then let the pod upload verify its digest.
+            with tarfile.open(handoff, "w", dereference=True) as payload:
+                for directory in ("in", "out"):
+                    info = tarfile.TarInfo(directory)
+                    info.type, info.mode = tarfile.DIRTYPE, 0o755
+                    payload.addfile(info)
+                for name, local in members:
+                    check_cancelled()
+                    if Path(name).is_absolute() or ".." in Path(name).parts:
+                        raise MachineError(f"unsafe job input path {name!r}")
+                    if local.is_symlink() or not local.is_file():
+                        raise MachineError(f"job input {name!r} is not a regular file")
+                    with local.open("rb") as stream:
+                        info = payload.gettarinfo(fileobj=stream, arcname=name)
+                        info.uid = info.gid = 0
+                        info.uname = info.gname = "root"
+                        info.mode = 0o600
+                        payload.addfile(info, stream)
+            check_cancelled()
+            # put creates its parent directory and waits for pod-side digest verification.
+            placement._put_checked(state, handoff, remote_handoff)
+            check_cancelled()
+        finally:
+            handoff.unlink(missing_ok=True)
+            archive.unlink(missing_ok=True)
         lease.state.note("selection", "shipped", packs=[row["pack_id"] for row in selection["packs"]],
                          entries=[row["id"] for row in selection["entries"]])
-        # The entry check runs inside the job's one command, on the prepared connection.
-        command = generation_command(job.entry, remote_root, mode=job.mode, active_job={
-            "run_id": run_id, "task": job.task_id, "attempt": job.attempt_id})
+        # Extract inside the existing detached start: before the cache store and
+        # before the entry check, on the prepared connection.
+        command = (f"tar -xf {shlex.quote(remote_handoff)} -C {shlex.quote(remote_root)} || exit 3\n"
+                   f"rm -f {shlex.quote(remote_handoff)} || exit 3\n")
+        if store_rows:
+            command += input_cache_command("store", remote_root, cache_root, store_rows) + " || exit 3\n"
+        active_job = {"run_id": run_id, "task": job.task_id, "attempt": job.attempt_id}
+        # The checkpointed identity is durable before the command is built, so the
+        # warm route's one frame is named for the exact detached job it belongs to.
+        job_id = uuid.uuid4().hex
+        if session is not None:
+            command += generation_admission_command(remote_root, active_job=active_job, job_id=job_id)
+        else:
+            command += generation_command(job.entry, remote_root, mode=job.mode, active_job=active_job)
         command = f"export {job.WORKER_DIGEST_ENV}={expected_digest}\n{command}"
         lease.run_dir = remote_root
-        job_id = uuid.uuid4().hex
         check_cancelled()
         # The exact detached identity is durable before launch; a lost ACK never
         # invents or retries another job, and recover() can cancel this one.
@@ -1030,7 +1356,7 @@ class RunPodMachine:
         state.note("job", "started", job_id=job_id)
         return MachineRun(lease, job_id, str(started.get("dir") or ""), remote_root,
                           Path(job.progress_path), staging, task_id=job.task_id, attempt_id=job.attempt_id,
-                          cancelled=cancelled)
+                          cancelled=cancelled, retained=session is not None)
 
     # -- poll ----------------------------------------------------------------
 
@@ -1127,18 +1453,19 @@ class RunPodMachine:
         timing = getattr(run.lease, "timing", None)
         _stamp(timing, "job_ended_at", first=True)
         _stamp(timing, "collection_started_at")
-        from .failure_diagnostics import MAX_FRAME_BYTES, parse_frame
+        from .failure_diagnostics import parse_frame
         failed = type(record.get("exit_code")) is not int or record["exit_code"] != 0
-        stdout = ""
-        if run.directory:
-            command = (f"tail -c {MAX_FRAME_BYTES + 1}" if failed else "cat")
-            try:
-                _c, stdout, _e = ops.exec(f"{command} {shlex.quote(run.directory)}/stdout", 120)
-            except Exception:  # noqa: BLE001 - diagnostics: any transport failure must retain the job-error translation
-                _logger.debug("Could not read remote job diagnostics", exc_info=True)
-                if failed:
-                    raise MachineError("remote failure diagnostic unavailable") from None
-                raise
+        # The job's one return exchange: the archive the pod built at the end of
+        # the run carries its report, its result document, the wrapped inventory
+        # and the files the result manifest declares. Every read below is local.
+        archive = self._read_return_archive(ops, run)
+        try:
+            stdout = (archive.root / REPORT_NAME).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            _logger.debug("Could not read the remote job's report", exc_info=True)
+            if failed:
+                raise MachineError("remote failure diagnostic unavailable") from None
+            raise
         if failed:
             diagnostic = parse_frame(stdout, node_ids=getattr(run.lease, "node_ids", frozenset()),
                                      node_names=getattr(run.lease, "node_names", frozenset()))
@@ -1146,7 +1473,7 @@ class RunPodMachine:
             exit_code = record.get("exit_code")
             safe_exit = exit_code if type(exit_code) is int and -255 <= exit_code <= 255 else "unknown"
             run.lease.failure_exit_code = safe_exit if type(safe_exit) is int else None
-            run.lease.failure_logs = self._fetch_failure_logs(ops, run, stdout, destination)
+            run.lease.failure_logs = self._fetch_failure_logs(archive, run, stdout, destination)
             _stamp(timing, "collection_ended_at")
             from astrid.core.generation.model_storage import storage_refusal_message
             needed, free = diagnostic.get("needed_bytes"), diagnostic.get("free_bytes")
@@ -1157,6 +1484,14 @@ class RunPodMachine:
             raise MachineError(f"remote generation failed (exit {safe_exit}; "
                                f"category={diagnostic['category']}; code={diagnostic['code']})")
         lines = stdout.splitlines()
+        for line in lines:
+            observed = control_plane.parse_decision(line)
+            if observed is None:
+                continue
+            try:
+                control_plane.attestation_timing(timing, observed["decision"], observed["reason"])
+            except (ValueError, KeyError, TypeError):
+                pass
         result_line = next((line for line in lines if line.startswith(RESULT_MARK)), None)
         manifest_line = next((line for line in lines if line.startswith(MANIFEST_MARK)), None)
         if result_line is None or manifest_line is None:
@@ -1165,22 +1500,87 @@ class RunPodMachine:
             result = json.loads(result_line[len(RESULT_MARK):])
         except ValueError:
             raise MachineError("remote result is not JSON") from None
+        if run.retained:
+            # A warm job's success is the admitted task's own settlement, never the
+            # job's exit code: the shell job exits zero as soon as the host wrote a
+            # result, including a refused admission or an outcome the host could not
+            # observe (SP-42). Fail before anything is installed or the pod is kept.
+            self._require_completed_admission(result)
         placement._check_deadline("fetch")
         logs_unavailable: dict[str, str] = {}
-        files = self._fetch_verified(ops, f"{run.remote_root}/out", destination, run.scratch,
+        not_fetched: list[dict[str, Any]] = []
+        files = self._fetch_verified(archive, f"{run.remote_root}/out", destination, run.scratch,
                                      manifest_line[len(MANIFEST_MARK):].strip(),
-                                     logs_unavailable=logs_unavailable)
+                                     logs_unavailable=logs_unavailable, not_fetched=not_fetched)
         self._checkpoint_installed(run, files)
         state.note("fetch", "done", files=len(files))
         _stamp(timing, "collection_ended_at")
         pid = str(record.get("pid") or "").strip()
         return {"files": files, "result": result if isinstance(result, Mapping) else {},
+                "not_fetched": not_fetched,
                 **({"logs_unavailable": logs_unavailable} if logs_unavailable else {}),
                 **({"policy_notice": run.lease.policy_notice} if run.lease.policy_notice is not None else {}),
                 "manifest_sha256": manifest_line[len(MANIFEST_MARK):].strip(),
                 "progress": list(run.progress),
                 # The remote detached job's own process evidence (its pid on the pod).
                 "process_id": int(pid) if pid.isdigit() else None, "returncode": 0}
+
+    @staticmethod
+    def _require_completed_admission(result: Any) -> None:
+        """Report a warm job's result only from its admitted task's own settlement.
+
+        Over the retained route the pod host writes the job's ``result.json`` from
+        the admitted task's terminal record (``admitted_job.result_document``), and
+        the job's own command echoes it after ``RESULT_MARK``. Only ``completed`` is
+        a result: a task that settled ``failed`` and a task whose outcome is
+        ``unknown`` — the host never answered within the transport deadline, or the
+        Runtime refused the admission — are each a failure of this job, so nothing
+        is installed and the caller's receipt names it. An unknown outcome is never
+        retried by the machine: reconcile the one admission's request key, and only
+        positive evidence that nothing was queued permits a new job (SP-42).
+        """
+        status = result.get("status") if isinstance(result, Mapping) else None
+        if isinstance(status, str) and status.lower() == "completed" and result.get("ok") is True:
+            return
+        error = result.get("error") if isinstance(result, Mapping) else None
+        detail = status if isinstance(status, str) and status.strip() else "no settlement record"
+        if isinstance(error, str) and error.strip():
+            detail = f"{detail}: {error}"
+        if isinstance(status, str) and status.lower() == "unknown":
+            raise MachineError(f"the admitted task did not settle ({detail}); "
+                               "reconcile it and never resubmit")
+        raise MachineError(f"the admitted task did not complete ({detail})")
+
+    @staticmethod
+    def _read_return_archive(ops: Any, run: MachineRun) -> _ReturnArchive:
+        """The job's whole return path: one ``get`` of its archive, then unpack it.
+
+        The archive is the one exchange the pod built at the end of the run; a
+        member the pod could not build is absent, and a read of it fails closed
+        exactly as the per-file transport did.
+        """
+        scratch = Path(run.scratch) / "return"
+        scratch.mkdir(parents=True, exist_ok=True)
+        archive = scratch / RETURN_ARCHIVE_NAME
+        ops.get(f"{run.remote_root}/{RETURN_ARCHIVE_NAME}", archive)
+        unpacked = scratch / "unpacked"
+        unpacked.mkdir(exist_ok=True)
+        try:
+            with tarfile.open(archive) as payload:
+                for member in payload.getmembers():
+                    name = Path(member.name)
+                    if not member.isfile() or name.is_absolute() or ".." in name.parts:
+                        continue
+                    source = payload.extractfile(member)
+                    if source is None:
+                        continue
+                    target = unpacked / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with source, target.open("wb") as stream:
+                        shutil.copyfileobj(source, stream)
+        finally:
+            archive.unlink(missing_ok=True)
+        return _ReturnArchive(unpacked, run.remote_root, getattr(ops, "meter", None))
 
     def _collect_fetch_failure_logs(self, run: MachineRun, destination: Path) -> dict[str, Any]:
         """Collect host-refusal evidence before reset, within cancellable paid time."""
@@ -1262,19 +1662,29 @@ class RunPodMachine:
     @staticmethod
     def _fetch_verified(ops: Any, remote_dir: str, destination: Path, scratch: Path,
                         manifest_digest: str, *,
-                        logs_unavailable: dict[str, str] | None = None) -> dict[str, str]:
+                        logs_unavailable: dict[str, str] | None = None,
+                        not_fetched: list[dict[str, Any]] | None = None) -> dict[str, str]:
         """Copy one pod folder back, every file against its digest manifest.
 
         The manifest is downloaded and checked against the digest the pod
         printed, then each file is downloaded over the same pod-agent transport,
         rejecting unsafe paths and any digest or size mismatch. Returns
         ``{relative path: local path}``. Shared by the output fetch and any
-        later folder fetch (the failure folder). On success, passing
-        ``logs_unavailable`` verifies all non-log outputs first, then attempts
-        each log once; only verified log bytes are installed in the destination.
+        later folder fetch (the failure folder).
+
+        A completed result supplies ``not_fetched``: the authenticated pod
+        inventory is the signed list of everything the pod kept, the result
+        manifest (``manifest.json``) is fetched first, and only the entries it
+        declares are collected. Every inventory row the job leaves behind is
+        reported as ``not_fetched`` with its digest. Optional logs follow the
+        result on their existing bounded per-file path; passing
+        ``logs_unavailable`` keeps optional log failures separate, and only
+        verified bytes are installed in the destination.
         """
+        scratch.mkdir(parents=True, exist_ok=True)
         manifest_local = scratch / MANIFEST_NAME
         ops.get(f"{remote_dir}/{MANIFEST_NAME}", manifest_local)
+        count_ops(ops, "hash_passes")
         if sha256_file(manifest_local) != manifest_digest:
             manifest_local.unlink(missing_ok=True)
             raise DigestMismatch("downloaded manifest does not match the digest the job reported")
@@ -1284,6 +1694,22 @@ class RunPodMachine:
         destination = Path(destination)
         destination.mkdir(parents=True, exist_ok=True)
 
+        def discard(path: Path) -> None:
+            try:
+                relative = path.relative_to(destination)
+            except ValueError:
+                return
+            if ".." in relative.parts:  # an unsafe manifest path never wrote here
+                return
+            path.unlink(missing_ok=True)
+            parent = path.parent
+            while parent != destination:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+
         def fetch_file(relative: str, root: Path) -> Path:
             entry = recorded[relative]
             parts = Path(relative).parts
@@ -1291,164 +1717,117 @@ class RunPodMachine:
                     or ".." in parts or relative != Path(relative).as_posix()):
                 raise DigestMismatch(f"pod manifest names an unsafe path: {relative!r}")
             local = root / relative
-            local.parent.mkdir(parents=True, exist_ok=True)
-            ops.get(f"{remote_dir}/{relative}", local)
-            if sha256_file(local) != entry.get("sha256") or local.stat().st_size != entry.get("size"):
-                local.unlink(missing_ok=True)
-                raise DigestMismatch(f"downloaded {relative} does not match the pod manifest")
+            # Stage the transfer beside the destination: ``ops.get`` can write
+            # part of a file before it fails, and unverified bytes must never
+            # reach the destination the callers keep.
+            with TemporaryDirectory(dir=scratch) as staging:
+                staged = Path(staging) / relative
+                staged.parent.mkdir(parents=True, exist_ok=True)
+                ops.get(f"{remote_dir}/{relative}", staged)
+                count_ops(ops, "hash_passes")
+                if sha256_file(staged) != entry.get("sha256") or staged.stat().st_size != entry.get("size"):
+                    raise DigestMismatch(f"downloaded {relative} does not match the pod manifest")
+                local.parent.mkdir(parents=True, exist_ok=True)
+                staged.replace(local)
             return local
 
         files: dict[str, str] = {}
+        if not_fetched is not None:
+            from astrid.core._shared.result_manifest import RESULT_MANIFEST_NAME
+
+            def relative_path(value: Any) -> str:
+                if (not isinstance(value, str) or not Path(value).parts
+                        or Path(value).is_absolute() or ".." in Path(value).parts
+                        or value != Path(value).as_posix()):
+                    raise DigestMismatch(f"pod manifest names an unsafe path: {value!r}")
+                return value
+
+            # Validate the whole signed inventory, including rows not downloaded.
+            for name, entry in recorded.items():
+                relative_path(name)
+                if (not isinstance(entry, Mapping)
+                        or not isinstance(entry.get("sha256"), str)
+                        or re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]) is None
+                        or type(entry.get("size")) is not int or entry["size"] < 0):
+                    raise DigestMismatch(f"pod manifest has invalid metadata: {name!r}")
+            if RESULT_MANIFEST_NAME not in recorded:
+                raise MachineError("remote job reported no result manifest")
+            try:
+                # Authenticate the result manifest first, then collect only its entries.
+                files[RESULT_MANIFEST_NAME] = str(fetch_file(RESULT_MANIFEST_NAME, destination))
+                payload = json.loads((destination / RESULT_MANIFEST_NAME).read_text(encoding="utf-8"))
+                outputs = payload.get("outputs") if isinstance(payload, Mapping) else None
+                if not isinstance(outputs, list):
+                    raise MachineError("result manifest outputs must be a list")
+                selected: set[str] = set()
+                for output in outputs:
+                    if not isinstance(output, Mapping):
+                        raise MachineError("result manifest output must be an object")
+                    parent = relative_path(output.get("path"))
+                    children = output.get("entries")
+                    if children is None:
+                        names = [parent]
+                    else:
+                        if not isinstance(children, list):
+                            raise MachineError("result manifest directory entries must be a list")
+                        names = []
+                        for child in children:
+                            if not isinstance(child, Mapping):
+                                raise MachineError("result manifest directory entry must be an object")
+                            names.append(parent + "/" + relative_path(child.get("path")))
+                    for name in names:
+                        if name not in recorded:
+                            raise DigestMismatch(f"result manifest names an unrecorded file: {name!r}")
+                        selected.add(name)
+                for name in sorted(selected):
+                    files[name] = str(fetch_file(name, destination))
+            except BaseException:
+                # A failed or refused collection leaves nothing at the destination.
+                for installed in list(files.values()):
+                    discard(Path(installed))
+                raise
         ordered = sorted(recorded)
+        if not_fetched is not None:
+            # Only optional logs remain after the manifest-selected result.
+            ordered = [name for name in ordered if name not in files and name.split("/", 1)[0] == "logs"]
         if logs_unavailable is not None:
             ordered.sort(key=lambda relative: relative.split("/", 1)[0] == "logs")
         for relative in ordered:
             if logs_unavailable is not None and relative.split("/", 1)[0] == "logs":
                 try:
                     # A partial or corrupt log must never appear among delivered outputs.
-                    with TemporaryDirectory(dir=scratch) as staging:
-                        verified = fetch_file(relative, Path(staging))
-                        local = destination / relative
-                        local.parent.mkdir(parents=True, exist_ok=True)
-                        verified.replace(local)
-                    files[relative] = str(local)
+                    files[relative] = str(fetch_file(relative, destination))
                 except Exception as exc:  # noqa: BLE001 - optional logs cannot change a completed result
                     logs_unavailable[relative] = type(exc).__name__
             else:
-                files[relative] = str(fetch_file(relative, destination))
+                try:
+                    files[relative] = str(fetch_file(relative, destination))
+                except BaseException:
+                    # A failed output fetch leaves nothing at the destination.
+                    for installed in list(files.values()):
+                        discard(Path(installed))
+                    discard(destination / relative)
+                    raise
+        if not_fetched is not None:
+            not_fetched.extend({"path": name, "status": "not_fetched",
+                                "sha256": recorded[name]["sha256"], "size": recorded[name]["size"]}
+                               for name in sorted(set(recorded) - set(files)))
         return files
 
     @staticmethod
     def _save_installation(owner, lease, preparation, installed, *, job=None):
-        """Save an observed installation only while the exact invocation still owns it."""
-        with owner.lock:
-            observed = _installation_claim(owner, lease)
-            reason = None
-            if observed["lease"].get("preparation") != preparation:
-                reason = "checkpoint_installation_changed"
-            elif job is not None and observed["lease"].get("job") != job:
-                reason = "checkpoint_job_changed"
-            elif owner.clock() >= observed["lease"]["paid_expires_at"]:
-                reason = "checkpoint_paid_expired"
-            elif observed.get("pod_id") != lease.claim.pod_id or owner.closed:
-                reason = "checkpoint_custody_changed"
-            if reason is not None:
-                raise checkpoint_refusal(CustodyChanged("retained installation changed during verification"), reason)
-            owner._save(observed, {**observed["lease"],
-                                  "preparation": {**preparation, **installed}})
+        """Ask the control plane to save observed facts for this exact invocation."""
+        control_plane.save_job_facts(owner, lease, preparation, installed, job=job)
 
     def _checkpoint_installed(self, run: MachineRun, files: Mapping[str, str]) -> None:
-        """Retain only the canonical receipt attested by this successful job.
+        """This job's one acknowledged control-plane update (``control_plane`` owns it).
 
-        Managed alignment legitimately refreshes launch/health receipt bytes.
-        Revalidate them before the reset removes the producer evidence; the next
-        claim still compares the complete snapshot, including its receipt hash.
+        The comparison, the observer bound and the retained facts are the control
+        plane's; the job path only reads the facts it already holds in memory and
+        sends this one update, which must be acknowledged before success.
         """
-        from astrid.core.generation.engine_contracts import EngineError
-
-        from .worker_owner import RunPodWorkerOwnerError
-
         adapter = self._require()
-        owner, placement, state = adapter.lease_owner, adapter.placement, run.lease.state
-        with owner.lock:
-            current = _installation_claim(owner, run.lease)
-            preparation = current["lease"]["preparation"]
-            previous = dict(preparation["installed"])
-            if previous != state.installed or preparation["state"] != "prepared":
-                raise checkpoint_refusal(MachineError("retained installation checkpoint changed during generation"),
-                                         "checkpoint_installation_changed")
-            if owner.closed or current.get("pod_id") != run.lease.claim.pod_id:
-                raise checkpoint_refusal(CustodyChanged("retained installation custody changed"),
-                                         "checkpoint_custody_changed")
-            job = {"id": run.job_id, "state": "exited"}
-            if current["lease"].get("job") != job:
-                raise checkpoint_refusal(CustodyChanged("retained installation checkpoint job changed during generation"),
-                                         "checkpoint_job_changed")
-            # Sample monotonic time first so translating the paid wall-clock
-            # expiry cannot grant observation any extra time.
-            started = time.monotonic()
-            remaining = current["lease"]["paid_expires_at"] - owner.clock()
-            deadline = started + min(120, remaining)
-            try:
-                observer_key, abort_event = owner.begin_failure_observation(run.lease.lease, run.lease.claim.pod_id)
-            except RunPodWorkerOwnerError as registration_error:
-                # Registration uses the same exact lease fence. Explain an
-                # expiry that races the entry checks through that same path.
-                _installation_claim(owner, run.lease)
-                raise checkpoint_refusal(registration_error, "checkpoint_custody_changed")
-        original_ops = run.lease.claim.ops
-        try:
-            bounded = getattr(original_ops, "bounded", None)
-            if bounded is None:
-                raise checkpoint_refusal(MachineError("checkpoint transport cannot be bounded"),
-                                         "checkpoint_observer_unavailable")
-            transport_deadline = getattr(original_ops, "deadline", None)
-            if transport_deadline is not None:
-                deadline = min(deadline, transport_deadline)
-            run.lease.claim.ops = bounded(deadline, abort_event=abort_event)
-            try:
-                verified = placement._canonical_installed(
-                    state, verification_seconds=max(0, deadline - time.monotonic()))
-                # Release verifies again; keep this observation on this attempt
-                # before that later read can replace install_unverified.
-                run.lease.failure_verification = verification_observation(
-                    None if verified else installation_reason(state.install_unverified or "unclassified"))
-            except (RemotePlacementError, EngineError, ValueError, TypeError, KeyError, OSError) as observation_error:
-                why = getattr(observation_error, "install_unverified", None)
-                if why is None:
-                    transport_reason = getattr(observation_error, "reason", None)
-                    why = ("checkpoint_observation_interrupted" if abort_event.is_set()
-                           else "status_deadline_exhausted" if time.monotonic() >= deadline
-                           or getattr(transport_reason, "code", None) == "deadline_exceeded"
-                           else "checkpoint_observation_failed")
-                checkpoint_refusal(observation_error, why)
-                run.lease.failure_verification = verification_observation(getattr(observation_error, "reason"))
-                raise
-        finally:
-            try:
-                unreaped = getattr(run.lease.claim.ops, "unreaped_child", None)
-                if unreaped is not None:
-                    from .worker_preparation import AcquisitionUnresolvedError
-                    owner.fence_unreaped_observer(run.lease.lease, run.lease.claim.pod_id, unreaped)
-                    # The owner now holds the handle; failure release must not
-                    # discover and transfer it a second time.
-                    run.lease.claim.ops = original_ops
-                    raise checkpoint_refusal(AcquisitionUnresolvedError("bounded pod observer remains alive"),
-                                             "checkpoint_observer_unreaped")
-                run.lease.claim.ops = original_ops
-            finally:
-                owner.end_failure_observation(observer_key)
-
-        if not verified:
-            why = state.install_unverified or "unclassified"
-            raise checkpoint_refusal(MachineError("completed job has no verified canonical installation"), why)
-        expected = previous
-        if state.installed != previous:
-            try:
-                manifest = json.loads(Path(files["manifest.json"]).read_text(encoding="utf-8"))
-                payload = manifest["managed_generation_result"]
-                report = payload["evidence"]["producer"]["attempt"]["record"]["managed_engine_preparation"]
-                installed = report["installation"]
-                if (report["schema"] != "astrid.managed-engine-preparation.v1"
-                        or any(value.get("task_id") != run.task_id or value.get("attempt_id") != run.attempt_id
-                               for value in (payload, report))
-                        or not run.task_id or not run.attempt_id
-                        or installed["root"] != previous["root"]
-                        or "sha256:" + installed["recipe_sha256"] != previous["compatibility"]["recipe_digest"]):
-                    raise ValueError
-                expected = {**previous, "receipt_sha256": "sha256:" + installed["receipt_sha256"]}
-            except (KeyError, TypeError, ValueError, OSError):
-                raise checkpoint_refusal(InstallationUnverified("changed installation has no matching completed-job attestation"),
-                                         "checkpoint_attestation_missing") from None
-            if state.installed != expected:
-                raise checkpoint_refusal(InstallationUnverified("live installation differs from completed-job attestation"),
-                                         "checkpoint_attestation_mismatch")
-        # Recheck the same owner, generation and invocation after observation.
-        if time.monotonic() >= deadline:
-            run.lease.failure_verification = verification_observation(installation_reason("status_deadline_exhausted"))
-            raise checkpoint_refusal(MachineError("checkpoint observation deadline expired"),
-                                     "status_deadline_exhausted")
-        self._save_installation(owner, run.lease, preparation, {"installed": dict(expected)}, job=job)
+        control_plane.acknowledge_job(adapter.lease_owner, adapter.placement, run, files)
 
     # -- release -------------------------------------------------------------
 
@@ -1630,8 +2009,8 @@ class RunPodMachine:
                         reason = "verification_timeout"
                 else:
                     try:
-                        verified = adapter.placement._canonical_installed(
-                            lease.state, verification_seconds=remaining)
+                        verified = control_plane.verify_canonical_installation(
+                            adapter.placement, lease.state, seconds=remaining)
                     except Exception as exc:  # noqa: BLE001 - custody: any other verification failure must reach the release classifier
                         _logger.debug("Installation verification raised an error", exc_info=True)
                         from .remote_placement import InstallationReceiptChanged
@@ -1771,68 +2150,9 @@ class RunPodMachine:
 
     def _reset(self, lease: MachineLease, *, verify_deadline: float | None = None,
                paid_expiry: float | None = None) -> dict[str, Any]:
-        """The detached in-place reset of the pod's one Runtime, checkpointed like a job."""
-        import time
-
-        ops = lease.claim.ops
-        if (verify_deadline is not None and time.monotonic() >= verify_deadline) or (
-                paid_expiry is not None and self._require().lease_owner.clock() >= paid_expiry):
-            raise MachineError("failure verification exceeded the original paid limit")
-        job_id = uuid.uuid4().hex
-        self._checkpoint(lease, {"id": job_id, "state": "starting"})
-        started = ops.job_start(reset_command(run_dir=lease.run_dir, job_dir=lease.job_dir), job_id=job_id)
-        if started.get("id") != job_id:
-            raise MachineError("reset job differs from the checkpointed job custody")
-        self._checkpoint(lease, {"id": job_id, "state": "running"})
-        limit = time.monotonic() + RESET_SECONDS
-        poll = min(POLL_SECONDS, float(os.environ.get("ASTRID_MACHINE_POLL_SECONDS") or 1.0))
-        while True:
-            if (verify_deadline is not None and time.monotonic() >= verify_deadline) or (
-                    paid_expiry is not None and self._require().lease_owner.clock() >= paid_expiry):
-                raise MachineError("failure reset exceeded the original paid limit")
-            record = ops.job_poll(job_id)
-            if record.get("id") != job_id:
-                if record.get("id") is not None:
-                    raise MachineError("reset poll differs from the checkpointed job custody")
-                # An incomplete poll cannot confirm completion. Still collect
-                # fixed reset reasons from the exact folder returned at start.
-                break
-            if record.get("state") == "exited":
-                break
-            if record.get("state") in {"missing", "cancelled"}:
-                raise MachineError(f"reset job is {record.get('state')}")
-            if time.monotonic() > limit:
-                stopped = ops.job_cancel(job_id)
-                if stopped.get("id") != job_id or stopped.get("state") not in {"exited", "cancelled"}:
-                    raise MachineError("exact reset job stop could not be verified")
-                self._checkpoint(lease, {"id": job_id, "state": stopped["state"]})
-                raise MachineError(f"reset did not finish in {RESET_SECONDS:.0f}s")
-            sleep_for = poll
-            if verify_deadline is not None:
-                sleep_for = min(sleep_for, max(0, verify_deadline - time.monotonic()))
-            if paid_expiry is not None:
-                sleep_for = min(sleep_for, max(0, paid_expiry - self._require().lease_owner.clock()))
-            if sleep_for <= 0:
-                raise MachineError("failure reset exceeded the original paid limit")
-            time.sleep(sleep_for)
-        if record.get("id") == job_id:
-            self._checkpoint(lease, {"id": job_id, "state": "exited"})
-        directory = str(started.get("dir") or "")
-        stdout = ""
-        if directory:
-            _c, stdout, _e = ops.exec(f"cat {shlex.quote(directory)}/stdout", 120)
-        result = parse_reset(stdout)
-        exit_code = record.get("exit_code")
-        if (record.get("id") != job_id or type(exit_code) is not int
-                or exit_code != 0 or result.get("reset") != "ok"):
-            from .pod_reset import reset_failure_reason
-
-            safe_code = exit_code if type(exit_code) is int and 0 <= exit_code <= 255 else "unknown"
-            raise MachineError(f"pod reset failed (exit {safe_code}): {reset_failure_reason(result)}")
-        if directory:
-            ops.exec(f"rm -rf {shlex.quote(directory)}", 120)  # the agent keeps at most 128 job folders
-        lease.state.note("reset", "done", removed=result.get("removed"))
-        return result
+        """The per-job reset; ``control_plane`` owns it and its two deadlines."""
+        return control_plane.reset(self, lease, verify_deadline=verify_deadline,
+                                   paid_expiry=paid_expiry)
 
     # -- helpers -------------------------------------------------------------
 

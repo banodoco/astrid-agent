@@ -13,7 +13,17 @@ from astrid.packs.runpod import machine
 
 
 class _Ops:
-    def __init__(self, tamper=None):
+    """The pod transport the controller reads back.
+
+    The job's whole return path is its one archive (SP-4): a real pod builds
+    ``return.tar`` at the end of the run, and the controller reads the report and
+    every declared file out of it. This double serves that archive, applying
+    ``tamper`` to one archived member so the digest check is still exercised.
+    """
+
+    def __init__(self, run_root, report, tamper=None):
+        self.run_root = Path(run_root)
+        self.report = report
         self.tamper = tamper
 
     def exec(self, command, timeout):
@@ -21,9 +31,27 @@ class _Ops:
         return done.returncode, done.stdout, done.stderr
 
     def get(self, remote, local):
+        if Path(remote).name == machine.RETURN_ARCHIVE_NAME:
+            Path(local).write_bytes(self._archive())
+            return
         shutil.copyfile(remote, local)
-        if self.tamper and Path(remote).name == self.tamper:
-            Path(local).write_text("tampered")
+
+    def _archive(self) -> bytes:
+        import io
+        import tarfile
+
+        members = {machine.REPORT_NAME: self.report.encode()}
+        logs = self.run_root / "out/logs"
+        for path in sorted(p for p in logs.iterdir() if p.is_file()):
+            data = b"tampered" if self.tamper == path.name else path.read_bytes()
+            members[f"out/logs/{path.name}"] = data
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w") as archive:
+            for name, data in members.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        return buffer.getvalue()
 
 
 def _manifest(folder):
@@ -77,7 +105,7 @@ def _fixture(tmp_path, *, mark=True, far=False):
     lease = SimpleNamespace(state=_State(), timing=None, node_ids=frozenset(), node_names=frozenset())
     run = SimpleNamespace(lease=lease, job_id="j1", directory=str(job), remote_root=str(root), scratch=scratch,
                           progress=[])
-    ops = _Ops()
+    ops = _Ops(root, stdout)
     adapter = SimpleNamespace(placement=_Placement(), lease_owner=None)
     owner = machine.RunPodMachine(adapter)
     owner._checkpoint = lambda *args: None

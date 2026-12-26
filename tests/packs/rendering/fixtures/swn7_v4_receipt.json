@@ -1,0 +1,71 @@
+{
+  "plan": "136-shot-windows-and-sound",
+  "task": "SWN-7",
+  "purpose": "Verify the cut-and-mix fixture: replay the fixed SWN-2a request (V4) through commit, Checkout save/load, publish and reload, then render and compare boundary frames and the score. V7 is excluded.",
+  "recipe": {
+    "width": 160,
+    "height": 90,
+    "fps": 24,
+    "ramp": "yuv420p raw frames, frame n solid luma 24+n (U=V=128), tagged full-range bt709, encoded libx264 crf 0",
+    "ramp_luma_base": 24,
+    "ramp_frames": 72,
+    "tone": {
+      "frequency_hz": 220,
+      "duration_s": 3,
+      "volume": 0.8,
+      "codec": "pcm_s16le wav, 48 kHz (ffmpeg sine)"
+    },
+    "score": {
+      "frequency_hz": 110,
+      "duration_s": 6,
+      "volume": 0.2,
+      "codec": "pcm_s16le wav, 48 kHz (ffmpeg sine)"
+    }
+  },
+  "hashes": {
+    "media": {
+      "ramp_raw_frames_sha256": "a0e6d728163fa4d5da1ed6a250e1b8ffb32907861c2418fec8dee49eaacac394",
+      "ramp_decoded_gray_sha256": "41b301f458a60419e564cc5a20fc36d443b21cf4631f9c6e02ddf417c246ee29"
+    },
+    "projected_timing_sha256": "e0c973a5f656a22fef33c0f51ef6608857785733db59315fe7af57cc0c8522a2",
+    "informational": {
+      "note": "Recorded, not compared: ffmpeg builds generate, resample and AAC-code sound with slightly different samples. Sources are mono s16le; stems are the left channel of each one-audio-clip render, s16le 48 kHz. The test checks sound by length, onset, end, frequency and level, and the score as identical to the uncut request's score stem rendered in the same run.",
+      "ffmpeg": "ffmpeg version 6.1.1-3ubuntu5",
+      "values": {
+        "tone_decoded_s16le_sha256": "0f05445e44d5c09e513f745f1ce6a0974686646f366376b2f0eb580b9800d232",
+        "score_decoded_s16le_sha256": "21894dbbe3cc7813a3da68cf6670a794272998b919a3e58d738345e9fba3f5a5",
+        "stem_occ-a:tone-a_s16le_sha256": "3c7cb819d8eec0dbc07c14f16da2662287c052e6a4ac407a735877f84d4622c5",
+        "stem_occ-b:tone-a_s16le_sha256": "da4058a9c746de9b78c482203d00c5643d7c5065c8d958884823f906dfa892f1",
+        "stem_score_s16le_sha256": "0b452b42c3b92b65603694ad2eb507e03aa3282dceca1ed26731db4b791304bb"
+      }
+    }
+  },
+  "claims_left": [
+    "SWN-9: the ffmpeg renderer joins audio clips end to end instead of mixing them at their timeline positions (full mix 11.5 s of audio under 5.5 s of picture); Lead ruling https://github.com/banodoco/astrid-dev/issues/4341#issuecomment-7674481289, issue https://github.com/banodoco/astrid-dev/issues/4612. SWN-7 proves the cut per stem and asserts nothing about the final mix; the final-mix checks (u2 ends at frame 132, [132,144) holds the score alone, an overlap test) move to SWN-9.",
+    "SWN-8: whether the Remotion path sums clips.",
+    "TF-1: installed edit, retry and undo; TF-1 must hear the full mix on the installed build."
+  ],
+  "expected": {
+    "fps": 24,
+    "u1_frames": [
+      0,
+      72
+    ],
+    "u2_frames": [
+      72,
+      132
+    ],
+    "score_frames": [
+      0,
+      144
+    ],
+    "rendered_frame_count": 144,
+    "rendered_luma_tolerance": 1,
+    "frames": {
+      "71": 95,
+      "72": 24,
+      "131": 83,
+      "132": "black"
+    }
+  }
+}

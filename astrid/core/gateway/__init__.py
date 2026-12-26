@@ -44,7 +44,7 @@ from astrid.core.gateway.help import (
     _print_product_help,
     _product_help_text,
 )
-from astrid.version import ASTRID_VERSION
+from astrid.version import ASTRID_VERSION, version_line
 
 from . import dispatch as _gateway_dispatch
 
@@ -69,6 +69,42 @@ SPRINT1_UNBOUND_ALLOWLIST_CONTRACT: tuple[tuple[str, ...], ...] = (
 )
 
 
+_DOCUMENTATION_FIRST_WORDS = frozenset({"-h", "--help", "--version", "help"})
+_HELP_FLAGS = frozenset({"-h", "--help"})
+
+
+def _documentation_only(raw: list[str]) -> bool:
+    """Whether this invocation only prints documentation.
+
+    Help is documentation and never requires a session, a family handler or a
+    discovered pack route, so its path must not pay for the pack stack
+    (Plan 54 ``SP-27``).
+    """
+    if not raw:
+        return True
+    if raw[0] in _DOCUMENTATION_FIRST_WORDS:
+        return True
+    return any(arg in _HELP_FLAGS for arg in raw[1:])
+
+
+def _pack_discovery_scope(raw: list[str]):
+    """Cache pack discovery for a dispatching call; skip it for documentation.
+
+    A documentation-only invocation renders from parsers and the static product
+    surface, so importing ``astrid.core.pack.discovery`` (about 0.25 s) would be
+    pure start-up cost.
+    """
+    from contextlib import nullcontext
+
+    if _documentation_only(raw):
+        return nullcontext()
+    try:
+        from astrid.core.pack.discovery import pack_discovery_scope
+    except ModuleNotFoundError:  # the stdlib-only installer bootstrap has no pack dependencies
+        return nullcontext()
+    return pack_discovery_scope()
+
+
 def main(argv: list[str] | None = None, *, started_at: float | None = None) -> int:
     global _MAIN_CALLS
     entry = time.monotonic()
@@ -85,13 +121,14 @@ def main(argv: list[str] | None = None, *, started_at: float | None = None) -> i
     marks = _STARTUP_MARKS.get()
     token = _STARTUP_MARKS.set(marks if marks is not None else (entry, "command entry", None, None))
     try:
-        try:
-            from astrid.core.pack.discovery import pack_discovery_scope
-        except ModuleNotFoundError:  # the stdlib-only installer bootstrap has no pack dependencies
-            from contextlib import nullcontext as pack_discovery_scope
-
-        with pack_discovery_scope():
-            return _main_impl(raw)
+        with _pack_discovery_scope(raw):
+            result = _main_impl(raw)
+            # Flush now so a reader that closed stdout (for example
+            # `astrid --help | head -3`) raises BrokenPipeError here, inside
+            # the handler below, instead of at interpreter exit.
+            if sys.stdout is not None:
+                sys.stdout.flush()
+            return result
     except SystemExit as exc:
         # Product-family argparse parsers use SystemExit for their normal
         # command-line result. Normalize only integer/empty exit codes at the
@@ -104,6 +141,15 @@ def main(argv: list[str] | None = None, *, started_at: float | None = None) -> i
         raise
     except AstridError as exc:
         return render_astrid_error(exc)
+    except BrokenPipeError:
+        # The reader closed stdout (for example `astrid status | head -3`): this is not a bug. Point stdout at
+        # devnull so the interpreter's exit-time flush cannot raise the same error again.
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+        return 0
     except Exception as exc:  # noqa: BLE001
         bug = wrap_degraded_error(
             exc,
@@ -148,7 +194,7 @@ def _main_impl(raw: list[str]) -> int:
         _print_product_help()
         return 0
     if first_arg == "--version":
-        print(f"astrid/{ASTRID_VERSION}")
+        print(version_line(ASTRID_VERSION))
         return 0
     # Reserved install/status commands sit outside the long-standing seven
     # gateway families so pack discovery cannot claim them and product-family
@@ -174,9 +220,19 @@ def _dispatch(raw: list[str]) -> int:
 
 
 def _configure_process_control() -> None:
-    from astrid.core.execution.platform_helpers import configure_process_control_from_install
+    try:
+        from astrid.core.execution.platform_helpers import configure_process_control_from_install
 
-    configure_process_control_from_install()
+        configure_process_control_from_install()
+    except ModuleNotFoundError as exc:
+        # Runtime absent (e.g. `python -S`): process-control configuration is
+        # best-effort for a missing Runtime, and command dispatch reports the
+        # missing dependency in its structured diagnostic instead.
+        name = exc.name or ""
+        if name == "runtime_protocol" or name.startswith("runtime_protocol."):
+            return
+        raise
+
 
 
 if __name__ == "__main__":

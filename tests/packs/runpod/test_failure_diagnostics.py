@@ -41,8 +41,9 @@ def emit(tmp_path, raw, graph_body=None):
     job = tmp_path / 'job.json'
     job.write_text(json.dumps({'execution': {'source': str(graph)}}))
     command = rm.generation_command('cpu-image', '/fake/run', mode='t2i')
-    # Execute the exact producer projection shipped in the failed-job branch.
-    branch = command.split('if [ $rc -ne 0 ]; then ', 1)[1].split('; exit $rc; fi', 1)[0]
+    # Execute the exact producer projection shipped in the failed-job branch (SP-4:
+    # the failure branch, the success branch, one return archive, then ``exit $rc``).
+    branch = command.split('if [ $rc -ne 0 ]; then ', 1)[1].split(' | pod_mark; fi', 1)[0]
     argv = shlex.split(branch)
     argv[0], argv[-2], argv[-1] = sys.executable, str(path), str(job)
     result = subprocess.run(argv, capture_output=True, text=True, check=True)
@@ -626,15 +627,26 @@ def test_pinned_https_receipt_read_stops_at_scoped_deadline(tmp_path, monkeypatc
 
 @pytest.mark.parametrize('exit_code', [2, SENTINEL])
 def test_fetch_surfaces_only_fixed_diagnostic_and_safe_exit(tmp_path, exit_code):
+    import io
+    import tarfile
+
     stdout = emit(tmp_path, json.dumps({'error': {'code': 'download_failed', 'message': SENTINEL}}).encode())
     calls = []
     class Ops:
         def job_poll(self, job):
             return {'state': 'exited', 'exit_code': exit_code}
-        def exec(self, command, timeout):
-            calls.append(command)
-            return 0, stdout, SENTINEL
+        def get(self, remote, local):
+            # SP-4: the job's whole return path is the one archive it built; the
+            # report the archive carries is the only source of the diagnostic.
+            calls.append(remote)
+            buffer, payload = io.BytesIO(), stdout.encode()
+            with tarfile.open(fileobj=buffer, mode='w') as archive:
+                info = tarfile.TarInfo(rm.REPORT_NAME)
+                info.size = len(payload)
+                archive.addfile(info, io.BytesIO(payload))
+            Path(local).write_bytes(buffer.getvalue())
     run = SimpleNamespace(job_id='fake-job', directory='/fake/job', progress=[],
+                          scratch=tmp_path / 'scratch', remote_root='/fake/run',
                           lease=SimpleNamespace(state=None, claim=SimpleNamespace(ops=Ops())))
     machine = rm.RunPodMachine(SimpleNamespace(placement=None))
     machine._checkpoint = lambda *args: None
@@ -643,9 +655,8 @@ def test_fetch_surfaces_only_fixed_diagnostic_and_safe_exit(tmp_path, exit_code)
     assert str(caught.value) == ('remote generation failed (exit '
         + ('2' if exit_code == 2 else 'unknown') + '; category=model; code=download_failed)')
     assert SENTINEL not in str(caught.value)
-    # The tail carries no logs marker, so exactly one bounded marker read follows it.
-    assert calls == [f'tail -c {fd.MAX_FRAME_BYTES + 1} /fake/job/stdout',
-                     f"grep -a '^{rm.LOGS_MANIFEST_MARK}' /fake/job/stdout | tail -n 1"]
+    # One archive exchange and nothing else: no per-file read and no read-back exec.
+    assert calls == [f'/fake/run/{rm.RETURN_ARCHIVE_NAME}']
     assert run.lease.failure_logs == {'unavailable': 'not_reported'}
 
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -281,3 +283,81 @@ def test_generate_preserves_explicit_download_timeout_and_optional_seed(catalog,
     }, tmp_path / "out")
     assert result.seed_used == 0
     assert client.get_bytes.call_args.kwargs["timeout"] == 1800
+
+
+def test_flux_dev_t2i_offline_submit_poll_and_media_digest(catalog, tmp_path, monkeypatch):
+    """Real catalogue + FalBackend.generate + fal_submit_and_poll, offline.
+
+    HTTP is intercepted at the HttpClient transport seam: every request must
+    match an expected submit, poll, or synthetic-media URL, and anything
+    else raises. Only the dummy credential below is ever presented.
+    """
+    dummy_key = "dummy-fal-key-offline-fixture"
+    monkeypatch.setattr(
+        fal, "load_provider_key", lambda provider, env_file=None: dummy_key
+    )
+    entry, mode_spec = catalog.get_by_mode("flux-dev", "t2i")
+    assert mode_spec.backends["cloud"].endpoint == "fal-ai/flux/dev"
+
+    request_id = "flux-dev-offline-request-1"
+    submit_url = "https://queue.fal.run/fal-ai/flux/dev"
+    status_url = f"https://queue.fal.run/fal-ai/flux/dev/requests/{request_id}/status"
+    response_url = f"https://queue.fal.run/fal-ai/flux/dev/requests/{request_id}"
+    media_url = "https://cdn.example/flux-dev-offline.png"
+    media_bytes = b"\x89PNG\r\n\x1a\nsynthetic-flux-dev-offline-media"
+    calls: list[dict] = []
+
+    def transport(request):
+        calls.append({
+            "method": request.method,
+            "url": request.full_url,
+            "authorization": request.get_header("Authorization"),
+            "body": json.loads(request.data.decode("utf-8")) if request.data else None,
+        })
+        if request.method == "POST" and request.full_url == submit_url:
+            return 200, json.dumps({
+                "request_id": request_id,
+                "status_url": status_url,
+                "response_url": response_url,
+            }).encode("utf-8")
+        if request.method == "GET" and request.full_url == status_url:
+            return 200, json.dumps({"status": "COMPLETED"}).encode("utf-8")
+        if request.method == "GET" and request.full_url == response_url:
+            return 200, json.dumps({"images": [{"url": media_url}]}).encode("utf-8")
+        if request.method == "GET" and request.full_url == media_url:
+            return 200, media_bytes
+        raise AssertionError(
+            f"unexpected offline request: {request.method} {request.full_url}"
+        )
+
+    offline_client = HttpClient(transport=transport)
+    result = fal.FalBackend(client=offline_client).generate(entry, "t2i", {
+        "prompt": "a serene mountain lake at dawn",
+        "seed": 42,
+        "count": 1,
+        "size": "1024x1024",
+        "guidance_scale": 3.5,
+        "steps": 20,
+    }, tmp_path / "out")
+
+    submits = [call for call in calls if call["method"] == "POST"]
+    assert len(submits) == 1
+    assert submits[0]["url"] == submit_url
+    assert submits[0]["authorization"] == f"Key {dummy_key}"
+    assert submits[0]["body"] == {
+        "prompt": "a serene mountain lake at dawn",
+        "seed": 42,
+        "image_size": "1024x1024",
+        "guidance_scale": 3.5,
+        "num_inference_steps": 20,
+    }
+    polls = [call for call in calls if call["url"] in (status_url, response_url)]
+    assert [call["url"] for call in polls] == [status_url, response_url]
+    assert all(request_id in call["url"] for call in polls)
+    assert result.request_id == request_id
+    assert result.model_actual == "fal-ai/flux/dev"
+    assert result.source_urls == [media_url]
+    assert len(result.image_paths) == 1
+    assert hashlib.sha256(result.image_paths[0].read_bytes()).hexdigest() == (
+        hashlib.sha256(media_bytes).hexdigest()
+    )

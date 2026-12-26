@@ -9,6 +9,7 @@ Features are validated per-mode.
 
 from __future__ import annotations
 
+from astrid.core.model_catalog.schema import BackendSpec, ModeSpec, ModelEntry
 from astrid.pack_api import AstridError
 from astrid.pack_api import guard_canonical_entrypoint
 from astrid.core.pack.entrypoint import warn_if_unledgered
@@ -52,6 +53,7 @@ from astrid.packs.generation.shared._common import (
     _drop_unsupported,
     _feature_is_missing,
     _load_prompts,
+    _managed_step_from_environment,
     _manifest_path_for_run_dir,
     _normalise_prompts,
     _resolve_seed,
@@ -227,6 +229,35 @@ def _resolve_codex_availability(
     )
 
 
+def _codex_entry(mode_name: str) -> tuple[ModelEntry, ModeSpec]:
+    """Catalog-free entry for Codex execution.
+
+    Codex drives its own ``image_generation`` tool, so no catalog
+    ``(model, mode)`` cell selects anything: ``codex_model`` (when given)
+    is the Codex model, and the backend reports the model it actually
+    used. The entry therefore carries no catalog id, and receipts built
+    from it record no catalog model.
+    """
+    requires = ("prompt",) if mode_name == "t2i" else ("prompt", "image_ref")
+    supports = tuple(dict.fromkeys([
+        *_IMAGE_CLI_FEATURES,
+        "timeout",
+        "reasoning",
+        "quality",
+        "background",
+        "style_ref",
+        "brand_ref",
+        "codex_model",
+        "diagnostics_retention_seconds",
+    ]))
+    mode_spec = ModeSpec(
+        supports=supports,  # type: ignore[arg-type]
+        requires=requires,  # type: ignore[arg-type]
+        backends={"codex": BackendSpec(endpoint="codex/gpt-image")},
+    )
+    return ModelEntry(id="", modality="image", modes={mode_name: mode_spec}), mode_spec
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -257,8 +288,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--model",
-        required=True,
-        help="Model ID from the registry (e.g. 'z-image', 'flux-dev').",
+        required=False,
+        default=None,
+        help="Model ID from the registry (e.g. 'z-image', 'flux-dev'). "
+        "Required except for --execution codex, where a catalog model is "
+        "ignored (with a warning); use --codex-model for the Codex model.",
     )
     p.add_argument("--codex-model", default=None)
     p.add_argument("--reasoning", choices=("low", "medium", "high", "xhigh"), default="high")
@@ -445,23 +479,64 @@ def generate_core(
             recovery_command="ensure generation backend packages are installed and retry",
         ) from exc
 
-    # --- load registry -------------------------------------------------------
-    try:
-        registry = ModelRegistry.load_default()
-    except Exception as exc:
-        raise AstridError(
-            f"Failed to load model registry: {exc}",
-            recovery_command="ensure model registry packages are installed and retry",
-        ) from exc
+    # Codex needs no catalog model: a supplied one is ignored (warned and
+    # kept out of every receipt), unless a shot recipe binds a catalog
+    # model, in which case the catalog entry is still resolved for recipe
+    # validation below.
+    is_codex = args.execution == CODEX_BACKEND_ID
+    recipe = getattr(args, "shot_generation_recipe", None)
+    catalog_free_codex = is_codex and recipe is None
+    warnings: list[dict[str, str]] = []
+    if catalog_free_codex and args.model:
+        ignored = args.model
+        logger.warning(
+            "ignoring catalog model %r for Codex execution; "
+            "use --codex-model to select the Codex model",
+            ignored,
+        )
+        warnings.append({
+            "feature": "model",
+            "reason": (
+                "ignored for Codex execution: a catalog model is not a "
+                "Codex model; use codex_model instead"
+            ),
+        })
 
-    # --- validate (model, mode) pair exists ----------------------------------
-    try:
-        entry, mode_spec = registry.get_by_mode(args.model, mode_name)
-    except KeyError as exc:
-        raise AstridError(
-            f"Error: {exc}",
-            recovery_command="check available models and modes with --help and retry with a valid (model, mode) pair",
-        ) from exc
+    registry = None
+    if catalog_free_codex:
+        entry, mode_spec = _codex_entry(mode_name)
+    else:
+        if not args.model:
+            if is_codex and recipe is not None:
+                raise AstridError(
+                    "shot_generation_recipe with Codex execution requires "
+                    "a catalog --model bound by the recipe",
+                    recovery_command="supply --model matching the recipe, or omit the recipe for a catalog-free Codex request",
+                )
+            raise AstridError(
+                "--model is required for this execution",
+                recovery_command="supply a catalog model ID, or use --execution codex for a catalog-free Codex request",
+            )
+        # --- load registry ---------------------------------------------------
+        try:
+            registry = ModelRegistry.load_default()
+        except Exception as exc:
+            raise AstridError(
+                f"Failed to load model registry: {exc}",
+                recovery_command="ensure model registry packages are installed and retry",
+            ) from exc
+
+        # --- validate (model, mode) pair exists ------------------------------
+        try:
+            entry, mode_spec = registry.get_by_mode(args.model, mode_name)
+        except KeyError as exc:
+            raise AstridError(
+                f"Error: {exc}",
+                recovery_command="check available models and modes with --help and retry with a valid (model, mode) pair",
+            ) from exc
+    # Receipts never record a catalog model for Codex execution.
+    receipt_model = "" if is_codex else entry.id
+    display_model = entry.id or "codex"
 
     if args.execution == "openai":
         from astrid.core.generation.backends.openai import OpenAIBackend
@@ -505,10 +580,8 @@ def generate_core(
             CLOUD_UNIFIED_EDIT_STORAGE_POLICY.version: CLOUD_UNIFIED_EDIT_STORAGE_POLICY,
         }[bounded_profile]
 
-    warnings: list[dict[str, str]] = []
     dropped_features: list[str] = []
     _resolve_codex_availability(args)
-    recipe = getattr(args, "shot_generation_recipe", None)
     if recipe is not None:
         validate_shot_generation_recipe(
             recipe,
@@ -518,7 +591,7 @@ def generate_core(
             resolved_settings=vars(args),
         )
     # --- check backend availability for --execution --------------------------
-    if not registry.backend_available(args.model, mode_name, args.execution):
+    if not catalog_free_codex and not registry.backend_available(args.model, mode_name, args.execution):
         available = ", ".join(_available_backend_ids(mode_spec))
         raise AstridError(
             f"model {args.model!r} mode {mode_name!r} has no "
@@ -571,7 +644,7 @@ def generate_core(
 
     # --- load prompts --------------------------------------------------------
     if args.prompts_file:
-        prompts = _load_prompts(args.prompts_file, args.model, mode_name)
+        prompts = _load_prompts(args.prompts_file, entry.id, mode_name)
     else:
         # Prompt-less modes (e.g. upscale) do not require --prompt; the
         # model entry declares that via its `requires` list.
@@ -580,7 +653,7 @@ def generate_core(
                 "either --prompt or --prompts-file is required",
                 recovery_command="provide --prompt 'your text' or --prompts-file path/to/prompts.jsonl",
             )
-        prompts = [{"prompt": args.prompt, "model": args.model}]
+        prompts = [{"prompt": args.prompt, "model": entry.id}]
 
     # --- build adapter (dispatch through BackendAdapter) -------------
     adapter = _create_backend_adapter(
@@ -588,6 +661,8 @@ def generate_core(
         args.execution,
         env_file=args.env_file,
     )
+    # A host-admitted managed operation binds its provider call ID durably here.
+    managed = _managed_step_from_environment()
 
     # --- resolve image_ref path (for manifest tracking) ----------------------
     image_ref_resolved: str | None = None
@@ -639,8 +714,8 @@ def generate_core(
             prompt_text = prompt_entry["prompt"]
 
             # Per-entry model override — re-validate (model, mode, backend)
-            entry_override_model: str = prompt_entry.get("model", args.model)
-            if entry_override_model != args.model:
+            entry_override_model: str = prompt_entry.get("model", entry.id)
+            if not catalog_free_codex and entry_override_model != args.model:
                 # Mode field already validated in _normalise_prompts
                 # (FLAG-004): skip row with warning if override fails validation
                 skip_reason: str | None = None
@@ -675,7 +750,7 @@ def generate_core(
                 _check_required(
                     mode_spec,
                     mode_name,
-                    entry.id,
+                    entry.id or display_model,
                     requested_params,
                 )
             except SystemExit as exc:
@@ -687,7 +762,7 @@ def generate_core(
             params, extra_warns, extra_drops = _drop_unsupported(
                 mode_spec,
                 mode_name,
-                entry.id,
+                entry.id or display_model,
                 requested_params,
             )
             if args.execution == CODEX_BACKEND_ID:
@@ -703,11 +778,11 @@ def generate_core(
         else:
             prompt_text = args.prompt
             requested_params = _build_requested_params(args, prompt_text=prompt_text)
-            _check_required(mode_spec, mode_name, entry.id, requested_params)
+            _check_required(mode_spec, mode_name, entry.id or display_model, requested_params)
             params, extra_warns, extra_drops = _drop_unsupported(
                 mode_spec,
                 mode_name,
-                entry.id,
+                entry.id or display_model,
                 requested_params,
             )
             if args.execution == CODEX_BACKEND_ID:
@@ -768,12 +843,14 @@ def generate_core(
             bounded_policy = None
 
         # --- dispatch to adapter ------------------------------------
+        dispatch = {"managed": managed} if managed is not None else {}
         try:
             result: GenerationResult = adapter.generate(
                 entry=entry,
                 mode=mode_name,
                 params=params,
                 out_dir=images_dir,
+                **dispatch,
             )
             generated_paths.extend(result.image_paths)
 
@@ -784,12 +861,13 @@ def generate_core(
                 _embed_fields: dict[str, str] = {
                     "prompt": prompt_text or getattr(args, "prompt", ""),
                     "negative_prompt": getattr(args, "negative_prompt", None) or "",
-                    "model": entry.id,
                     "model_actual": result.model_actual,
                     "seed": str(seed),
                     "request_id": result.request_id or "",
                     "created": datetime.now(timezone.utc).isoformat(),
                 }
+                if receipt_model:
+                    _embed_fields["model"] = receipt_model
                 if params.get("loras"):
                     _embed_fields["loras"] = str(params["loras"])
                 embed_png_text(img_path, _embed_fields)
@@ -842,6 +920,7 @@ def generate_core(
                     )
                     inputs, request = _build_inputs_request(
                         args, entry, mode_name, manifest_seed, prompt_text, image_ref_resolved,
+                        receipt_model=receipt_model,
                     )
                     manifest = build_generation_manifest(
                         kind="generation.generate_image",
@@ -850,7 +929,7 @@ def generate_core(
                         created=datetime.now(timezone.utc).isoformat(),
                         warnings=warnings,
                         modality=entry.modality,
-                        model=entry.id,
+                        model=receipt_model,
                         mode_used=mode_name,
                         model_actual=model_actual,
                         execution=args.execution,
@@ -892,6 +971,7 @@ def generate_core(
     )
     inputs, request = _build_inputs_request(
         args, entry, mode_name, manifest_seed, prompt_text, image_ref_resolved,
+        receipt_model=receipt_model,
     )
     manifest = build_generation_manifest(
         kind="generation.generate_image",
@@ -900,7 +980,7 @@ def generate_core(
         created=datetime.now(timezone.utc).isoformat(),
         warnings=warnings,
         modality=entry.modality,
-        model=entry.id,
+        model=receipt_model,
         mode_used=mode_name,
         model_actual=model_actual,
         execution=args.execution,
@@ -953,6 +1033,8 @@ def _build_inputs_request(
     seed: int,
     prompt_text: str | None,
     image_ref_resolved: str | None,
+    *,
+    receipt_model: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build inputs and request dicts for the image generation manifest."""
     requested_prompt = prompt_text or getattr(args, "prompt", None)
@@ -966,13 +1048,15 @@ def _build_inputs_request(
         "image_ref_resolved": image_ref_resolved,
     }
     inputs: dict[str, Any] = {
-        "model": entry.id,
         "mode": mode_name,
         "execution": args.execution,
         "prompt": requested_prompt,
         "seed": seed,
         "count": max(1, args.count or 1),
     }
+    model_for_receipt = receipt_model if receipt_model is not None else entry.id
+    if model_for_receipt:
+        inputs["model"] = model_for_receipt
     for key in ("negative_prompt", "size", "image_ref", "mask_ref", "strength", "guidance_scale", "steps"):
         val = getattr(args, key, None)
         if val is not None:

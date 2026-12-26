@@ -51,8 +51,10 @@ def test_installed_module_generate_subprocesses(tmp_path):
         "  def __init__(self, values): self.values = values\n"
         "  def to_dict(self): return self.values\n"
         "def image(self, **kwargs):\n"
-        "  if kwargs['placement'].startswith('http'):\n"
-        "    urlopen(kwargs['placement'] + '/system_stats', timeout=5).read()\n"
+        "  placement = kwargs['placement']\n"
+        "  endpoint = placement.get('endpoint') if isinstance(placement, dict) else placement\n"
+        "  if isinstance(endpoint, str) and endpoint.startswith('http'):\n"
+        "    urlopen(endpoint + '/system_stats', timeout=5).read()\n"
         "  return Result({'entry': kwargs['entry'], 'target': kwargs['placement'], 'dry_run': kwargs['dry_run']})\n"
         "type(generate).image = image\n"
         "cli._open_client = lambda: nullcontext(object())\n"
@@ -66,7 +68,7 @@ def test_installed_module_generate_subprocesses(tmp_path):
             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
         )
         assert dry.returncode == 0, dry.stdout + dry.stderr
-        assert json.loads(dry.stdout) == {"dry_run": True, "entry": "z-image", "target": "managed"}
+        assert json.loads(dry.stdout) == {"dry_run": True, "entry": "z-image", "target": {"kind": "local"}}
 
         url = f"http://127.0.0.1:{server.server_port}"
         live = subprocess.run(
@@ -75,7 +77,7 @@ def test_installed_module_generate_subprocesses(tmp_path):
             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
         )
         assert live.returncode == 0, live.stdout + live.stderr
-        assert json.loads(live.stdout) == {"dry_run": False, "entry": "z-image", "target": url}
+        assert json.loads(live.stdout) == {"dry_run": False, "entry": "z-image", "target": {"kind": "attached", "endpoint": url}}
         assert hits == ["/system_stats"]
     finally:
         server.shutdown()

@@ -386,8 +386,14 @@ def _generation_controls(*, engine, consent):
             selected = canonical_engine(engine)
         except ValueError as exc:
             raise GenerationInputError(str(exc)) from exc
-        if selected != 'comfyui':
-            raise GenerationInputError('Phase 1 target generation supports only comfyui')
+        # Plan 12 E1: an engine is valid when an admitted generation.engine implements it.
+        from astrid.core.generation.entries import DuplicateEngineError, engine_table
+        try:
+            table = engine_table()
+        except DuplicateEngineError as exc:
+            raise GenerationInputError(str(exc)) from exc
+        if not callable(getattr(table.get(selected), 'execute', None)):
+            raise GenerationInputError(f'no admitted generation.engine contribution implements {selected!r}')
     from astrid.core.generation.consent import consent_scope
     if not isinstance(consent, (tuple, list)):
         raise GenerationInputError('consent must be a sequence of user_env or code=<token> choices; rent with `astrid machines claim`')
@@ -399,6 +405,22 @@ def _generation_controls(*, engine, consent):
     return {name: value for name, value in
             (('engine', engine), ('consent', tuple(consent)))
             if value is not None and value != ()}
+def _refuse_unbindable_engine(engine, *, site):
+    """Refuse an engine override a ComfyUI-only path cannot bind (Plan 12 E1).
+
+    ``launch``, ``describe`` and a workflow with no explicit target address the
+    local or RunPod ComfyUI owner directly, so an admitted engine other than
+    ``comfyui`` must fail here, before any work, rather than be silently dropped
+    and run on ComfyUI. ``engine`` is already canonical and admitted by
+    ``_generation_controls``.
+    """
+    if engine is None:
+        return
+    from astrid.core.generation.targets import canonical_engine
+    selected = canonical_engine(engine)
+    if selected != 'comfyui':
+        raise GenerationInputError(
+            f"{site} implements only 'comfyui'; the {selected!r} engine cannot be bound here")
 
 
 def _runpod_preferences(client):
@@ -1069,8 +1091,14 @@ def _resolve_execution(
     explicit_execution: str | None,
     *,
     model: str,
+    engine: str | None = None,
 ) -> str:
-    """Validate or infer the execution backend for *(model, mode)*."""
+    """Validate or infer the execution backend for *(model, mode)*.
+
+    ``engine`` names a local ComfyUI engine, so it is only meaningful for the
+    ``local`` route: a managed operation runs on its provider and is refused
+    here rather than silently dropping the selection.
+    """
     mode_spec = model_entry.modes.get(mode)
     if mode_spec is None:
         available_modes = ", ".join(sorted(model_entry.modes))
@@ -1092,7 +1120,8 @@ def _resolve_execution(
                 f"model {model!r} mode {mode!r}. "
                 f"Available: {', '.join(sorted(backend_ids))}"
             )
-        return explicit_execution
+        resolved = explicit_execution
+        return _refuse_engine_for_managed(resolved, model=model, mode=mode, engine=engine)
 
     inference_backend_ids = [
         backend_id for backend_id in backend_ids if backend_id != "codex"
@@ -1100,13 +1129,54 @@ def _resolve_execution(
     if "local" in inference_backend_ids:
         return "local"
     if len(inference_backend_ids) == 1:
-        return inference_backend_ids[0]
+        return _refuse_engine_for_managed(
+            inference_backend_ids[0], model=model, mode=mode, engine=engine,
+        )
 
     raise CapabilityValidationError(
         f"Ambiguous execution for model {model!r} mode {mode!r}. "
         f"Available backends: {', '.join(sorted(backend_ids))}. "
         f"Please specify one explicitly via the 'execution' parameter."
     )
+
+
+def _refuse_engine_for_managed(
+    execution: str, *, model: str, mode: str, engine: str | None,
+) -> str:
+    """Return *execution*, refusing an engine selection that names another route.
+
+    An engine selects the local ComfyUI engine that runs a workflow. A managed
+    operation (or Codex) runs on its provider instead, so an engine flag cannot
+    be honoured there: it is refused before any contact rather than dropped.
+    """
+    if engine is None or execution == "local":
+        return execution
+    raise CapabilityValidationError(
+        f"entry {model!r} mode {mode!r} declares execution {execution!r}; "
+        "an engine selects the local ComfyUI route",
+        details={"entry": model, "mode": mode, "execution": execution, "engine": engine,
+                 "valid_executions": ["local"]},
+    )
+
+
+CODEX_EXECUTION = "codex"
+
+
+def _codex_catalog_free_entry(mode: str) -> Any:
+    """The catalog-free entry for ``execution='codex'``.
+
+    Codex drives its own ``image_generation`` tool, so no catalog ``(model, mode)``
+    cell selects anything and a catalog model is not a Codex model. The entry
+    therefore carries no catalog id, and receipts built from it record no catalog
+    model. It exists only to declare the Codex backend for ``mode`` so execution
+    resolution and admission run without a model.
+    """
+    from astrid.core.model_catalog.schema import BackendSpec, ModelEntry, ModeSpec
+
+    mode_spec = ModeSpec(
+        backends={CODEX_EXECUTION: BackendSpec(endpoint="codex/gpt-image")},
+    )
+    return ModelEntry(id="", modality="image", modes={mode: mode_spec})
 
 
 def _resolve_invoke_destination(
@@ -1613,6 +1683,7 @@ class GenerationFacade:
         from astrid.core.generation.target_launch import launch_target
 
         _generation_controls(engine=engine, consent=consent)
+        _refuse_unbindable_engine(engine, site='launch')
         from astrid.core.generation.placement import is_runpod_placement
         if is_runpod_placement(placement):
             raise GenerationInputError('launch requires a selected local human ComfyUI')
@@ -1765,6 +1836,7 @@ class GenerationFacade:
         from astrid.core.generation.entries import describe_entry, describe_workflow
         if placement is not None:
             _generation_controls(engine=engine, consent=())
+            _refuse_unbindable_engine(engine, site='a RunPod target describe')
             from astrid.core.generation import placement as placements
             resolved = placements.validate_placement(placements.resolve_placement(
                 placements.request_from_selector(placement), client=client))
@@ -1792,6 +1864,14 @@ class GenerationFacade:
             return description
         if bool(entry) == bool(workflow):
             raise GenerationInputError('describe requires an entry or a workflow')
+        if entry:
+            from astrid.core.generation.entries import describe_grouped
+            try:
+                grouped = describe_grouped(entry, mode, client=client)
+            except ValueError as exc:
+                raise GenerationInputError(str(exc)) from exc
+            if grouped is not None:
+                return grouped
         return describe_entry(entry, mode=mode) if entry else describe_workflow(Path(workflow), mode=mode)
 
     @_generation_boundary
@@ -1990,6 +2070,7 @@ class GenerationFacade:
                     timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
                     check_binaries=check_binaries, python_exec=python_exec,
                     verbose=verbose, argv=argv, **controls)
+        _refuse_unbindable_engine(engine, site='a workflow with no explicit target')
         if inputs is not None:
             raise GenerationInputError('workflow inputs require an explicit target')
         if placement_policy is not None:
@@ -2047,9 +2128,13 @@ class GenerationFacade:
         job_dirs: list[Path] = []
         state = _WorkflowAdmissionState()
         try:
-            if "_admitted" not in kwargs and not kwargs["dry_run"]:
-                kwargs["_admitted"] = _admit_generation_placement(
-                    kwargs["placement"], dry_run=kwargs["dry_run"], client=kwargs.get("client"),
+            # ``dry_run`` and ``placement`` are optional for direct callers (for
+            # example the pack handle tests), so read them with ``.get`` and admit
+            # a placement only when one was actually supplied.
+            admitted = kwargs.get("_admitted")
+            if admitted is None and not kwargs.get("dry_run", False) and kwargs.get("placement") is not None:
+                admitted = kwargs["_admitted"] = _admit_generation_placement(
+                    kwargs["placement"], dry_run=kwargs.get("dry_run", False), client=kwargs.get("client"),
                     project_root=kwargs.get("project_root"), extra_pack_roots=kwargs.get("extra_pack_roots", ()))
             if kwargs.get("model") is not None:
                 discovery = kwargs.get("_discovery")
@@ -2060,7 +2145,7 @@ class GenerationFacade:
                         row, kwargs.get("inputs") or {}, kwargs, job_dirs, state))
             else:
                 kwargs["_admission_state"] = state
-            if not kwargs["dry_run"] and kwargs["_admitted"].contribution is not None:
+            if not kwargs.get("dry_run", False) and admitted is not None and admitted.contribution is not None:
                 # The local preflight and the live call share placement, selected entry and engine.
                 kwargs["_preview"] = self._generate_on_target_impl(
                     _job_dirs=job_dirs, **{**kwargs, "dry_run": True})
@@ -2087,6 +2172,7 @@ class GenerationFacade:
         _admitted: Any = None,
         _preview: Mapping[str, Any] | None = None,
         _discovery: Any = None,
+        _selection: Mapping[str, Any] | None = None,
         **controls: Any,
     ) -> Any:
         """Bind a catalog template and admit it through the workflow facade.
@@ -2109,9 +2195,16 @@ class GenerationFacade:
             require_generation_target_readiness,
             select_generation_target,
         )
+        from astrid.packs.generation.extensions.points.machine_protocol import MAX_LIFETIME_S
 
         requested_align = controls.pop('align', None)  # None: not asked for; RunPod then aligns, local checks
         align = _align_mode(requested_align or 'check')
+        requested_engine = controls.pop('engine', None)  # canonical and admitted by _generation_controls
+        if requested_engine is not None:
+            from astrid.core.generation.targets import canonical_engine
+            requested_engine = canonical_engine(requested_engine)
+            if _preview is not None and _preview["target"]["engine"] != requested_engine:
+                raise GenerationInputError("the selected generation engine changed after preview")
 
         if execution not in {None, "local"}:
             raise CapabilityValidationError(
@@ -2141,12 +2234,29 @@ class GenerationFacade:
             discovery = workflow_entries._EntryDiscovery(load_registry=None if scoped else lambda: registry)
         settings_snapshot = generation_settings.read(controls.get('client'))
         automatic = model is None and workflow_entry is None
-        pinned, preferred = generation_defaults.dispatch_ids(
+        pinned_owner, preferred = generation_defaults.dispatch_ids(
             modality, mode, settings_snapshot, discovery=discovery, automatic=automatic,
         )
+        pinned = pinned_owner[1] if pinned_owner is not None else None
+        preferred_ids = tuple(entry for _, entry in preferred)
+
+        def owned(candidate: Any, pack: str | None) -> bool:
+            """Whether the candidate is the one the qualified owner ``pack`` names.
+
+            A catalog, saved or ready entry has no contributing pack, and ``vibecomfy`` is the
+            label a pin gives any workflow row; both match. A contributed row matches only its pack,
+            so a second pack that offers the same short id is never taken for the pinned owner.
+            """
+            if pack is None or candidate[0] == "catalog":
+                return True
+            owner = workflow_entries.entry_owner(candidate[1])
+            return owner is None or owner == pack or pack == 'vibecomfy'
+
         def rank(candidate: Any) -> tuple[int, str]:
             identifier = candidate[1].id if candidate[0] == "catalog" else candidate[1]["id"]
-            return (preferred.index(identifier) if identifier in preferred else len(preferred), identifier)
+            position = next((index for index, (pack, entry) in enumerate(preferred)
+                             if entry == identifier and owned(candidate, pack)), len(preferred))
+            return (position, identifier)
 
         candidates: builtins.list[tuple[str, Any]]
         if workflow_entry is not None:
@@ -2162,17 +2272,22 @@ class GenerationFacade:
                     raise CapabilityValidationError(str(exc)) from exc
         else:
             candidates = [("catalog", entry) for entry in registry.list_by_modality(modality)
-                          if (entry.id not in _EXPLICIT_ONLY_ENTRIES or entry.id in preferred)
+                          if (entry.id not in _EXPLICIT_ONLY_ENTRIES or entry.id in preferred_ids)
                           and mode in entry.modes and _local_template(entry, mode)]
             candidates += [("workflow", entry) for entry in
                            [*({**entry, 'source': 'user-entry'} for entry in timed_call("pack discovery", discovery.users)),
                             *timed_call("entry discovery", discovery.ready_candidates)]
                            if entry["kind"] == modality and mode in entry["modes"]
-                           and (entry["id"] not in _EXPLICIT_ONLY_ENTRIES or entry["id"] in preferred)
-                           and (not entry.get("registry_id") or entry["id"] in preferred)]
+                           and (entry["id"] not in _EXPLICIT_ONLY_ENTRIES or entry["id"] in preferred_ids)
+                           and (not entry.get("registry_id") or entry["id"] in preferred_ids)]
             if pinned is not None and not any(
-                    (c[1].id if c[0] == "catalog" else c[1]["id"]) == pinned for c in candidates):
-                found = timed_call("entry lookup", discovery.find_entry, pinned)
+                    (c[1].id if c[0] == "catalog" else c[1]["id"]) == pinned and owned(c, pinned_owner[0])
+                    for c in candidates):
+                qualify = () if pinned_owner[0] is None else (pinned_owner[0],)
+                found = timed_call("entry lookup", discovery.find_entry, pinned, *qualify)
+                if found is None and qualify:
+                    # A pin's pack that labels no contribution (a saved or ready entry) is found by id.
+                    found = timed_call("entry lookup", discovery.find_entry, pinned)
                 if found is not None:
                     candidates.append(("workflow", found))
             candidates.sort(key=rank)
@@ -2208,6 +2323,16 @@ class GenerationFacade:
                 + '; '.join(f'{identifier}: {exc}' for identifier, exc in filtered),
                 code='generation_route_unqualified', recovery_command=filtered[0][1].fix)
         candidates = qualified
+        if requested_engine is not None and candidates:
+            # Only entries the chosen engine implements remain; refuse before any provisioning.
+            compatible = [(source, candidate) for source, candidate in candidates
+                          if ((candidate.get('engine') if source == 'workflow' else None) or 'comfyui')
+                          == requested_engine]
+            if not compatible:
+                identifier = candidates[0][1].id if candidates[0][0] == 'catalog' else candidates[0][1]['id']
+                raise GenerationInputError(
+                    f"entry {identifier!r} has no {requested_engine!r} implementation; nothing was provisioned")
+            candidates = compatible
         if candidates and candidates[0][0] == 'workflow':
             discovery.complete_ready(candidates[0][1])
         default_id = (candidates[0][1].id if candidates[0][0] == 'catalog'
@@ -2349,9 +2474,16 @@ class GenerationFacade:
                             candidate = workflow_entries.attach_hooks(candidate, candidate_inputs, _job_dirs[-1])
                         if _preview is not None:
                             remote_engine = _preview["target"]["engine"]
+                        elif requested_engine is not None:
+                            remote_engine = requested_engine
                         elif admitted.runpod:
-                            remote_engine = workflow_entries.runpod_engine(candidate if source == "workflow" else
-                                discovery.find_entry(template) if template else None)
+                            # A local workflow declaration runs on the local engine; the auto-selected
+                            # discovery row carries no ``engine`` key, so default it here rather than
+                            # refuse once a second RunPod recipe exists.
+                            runpod_entry = ({**candidate, 'engine': candidate.get('engine') or workflow_entries.WORKFLOW_ENGINE}
+                                            if source == "workflow" else
+                                            (discovery.find_entry(template) if template else None))
+                            remote_engine = workflow_entries.runpod_engine(runpod_entry)
                         else:
                             # This facade currently prepares only ComfyUI workflows.
                             remote_engine = "comfyui"
@@ -2504,7 +2636,7 @@ class GenerationFacade:
                         bundle.require_canonical_authority("generate on target")
                         approval = timed_call("approval compile", bundle.compile, schema_provider=schema) if schema is not None and not assets else None
                 except (AstridError, ValueError, KeyError, OSError, CapabilityValidationError, ProductionEngineError) as exc:
-                    if (model is not None or workflow_entry is not None or identifier in preferred
+                    if (model is not None or workflow_entry is not None or identifier in preferred_ids
                             or getattr(exc, "code", None) in {"COMFY_TARGET_NOT_READY", "engine_not_found"}):
                         # A preferred default owns its failure. Never silently
                         # replace it with another model after preparation fails.
@@ -2594,8 +2726,12 @@ class GenerationFacade:
             pending_target if is_remote_target else target_record),
                                       issues=compare_versions(recorded, observed))
         if dry_run:
-            preview = dict(plan or {"model": entry_id, "mode": mode})
-            preview.update(model=entry_id, mode=mode, reason=("explicitly selected workflow entry" if model is not None or workflow_entry is not None else "highest-ranked ready local entry for the requested kind and mode on the selected target"))
+            # A grouped request resolved a record naming the model it runs, which is not always the
+            # entry it was reached by: a native entry's id is an action (Plan 17 R1.9). Report that
+            # model, and keep the entry id the lookup key everywhere else.
+            reported_model = entry_id if _selection is None else str(_selection['model'])
+            preview = dict(plan or {"model": reported_model, "mode": mode})
+            preview.update(model=reported_model, mode=mode, reason=("explicitly selected workflow entry" if model is not None or workflow_entry is not None else "highest-ranked ready local entry for the requested kind and mode on the selected target"))
             # Name the VibeComfy workflow the selected entry resolved to.
             ready_template = (getattr(workflow, 'metadata', None) or {}).get('ready_template')
             if isinstance(ready_template, str) and ready_template:
@@ -2634,17 +2770,24 @@ class GenerationFacade:
                 lineage=transport.lineage, source_video=transport.preflight_source_video,
                 approved_files=approved_files)
             readiness['entry'].update(preview)
+            if _selection is not None:
+                # The tool, owner and implementation this dry run resolved; submission carries the same record.
+                readiness['entry']['selection'] = dict(_selection)
             if align == 'trust':
                 readiness['alignment'] = {'mode': 'trust', 'verified': False}
+            if is_remote_target:
+                # A paid quote and an ordinary dry run run the same admitted
+                # local validate_policy as submission (no binding or transport),
+                # so a readiness never appears validated while its provider
+                # policy is unchecked.
+                placement_policy = _machine_policy(admitted, engine=remote_engine, consent=code_consent, preview=True)
+                if MAX_LIFETIME_S in placement_policy:
+                    # The preview names the one bound its submission carries:
+                    # a per-call preview and the job it precedes are one
+                    # pinned placement, bound alike.
+                    readiness["target"][MAX_LIFETIME_S] = placement_policy[MAX_LIFETIME_S]
             if not quote:
-                if is_remote_target:
-                    # Ordinary dry-run readiness must not appear validated
-                    # while the provider policy is unchecked: run the same
-                    # local validate_policy as submission (no binding or
-                    # transport) and refuse an invalid policy here.
-                    _machine_policy(admitted, engine=remote_engine, consent=code_consent, preview=True)
                 return readiness
-            placement_policy = _machine_policy(admitted, engine=remote_engine, consent=code_consent, preview=True)
 
         from vibecomfy.workflow_bundle import emit_bundle
         if source_ref is None:
@@ -2720,14 +2863,19 @@ class GenerationFacade:
                     # On a rented machine the pod-side `astrid generate` rebuilds and runs it from the shipped inputs;
                     # this controller's job directory is not shipped.
                     job = workflow_entries.entry_job(candidate, inputs, plan['job_dir'], hooks={})
+                    # The qualified owner rides with the id: two packs may share one short id, and the
+                    # hook that runs must be the pinned pack's own.
+                    owner = workflow_entries.entry_owner(candidate)
                     hook_job = json.dumps({'entry': candidate['id'], 'job_dir': plan['job_dir'],
-                                           'inputs': job['inputs'], 'files': job['files']}, sort_keys=True)
+                                           'inputs': job['inputs'], 'files': job['files'],
+                                           **({'owner': owner} if owner is not None else {})}, sort_keys=True)
             files = {"python": import_member(root / "workflow.py"),
                      "companion": import_member(root / "workflow.vibe.json"),
                      "source": source_ref, **asset_arguments}
             bindings = json.dumps(sent_inputs, sort_keys=True, allow_nan=False)
             metadata = {"model": entry_id, "mode": mode, "code_approvals": code_approvals,
-                        **({"align": requested_align} if requested_align is not None else {})}
+                        **({"align": requested_align} if requested_align is not None else {}),
+                        **({"selection": dict(_selection)} if _selection is not None else {})}
             if pending is not None:
                 from .invocation import _paid_machine_key, _paid_machine_request
 
@@ -2776,6 +2924,107 @@ class GenerationFacade:
         return generated
 
     @staticmethod
+    def _select_grouped_tool(modality: str, *, selector: str | None, mode: str | None, engine: str | None,
+                             inputs: dict[str, Any], client: Any, expect: str | None, discovery: Any):
+        """Resolve a grouped tool once: ``(selection, inputs for its implementation)``, or ``(None, inputs)``.
+
+        An explicit selector (``TOOL`` or ``TOOL@IMPLEMENTATION``), else the slot's pin or pack default,
+        decides the tool by the same order as everywhere else. ``discovery`` is the request's own entry
+        discovery, so an id that already names a catalog model or a ready template refuses there rather
+        than being answered by a tool that shares it. Nothing here touches a provider: an ambiguous,
+        conflicting or stale selection refuses before any is contacted.
+        """
+        from astrid.core.extensions.registry import ExtensionRegistry
+        from astrid.core.generation import entries as workflow_entries
+        from astrid.core.generation import settings as generation_settings
+
+        registry = ExtensionRegistry().load()
+        tools = workflow_entries.grouped_entries(registry=registry)
+        if selector is not None:
+            if not workflow_entries.grouped_rows_for(selector, registry=registry):
+                return None, inputs
+        elif not any(row['kind'] == modality for row in tools):
+            return None, inputs
+        pins = generation_settings.read_snapshot(client).content.get('defaults', {})
+        if selector is not None:
+            selection = workflow_entries.select_grouped(
+                selector, kind=modality, mode=mode, engine=engine, pins=pins, registry=registry,
+                expect=expect, _discovery=discovery)
+        else:
+            selection = None
+            for slot_mode in workflow_entries.grouped_slot_modes(modality, inputs, mode):
+                selection = workflow_entries.select_grouped(
+                    None, kind=modality, mode=slot_mode, engine=engine, pins=pins, registry=registry,
+                    expect=expect, _discovery=discovery)
+                if selection is not None:
+                    break
+            if selection is None:
+                return None, inputs
+        try:
+            return selection, workflow_entries.validate_grouped_inputs(selection, inputs, registry=registry)
+        except ValueError as exc:
+            raise GenerationInputError(str(exc), entry=workflow_entries.describe_grouped(
+                selection['tool'], selection['mode'], registry=registry, pins=pins, _native=True)) from exc
+
+    @staticmethod
+    def _resolve_managed_operation(*, execution: str, model: str | None, mode: str | None,
+                                   modality: str, expect: str | None, registry: Any,
+                                   project_root: Any, extra_pack_roots: tuple[str, ...]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Bind one explicitly selected managed operation: ``(operation, compatible operations)``.
+
+        The selected backend's own declaration supplies its provider credential
+        and its submit, poll and media destinations. A slot that backend does
+        not serve, a credential the caller has not provided for it, and a model
+        whose bound operation has changed since the preview are each refused
+        here, naming what would work, before the provider or the workspace is
+        contacted.
+        """
+        from astrid.core.contracts.errors import AstridError
+        from astrid.core.generation import listing
+        from astrid.core.generation.backends.registry import load_default_generation_backend_registry
+        from astrid.core.util.credentials_scope import CredentialsScope
+
+        from astrid.sdk.exceptions import CapabilityPreconditionError
+
+        discovery_kwargs: dict[str, Any] = {"extra_pack_roots": tuple(extra_pack_roots)}
+        if project_root is not None:
+            discovery_kwargs["project_root"] = project_root
+        backends = load_default_generation_backend_registry(**discovery_kwargs)
+        operations = listing.compatible_operations(
+            execution, modality=modality, registry=registry, backends=backends,
+        )
+        if model is None or mode is None:
+            raise CapabilityValidationError(
+                f"{execution} runs one advertised operation; name the model and mode to preview "
+                f"or submit it. Available: "
+                + ", ".join(f"{item['model']}@{item['mode']}" for item in operations)
+            )
+        try:
+            operation = listing.managed_operation(
+                execution, model=model, mode=mode, modality=modality,
+                registry=registry, backends=backends,
+            )
+        except AstridError as exc:
+            raise CapabilityValidationError(
+                f"{exc.cause} " + (f"Available: {', '.join(exc.valid_options)}." if exc.valid_options else ""),
+                details={"entry": model, "mode": mode, "execution": execution,
+                         "valid_options": list(exc.valid_options)},
+            ) from exc
+        if expect is not None and expect != operation["digest"]:
+            raise GenerationInputError(
+                f"the {execution} operation for model {model!r} mode {mode!r} changed after this "
+                f"preview (previewed {expect}, now {operation['digest']}); re-run the preview"
+            )
+        try:
+            CredentialsScope.get_local(operation["provider"])
+        except AstridError as exc:
+            raise CapabilityPreconditionError(
+                f"{execution} operation {operation['model']}@{operation['mode']} needs "
+                f"{operation['credential']}; set it and retry. Nothing was sent."
+            ) from exc
+        return operation, operations
+
+    @staticmethod
     def _resolve_public_entry(*, entry: str, model: str | None,
                               mode: str | None, modality: str,
                               inputs: Mapping[str, Any], registry: Any, discovery: Any):
@@ -2819,10 +3068,15 @@ class GenerationFacade:
         load_registry = partial(sdk_module._load_model_registry,
                                 project_root=project_root, extra_pack_roots=extra_pack_roots)
         discovery = _EntryDiscovery(load_registry=None if scoped else load_registry)
+        from astrid.core.generation.entries import grouped_rows_for
         try:
             registry = load_registry() if scoped else discovery.registry
-            description = discovery.describe_entry(entry, mode=options.get('mode'), registry=registry, _native=True)
-            kind = description["kind"]
+            tool_rows = grouped_rows_for(entry)
+            if tool_rows:
+                kind = tool_rows[0]["kind"]
+            else:
+                description = discovery.describe_entry(entry, mode=options.get('mode'), registry=registry, _native=True)
+                kind = description["kind"]
         except (KeyError, ValueError) as exc:
             raise CapabilityValidationError(str(exc)) from exc
         method = self._typed_command(kind, discovery, registry=registry)
@@ -2924,6 +3178,16 @@ class GenerationFacade:
         **inputs: Any,
     ) -> Any:
         kind = _MEDIA_KINDS[modality]
+        # The backend the caller named, captured before its entry's catalog
+        # declaration replaces ``execution`` below. Only a backend the caller
+        # selected explicitly is admitted as one advertised managed operation;
+        # a catalog-declared execution keeps the ordinary provider route.
+        requested_execution = execution
+        # The digest a dry run returned for a grouped tool; a different selection now refuses before any provider.
+        expect_selection = inputs.pop('expect_selection', None)
+        # The digest a preview returned for one explicit managed operation; a
+        # changed model, endpoint or route refuses before any provider.
+        expect_operation = inputs.pop('expect_operation', None)
         if kind.retire_inputs_first:
             _reject_retired_generation_inputs(inputs)
         _reject_claim_controls(inputs)
@@ -2934,7 +3198,6 @@ class GenerationFacade:
             _reject_retired_generation_inputs(inputs)
         inputs.update({name: value for name, value in
                        (("request", request), ("asset_map", asset_map)) if value is not None})
-        kind.check_prompt(model=model, entry=entry, inputs=inputs)
         sdk_module = importlib.import_module(self.sdk_module_name)
         from astrid.core.generation.entries import _EntryDiscovery
 
@@ -2943,6 +3206,21 @@ class GenerationFacade:
                                 project_root=project_root, extra_pack_roots=extra_pack_roots)
         if discovery is None:
             discovery = _EntryDiscovery(load_registry=None if scoped else load_registry)
+        # The grouped selection names an ordinary entry or a tool by the same id, so it reads the
+        # request's own discovery: an id that already names a catalog entry or a ready template
+        # refuses there instead of being answered by a pack tool that shares it (R1.3).
+        selector = entry if entry is not None else model
+        selection, inputs = self._select_grouped_tool(
+            modality, selector=selector, mode=mode, engine=engine,
+            inputs=inputs, client=client, expect=expect_selection, discovery=discovery)
+        if selection is None and expect_selection is not None:
+            raise GenerationInputError('expect_selection names a grouped tool selection, and this request selects none')
+        if selection is not None:
+            # The qualified tool, owner and implementation are fixed here. From this point the
+            # request is the ordinary one for the implementation's own entry.
+            model = None if model == selector else model
+            entry, mode = selection['entry'], selection['mode']
+        kind.check_prompt(model=model, entry=entry, inputs=inputs)
 
         def command_registry():
             if scoped:
@@ -3002,7 +3280,7 @@ class GenerationFacade:
                 resolved_mode=resolved_mode, explicit_openai=explicit_openai,
             )
             resolved_execution = sdk_module._resolve_execution(
-                declared_entry, resolved_mode, execution, model=model,
+                declared_entry, resolved_mode, execution, model=model, engine=engine,
             )
             if resolved_execution != "local":
                 if placement not in (None, "auto"):
@@ -3017,6 +3295,14 @@ class GenerationFacade:
             elif placement is None:
                 # Omitted placement and ``auto`` enter the same resolver below.
                 placement = "auto"
+        # A catalog-free Codex image request names no catalog entry, so nothing
+        # above resolves its execution from a placement. Codex drives its own
+        # image tool and never selects a local ComfyUI workflow, so a placement
+        # selector is not meaningful: clear it before the placement branch, as a
+        # non-local catalog entry does above.
+        catalog_free_codex = modality == "image" and model is None and execution == CODEX_EXECUTION
+        if catalog_free_codex:
+            placement = None
         if placement is not None:
             kind.check_target_mode(mode=resolved_mode)
             return self._generate_on_target(
@@ -3030,6 +3316,7 @@ class GenerationFacade:
                 **controls, **({'wait': False} if not wait else {}),
                 **({'recovery_path': recovery_path} if recovery_path is not None else {}),
                 **({'resume': True} if resume else {}),
+                **({'_selection': selection} if selection is not None else {}),
             )
         kind.check_explicit_target(recovery_path=recovery_path, resume=resume, wait=wait)
         if kind.speech_mode is not None and resolved_mode == kind.speech_mode:
@@ -3040,10 +3327,19 @@ class GenerationFacade:
                 include_missing_roots=include_missing_roots, brief=brief, dry_run=dry_run,
                 check_binaries=check_binaries, python_exec=python_exec, verbose=verbose, argv=argv,
             )
-        if model is None:
+        # Codex needs no catalog model: a catalog model is not a Codex model, so
+        # the entry is synthesized and nothing catalog-bound is selected.
+        if catalog_free_codex and inputs.get("shot_generation_recipe") is not None:
+            raise CapabilityValidationError(
+                "a shot_generation_recipe binds a catalog model; pass "
+                "model=<the recipe's generator.model> with execution='codex'"
+            )
+        if model is None and not catalog_free_codex:
             raise CapabilityValidationError("model is required when target is omitted")
         model_entry = declared_entry
-        if model_entry is None:
+        if catalog_free_codex:
+            model_entry = _codex_catalog_free_entry(resolved_mode)
+        elif model_entry is None:
             try:
                 model_entry = registry.get(model)
             except KeyError as exc:
@@ -3059,6 +3355,21 @@ class GenerationFacade:
                 resolved_mode,
                 execution,
                 model=model,
+                engine=engine,
+            )
+        # An explicitly selected managed backend is admitted as one advertised
+        # operation: its own credential and its own submit, poll and media
+        # routes are bound here, and everything the operation cannot serve is
+        # refused before any contact with the provider or the workspace. A
+        # catalog-declared execution is not an explicit selection, so it is
+        # never bound to a provider credential at preview.
+        managed_operation = None
+        managed_operations: list[dict[str, Any]] = []
+        if requested_execution is not None and resolved_execution not in ("local", CODEX_EXECUTION):
+            managed_operation, managed_operations = self._resolve_managed_operation(
+                execution=resolved_execution, model=model, mode=resolved_mode, modality=modality,
+                expect=expect_operation, registry=registry,
+                project_root=project_root, extra_pack_roots=extra_pack_roots,
             )
         if resolved_execution == "codex":
             if inputs.get("image_ref") is not None:
@@ -3133,7 +3444,7 @@ class GenerationFacade:
             out=invoke_out,
             project=invoke_project,
             inputs={
-                "model": model,
+                **({"model": model} if model is not None else {}),
                 "mode": resolved_mode,
                 "execution": resolved_execution,
                 **inputs,
@@ -3147,6 +3458,12 @@ class GenerationFacade:
             **({'wait': False} if not wait else {}),
             **({'recovery_path': recovery_path} if recovery_path is not None else {}),
         )
+        if managed_operation is not None and dry_run and isinstance(result, Mapping):
+            # The preview names the operation it bound: the provider, the one
+            # credential it needs, the submit, poll and media destinations it may
+            # reach, and every other operation this backend serves.
+            result = {**result, "operation": managed_operation,
+                      "compatible_operations": managed_operations}
         if dry_run or not wait:
             return result
         return _reconstruct_generation_result(result)
