@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
@@ -39,6 +39,49 @@ MAX_ENGINE_BODY_BYTES = 1024 * 1024 * 1024
 HTTP_TRANSFER_SECONDS = 15
 LOCAL_HTTP_SECONDS = 30
 _CHUNK_BYTES = 1024 * 1024
+# One node class per scoped read: ComfyUI addresses a class in its object-info
+# path, and an engine's own pod agent already allows exactly this segment shape.
+SCOPED_CLASS_SEGMENT = re.compile(r"[A-Za-z0-9_-]+\Z")
+# ComfyUI's one event route, beside the HTTP operations this client permits.
+# Completion is pushed on it: an attempt subscribes here, its own client id in
+# the query, before it submits, and reads the events that decide how its prompt
+# ended. A socket is not a JSON operation, so it is addressed by its own method
+# and never through ``request_json``.
+EVENT_STREAM_PATH = "/ws"
+EVENT_STREAM_ROUTES = frozenset({EVENT_STREAM_PATH})
+EVENT_STREAM_TIMEOUT_SECONDS = 10.0
+_MAX_EVENT_BYTES = 1024 * 1024
+_TERMINAL_EVENT_TYPES = frozenset({"execution_success", "execution_error", "execution_interrupted"})
+# ComfyUI's binary event frames (``protocol.py``): four bytes of event type,
+# then what that type carries. A latent preview is one of these, so a reader
+# that only parses text drops every preview — and mistakes it for corruption.
+_PREVIEW_IMAGE = 1
+_PREVIEW_IMAGE_WITH_METADATA = 4
+_PREVIEW_MIME_TYPES = {1: "image/jpeg", 2: "image/png"}
+_MAX_PREVIEW_BYTES = 8 * 1024 * 1024
+
+
+def scoped_object_info_classes(classes: Iterable[str]) -> list[str] | None:
+    """The classes a workflow-scoped read can ask for, or None for the full index.
+
+    A class whose name is not one plain path segment (an authored label with a
+    space, say) has no scoped address, and answering from a partial index would
+    report it missing, so such a workflow keeps the full index read.
+    """
+    names = sorted(set(classes))
+    if not all(isinstance(name, str) and SCOPED_CLASS_SEGMENT.fullmatch(name) for name in names):
+        return None
+    return names
+
+
+def scoped_object_info_key(engine_identity: str, classes: Iterable[str]) -> tuple[str, str]:
+    """Which engine answered, and which requirement the answer answers."""
+    requirement = hashlib.sha256(
+        json.dumps(sorted(set(classes)), separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return engine_identity, requirement
+
+
 # Managed upload kinds: whether the caller must pin the file's SHA-256, and the
 # refusal for a file whose media type does not match the kind (default text
 # when absent).
@@ -47,6 +90,14 @@ _MANAGED_KIND_RULES: dict[str, dict[str, Any]] = {
     "video": {"hash_required": True},
     "audio": {"hash_required": True},
 }
+# Media suffixes whose engine input is named by its content digest. A job that
+# sends the same bytes again then names the file the engine already holds, so
+# nothing crosses the wire and ComfyUI's node cache keeps its key across jobs.
+# A suffix outside this set keeps the per-task name.
+_CONTENT_EXTENSIONS = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff",
+    ".mp4", ".webm", ".mov", ".avi", ".mkv", ".mp3", ".wav", ".flac", ".ogg", ".m4a",
+})
 
 
 def managed_media_type(source: Path, kind: str) -> str:
@@ -104,6 +155,194 @@ def open_comfy_http(request: urllib_request.Request, *, timeout: float) -> Any:
         return urllib_request.build_opener(*handlers).open(request, timeout=timeout)
 
 
+def _safe_identity(value: object, *, what: str) -> str:
+    """One identity this client can carry into a path, a query or a comparison."""
+    if (not isinstance(value, str) or not value
+            or re.fullmatch(r"[A-Za-z0-9._:-]+", value) is None or value in {".", ".."}):
+        raise ValueError(f"Comfy {what} is unsafe")
+    return value
+
+
+def event_stream_url(origin: str, client_id: str, *, route: str = EVENT_STREAM_PATH) -> str:
+    """The socket URL for one attempt's subscription on ``origin``.
+
+    ``route`` is read against the engine route allowlist: the engine has one
+    event socket, and no caller addresses another one through this client.
+    """
+    if route not in EVENT_STREAM_ROUTES:
+        raise ValueError("unsupported Comfy socket operation")
+    parsed = urllib_parse.urlsplit(origin)
+    scheme = {"http": "ws", "https": "wss"}.get(parsed.scheme)
+    if scheme is None or not parsed.hostname:
+        raise ValueError("Comfy event stream requires an HTTP(S) origin")
+    identity = _safe_identity(client_id, what="event client identity")
+    return f"{scheme}://{parsed.netloc}{route}?clientId={identity}"
+
+
+def _event_stream_timeout(value: object) -> float:
+    timeout = float(value)
+    if not math.isfinite(timeout) or not 0 < timeout <= LOCAL_HTTP_SECONDS:
+        raise ValueError("Comfy event stream timeout must be finite and at most 30 seconds")
+    return timeout
+
+
+def _decode_event(raw: object) -> dict[str, Any]:
+    """One Comfy event frame as an object; a malformed frame is a refusal."""
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = bytes(raw).decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("Comfy event frame is not UTF-8") from None
+    if not isinstance(raw, str) or len(raw.encode("utf-8")) > _MAX_EVENT_BYTES:
+        raise ValueError("Comfy event frame is not a bounded text frame")
+    try:
+        event = json.loads(raw)
+    except json.JSONDecodeError:
+        raise ValueError("Comfy event frame is not JSON") from None
+    if not isinstance(event, dict):
+        raise ValueError("Comfy event frame is not an object")
+    return event
+
+
+def _decode_preview_frame(raw: bytes) -> dict[str, Any]:
+    """One ComfyUI binary frame as the preview event it carries.
+
+    ``PREVIEW_IMAGE`` is an image format then the encoded image;
+    ``PREVIEW_IMAGE_WITH_METADATA`` is a JSON metadata blob (which names the
+    prompt when the engine knows it) then the encoded image.
+    """
+    if len(raw) < 4:
+        raise ValueError("Comfy binary event frame is truncated")
+    event_type = int.from_bytes(raw[:4], "big")
+    if event_type == _PREVIEW_IMAGE:
+        if len(raw) < 8:
+            raise ValueError("Comfy preview frame is truncated")
+        image_type = int.from_bytes(raw[4:8], "big")
+        return {"type": "preview", "data": {
+            "image": raw[8:], "image_type": _PREVIEW_MIME_TYPES.get(image_type, "application/octet-stream"),
+        }}
+    if event_type == _PREVIEW_IMAGE_WITH_METADATA:
+        if len(raw) < 8:
+            raise ValueError("Comfy preview frame is truncated")
+        length = int.from_bytes(raw[4:8], "big")
+        if len(raw) < 8 + length:
+            raise ValueError("Comfy preview frame metadata is truncated")
+        try:
+            metadata = json.loads(raw[8:8 + length].decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ValueError("Comfy preview frame metadata is not JSON") from None
+        if not isinstance(metadata, dict):
+            raise ValueError("Comfy preview frame metadata is not an object")
+        return {"type": "preview", "data": {**metadata, "image": raw[8 + length:]}}
+    raise ValueError(f"unsupported Comfy binary event type {event_type}")
+
+
+def decode_frame(raw: object) -> dict[str, Any]:
+    """One engine frame as an event: JSON text, or the preview a binary frame carries.
+
+    Every frame the engine sends is one of these two, so a reader that decodes
+    through here neither mistakes a preview for a malformed frame nor drops it.
+    """
+    if isinstance(raw, (bytes, bytearray)):
+        if len(raw) > _MAX_PREVIEW_BYTES:
+            raise ValueError("Comfy preview frame is too large")
+        return _decode_preview_frame(bytes(raw))
+    return _decode_event(raw)
+
+
+def _is_terminal_event(event: Mapping[str, Any], prompt_id: str) -> bool:
+    """Whether this event says the attempt's prompt reached its end.
+
+    ComfyUI announces the end as ``execution_success``, ``execution_error`` or
+    ``execution_interrupted``; an ``executing`` event with no node is the legacy
+    end-of-queue marker for the same prompt.
+    """
+    data = event.get("data")
+    if not isinstance(data, Mapping) or data.get("prompt_id") != prompt_id:
+        return False
+    kind = event.get("type")
+    if kind in _TERMINAL_EVENT_TYPES:
+        return True
+    return kind == "executing" and data.get("node") is None
+
+
+def _connect_event_socket(url: str, *, timeout: float) -> Any:
+    """Open the engine's socket route with a bounded handshake."""
+    import websockets.sync.client
+
+    return websockets.sync.client.connect(
+        url, open_timeout=timeout, close_timeout=timeout, max_size=_MAX_EVENT_BYTES,
+    )
+
+
+class ComfyEventStream:
+    """One attempt's subscription to ComfyUI's event stream.
+
+    ``subscribe`` runs before the attempt submits its prompt: ComfyUI
+    broadcasts every event to every subscriber, so a subscription taken after
+    the prompt would miss the events that decide how it ended. Every read is
+    bounded by the caller's deadline, so an engine that stops answering is a
+    transport failure, never a hang.
+    """
+
+    def __init__(self, url: str, *, client_id: str, transport: Any = None, on_event: Any = None) -> None:
+        self.url = url
+        self.client_id = client_id
+        self._transport = transport or _connect_event_socket
+        # Every event read on this subscription is handed to the observer as it
+        # arrives, so the caller follows the prompt while it runs.
+        self.on_event = on_event
+        self._socket: Any = None
+
+    @property
+    def subscribed(self) -> bool:
+        return self._socket is not None
+
+    def subscribe(self, *, timeout: float = EVENT_STREAM_TIMEOUT_SECONDS) -> None:
+        """Open the socket once; a later call is a no-op."""
+        if self._socket is not None:
+            return
+        socket = self._transport(self.url, timeout=_event_stream_timeout(timeout))
+        if not callable(getattr(socket, "recv", None)):
+            raise ValueError("Comfy event transport returned no event reader")
+        self._socket = socket
+
+    def wait_for_prompt(self, prompt_id: str, *, deadline: float, on_event: Any = None) -> None:
+        """Return once the engine announces this prompt's terminal event.
+
+        Every event read on the way — this prompt's progress steps, the preview
+        frames it is showing, another prompt's events — is handed to the
+        observer as it arrives, so the caller follows the run instead of
+        hearing only that it ended. Only this attempt's own terminal event ends
+        the wait.
+        """
+        prompt_id = _safe_identity(prompt_id, what="prompt identity")
+        if self._socket is None:
+            raise ValueError("Comfy event stream is not subscribed")
+        observer = on_event if on_event is not None else self.on_event
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Comfy event stream deadline exceeded")
+            event = decode_frame(self._socket.recv(timeout=remaining))
+            if observer is not None:
+                observer(event)
+            if _is_terminal_event(event, prompt_id):
+                # The subscription lives exactly as long as the prompt it was
+                # opened for: nothing waits on this socket again.
+                self.close()
+                return
+
+    def close(self) -> None:
+        socket, self._socket = self._socket, None
+        if socket is None:
+            return
+        try:
+            socket.close()
+        except Exception:  # noqa: BLE001 -- closing a socket is best effort
+            pass
+
+
 @dataclass(frozen=True)
 class ComfyTarget:
     url: str
@@ -133,7 +372,8 @@ class ComfyTargetClient:
     reply arrives. Reconciliation or a new attempt belongs to the caller.
     """
 
-    def __init__(self, target: ComfyTarget, *, endpoint_transport=None, opener=None):
+    def __init__(self, target: ComfyTarget, *, endpoint_transport=None, opener=None,
+                 event_transport=None):
         if not isinstance(target, ComfyTarget):
             raise TypeError("ComfyTargetClient requires a ComfyTarget")
         if target.kind == "pod":
@@ -147,11 +387,18 @@ class ComfyTargetClient:
         self.target = target
         self.endpoint_transport = endpoint_transport
         self._opener = opener or open_comfy_http
+        # The engine's socket route, opened by ``open_event_stream``. Injected
+        # only by a caller that supplies its own socket (tests, or a future
+        # transport); the default is the engine's own event route.
+        self._event_transport = event_transport or _connect_event_socket
         self._prompt_lock = threading.Lock()
         self._prompt_attempted = False
         self._witnessed_prompts: set[str] = set()
         self._folder_paths_read = False
         self._folder_paths: Any = None
+        # Workflow-scoped schema answers for this engine, keyed by the engine
+        # and the requirement answered. One attempt reuses its own answer.
+        self._scoped_object_info: dict[tuple[str, str], dict[str, Any]] = {}
 
     @property
     def http_origin(self) -> str:
@@ -159,14 +406,33 @@ class ComfyTargetClient:
 
     @staticmethod
     def _prompt_id(value: object) -> str:
-        if (not isinstance(value, str) or not value
-                or re.fullmatch(r"[A-Za-z0-9._:-]+", value) is None or value in {".", ".."}):
-            raise ValueError("Comfy prompt identity is unsafe")
-        return value
+        return _safe_identity(value, what="prompt identity")
 
     def witness_prompt(self, prompt_id: str) -> None:
         """Import acceptance witnessed in this attempt's private journal only."""
         self._witnessed_prompts.add(self._prompt_id(prompt_id))
+
+    def open_event_stream(self, *, client_id: str | None = None,
+                          timeout: float = EVENT_STREAM_TIMEOUT_SECONDS,
+                          transport: Any = None,
+                          on_event: Any = None) -> ComfyEventStream:
+        """Subscribe to this engine's events, before the attempt submits.
+
+        The subscription is the completion path: the engine pushes the event
+        that ends this prompt, and the history is read once afterwards. Every
+        event read on the way — each progress step, each preview — reaches
+        ``on_event`` as it arrives. A caller whose route has no socket keeps
+        the history poll instead.
+        """
+        identity = _safe_identity(client_id or uuid.uuid4().hex, what="event client identity")
+        stream = ComfyEventStream(
+            event_stream_url(self.http_origin, identity),
+            client_id=identity,
+            transport=transport or self._event_transport,
+            on_event=on_event,
+        )
+        stream.subscribe(timeout=timeout)
+        return stream
 
     @staticmethod
     def _read_bounded(response, limit: int, deadline: float) -> bytes:
@@ -224,8 +490,11 @@ class ComfyTargetClient:
             raise ValueError("unsafe Comfy request path")
         if payload is not None and path in {"/prompt", "/api/prompt"}:
             raise ValueError("use submit_prompt to preserve prompt acceptance")
+        scoped_object_info = (path.startswith("/object_info/")
+                              and SCOPED_CLASS_SEGMENT.fullmatch(path.removeprefix("/object_info/")) is not None)
         if payload is None:
-            allowed = path in {"/queue", "/history", "/system_stats", "/object_info", "/internal/folder_paths"}
+            allowed = (path in {"/queue", "/history", "/system_stats", "/object_info", "/internal/folder_paths"}
+                       or scoped_object_info)
             if path.startswith("/history/"):
                 self._prompt_id(path.removeprefix("/history/"))
                 allowed = True
@@ -233,7 +502,7 @@ class ComfyTargetClient:
             allowed = path in {"/queue", "/interrupt", "/api/free"}
         if not allowed:
             raise ValueError("unsupported Comfy HTTP operation")
-        if timeout > HTTP_TRANSFER_SECONDS and path != "/object_info":
+        if timeout > HTTP_TRANSFER_SECONDS and path != "/object_info" and not scoped_object_info:
             raise ValueError("Comfy request timeout must be at most 15 seconds")
         if self.target.kind == "attached" and payload is not None:
             scoped_delete = (path == "/queue" and isinstance(payload, dict)
@@ -264,11 +533,57 @@ class ComfyTargetClient:
         return self._folder_paths
 
     def object_info(self) -> dict[str, Any]:
-        """Capture schema through this target's existing attested transport."""
+        """The whole index, through this target's existing attested transport.
+
+        Dry run, readiness, listings and download planning ask for the index:
+        they have no workflow that bounds the question. A job's own check reads
+        `object_info_for` instead.
+        """
         if self.endpoint_transport is not None:
             payload = self.endpoint_transport.object_info(deadline=time.monotonic() + HTTP_TRANSFER_SECONDS)
         else:
             payload = self.request_json("/object_info", timeout=LOCAL_HTTP_SECONDS, response_limit=MAX_JSON_BYTES)
+        return self._observed(payload)
+
+    def object_info_for(self, classes: Iterable[str]) -> dict[str, Any]:
+        """Ask only for this workflow's node classes.
+
+        ComfyUI answers one class per read and regenerates that class's picker
+        choices from the model folders that class loads, so this sees a model
+        added to or removed from one of those folders without listing any other
+        folder in the installation. The answer is reused, keyed by this engine
+        and the requirement it answers, so a job's capture and its final
+        reconciliation refresh cost one scoped read; a first job, and every job
+        after Astrid installs, downloads or is refused, asks the server again.
+        A target that refuses the scoped read, or answers with nothing this
+        workflow runs, still gets the job: the whole index answers instead.
+        """
+        names = scoped_object_info_classes(classes)
+        if names is None:
+            raise ValueError("a workflow node class has no scoped Comfy object_info address")
+        key = scoped_object_info_key(self.http_origin, names)
+        cached = self._scoped_object_info.get(key)
+        if cached is not None:
+            return cached
+        payload: dict[str, Any] | None = {}
+        try:
+            for name in names:
+                row = self.request_json(f"/object_info/{name}", timeout=LOCAL_HTTP_SECONDS,
+                                        response_limit=MAX_JSON_BYTES)
+                if not isinstance(row, Mapping):
+                    raise ValueError(f"Comfy object_info response for {name} is not an object")
+                if name in row:
+                    payload[name] = row[name]
+        except (OSError, TimeoutError, TransportError, ValueError):
+            payload = None
+        if not payload:
+            return self.object_info()
+        observed = self._observed(payload)
+        self._scoped_object_info[key] = observed
+        return observed
+
+    def _observed(self, payload: Any) -> dict[str, Any]:
+        """Retain one object-info body as this attempt's observation of the target."""
         if not isinstance(payload, dict):
             raise ValueError("Comfy object_info response is not an object")
         from astrid.core.generation.engine_readiness import current_comfy_provenance
@@ -381,6 +696,51 @@ class ComfyTargetClient:
                 frozen.write_bytes(data)
                 self.endpoint_transport.put(frozen, str(root / subfolder / filename))
             return f"{subfolder}/{filename}"
+        # Refuse an oversized request before any HTTP call, including the probe
+        # below that decides whether this input needs to cross the wire at all.
+        self._multipart_parts(data, media_type, subfolder, filename)
+        suffix = source.suffix.lower()
+        content_name = digest + suffix if suffix in _CONTENT_EXTENSIONS else None
+        if content_name is not None:
+            held = self._input_size(content_name)
+            if held == len(data):
+                # The engine already holds these exact bytes under the name this
+                # content deserves: send nothing and never touch the shared file.
+                return f"astrid/{content_name}"
+            if held == -1:
+                stored = self._upload_http(data, media_type, "astrid", content_name)
+                if stored == content_name:
+                    return f"astrid/{content_name}"
+                if self._input_size(stored) == len(data):
+                    # The engine renamed the file but kept the bytes; that name
+                    # is still content-stable, so reuse it rather than re-upload.
+                    return f"astrid/{stored}"
+        return f"{subfolder}/{self._upload_http(data, media_type, subfolder, filename)}"
+
+    def _input_size(self, filename: str) -> int | None:
+        """How many bytes the engine holds under one shared input name.
+
+        ``-1`` means the engine answered that the name is absent and ``None``
+        means the probe could not decide (no answer, no usable length, or an
+        engine that refuses the read). Only a decided answer may change where an
+        upload lands; an undecided probe keeps the per-task name.
+        """
+        query = urllib_parse.urlencode({"filename": filename, "subfolder": "astrid", "type": "input"})
+        request = urllib_request.Request(self.http_origin + "/view?" + query,
+                                         headers={"Accept-Encoding": "identity"}, method="HEAD")
+        try:
+            with self._opener(request, timeout=HTTP_TRANSFER_SECONDS) as response:
+                if not 200 <= getattr(response, "status", 200) < 300:
+                    return None
+                value = response.headers.get("Content-Length", "")
+                return int(value) if value.isdigit() else None
+        except urllib_error.HTTPError as exc:
+            return -1 if exc.code == 404 else None
+        except (OSError, ValueError, AttributeError):
+            return None
+
+    @staticmethod
+    def _multipart_parts(data: bytes, media_type: str, subfolder: str, filename: str):
         boundary = uuid.uuid4().hex
         fields = []
         for name, value in (("subfolder", subfolder), ("type", "input")):
@@ -390,6 +750,10 @@ class ComfyTargetClient:
         body_size = sum(map(len, fields)) + len(data) + len(ending)
         if body_size > MAX_ENGINE_BODY_BYTES:
             raise ValueError("multipart media upload exceeds the engine request body limit")
+        return boundary, fields, ending
+
+    def _upload_http(self, data: bytes, media_type: str, subfolder: str, filename: str) -> str:
+        boundary, fields, ending = self._multipart_parts(data, media_type, subfolder, filename)
         body = b"".join((*fields, data, ending))
         request = urllib_request.Request(self.http_origin + "/upload/image", data=body,
                                         headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
@@ -404,7 +768,7 @@ class ComfyTargetClient:
                 or name in {"", ".", ".."} or "\\" in name
                 or result.get("subfolder") != subfolder or result.get("type") != "input"):
             raise ValueError("ComfyUI returned an unsafe uploaded image reference")
-        return f"{subfolder}/{name}"
+        return name
 
     def _pod_directory(self, name: str) -> Path:
         from runpod_lifecycle.pod_agent import observation_path

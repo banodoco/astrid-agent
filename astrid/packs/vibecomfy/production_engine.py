@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import tempfile
 from collections.abc import Mapping
@@ -54,6 +55,84 @@ class ProductionRunResult:
 
 
 _LAST_PRODUCTION_RESULT: ProductionRunResult | None = None
+
+
+#: SP-25 — one execution path. The local host (the App and the agent, reached
+#: through ``astrid.packs.vibecomfy.local_job``) and the rented machine's
+#: resident executor (which runs the pack action's declared command entrypoint,
+#: ``astrid.packs.vibecomfy.actions.run.run.main``) both execute a dispatched
+#: job through :func:`run_dispatched_execution`; only the transport that reaches
+#: it differs. Each function of the path records itself in order, so a test can
+#: assert that both transports execute the same functions after dispatch.
+#:
+#: Recording is off unless ``ASTRID_EXECUTION_TRACE`` names a file, so a
+#: production job pays nothing for it.
+EXECUTION_TRACE_ENV = "ASTRID_EXECUTION_TRACE"
+
+
+def record_execution_step(step: str) -> None:
+    """Append one function of the one execution path to the shared trace."""
+    path = os.environ.get(EXECUTION_TRACE_ENV)
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(step + "\n")
+
+
+def run_dispatched_execution(
+    workflow_path: str | Path,
+    destination: str | Path,
+    *,
+    task_identity: str | None,
+    attempt_identity: str | None = None,
+    execution_identity: str = "-",
+    align: str | None = None,
+    comfy_url: str = "",
+    comfy_output_dir: str = "",
+    readiness_profile_path: str = "-",
+    readiness_profile_hash: str = "-",
+    source_video: str = "",
+    source_video_node: str = "99",
+    source_video_widget: str = "video",
+    managed_assets: str = "",
+    workflow_inputs: str = "{}",
+    execution_request: Any = None,
+    manifest: Mapping[str, Any] | None = None,
+    entry: str | None = None,
+    after_outputs_job: Any = "{}",
+) -> dict[str, Any]:
+    """The one execution path: run one already-dispatched job.
+
+    ``local_job`` (the App's and the agent's local host) calls this, and so does
+    the pack action's declared entrypoint that the resident executor runs for a
+    rented job. The arguments are the job's own; the transport — an in-process
+    call or the executor's worker frame — is the only difference.
+    """
+    record_execution_step("run_dispatched_execution")
+    from astrid.packs.vibecomfy.actions.run import run as run_action
+
+    record_execution_step("_run_and_settle")
+    return run_action._run_and_settle(
+        Path(workflow_path),
+        Path(destination),
+        task_identity=task_identity,
+        execution_identity=execution_identity,
+        attempt_identity=attempt_identity or "-",
+        readiness_profile_path=readiness_profile_path,
+        readiness_profile_hash=readiness_profile_hash,
+        source_video=source_video,
+        source_video_node=source_video_node,
+        source_video_widget=source_video_widget,
+        managed_assets=managed_assets,
+        workflow_inputs=workflow_inputs,
+        comfy_url=comfy_url,
+        comfy_output_dir=comfy_output_dir,
+        execution_request=execution_request,
+        align=align,
+        manifest=manifest,
+        entry=entry,
+        after_outputs_job=after_outputs_job,
+    )
 
 
 def _workflow_comfyui_version_requirement(resolved: Any) -> str | None:
@@ -272,6 +351,37 @@ def saved_ui_seed_controls(raw_workflow: Mapping[str, Any], object_info: Mapping
     return found
 
 
+# The canonical conversion of one admitted UI workflow. VibeComfy's import is
+# deterministic for one (workflow bytes, target schema) pair, and this is the
+# stage that compiles a job's graph five times before approval. Keyed on that
+# exact identity, a second job on the same workflow reuses the conversion
+# instead of converting and compiling the same graph again; changed workflow
+# bytes or a changed schema is a different identity, so an earlier job's
+# projection is never served. Process-resident and bounded, newest first.
+_CONVERTED_UI_LIMIT = 4
+_converted_ui_workflows: dict[str, tuple[bytes, bytes, Mapping[str, Any]]] = {}
+
+
+def _ui_conversion_identity(source_bytes: bytes, schema_digest: str | None, schema_url: str) -> str:
+    """Name the exact (workflow, schema) pair one canonical UI conversion answers."""
+    from astrid.core.foundation.hash import canonical_json_digest
+
+    return canonical_json_digest({
+        "schema": "astrid.vibecomfy.ui-conversion.v1",
+        "workflow_source": "sha256:" + hashlib.sha256(source_bytes).hexdigest(),
+        "object_info": schema_digest,
+        "schema_url": schema_url,
+    })
+
+
+def _remember_ui_conversion(identity: str, members: tuple[bytes, bytes, Mapping[str, Any]]) -> None:
+    """Keep one converted projection for this process, newest first, bounded."""
+    _converted_ui_workflows.pop(identity, None)
+    _converted_ui_workflows[identity] = members
+    while len(_converted_ui_workflows) > _CONVERTED_UI_LIMIT:
+        _converted_ui_workflows.pop(next(iter(_converted_ui_workflows)))
+
+
 def _canonicalize_ui_workflow(
     source: Path,
     raw_workflow: Mapping[str, Any],
@@ -279,15 +389,17 @@ def _canonicalize_ui_workflow(
     *,
     schema_url: str = "",
 ) -> tuple[Any, str | None, dict[str, dict[str, Any]]]:
-    """Convert UI JSON through VibeComfy's canonical import service.
+    """Convert UI JSON through VibeComfy's canonical import service, reusing one conversion.
 
     With ``schema_url`` (the run's own ComfyUI), widget values map to input names
     from that server's live node schema. The newer ComfyUI frontend no longer
-    lists every widget as a node input, so without it they stay widget_N.
+    lists every widget as a node input, so without it they stay widget_N. The
+    schema is read for every job, because it is what names the identity a
+    conversion is reused under.
     """
+    artifacts = None
     try:
         source_bytes = source.read_bytes()
-        from vibecomfy.porting.import_service import import_workflow_bytes
 
         schema_provider = None
         schema_digest = None
@@ -303,12 +415,17 @@ def _canonicalize_ui_workflow(
             schema_digest = "sha256:" + hashlib.sha256(canonical_object_info).hexdigest()
             # Read from the one schema fetch and returned with this workflow only.
             seed_controls = saved_ui_seed_controls(raw_workflow, object_info)
-        artifacts = import_workflow_bytes(
-            source_bytes,
-            workflow_id=_ui_workflow_identity(raw_workflow, source_bytes),
-            schema_provider=schema_provider,
-            infer_inputs=True,
-        )
+        identity = _ui_conversion_identity(source_bytes, schema_digest, schema_url)
+        converted = _converted_ui_workflows.get(identity)
+        if converted is None:
+            from vibecomfy.porting.import_service import import_workflow_bytes
+
+            artifacts = import_workflow_bytes(
+                source_bytes,
+                workflow_id=_ui_workflow_identity(raw_workflow, source_bytes),
+                schema_provider=schema_provider,
+                infer_inputs=True,
+            )
     except ImportError as exc:
         raise ProductionEngineError(
             "VibeComfy canonical UI workflow conversion is unavailable"
@@ -320,19 +437,30 @@ def _canonicalize_ui_workflow(
             f"VibeComfy canonical UI workflow conversion failed: {exc}"
         ) from exc
 
-    python_bytes = getattr(artifacts, "python_bytes", None)
-    companion_bytes = getattr(artifacts, "companion_bytes", None)
-    returned_source = getattr(artifacts, "source_bytes", None)
-    if (
-        not isinstance(python_bytes, bytes)
-        or not python_bytes
-        or not isinstance(companion_bytes, bytes)
-        or not companion_bytes
-        or returned_source != source_bytes
-    ):
-        raise ProductionEngineError(
-            "VibeComfy canonical UI workflow conversion returned invalid members"
-        )
+    if converted is None:
+        python_bytes = getattr(artifacts, "python_bytes", None)
+        companion_bytes = getattr(artifacts, "companion_bytes", None)
+        returned_source = getattr(artifacts, "source_bytes", None)
+        if (
+            not isinstance(python_bytes, bytes)
+            or not python_bytes
+            or not isinstance(companion_bytes, bytes)
+            or not companion_bytes
+            or returned_source != source_bytes
+        ):
+            raise ProductionEngineError(
+                "VibeComfy canonical UI workflow conversion returned invalid members"
+            )
+        # The report is observation, not a second graph authority. Retain it on
+        # the run's in-memory workflow for controller readiness and later
+        # lookup; do not change the sealed bundle's metadata, provenance or
+        # revision.
+        report = artifacts.report
+        if not isinstance(report, Mapping) or not isinstance(report.get("diagnostics"), list):
+            raise ProductionEngineError("VibeComfy import did not report diagnostics")
+        converted = (python_bytes, companion_bytes, report)
+        _remember_ui_conversion(identity, converted)
+    python_bytes, companion_bytes, report = converted
     staging = Path(tempfile.mkdtemp(prefix="canonical-ui-", dir=scratch))
     python_path = staging / "workflow.py"
     python_path.write_bytes(python_bytes)
@@ -347,12 +475,6 @@ def _canonicalize_ui_workflow(
         raise ProductionEngineError(
             f"VibeComfy canonical UI workflow bundle could not be loaded: {exc}"
         ) from exc
-    # The report is observation, not a second graph authority. Retain it on
-    # this in-memory workflow for controller readiness and later lookup; do
-    # not change the sealed bundle's metadata, provenance or revision.
-    report = artifacts.report
-    if not isinstance(report, Mapping) or not isinstance(report.get("diagnostics"), list):
-        raise ProductionEngineError("VibeComfy import did not report diagnostics")
     bundle.workflow._astrid_import_report = report
     return bundle, schema_digest, seed_controls
 
@@ -743,6 +865,7 @@ def _run_profile_result(
         raise ProductionEngineError("comfy_url requires the local_server profile")
     from astrid.core.generation.engine_readiness import current_comfy_provenance
 
+    record_execution_step("_run_profile_result")
     provenance = current_comfy_provenance()
     if provenance is not None:
         provenance.workflow(resolved)
@@ -751,6 +874,7 @@ def _run_profile_result(
             raise ProductionEngineError("local_server cannot use a readiness profile")
         from astrid.packs.vibecomfy.local_server_engine import run_local_server
 
+        record_execution_step("run_local_server")
         return run_local_server(
             resolved, destination, comfy_url=comfy_url, comfy_output_dir=comfy_output_dir,
             task_identity=task_identity, attempt_identity=attempt_identity, run_inputs=run_inputs,
@@ -830,6 +954,7 @@ def run_workflow_path(
     """
     if not isinstance(task_identity, str) or not task_identity.strip():
         raise ProductionEngineError("production engine task_identity is required")
+    record_execution_step("run_workflow_result_path")
     if endpoint_transport is not None:
         raise ProductionEngineError("endpoint_transport was removed with the checkout route")
     destination_path = Path(destination).expanduser().resolve()

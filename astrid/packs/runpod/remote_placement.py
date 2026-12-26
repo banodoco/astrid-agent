@@ -67,6 +67,10 @@ POLL_SECONDS = 5.0
 MANIFEST_NAME = "wrapper-manifest.json"
 MANIFEST_MARK = "WRAPPER_MANIFEST_SHA256="
 RESULT_MARK = "WRAPPER_RESULT_JSON="
+#: The job's one return exchange (SP-4): the archive the pod builds at the end of
+#: the run and the plain report of the lines it printed, both inside it.
+RETURN_ARCHIVE_NAME = "return.tar"
+REPORT_NAME = "report.txt"
 FIXED_OUTPUTS = ("08-final-receipt.json", "operation-state.json")
 # Engine environment snapshot on the pinned network volume (engine_snapshot.py). The engine root
 # stays on container disk; restore copies the inert environment back and the install re-verifies.
@@ -128,6 +132,9 @@ class DigestMismatch(RemotePlacementError):
 
 class PodOps(Protocol):
     """What the wrapper may do to one claimed pod (HTTPS agent surface)."""
+
+    #: The job's one meter (``phase_timing.PhaseTiming``), when the caller supplied one.
+    meter: Any
 
     def exec(self, command: str, timeout: float = 600) -> tuple[int, str, str]: ...
 
@@ -207,6 +214,22 @@ class RunPodInstallation:
             raise RemotePlacementError("installation differs from the accepted recipe/model/source tuple")
         return plan
 
+    def work_plan(self, manifest_rows: Sequence[Mapping[str, Any]] = (), *,
+                  installed: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """What a job on this accepted installation makes the machine download and install.
+
+        Re-checks the accepted tuple (recipe, model lock, source pins), then
+        prices the job's manifest rows against the packaged model lock and the
+        claim's installation receipt. Declarations only: it observes no machine
+        and starts no paid step, so a caller may run it before the claim to
+        refuse a workflow it could not provision.
+        """
+        from astrid.core.generation import preflight
+
+        self.plan()
+        return preflight.machine_work_plan(entry=None, engine=self.engine, platform=self.platform,
+                                           assets=manifest_rows, installed=installed)
+
     def model_bytes(self, manifest_rows: Sequence[Mapping[str, Any]] = ()) -> int:
         """Bytes the volume must have free: the job manifest's rows only, never the whole model lock.
 
@@ -266,39 +289,125 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def count_ops(ops: Any, name: str, n: int = 1) -> None:
+    """Count one operation into the transport's shared job meter, when it carries one.
+
+    Best-effort: a count must never fail the operation it measures.
+    """
+    counter = getattr(ops, "_count", None)
+    if callable(counter):
+        counter(name, n)
+
+
 _SOURCE_DIGEST_MEMO: dict[Path, tuple[str, str]] = {}
+
+
+def _walk_source_dir(source_root: Path, directory: str) -> list[tuple[bytes, Path, int, int, int]]:
+    base = source_root / directory
+    if base.is_symlink() or not base.is_dir():
+        raise RemotePlacementError(f"bootstrap source dir is missing: {directory}")
+    files: list[tuple[bytes, Path, int, int, int]] = []
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__")]
+        if any((Path(dirpath) / name).is_symlink() for name in (*dirnames, *filenames)):
+            raise RemotePlacementError("bootstrap source closure contains a symlink")
+        for name in filenames:
+            if name.endswith(".pyc"):
+                continue
+            full = Path(dirpath) / name
+            stat = full.stat()
+            files.append((full.relative_to(source_root).as_posix().encode(), full,
+                          stat.st_size, stat.st_mtime_ns, stat.st_ino))
+    return files
+
+
+def _source_closure(source_root: Path) -> list[tuple[bytes, Path, int, int, int]]:
+    files: list[tuple[bytes, Path, int, int, int]] = []
+    for directory in SOURCE_DIRS:
+        files.extend(_walk_source_dir(source_root, directory))
+    files.sort(key=lambda item: item[0])
+    return files
+
+
+def _git_fingerprint(base: Path) -> list[Any] | None:
+    """Memo key from one checkout's git metadata, or None when git cannot attest it.
+
+    HEAD plus porcelain status (tracked changes, untracked and ignored paths)
+    plus the stat of every path status names: an edited, added or removed file
+    changes the key without statting every tracked file. A tracked symlink
+    refuses, exactly as the walk does.
+    """
+    def run(*args: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(["git", "-C", str(base), *args], capture_output=True, check=False)
+
+    head = run("rev-parse", "HEAD")
+    if head.returncode != 0:
+        return None
+    listing = run("ls-files", "-s", "-z")
+    if listing.returncode != 0:
+        return None
+    if any(entry.split(b" ", 1)[0] == b"120000" for entry in listing.stdout.split(b"\0") if entry):
+        raise RemotePlacementError("bootstrap source closure contains a symlink")
+    status = run("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching")
+    if status.returncode != 0:
+        return None
+    raw = status.stdout
+    paths: list[bytes] = []
+    tokens = raw.split(b"\0")
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if len(token) < 4:
+            continue
+        paths.append(token[3:])
+        if token[:1] in (b"R", b"C") or token[1:2] in (b"R", b"C"):
+            # Porcelain -z prints a rename/copy source as the following token.
+            if index < len(tokens):
+                paths.append(tokens[index])
+                index += 1
+    stats: list[Any] = []
+    for raw_path in paths:
+        relative = os.fsdecode(raw_path)
+        if "__pycache__" in Path(relative).parts or relative.endswith(".pyc"):
+            continue
+        full = base / relative
+        if full.is_symlink():
+            raise RemotePlacementError("bootstrap source closure contains a symlink")
+        try:
+            stat = full.stat()
+            stats.append([relative, stat.st_size, stat.st_mtime_ns, stat.st_ino])
+        except OSError:
+            stats.append([relative, None])
+    return ["git", head.stdout.decode().strip(), hashlib.sha256(raw).hexdigest(), stats]
 
 
 def source_digest(source_root: Path) -> str:
     """Same digest the pack's bootstrap payload computes over the four source dirs.
 
-    A memo skips content hashing while every file's (relative path, size, mtime_ns,
-    inode) is unchanged. Like model verification records, it trusts same-user file
-    metadata: an edit that preserves all four would reuse the old digest, so the pod
-    could skip a bootstrap whose archive differs. The archive itself is always built
-    from the current files.
+    A memo keyed on the checkout's own metadata skips content hashing on a second
+    admit: git checkouts key on HEAD plus status (tracked changes, untracked and
+    ignored paths, with the stat of every path status names), other trees on every
+    file's (relative path, size, mtime_ns, inode). Like model verification records,
+    this trusts same-user metadata: an edit invisible to that key would reuse the
+    old digest, so the pod could skip a bootstrap whose archive differs. The
+    archive itself is always built from the current files.
     """
     source_root = Path(source_root).resolve()
-    files: list[tuple[bytes, Path, int, int, int]] = []
+    components: list[Any] = []
     for directory in SOURCE_DIRS:
         base = source_root / directory
         if base.is_symlink() or not base.is_dir():
             raise RemotePlacementError(f"bootstrap source dir is missing: {directory}")
-        for dirpath, dirnames, filenames in os.walk(base):
-            dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__")]
-            if any((Path(dirpath) / name).is_symlink() for name in (*dirnames, *filenames)):
-                raise RemotePlacementError("bootstrap source closure contains a symlink")
-            for name in filenames:
-                if name.endswith(".pyc"):
-                    continue
-                full = Path(dirpath) / name
-                stat = full.stat()
-                files.append((full.relative_to(source_root).as_posix().encode(), full,
-                              stat.st_size, stat.st_mtime_ns, stat.st_ino))
-    files.sort(key=lambda item: item[0])
+        component = _git_fingerprint(base) if (base / ".git").exists() else None
+        if component is not None:
+            components.append(component)
+            continue
+        walked = _walk_source_dir(source_root, directory)
+        components.append(["walk", [[os.fsdecode(rel), size, mtime, ino]
+                                     for rel, _, size, mtime, ino in sorted(walked, key=lambda item: item[0])]])
     fingerprint = hashlib.sha256(json.dumps(
-        [(os.fsdecode(rel), size, mtime, ino) for rel, _, size, mtime, ino in files],
-        ensure_ascii=True, separators=(",", ":"),
+        components, ensure_ascii=True, separators=(",", ":"),
     ).encode()).hexdigest()
     cache_path = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "astrid" / "source-digest-memo.json"
     memo = _SOURCE_DIGEST_MEMO.get(source_root)
@@ -315,6 +424,7 @@ def source_digest(source_root: Path) -> str:
     if memo is not None and memo[0] == fingerprint:
         _SOURCE_DIGEST_MEMO[source_root] = memo
         return memo[1]
+    files = _source_closure(source_root)
     listing = "".join(f"{sha256_file(full)}  {rel.decode()}\n" for rel, full, *_ in files)
     digest = hashlib.sha256(listing.encode()).hexdigest()[:16]
     _SOURCE_DIGEST_MEMO[source_root] = (fingerprint, digest)
@@ -412,6 +522,133 @@ print("%(mark)s" + hashlib.sha256(body.encode()).hexdigest())
 def manifest_command(out_dir: str, python: str = f"{POD_VENV}/bin/python") -> str:
     encoded = base64.b64encode(_MANIFEST_SCRIPT.encode()).decode()
     return f"echo {encoded} | base64 -d | {python} - {shlex.quote(out_dir)}"
+
+
+# Runs on the pod at the end of a job (SP-4): one archive carrying the pod's own
+# report, the result document, the wrapped inventory and exactly the files the
+# result manifest declares. The controller reads the job back with one request
+# and keeps its custody checks: the report carries the manifest digest the pod
+# printed, and every file is still checked against the fetched inventory.
+_RETURN_ARCHIVE_SCRIPT = r'''
+import json, os, sys, tarfile
+
+root = sys.argv[1]
+out = os.path.join(root, "out")
+archive = os.path.join(root, "%(archive)s")
+
+
+def safe(value):
+    if (not isinstance(value, str) or not value or os.path.isabs(value)
+            or ".." in value.split("/") or value != os.path.normpath(value)):
+        raise ValueError("unsafe path")
+    return value
+
+
+members = ["%(report)s", "result.json"]
+try:
+    with open(os.path.join(out, "%(manifest)s")) as stream:
+        recorded = set(json.load(stream)["files"])
+    with open(os.path.join(out, "manifest.json")) as stream:
+        payload = json.load(stream)
+    declared = []
+    for output in payload["outputs"]:
+        parent = safe(output.get("path"))
+        children = output.get("entries")
+        if children is None:
+            declared.append(parent)
+            continue
+        declared.extend(parent + "/" + safe(child.get("path")) for child in children)
+    if not recorded.issuperset(declared):
+        raise ValueError("the result manifest names an unrecorded file")
+    selected = {"manifest.json", "%(manifest)s", *declared}
+    selected.update(name for name in recorded if name.split("/", 1)[0] == "logs")
+    members.extend("out/" + name for name in sorted(selected))
+except (OSError, ValueError, KeyError, TypeError):
+    # A failed or unreadable run has no result manifest: ship every file it left.
+    for dirpath, _dirs, names in os.walk(out):
+        for name in names:
+            path = os.path.join(dirpath, name)
+            if not os.path.islink(path):
+                members.append(os.path.relpath(path, root))
+with tarfile.open(archive, "w") as payload:
+    for name in members:
+        path = os.path.join(root, name)
+        if os.path.isfile(path) and not os.path.islink(path):
+            payload.add(path, arcname=name)
+''' % {"archive": RETURN_ARCHIVE_NAME, "report": REPORT_NAME, "manifest": MANIFEST_NAME}
+
+
+def return_archive_command(remote_root: str) -> str:
+    """The job's last step: build the one archive the controller reads back."""
+    encoded = base64.b64encode(_RETURN_ARCHIVE_SCRIPT.encode()).decode()
+    script = f"import base64;exec(base64.b64decode({encoded!r}))"
+    return f"python3 -c {shlex.quote(script)} {shlex.quote(remote_root)}"
+
+
+# Runs with the pod's existing Python; no pod-agent change or source re-pin.
+# Cached blobs belong to one paid claim on container disk. A job always gets its
+# own verified copy, so neither its writes nor its reset mutate the cache.
+_INPUT_CACHE_SCRIPT = r"""
+import hashlib, json, os, re, stat, sys, tempfile
+from pathlib import Path
+
+request = json.loads(sys.argv[1])
+root, cache = Path(request["root"]), Path(request["cache"])
+if request["mode"] not in ("reuse", "store") or root.is_symlink() or cache.is_symlink():
+    raise ValueError("invalid input cache request")
+
+def copy_checked(source, destination, row):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(source, flags), "rb") as source_file:
+        info = os.fstat(source_file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size != row["size"]:
+            raise ValueError("input digest or size mismatch")
+        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if destination.parent.is_symlink():
+            raise ValueError("input cache parent is not a directory")
+        fd, temporary = tempfile.mkstemp(prefix=".input-", dir=destination.parent)
+        try:
+            digest, size = hashlib.sha256(), 0
+            with os.fdopen(fd, "wb") as target:
+                for block in iter(lambda: source_file.read(1024 * 1024), b""):
+                    digest.update(block)
+                    size += len(block)
+                    target.write(block)
+            if size != row["size"] or digest.hexdigest() != row["sha256"]:
+                raise ValueError("input digest or size mismatch")
+            os.replace(temporary, destination)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+
+reused = []
+for row in request["inputs"]:
+    relative = Path(row["path"])
+    if (relative.is_absolute() or ".." in relative.parts or relative.parts[:1] != ("in",)
+            or not re.fullmatch(r"[0-9a-f]{64}", row["sha256"])
+            or type(row["size"]) is not int or row["size"] < 0):
+        raise ValueError("invalid cached input identity")
+    local, blob = root / relative, cache / row["sha256"]
+    if request["mode"] == "reuse":
+        try:
+            copy_checked(blob, local, row)
+        except (OSError, ValueError):
+            continue  # Missing, nonregular or changed bytes take the upload path.
+        reused.append(row["path"])
+    else:
+        copy_checked(local, blob, row)
+if request["mode"] == "reuse":
+    print(json.dumps(reused))
+"""
+
+
+def input_cache_command(mode: str, remote_root: str, cache_root: str,
+                        inputs: Sequence[Mapping[str, Any]]) -> str:
+    """One batched copy/verification command; content bytes never ride in it."""
+    request = {"schema": "astrid.runpod.input-cache.v1", "mode": mode,
+               "root": remote_root, "cache": cache_root, "inputs": list(inputs)}
+    encoded = base64.b64encode(_INPUT_CACHE_SCRIPT.encode()).decode()
+    script = f"import base64;exec(base64.b64decode({encoded!r}))"
+    return f"python3 -c {shlex.quote(script)} {shlex.quote(json.dumps(request))}"
 
 
 # ----------------------------------------------------------------------------
@@ -537,6 +774,7 @@ class RemoteRun:
     checkpoint: Callable[[Mapping[str, Any]], None] | None = None
     installed: Mapping[str, Any] | None = None
     install_unverified: str | None = None
+    attestation_scope: Mapping[str, Any] | None = None
     # The pinned network volume ({"mount_path", "size_gb"}); None means no volume for this run.
     volume: Mapping[str, Any] | None = None
 
@@ -599,6 +837,7 @@ class RemotePlacement:
                         installation: RunPodInstallation | None = None,
                         checkpoint: Callable[[Mapping[str, Any]], None] | None = None,
                         reuse_snapshot: Mapping[str, Any] | None = None,
+                        requirements_sha256: str | None = None,
                         volume: Mapping[str, Any] | None = None,
                         now: float | None = None) -> RemoteRun:
         """Bootstrap/install an exact existing claim for ordinary prepared work.
@@ -609,6 +848,16 @@ class RemotePlacement:
         """
         if not math.isfinite(deadline_seconds) or deadline_seconds <= 0:
             raise RemotePlacementError("prepared claim has no remaining paid lifetime")
+        handle = getattr(claim, "handle", None)
+        if self.provider is not None and not (isinstance(handle, Mapping) and handle.get("operation_id")):
+            # One liveness call per job on a provider-claimed pod: the provider
+            # GET is the only REST call preparation makes, and a dead pod
+            # refuses here, before the watchdog or any bootstrap work is sent
+            # to it. Journal-attested claims (handle custody from
+            # connect_claimed_for_preparation) already carry their attested
+            # identity from acquisition, so they make no provider call here.
+            if getattr(claim, "pod_id", None) is None or not self.provider.pod_exists(claim.pod_id):
+                raise RemotePlacementError("claimed pod is not live at the provider")
         self._deadline_at = self._clock() + deadline_seconds
         self._preparation_seconds = deadline_seconds
         self._execution_seconds = None
@@ -619,6 +868,9 @@ class RemotePlacement:
             raise RemotePlacementError("retained installation requires its lease checkpoint")
         state = RemoteRun(run_id, f"{RUNS_ROOT}/{run_id}", out, claim=claim,
                           installation=installation, checkpoint=checkpoint, volume=volume)
+        if requirements_sha256 is not None and (claim.handle or {}).get("operation_id"):
+            state.attestation_scope = {"lease": claim.handle["operation_id"], "pod_id": claim.pod_id,
+                                       "requirements_sha256": requirements_sha256}
         try:
             from .pod_watchdog import IDENTITY_LOG_PATH, IDENTITY_MARK, write_deadline
             saved = (claim.handle or {}).get("self_stop")
@@ -643,13 +895,18 @@ class RemotePlacement:
                 assert self.source_root is not None
                 marker = f"{BOOTSTRAP_ROOT}/{source_digest(self.source_root)}/ok"
                 code, _, _ = self._exec(state, f"test -f {shlex.quote(marker)}", timeout=60)
-                if code != 0 or not self._canonical_installed(state) or state.installed != reuse_snapshot:
+                verified = (code == 0 and (
+                    self._attested_installed(state, reuse_snapshot, claim=True)
+                    or self._canonical_installed(state)))
+                if not verified or state.installed != reuse_snapshot:
                     raise RemotePlacementError("retained installed snapshot changed; exact lease requires cleanup")
                 state.note("bootstrap", "skipped")
                 state.note("install", "skipped")
             else:
                 self._bootstrap(state)
                 self._install(state)
+                if state.installed is not None:
+                    self._attested_installed(state, state.installed, claim=True, cold=True)
             self._check_deadline("prepared install")
         except BaseException:
             if state.job_id is not None:
@@ -1059,6 +1316,44 @@ class RemotePlacement:
             return
         state.note("engine_snapshot_publish", "started", pid=pid)
 
+    def _attested_installed(self, state: RemoteRun, expected: Mapping[str, Any], *,
+                            claim: bool = False, cold: bool = False,
+                            verification_seconds: float | None = None) -> bool:
+        """D2 comparison on the pod; an unavailable/void stamp uses canonical status."""
+        from . import attestation
+
+        if state.attestation_scope is None or state.installation is None:
+            return False
+        remaining = min(30, self._remaining() if verification_seconds is None else verification_seconds)
+        if remaining <= 0:
+            return False
+        request = {"root": state.installation.root, "seconds": remaining,
+                   "scope": dict(state.attestation_scope), "installed": dict(expected),
+                   "claim": claim, "cold": cold}
+        command = (f"{POD_VENV}/bin/python -m astrid.packs.runpod.attestation observe "
+                   + shlex.quote(json.dumps(request, sort_keys=True)))
+        assert state.claim is not None
+        if verification_seconds is None:
+            code, output, _ = self._exec(state, command, timeout=remaining)
+        else:
+            code, output, _ = state.claim.ops.exec(command, remaining)
+        try:
+            value = json.loads(output) if len(output) <= 1024 * 1024 else {}
+            if (value.get("schema") != attestation.SCHEMA or type(value.get("valid")) is not bool
+                    or value.get("reason") not in attestation.REASONS):
+                return False
+            state.note("attestation", "check" if value["valid"] else "full", reason=value["reason"])
+            actual = value.get("installed")
+            if (code != 0 or not value["valid"] or not isinstance(actual, dict)
+                    or {**expected, "receipt_sha256": actual.get("receipt_sha256")} != actual
+                    or re.fullmatch(r"sha256:[0-9a-f]{64}", actual.get("receipt_sha256", "")) is None):
+                return False
+            state.installed = actual
+            state.install_unverified = None
+            return True
+        except (ValueError, TypeError, AttributeError):
+            return False
+
     def _canonical_installed(self, state: RemoteRun, *, verification_seconds: float | None = None) -> bool:
         from astrid.core.generation import engine_recipe, engine_runner
 
@@ -1170,14 +1465,30 @@ class RemotePlacement:
 
     # -- step 4 ------------------------------------------------------------
 
+    def reuse_inputs(self, state: RemoteRun, remote_root: str, cache_root: str,
+                     inputs: Sequence[Mapping[str, Any]]) -> set[str]:
+        """Stage only digest-verified hits at this job's private input paths."""
+        code, stdout, _ = self._exec(
+            state, input_cache_command("reuse", remote_root, cache_root, inputs), timeout=60)
+        if code != 0:
+            raise RemotePlacementError("input cache probe failed")
+        try:
+            reused = json.loads(stdout)
+        except ValueError as exc:
+            raise RemotePlacementError("invalid input cache response") from exc
+        expected = {row["path"] for row in inputs}
+        if (not isinstance(reused, list) or any(not isinstance(name, str) or name not in expected
+                                               for name in reused)
+                or len(set(reused)) != len(reused)):
+            raise RemotePlacementError("invalid input cache response")
+        return set(reused)
+
     def _put_checked(self, state: RemoteRun, local: Path, remote: str) -> None:
+        """The pod agent verifies the upload digest before publishing the file."""
         assert state.claim is not None
-        expected = sha256_file(local)
+        self._check_deadline("upload")
         state.claim.ops.put(local, remote)
-        code, stdout, _e = self._exec(state, f"sha256sum {shlex.quote(remote)}", timeout=300)
-        actual = stdout.split()[0] if code == 0 and stdout.split() else ""
-        if actual != expected:
-            raise DigestMismatch(f"upload of {local.name} did not verify (expected {expected}, got {actual or 'none'})")
+        self._check_deadline("upload")
 
 
     # -- step 5 ------------------------------------------------------------
@@ -1236,10 +1547,21 @@ class _HttpsOps:
         self.pod_id, self.token, self.deadline, self.base_url = pod_id, token, deadline, base_url
         self.abort_event = abort_event
         self.cancelled = cancelled
+        #: The job's one meter (``phase_timing.PhaseTiming``); every pod operation counts here.
+        self.meter: Any = None
+
+    def _count(self, name: str, n: int = 1) -> None:
+        if self.meter is not None:
+            try:
+                self.meter.count(name, n)
+            except Exception:  # noqa: BLE001 - a count must never fail a remote operation
+                pass
 
     def cancellable(self, cancelled: Callable[[], bool]) -> "_HttpsOps":
-        return type(self)(self.pod_id, self.token, deadline=self.deadline, base_url=self.base_url,
-                          abort_event=self.abort_event, cancelled=cancelled)
+        ops = type(self)(self.pod_id, self.token, deadline=self.deadline, base_url=self.base_url,
+                         abort_event=self.abort_event, cancelled=cancelled)
+        ops.meter = self.meter
+        return ops
 
     def _check_cancelled(self) -> None:
         if self.cancelled is not None and self.cancelled():
@@ -1247,8 +1569,10 @@ class _HttpsOps:
             raise MachineRunCancelled("generation cancelled during remote machine work")
 
     def bounded(self, deadline: float, *, abort_event: threading.Event | None = None) -> "_HttpsOps":
-        return type(self)(self.pod_id, self.token, deadline=deadline, base_url=self.base_url,
-                          abort_event=abort_event)
+        ops = type(self)(self.pod_id, self.token, deadline=deadline, base_url=self.base_url,
+                         abort_event=abort_event)
+        ops.meter = self.meter
+        return ops
 
     def _transport(self):
         from runpod_lifecycle.https import HttpsPodTransport
@@ -1307,6 +1631,8 @@ class _HttpsOps:
         try:
             child.start()
             started = True
+            # The one local child process this path starts, counted with the job's meter.
+            self._count("process_starts")
             send.close()
             # poll() can wake on a partial frame; recv_bytes() may then block
             # indefinitely. The watchdog also observes exact owner release,
@@ -1395,6 +1721,9 @@ class _HttpsOps:
             send.close()
 
     def _call(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        # The one place a pod operation is dispatched: every remote operation,
+        # poll included, counts into the job's shared meter.
+        self._count("polls" if name == "detached_poll" else "remote_operations")
         return (self._call_direct(name, *args, **kwargs) if self.deadline is None
                 else self._bounded_call(name, *args, **kwargs))
 

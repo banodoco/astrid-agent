@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import subprocess
+import urllib.error
 
 import pytest
 
@@ -44,20 +45,25 @@ def test_transcription_dry_preflight(source):
 def test_managed_audio_upload(source):
     path, accepted = source
     data = path.read_bytes()
+    content_name = hashlib.sha256(data).hexdigest() + path.suffix
 
     def receive(request, *, timeout):
         assert accepted
+        if request.get_method() == "HEAD":
+            # Content-named inputs probe the engine before uploading; this engine
+            # holds no copy yet, so the bytes below still cross the wire.
+            raise urllib.error.HTTPError(request.full_url, 404, "absent", None, None)
         assert data in request.data
         if path.suffix == ".mp4":
             assert b"Content-Type: video/mp4\r\n" in request.data
         return io.BytesIO(json.dumps({
-            "name": path.name, "subfolder": "astrid/test", "type": "input",
+            "name": content_name, "subfolder": "astrid", "type": "input",
         }).encode())
 
     client = ComfyTargetClient(ComfyTarget("http://localhost:8188", "attached"), opener=receive)
     kwargs = dict(task_id="test", kind="audio", expected_sha256=hashlib.sha256(data).hexdigest())
     if accepted:
-        assert client.upload_media(path, **kwargs) == f"astrid/test/{path.name}"
+        assert client.upload_media(path, **kwargs) == f"astrid/{content_name}"
     else:
         with pytest.raises(ValueError, match="has no audio stream"):
             client.upload_media(path, **kwargs)

@@ -275,7 +275,11 @@ class TimerPod(FakePod):
 
 def test_runpod_pod_stops_itself_after_the_declared_lifetime_without_the_client(tmp_path, sources): # noqa: F811 - fixture imported above
     pod = TimerPod({}, _provider(sources).marker)
-    wrapper = rp.RemotePlacement(FakeProvider("unused"), limits=rp.Limits(poll_seconds=0), source_root=sources,
+    # CT-11b: preparation makes one provider liveness call, so the claim's pod must
+    # be one the provider still reports live.
+    provider = FakeProvider("unused")
+    provider.existing.add("pod-1")
+    wrapper = rp.RemotePlacement(provider, limits=rp.Limits(poll_seconds=0), source_root=sources,
                                  sleep=lambda seconds: None)
     wrapper.prepare_claimed(
         rp.Claim("pod-1", pod, {}), out=tmp_path / "prepare", deadline_seconds=120,
@@ -298,7 +302,9 @@ def test_runpod_rearmed_pod_stops_at_the_same_deadline_as_its_watchdog(tmp_path,
     """A second preparation of the same pod re-arms the saved deadline, never an earlier one."""
     monkeypatch.setattr(rp.time, "time", lambda: 1_900.0)
     pod = TimerPod({}, _provider(sources).marker)
-    wrapper = rp.RemotePlacement(FakeProvider("unused"), limits=rp.Limits(poll_seconds=0), source_root=sources,
+    provider = FakeProvider("unused")
+    provider.existing.add("pod-1")
+    wrapper = rp.RemotePlacement(provider, limits=rp.Limits(poll_seconds=0), source_root=sources,
                                  sleep=lambda seconds: None)
     saved = {"deadline": 2_000.0, "generation": 3}
     wrapper.prepare_claimed(
@@ -311,7 +317,9 @@ def test_runpod_rearmed_pod_stops_at_the_same_deadline_as_its_watchdog(tmp_path,
 
 def test_runpod_pod_that_cannot_arm_its_own_termination_is_refused(tmp_path, sources): # noqa: F811 - fixture imported above
     pod = TimerPod({}, "marker", runpodctl=False)
-    wrapper = rp.RemotePlacement(FakeProvider("unused"), limits=rp.Limits(poll_seconds=0), source_root=sources,
+    provider = FakeProvider("unused")
+    provider.existing.add("pod-1")
+    wrapper = rp.RemotePlacement(provider, limits=rp.Limits(poll_seconds=0), source_root=sources,
                                  sleep=lambda seconds: None)
     with pytest.raises(rp.RemotePlacementError, match="self-termination arming failed"):
         wrapper.prepare_claimed(rp.Claim("pod-1", pod, {}), out=tmp_path / "prepare", deadline_seconds=120)
