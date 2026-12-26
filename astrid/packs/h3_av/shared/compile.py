@@ -692,7 +692,8 @@ def _prepare_source_grants(request: H3Request, assets: Mapping[str, Path], desti
 
 
 def _publish_masked(graph: Any, request: H3Request, destination: Path, *,
-                    context: Mapping[str, Any], active_assets: list[Any] | None = None) -> dict[str, Any]:
+                    context: Mapping[str, Any], active_assets: list[Any] | None = None,
+                    pass_capabilities: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Publish source/grant evidence for an already sampled graph."""
     from vibecomfy.model_assets import resolve_referenced_assets
     from vibecomfy.security.provenance import Provenance
@@ -751,6 +752,7 @@ def _publish_masked(graph: Any, request: H3Request, destination: Path, *,
         workflow_inputs=workflow_inputs, asset_bindings=bindings,
         capabilities={
             "operation": "transform",
+            **(pass_capabilities or {}),
             "source_binding": "source_video",
             "mask_binding": (
                 f"union of {len(grant_masks)} static image masks (per-pixel max), bounded to one shared interval"
@@ -1553,8 +1555,16 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
 
     if state.get('still_canvas'):
         raise CompilationError("declared passes require the native sampled canvas; still canvases are single pass")
-    if 'mask_evidence' in state:
-        raise CompilationError("declared passes cannot compose with masked edit evidence")
+    carried = [declared.id for declared in state['passes'] if declared.edit]
+    masked = 'mask_evidence' in state
+    if masked and not carried:
+        raise CompilationError("declared passes cannot compose with masked edit evidence unless the pass that "
+                               "re-denoises the edited regions declares edit: carry")
+    if carried and not masked:
+        raise CompilationError(f"pass {carried[0]!r} declares edit: carry, but the job has no masked video edit to carry")
+    if masked and state['mask_evidence']['audio_mask_values'] is not None:
+        raise CompilationError("declared passes cannot carry a masked edit that also grants audio: "
+                               "the audio time mask applies to the edit pass only")
     if state['settings'].get('adapter'):
         raise CompilationError("declared passes cannot compose with a Character Swap adapter")
     classes: dict[str, list[str]] = {}
@@ -1584,6 +1594,12 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
     v2v_inputs = ["latent", "model", "vae", "audio_vae", "source_frames", "source_audio", "source_fps",
                   "mode", "global_strength", "inside_strength", "outside_strength", "audio_strength",
                   "source_fit", "crop", "mask_temporal_reduce", "invert_mask", "source_mask"]
+    edit_evidence = None
+    if masked:
+        context = state['mask_evidence']
+        edit_evidence = {'during_frames': list(context['during']), 'mask_kind': context['mask_kind'],
+                         'mask_binding': context['mask_binding'], 'sampler_strength': context['sampler_strength'],
+                         'static_union': bool(context['static_union'])}
     token = bind_workflow(graph)
     try:
         for index, declared in enumerate(state['passes']):
@@ -1599,8 +1615,15 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
                 sound = VAEDecodeAudio(samples=source, vae=audio_vae0, _id=audio_id)
                 return pictures.out('IMAGE'), sound.out('AUDIO')
 
-            def encode_init(window_id: str, frames: Any, sound: Any) -> tuple[Any, Any, dict[str, str]]:
-                full_frame = SolidMask(value=1.0, width=canvas['width'], height=canvas['height'])
+            def encode_init(window_id: str, frames: Any, sound: Any, *,
+                            carry: bool = False) -> tuple[Any, Any, dict[str, Any]]:
+                if carry:
+                    # The edit pass's own regions and mask: only they re-denoise; the rest keeps the earlier pass.
+                    source_mask = Handle(*_graph_source(graph, 'masked_edit', 'source_mask'), 'MASK')
+                    inside = graph.nodes['masked_edit'].inputs['inside_strength']
+                else:
+                    source_mask = SolidMask(value=1.0, width=canvas['width'], height=canvas['height']).out('MASK')
+                    inside = 1
                 encode = node("H3V2VGranularFractionalDenoise", _id=f'init_encode::{window_id}',
                               _outputs=("LATENT", "MODEL", "diagnostics"),
                               _native_ports={
@@ -1613,11 +1636,13 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
                               },
                               latent=latent0, model=model0, vae=vae0, audio_vae=audio_vae0,
                               source_frames=frames, source_audio=sound,
-                              source_fps=24.0, mode="spatial", global_strength=0.9995, inside_strength=1,
+                              source_fps=24.0, mode="spatial", global_strength=0.9995, inside_strength=inside,
                               outside_strength=0, audio_strength=1, source_fit="start", crop="disabled",
-                              mask_temporal_reduce="max", invert_mask=False, source_mask=full_frame.out('MASK'))
-                return (encode.out('LATENT'), encode.out('MODEL'),
-                        {'node': 'H3V2VGranularFractionalDenoise', 'status': 'structure_only'})
+                              mask_temporal_reduce="max", invert_mask=False, source_mask=source_mask)
+                encoding = {'node': 'H3V2VGranularFractionalDenoise', 'status': 'structure_only'}
+                if carry:
+                    encoding['edit'] = {'mask_node': source_mask.node_id, 'inside_strength': inside, 'outside_strength': 0}
+                return encode.out('LATENT'), encode.out('MODEL'), encoding
 
             def sample_window(window_id: str, seed: int, latent: Any, model_source: Any, reuse: bool) -> Any:
                 pass_sockets = {**sockets, 'lowerings': [
@@ -1668,10 +1693,13 @@ def _chain_sampling_passes(graph: Any, state: dict[str, Any]) -> None:
                 elif declared.init is not None:
                     pictures, sound = decode_pair(f'init_decoded::{window_id}', f'init_audio::{window_id}',
                                                   outputs[declared.init.pass_id])
-                    latent, model_source, init_encoding = encode_init(window_id, pictures, sound)
+                    latent, model_source, init_encoding = encode_init(window_id, pictures, sound,
+                                                                      carry=declared.edit is not None)
                 output = sample_window(window_id, declared.sampling['seed'], latent, model_source, index == 0)
                 outputs[ident] = output
                 receipt = {**declared.record(), 'sampler_node': output.node_id}
+                if edit_evidence is not None and (declared.init is None or declared.edit):
+                    receipt['edit_evidence'] = edit_evidence
                 if init_encoding is not None:
                     receipt['init_encoding'] = init_encoding
                 receipts.append(receipt)
@@ -1792,7 +1820,10 @@ def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
     if state.get("still_canvas"):
         return _publish_stills(state)
     if "mask_evidence" in state:
-        return _publish_masked(graph, request, destination, context=state["mask_evidence"], active_assets=state["active_assets"])
+        passes = state.get("pass_receipts")
+        return _publish_masked(graph, request, destination, context=state["mask_evidence"], active_assets=state["active_assets"],
+                               pass_capabilities=({"passes": passes, "pass_count": len(passes),
+                                                   "budget": state["pass_budget"]} if passes else {}))
     settings, conditioning = state["settings"], state["conditioning"]
     if settings.get("adapter") and not state.get("prefix") and state.get("bridge") is None:
         return _publish_character_swap(graph, request, state["paths"], destination,

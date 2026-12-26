@@ -1,0 +1,94 @@
+{
+  "template": {
+    "namespace": "h3",
+    "name": "edit-then-extend",
+    "purpose": "Edit a placed video in one pass, then re-denoise the edited regions and their sound in a second pass from a later point on the schedule, with its own seed; the first pass's edit mask carries into the second.",
+    "holes": [
+      {
+        "name": "prompt",
+        "type": "string",
+        "help": "Describe the edited action and sound; both passes read the same prompt.",
+        "source": {
+          "set": "prompt"
+        }
+      },
+      {
+        "name": "denoise_start",
+        "type": "number",
+        "help": "Where the second pass starts on the noise schedule, above 0 and at most 1; lower keeps more of the edit.",
+        "source": {
+          "set": "denoise_start"
+        }
+      },
+      {
+        "name": "extend_seed",
+        "type": "integer",
+        "help": "Non-negative seed for the second pass; the edit pass keeps the shared seed.",
+        "source": {
+          "set": "extend_seed"
+        }
+      }
+    ]
+  },
+  "request": {
+    "version": 2,
+    "prompt": {
+      "$hole": "prompt"
+    },
+    "duration": 3.0,
+    "media": [
+      {
+        "asset": "bike.mp4",
+        "role": "timeline",
+        "modality": "video",
+        "at": {
+          "frame": 0
+        },
+        "range": [
+          0.0,
+          3.0
+        ],
+        "edit": [
+          {
+            "stream": "video",
+            "during": [
+              1.5,
+              3.0
+            ],
+            "mask": {
+              "full_frame": true
+            },
+            "action": "generate"
+          }
+        ]
+      }
+    ],
+    "settings": {
+      "steps": 8,
+      "seed": 42
+    },
+    "passes": [
+      {
+        "id": "edit"
+      },
+      {
+        "id": "extend",
+        "init": {
+          "pass": "edit",
+          "output": "decoded"
+        },
+        "edit": "carry",
+        "sampling": {
+          "seed": {
+            "$hole": "extend_seed"
+          }
+        },
+        "denoise": {
+          "start": {
+            "$hole": "denoise_start"
+          }
+        }
+      }
+    ]
+  }
+}

@@ -598,7 +598,7 @@ def _declared_passes(rows: Any, settings: Mapping[str, Any]) -> list[dict[str, A
     """Admit the authored ``passes`` list as plain JSON, checked once against the shared settings."""
     if not isinstance(rows, list) or not rows or not all(isinstance(row, Mapping) for row in rows):
         raise H3RequestError("passes must be a non-empty array of pass objects", field="passes",
-                             fix="Declare each pass as {id, init?, sampling?, denoise?, providers?, budget?, actions?, repeat?}")
+                             fix="Declare each pass as {id, init?, sampling?, denoise?, providers?, budget?, actions?, repeat?, edit?}")
     try:
         declared = json.loads(json.dumps(rows, allow_nan=False))
     except (TypeError, ValueError) as exc:

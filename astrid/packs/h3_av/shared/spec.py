@@ -81,7 +81,8 @@ class SamplingPass:
 # the model and its adapters stay shared because one graph loads one model.
 PASS_SAMPLING_FIELDS = ("seed", "steps", "sampler", "scheduler")
 PASS_INIT_OUTPUTS = ("latent", "decoded")
-PASS_RECORD_FIELDS = frozenset({"id", "init", "sampling", "denoise", "providers", "budget", "actions", "repeat"})
+PASS_RECORD_FIELDS = frozenset({"id", "init", "sampling", "denoise", "providers", "budget", "actions", "repeat", "edit"})
+PASS_EDIT_VALUES = ("carry",)
 PASS_BUDGET_FIELDS = ("max_frames", "max_model_calls")
 PASS_REPEAT_FIELDS = ("count", "carry")
 MAX_REPEAT_COUNT = 16  # windows one pass may run as; each is a full sampler run
@@ -141,6 +142,7 @@ class DeclaredPass:
     actions: tuple[PassAction, ...] = ()  # run before this pass, each after an earlier pass
     repeat: PassRepeat | None = None  # the last pass may run as bounded overlapping windows
     denoise: Mapping[str, Any] | None = None  # {start} or {knots}: the schedule this pass samples from
+    edit: str | None = None  # "carry": this pass's init keeps the masked edit's regions and mask
 
     def record(self) -> dict[str, Any]:
         row = {"id": self.id,
@@ -155,6 +157,8 @@ class DeclaredPass:
             row["repeat"] = self.repeat.record()
         if self.denoise is not None:
             row["denoise"] = dict(self.denoise)
+        if self.edit is not None:
+            row["edit"] = self.edit
         return row
 
 
@@ -303,11 +307,27 @@ def resolve_declared_passes(records: Any, shared: Mapping[str, Any]) -> tuple[De
         if repeat is not None and any(action.emits == "hold_map" for action in parsed_actions):
             _fail("pass_repeat", f"{path} declares repeat and a hold-map action, so its window length is unbounded",
                   f"{path}.repeat", "Remove the hold-map action or the repeat")
+        edit = None
+        if "edit" in row:
+            edit = row["edit"]
+            if edit not in PASS_EDIT_VALUES:
+                _fail("pass_edit", f"{path}.edit must be one of {list(PASS_EDIT_VALUES)}", f"{path}.edit",
+                      "Declare edit as \"carry\" to keep the masked edit's regions in this pass's init")
+            if resolved_init is None or resolved_init.output != "decoded":
+                _fail("pass_edit", f"{path} carries edit regions but does not init from a decoded pass", f"{path}.edit",
+                      "Carry edit regions only into a pass whose init is {pass, output: decoded}")
+            if repeat is not None:
+                _fail("pass_edit", f"{path} carries edit regions and repeats; each window would re-encode the edit",
+                      f"{path}.edit", "Remove the repeat or the edit carry")
+            origin = next(item for item in rows if item["id"] == resolved_init.pass_id)
+            if origin.get("init") is not None and origin.get("edit") != "carry":
+                _fail("pass_edit", f"{path} reads {resolved_init.pass_id!r}, which neither samples the masked edit nor carries it",
+                      f"{path}.init.pass", "Read the pass that starts from the job's own edited latent, or one that carries it")
         result.append(DeclaredPass(
             row["id"], resolved_init,
             {**{key: shared[key] for key in PASS_SAMPLING_FIELDS if key in shared}, **sampling},
             tuple(key for key in PASS_SAMPLING_FIELDS if key in sampling), tuple(providers),
-            budget, tuple(parsed_actions), repeat, denoise))
+            budget, tuple(parsed_actions), repeat, denoise, edit))
     return tuple(result)
 
 

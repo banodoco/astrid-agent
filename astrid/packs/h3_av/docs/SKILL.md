@@ -84,8 +84,8 @@ points, not snippets to copy into the skill:
 - [fixed-audio-redub](recipes/fixed-audio-redub.json): edit a mouth against a
   supplied audio slice; [shot-fixed-audio-redub](recipes/shot-fixed-audio-redub.json)
   gets the source occurrence, line and selected voice slice from a shot plan.
-- [de-rope](recipes/de-rope.json) and [refine](recipes/refine.json): two passes in
-  one job; de-rope needs the mainodes_derope pack, refine nothing extra.
+- [de-rope](recipes/de-rope.json), [refine](recipes/refine.json),
+  [edit-then-extend](recipes/edit-then-extend.json): two passes in one job; only de-rope needs a pack.
 
 Recipes are JSON files with a `template` and a v2 `request`; each hole marker
 is a whole value, `{"$hole": "name"}`. Fill `--set NAME=JSON` with JSON values,
@@ -110,8 +110,9 @@ A request may declare `passes[]`: ordered sampler runs in one job. A later pass
 starts from an earlier pass's latent or decoded output, may re-denoise from a
 later point on the schedule, and may run a provider's action on an earlier
 pass's output. A provider comes from an installed pack the host admits; using
-one edits nothing in H3. Edits and continuations still take two jobs: declared
-passes refuse them. In the dry run, `build_plan.resolved_job_view.budget` lists
+one edits nothing in H3. To edit placed footage then re-denoise it, declare
+`edit: carry` on the later pass: only the edit's own mask changes again. A masked edit
+without it, and a continuation, still take two jobs. In the dry run, `build_plan.resolved_job_view.budget` lists
 each pass's ceiling of frames and model calls against its planned work, and
 `build_plan.resolved_job_view.media_transforms` marks each transform exact or
 soft. A stretch can grow a pass far past the clip: set the ceiling you will pay
