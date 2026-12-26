@@ -646,3 +646,136 @@ def test_admission_without_a_served_peer_is_a_no_op(monkeypatch):
     monkeypatch.setattr(host_bootstrap, "_DARWIN_CUSTODY_PEER", None)
     monkeypatch.setattr(sys, "platform", "darwin")
     host_bootstrap.admit_darwin_custody_helper(SimpleNamespace(pid=os.getpid()))
+
+
+def test_ack_leaves_a_coalesced_freeze_readable_to_the_parked_server(tmp_path):
+    path, digest = _registration(tmp_path)
+    server, client = socket.socketpair()
+    with server, client:
+        client.settimeout(1.0)
+        peer = host_bootstrap._DarwinCustodyPeer(
+            client, attempt=ATTEMPT, registration=path, digest=digest)
+        ack = ["ack", ATTEMPT, "admit"]
+        freeze = ["freeze", ATTEMPT, NONCE, digest]
+        server.sendall((json.dumps(ack) + "\n" + json.dumps(freeze) + "\n").encode())
+        peer._await_ack("admit")
+        # A serve thread asleep in select cannot see a user-space buffer.
+        assert client.recv(1, socket.MSG_PEEK) == b"["
+        assert peer.receive() == freeze
+
+
+@pytest.mark.parametrize("usec", [-1, 1_000_000])
+def test_bad_start_fraction_never_reaches_peer(tmp_path, usec):
+    path, digest = _registration(tmp_path)
+    server, client = socket.socketpair()
+    with server, client:
+        peer = host_bootstrap._DarwinCustodyPeer(
+            client, attempt=ATTEMPT, registration=path, digest=digest)
+        peer.phase = "running"
+        with pytest.raises(host_bootstrap.PackHostBootstrapError, match="own child"):
+            peer.admit(4242, os.getpid(), 17, usec)
+        assert not peer.admissions
+        server.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            server.recv(1)
+
+
+def test_timed_out_admission_cannot_reuse_a_late_ack(monkeypatch, tmp_path, capsys):
+    path, digest = _registration(tmp_path)
+    server, client = socket.socketpair()
+    with server, client:
+        peer = host_bootstrap._DarwinCustodyPeer(
+            client, attempt=ATTEMPT, registration=path, digest=digest)
+        runtime = _RuntimeSide(server)
+        runtime.send(["ack", ATTEMPT, "bind"])
+        peer.bind()
+        runtime.expect(["bind", ATTEMPT, digest])
+        monkeypatch.setattr(host_bootstrap, "_CUSTODY_EXCHANGE_TIMEOUT_SECONDS", 0.1)
+        # Bound the test even on an earlier implementation with no select timeout.
+        timer = threading.Timer(3.0, server.close)
+        timer.start()
+        try:
+            with pytest.raises(host_bootstrap.PackHostBootstrapError, match="timed out"):
+                peer.admit(4242, os.getpid(), 17, 0)
+        finally:
+            timer.cancel()
+            timer.join(4)
+        runtime.expect(["admit", ATTEMPT, [4242, os.getpid(), 17, 0]])
+        runtime.send(["ack", ATTEMPT, "admit"])
+        with pytest.raises(host_bootstrap.PackHostBootstrapError, match="outside the running phase"):
+            peer.admit(4243, os.getpid(), 17, 23)
+        assert peer.phase == "failed"
+        assert not peer.admissions
+        assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("lifetime", [False, True])
+def test_ownership_tracked_despite_admission_error(monkeypatch, lifetime):
+    from astrid.core.execution.generic_host import GenericPackHost
+
+    host = GenericPackHost(pack_roots=[])
+    attempted = []
+
+    def refuse(process):
+        attempted.append(process)
+        raise host_bootstrap.PackHostBootstrapError("not bound")
+
+    monkeypatch.setattr(host_bootstrap, "admit_darwin_custody_helper", refuse)
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        if lifetime:
+            host._track_host_lifetime_process(child)
+            assert child in host._host_lifetime_processes
+            host._untrack_host_lifetime_process(child)
+        else:
+            host._track_process(child)
+            assert child in host._active_processes
+            host._untrack_process(child)
+        assert attempted == [child]
+        assert child not in host._active_processes
+        assert child not in host._host_lifetime_processes
+    finally:
+        child.kill()
+        child.wait(timeout=10)
+
+
+def test_foreground_registration_is_unlocked_before_runtime_bind(tmp_path, monkeypatch):
+    """Runtime uses a second nonblocking lock before sending its first ACK."""
+    from tests.sdk.test_host_recovery import Harness
+
+    harness = Harness(tmp_path, monkeypatch)
+    monkeypatch.setenv("ASTRID_RUNTIME_SERVICE_NAME", "pack-host")
+    monkeypatch.setenv("ASTRID_RUNTIME_SERVICE_LAUNCH_ID", ATTEMPT)
+    monkeypatch.setattr(host_bootstrap, "_darwin_pack_host_service", lambda: True)
+    bound = []
+
+    def runtime_bind(*, state_path, attempt, published_digest=None):
+        with host_bootstrap.platform.file_lock(state_path.with_name("generic-host.lock"), blocking=False):
+            raw = state_path.read_bytes()
+            state = json.loads(raw)
+            assert state["pid"] == os.getpid()
+            assert state["runtime_service_launch_id"] == attempt == ATTEMPT
+            assert Path(state["support_root"]) == harness.support.resolve()
+            assert published_digest == hashlib.sha256(raw).hexdigest()
+            bound.append(attempt)
+
+    monkeypatch.setattr(host_bootstrap, "_start_darwin_custody_peer", runtime_bind)
+    try:
+        with pytest.raises(host_bootstrap._ForegroundHost):
+            host_bootstrap.ensure_pack_host(harness.value, reconfigure_action="reconfigure", _foreground=True)
+        assert bound == [ATTEMPT]
+    finally:
+        harness.cleanup()
+
+
+def test_registration_changed_after_publish_cannot_bind(tmp_path, monkeypatch):
+    path, digest = _registration(tmp_path)
+    path.write_text('{"replaced":true}')
+    server, client = socket.socketpair()
+    with server, client:
+        monkeypatch.setenv(host_bootstrap._DARWIN_SERVICE_LAUNCH_FD, str(client.detach()))
+        with pytest.raises(host_bootstrap.PackHostBootstrapError, match="changed before binding"):
+            host_bootstrap._start_darwin_custody_peer(
+                state_path=path, attempt=ATTEMPT, published_digest=digest)
+        server.settimeout(1.0)
+        assert server.recv(1) == b""
