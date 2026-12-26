@@ -578,8 +578,8 @@ def test_serve_thread_and_host_loop_share_the_channel_without_racing(monkeypatch
         worker.start()
         host._track_process(child)
 
-        driver.join(15)
-        worker.join(15)
+        driver.join(5)
+        worker.join(5)
         assert not driver.is_alive()
         assert not worker.is_alive()
         assert runtime_failure == []
@@ -647,6 +647,21 @@ def test_admission_without_a_served_peer_is_a_no_op(monkeypatch):
     monkeypatch.setattr(sys, "platform", "darwin")
     host_bootstrap.admit_darwin_custody_helper(SimpleNamespace(pid=os.getpid()))
 
+
+def test_ack_leaves_a_coalesced_freeze_readable_to_the_parked_server(tmp_path):
+    path, digest = _registration(tmp_path)
+    server, client = socket.socketpair()
+    with server, client:
+        client.settimeout(1.0)
+        peer = host_bootstrap._DarwinCustodyPeer(
+            client, attempt=ATTEMPT, registration=path, digest=digest)
+        ack = ["ack", ATTEMPT, "admit"]
+        freeze = ["freeze", ATTEMPT, NONCE, digest]
+        server.sendall((json.dumps(ack) + "\n" + json.dumps(freeze) + "\n").encode())
+        peer._await_ack("admit")
+        # A serve thread asleep in select cannot see a user-space buffer.
+        assert client.recv(1, socket.MSG_PEEK) == b"["
+        assert peer.receive() == freeze
 
 
 @pytest.mark.parametrize("usec", [-1, 1_000_000])

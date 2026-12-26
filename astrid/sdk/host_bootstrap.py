@@ -414,10 +414,11 @@ class _DarwinCustodyPeer:
         """Read one framed message, serialized against every other exchange.
 
         The channel is shared by the host loop (bind/admit/freeze) and the serve
-        thread.  A blocking ``recv`` must never hold the lock — a serve thread
-        parked there would deadlock the host loop's next admit — so wait for
-        readability with ``select`` and take the lock only to consume buffered
-        bytes.
+        thread.  Two rules keep them from stealing each other's frames: a
+        blocking ``recv`` must never hold the lock (a serve thread parked there
+        would deadlock the host loop's next admit), and exactly one frame is
+        consumed per call — reading a whole chunk could buffer a Runtime frame
+        that a serve thread parked in ``select`` would then never see.
         """
         while True:
             with self._lock:
@@ -430,7 +431,7 @@ class _DarwinCustodyPeer:
                 if deadline is not None and time.monotonic() >= deadline:
                     raise PackHostBootstrapError("Runtime custody acknowledgement timed out")
                 if select.select([self.channel], [], [], 0)[0]:
-                    block = self.channel.recv(4096)
+                    block = self.channel.recv(1)
                     if not block or len(self.pending) + len(block) > _CUSTODY_MAX_FRAME_BYTES:
                         raise PackHostBootstrapError("Runtime custody exchange lost or oversized")
                     self.pending.extend(block)
