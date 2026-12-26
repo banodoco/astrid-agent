@@ -353,21 +353,53 @@ class Row:
             raise RowError("Pinokio-owned selection resolved outside its selected data root")
         return installed
 
+    def run_launcher_action(self, script: Path, *, label: str, timeout: int) -> list[dict]:
+        """Run one launcher action array through node and return the steps it executed."""
+        code = ("const {spawnSync}=require('node:child_process'); const action=require(process.argv[1]);"
+                "(async()=>{const result=await action(); const steps=Array.isArray(result)?result:result?.run;"
+                f"if(!Array.isArray(steps))throw Error('Pinokio {label} action must return a run array');"
+                "const seen=[];"
+                "for(const step of steps){if(typeof step.method==='function'){"
+                "seen.push({kind:'custom',name:step.method.name||'anonymous'});"
+                "await step.method({},event=>process.stdout.write(event.raw||''));continue;}"
+                f"if(step.method!=='shell.run')throw Error('unsupported Pinokio {label} action step '+step.method);"
+                "const p=step.params, win=process.platform==='win32'; const args=win?['-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-Command',p.message]:['--noprofile','--norc','-c',p.message];"
+                "seen.push({kind:'shell.run',message:p.message,"
+                "pinokio_environment:p.env?.ASTRID_PINOKIO_ENVIRONMENT==='1'});"
+                "const env={...process.env,...(p.env||{})}; const r=spawnSync(p.shell,args,{cwd:p.path,env,encoding:'utf8',stdio:['ignore','pipe','pipe']});"
+                "if(r.stdout)process.stdout.write(r.stdout);if(r.stderr)process.stderr.write(r.stderr);"
+                f"if(r.error||r.status!==0)throw Error('Pinokio {label} shell action failed: '+(r.error?.message||r.status));"
+                "}process.stdout.write('\\n'+JSON.stringify({steps:seen})+'\\n');})().catch(e=>{console.error(e.stack||e);process.exit(1)});")
+        text = self.command(["node", "-e", code, script], timeout=timeout)
+        lines = [line for line in text.splitlines() if line.startswith('{"steps"')]
+        if not lines:
+            raise RowError(f"Pinokio {label} action returned no step receipt")
+        return json.loads(lines[-1])["steps"]
+
     def launcher_install_action(self, app_sha: str) -> None:
         """Execute the pinned launcher's install.js action array, including its own custom steps."""
         if not re.fullmatch(r"[0-9a-f]{40}", app_sha):
             raise RowError("launcher install requires a full immutable App SHA")
         self.env["ASTRID_APP_REF"] = app_sha
-        code = ("const {spawnSync}=require('node:child_process'); const action=require(process.argv[1]);"
-                "(async()=>{const result=await action(); const steps=Array.isArray(result)?result:result?.run;"
-                "if(!Array.isArray(steps))throw Error('Pinokio install action must return a run array');"
-                "for(const step of steps){if(typeof step.method==='function'){await step.method();continue;}"
-                "if(step.method!=='shell.run')throw Error('unsupported Pinokio install action step '+step.method);"
-                "const p=step.params, win=process.platform==='win32'; const args=win?['-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-Command',p.message]:['--noprofile','--norc','-c',p.message];"
-                "const env={...process.env,...(p.env||{})}; const r=spawnSync(p.shell,args,{cwd:p.path,env,encoding:'utf8',stdio:['ignore','pipe','pipe']});"
-                "if(r.stdout)process.stdout.write(r.stdout);if(r.stderr)process.stderr.write(r.stderr);"
-                "if(r.error||r.status!==0)throw Error('Pinokio install shell action failed: '+(r.error?.message||r.status));}})().catch(e=>{console.error(e.stack||e);process.exit(1)});")
-        self.command(["node", "-e", code, self.launcher / "pinokio" / "install.js"], timeout=3600)
+        self.run_launcher_action(self.launcher / "pinokio" / "install.js", label="install", timeout=3600)
+
+    def launcher_update_action(self) -> dict:
+        """Run the pinned launcher's update.js and prove it is the backend Update composition.
+
+        The steps run first; the three-step shape is asserted from the receipt
+        afterwards, so the row fails closed on an unexpected action.
+        """
+        steps = self.run_launcher_action(self.launcher / "pinokio" / "update.js", label="update", timeout=3600)
+        if len(steps) != 3:
+            raise RowError(f"unsupported Pinokio update action: expected 3 steps, got {len(steps)}")
+        if steps[0].get("kind") != "custom":
+            raise RowError(f"unsupported Pinokio update action step 0: {steps[0]}")
+        if steps[1].get("kind") != "shell.run" or not steps[1].get("pinokio_environment"):
+            raise RowError(f"unsupported Pinokio update action step 1: {steps[1]}")
+        if steps[2].get("kind") != "shell.run" or steps[2].get("pinokio_environment"):
+            raise RowError(f"unsupported Pinokio update action step 2: {steps[2]}")
+        return {"action": "pinokio/update.js", "steps": [step["kind"] for step in steps],
+                "installer_message": steps[2]["message"]}
 
     def verify_candidate_install(self) -> dict:
         if self.candidate_path is None:
@@ -393,8 +425,16 @@ class Row:
                 "installed_manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(), "manifest": manifest,
                 "selected_program_root": str(self.root), "selected_data_root": str(data)}
 
-    def update_install(self) -> None:
-        self.install(self.standin, expected=read_json(self.standin))
+    def update_install(self) -> dict:
+        """Update through the launcher's own Update action, never the installer directly."""
+        proof = self.launcher_update_action()
+        self.data, version, record = self.record()
+        if read_json(version / "manifest.json") != read_json(self.standin):
+            raise RowError("installed manifest differs from the requested manifest")
+        if record.get("identity", {}).get("managed_by") != "pinokio":
+            raise RowError("installed version is not Pinokio-managed")
+        self.published = self.standin
+        return proof
 
     def uninstall(self) -> None:
         if self.published is None:
@@ -625,7 +665,8 @@ def stages(row: Row) -> list[tuple[str, list]]:
         ("busy_stop_data", [row.busy_stop]),
         ("update_ready_task", [row.stop, row.update_install, row.adopt_running, row.next_release_check,
                                lambda: row.task_once(create_project=False),
-                               detail("next-release identity; data marker kept; task settled")]),
+                               detail("launcher Update action (pinokio/update.js) ran preflight, pull and install; "
+                                      "next-release identity; data marker kept; task settled")]),
         ("uninstall_data", [row.stop, row.uninstall, row.cleanup_check,
                             detail("uninstalled; no program files; data marker kept")]),
     ]
