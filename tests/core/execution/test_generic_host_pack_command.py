@@ -3,6 +3,8 @@
 import json
 import sys
 import tempfile
+import os
+import shutil
 from types import SimpleNamespace
 
 import pytest
@@ -62,3 +64,61 @@ def test_installed_folder_command_matches_runtime_selection(tmp_path, monkeypatc
     captured = worker.captured_pack_command(selected, control["argv"])
     assert json.loads(captured)["pack_id"] == "granted"
     assert worker._run_pack_command(captured, selected=selected) == 0
+
+
+def test_runtime_snapshot_command_carries_its_verified_relocation(tmp_path, monkeypatch):
+    """A Runtime-custodied snapshot must reach the pack namespace as a relocation.
+
+    On hosts whose capture copies bytes (macOS) the snapshot is a second
+    collection, so the child sees the snapshot and the installed collection both
+    owning the pack id.  Without the relocation the namespace refuses a genuine
+    relocation as an id collision.
+    """
+    import astrid.packs as packs_namespace
+    from runtime_protocol import platform as runtime_platform
+
+    home = tmp_path / "home"
+    installed = home / "Astrid" / "packs" / "granted"
+    installed.mkdir(parents=True)
+    (installed / "pack.yaml").write_text(
+        'schema_version: 3\nid: granted\nname: Granted\nversion: 1.0.0\npack_api: "2.3"\n'
+        'documentation: {kind: none, reason: Custody fixture.}\n'
+    )
+    data_root = tmp_path / "runtime-data"
+    area = data_root / "runtime" / "pack-captures"
+    capture = area / "b4c9f0d1e2a35476b8c7d6e5f4031221"
+    snapshot = capture / "granted"
+    snapshot.mkdir(parents=True)
+    shutil.copytree(installed, snapshot, dirs_exist_ok=True)
+    for directory in (data_root, data_root / "runtime", area, capture, snapshot):
+        os.chmod(directory, 0o700)
+        assert runtime_platform.is_owner_only(directory, directory=True), directory
+
+    # `install_pack_imports` writes the selected-pack environment straight into
+    # os.environ and inserts a source finder into sys.meta_path; every later test
+    # in this process would inherit them, and any child that imports astrid.packs
+    # then fails on these fixture paths. Restore both when this test ends.
+    environ = os.environ.copy()
+    meta_path = list(sys.meta_path)
+    try:
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(data_root))
+        monkeypatch.setattr(packs_namespace, "_PERSONAL_ROOT", home / "Astrid" / "packs")
+        monkeypatch.setattr(sys, "argv", [])
+        selected = {"source": {"root": str(installed)}, "snapshot_root": str(snapshot),
+                    "definition": {"capability_id": "granted.echo"}}
+        control = json.loads(worker.captured_pack_command(selected, ["-c", "pass"]))
+        assert control["root"] == str(snapshot)
+        assert "map" not in control
+        assert worker._run_pack_command(json.dumps(control), selected=selected) == 0
+        # The snapshot is a relocation of the installed pack, never a second collection:
+        # without the relocation this names the capture directory instead, so discovery
+        # sees the installed collection and the capture collection both owning the id.
+        assert os.environ["ASTRID_PACKS_PATH"] == str(installed.parent)
+        assert json.loads(os.environ["ASTRID_VERIFIED_PACK_RELOCATIONS"]) == {
+            "granted": {"original_root": str(installed), "root": str(snapshot),
+                        "source_digest": control["source_digest"]}}
+    finally:
+        sys.meta_path[:] = meta_path
+        os.environ.clear()
+        os.environ.update(environ)
