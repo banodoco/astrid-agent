@@ -138,7 +138,7 @@ def test_post_job_reset_also_rejects_hostile_diagnostics(monkeypatch, exit_code,
         job_poll=lambda job: {"state": "exited", "exit_code": exit_code},
         exec=lambda *a: (0, json.dumps(result), SECRET),
     )
-    runner = machine.RunPodMachine()
+    runner = machine.RunPodMachine(SimpleNamespace(lease_owner=SimpleNamespace(clock=lambda: 0.0)))
     monkeypatch.setattr(runner, "_checkpoint", lambda *args: None)
     lease = SimpleNamespace(claim=SimpleNamespace(ops=ops), run_dir="/runs/exact", job_dir="/jobs/previous")
     with pytest.raises(machine.MachineError) as caught:
@@ -168,7 +168,7 @@ def test_incomplete_reset_poll_cannot_confirm_success(monkeypatch):
         job_poll=lambda job: {"state": "exited", "exit_code": 0},
         exec=lambda *a: (0, '{"reset":"ok"}', ""),
     )
-    runner = machine.RunPodMachine()
+    runner = machine.RunPodMachine(SimpleNamespace(lease_owner=SimpleNamespace(clock=lambda: 0.0)))
     checkpoints = []
     monkeypatch.setattr(runner, "_checkpoint", lambda lease, job: checkpoints.append(job))
     lease = SimpleNamespace(claim=SimpleNamespace(ops=ops), run_dir="/runs/exact", job_dir="/jobs/previous")
