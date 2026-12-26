@@ -50,11 +50,11 @@ import re
 import time
 from contextlib import nullcontext, suppress
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any, Mapping, NamedTuple
 
 from astrid.core.execution.machine_run import MachineRunCancelled, MachineRunError
 from astrid.core.generation.baked_object_info import deployment_seal_handoff
+from astrid.packs.cloud_tools import deployment_registry
 from astrid.packs.cloud_tools.transfer import TransferError, safe_join
 from astrid.packs.cloud_tools.transport import (
     SKILL,
@@ -69,23 +69,16 @@ from astrid.packs.generation.extensions.points.machine_protocol import (
     declared_lifetime,
 )
 
-#: The deployed worker this pack submits to. ``image_id`` and the price card
-#: are unset until the release Qualifier records a deployed worker and its
-#: approved prices; until then every submission is refused with the price or
+#: The variable an operator names the deployment profile with; the operator CLI's
+#: ``--profile`` sets it. Nothing else selects a deployment: never a raw path and
+#: never an ``image_id`` some caller happened to know.
+DEPLOYMENT_PROFILE_ENV = deployment_registry.PROFILE_ENV
+#: The deployed worker this pack submits to, read from the runtime-data-root registry
+#: (Plan 146 DP-1). The profile names one approved build; its ``image_id``, price card
+#: and sealed facts are unset until the release Qualifier records a deployed worker and
+#: its approved prices. Until then every submission is refused with the price or
 #: deployment reason, and nothing is uploaded or spawned.
-DEPLOYMENT = MappingProxyType({
-    "app": "astrid-cloud-tools",
-    "environment": "main",
-    "function": "run_job",
-    "image_id": None,
-    "cache_volume": "astrid-r18-h3av-weights",
-    "gpu": "L40S",
-    "max_run_seconds": 600,
-    "usd_micros_per_second": None,
-    "setup_usd_micros": None,
-    "storage_usd_micros": None,
-    "transfer_usd_micros": None,
-})
+DEPLOYMENT = deployment_registry.active()
 
 RESULT_SCHEMA = "astrid.cloud_tools.result/v1"
 MANIFEST_NAME = "manifest.json"
@@ -392,11 +385,15 @@ def _publish(result: CallResult, destination: Path) -> dict[str, Any]:
             "process_id": document.get("process_id"), "returncode": document.get("returncode")}
 
 
-def ship_job(job: Any) -> bytes:
-    """The payload of one admitted job: its worker document with every input shipped by digest."""
+def ship_job(job: Any, deployment: Mapping[str, Any] | None = None) -> bytes:
+    """The payload of one admitted job: its worker document with every input shipped by digest.
+
+    The pinned deployment travels with the payload (Plan 146 DP-1), so the worker
+    attests the image it really runs against before any GPU work or model load.
+    """
     from astrid.packs.cloud_tools.modal_worker import ship_job as ship
 
-    return ship(job)
+    return ship(job, deployment=DEPLOYMENT if deployment is None else deployment)
 
 
 def check_graph(transport: ModalTransport, deployment: Any, payload: bytes) -> str | None:
@@ -448,6 +445,12 @@ def check_graph(transport: ModalTransport, deployment: Any, payload: bytes) -> s
             or graphs and report.get("checked") is not True):
         raise MachineRunError("the CPU check returned no graph report")
     seal = modal_worker.report_seal(report)
+    pinned_seal = DEPLOYMENT.get("object_info_sha256")
+    if pinned_seal is not None and seal != pinned_seal:
+        shown = f"sealed {seal}" if seal is not None else "reported no sealed projection digest"
+        raise MachineRunError(
+            f"the deployed worker {deployment.app}/{modal_worker.CHECK_FUNCTION} {shown}, not the "
+            f"approved {pinned_seal}; redeploy the pinned worker, see {SKILL}")
     if commitment and seal is None:
         raise SealUnavailableError(
             f"the deployed worker {deployment.app}/{modal_worker.CHECK_FUNCTION} reported no sealed "
@@ -537,8 +540,9 @@ class _Driver:
         if cancelled():
             raise MachineRunCancelled("generation cancelled before submission")
         # Every input ships by its admitted digest; the CPU preflight then checks a graph and
-        # reads the seal the deployment reports from its own image manifest.
-        payload = ship_job(job)
+        # reads the seal the deployment reports from its own image manifest. The pinned
+        # deployment travels with the payload so the worker attests it before any GPU work.
+        payload = ship_job(job, DEPLOYMENT)
         seal = check_graph(transport, deployment, payload)
         # Everything above this line refused offline. The deployment's seal stays in force
         # across the host's paid boundary, so an H3 build commitment proposed or checked there

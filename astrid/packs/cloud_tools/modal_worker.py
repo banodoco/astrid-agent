@@ -140,6 +140,12 @@ PACK_ROOT = Path(build_worker_bundle.__code__.co_filename).resolve().parent
 BAKED_MANIFEST_PATH = "/astrid-baked/baked-engine.json"
 #: Where the image records the overlay it was baked with.
 BAKED_OVERLAY_PATH = "/astrid-baked/overlay.json"
+#: Where the image records the build identity a pinned call is bound to (Plan 146 DP-1).
+DEPLOYMENT_MANIFEST_NAME = "deployment.json"
+DEPLOYMENT_MANIFEST_PATH = f"{BAKED_DIR}/{DEPLOYMENT_MANIFEST_NAME}"
+DEPLOYMENT_SCHEMA = "astrid.cloud_tools.deployment/v1"
+#: The payload key the host's pinned deployment facts travel under.
+DEPLOYMENT_PIN_KEY = "deployment_pin"
 #: The variable an operator names an overlay by, at ``modal deploy`` time.
 OVERLAY_ENV = "ASTRID_MODAL_OVERLAY"
 #: The versioned refusal envelope a deployed entrypoint returns instead of a pickled exception. A
@@ -355,6 +361,44 @@ def overlay_marker_command(overlay: Mapping[str, Any]) -> str:
     return f"python -c {shlex.quote(script)}"
 
 
+def image_build_identity(recipe: Mapping[str, Any],
+                         overlay: Mapping[str, Any] | None = None) -> dict[str, str]:
+    """The build identity this image records about itself (Plan 146 DP-1).
+
+    It is the four image fields a call is bound to: the base engine revision the recipe pins,
+    the recipe platform, the overlay's image (code) digest and the GPU the function requests.
+    A ``build_identity`` is the key a deployment pin is filed under, so a build that changes any
+    one of these — a different overlay, a different engine revision, a different GPU — is a
+    different, separately-approved build.
+    """
+    from astrid.packs.cloud_tools.overlay import OVERLAY_SCHEMA, overlay_code_digest
+
+    nodes = overlay["custom_nodes"] if overlay is not None else recipe["custom_nodes"]
+    document = {"schema": OVERLAY_SCHEMA, "name": (overlay or {}).get("name") or "base",
+                "custom_nodes": list(nodes), "models": []}
+    return {
+        "base_engine_revision": recipe["comfyui"]["revision"],
+        "recipe": PLATFORM,
+        "overlay_code_digest": overlay_code_digest(document),
+        "gpu": GPU,
+    }
+
+
+def deployment_manifest_command(recipe: Mapping[str, Any],
+                                overlay: Mapping[str, Any] | None = None) -> str:
+    """The one build step that records the build identity inside ``/astrid-baked``.
+
+    It runs after the engine is sealed and the overlay is layered, so the identity it records is
+    exactly the image the worker runs; the worker attests it before any GPU work or model load.
+    """
+    marker = json.dumps({"schema": DEPLOYMENT_SCHEMA, "build_identity": image_build_identity(recipe, overlay)},
+                        sort_keys=True, indent=2) + "\n"
+    script = (f"from pathlib import Path; p = Path({DEPLOYMENT_MANIFEST_PATH!r}); "
+              f"p.parent.mkdir(parents=True, exist_ok=True); "
+              f"p.write_text({marker!r}, encoding='utf-8')")
+    return f"python -c {shlex.quote(script)}"
+
+
 def worker_image(recipe: Mapping[str, Any] | None = None,
                  overlay: Mapping[str, Any] | None = None) -> "modal.Image":
     """The image both functions run from: the pinned engine, plus the Agent that runs the job.
@@ -393,7 +437,11 @@ def worker_image(recipe: Mapping[str, Any] | None = None,
         .add_local_file(str(checkout / "runtime.lock.json"), f"{AGENT_MOUNT}/runtime.lock.json", copy=True)
         .run_commands(baked_manifest_command(recipe), bake_command())
     )
-    return image if overlay is None else image.run_commands(overlay_marker_command(overlay))
+    if overlay is not None:
+        image = image.run_commands(overlay_marker_command(overlay))
+    # The deployment manifest is sealed last: after the engine and any overlay, it records exactly
+    # the build this image is, which is what a pinned call is bound to and the worker attests.
+    return image.run_commands(deployment_manifest_command(recipe, overlay))
 
 
 def deployable_image() -> "modal.Image":
@@ -425,17 +473,37 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def ship_job(job: Any, staging: Path | None = None) -> bytes:
+def deployment_pin(deployment: Mapping[str, Any]) -> dict[str, Any]:
+    """The pinned deployment facts one job is bound to, as the worker attests them (Plan 146 DP-1).
+
+    Only the sealed facts travel: the approved image, the manifest digest, the sealed projection
+    digest and the build identity. The worker compares them to the image it really runs and refuses
+    a mismatch before any GPU work, so a build swapped under a live approval cannot run silently.
+    """
+    identity = deployment.get("build_identity")
+    return {
+        "image_id": deployment.get("image_id"),
+        "baked_manifest_sha256": deployment.get("baked_manifest_sha256"),
+        "object_info_sha256": deployment.get("object_info_sha256"),
+        "build_identity": dict(identity) if isinstance(identity, Mapping) else None,
+    }
+
+
+def ship_job(job: Any, staging: Path | None = None, *,
+             deployment: Mapping[str, Any] | None = None) -> bytes:
     """Build the payload of one admitted job: its worker document with every file shipped by digest.
 
     The same shipping the RunPod machine does: file inputs are remapped to worker paths and recorded
     in ``admission.file_sha256``, the entry archive becomes the job's public inputs, and the pack
-    selection ships for the container-side run to resolve the entry from.
+    selection ships for the container-side run to resolve the entry from. A pinned ``deployment``
+    travels with the job (Plan 146 DP-1) so the worker attests the image it runs before any GPU work.
     """
     from astrid.core.generation.job_inputs import read_archive
     from astrid.core.generation.settings import model_trust_unchanged
 
     body = job.worker_document()
+    if deployment is not None:
+        body[DEPLOYMENT_PIN_KEY] = deployment_pin(deployment)
     admission = body.get("admission")
     files = {name: Path(str(value)) for name, value in job.inputs.items() if name in job.files}
     own_staging = staging is None
@@ -609,6 +677,9 @@ def run_job(payload: bytes) -> bytes:
     shutil.rmtree(home, ignore_errors=True)
     home.mkdir(parents=True)
     staged = stage_job(payload, home)
+    # Fail closed before any GPU work or model load: the image this container runs must be the
+    # build the host pinned (Plan 146 DP-1). Nothing below runs on a mismatch.
+    attest_deployment(staged["job"])
     stage_worker_bundle(home / BUNDLE_SRC_NAME, home / BUNDLE_NAME)
     process = subprocess.Popen(
         generation_argv(staged["job"], root=home), cwd=home, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -628,6 +699,110 @@ def run_job(payload: bytes) -> bytes:
                             f"stdout: {stdout[-2000:]}\nstderr: {stderr[-2000:]}")
     document = result_document(staged["out"], process_id=process.pid, returncode=0)
     return json.dumps(document).encode("utf-8")
+
+
+# -- the deployment pin the worker attests (Plan 146 DP-1) ----------------------------------------
+
+
+#: The GPU marketing names the runtime reports, longest first so ``L40S`` never reads as ``L40``.
+_GPU_NAMES = ("L40S", "A100", "H100", "A10G", "A6000", "L40", "RTX 4090", "T4", "L4")
+#: The default for ``gpu_device``: detect the real device. ``None`` is a real value (no device).
+_DETECT_GPU = object()
+
+
+def _normalize_gpu(value: Any) -> str | None:
+    """One GPU device name, as the pin names it: ``NVIDIA L40S`` -> ``L40S``."""
+    text = str(value or "").strip().upper()
+    if not text:
+        return None
+    for name in _GPU_NAMES:
+        if name in text:
+            return name
+    return text
+
+
+def runtime_gpu_device() -> str | None:
+    """The GPU device this container was really given, as the runtime reports it, or ``None``.
+
+    The attestation compares this to the pin's ``build_identity.gpu``: a call placed on any other
+    device is priced by a card the pin does not carry and must not run. The CUDA runtime is asked
+    first (the driver's own answer); a container without it falls back to what the scheduler
+    exposed, which is still evidence the device is not the pinned one.
+    """
+    try:
+        import torch
+    except Exception:  # noqa: BLE001 - no torch: fall back to what the scheduler exposed
+        torch = None
+    if torch is not None:
+        try:
+            if torch.cuda.is_available():
+                return str(torch.cuda.get_device_name(0))
+        except Exception:  # noqa: BLE001 - an unusable runtime is no attestation; fall back
+            pass
+    for name in ("NVIDIA_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+        value = os.environ.get(name, "").strip()
+        if value and value not in {"all", "void", "none"}:
+            return value.split(",")[0].strip()
+    return None
+
+
+def read_deployment_manifest(baked_dir: str | Path = BAKED_DIR) -> dict[str, Any]:
+    """Read the build identity the image sealed at ``/astrid-baked/deployment.json``."""
+    path = Path(baked_dir) / DEPLOYMENT_MANIFEST_NAME
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise WorkerRefusal(f"the image sealed no deployment manifest at {path}") from exc
+    except (OSError, ValueError) as exc:
+        raise WorkerRefusal(f"the image's deployment manifest at {path} is unreadable: {exc}") from exc
+    if not isinstance(document, Mapping) or document.get("schema") != DEPLOYMENT_SCHEMA:
+        raise WorkerRefusal(f"the image's deployment manifest at {path} is not an {DEPLOYMENT_SCHEMA}")
+    return dict(document)
+
+
+def attest_deployment(job: Mapping[str, Any], *, baked_dir: str | Path = BAKED_DIR,
+                      gpu_device: Any = _DETECT_GPU) -> dict[str, Any]:
+    """Attest the running image against the pinned deployment, or refuse (Plan 146 DP-1).
+
+    Called before any GPU workflow work or model load, so a mismatch guarantees zero silent
+    execution: the container has already started (and is billable), and that is the only cost a
+    refused call incurs. Every check is fail-closed — a missing manifest, an unreadable seal or an
+    unknown GPU is a refusal, never a silently skipped check.
+    """
+    pin = job.get(DEPLOYMENT_PIN_KEY) if isinstance(job, Mapping) else None
+    if not isinstance(pin, Mapping):
+        raise WorkerRefusal("the job carries no pinned deployment; refusing before any GPU work")
+    identity = pin.get("build_identity")
+    if not isinstance(identity, Mapping) or not identity:
+        raise WorkerRefusal("the job's pinned deployment names no build identity; refusing")
+    # (1) The engine manifest this image holds is the one the pin approved.
+    manifest_path = Path(baked_dir) / PurePosixPath(BAKED_MANIFEST_PATH).name
+    try:
+        observed = "sha256:" + _sha256(manifest_path)
+    except OSError as exc:
+        raise WorkerRefusal(f"the image holds no baked engine manifest at {manifest_path}") from exc
+    if observed != pin.get("baked_manifest_sha256"):
+        raise WorkerRefusal(
+            f"the running image's baked engine manifest is {observed}, not the approved "
+            f"{pin.get('baked_manifest_sha256')}; refusing before any GPU work")
+    # (2) The sealed projection and the manifest's build identity are the commitment's.
+    seal = sealed_projection(baked_dir=baked_dir)
+    if seal != pin.get("object_info_sha256"):
+        raise WorkerRefusal(
+            f"the running image sealed {seal}, not the approved {pin.get('object_info_sha256')}; "
+            "refusing before any GPU work")
+    manifest = read_deployment_manifest(baked_dir)
+    if dict(manifest["build_identity"]) != dict(identity):
+        raise WorkerRefusal(
+            "the running image's build identity is not the approved one; refusing before any GPU work")
+    # (3) The device this container was really given is the pinned GPU.
+    device = _normalize_gpu(runtime_gpu_device() if gpu_device is _DETECT_GPU else gpu_device)
+    if device != identity.get("gpu"):
+        raise WorkerRefusal(
+            f"the running image was given {device or 'no GPU'}, not the pinned {identity.get('gpu')}; "
+            "refusing before any GPU work")
+    return {"build_identity": dict(identity), "object_info_sha256": seal,
+            "baked_manifest_sha256": observed, "gpu": device}
 
 
 # -- build-time projection ------------------------------------------------------------------------
