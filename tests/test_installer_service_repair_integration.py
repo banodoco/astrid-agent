@@ -45,7 +45,11 @@ def test_repair_restarts_real_runtime_for_failed_service_and_preserves_healthy_p
     version_root = root / "versions" / "v1"
     version_root.mkdir(parents=True)
     python = Path(sys.executable).absolute()
-    source_checkout = Path(__file__).resolve().parents[1]
+    # The Runtime admits a managed launch only when the source profile names a
+    # version-shaped checkout (``<root>/versions/<id>``); a bare source tree is
+    # refused once the install record selects this data root. Point the profile
+    # at the managed version it describes, as a real install's profile does.
+    source_checkout = version_root
     runtime_checkout = Path(runtime_protocol.__file__).resolve().parent.parent
     realm_id = str(uuid.uuid4())
     realm_root = data / "runtime" / "realms" / realm_id
@@ -77,7 +81,7 @@ def test_repair_restarts_real_runtime_for_failed_service_and_preserves_healthy_p
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "ASTRID_RUNTIME_DOOR_PORT": str(port),
         "ASTRID_RUNTIME_DATA_ROOT": str(data),
-    })
+    }, release=1)
     write_json(version_root / "version.json", version.document())
     (root / "current").write_text("v1\n", encoding="utf-8")
 
@@ -112,7 +116,7 @@ def test_repair_restarts_real_runtime_for_failed_service_and_preserves_healthy_p
                 backend.verify(version, data, realm_id, timeout=0.5)
             shutil.rmtree(platform.log_dir() / "service-pack-host.log")
 
-        Installer(root, data, backend, say=lambda _line: None).run("install", {})
+        Installer(root, data, backend, say=lambda _line: None).run("install", {"release": 1})
         post_health = wait_for_service(backend, version, data, "running")
         post_discovery = json.loads((data / "runtime" / "discovery.json").read_text(encoding="utf-8"))
         post_runtime = (post_discovery["pid"], post_discovery["process_birth_id"])
