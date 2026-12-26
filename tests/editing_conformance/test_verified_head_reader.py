@@ -38,20 +38,15 @@ EXPECTED_AUTHORITY = {
 EXPECTED_AUTHORITY_QUERY = json.dumps(EXPECTED_AUTHORITY, separators=(",", ":"), sort_keys=True)
 
 
-def _recorded_call(path: str) -> str:
-    """The request path as this suite has always recorded it.
+def _timeline_listing(project: str) -> str:
+    """The exact bound-enumeration path ``list_timelines`` puts on the wire.
 
-    A bound read carries ``expected_authority``: the verified handshake/health
-    proof the transport asserts on the parsed query.  It is not part of the
-    route identity the call log compares, so it is stripped when recording.
+    The receiving authority is the verified handshake's actor and realm plus the
+    Runtime instance and boot session reported by health: ``runtime_session_id``
+    comes from health, never from the handshake ``session_id``.
     """
-    route, _, raw_query = path.partition("?")
-    pairs = [
-        (key, value)
-        for key, value in parse_qsl(raw_query, keep_blank_values=True)
-        if key != "expected_authority"
-    ]
-    return route if not pairs else f"{route}?{urlencode(pairs)}"
+    query = urlencode({"limit": 50, "expected_authority": EXPECTED_AUTHORITY_QUERY})
+    return f"/v1/projects/{project}/timelines?{query}"
 
 
 @pytest.fixture
@@ -76,7 +71,7 @@ def wire(monkeypatch):
     def connect(*, advertised=True, response=None):
         def request(method, path, headers, body):
             assert headers["Authorization"] == "Bearer local-test"
-            calls.append((method, _recorded_call(path)))
+            calls.append((method, path))
             route, _, raw_query = path.partition("?")
             query = dict(parse_qsl(raw_query, keep_blank_values=True))
             if path == "/v1/health":
@@ -91,10 +86,10 @@ def wire(monkeypatch):
                     capabilities.append("timeline.verified_head.v1")
                 value = {
                     "protocol": PROTOCOL, "schema_digest": SCHEMA_DIGEST,
-                    "session_id": "session", "actor_id": "actor", "realm_id": "realm",
+                    "session_id": "handshake-session", "actor_id": "actor", "realm_id": "realm",
                     "scopes": json.loads(body)["requested_scopes"], "capabilities": capabilities,
                 }
-            elif route in (f"/v1/projects/{PROJECT}/timelines", "/v1/projects/project-slug/timelines"):
+            elif method == "GET" and route in (f"/v1/projects/{PROJECT}/timelines", "/v1/projects/project-slug/timelines"):
                 assert query == {"limit": "50", "expected_authority": EXPECTED_AUTHORITY_QUERY}
                 value = {"items": [{**scope, "slug": "film", "head_revision_id": REVISION,
                                     "head_publication_id": HISTORICAL_PUBLICATION}], "next_cursor": None}
@@ -138,7 +133,7 @@ def test_current_fetch_uses_one_verified_head_and_no_history_or_revision_reads(w
         bundle = store.fetch_bundle("project-slug", "film", client=client)
 
     assert calls[2:] == [
-        ("GET", "/v1/projects/project-slug/timelines?limit=50"),
+        ("GET", _timeline_listing("project-slug")),
         ("GET", VERIFIED_HEAD),
     ]
     document = verified["canonical_document"]
@@ -157,8 +152,8 @@ def test_current_fetch_observes_reused_revision_under_new_publication(wire):
         reopened = store.fetch_bundle(PROJECT, TIMELINE, client=client)
 
     assert calls[2:] == [
-        ("GET", f"/v1/projects/{PROJECT}/timelines?limit=50"), ("GET", VERIFIED_HEAD),
-        ("GET", f"/v1/projects/{PROJECT}/timelines?limit=50"), ("GET", VERIFIED_HEAD),
+        ("GET", _timeline_listing(PROJECT)), ("GET", VERIFIED_HEAD),
+        ("GET", _timeline_listing(PROJECT)), ("GET", VERIFIED_HEAD),
     ]
     assert original["base_parent"]["revision_id"] == reopened["base_parent"]["revision_id"] == REVISION
     assert original["base_parent"]["publication_id"] == HISTORICAL_PUBLICATION
