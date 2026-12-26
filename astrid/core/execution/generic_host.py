@@ -10184,6 +10184,7 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
         if command is None:
             raise HostError(f"capability {record.id!r} has no dispatchable command")
         pack_root = Path(str(record.definition.metadata.get("pack_root") or record.source_root)).resolve()
+        from .generic_host_worker import pack_command_control
         selected_command = _is_selected_command(record)
         if selected_command:
             from astrid.core.pack.imports import pack_command_args
@@ -10398,24 +10399,16 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
                 raise HostError("captured external commands require the admitted Python interpreter")
             inherited_fds += (source_channel.fileno(),)
             if child_bridge is None:
-                from astrid.core.pack.identity import pack_digest
-
-                pack_id = record.definition.metadata.get("source_pack", pack_root.name)
                 argv = [sys.executable, "-m", "astrid.core.execution.generic_host_worker",
-                        "--pack-command", json.dumps({
-                            "pack_id": pack_id, "root": str(pack_root),
-                            "source_digest": pack_digest(pack_root), "argv": argv[1:]})]
+                        "--pack-command", json.dumps(pack_command_control(record, pack_root, argv[1:]))]
             worker_index = argv.index("astrid.core.execution.generic_host_worker") + 1
             argv[worker_index:worker_index] = ["--external-source-fd", str(source_channel.fileno())]
             # The descriptor proves Runtime selection/custody; execution reads raw source.
             if filesystem.environ.get('ASTRID_HOST_EXECUTION_PROFILE') != 'installed':
                 env["PYTHONPATH"] = filesystem.pathsep.join((*network_hook_roots, package_parent, *_dependency_pythonpath()))
         if selected_command:
-            control = {"pack_id": str(record.definition.metadata["source_pack"]), "root": str(pack_root),
-                       "source_digest": (admission or {}).get("source_digest") or _source_digest_for_roots((pack_root,)),
-                       "argv": selected_arguments,
-                       "map": selected_map,
-                       "verified_relocations": selected_relocations}
+            control = pack_command_control(record, pack_root, selected_arguments,
+                                           selected_map=selected_map, relocations=selected_relocations)
             # pack_command_args accepts a leading -u; only the interpreter can
             # apply it (the worker re-applies -B itself), so carry it over.
             leading = list(selected_arguments)
