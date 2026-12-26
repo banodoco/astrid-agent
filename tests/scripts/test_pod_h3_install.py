@@ -276,7 +276,10 @@ def test_receipt_only_diagnostic_is_private_and_cannot_start_or_repair(
     assert result["recipe_sha256"] == plan.recipe_sha256
     assert result["models_lock_sha256"] == plan.models_lock_sha256
     assert len(result["expected_helper_sha256"]) == 64
-    expected = {"installed": "valid", "failed": "valid", "missing": "missing", "mismatch": "invalid",
+    # A recipe or lock mismatch marks the root stale, not invalid: the receipt is a
+    # cache, not an authority (8ac844bdc). The mismatch still shows in
+    # receipt_identity_matches below.
+    expected = {"installed": "valid", "failed": "valid", "missing": "missing", "mismatch": "valid",
                 "malformed": "unreadable", "symlink": "unsafe", "oversize": "unsafe"}
     assert result["receipt_state"] == expected[state]
     if state == "failed":
