@@ -370,6 +370,9 @@ def image_build_identity(recipe: Mapping[str, Any],
     A ``build_identity`` is the key a deployment pin is filed under, so a build that changes any
     one of these — a different overlay, a different engine revision, a different GPU — is a
     different, separately-approved build.
+
+    ``overlay_code_digest`` carries the ``sha256:`` prefix every sealed digest in the registry
+    and the build commitment uses; ``overlay_code_digest`` itself returns the bare hex.
     """
     from astrid.packs.cloud_tools.overlay import OVERLAY_SCHEMA, overlay_code_digest
 
@@ -379,7 +382,7 @@ def image_build_identity(recipe: Mapping[str, Any],
     return {
         "base_engine_revision": recipe["comfyui"]["revision"],
         "recipe": PLATFORM,
-        "overlay_code_digest": overlay_code_digest(document),
+        "overlay_code_digest": "sha256:" + overlay_code_digest(document),
         "gpu": GPU,
     }
 

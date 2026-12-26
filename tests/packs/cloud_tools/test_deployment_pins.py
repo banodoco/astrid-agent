@@ -1,0 +1,439 @@
+"""Plan 146 DP-1: the runtime-data-root deployment pin registry and the worker-side
+manifest/seal/GPU assertion. Offline: no Modal credentials, no GPU, no network reachable.
+
+The deployment a call pays for is no longer a literal in the pack source. An operator records
+one approved build per ``build_identity`` in a JSON profile under
+``resolve_runtime_data_root()/deployments`` and selects it by an opaque, allowlisted profile
+name; the worker then attests the image it really runs against the pinned manifest digest, the
+sealed projection digest and the runtime GPU before it does any GPU work or loads a model.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from pathlib import Path, PurePosixPath
+
+import pytest
+
+import astrid.sdk.storage_root as storage_root
+from astrid.core.execution.build_commitment import validate_proposal
+from astrid.core.execution.host_errors import HostError
+from astrid.core.execution.machine_run import MachineJob
+from astrid.core.generation.baked_object_info import (
+    MANIFEST_NAME,
+    OBJECT_INFO_NAME,
+    canonical_bytes,
+    normalize_object_info,
+    object_info_sha256,
+    write_baked_manifest,
+)
+from astrid.core.generation.placement import paid_request_sha256
+from astrid.core.pack.identity import pack_digest
+from astrid.packs.cloud_tools import deployment_registry, modal_worker
+from astrid.packs.cloud_tools.transport import DEPLOYMENT_FIELDS, check_deployment
+
+PACK_ROOT = Path(modal_worker.__file__).resolve().parent
+REPO_ROOT = PACK_ROOT.parents[2]
+PROFILE_ENV = deployment_registry.PROFILE_ENV
+BAKED_ENGINE_NAME = PurePosixPath(modal_worker.BAKED_MANIFEST_PATH).name
+
+
+def _seal(seed: str) -> str:
+    """A distinct, well-formed sealed digest for ``seed``."""
+    return "sha256:" + hashlib.sha256(seed.encode("utf-8")).hexdigest()
+
+
+def _identity(*, gpu: str = "L40S", overlay: str | None = None,
+              base_engine_revision: str = "6bfaacc67c2103481e5f0c84d75257cd0581d86a",
+              recipe: str = "linux-x86_64-cu130") -> dict[str, str]:
+    return {"base_engine_revision": base_engine_revision, "recipe": recipe,
+            "overlay_code_digest": overlay or _seal("overlay-h3"), "gpu": gpu}
+
+
+def _record(*, identity: dict[str, str], image_id: str, baked_manifest_sha256: str,
+            object_info_sha256: str, price_card: dict[str, int] | None = None,
+            approved_at: str = "2026-12-26T00:00:00Z",
+            source: str = "astrid cloud_tools pin --profile h3") -> dict:
+    return {
+        "build_identity": dict(identity),
+        "image_id": image_id,
+        "baked_manifest_sha256": baked_manifest_sha256,
+        "object_info_sha256": object_info_sha256,
+        "price_card": dict(price_card or {"usd_micros_per_second": 1, "setup_usd_micros": 0,
+                                          "storage_usd_micros": 0, "transfer_usd_micros": 0}),
+        "approved_at": approved_at,
+        "source": source,
+    }
+
+
+def _document(profile: str, *, entries: list[dict], **overrides) -> dict:
+    document = {
+        "schema": deployment_registry.SCHEMA, "profile": profile,
+        "app": "astrid-cloud-tools", "environment": "main", "function": "run_job",
+        "cache_volume": "astrid-r18-h3av-weights", "max_run_seconds": 600,
+        "deployments": {deployment_registry.identity_key(entry["build_identity"]): entry
+                        for entry in entries},
+    }
+    document.update(overrides)
+    return document
+
+
+def _write_profile(data_root: Path, profile: str, document: dict) -> Path:
+    directory = deployment_registry.registry_directory(data_root)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{profile}.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
+# -- the allowlisted, opaque profile name ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("profile", ["h3", "mozart-exp1", "a", "0", "h3_av-r18", "x" * 64])
+def test_an_allowlisted_profile_name_resolves_to_one_document(profile, tmp_path):
+    directory = deployment_registry.registry_directory(tmp_path)
+    assert deployment_registry.profile_path(profile, data_root=tmp_path) == directory / f"{profile}.json"
+    assert deployment_registry.PROFILE_NAME.match(profile)
+
+
+@pytest.mark.parametrize("refused", [
+    "/etc/passwd",                    # an absolute path
+    "../../outside",                  # a relative escape
+    "images/im-1",                    # a path with a separator
+    "h3/../mul",                      # a path that normalises elsewhere
+    "im-QhGDrXHfYAVzLQlpKMJyWt",      # a raw Modal image id (base62, uppercase)
+    "H3",                             # uppercase violates the allowlist
+    "h3.overlay",                     # a dot violates the allowlist
+    "-leading",                       # must start with [a-z0-9]
+    "_leading",
+    "",                               # empty
+    "x" * 65,                         # longer than 64 characters
+])
+def test_a_path_or_image_id_or_malformed_name_is_never_a_profile(refused, tmp_path):
+    with pytest.raises(deployment_registry.DeploymentPinRefused, match="opaque allowlisted name"):
+        deployment_registry.profile_path(refused, data_root=tmp_path)
+
+
+def test_selecting_by_a_raw_path_or_image_id_is_refused_not_read(tmp_path):
+    """A caller that names a path or an ``image_id`` is refused before a file is touched."""
+    for refused in ("/etc/passwd", "../../outside", "im-QhGDrXHfYAVzLQlpKMJyWt"):
+        with pytest.raises(deployment_registry.DeploymentPinRefused, match="opaque allowlisted name"):
+            deployment_registry.active(environ={PROFILE_ENV: refused}, data_root=tmp_path)
+
+
+# -- the registry lives under the runtime data root, never in the pack ------------------------------
+
+
+def test_registry_documents_resolve_under_the_runtime_data_root(tmp_path, monkeypatch):
+    monkeypatch.setenv(storage_root.DATA_ROOT_ENV, str(tmp_path))
+    assert storage_root.resolve_runtime_data_root() == tmp_path
+
+    directory = deployment_registry.registry_directory()
+    assert directory == tmp_path / "deployments"
+    assert deployment_registry.profile_path("h3") == directory / "h3.json"
+    # The pin is kept outside every repository root and outside the pack it configures: recording
+    # or redeploying the worker never changes the pack's own identity (``pack_digest``).
+    assert not directory.is_relative_to(REPO_ROOT)
+    assert not directory.is_relative_to(PACK_ROOT)
+
+
+def test_switching_overlay_profiles_selects_each_entry_with_an_unchanged_pack_digest(tmp_path):
+    """Two overlays, the same recipe and GPU: each profile selects its own approved build."""
+    recipe = modal_worker.image_recipe()
+    h3 = modal_worker.image_build_identity(recipe, {"name": "h3", "custom_nodes": []})
+    mozart = modal_worker.image_build_identity(recipe, {
+        "name": "mozart-exp1",
+        "custom_nodes": [{"name": "ComfyUI-SYSTMS-Pose",
+                          "repository": "https://github.com/systms-ai/ComfyUI-SYSTMS-Pose.git",
+                          "revision": "f64d711c6e66c99f6f00d77d4e771ea041e39577",
+                          "pip_packages": ["onnxruntime"]}]})
+    # Same pinned engine and GPU; the two builds differ only in the overlay's image identity.
+    assert h3["overlay_code_digest"] != mozart["overlay_code_digest"]
+    assert h3["base_engine_revision"] == mozart["base_engine_revision"] == recipe["comfyui"]["revision"]
+    assert h3["gpu"] == mozart["gpu"] == modal_worker.GPU
+    assert h3["overlay_code_digest"].startswith("sha256:")
+
+    before = pack_digest(PACK_ROOT)
+    _write_profile(tmp_path, "h3", _document("h3", entries=[
+        _record(identity=h3, image_id="im-h3", baked_manifest_sha256=_seal("h3-baked"),
+                object_info_sha256=_seal("h3-object-info"))]))
+    _write_profile(tmp_path, "mozart-exp1", _document("mozart-exp1", entries=[
+        _record(identity=mozart, image_id="im-mozart", baked_manifest_sha256=_seal("mozart-baked"),
+                object_info_sha256=_seal("mozart-object-info"))]))
+    assert pack_digest(PACK_ROOT) == before  # recording a deployment is not a pack change
+
+    picked = {name: deployment_registry.active(environ={PROFILE_ENV: name}, data_root=tmp_path)
+              for name in ("h3", "mozart-exp1")}
+    assert picked["h3"]["image_id"] == "im-h3"
+    assert picked["mozart-exp1"]["image_id"] == "im-mozart"
+    assert picked["h3"]["build_identity"]["overlay_code_digest"] == h3["overlay_code_digest"]
+    assert picked["mozart-exp1"]["build_identity"]["overlay_code_digest"] == mozart["overlay_code_digest"]
+    assert pack_digest(PACK_ROOT) == before
+    # The record the machine consumes declares exactly the transport's pin fields and validates.
+    for record in picked.values():
+        assert set(record) == set(DEPLOYMENT_FIELDS)
+        check_deployment(record)
+
+
+def test_a_profile_with_two_builds_requires_the_expected_build_identity(tmp_path):
+    """A profile that approves several builds refuses an unnamed or unknown identity, never a near miss."""
+    image_a = _identity(gpu="L40S", overlay=_seal("overlay-a"))
+    image_b = _identity(gpu="H100", overlay=_seal("overlay-b"))  # same overlay, a different GPU
+    _write_profile(tmp_path, "multi", _document("multi", entries=[
+        _record(identity=image_a, image_id="im-a", baked_manifest_sha256=_seal("a-baked"),
+                object_info_sha256=_seal("a-oi")),
+        _record(identity=image_b, image_id="im-b", baked_manifest_sha256=_seal("b-baked"),
+                object_info_sha256=_seal("b-oi"))]))
+
+    with pytest.raises(deployment_registry.DeploymentPinRefused, match="name the build identity"):
+        deployment_registry.select("multi", data_root=tmp_path)
+    assert deployment_registry.select("multi", build_identity=image_a, data_root=tmp_path)["image_id"] == "im-a"
+    assert deployment_registry.select("multi", build_identity=image_b, data_root=tmp_path)["image_id"] == "im-b"
+    with pytest.raises(deployment_registry.DeploymentPinRefused, match="no approved build"):
+        deployment_registry.select("multi", build_identity=_identity(gpu="T4"), data_root=tmp_path)
+
+
+def test_no_profile_named_is_the_unpinned_record_every_submission_refuses(tmp_path):
+    record = deployment_registry.active(environ={}, data_root=tmp_path)
+    assert record == deployment_registry.unpinned()
+    assert record["image_id"] is None and record["build_identity"] is None
+    check_deployment(record)  # the shipped unpinned record is still a well-formed pin
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"schema": "astrid.cloud_tools.deployment-registry/v2"}, "schema"),
+    ({"profile": "other"}, "name its own profile"),
+    ({"function": ""}, "lacks function"),
+    ({"max_run_seconds": 0}, "positive max_run_seconds"),
+    ({"deployments": {}}, "at least one approved build"),
+])
+def test_a_profile_document_that_is_not_a_valid_pin_is_refused(tmp_path, change, message):
+    document = _document("h3", entries=[
+        _record(identity=_identity(), image_id="im-h3", baked_manifest_sha256=_seal("b"),
+                object_info_sha256=_seal("o"))])
+    document.update(change)
+    _write_profile(tmp_path, "h3", document)
+    with pytest.raises(deployment_registry.DeploymentPinRefused, match=message):
+        deployment_registry.read_document("h3", data_root=tmp_path)
+
+
+def test_an_entry_not_filed_under_its_own_identity_or_missing_a_seal_is_refused(tmp_path):
+    entry = _record(identity=_identity(), image_id="im-h3", baked_manifest_sha256=_seal("b"),
+                    object_info_sha256=_seal("o"))
+    # Filed under the wrong key: the identity a call is bound to would silently not resolve.
+    _write_profile(tmp_path, "h3", _document("h3", entries=[entry]) | {"deployments": {"deadbeef": entry}})
+    with pytest.raises(deployment_registry.DeploymentPinRefused, match="its own build identity"):
+        deployment_registry.read_document("h3", data_root=tmp_path)
+    # A bare digest is not the sealed form the worker attests.
+    bad = {**entry, "baked_manifest_sha256": hashlib.sha256(b"b").hexdigest()}
+    _write_profile(tmp_path, "h3", _document("h3", entries=[bad]))
+    with pytest.raises(deployment_registry.DeploymentPinRefused, match="baked_manifest_sha256"):
+        deployment_registry.read_document("h3", data_root=tmp_path)
+
+
+def test_the_machine_selects_its_deployment_from_the_registry():
+    from astrid.core.execution import machine_run
+
+    module = sys.modules[type(machine_run.resolve_machine("modal")._entry).__module__]
+    assert module.DEPLOYMENT_PROFILE_ENV == deployment_registry.PROFILE_ENV
+    # The machine's pin is a registry record, not the old pack literal: it carries every new field.
+    assert set(module.DEPLOYMENT) == set(DEPLOYMENT_FIELDS)
+    check_deployment(module.DEPLOYMENT)
+
+
+def test_the_pinned_facts_travel_with_the_shipped_payload(tmp_path):
+    """The worker needs the pin in the payload: only the four sealed facts travel, never the price card."""
+    entry = next(iter(_document("h3", entries=[_record(
+        identity=_identity(), image_id="im-h3", baked_manifest_sha256=_seal("baked"),
+        object_info_sha256=_seal("oi"))])["deployments"].values()))
+    pin = modal_worker.deployment_pin(entry)
+    assert set(pin) == {"image_id", "baked_manifest_sha256", "object_info_sha256", "build_identity"}
+    assert pin["image_id"] == "im-h3"
+    assert pin["build_identity"] == _identity()
+    assert "price_card" not in pin and "usd_micros_per_second" not in pin
+
+
+# -- the paid request is invalidated by any pinned-fact drift --------------------------------------
+
+
+FILES = {"python": "a" * 64, "companion": "b" * 64, "source": "c" * 64}
+POLICY = {"kind": "modal", "paid": True, "lifecycle": "per_call"}
+METADATA = {"model": "h3", "mode": None, "code_approvals": []}
+
+
+def _proposal(**overrides) -> dict:
+    proposal = {"version": 1, "namespace": "h3_av.build.v1", "digest": _seal("payload"),
+                "output_roles": ["vibecomfy_run:0"],
+                "object_info_sha256": _seal("object-info"), "baked_manifest_sha256": _seal("baked"),
+                "image_id": "im-approved", "build_identity": _identity()}
+    proposal.update(overrides)
+    return validate_proposal(proposal)
+
+
+def _request(**overrides) -> str:
+    return paid_request_sha256(policy=POLICY, metadata=METADATA, files=FILES, execution={},
+                               build_commitment=_proposal(**overrides))
+
+
+def test_paid_request_is_deterministic_and_moves_with_every_pinned_fact():
+    base = _request()
+    assert base == _request()  # deterministic
+    for name, value in {"baked_manifest_sha256": _seal("baked-2"),
+                        "object_info_sha256": _seal("object-info-2"),
+                        "image_id": "im-other"}.items():
+        assert _request(**{name: value}) != base
+    # ``gpu`` is part of the build identity: a build that only changes the GPU is a different pin.
+    for change in ({"gpu": "H100"}, {"recipe": "linux-x86_64-cu128"},
+                   {"base_engine_revision": "0" * 40}, {"overlay_code_digest": _seal("other-overlay")}):
+        assert _request(build_identity={**_identity(), **change}) != base
+
+
+@pytest.mark.parametrize("identity", [
+    {"base_engine_revision": "r", "recipe": "p", "overlay_code_digest": _seal("x")},              # no gpu
+    {"base_engine_revision": "r", "recipe": "p", "overlay_code_digest": _seal("x"), "gpu": ""},   # empty gpu
+    {"base_engine_revision": "r", "recipe": "p", "overlay_code_digest": "bare", "gpu": "L40S"},   # bare digest
+    {"base_engine_revision": "r", "recipe": "p", "gpu": "L40S"},                                   # no overlay digest
+])
+def test_a_malformed_build_identity_is_refused(identity):
+    with pytest.raises(HostError):
+        _proposal(build_identity=identity)
+
+
+@pytest.mark.parametrize("field", ["baked_manifest_sha256", "object_info_sha256"])
+def test_a_malformed_seal_is_refused(field):
+    with pytest.raises(HostError):
+        _proposal(**{field: hashlib.sha256(b"x").hexdigest()})  # a bare digest is not a seal
+
+
+# -- the worker attests the image it runs, fail-closed ---------------------------------------------
+
+
+PROJECTION_A = {"CheckpointLoaderSimple": {"input": {"required": {"ckpt_name": [["a.safetensors"], {}]}},
+                                           "output": ["MODEL"], "output_name": ["MODEL"]}}
+PROJECTION_B = {**PROJECTION_A,
+                "KSampler": {"input": {"required": {"steps": [20, {}]}}, "output": ["LATENT"]}}
+
+
+def _deployment_image(path: Path, identity: dict[str, str], projection: dict, *,
+                      manifest: bytes = b"engine-manifest\n") -> dict:
+    """A ``/astrid-baked`` directory as one image build leaves it, plus what its pin must state."""
+    path.mkdir(parents=True, exist_ok=True)
+    sealed, provenance = normalize_object_info(projection)
+    (path / OBJECT_INFO_NAME).write_bytes(canonical_bytes(sealed) + b"\n")
+    seal = object_info_sha256(sealed)
+    write_baked_manifest(path / MANIFEST_NAME, object_info_sha256=seal, provenance=provenance,
+                         required_nodes=sorted(sealed))
+    (path / BAKED_ENGINE_NAME).write_bytes(manifest)
+    (path / modal_worker.DEPLOYMENT_MANIFEST_NAME).write_text(
+        json.dumps({"schema": modal_worker.DEPLOYMENT_SCHEMA, "build_identity": dict(identity)}),
+        encoding="utf-8")
+    return {"build_identity": dict(identity), "object_info_sha256": seal,
+            "baked_manifest_sha256": "sha256:" + hashlib.sha256(manifest).hexdigest()}
+
+
+def _pin(image: dict, **overrides) -> dict:
+    return modal_worker.deployment_pin({**image, "image_id": "im-approved", **overrides})
+
+
+def test_the_worker_attests_the_image_it_runs(tmp_path):
+    image = _deployment_image(tmp_path / "a", _identity(), PROJECTION_A)
+    assert modal_worker.attest_deployment({"deployment_pin": _pin(image)}, baked_dir=tmp_path / "a",
+                                          gpu_device="NVIDIA L40S") == {
+        "build_identity": _identity(), "object_info_sha256": image["object_info_sha256"],
+        "baked_manifest_sha256": image["baked_manifest_sha256"], "gpu": "L40S"}
+
+
+def test_a_redeploy_that_changes_the_baked_manifest_is_refused(tmp_path):
+    """Build A was approved; the deployment swapped to B's engine manifest before dispatch."""
+    image_b = _deployment_image(tmp_path / "b", _identity(), PROJECTION_A, manifest=b"engine-B\n")
+    pin_a = _pin(image_b, baked_manifest_sha256=_seal("engine-A"))
+    with pytest.raises(modal_worker.WorkerRefusal, match="baked engine manifest"):
+        modal_worker.attest_deployment({"deployment_pin": pin_a}, baked_dir=tmp_path / "b", gpu_device="L40S")
+
+
+def test_a_redeploy_that_changes_the_sealed_projection_is_refused(tmp_path):
+    image_b = _deployment_image(tmp_path / "b", _identity(), PROJECTION_B)
+    pin_a = _pin(image_b, object_info_sha256=_seal("projection-A"))
+    with pytest.raises(modal_worker.WorkerRefusal, match="sealed"):
+        modal_worker.attest_deployment({"deployment_pin": pin_a}, baked_dir=tmp_path / "b", gpu_device="L40S")
+
+
+def test_a_call_placed_on_another_gpu_is_refused(tmp_path):
+    image = _deployment_image(tmp_path / "b", _identity(gpu="L40S"), PROJECTION_A)
+    pin = _pin(image)
+    with pytest.raises(modal_worker.WorkerRefusal, match="was given H100"):
+        modal_worker.attest_deployment({"deployment_pin": pin}, baked_dir=tmp_path / "b",
+                                       gpu_device="NVIDIA H100")
+    with pytest.raises(modal_worker.WorkerRefusal, match="no GPU"):
+        modal_worker.attest_deployment({"deployment_pin": pin}, baked_dir=tmp_path / "b", gpu_device=None)
+
+
+def test_an_image_whose_build_identity_is_not_the_approved_one_is_refused(tmp_path):
+    image = _deployment_image(tmp_path / "b", _identity(), PROJECTION_A)
+    pin = _pin(image, build_identity=_identity(overlay=_seal("other-overlay")))
+    with pytest.raises(modal_worker.WorkerRefusal, match="build identity"):
+        modal_worker.attest_deployment({"deployment_pin": pin}, baked_dir=tmp_path / "b", gpu_device="L40S")
+
+
+def test_a_job_without_a_pin_or_a_build_identity_is_refused(tmp_path):
+    with pytest.raises(modal_worker.WorkerRefusal, match="no pinned deployment"):
+        modal_worker.attest_deployment({}, baked_dir=tmp_path)
+    with pytest.raises(modal_worker.WorkerRefusal, match="no pinned deployment"):
+        modal_worker.attest_deployment({"deployment_pin": None}, baked_dir=tmp_path)
+    with pytest.raises(modal_worker.WorkerRefusal, match="names no build identity"):
+        modal_worker.attest_deployment({"deployment_pin": {"build_identity": None}}, baked_dir=tmp_path)
+
+
+def test_a_missing_image_manifest_or_deployment_manifest_is_refused(tmp_path):
+    image = _deployment_image(tmp_path / "b", _identity(), PROJECTION_A)
+    pin = _pin(image)
+    (tmp_path / "b" / BAKED_ENGINE_NAME).unlink()
+    with pytest.raises(modal_worker.WorkerRefusal, match="no baked engine manifest"):
+        modal_worker.attest_deployment({"deployment_pin": pin}, baked_dir=tmp_path / "b", gpu_device="L40S")
+    manifest = _deployment_image(tmp_path / "c", _identity(), PROJECTION_A)
+    (tmp_path / "c" / modal_worker.DEPLOYMENT_MANIFEST_NAME).unlink()
+    with pytest.raises(modal_worker.WorkerRefusal, match="sealed no deployment manifest"):
+        modal_worker.attest_deployment({"deployment_pin": _pin(manifest)}, baked_dir=tmp_path / "c",
+                                       gpu_device="L40S")
+
+
+def test_run_job_attests_the_deployment_before_staging_the_bundle_or_any_gpu_work(tmp_path, monkeypatch):
+    """A refused redeploy guarantees zero execution: nothing below the attestation ever runs."""
+    image_b = _deployment_image(tmp_path / "b", _identity(), PROJECTION_A)
+    pin_a = _pin(image_b, baked_manifest_sha256=_seal("engine-A"))  # approved A, image B is deployed
+    job = {"admission": {"file_sha256": {}}, modal_worker.DEPLOYMENT_PIN_KEY: pin_a}
+    payload = json.dumps({"schema": modal_worker.PAYLOAD_SCHEMA, "root": str(tmp_path / "job"),
+                          "worker_sha256": MachineJob.worker_digest(job), "job": job, "files": {}},
+                         sort_keys=True).encode("utf-8")
+
+    monkeypatch.setattr(modal_worker, "JOB_ROOT", str(tmp_path / "job"))
+    # Point the worker's own attestation at the redeployed image; the gate under test is unchanged.
+    real = modal_worker.attest_deployment
+
+    def attest(job_document, **kwargs):
+        kwargs.setdefault("baked_dir", tmp_path / "b")
+        kwargs.setdefault("gpu_device", "L40S")
+        return real(job_document, **kwargs)
+
+    monkeypatch.setattr(modal_worker, "attest_deployment", attest)
+
+    def no_work(*args, **kwargs):
+        raise AssertionError("no bundle staging or GPU process may run after a refused deployment")
+
+    monkeypatch.setattr(modal_worker, "stage_worker_bundle", no_work)
+    monkeypatch.setattr(modal_worker.subprocess, "Popen", no_work)
+    with pytest.raises(modal_worker.WorkerRefusal, match="baked engine manifest"):
+        modal_worker.run_job(payload)
+
+
+def test_a_gpu_device_name_is_normalised_to_the_pin_and_none_is_a_real_value():
+    assert modal_worker._normalize_gpu("NVIDIA L40S") == "L40S"
+    assert modal_worker._normalize_gpu("Tesla T4") == "T4"
+    assert modal_worker._normalize_gpu("NVIDIA H100 80GB HBM3") == "H100"
+    # ``longest first`` so ``L40S`` never reads as ``L40``; an unknown device keeps its own name.
+    assert modal_worker._normalize_gpu("NVIDIA L40") == "L40"
+    assert modal_worker._normalize_gpu("Acme Magic") == "ACME MAGIC"
+    # ``None`` (no device) is a real value the pin must attest, never a skipped check.
+    assert modal_worker._normalize_gpu(None) is None and modal_worker._normalize_gpu("") is None

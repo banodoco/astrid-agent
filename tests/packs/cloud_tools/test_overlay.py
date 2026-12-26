@@ -293,14 +293,19 @@ def test_the_overlay_layers_onto_the_cached_engine_and_leaves_the_recipe_image_u
     recorded = []
     monkeypatch.setattr(modal.Image, "run_commands",
                         lambda self, *commands, **kwargs: recorded.append(list(commands)) or self)
+    recipe = modal_worker.image_recipe()
     profile = load_overlay("mozart-exp1")
     modal_worker.worker_image()
     base = list(recorded)
-    assert len(base) == 2  # the recipe's engine steps, then the baked seal
+    # The recipe's engine steps, the baked seal, then the sealed deployment manifest (Plan 146 DP-1).
+    assert len(base) == 3
+    assert base[1] == [modal_worker.baked_manifest_command(recipe), modal_worker.bake_command()]
+    assert base[2] == [modal_worker.deployment_manifest_command(recipe, None)]
     recorded.clear()
     modal_worker.worker_image(overlay=profile)
     assert recorded == [base[0], overlay_commands(profile), base[1],
-                        [modal_worker.overlay_marker_command(profile)]]
+                        [modal_worker.overlay_marker_command(profile)],
+                        [modal_worker.deployment_manifest_command(recipe, profile)]]
     marker = modal_worker.overlay_marker_command(profile)
     assert "\n" not in marker and modal_worker.BAKED_OVERLAY_PATH in marker
     assert overlay_code_digest(profile) in marker and overlay_full_digest(profile) in marker
@@ -323,13 +328,16 @@ def test_the_deployable_image_layers_the_overlay_the_operator_names(monkeypatch)
     assert modal_worker.OVERLAY_ENV == "ASTRID_MODAL_OVERLAY"
     modal_worker.deployable_image()
     base = list(recorded)
-    assert len(base) == 2
+    assert len(base) == 3
     for source in ("mozart-exp1", str(PROFILE)):
         recorded.clear()
         monkeypatch.setenv(modal_worker.OVERLAY_ENV, source)
         modal_worker.deployable_image()
         assert recorded[0] == base[0] and recorded[2] == base[1]
         assert recorded[1] == overlay_commands(load_overlay("mozart-exp1"))
+        # The deployment manifest is sealed last, so its identity names the overlay this image is.
+        assert recorded[4] == [modal_worker.deployment_manifest_command(
+            modal_worker.image_recipe(), load_overlay("mozart-exp1"))]
     monkeypatch.setenv(modal_worker.OVERLAY_ENV, "no-such-profile")
     with pytest.raises(OverlayRefusal, match="no overlay profile at"):
         modal_worker.deployable_image()
