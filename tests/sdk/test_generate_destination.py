@@ -85,13 +85,24 @@ class _Generator:
     def _settlement(self, attempt: dict) -> dict:
         effect = attempt.get("expected_effect") or {}
         payload = effect.get("payload") or {}
-        # A variant append names its port; a new generation names it per selector.
-        selectors = ((payload.get("groups") or [{}])[0]).get("selectors") or [{}]
-        name = payload.get("output_name") or selectors[0].get("output_port") or IMAGE_PORT
+        # A variant append names its port; a new generation names it per selector,
+        # and its output carries the whole declared selector identity, because the
+        # Runtime matches a ``generation.publish_v1`` output on the canonical
+        # ``(output_port, group_key, variant_key, ordinal)`` the production host
+        # stamps from the admitted intent.
+        groups = payload.get("groups") or []
+        selector = (groups[0].get("selectors") or [{}])[0] if groups else {}
+        name = payload.get("output_name") or selector.get("output_port") or IMAGE_PORT
+        output = _output(self.image, name=name)
+        if "output_name" not in payload:
+            output["output_port"] = name
+            output["group_key"] = groups[0]["group_key"]
+            output["variant_key"] = selector.get("variant_key", "original")
+            output["ordinal"] = selector.get("ordinal", 0)
         return {
             "lease_id": attempt["lease_id"], "fence": attempt["fence"],
             "runtime_epoch": attempt["runtime_epoch"],
-            "outputs": [_output(self.image, name=name)], "effect": effect,
+            "outputs": [output], "effect": effect,
         }
 
     def run(self):
@@ -361,10 +372,17 @@ def test_no_wait_with_timeline_is_refused(rt):
 
 
 def _shorten(rt, clip_id: str) -> None:
-    """Commit one timeline revision whose only clip now ends before T."""
+    """Commit one timeline revision whose only clip now ends before T.
+
+    The clip is managed still media, which has no source window, so the shorter
+    authored hold is the edit: a source trim is refused for an image.
+    """
     session = TimelineSession.open(rt.project, TIMELINE, client=rt.client,
                                    outbox_path=rt.tmp / "shorten.json")
-    session.trim(f"parent/clip:{clip_id}", out_s=1.0, idempotency_key="g4-shorten")
+    session.commit({"schema_version": 1, "op": "clip.set", "version": "1",
+                    "select": f"parent/clip:{clip_id}",
+                    "args": {"values": {"hold": 1.0}, "clear": []}},
+                   idempotency_key="g4-shorten")
 
 
 def _failed_landing(rt, *, slug: str) -> tuple[dict, str]:
