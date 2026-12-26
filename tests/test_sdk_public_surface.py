@@ -3275,71 +3275,13 @@ def test_public_v3_local_parent_uses_real_runner_guard_and_result(tmp_path, monk
     assert json.loads(target.read_text()) == {"guard": "1", "value": "bound"}
 
 
-# Parent coverage retained during the Release-1 + Timeline merge.
-def test_generate_facade_maps_contract_failures_and_openai_rejection(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    astrid = _import_public_module()
-    sdk = importlib.import_module("astrid.sdk")
-    from astrid.core.generation import GENERATION_RESULT_KEY
-
-    with pytest.raises(
-        astrid.CapabilityPreconditionError,
-        match="generation.generate_image_openai",
-    ):
-        astrid.generate.image(
-            model="gpt-image-1",
-            mode="t2i",
-            execution="openai",
-            out=tmp_path,
-        )
-
-    def missing_generation_result(capability_id: str, **kwargs: Any) -> Any:
-        return astrid.InvocationResult(
-            capability_id=capability_id,
-            capability_type="executor",
-            native_kind="built_in",
-            ok=True,
-            raw_result={"payload": {"returncode": 0}},
-        )
-
-    monkeypatch.setattr(sdk, "invoke", missing_generation_result)
-    with pytest.raises(
-        astrid.CapabilityRuntimeError,
-        match=GENERATION_RESULT_KEY,
-    ):
-        astrid.generate.video(
-            model="wan-2.2",
-            mode="t2v",
-            execution="cloud",
-            out=tmp_path,
-            project="demo",
-        )
-
-    def failed_invoke(capability_id: str, **kwargs: Any) -> Any:
-        return astrid.InvocationResult(
-            capability_id=capability_id,
-            capability_type="executor",
-            native_kind="built_in",
-            ok=False,
-            error={
-                "message": "wrong interpreter",
-                "sdk_error": "CapabilityPreconditionError",
-                "sdk_category": "precondition",
-            },
-            raw_result={"payload": {GENERATION_RESULT_KEY: {}}},
-        )
-
-    monkeypatch.setattr(sdk, "invoke", failed_invoke)
-    with pytest.raises(astrid.CapabilityPreconditionError, match="wrong interpreter"):
-        astrid.generate.video(
-            model="wan-2.2",
-            mode="t2v",
-            execution="cloud",
-            out=tmp_path,
-            project="demo",
-        )
+# D5 (redundant, deleted): `test_generate_facade_maps_contract_failures_and_openai_rejection` was
+# a merge-retained duplicate of `test_generate_facade_maps_contract_failures_and_openai_route`
+# (:1534), the live covering test that asserts the same `missing_generation_result` and
+# `failed_invoke` behaviour on `gpt-image-1`/`wan-2.2`. Its only non-duplicate assertion pinned
+# the retired pre-implementation `generation.generate_image_openai` refusal, which no longer holds
+# now that `generation.generate_image_openai` is available on `release/19/main`
+# (RULING R19-AG-C1AT-OPENAI-REJECTION, #4418/8079907896).
 
 
 def test_video_mode_inference_v2v_video_ref(monkeypatch, tmp_path):
