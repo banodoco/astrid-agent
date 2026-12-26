@@ -1227,7 +1227,7 @@ def _registry_settling_fixture(tmp_path, monkeypatch):
     state = {'version': 1, 'hash': 'a' * 64,
              'content_hashes': {kind: hashlib.sha256(raw.encode()).hexdigest() for kind, raw in content.items()}}
     observation = {'state': state, 'module_files': [], 'package_roots': [], 'search_paths': [],
-                   'roots': [str(corpus)], 'optional_files': [str(state_file)],
+                   'roots': [str(corpus)], 'optional_files': [str(state_file)], 'read_digests': {},
                    'lock_path': str(lock._resolved_lock_path())}
     calls = []
     def probe(environment, python, **_kwargs):
@@ -1273,6 +1273,73 @@ def test_registry_settling_owned_generator_four_file_readback_and_unchanged_skip
         assert [(Path(p['path']).stat().st_mtime_ns, p) for p in contract['outputs']] == stat_before
     assert not any('ASTRID_TASK_RUN_ID' in env or 'ASTRID_RUNTIME_CREDENTIAL' in env for env in (*calls, *generation))
     assert generation[0]['ASTRID_PACKS_PATH'] == environment['ASTRID_PACKS_PATH']
+
+
+def _coarse_clock(monkeypatch):
+    # Coarse filesystem timestamps: no corpus mtime/ctime is after the probe start.
+    real_time = remotion_runtime.time
+    far_future_ns = real_time.time_ns() + 100 * 365 * 24 * 3600 * 1_000_000_000
+    monkeypatch.setattr(remotion_runtime, 'time', SimpleNamespace(
+        monotonic=real_time.monotonic, perf_counter=real_time.perf_counter,
+        time=real_time.time, time_ns=lambda: far_future_ns))
+
+
+@pytest.mark.parametrize('changed', [True, False])
+def test_registry_discovery_fences_component_digests_the_probe_read(tmp_path, monkeypatch, changed):
+    from astrid.packs.rendering.rendering.renderers.remotion import lock
+    project, environment, observation, _, calls, generation, _ = _registry_settling_fixture(tmp_path, monkeypatch)
+    component = Path(observation['roots'][0]) / 'effect' / 'component.tsx'
+    component.parent.mkdir()
+    component.write_text('export const A = 1;')
+    before = component.stat()
+
+    def probe(env, python, **_kwargs):
+        calls.append(dict(env))
+        read = {str(component.resolve()): hashlib.sha256(component.read_bytes()).hexdigest()}
+        if changed:  # Same size, same mtime: invisible to any timestamp fence.
+            component.write_text('export const B = 2;')
+            os.utime(component, ns=(before.st_atime_ns, before.st_mtime_ns))
+        return {**json.loads(json.dumps(observation)), 'read_digests': read}, {'original_wait_exit_code': 0,
+            'retained_set_final_census_complete': True, 'custody_admitted': True}
+
+    monkeypatch.setattr(remotion_runtime, '_registry_probe', probe)
+    _coarse_clock(monkeypatch)
+    with lock.remotion_render_lock():
+        if changed:
+            with pytest.raises(remotion_runtime.RemotionValidationError, match='corpus changed'):
+                remotion_runtime._settle_registries(project, {'host': environment}, sys.executable)
+            assert generation == []
+        else:
+            result = remotion_runtime._settle_registries(project, {'host': environment}, sys.executable)
+            assert len(calls) == 1 and len(generation) == 1
+            assert next(iter(result.values()))['expected_state'] == observation['state']
+
+
+def test_registry_discovery_refuses_observation_without_read_digests(tmp_path, monkeypatch):
+    # An older carrier that omits read digests must not fall back to the timestamp-only fence.
+    from astrid.packs.rendering.rendering.renderers.remotion import lock
+    project, environment, observation, _, calls, generation, _ = _registry_settling_fixture(tmp_path, monkeypatch)
+    del observation['read_digests']
+    with lock.remotion_render_lock(), pytest.raises(remotion_runtime.RemotionValidationError,
+                                                    match='no read digests'):
+        remotion_runtime._settle_registries(project, {'host': environment}, sys.executable)
+    assert len(calls) == 1 and generation == []
+
+
+def test_element_fingerprint_records_digests_of_the_bytes_it_read(tmp_path):
+    from astrid.core.rendering import _effect_registry
+    root = tmp_path / 'effect'
+    root.mkdir()
+    component = root / 'component.tsx'
+    component.write_text('export const A = 1;')
+    (root / 'style.css').write_text('a {}')
+    element = SimpleNamespace(root=root, component=Path('component.tsx'), support_files=(), assets=(),
+                              kind='effects', id='a')
+    assert _effect_registry._fingerprint_element(element)  # Recording is off outside a probe.
+    with _effect_registry.recording_read_digests() as read:
+        _effect_registry._fingerprint_element(element)
+    assert read == {str(path.resolve()): hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in (component, root / 'style.css')}
 
 
 @pytest.mark.parametrize('change', ['new_manifest', 'state_appears', 'component_changed'])
@@ -1787,3 +1854,105 @@ def test_registry_generator90_timeout_never_publishes_state(tmp_path, monkeypatc
     assert caught.value.__cause__ is primary
     assert caught.value.probe_receipt["outcome"] == "REGISTRY_TIMEOUT_NOT_PROVEN"
     assert not (project / ".astrid-registry-state.json").exists()
+
+
+# --- the managed worker entrypoint (Plan 25 RT2) -----------------------------------------------
+
+
+def _managed_worker_tree(root: Path, *, corrupt: bool = False, extra: bool = False) -> Path:
+    """The tree a rented worker receives: task.json beside ``attempt/managed-objects``."""
+    objects = root / "attempt" / "managed-objects"
+    objects.mkdir(parents=True)
+    media = FIXTURE_VIDEO.read_bytes()
+    digest = hashlib.sha256(media).hexdigest()
+    (objects / f"{digest}.media").write_bytes(media)
+    (objects / "frozen-config.json").write_text(json.dumps(_timeline_config()))
+    (objects / "registry.json").write_text(json.dumps({"assets": {"source": {
+        "media_id": "media-source", "content_sha256": digest, "type": "video/mp4"}}}))
+    rows = {}
+    for path in sorted(objects.iterdir()):
+        data = path.read_bytes()
+        rows[path.name] = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+    (objects / "timeline-reference.json").write_text(json.dumps({
+        "timeline_ref": "timeline-1", "expected_version": 4, "plan_digest": "sha256:" + "9" * 64, "objects": rows}))
+    if corrupt:
+        (objects / f"{digest}.media").write_bytes(media + b"x")
+    if extra:
+        (objects / "stowaway.bin").write_bytes(b"not approved")
+    (root / "task.json").write_text(json.dumps({
+        "id": "render-task-9", "attempt_id": "attempt-9", "created_at": "",
+        "spec": {
+            "family": "render_export", "project_slug": "render-project",
+            "params": {"timeline_ref": "timeline-1", "expected_version": 4, "output_filename": "worker.mp4",
+                       "materialized_objects": {"media-source": f"{digest}.media", digest: f"{digest}.media"}},
+            "managed_snapshot": {"reference": "timeline-reference.json", "config": "frozen-config.json",
+                                 "registry": "registry.json"},
+        },
+    }))
+    return root
+
+
+def _worker_args(root: Path) -> list[str]:
+    return ["--task-json", str(root / "task.json"), "--staging-dir", str(root / "attempt")]
+
+
+def test_managed_worker_entrypoint_renders_from_its_attempt_local_objects_and_names_its_identity(
+    tmp_path: Path,
+) -> None:
+    root = _managed_worker_tree(tmp_path / "worker")
+    assert task_adapter_module.main(_worker_args(root)) == 0
+
+    manifest = json.loads((root / "attempt" / "manifest.json").read_text())
+    video = root / "attempt" / "worker.mp4"
+    assert manifest["outputs"][0]["path"] == "worker.mp4"
+    assert manifest["outputs"][0]["content_hash"] == "sha256:" + hashlib.sha256(video.read_bytes()).hexdigest()
+    assert manifest["worker"] == {
+        "task_id": "render-task-9", "attempt_id": "attempt-9", "process_id": os.getpid(),
+        "timeline_ref": "timeline-1", "expected_version": 4, "plan_digest": "sha256:" + "9" * 64,
+    }
+
+
+@pytest.mark.parametrize(("defect", "message"), [
+    ("corrupt", "failed verification"),
+    ("extra", "differ from the timeline reference"),
+])
+def test_managed_worker_entrypoint_refuses_objects_that_differ_from_the_reference(
+    tmp_path: Path, defect: str, message: str,
+) -> None:
+    root = _managed_worker_tree(tmp_path / "worker", **{defect: True})
+    with pytest.raises(RenderExportRefused, match=message):
+        task_adapter_module.main(_worker_args(root))
+    assert not (root / "attempt" / "worker.mp4").exists()
+
+
+def test_managed_worker_entrypoint_refuses_a_task_that_names_another_version(tmp_path: Path) -> None:
+    root = _managed_worker_tree(tmp_path / "worker")
+    task = json.loads((root / "task.json").read_text())
+    task["spec"]["params"]["expected_version"] = 5
+    (root / "task.json").write_text(json.dumps(task))
+    with pytest.raises(RenderExportRefused, match="does not match its timeline reference"):
+        task_adapter_module.main(_worker_args(root))
+
+
+def test_an_explicit_selector_reaches_the_executor_and_an_unknown_one_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "render-project").mkdir(parents=True, exist_ok=True)
+    task = _task(root=tmp_path)
+    task.spec["params"]["selector"] = "rendering.ffmpeg"
+    captured: dict[str, Any] = {}
+
+    def fake_run_executor(request: Any, _registry: Any) -> Any:
+        captured.update(request.inputs)
+        output = Path(request.out) / request.inputs["output_name"]
+        output.write_bytes(b"\x00\x00\x00\x18ftyp")
+        return SimpleNamespace(ok=True, error=None, payload={}, outputs={"video": output})
+
+    monkeypatch.setattr(task_adapter_module, "run_executor", fake_run_executor)
+    monkeypatch.setattr(task_adapter_module, "load_default_registry", lambda: object())
+    manifest = execute_render_export_task(task=task, staging_dir=tmp_path / "staging")
+    assert captured["selector"] == manifest["inputs"]["selector"] == "rendering.ffmpeg"
+
+    task.spec["params"]["selector"] = "rendering.unknown"
+    with pytest.raises(RenderExportRefused, match="selector must be"):
+        execute_render_export_task(task=task, staging_dir=tmp_path / "staging2")

@@ -152,10 +152,25 @@ tl.commit(fn, label="…", dry_run=True)                       # preview: data.c
 tl.commit(preview["data"]["commands"], label="…")            # apply the reviewed list exactly
 tl.undo(publications=[receipt_id], idempotency_key="undo-42")
 
+# Insert a new clip bearing an admitted project element (exact packId/id/kind/revision ref):
+tl.commit(lambda w: w.add_element(ref, at=2.0, hold=1.5, track="picture",
+                                  params={"seed": 3}, id="intro-fx"), label="Add effect")
+tl.commit(lambda w: w.add_element(ref, shot="SHOT_ID", at=0.5, hold=2.0, track="picture"),
+          label="Add effect in shot")                        # at = seconds inside the shot
+
 # Read/check methods remain projection operations:
 tl = Checkout.draft(P, TL)   tl.find("the conclusion")  tl.time('end of c30')  tl.words()
 tl.check().brief()  tl.changes()
 ```
+`add_element(element, *, at, hold, track, params=None, id=None, shot=None)` creates one clip
+whose `clipType` is the element id and binds the admitted ref in the same atomic commit (parent clip by
+default, or inside `shot=`). `params` are validated against the element's schema. An unadmitted, wrong-revision
+or foreign ref, an unknown track or shot, invalid params, or a clip id that already exists is refused before
+anything is committed. A failed `add_element` on a staged session leaves nothing behind. Undo of a parent-path insert removes
+the clip; a shot-path insert relies on the generic `doc.patch` inverse. The underlying `clip.set-element` initial placement
+accepts a built-in effect clip, or a new clip whose `clipType` equals the admitted element's id; any other
+`clipType` is refused.
+
 When a commit raises `CommitConflict`, call `tl.retry(err)` only if
 `err.pending_id` is set. A function retry may commit after re-running, or return
 a preview for approval. A reviewed list that still applies returns a preview;

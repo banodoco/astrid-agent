@@ -40,14 +40,114 @@ from astrid.core.util.generation_helpers import (
     output_suffix,
 )
 from astrid.core.util.http import (
+    FAL_QUEUE_URL,
     HttpClient,
     default_client,
+    fal_poll,
     fal_storage_upload,
+    fal_submit,
     fal_submit_and_poll,
     fal_upload,
 )
 
 logger = logging.getLogger(__name__)
+
+
+#: Reference parameters whose bytes the host cannot bind before a managed step.
+_REFERENCE_PARAMS = frozenset({
+    "image_ref", "image_refs", "image_url", "image_urls", "mask_ref", "image_end_ref",
+    "video_ref", "video_refs", "audio_ref", "audio_refs",
+})
+
+
+def declared_request(entry: ModelEntry, mode: str, params: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Return the endpoint and the exact provider payload for one reference-free fal request.
+
+    A managed step binds this payload to its approval, so the host and the action
+    compute it the same way. A request that names a local reference is refused:
+    the approval cannot bind bytes the host has not seen, and the managed path
+    must not upload them behind the approval's back.
+    """
+    from astrid.core.execution.managed_service import ManagedServiceRefused
+
+    try:
+        backend_spec: BackendSpec = entry.modes[mode].backends["cloud"]
+    except KeyError as exc:
+        raise AstridValueError(
+            "model mode has no fal cloud backend", code="FAL_BACKEND_UNAVAILABLE", field="mode",
+            fix="Select a catalog mode with a cloud backend.",
+        ) from exc
+    param_map = dict(backend_spec.param_map or FalBackend.DEFAULT_PARAM_MAP.get(mode, {}))
+    payload: dict[str, Any] = {}
+    for canon, remote_param in param_map.items():
+        if canon in {"count", "loras"}:
+            continue
+        if canon not in params or params[canon] is None:
+            continue
+        if canon in _REFERENCE_PARAMS:
+            raise ManagedServiceRefused(
+                f"managed fal step {entry.id}@{mode} cannot bind the local reference {canon!r}"
+            )
+        if canon == "size":
+            normalized = _parse_size(str(params[canon]))
+            if normalized:
+                payload[remote_param] = normalized
+            continue
+        if canon == "duration" and backend_spec.hints.get("duration_as_string"):
+            payload[remote_param] = str(params[canon])
+            continue
+        payload[remote_param] = params[canon]
+    for hint_key, hint_value in (backend_spec.hints or {}).items():
+        if hint_key in {"video_ref_transport", "duration_as_string", "output_keys"}:
+            continue
+        if hint_key == "guidance_scale_override":
+            payload["guidance_scale"] = hint_value
+        else:
+            payload.setdefault(hint_key, hint_value)
+    return backend_spec.endpoint, payload
+
+
+def _complete_managed_fal(managed: Any, client: HttpClient, model_id: str, api_key: str,
+                          *, wait: int | None) -> dict[str, Any]:
+    """Complete one approved fal step through the host's C25-03 store.
+
+    The provider call ID is acknowledged durably before the first poll; a
+    restart reattaches to it without a second submit. Only the approved outbound
+    fields travel, so the request cannot drift from its approval.
+    """
+    from astrid.core.execution.managed_service import ManagedProviderTransport, complete_step
+
+    def submit_fn(fields: dict[str, Any]) -> str:
+        return fal_submit(client, model_id, dict(fields), api_key)["request_id"]
+
+    def poll_fn(call_id: str) -> dict[str, Any]:
+        return fal_poll(
+            client, _fal_submission_for(model_id, call_id), api_key,
+            max_wait_sec=wait or 300,
+        )
+
+    transport = ManagedProviderTransport(
+        provider=managed.step.approval.provider,
+        operation=managed.step.approval.operation,
+        submit_fn=submit_fn,
+        poll_fn=poll_fn,
+    )
+    reply, _first = complete_step(
+        managed.step, managed.journal, transport,
+        outbound=dict(managed.step.approval.outbound),
+        input_digests=managed.input_digests,
+    )
+    return dict(reply["result"])
+
+
+def _fal_submission_for(model_id: str, call_id: str) -> dict[str, Any]:
+    """Rebuild the pollable submission for an already-admitted fal call ID.
+
+    A restart holds only the durable call ID, and fal's status/response URLs are
+    derived from it, so the same poll path resumes without a second submit.
+    """
+    base = f"{FAL_QUEUE_URL}/{model_id}/requests/{call_id}"
+    return {"request_id": call_id, "status_url": base + "/status", "response_url": base}
 
 
 def _parse_size(size: str) -> str | None:
@@ -241,6 +341,7 @@ class FalBackend(BackendAdapter):
         api_key: str | None = None,
         uploader: Callable[..., str] | None = None,
         submitter: Callable[..., dict[str, Any]] | None = None,
+        managed: Any | None = None,
     ) -> dict[str, Any]:
         """Build and submit one catalog-selected fal request.
 
@@ -520,13 +621,16 @@ class FalBackend(BackendAdapter):
         )
         if wait is not None:
             submit_kwargs["max_wait_sec"] = wait
-        result = submitter(
-            self._client,
-            endpoint,
-            payload,
-            api_key,
-            **submit_kwargs,
-        )
+        if managed is not None:
+            result = _complete_managed_fal(managed, self._client, endpoint, api_key, wait=wait)
+        else:
+            result = submitter(
+                self._client,
+                endpoint,
+                payload,
+                api_key,
+                **submit_kwargs,
+            )
         if not isinstance(result, dict):
             raise AstridValueError(
                 "fal.ai returned a non-object result", code="FAL_RESULT_INVALID", field="result",
@@ -558,6 +662,8 @@ class FalBackend(BackendAdapter):
         mode: str,
         params: dict[str, Any],
         out_dir: Path,
+        *,
+        managed: Any | None = None,
     ) -> GenerationResult:
         mode_spec = entry.modes[mode]
         backend_spec = mode_spec.backends["cloud"]
@@ -565,7 +671,7 @@ class FalBackend(BackendAdapter):
         bounded_policy = _bounded_policy(entry, mode, params)
         applied_features, dropped_features = split_feature_support(params, mode_spec.supports)
         t0 = time.monotonic()
-        result = self.submit(entry, mode, params)
+        result = self.submit(entry, mode, params, **({"managed": managed} if managed is not None else {}))
         duration_ms = int((time.monotonic() - t0) * 1000)
 
         # --- extract metadata ------------------------------------------------

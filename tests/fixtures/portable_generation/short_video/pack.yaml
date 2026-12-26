@@ -1,0 +1,21 @@
+schema_version: 3
+id: short_video_pack
+name: Short Video Pack
+version: 1.0.0
+pack_api: "2.0"
+status: active
+domain: generation
+stability: experimental
+support: community
+visibility: visible
+permissions:
+  - id: project_files
+    reason: Reads and writes generated video files.
+keywords: [short-video]
+description: >-
+  A portable short-video tool authored from the frozen workflows-point guide. It
+  declares one author entry that binds a ComfyUI workflow contribution and Plan
+  12's native wan2gp.generate_video entry, with no host code and no private imports.
+documentation:
+  kind: skill
+  path: docs/SKILL.md

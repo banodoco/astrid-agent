@@ -26,6 +26,15 @@ SCHEMA_VERSION = 1
 REMOTION_RENDERER_ID = "rendering.remotion"
 FFMPEG_RENDERER_ID = "rendering.ffmpeg"
 
+#: A picture-less bounce of the timeline's mix declares no video codec and no
+#: pixel format. The canvas stays on the profile as the clock the mix runs on.
+NO_PICTURE_CODEC = "none"
+
+#: The lossless audio-only containers a profile may name (``audio/wav`` and
+#: ``audio/flac`` as ``rendering.ffmpeg`` declares them), each with the codec
+#: its bounce encodes. Every other container is a picture render.
+AUDIO_ONLY_CODECS: Mapping[str, str] = {"wav": "pcm_s16le", "flac": "flac"}
+
 BackendConfig: TypeAlias = dict[str, dict[str, Any]]
 RendererErrorKind: TypeAlias = Literal[
     "protocol",
@@ -482,6 +491,11 @@ class RenderProfile:
     @property
     def has_audio(self) -> bool:
         return self.audio_codec is not None
+
+    @property
+    def is_audio_only(self) -> bool:
+        """Whether the profile names a picture-less bounce of the timeline's mix."""
+        return self.container in AUDIO_ONLY_CODECS
 
     def to_dict(self) -> dict[str, Any]:
         return _json_safe_mapping(

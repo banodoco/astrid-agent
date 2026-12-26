@@ -10,6 +10,7 @@ import json
 import os
 import sqlite3
 import stat
+import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -23,6 +24,13 @@ from astrid.core.execution.machine_run import MachineAttempt, MachineJob, Machin
 from astrid.core.foundation.hash import canonical_json_digest, sha256_file, validate_digest
 
 _NO_CALL = object()
+
+
+def journal_directory() -> Path:
+    """The owner-private directory holding every host's machine attempt journal."""
+    from astrid.sdk.storage_root import resolve_runtime_data_root
+
+    return resolve_runtime_data_root() / "machine-attempts"
 
 
 def admit_job(job: MachineJob, *, account_id: str, project_id: str, binding: tuple,
@@ -131,6 +139,13 @@ class SQLiteMachineAttemptJournal:
                 identity TEXT PRIMARY KEY, process_id INTEGER NOT NULL,
                 returncode INTEGER NOT NULL, binding TEXT NOT NULL
             )""")
+            # Plan 133 M8. The provider, lifetime and earliest start of each machine
+            # the host may start, so the host's reaper knows a call's job and
+            # deadline. Only the provider kind and the opaque call ID enter here.
+            db.execute("""CREATE TABLE IF NOT EXISTS machine_calls (
+                identity TEXT PRIMARY KEY, kind TEXT NOT NULL, max_lifetime_s REAL NOT NULL,
+                reserved_at REAL NOT NULL, call_id TEXT UNIQUE
+            )""")
 
     @staticmethod
     def _check_file(path):
@@ -192,8 +207,50 @@ class SQLiteMachineAttemptJournal:
             row = self._row(db, attempt)
             if row["call_id"] is None:
                 db.execute("UPDATE attempts SET call_id=? WHERE identity=?", (call_id, attempt.idempotency_key))
+                db.execute("UPDATE machine_calls SET call_id=? WHERE identity=? AND call_id IS NULL",
+                           (call_id, attempt.idempotency_key))
             elif row["call_id"] != call_id:
                 raise MachineRunError("submission uncertain: conflicting durable call ID")
+
+    def reserve_machine(self, job: MachineJob, now: float) -> None:
+        """Record the declared lifetime of the machine this reserved attempt may start.
+
+        Called once the submit slot is won and before any provider call, so the
+        host's reaper can account for the call from the moment it may exist.
+        A policy that declares no lifetime records nothing: the reaper then
+        never lists that provider's calls, so it never stops one.
+        """
+        from astrid.packs.generation.extensions.points.machine_protocol import (
+            MachineLifetimeUndeclared, declared_lifetime,
+        )
+
+        try:
+            lifetime = declared_lifetime(job.policy)
+        except MachineLifetimeUndeclared:
+            return
+        with self._transaction(self._attempt) as db:
+            db.execute("INSERT INTO machine_calls(identity,kind,max_lifetime_s,reserved_at) VALUES(?,?,?,?) "
+                       "ON CONFLICT DO NOTHING",
+                       (self._attempt.idempotency_key, job.policy.get("kind"), lifetime, now))
+    def bind_remote_step(self, attempt: MachineAttempt) -> None:
+        """Bind one host-issued remote step approval to one attempt, request and fence.
+
+        Plan 25 C25-03. A second approval, a changed record or a later fence
+        cannot fund the same attempt, even across task retries and restarts.
+        """
+        reference = attempt.approval_sha256
+        with self._transaction(attempt) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS remote_steps (
+                reference TEXT PRIMARY KEY, identity TEXT UNIQUE NOT NULL,
+                approval TEXT NOT NULL, fence INTEGER NOT NULL
+            )""")
+            binding = (attempt.idempotency_key, attempt.approval_sha256, attempt.fence)
+            db.execute("INSERT INTO remote_steps VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
+                       (reference, *binding))
+            row = db.execute("SELECT identity,approval,fence FROM remote_steps WHERE reference=?",
+                             (reference,)).fetchone()
+            if row is None or tuple(row) != binding:
+                raise MachineRunError("remote step approval is already bound to another attempt, request or fence")
 
     def reserve_cancel(self, attempt: MachineAttempt, call_id: str) -> None:
         with self._transaction(attempt) as db:
@@ -208,6 +265,28 @@ class SQLiteMachineAttemptJournal:
             if self._row(db, attempt, call_id)["cancellation"] != "pending":
                 raise MachineRunError("machine cancellation was not reserved")
             db.execute("UPDATE attempts SET cancellation='confirmed' WHERE identity=?", (attempt.idempotency_key,))
+
+    def accept_reply(self, attempt: MachineAttempt, call_id: str, reply_sha256: str) -> bool:
+        """Accept the one terminal reply of the admitted call. True only on first acceptance.
+
+        A reply after a stop was requested or confirmed, or a different reply
+        for the same call, is fenced. Only digests enter the store.
+        """
+        with self._transaction(attempt) as db:
+            row = self._row(db, attempt, call_id)
+            self._check_cancel(row)
+            db.execute("""CREATE TABLE IF NOT EXISTS remote_replies (
+                identity TEXT PRIMARY KEY, call_id TEXT NOT NULL, reply TEXT NOT NULL
+            )""")
+            stored = db.execute("SELECT call_id,reply FROM remote_replies WHERE identity=?",
+                                (attempt.idempotency_key,)).fetchone()
+            if stored is not None:
+                if (stored["call_id"], stored["reply"]) != (call_id, validate_digest(reply_sha256)):
+                    raise MachineRunError("remote reply differs from the accepted reply")
+                return False
+            db.execute("INSERT INTO remote_replies VALUES(?,?,?)",
+                       (attempt.idempotency_key, call_id, validate_digest(reply_sha256)))
+            return True
 
     @staticmethod
     def _check_cancel(row):
@@ -440,14 +519,13 @@ def _mark_paid_transport(journal, attempt):
 def paid_submission_pending(reference, *, attempt=None):
     """Diagnostic only, after refusal. Never reserve, recover or authorize a call."""
     from astrid.core.foundation.paths import REPO_ROOT
-    from astrid.sdk.storage_root import resolve_runtime_data_root
 
     from .generic_host import GenericPackHost
     from .host_errors import HostError
 
     try:
         validate_digest(reference)
-        directory = resolve_runtime_data_root() / "machine-attempts"
+        directory = journal_directory()
         if directory.resolve().is_relative_to(REPO_ROOT):
             return False
         path = directory / "attempts.sqlite3"
@@ -513,6 +591,7 @@ def run_per_call(machine, job, *, journal, destination, cancelled, poll_seconds,
         _check_destination(job, destination)
         machine.validate_policy(job.policy)
         if journal.reserve_submit(attempt):
+            journal.reserve_machine(job, time.time())
             if destination.exists() and any(destination.iterdir()):
                 raise MachineRunError("machine destination is not empty")
             reached_transport = False

@@ -79,6 +79,8 @@ class JobEvidence:
 
     def _vram(self, when: str) -> int | None:
         with suppress(Exception):
+            # The engine's system-stats call is a remote operation on the job path.
+            self.timing.count("remote_operations")
             from .backends.comfy_target import ComfyTarget, ComfyTargetClient
             stats = ComfyTargetClient(ComfyTarget(self.endpoint, "managed")).system_stats(timeout=1.0)
             free = stats["devices"][0]["vram_free"]
@@ -108,6 +110,7 @@ class JobEvidence:
         if not declared:
             self.notes.append("engine log declaration unavailable")
         self.timing.stamp("collection_ended_at")
+        self.timing.finish()
         if ("capacity_wait_started_at" in self.timing.stamps
                 and "claimed_at" not in self.timing.stamps):
             self.notes.append("queue_wait unavailable: custody admission was interrupted before completion")
@@ -129,6 +132,8 @@ class JobEvidence:
                   "vram_free_after_bytes": after, "model_verification_seconds": verify,
                   "started_at": self.started_at, "ended_at": datetime.now(timezone.utc).isoformat(),
                   "phases": phases, "engine_reused": reused,
+                  # The complete clock and the one meter, alongside the phase clock above.
+                  "timing": block,
                   "checked_classes": getattr(self.preparation, "checked_classes", []),
                   "engine_restarted": getattr(self.preparation, "engine_restarted", False),
                   "phase_sources": {

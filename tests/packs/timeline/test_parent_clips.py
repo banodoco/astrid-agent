@@ -256,3 +256,31 @@ def test_crossfade_refuses_a_parent_picture_clip(tmp_path, capsys):
 def test_sequence_reaches_a_parent_clip_by_ref():
     with pytest.raises(TimelineEditError, match="clip-1 is not a step of a sequence"):
         Checkout(media_only()).sequence("clip-1")
+
+
+# ---- outside every shot: the flat route is named ----------------------------------------------
+
+def _outside_shot_message(tl, at):
+    with pytest.raises(TimelineEditError) as raised:
+        tl.add("text", at=at)
+    return str(raised.value)
+
+
+def test_outside_every_shot_on_a_flat_timeline_names_the_parent_add_route():
+    message = _outside_shot_message(Checkout(media_only()), at=1.0)
+    assert "outside every shot" in message
+    assert "t.add" in message and "parent" in message.lower()
+    assert "commit" in message
+
+
+def test_outside_every_shot_on_a_timeline_with_parent_clips_names_the_parent_add_route():
+    message = _outside_shot_message(Checkout(mixed()), at=99.0)
+    assert "outside every shot" in message
+    assert "t.add" in message and "parent" in message.lower()
+    assert "commit" in message
+
+
+def test_outside_every_shot_on_a_shot_timeline_keeps_the_existing_message():
+    message = _outside_shot_message(Checkout(shot_bundle()), at=99.0)
+    assert message.startswith("99.000 s is outside every shot")
+    assert "t.add" not in message and "commit" not in message

@@ -340,13 +340,47 @@ def test_uncovered_entry_selects_recipe():
     assert entries.runpod_engine(entry) == 'comfyui'
 
 
-def test_engine_choice_uses_recipe_order_and_requires_a_recipe(monkeypatch):
-    entry = {'id': 'uncovered'}
-    monkeypatch.setattr(entries, 'runpod_engines', lambda: ('comfyui', 'other'))
-    assert entries.runpod_engine(entry) == 'comfyui'
+def test_real_entry_declares_its_engine_beside_a_second_recipe(monkeypatch):
+    """A resolved entry carries its declared engine, so two RunPod rows still resolve by identity.
+
+    W2 adds the Wan2GP ``linux-x86_64-cu130`` row; the real ``h3`` and ``ltx2_3_i2v``
+    entries must keep resolving to their own engine rather than being refused.
+    """
+    monkeypatch.setattr(entries, 'runpod_engines', lambda: ('comfyui', 'wan2gp'))
+    for entry_id in ('h3', 'video/ltx2_3_i2v'):
+        entry = entries.find_entry(entry_id)
+        assert entry is not None and entry['engine'] == 'comfyui'
+        assert entries.runpod_engine(entry) == 'comfyui'
+
+
+def test_live_runpod_selection_defaults_the_workflow_engine_beside_a_second_recipe(monkeypatch, image, live_machine):
+    """The facade's auto-selection hands ``runpod_engine`` a raw discovery row with no ``engine``.
+
+    Once W2 adds the Wan2GP ``linux-x86_64-cu130`` row, an undecided workflow candidate must
+    default to the local workflow engine rather than refuse (#4074/7890083114 finding 1).
+    """
+    monkeypatch.setattr(entries, 'runpod_engines', lambda: ('comfyui', 'wan2gp'))
+    seen: list = []
+    real = entries.runpod_engine
+    monkeypatch.setattr(entries, 'runpod_engine', lambda entry: seen.append(entry) or real(entry))
+    client = NoPodClient()
+    _call('video', 'i2v', image, placement=LIVE_PLACEMENT, client=client, project='demo', wait=False)
+    assert seen and seen[0]['engine'] == 'comfyui'
+
+
+def test_engine_choice_is_by_declared_identity_not_recipe_order(monkeypatch):
+    monkeypatch.setattr(entries, 'runpod_engines', lambda: ('comfyui', 'wan2gp'))
+    assert entries.runpod_engine({'id': 'x', 'engine': 'wan2gp'}) == 'wan2gp'
+    assert entries.runpod_engine({'id': 'x', 'engine': 'comfyui'}) == 'comfyui'
+    for refused in ({'id': 'x'}, {'id': 'x', 'engine': 'other'}):
+        with pytest.raises(AstridError) as raised:
+            entries.runpod_engine(refused)
+        assert raised.value.code == 'runpod_engine_unavailable'
+    monkeypatch.setattr(entries, 'runpod_engines', lambda: ('comfyui',))
+    assert entries.runpod_engine({'id': 'x'}) == 'comfyui'
     monkeypatch.setattr(entries, 'runpod_engines', lambda: ())
     with pytest.raises(AstridError) as raised:
-        entries.runpod_engine(entry)
+        entries.runpod_engine({'id': 'x'})
     assert raised.value.code == 'runpod_engine_unavailable'
 
 
@@ -448,8 +482,10 @@ def test_per_call_preview_and_submit_use_one_pinned_placement(burst_pack, monkey
                              project='demo', client=client, consent=('user_env',))
     assert len(reads) == 1 and len(client.calls) == 1
     policy = json.loads(client.calls[0][1]['inputs']['placement_policy'])
+    # A per-call policy carries exactly one lifetime bound; the preview names the same one.
     assert policy == {'kind': 'burst', 'engine': target['engine'], 'consent': ['user_env'],
-                      **{key: target[key] for key in ('machine_ref', 'pack_digest', 'lifecycle', 'paid')}}
+                      **{key: target[key] for key in
+                         ('machine_ref', 'pack_digest', 'lifecycle', 'paid', 'max_lifetime_s')}}
 
 
 @pytest.mark.parametrize('options', [{'machine': 'pod-a'}, {'policy': {'idle_timeout_s': 0}}])

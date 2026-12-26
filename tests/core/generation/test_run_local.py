@@ -198,11 +198,15 @@ def test_local_job_align_fetches_only_its_missing_row(tmp_path):
 # Files that may still download a model. Engine install is model-free (T5h): engine_runner,
 # engine_execution and engine_contracts hold no download. align downloads only through VibeComfy
 # fetch (asset_alignment is not listed). model_downloader stays only as the H3 release pod's
-# verified downloader, which h3_release_remote imports.
+# verified downloader, which h3_release_remote imports. overlay stays only as the CPU-only Modal
+# sync (astrid/packs/cloud_tools/modal_worker.py:892 ``app.function(..., volumes={"/models": ...},
+# cpu=...)``), which pre-provisions the shared models Volume from its own container, digest-checked,
+# where the job's own ``align`` runs inside the GPU pod and cannot reach.
 ALLOWED = {
     "astrid/core/generation/model_downloader.py",
     "astrid/packs/runpod/h3_release_remote.py",
     "astrid/packs/vibecomfy/production_engine.py",  # only a refused-key name, not a download
+    "astrid/packs/cloud_tools/overlay.py",  # the CPU-only Modal sync into the shared models Volume
 }
 PATTERN = re.compile(r"download_model\b|_download_model\b|snapshot_download|hf_hub_download|download_models\b")
 

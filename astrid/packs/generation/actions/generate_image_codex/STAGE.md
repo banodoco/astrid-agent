@@ -2,9 +2,10 @@
 
 The public `generation.generate_image` SDK entrypoint selects this runtime
 profile when `execution="codex"`. Cloud generation retains its own profile.
-Use a model/mode with an existing Codex catalog cell, such as
-`model="qwen-image-edit", mode="edit"`, or `flux-dev` / `t2i`.
-These catalog labels select an Astrid route. Use `--input model=MODEL` to
+No catalog model is needed: invoke with only `mode`, `execution="codex"`
+and `prompt` (plus any references). A catalog `model` given for
+compatibility is ignored with a warning and never appears in receipts.
+Use `--input model=MODEL` to
 select the Codex model and `--input reasoning=high` to set its reasoning
 effort (low, medium, high, or xhigh; default high). The receipt records the
 requested Codex model, or the model reported by Codex when available. This

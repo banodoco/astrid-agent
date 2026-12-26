@@ -19,6 +19,35 @@ class UpdateJobLaunchError(RuntimeError):
     """The OS manager definitively rejected registration or start."""
 
 
+class UpdateJobPathUnsupported(ValueError):
+    """A worker argv value that cannot be passed to systemd literally (a line break)."""
+
+
+# systemd-run before 254 cannot turn off ExecStart variable expansion, and from 254 it is still on by default:
+# the manager turns $$ into $ and expands $NAME / ${NAME} in every argument when it starts the command.
+# The ExecStart path itself is never expanded, and systemd-run resolves it on the client, so it cannot be
+# escaped. An interpreter path holding a $ therefore runs through /bin/sh, whose script and operands are
+# escaped arguments: sh receives the literal path as $0 and execs it with the literal arguments.
+_SH_EXEC = 'exec "$$0" "$$@"'
+
+
+def systemd_exec_argv(command: list[str]) -> list[str]:
+    """The argv systemd-run receives for a logical worker argv; systemd's expansion gives back ``command``.
+
+    Descriptors and binding digests keep the logical argv; only the manager boundary (launch and the
+    registered-command comparison) uses this form.
+    """
+    command = _argv(command)
+    if any("\n" in part or "\r" in part for part in command):
+        raise UpdateJobPathUnsupported(
+            "The update worker path contains a line break, which systemd cannot run literally; "
+            "run the update command from a terminal instead.")
+    escaped = [part.replace("$", "$$") for part in command]
+    if "$" in command[0]:
+        return ["/bin/sh", "-c", _SH_EXEC, *escaped]
+    return [command[0], *escaped[1:]]
+
+
 def _system(system: str | None) -> str:
     value = system or sys.platform
     if value.startswith("linux"):
@@ -282,13 +311,17 @@ def launch(descriptor: dict, command: list[str], log_path: str | os.PathLike,
     if actual == "linux":
         if descriptor.get("user") != str(os.getuid()):
             raise ValueError("The systemd update job belongs to another user.")
-        args = ["systemd-run", "--user", "--no-block", "--expand-environment=no",
+        # No --expand-environment=no: systemd before 254 rejects it. The worker argv is only the
+        # interpreter and its owner-only job file (all data lives inside that file, which is never
+        # expanded), and systemd_exec_argv escapes any $ in those two paths.
+        native = systemd_exec_argv(command)
+        args = ["systemd-run", "--user", "--no-block",
                 f"--unit={name}", "--collect", "--property=Type=oneshot",
                 "--property=Restart=no",
                 f"--setenv=HOME={descriptor['home']}",
                 f"--property=StandardOutput=append:{_systemd_path(log)}",
                 f"--property=StandardError=append:{_systemd_path(log)}",
-                "--", *command]
+                "--", *native]
         result = _run(args)
     elif actual == "darwin":
         if descriptor.get("user") != str(os.getuid()):
@@ -396,17 +429,66 @@ def parse_scheduled_task_result(observed: object) -> dict | None:
             "started_at": started, "bound": "start-time"}
 
 
+_SYSTEMD_UTC_TIMESTAMP = re.compile(r"^\S+ ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}) UTC$")
+
+
+def _systemd_timestamp(value: str) -> int | None:
+    """Unix seconds from ``--timestamp=utc`` ("Day YYYY-MM-DD HH:MM:SS UTC", systemd 249+) or ``@seconds``."""
+    if value.startswith("@") and value[1:].isdecimal():
+        return int(value[1:])
+    match = _SYSTEMD_UTC_TIMESTAMP.fullmatch(value)
+    if match is None:
+        return None
+    import calendar
+    import time
+    try:
+        return calendar.timegm(time.strptime(match.group(1), "%Y-%m-%d %H:%M:%S"))
+    except (ValueError, OverflowError):
+        return None
+
+
 def parse_systemd_result(text: str) -> dict | None:
-    """Read ``systemctl show --timestamp=unix`` unit state; None without a finished run."""
+    """Read ``systemctl show --timestamp=utc`` unit state; None without a finished run."""
     fields = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
     state, outcome = fields.get("ActiveState", ""), fields.get("Result", "")
-    status, started = fields.get("ExecMainStatus", ""), fields.get("ExecMainStartTimestamp", "")
-    if not status.isdecimal() or not started.startswith("@") or not started[1:].isdecimal():
+    status = fields.get("ExecMainStatus", "")
+    started = _systemd_timestamp(fields.get("ExecMainStartTimestamp", ""))
+    if not status.isdecimal() or started is None:
         return None
     if state == "failed" or (state == "inactive" and outcome == "success"):
         return {"exit_code": int(status), "evidence": f"systemd ActiveState={state} Result={outcome}",
-                "started_at": int(started[1:]), "bound": "start-time"}
+                "started_at": started, "bound": "start-time"}
     return None
+
+
+WORKER_EXIT_FORMAT = "astrid-update-worker-exit/v1"
+MAX_WORKER_EXIT_BYTES = 4096
+
+
+def worker_exit_record_path(log_path: str | os.PathLike, operation_id: str) -> Path:
+    """The Linux worker's own exit record, beside its job log in the private log directory."""
+    return Path(log_path).parent / f"astrid-update-{operation_id}.exit.json"
+
+
+def read_worker_exit_record(descriptor: dict) -> dict | None:
+    """The worker's owner-only exit record as a finished result; None when absent or not provably its own."""
+    path = worker_exit_record_path(descriptor["log_path"], descriptor["operation_id"])
+    from runtime_protocol import platform as runtime_platform
+    try:
+        if (path.is_symlink() or not path.is_file() or not runtime_platform.is_owner_only(path)
+                or path.stat().st_size > MAX_WORKER_EXIT_BYTES):
+            return None
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(record, dict) or record.get("format") != WORKER_EXIT_FORMAT
+            or record.get("operation_id") != descriptor["operation_id"]
+            or type(record.get("exit_code")) is not int or type(record.get("started_at")) is not int
+            or type(record.get("epoch")) is not int or not isinstance(record.get("nonce"), str)):
+        return None
+    return {"exit_code": record["exit_code"], "evidence": "worker exit record",
+            "started_at": record["started_at"], "bound": "start-time",
+            "epoch": record["epoch"], "nonce": record["nonce"]}
 
 
 def parse_launchd_result(text: str) -> dict | None:
@@ -440,13 +522,17 @@ def finished_result(descriptor: dict, system: str | None = None) -> dict | None:
     """
     actual, name = _validate(descriptor, system)
     if actual == "linux":
-        result = _run(["systemctl", "--user", "show", name, "--timestamp=unix",
+        # --timestamp=utc exists on systemd 249 (unix needs 251). A finished transient unit is unloaded at
+        # once on 249, after which show reports defaults, so the worker's own exit record is the evidence.
+        result = _run(["systemctl", "--user", "show", name, "--timestamp=utc",
                        "--property=ActiveState,Result,ExecMainStatus,ExecMainStartTimestamp"])
-        if result.returncode:
-            if result.returncode == 4:
-                return None
+        if result.returncode and result.returncode != 4:
             raise _failure("query", result)
-        return parse_systemd_result(result.stdout)
+        fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        if not result.returncode and fields.get("ActiveState") not in {"inactive", "failed"}:
+            return None
+        finished = None if result.returncode else parse_systemd_result(result.stdout)
+        return finished or read_worker_exit_record(descriptor)
     if actual == "darwin":
         # Absent or foreign loaded command: no evidence (is_registered raises on a mismatch).
         if is_registered(descriptor, descriptor.get("command"), system=actual) is not True:
@@ -509,13 +595,19 @@ def is_registered(descriptor: dict, command: list[str], system: str | None = Non
             argc_value = int(argc)
             native_command = tail[:argc_value]
             remaining = tail[argc_value:]
-            if (argc_value != len(command) or len(native_command) != argc_value
+            if (len(native_command) != argc_value
                     or len(remaining) != 8 or remaining[0] not in {"true", "false"}
                     or any(not item.isdecimal() for item in remaining[1:])):
                 raise ValueError("unexpected ExecStart struct")
         except (ValueError, IndexError) as failure:
             raise RuntimeError("The systemd update unit command is ambiguous.") from failure
-        if executable != command[0] or native_command != command:
+        # A unit launched before UR-15 (with --expand-environment=no, -c argv) stores the literal argv.
+        accepted = [command] if command[5:6] == ["-c"] else []
+        try:
+            accepted.append(systemd_exec_argv(command))
+        except UpdateJobPathUnsupported:
+            pass
+        if not any(executable == form[0] and native_command == form for form in accepted):
             raise RuntimeError("The systemd update unit command does not match its accepted operation.")
         return True
     if actual == "darwin":

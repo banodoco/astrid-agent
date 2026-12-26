@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import posixpath
 import random
-from dataclasses import dataclass
-from typing import Any, Callable, ClassVar, ContextManager, Literal, Mapping, Protocol, TypeAlias
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, ContextManager, Literal, Mapping, Protocol, TypeAlias
+
+if TYPE_CHECKING:
+    from .engine_recipe import _Admission
 
 MANAGED_ENGINE_PREPARATION_ENV = "ASTRID_MANAGED_ENGINE_PREPARATION_JSON"
 
@@ -42,6 +45,7 @@ _ENGINE_REASONS = frozenset({
     'adapter launch differs from verified recipe',
     'adapter launch environment differs from recipe',
     'adapter start request violates recipe binding',
+    'ambiguous engine name',
     'cancelled engine command drainage is unconfirmed',
     'comfyui recipe must bind a VibeComfy source at source_bindings',
     'command termination is unproven',
@@ -81,11 +85,14 @@ _ENGINE_REASONS = frozenset({
     'engine is installed but stale; run astrid engines install again',
     'engine is not registered in the selected catalog',
     'engine listener ownership changed',
+    'engine owner is not admitted',
     'engine ownership changed during health',
     'engine port is occupied by an unowned service',
     'engine port or supervisor is not owned by this installation',
+    'engine root record needs a declared engine id and an absolute normalized root',
     'engine root record needs a plain engine id and an absolute normalized root',
     'engine sanity command failed before any model download',
+    'engine selection differs from preview',
     'engine session stopping',
     'engine state file is a symlink',
     'engine supervisor operation failed',
@@ -239,6 +246,7 @@ _ENGINE_REASONS = frozenset({
     'selected pack resource digest differs from declaration',
     'selected resource escapes its owner',
     'selected resource is outside this package',
+    'selection resource has no pack owner',
     'serialize_model_lock requires a ModelLock',
     'serialize_recipe requires an EngineRecipe',
     'server start did not establish ownership',
@@ -671,6 +679,11 @@ class EngineRecipe:
     start: StartSpec
     health: HealthSpec
     source_patches: tuple[SourcePatch, ...] = ()
+    # The pack that declares this contribution. Carried so a consumer re-resolves
+    # the same qualified selection instead of re-discovering by bare stem. It is
+    # identity, not recipe content, so it never enters the serialized recipe.
+    owner: str = ""
+    admission: _Admission | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -678,6 +691,7 @@ class RecipeIndexEntry:
     engine: EngineId
     platform: PlatformKey
     recipe: DataRef
+    owner: str = ""
 
 
 @dataclass(frozen=True)
@@ -801,6 +815,14 @@ class InstallPlan:
     steps: tuple[InstallStep, ...]
     # Where the engine's model files live; None means <root>/models (the default install).
     models_root: TargetPath | None = None
+    owner: str = ""
+
+
+@dataclass(frozen=True)
+class AdmittedInstallPlan(InstallPlan):
+    """Process-local provenance, not a field of the persisted install contract."""
+
+    admission: _Admission = field(kw_only=True, repr=False)
 
 
 @dataclass(frozen=True)

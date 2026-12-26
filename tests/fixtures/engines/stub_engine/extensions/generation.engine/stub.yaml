@@ -1,0 +1,5 @@
+api: 1
+summary: Test-only engine that writes one deterministic file per job.
+example: astrid generation engines
+effects: edit
+entry: stub_engine.py:ENGINE

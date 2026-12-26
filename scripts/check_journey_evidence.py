@@ -33,6 +33,8 @@ if __package__:
         FIX17_PROMPT_LEG,
         FIX17_RELOAD_INFLIGHT_LEG,
         FIX17_RELOAD_INFLIGHT_ROW,
+        FRESH_UPDATE_JOB_IDS,
+        UBUNTU2204_FRESH_ROW,
         RELEASE1_AUTOMATIC_MATRIX,
         RELEASE11_UPDATE_MATRIX,
         RELEASE13_UPDATE_MATRIX,
@@ -62,6 +64,8 @@ else:
             FIX17_PROMPT_LEG,
             FIX17_RELOAD_INFLIGHT_LEG,
             FIX17_RELOAD_INFLIGHT_ROW,
+            FRESH_UPDATE_JOB_IDS,
+            UBUNTU2204_FRESH_ROW,
             RELEASE1_AUTOMATIC_MATRIX,
             RELEASE11_UPDATE_MATRIX,
             RELEASE13_UPDATE_MATRIX,
@@ -90,6 +94,8 @@ else:
             FIX17_PROMPT_LEG,
             FIX17_RELOAD_INFLIGHT_LEG,
             FIX17_RELOAD_INFLIGHT_ROW,
+            FRESH_UPDATE_JOB_IDS,
+            UBUNTU2204_FRESH_ROW,
             RELEASE1_AUTOMATIC_MATRIX,
             RELEASE11_UPDATE_MATRIX,
             RELEASE13_UPDATE_MATRIX,
@@ -1280,7 +1286,7 @@ def _release1_row_errors(candidate, contract, row):
             for check in ("task_settled", "workspace_content", "unrelated_sentinel"):
                 if (row.get("checks") or {}).get(check) != "pass":
                     errors.append(f"{job_id}: fresh {check} assertion did not pass")
-        if job_id in {"direct-linux-fresh", "direct-macos-fresh"}:
+        if job_id in FRESH_UPDATE_JOB_IDS:
             errors.extend(fresh_update_errors(job_id, row.get("update")))
         if job_id == "direct-windows":
             errors.extend(_windows_fresh_update_errors(row.get("update"), job_id))
@@ -1442,7 +1448,8 @@ def evaluate_release1_matrix(candidate, results, scope="nine", job_id=None):
             raise ValueError("selected Release-1 job id must be nonempty")
         if scope != "nine":
             raise ValueError("one named Release-1 row requires the full direct-row scope")
-        matched = tuple(row for row in (*RELEASE1_MATRIX, *FIX17_MATRIX, FIX17_RELOAD_INFLIGHT_ROW)
+        matched = tuple(row for row in (*RELEASE1_MATRIX, *FIX17_MATRIX, FIX17_RELOAD_INFLIGHT_ROW,
+                                        UBUNTU2204_FRESH_ROW)
                         if row["job_id"] == job_id)
         if not matched or any(row != matched[0] for row in matched[1:]):
             raise ValueError("unknown or conflicting named Release-1/FIX-17 job id: " + job_id)
