@@ -19,15 +19,16 @@ command's flags; every command here takes `--json`.
 
 | # | Situation | Command |
 | --- | --- | --- |
-| 1 | What is deployed in `astrid-cloud-tools/main`, and is it priced? | `astrid cloud_tools status --json` — image, GPUs, autoscaler, cache volume and the pin's `pricing` |
+| 1 | What is deployed in `astrid-cloud-tools/main`, and is it priced? | `astrid cloud_tools status --json` — image, GPUs, autoscaler, cache volume, the resolved `pin` and the pin's `pricing` |
 | 2 | Import a raw ComfyUI API workflow, declaring its custom nodes | `astrid generate import <wf.api.json> --out <dir> --add <repo_url>@<40-hex>:<ClassA,ClassB> --json` |
 | 3 | Preview what that workflow needs (models, digests, nodes) | `astrid generate requirements <wf.api.json> --placement modal --dry-run --json` |
 | 4 | Compile the resolved plan into an overlay, offline | `astrid cloud_tools emit-overlay <plan.json> --name <name> --out <overlay.json>` |
 | 5 | Deploy the layered Modal image (operator) | `astrid cloud_tools deploy --overlay <name_or_path> --dry-run --json`, then re-run without `--dry-run` |
-| 6 | Fetch and verify the overlay's SHA-256 checkpoints on CPU (operator) | `astrid cloud_tools sync-models --overlay <name_or_path> --dry-run --json`, then re-run without `--dry-run` |
-| 7 | Quote one paid call, read-only | `astrid generate workflow <dir>/workflow.py --placement modal --max-lifetime 600 --input seed=1234 --input image=<path> --dry-run --json` |
-| 8 | Approve the spend (human operator only — see the boundary below) | the agent stops at the ready quote and hands the operator its `provider_binding`, `request_sha256` and `project_id`; the operator returns `--approval-ref <64-hex>` |
-| 9 | Inspect any run, succeeded or failed | `astrid generate inspect [task_id] --json` (`--nodes <name>` narrows to one node, `--trace` adds the event trail) |
+| 6 | Record the deployed build as an approved pin (operator) | `astrid cloud_tools pin --profile <name> --image-id <im-...> --base-engine-revision <40-hex> --recipe <recipe> --overlay-code-digest sha256:<64-hex> --gpu L40S --baked-manifest-sha256 sha256:<64-hex> --object-info-sha256 sha256:<64-hex> --usd-micros-per-second <n> --json` |
+| 7 | Fetch and verify the overlay's SHA-256 checkpoints on CPU (operator) | `astrid cloud_tools sync-models --overlay <name_or_path> --dry-run --json`, then re-run without `--dry-run` |
+| 8 | Quote one paid call, read-only | `astrid generate workflow <dir>/workflow.py --placement modal --max-lifetime 600 --input seed=1234 --input image=<path> --dry-run --json` |
+| 9 | Approve the spend (human operator only — see the boundary below) | the agent stops at the ready quote and hands the operator its `provider_binding`, `request_sha256` and `project_id`; the operator returns `--approval-ref <64-hex>` |
+| 10 | Inspect any run, succeeded or failed | `astrid generate inspect [task_id] --json` (`--nodes <name>` narrows to one node, `--trace` adds the event trail) |
 
 ### More situations
 
@@ -40,20 +41,28 @@ command's flags; every command here takes `--json`.
 
 ## The spend-approval boundary
 
-Every step above is read-only, offline or `--dry-run` until an operator runs step 5 or 6 for real.
-No command here deploys, syncs or spends on its own, and no command here approves, widens or reads a
-paid call approval — consent stays the host's job (Plan 133 custody).
+Every step above is read-only, offline or `--dry-run` until an operator runs step 5, 6 or 7 for
+real. No command here deploys, syncs, pins or spends on its own, and no command here approves,
+widens or reads a paid call approval — consent stays the host's job (Plan 133 custody).
 
-An autonomous agent MUST STOP at step 7. A ready quote is not a licence to spend: the agent cannot
+An autonomous agent MUST STOP at step 8. A ready quote is not a licence to spend: the agent cannot
 mint `--approval-ref`, and fabricating, guessing or reusing one is refused. Instead it hands the
 human operator exactly three things — the quote's `provider_binding`, its `request_sha256` and the
 `project_id` — and waits. The operator approves the spend out of band and returns the 64-hex
-`--approval-ref`; only then does the agent re-run step 7 without `--dry-run`.
+`--approval-ref`; only then does the agent re-run step 8 without `--dry-run`.
 
 ## Pricing is authoritative, or explicitly unknown
 
-`astrid cloud_tools status --json` carries a `pricing` object computed only from the pin's recorded
-price card (`DEPLOYMENT` in `machine.py`), never synthesized:
+The deployed worker is pinned by a runtime-data-root registry, not by a literal in the pack source.
+`astrid cloud_tools pin --profile <name> ...` records one approved build per `build_identity =
+(base_engine_revision, recipe, overlay_code_digest, gpu)` in
+`resolve_runtime_data_root()/deployments/<name>.json`, outside every repository root, so recording or
+redeploying never changes the pack's own `pack_digest`. `astrid cloud_tools deploy` never auto-pins:
+a deploy builds and ships an image but records no pin. The `--profile` name is opaque and allowlisted
+(`^[a-z0-9][a-z0-9_-]{0,63}$`); a raw path or an `image_id` is refused, not read.
+
+`astrid cloud_tools status --json` reports the resolved `pin` beside a `pricing` object computed only
+from the machine's own `deployment_pricing()`, never synthesized:
 
 ```json
 {"priced": false, "conservative_ceiling_usd_micros": null,
@@ -65,6 +74,13 @@ While no price card is recorded the ceiling stays `null` — never `0` — and t
 (`usd_micros_per_second`, `setup_usd_micros`, `storage_usd_micros` and `transfer_usd_micros`) the
 same command reports `priced: true` with the conservative ceiling, e.g. `conservative ceiling
 $0.660000 for <=600s`. Never invent a price, and never read an unpriced job as free.
+
+Because the runtime data root is agent-writable, the pinned card is never trusted alone at the
+spend boundary. `PaidCallApproval` renders the pinned `price_card` side by side with the machine's
+`deployment_pricing()` reference, flags any divergence and names the pin's `source`; the effective
+cost bound is `max(pinned, reference)`, so an understated pin cannot slip beneath an approved
+maximum. A profile/GPU with no `deployment_pricing()` reference entry fails closed — the call is
+refused rather than priced from the pinned card alone.
 
 `cloud_tools` contributes the `modal` generation machine. Each approved
 generation job becomes one call of the pinned Modal worker
@@ -95,17 +111,21 @@ cause, then submit a new job with a fresh approval.
 3. Deploy the pinned worker and confirm the approved model cache volume
    (`astrid-r18-h3av-weights`) exists in environment `main`:
    `modal deploy astrid/packs/cloud_tools/modal_worker.py`.
-4. Record the deployment in the pack pin
-   (`astrid/packs/cloud_tools/extensions/generation.machine/machine.py`,
-   `DEPLOYMENT`): the deployed `run_job` function's `image_id`, its
-   approved prices `usd_micros_per_second`, `setup_usd_micros`,
-   `storage_usd_micros` and `transfer_usd_micros`, plus `cache_volume`
-   `astrid-r18-h3av-weights`, `gpu` `L40S` and `max_run_seconds` 600.
-   The record ships with the image and prices unset, so every submission
-   is refused until a release owner records them.
+4. Record the deployed build with `astrid cloud_tools pin`: the deployed
+   `run_job` function's `image_id`, its build identity
+   (`base_engine_revision`, `recipe`, `overlay_code_digest`, `gpu`) and the
+   four approved prices (`usd_micros_per_second`, `setup_usd_micros`,
+   `storage_usd_micros`, `transfer_usd_micros`), plus the baked
+   `baked_manifest_sha256`/`object_info_sha256` seals and the header
+   (`cache_volume` `astrid-r18-h3av-weights`, `gpu` `L40S`,
+   `max_run_seconds` 600). Add `--dry-run` to see the document first. The pin
+   is written only under `resolve_runtime_data_root()/deployments/<name>.json`;
+   `deploy` never writes it. No profile is selected until an operator exports
+   `ASTRID_MODAL_DEPLOYMENT_PROFILE=<name>`, so every submission stays refused
+   until then.
    Confirm the pin took effect with `astrid cloud_tools status --json`: `pricing.priced` turns
    `true` only once all four prices are recorded, and stays `false` (never a `0` ceiling) until
-   then.
+   then, and the `pin` block reports the resolved build beside the reference.
 
 ## Layered overlays
 
@@ -151,7 +171,9 @@ In this order, before anything is uploaded or spawned:
   (`UnknownPriceError`).
 - **Cost ceiling.** Compute for the full `max_run_seconds`, plus setup,
   storage and transfer, must stay within the approved maximum
-  (`CostOverageError`).
+  (`CostOverageError`). The bound is `max(pinned, reference)` — the pinned
+  card and the machine's `deployment_pricing()` reference — so a low pinned
+  card cannot understate the ceiling; a missing reference entry fails closed.
 - **Pinned deployment.** The function, its approved image and the cache volume
   must exist on Modal (`DeploymentMissingError`, `ImageMismatchError`,
   `CacheMissingError`), each with the setup step that fixes it.
