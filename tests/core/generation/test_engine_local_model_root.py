@@ -214,7 +214,8 @@ def _child_environment(monkeypatch, tmp_path, *, profile=None, local_engine=None
                                     kind="built_in", version="1")
     record = SimpleNamespace(id=definition.id, definition=definition, matrix={})
     monkeypatch.setattr(module, "_required_secret_names", lambda _record: ())
-    monkeypatch.setattr(module, "_fixed_worker_environment", lambda _record, explicit, _source: dict(explicit))
+    monkeypatch.setattr(module, "_fixed_worker_environment",
+                        lambda _record, explicit, _source, *, execution=None: dict(explicit))
     monkeypatch.setattr(module, "process_control_support", lambda: None)
     env, _secrets = host._child_environment(record, tmp_path)
     return env
