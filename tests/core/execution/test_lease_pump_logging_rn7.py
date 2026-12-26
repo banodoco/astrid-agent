@@ -82,7 +82,7 @@ def test_lease_pump_logs_failed_transport_and_skipped_heartbeat(
     lease_pump_case, monkeypatch, capsys, failure,
 ):
     case = lease_pump_case
-    trigger = "heartbeat_skipped" if failure == "task_read" else "heartbeat_acknowledged"
+    trigger = "task_read_gate" if failure == "task_read" else "heartbeat_acknowledged"
     rows, observed = _capture_lease_logs(monkeypatch, trigger)
     _success_boundary(case, monkeypatch)
     _hold_executor_until(case.host, observed)
@@ -117,14 +117,57 @@ def test_lease_pump_logs_failed_transport_and_skipped_heartbeat(
 
     assert result["task"]["status"] == "completed"
     if failure == "task_read":
-        assert any(row["category"] == "task_read_gate" and row["reason"] == "read_failed"
-                   for row in rows)
-        assert any(row["category"] == "heartbeat_skipped" and row["reason"] == "task_read_failed"
-                   for row in rows)
+        events = [(row["category"], row.get("reason")) for row in rows]
+        read_fault = events.index(("task_read_gate", "read_failed"))
+        # A read fault must not skip renewal: the lease is renewed on the same
+        # guard a served read uses, so the task keeps its lease and completes.
+        assert ("heartbeat_acknowledged", "accepted") in events[read_fault:]
+        assert ("heartbeat_skipped", "task_read_failed") not in events
     else:
         assert any(row["category"] == "heartbeat_failed" and row["reason"] == "TimeoutError"
                    for row in rows)
         assert any(row["category"] == "heartbeat_acknowledged" for row in rows)
+    assert "PRIVATE-TEST-MESSAGE" not in capsys.readouterr().err
+
+
+def test_read_fault_renewal_still_stops_on_owner_mismatch(lease_pump_case, monkeypatch, capsys):
+    """A read fault renews the lease; a refused renewal still aborts the attempt."""
+    case = lease_pump_case
+    rows, refused = _capture_lease_logs(monkeypatch, "heartbeat_failed")
+    _success_boundary(case, monkeypatch)
+
+    original_task = case.runtime.task
+    original_heartbeat = case.runtime.heartbeat
+    reads = 0
+
+    def fail_reads(task_id):
+        nonlocal reads
+        if threading.current_thread().name.startswith("astrid-heartbeat"):
+            reads += 1
+            raise TimeoutError("PRIVATE-TEST-MESSAGE")
+        return original_task(task_id)
+
+    def refuse_renewal_after_read_fault(*args, **kwargs):
+        ack = original_heartbeat(*args, **kwargs)
+        if reads:
+            # Runtime no longer recognises this attempt as the owner.
+            ack.fence = kwargs["fence"] + 1
+        return ack
+
+    monkeypatch.setattr(case.runtime, "task", fail_reads)
+    monkeypatch.setattr(case.runtime, "heartbeat", refuse_renewal_after_read_fault)
+    _hold_executor_until(case.host, refused)
+
+    with pytest.raises(generic_host.HostError, match="lease lost"):
+        case.host.run_task(case.task, lease_token="lease-result")
+
+    events = [(row["category"], row.get("reason")) for row in rows]
+    read_fault = events.index(("task_read_gate", "read_failed"))
+    # The renewal tied to the read fault is refused, so the attempt cannot be
+    # acknowledged or completed once Runtime reports the owner mismatch.
+    assert ("heartbeat_failed", "ack_identity_mismatch") in events[read_fault:]
+    assert ("heartbeat_acknowledged", "accepted") not in events[read_fault:]
+    assert case.task["task"]["status"] != "completed"
     assert "PRIVATE-TEST-MESSAGE" not in capsys.readouterr().err
 
 
