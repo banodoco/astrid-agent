@@ -1,4 +1,5 @@
 """Shared installer transactions, including every update failure boundary."""
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -12,7 +13,12 @@ from astrid.installer.core import Installer, Version, current, switch, write_jso
 def make_version(root: Path, name: str) -> Version:
     folder = root / 'versions' / name
     folder.mkdir(parents=True)
-    value = Version(folder, folder / 'py/bin/python', folder / 'profile.json', {'PATH': '/tools/bin:/usr/bin:/bin'})
+    # The R0 copy-only upgrade boundary refuses a programmatic install/update on a
+    # release-0 install (astrid/installer/r0_stop.py::is_r0_installation, raised by
+    # astrid/installer/core.py::Installer.run; docs/install/r1-registration.md), so
+    # this fixture models an installed R1.
+    value = Version(folder, folder / 'py/bin/python', folder / 'profile.json',
+                    {'PATH': '/tools/bin:/usr/bin:/bin'}, release=1)
     value.python.parent.mkdir(parents=True)
     value.python.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
     write_json(folder / 'version.json', value.document())
@@ -73,6 +79,12 @@ class FakeBackend:
     def validate_candidate(self, version, data, realm):
         # The real backend returns None once the staged package is admitted.
         return None
+
+    def run(self, argv, **_kwargs):
+        # The online schema read (astrid/installer/core.py::inspect_schema) runs the
+        # candidate interpreter; the double answers the canonical shape, as
+        # tests/test_installer_lifecycle.py::LifecycleBackend does.
+        return json.dumps({'identity': {'version': 29}, 'target': 33})
 
     def upgrade(self, version, data):
         self.sentinel.write_text('migrated')
@@ -176,8 +188,10 @@ def test_success_keeps_old_version_and_opens_only_after_identity_verification(in
 def test_existing_install_is_idempotent_repair_without_data_or_tool_mutations(installation, mode):
     root, data, backend, installer, lines = installation
     before = backend.sentinel.stat().st_mtime_ns
-    installer.run(mode, {})
-    installer.run(mode, {})
+    # The served manifest names the installed release; an older manifest is refused
+    # by astrid/installer/core.py::update_required.
+    installer.run(mode, {'release': 1})
+    installer.run(mode, {'release': 1})
     assert backend.calls == ['workspace', 'verify-old', 'restart-required', 'open'] * 2
     assert current(root) == backend.old
     assert backend.sentinel.read_text() == 'original'
@@ -196,7 +210,7 @@ def test_repair_restarts_after_failed_verification_or_changed_service_settings(i
     backend.verify = verify
     backend.restart_required = lambda: True
 
-    installer.run('repair', {})
+    installer.run('repair', {'release': 1})
 
     assert backend.calls == [
         'workspace', 'verify-old', 'stop', 'register-old', 'start-old', 'verify-old', 'open'
@@ -209,7 +223,7 @@ def test_repair_does_not_restart_after_unexpected_verification_failures(installa
     backend.verify = Mock(side_effect=failure)
 
     with pytest.raises(type(failure)):
-        installer.run('repair', {})
+        installer.run('repair', {'release': 1})
 
     assert backend.calls == ['workspace']
 
