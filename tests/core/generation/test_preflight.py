@@ -298,6 +298,10 @@ def test_audio_facade_is_symmetric_and_forwards_resolved_inputs(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    # The cloud path resolves its provider credential before dispatch; the mocked
+    # invoke below never sends anything, so a dummy key satisfies the precondition
+    # without changing any assertion.
+    monkeypatch.setenv("FAL_KEY", "test-key")
     import astrid
     import astrid.sdk as sdk
     from astrid.core.generation import GENERATION_RESULT_KEY
@@ -353,3 +357,58 @@ def test_per_call_machine_is_never_a_local_or_runpod_probe(monkeypatch):
         preflight.select_generation_target('burst', runpod_owner=Owner())
     assert '--placement burst' in preflight._gpu_guidance()
     assert 'runpod' not in preflight._gpu_guidance()
+
+
+def test_machine_work_plan_prices_declared_and_lock_pinned_rows():
+    """Plan 54 SP-23: the host states what a job makes its machine download."""
+    from astrid.core.generation import preflight
+
+    verified = {"name": "vae.safetensors", "subdir": "vae",
+                "url": "https://huggingface.co/org/repo/resolve/" + "a" * 40 + "/vae/vae.safetensors",
+                "sha256": "b" * 64, "size": 1024}
+    # A row from the shipped model lock carries its own repo/revision and no URL;
+    # the machine resolves it through the same packaged lock, so it is priced too.
+    pinned = {"name": "minimax_h3_ref2va_pruned_int8_convrot.safetensors", "subdir": "diffusion_models"}
+    # A declared URL without a digest or size is still fetchable (ComfyUI/Astrid
+    # fetch only verifies a digest when one is declared), so it is priced, not refused.
+    mutable = {"name": "unpinned.safetensors", "subdir": "loras",
+               "url": "https://huggingface.co/org/repo/resolve/main/loras/unpinned.safetensors"}
+    plan = preflight.machine_work_plan(entry=None, engine="comfyui", platform="linux-x86_64-cu130",
+                                       assets=[verified, pinned, mutable], installed={"receipt_id": "x"})
+    assert [row["destination"] for row in plan["download"]["models"]] == [
+        "vae/vae.safetensors", "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "loras/unpinned.safetensors"]
+    assert plan["download"]["models"][1]["url"] is None and plan["download"]["models"][1]["size"] > 0
+    assert plan["download"]["models"][2]["sha256"] is None and plan["download"]["models"][2]["size"] == 0
+    assert plan["download"]["bytes"] == sum(row["size"] for row in plan["download"]["models"])
+    assert plan["install"]["installed"] is True and "comfyui" in plan["install"]["sources"]
+    assert plan["digest"].startswith("sha256:")
+
+
+def test_machine_work_plan_digest_is_the_statement_not_the_claim_state():
+    """A warm job re-reads its claim: only observation differs, never the digest."""
+    from astrid.core.generation import preflight
+
+    rows = [{"name": "vae.safetensors", "subdir": "vae",
+             "url": "https://huggingface.co/org/repo/resolve/" + "a" * 40 + "/vae/vae.safetensors",
+             "sha256": "b" * 64, "size": 1024}]
+    before = preflight.machine_work_plan(entry=None, engine="comfyui", platform="linux-x86_64-cu130",
+                                         assets=rows)
+    after = preflight.machine_work_plan(entry=None, engine="comfyui", platform="linux-x86_64-cu130",
+                                        assets=rows, installed={"receipt_id": "x"})
+    assert before["install"]["installed"] is False and after["install"]["installed"] is True
+    assert before["digest"] == after["digest"]
+
+
+def test_machine_work_plan_refuses_an_asset_that_names_no_source():
+    """A row the declaration and the packaged lock cannot fetch is refused, not priced."""
+    from astrid.core.generation import preflight
+
+    asset = {"name": "absent.safetensors", "subdir": "vae"}
+    with pytest.raises(preflight.GenerationReadinessError) as caught:
+        preflight.machine_work_plan(entry="some-entry", engine="comfyui", platform="linux-x86_64-cu130",
+                                    assets=[asset])
+    issues = caught.value.readiness["issues"]
+    assert [issue["code"] for issue in issues] == ["missing_model"]
+    assert issues[0]["details"]["model"] == "vae/absent.safetensors"
+    assert "astrid generate align" in issues[0]["message"]

@@ -6,6 +6,7 @@ A retained machine can leave one deferred finalizer for the host to run after pu
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from types import SimpleNamespace
 
 from runtime_protocol.dirfd import filesystem
@@ -50,6 +51,25 @@ def prepare_machine_inputs(terminal, inputs, build_context, baseline):
     if "build_execution_context" in inputs and build_context is None:
         raise HostError("machine build requires an admitted commitment")
     terminal["machine_input_baseline"] = baseline
+
+
+def require_admitted_engine(engine):
+    """Plan 12 E1: refuse an engine no admitted generation.engine implements, before any claim."""
+    if engine is None:
+        return
+    from astrid.core.generation.entries import DuplicateEngineError, engine_table
+    from astrid.core.generation.targets import canonical_engine
+
+    try:
+        name = canonical_engine(engine)
+    except ValueError as exc:
+        raise HostError(str(exc)) from exc
+    try:
+        table = engine_table()
+    except DuplicateEngineError as exc:
+        raise HostError(str(exc)) from exc
+    if not callable(getattr(table.get(name), "execute", None)):
+        raise HostError(f"no admitted generation.engine contribution implements {name!r}")
 
 
 # A paid refusal names the one field that disagreed: it is a custody refusal, never a retry.
@@ -147,12 +167,40 @@ class _PaidCallJournal(SQLiteMachineAttemptJournal):
         return winner
 
 
+def admitted_generation_session(task_data):
+    """The retained generation session this job's own admission names, if any.
+
+    The one production reader of the tuple: the pod host applies the identical
+    rule to the task it admits (``GenericPackHost._admitted_generation_session``),
+    so the Runtime task envelope names the tuple either at the top level or
+    inside its admitted ``spec``. ``None`` — every job whose admission names no
+    session — keeps today's verified cold route.
+    """
+    raw = task_data.get("generation_session")
+    spec = task_data.get("spec")
+    if raw is None and isinstance(spec, Mapping):
+        raw = spec.get("generation_session")
+    return raw
+
+
 def _admit_machine_job(owner, selected, task_data, policy, inputs, *, root, task_id, attempt_id, fence, terminal):
     """Bind the job to the same provider account before any machine work."""
     from . import phase_timing
     from .generic_host import _machine_align_mode, _task_generation_intent
     from .machine_attempts import admit_job
     from .machine_run import WORKFLOW_FILE_ENTRY, MachineJob
+
+    session = admitted_generation_session(task_data)
+    if session is not None:
+        # Carry the session the job's own admission names into the job's policy:
+        # this is the one site that both reads the admitted task and builds the
+        # document ``Machine.start`` ships, so the pod command publishes the
+        # job's frame instead of running the generation in its own process. A
+        # job whose admission names no session is untouched: the cold route
+        # stays the default, and an incomplete tuple fails closed on the machine.
+        from astrid.packs.runpod.admitted_job import SESSION_KEY
+
+        policy = {**policy, SESSION_KEY: session}
 
     if selected.paid and (selected.lifecycle != "per_call" or not isinstance(policy.get("approval_ref"), str)):
         # A manifest declaration and code approval grant no spending authority.
@@ -230,6 +278,7 @@ def run_machine_job_in_scope(host, record, task_data, policy, target_context, in
 
     if record.id != "vibecomfy.run":
         raise HostError("only generation runs on a rented machine")
+    require_admitted_engine(policy.get("engine"))
     owner, selected = target_context
     provider, job = _admit_machine_job(
         owner, selected, task_data, policy, inputs,
@@ -356,6 +405,9 @@ def run_machine_job_in_scope(host, record, task_data, policy, target_context, in
     }
     if fetched.get("logs_unavailable"):
         terminal["machine"]["logs_unavailable"] = fetched["logs_unavailable"]
+    if "not_fetched" in fetched:
+        # Every pod file the job left behind, with its inventory digest.
+        terminal["machine"]["not_fetched"] = fetched["not_fetched"]
     return SimpleNamespace(
         payload={}, output_root=output_root,
         process_id=fetched.get("process_id"), returncode=fetched.get("returncode"),

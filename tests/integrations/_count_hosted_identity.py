@@ -12,6 +12,7 @@ NESTED_REPOSITORIES = (
     "astrid-pinokio",
     "astrid-runtime",
     "comfyui-checkout",
+    "runpod-checkout",
     "runpod-lifecycle-checkout",
     "vibecomfy-checkout",
 )

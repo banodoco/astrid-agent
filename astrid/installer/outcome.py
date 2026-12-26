@@ -104,7 +104,7 @@ REASONS = {
     "other-runtime-running": "two copies of Astrid are running for the same workspace.",
     "windows-upgrade-unsupported": "upgrading from an earlier Windows version isn't supported yet.",
     "autostart-off": "start at sign-in is off, so this update has to run from a terminal.",
-    "unsupported-service-manager": "in-app updates need user systemd 254 or newer on this Linux computer.",
+    "unsupported-service-manager": "in-app updates need user systemd 249 or newer on this Linux computer.",
     "acknowledgement-unknown": "the update was started, but Astrid can't confirm yet that it was accepted.",
     "legacy-update-record": "this update was started by an older Astrid, so this one can't continue it.",
     "pinokio-managed": "this Astrid is managed by Pinokio; use Pinokio's Update button.",

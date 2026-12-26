@@ -732,3 +732,46 @@ def test_confirmed_operation_id_cannot_be_accepted_again(tmp_path, monkeypatch):
     assert refusal.value.reason == "busy"
     assert (root / "install.json").read_bytes() == before
     assert update_job.read_job(root)["operation_id"] == previous["operation_id"]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the pre-UR-15 argv is the Linux one")
+def test_unfinished_update_started_before_ur15_still_recovers(tmp_path, monkeypatch):
+    """A record accepted with the pre-UR-15 -c argv and its digest still reconciles after the upgrade."""
+    import hashlib
+
+    root, data, _, request = _fixture(tmp_path, monkeypatch)
+    previous = update_job.accept(request)
+    old = Version.load(previous["old_version"])
+    source = update_job._worker_command_source(old, previous)
+    legacy_command = [str(old.python), "-B", "-X", "utf8", "-I", "-c", source]
+    legacy_digest = hashlib.sha256(json.dumps([*legacy_command, source], ensure_ascii=False,
+                                              separators=(",", ":")).encode("utf-8")).hexdigest()
+    marker = read_json(root / "install.json")
+    marker["update_job"]["worker_command_sha256"] = legacy_digest
+    write_json(root / "install.json", marker)
+    previous = marker["update_job"]
+    descriptor = _descriptor(previous, legacy_command)
+    journal = _unfinished_journal(previous)
+    _mark_unresolved(root, previous, journal, descriptor)
+    _write_owner_records(data)
+    from astrid_runtime.runtime_boundary import LocalRuntimeBoundary
+    monkeypatch.setattr(LocalRuntimeBoundary, "process_birth_identity", lambda _pid: None)
+
+    class Adapter:
+        def is_active(self, value):
+            assert value == descriptor
+            return False
+
+        def describe(self, job, command):
+            return {**descriptor, "command": command}
+
+    monkeypatch.setattr(update_job, "_platform_api", lambda: Adapter())
+    _install_recovery_effects(monkeypatch, "rolled_back")
+    monkeypatch.setattr(update_job, "_verify_selected_ready",
+                        lambda _root, _data, version, identity, _realm, **_kw:
+                        (Version.load(version), "restored-instance", identity))
+
+    result = update_job.accept(dict(request, operation_id="b" * 32,
+                                    job_name="astrid-update-" + "b" * 32))
+    assert result["operation_id"] == previous["operation_id"]
+    assert result["state"] == "rolled_back"

@@ -140,7 +140,11 @@ def _dispatch_status(args: list[str]) -> int:
             mode="shared" if parsed.shared else "local",
             command="status",
         )
-    except (RuntimeCLIError, ValueError) as exc:
+    except (RuntimeCLIError, ModuleNotFoundError, ValueError) as exc:
+        if isinstance(exc, ModuleNotFoundError):
+            missing = exc.name or ""
+            if missing != "runtime_protocol" and not missing.startswith("runtime_protocol."):
+                raise
         payload = {
             "ok": False,
             "problem_code": getattr(exc, "code", "runtime_unavailable"),
@@ -180,13 +184,18 @@ def _dispatch_status(args: list[str]) -> int:
     renderer = renderer_status()
     workspace_data = redact_for_shared(dict(workspace.data)) if parsed.shared and workspace else (dict(workspace.data) if workspace else {})
     status_data = redact_for_shared(dict(status.data)) if parsed.shared and status else (dict(status.data) if status else {})
+    no_runtime = workspace is None or status is None
+    no_runtime_message = (
+        "no Runtime is running for this data root; start one with "
+        "`astrid-runtime up` or run the Astrid install line again"
+    )
     payload = {
         "ok": bool(workspace and workspace.ok and status and status.ok),
         "workspace": workspace_data,
         "runtime": status_data,
         "readiness": {
-            "workspace": "ready" if workspace.ok else "unavailable",
-            "runtime": "ready" if status.ok else "unavailable",
+            "workspace": "ready" if workspace and workspace.ok else "unavailable",
+            "runtime": "ready" if status and status.ok else "unavailable",
             "compute_worker": "unavailable",
             "optional_contribution_auth": "local-present-unverified" if contributor_key_present() else "no-local-key",
         },
@@ -195,6 +204,9 @@ def _dispatch_status(args: list[str]) -> int:
         "authorization_required": False,
         "diagnostic": diagnostic,
     }
+    if no_runtime:
+        payload["error"] = no_runtime_message
+        payload["next_action"] = "run astrid-runtime up, or run the Astrid install line again"
     if parsed.json:
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
@@ -245,6 +257,8 @@ def _dispatch_status(args: list[str]) -> int:
                         print("project: none selected — run `astrid projects list`")
             except (RuntimeCLIError, ServiceUnavailableError, TimelineEditError, OSError, ValueError):
                 print("project: unavailable")
+        if no_runtime:
+            print(no_runtime_message)
         if not payload["ok"]:
             print("next action: run the Astrid install line again")
     return 0 if payload["ok"] else 1
@@ -323,7 +337,11 @@ def _dispatch_doctor(args: list[str]) -> int:
         from astrid.core.gateway.diagnostics import redact_for_shared
         report = dict(redact_for_shared(dict(observed.data))) if parsed.shared and observed else (dict(observed.data) if observed else {"ok": False})
         result_code = observed.returncode if observed else 1
-    except (RuntimeCLIError, ValueError) as exc:
+    except (RuntimeCLIError, ModuleNotFoundError, ValueError) as exc:
+        if isinstance(exc, ModuleNotFoundError):
+            missing = exc.name or ""
+            if missing != "runtime_protocol" and not missing.startswith("runtime_protocol."):
+                raise
         payload = {
             "ok": False,
             "problem_code": getattr(exc, "code", "runtime_unavailable"),
@@ -418,6 +436,24 @@ def _dispatch_doctor(args: list[str]) -> int:
                 "status": "missing" if remotion_problem else "ok",
                 "detail": remotion_problem or "locked Remotion packages and CLI are installed",
             }
+            # Report-only: Codex is one optional image backend, so its
+            # absence is surfaced with the paths checked, never a doctor fail.
+            # Its own guard keeps an unreadable CODEX_HOME (for example a
+            # PermissionError from Path.is_file) from skipping the
+            # service-health, renderer-node and Remotion checks below.
+            from astrid.core.generation.backends.codex import codex_readiness
+
+            try:
+                report["codex"] = codex_readiness()
+            except (OSError, ValueError) as codex_exc:
+                report["codex"] = {
+                    "status": "error", "ok": False,
+                    "binary": "unknown", "binary_source": "PATH",
+                    "binary_present": False,
+                    "auth_file": "unknown", "auth_home": "unknown",
+                    "auth_present": False,
+                    "detail": str(codex_exc), "fix": "",
+                }
             service_rows = (report.get("runtime_health") or {}).get("services", [])
             if isinstance(service_rows, list):
                 for service in service_rows:
@@ -466,6 +502,14 @@ def _dispatch_doctor(args: list[str]) -> int:
             print(
                 f"renderer Remotion: {renderer_remotion_section.get('status', 'unknown')} · "
                 f"{renderer_remotion_section.get('detail', '')}"
+            )
+        codex_section = report.get("codex") if isinstance(report, dict) else None
+        if codex_section:
+            print(
+                f"codex: {codex_section.get('status', 'unknown')} · "
+                f"binary {codex_section.get('binary', 'unknown')} · "
+                f"auth {codex_section.get('auth_file', 'unknown')}"
+                + (f"; fix: {codex_section['fix']}" if codex_section.get("fix") else "")
             )
         latch = ((report.get("astrid_observations") or {}).get("cleanupLatch") or {}).get("record") if isinstance(report, dict) else None
         if latch:

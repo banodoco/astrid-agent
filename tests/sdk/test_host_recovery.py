@@ -1221,6 +1221,103 @@ def test_runtime_shutdown_refuses_foreign_owner_before_effects(harness, field, v
     assert process.poll() is None and h.marker() == state
 
 
+def _publish_owner(h, instance_id):
+    """Write discovery/instance.lock naming a live owner (this test process).
+
+    The birth token is the kernel identity the Runtime itself publishes
+    (runtime_protocol.catalog.process_birth_identity)."""
+    from runtime_protocol import platform
+    record = {"pid": os.getpid(),
+              "process_birth_id": str(platform.process_identity(os.getpid())["birth_id"]),
+              "runtime_instance_id": instance_id}
+    (h.support / "discovery.json").write_text(json.dumps(record), encoding="utf-8")
+    (h.support / "instance.lock").write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_runtime_shutdown_retires_predecessor_registration(harness):
+    """A consistent registration pair bound to the previous Runtime instance
+    (same support root and source) is handed over on down, not refused, when
+    the owner publications positively name the selected Runtime as superseding
+    owner."""
+    from astrid.services import prepare_pack_host_shutdown
+    h = harness
+    process, _ = h.host()
+    h.register(process.pid)
+    for name in ("generic-host.json", "generic-host.ready.json"):
+        data = h.marker(name)
+        data["runtime_instance_id"] = "previous-instance"
+        (h.support / name).write_text(json.dumps(data), encoding="utf-8")
+    _publish_owner(h, "instance-1")
+    stop = prepare_pack_host_shutdown(support_root=h.support, source_checkout=h.source,
+                                      runtime_instance_id="instance-1")
+    stop()
+    assert process.poll() is not None
+    assert not (h.support / "generic-host.json").exists()
+    assert not (h.support / "generic-host.ready.json").exists()
+
+
+def test_runtime_shutdown_refuses_live_foreign_owner_before_effects(harness):
+    """A consistent pair naming a live foreign owner is refused before effects."""
+    from astrid.services import prepare_pack_host_shutdown
+    h = harness
+    process, _ = h.host()
+    h.register(process.pid)
+    for name in ("generic-host.json", "generic-host.ready.json"):
+        data = h.marker(name)
+        data["runtime_instance_id"] = "foreign-owner"
+        (h.support / name).write_text(json.dumps(data), encoding="utf-8")
+    _publish_owner(h, "foreign-owner")
+    before = {name: (h.support / name).read_bytes()
+              for name in ("generic-host.json", "generic-host.ready.json")}
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="selected Runtime owner"):
+        prepare_pack_host_shutdown(support_root=h.support, source_checkout=h.source,
+                                   runtime_instance_id="instance-1")
+    assert process.poll() is None
+    assert {name: (h.support / name).read_bytes() for name in before} == before
+
+
+def test_runtime_shutdown_refuses_predecessor_without_owner_evidence(harness):
+    """Consistency alone is not supersession: without owner publications naming
+    the selected owner alive, a different-instance pair is refused."""
+    from astrid.services import prepare_pack_host_shutdown
+    h = harness
+    process, _ = h.host()
+    h.register(process.pid)
+    for name in ("generic-host.json", "generic-host.ready.json"):
+        data = h.marker(name)
+        data["runtime_instance_id"] = "previous-instance"
+        (h.support / name).write_text(json.dumps(data), encoding="utf-8")
+    before = {name: (h.support / name).read_bytes()
+              for name in ("generic-host.json", "generic-host.ready.json")}
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="selected Runtime owner"):
+        prepare_pack_host_shutdown(support_root=h.support, source_checkout=h.source,
+                                   runtime_instance_id="instance-1")
+    assert process.poll() is None
+    assert {name: (h.support / name).read_bytes() for name in before} == before
+
+
+def test_runtime_shutdown_retires_managed_predecessor_registration(harness):
+    """A managed predecessor's supervisor is gone with its owner Runtime, so the
+    selected owner retires it like an unmanaged host instead of only verifying
+    an exit nobody will reap."""
+    from astrid.services import prepare_pack_host_shutdown
+    h = harness
+    process, _ = h.host()
+    h.register(process.pid)
+    for name in ("generic-host.json", "generic-host.ready.json"):
+        data = h.marker(name)
+        data["runtime_instance_id"] = "previous-instance"
+        data["runtime_service_launch_id"] = "a" * 32
+        (h.support / name).write_text(json.dumps(data), encoding="utf-8")
+    _publish_owner(h, "instance-1")
+    stop = prepare_pack_host_shutdown(support_root=h.support, source_checkout=h.source,
+                                      runtime_instance_id="instance-1")
+    stop()
+    assert process.poll() is not None
+    assert not (h.support / "generic-host.json").exists()
+    assert not (h.support / "generic-host.ready.json").exists()
+
+
 def test_runtime_shutdown_preserves_unscoped_absence(harness):
     from astrid.services import prepare_pack_host_shutdown
     h = harness

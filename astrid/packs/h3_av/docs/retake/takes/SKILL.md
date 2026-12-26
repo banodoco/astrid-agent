@@ -74,8 +74,19 @@ The compiled plan binds `source-with-fixed-audio.wav`. Two routes do not work: a
 
 - Snap source ranges to H3’s 24 fps grid. The 02c close-up used `["1945/24","2023/24"]`. If a take’s stream durations prevent reuse as a source, use `astrid media trim` on the usable range first.
 - Start with the riskiest method on its best shot. Make one take per approach. Sweep seeds only when asked.
-- Dry-run each request to check validity. Judge the picture on the returned take. Claim one machine with a spend cap and deadline. Admit jobs with `--no-wait`, follow their IDs with `astrid tasks show`, fetch each take with `astrid media open --materialize`, then release the machine. For a lossless Matroska/FFV1 take, make a browser viewing copy ([astrid-dev#864](https://github.com/banodoco/astrid-dev/issues/864)).
+- Dry-run each request to check validity. Judge the picture on the returned take. Claim one machine with a spend cap and deadline. Admit jobs with `--no-wait`, then follow each one with `astrid tasks follow <task> --project <P>` in the background rather than polling `astrid tasks show`: the follow exits when the task succeeds, fails or is cancelled, so a failure wakes the session and is never missed on a poll interval. Fetch each take with `astrid media open --materialize`, then release the machine. For a lossless Matroska/FFV1 take, make a browser viewing copy ([astrid-dev#864](https://github.com/banodoco/astrid-dev/issues/864)).
 - Reference images with black letterbox bars baked into the pixels are cleaned before generation: `astrid media crop <media> --project P --remove-bars` (dry run first, see [media crop](../../../../_core/docs/SKILL.md#crop-still-images-and-video)); use the cleaned item as the reference, never the barred original.
+- When a shot has a previs or blocking video, add it as a video reference too
+  (`role: reference`, `modality: video`, `range: [0, duration]`, trimmed to the
+  shot) and name it in the prompt for camera move and timing only: "following
+  the camera move and timing of `<Video 1>`, but not its plain 3D look". See
+  [previs](../previs/SKILL.md) for making the blocking video.
+- Then write the camera move out in words, because the model copies what the
+  previs guide does: if the previs jumps or cuts to a close-up, the take cuts
+  too. Say "the camera pushes in slowly and continuously, without a cut, until
+  he fills the frame standing in the palm", not just "ends close on the palm".
+  On s08 the previs guide made the shrink read well, but both takes cut to the
+  close-up.
 - Check every take with `visualize` (region zoom on the changed area, a strip across the shot), against the staging sheet's row for its camera family, and with timed words for speech. The owner judges look, voice and lip sync.
 - Plan: read the shot's inputs from its plan (`timelines shots plan show <shot> --project P --timeline T`: references, masks, voice slice), never from memory or another file. Set `status=in_progress` when the pass starts. After checking the take in visualize, record the methods it satisfies: `timelines shots plan set <shot> --project P --timeline T --add-take '{"generation": "<run id>", "media": "<media id>", "note": "...", "covers": ["LC"]}'`. Keep the shot in progress until one take covers every planned method, then set `status=take_ready`.
 - When the owner approves a take, run `timelines shots plan set <shot> --project P --timeline T --set status=approved` (and say in a take's `note` which take was approved, if there are several).

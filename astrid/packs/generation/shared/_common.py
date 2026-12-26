@@ -54,13 +54,14 @@ def build_generation_manifest(
     """
     extras: dict[str, Any] = {
         "modality": modality,
-        "model": model,
         "mode_used": mode_used,
         "model_actual": model_actual,
         "execution": execution,
         "request": request,
         "seed": seed,
     }
+    if model:
+        extras["model"] = model
     if dropped_features:
         extras["dropped_features"] = dropped_features
     if applied_features:
@@ -343,6 +344,21 @@ def _manifest_path_for_run_dir(run_dir: Path | None) -> Path:
             recovery_command="run generation through generate_core/main so the executor can write manifest metadata",
         )
     return run_dir / "manifest.json"
+
+
+def _managed_step_from_environment() -> Any | None:
+    """Bind the host's managed step for this action, or ``None`` when unbound.
+
+    A host that admitted a managed service operation writes one approval
+    reference into the child environment. The action opens the host journal for
+    exactly that attempt, so its provider call ID is acknowledged durably before
+    polling and a restart reattaches to it instead of submitting again.
+    """
+    import os
+
+    from astrid.core.execution.managed_service import bind_environment
+
+    return bind_environment(os.environ)
 
 
 def _available_backend_ids(mode_spec: Any) -> tuple[str, ...]:

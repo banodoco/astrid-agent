@@ -84,6 +84,7 @@ from typing import Any, Callable, Mapping, Protocol, runtime_checkable
 from astrid.core.execution.machine_run import (
     MachineAttempt,
     MachineJob,
+    MachineLifetimeUndeclared,
     MachineRunCancelled,
     MachineRunError,
 )
@@ -98,25 +99,11 @@ _COMMON = frozenset({"describe", "poll", "cancel", "fetch", "failure_recorder", 
 _RETAINED = frozenset({"claim", "start", "release", "defer_cleanup", "release_after_storage_refusal"})
 _LEASE_MODES = frozenset({"keep_warm", "leave_running", "reuse_or_start_owned"})
 
-#: The one declaration that bounds a paid call's lifetime, in the job policy.
+#: The one declaration that bounds a paid call's lifetime, in seconds, carried in
+#: the job's machine policy. Additive: a provider that implements it declares the key.
 MAX_LIFETIME_S = "max_lifetime_s"
 #: What a paid call gets when neither the request nor the machine declares one.
 DEFAULT_MAX_LIFETIME_S = 600.0
-
-
-def declared_lifetime(policy: Any) -> float:
-    """The one bound on a paid call's lifetime: the policy's declaration, else the default.
-
-    ``max_lifetime_s`` travels inside the job policy, so it is covered by the
-    worker digest and by the request the host approves. A malformed
-    declaration is a refusal, never a silent fallback to the default.
-    """
-    value = policy.get(MAX_LIFETIME_S) if isinstance(policy, Mapping) else None
-    if value is None:
-        return DEFAULT_MAX_LIFETIME_S
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
-        raise MachineRunError(f"{MAX_LIFETIME_S} must be a finite positive number of seconds")
-    return float(value)
 
 
 def lease_requested(lifecycle: Any) -> bool:
@@ -327,8 +314,12 @@ class Machine:
             if self.paid:
                 # The host bounds every paid call by one declared lifetime, and
                 # that declaration is part of what it approved. Refuse a
-                # malformed one here rather than at the transport boundary.
-                declared_lifetime(policy)
+                # malformed one here rather than at the transport boundary. An
+                # omitted bound is not filled in here: the SDK writes the
+                # default into every per-call policy, and a provider that
+                # implements the lifetime refuses at submit a job that declares none.
+                if policy.get(MAX_LIFETIME_S) is not None:
+                    declared_lifetime(policy)
         # A validator can refuse, but cannot rewrite host approvals or select a fallback.
         if self._entry.validate_policy(deepcopy(dict(policy))) is not None:
             raise MachineRunError("validate_policy must raise on refusal and return None on success")
@@ -445,20 +436,20 @@ class _PerCall(Machine):
 
 # --- Machine lifetime and the reaper (Plan 133 M6) ---------------------------#
 
-#: The declared lifetime of the machine a job may start, in seconds, carried in
-#: the job's machine policy. Additive: a provider that implements it declares the key.
-MAX_LIFETIME_S = "max_lifetime_s"
 #: Seconds a tagged machine may outlive its declared lifetime before ``reap`` stops it.
 DEFAULT_REAP_GRACE_S = 60.0
-_TAG_PREFIX = "astrid.generation.machine/v1:"
-
-
-class MachineLifetimeUndeclared(MachineRunError):
-    """The job declares no positive finite ``max_lifetime_s``; no machine starts for it."""
+#: Every machine a job starts carries ``v1:<max_lifetime_s>:<job_id>`` — the exact format
+#: ``runpod_lifecycle.machine_tag`` writes and parses, so a reaper reads back what we wrote.
+_TAG_PREFIX = "v1:"
 
 
 def declared_lifetime(policy: Mapping[str, Any]) -> float:
-    """Return the job's declared machine lifetime in seconds, or refuse before any provider call."""
+    """Return the job's declared machine lifetime in seconds, or refuse before any provider call.
+
+    ``max_lifetime_s`` travels inside the job policy, so it is covered by the
+    worker digest and by the request the host approves. A malformed declaration
+    is a refusal, never a silent fallback to the default.
+    """
     seconds = policy.get(MAX_LIFETIME_S) if isinstance(policy, Mapping) else None
     if (isinstance(seconds, bool) or not isinstance(seconds, (int, float))
             or not math.isfinite(seconds) or seconds <= 0):
@@ -472,7 +463,7 @@ def machine_tag(job_id: str, max_lifetime_s: float) -> str:
     lifetime = declared_lifetime({MAX_LIFETIME_S: max_lifetime_s})
     if not isinstance(job_id, str) or not job_id.strip():
         raise ValueError("machine tag needs the job identity")
-    return f"{_TAG_PREFIX}{job_id}:{lifetime:g}"
+    return f"{_TAG_PREFIX}{int(lifetime)}:{job_id}"
 
 
 def parse_machine_tag(tag: object) -> tuple[str, float] | None:
@@ -483,12 +474,12 @@ def parse_machine_tag(tag: object) -> tuple[str, float] | None:
     """
     if not isinstance(tag, str) or not tag.startswith(_TAG_PREFIX):
         return None
-    job_id, _, lifetime = tag[len(_TAG_PREFIX):].rpartition(":")
+    lifetime, sep, job_id = tag[len(_TAG_PREFIX):].partition(":")
+    if not sep or not lifetime.isdigit() or lifetime[0] == "0" or not job_id.strip():
+        return None
     try:
         seconds = declared_lifetime({MAX_LIFETIME_S: float(lifetime)})
     except (MachineLifetimeUndeclared, ValueError):
-        return None
-    if not job_id.strip():
         return None
     return job_id, seconds
 

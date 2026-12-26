@@ -13,11 +13,11 @@ from astrid.core.env_vars import (
     ASTRID_ENV_FILE,
     ASTRID_INTERNAL_INVOCATION,
     ASTRID_NODE_EXECUTABLE,
-    ASTRID_REMOTION_VALIDATION_PATH,
-    ASTRID_REMOTION_VALIDATION_SHA256,
-    ASTRID_REMOTION_VALIDATION_LAUNCH,
-    ASTRID_REMOTION_VALIDATION_ROLE,
     ASTRID_REMOTION_PROJECT_DIR,
+    ASTRID_REMOTION_VALIDATION_LAUNCH,
+    ASTRID_REMOTION_VALIDATION_PATH,
+    ASTRID_REMOTION_VALIDATION_ROLE,
+    ASTRID_REMOTION_VALIDATION_SHA256,
     ASTRID_VIBECOMFY_CHECKOUT,
 )
 from astrid.core.env_vars import (
@@ -89,6 +89,11 @@ _WINDOWS_BASE_ENV = frozenset(
         "COMSPEC",
     }
 )
+
+# The renderer transport can pass a merged parent/base overlay. These two
+# launch attestations must come from the actual inherited worker environment,
+# not from that overlay (nor from a declared passthrough/secret).
+_PACK_CUSTODY_ENV = ("ASTRID_SELECTED_PACK_MAP", "ASTRID_VERIFIED_PACK_RELOCATIONS")
 
 _ASTRID_PROPAGATED_ENV = frozenset(
     {
@@ -207,6 +212,17 @@ def build_child_subprocess_env(
                 raise SubprocessEnvPolicyError("Darwin CF encoding conflicts with its inherited owner pin")
             env[cf_key] = inherited
 
+    custody = {key: os.environ[key] for key in _PACK_CUSTODY_ENV if key in os.environ}
+    if custody and set(custody) != set(_PACK_CUSTODY_ENV):
+        raise SubprocessEnvPolicyError("incomplete inherited selected pack custody pair")
+    for key in _PACK_CUSTODY_ENV:
+        for mapping in (base_env, parent_env, explicit_env or {}, supplied_secrets):
+            if key in mapping and mapping[key] != custody.get(key):
+                raise SubprocessEnvPolicyError(f"{key} is parent-owned selected pack custody")
+        env.pop(key, None)
+        if key in custody:
+            env[key] = custody[key]
+
     env.pop(ASTRID_ACTOR, None)
     # Pack selection is scoped by the caller: an explicit empty or selected
     # path must not be replaced by the host-wide discovery path. Other
@@ -216,6 +232,25 @@ def build_child_subprocess_env(
         if parent_value is not None and (key != PACKS_PATH_ENV or key not in (explicit_env or {})):
             env[key] = str(parent_value)
     return env
+
+
+def name_child_capture_area(environment: dict[str, str], control: Mapping[str, object]) -> Mapping[str, object]:
+    """Name the host support root for a relocated ``--pack-command`` child.
+
+    The child re-checks that a control's verified relocation sits in the private
+    capture area below ``resolve_runtime_data_root()``. Its launch environment is
+    narrowed to safe process variables, so without this name the child resolves
+    the fallback ``~/.astrid-data`` and refuses a genuine relocation. Only the
+    path is named; every custody check still runs in the child.
+    """
+    if not control.get("verified_relocations"):
+        return control
+    from astrid.sdk.storage_root import resolve_runtime_data_root
+
+    data_root = resolve_runtime_data_root()
+    if data_root is not None:
+        environment["ASTRID_RUNTIME_DATA_ROOT"] = str(data_root)
+    return control
 
 
 def _normalize_names(values: Iterable[str], label: str) -> set[str]:
@@ -259,4 +294,5 @@ __all__ = [
     "TASK_RUN_ID_ENV",
     "TASK_STEP_ID_ENV",
     "build_child_subprocess_env",
+    "name_child_capture_area",
 ]

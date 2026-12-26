@@ -9,11 +9,16 @@ double: no credential, network, pod or spend is real.
 
 from __future__ import annotations
 
+import importlib
+import importlib.machinery
+import importlib.util
+import inspect
 import shutil
 import subprocess
 import sys
 import time
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -233,9 +238,9 @@ def test_reap_stops_unowned_and_overdue_tagged_machines_only():
 
 def test_tag_round_trips_and_refuses_every_other_value():
     tag = machine_tag("task:attempt", 900)
+    assert tag == "v1:900:task:attempt"
     assert parse_machine_tag(tag) == ("task:attempt", 900.0)
-    for foreign in (None, 7, "", "astrid.generation.machine/v2:job:10", "astrid.generation.machine/v1:job:0",
-                    "astrid.generation.machine/v1::10", "astrid.generation.machine/v1:job:x", "other:job:10"):
+    for foreign in (None, 7, "", "v2:900:job", "v1:0:job", "v1::10", "v1:job:x", "v1:900:", "other:job:10"):
         assert parse_machine_tag(foreign) is None
     with pytest.raises(MachineLifetimeUndeclared):
         machine_tag("task", 0)
@@ -270,7 +275,11 @@ class TimerPod(FakePod):
 
 def test_runpod_pod_stops_itself_after_the_declared_lifetime_without_the_client(tmp_path, sources): # noqa: F811 - fixture imported above
     pod = TimerPod({}, _provider(sources).marker)
-    wrapper = rp.RemotePlacement(FakeProvider("unused"), limits=rp.Limits(poll_seconds=0), source_root=sources,
+    # CT-11b: preparation makes one provider liveness call, so the claim's pod must
+    # be one the provider still reports live.
+    provider = FakeProvider("unused")
+    provider.existing.add("pod-1")
+    wrapper = rp.RemotePlacement(provider, limits=rp.Limits(poll_seconds=0), source_root=sources,
                                  sleep=lambda seconds: None)
     wrapper.prepare_claimed(
         rp.Claim("pod-1", pod, {}), out=tmp_path / "prepare", deadline_seconds=120,
@@ -293,7 +302,9 @@ def test_runpod_rearmed_pod_stops_at_the_same_deadline_as_its_watchdog(tmp_path,
     """A second preparation of the same pod re-arms the saved deadline, never an earlier one."""
     monkeypatch.setattr(rp.time, "time", lambda: 1_900.0)
     pod = TimerPod({}, _provider(sources).marker)
-    wrapper = rp.RemotePlacement(FakeProvider("unused"), limits=rp.Limits(poll_seconds=0), source_root=sources,
+    provider = FakeProvider("unused")
+    provider.existing.add("pod-1")
+    wrapper = rp.RemotePlacement(provider, limits=rp.Limits(poll_seconds=0), source_root=sources,
                                  sleep=lambda seconds: None)
     saved = {"deadline": 2_000.0, "generation": 3}
     wrapper.prepare_claimed(
@@ -306,7 +317,9 @@ def test_runpod_rearmed_pod_stops_at_the_same_deadline_as_its_watchdog(tmp_path,
 
 def test_runpod_pod_that_cannot_arm_its_own_termination_is_refused(tmp_path, sources): # noqa: F811 - fixture imported above
     pod = TimerPod({}, "marker", runpodctl=False)
-    wrapper = rp.RemotePlacement(FakeProvider("unused"), limits=rp.Limits(poll_seconds=0), source_root=sources,
+    provider = FakeProvider("unused")
+    provider.existing.add("pod-1")
+    wrapper = rp.RemotePlacement(provider, limits=rp.Limits(poll_seconds=0), source_root=sources,
                                  sleep=lambda seconds: None)
     with pytest.raises(rp.RemotePlacementError, match="self-termination arming failed"):
         wrapper.prepare_claimed(rp.Claim("pod-1", pod, {}), out=tmp_path / "prepare", deadline_seconds=120)
@@ -354,28 +367,40 @@ def test_self_termination_command_really_removes_the_pod_after_the_delay(tmp_pat
 
 # --- RunPod: the reaper over the account's pods -------------------------------#
 
-def test_runpod_reaper_stops_tagged_pods_no_live_job_owns_or_past_their_lifetime():
-    now = 5_000.0
-    pods = [
-        {"id": "untagged", "desiredStatus": "RUNNING", "uptimeSeconds": 9_999},
-        {"id": "foreign", "desiredStatus": "RUNNING", "tags": ["other-tool:job:10"], "uptimeSeconds": 9_999},
-        {"id": "other-astrid", "desiredStatus": "RUNNING", "tags": {"owner": "astrid.generation.machine/v2:x:10"}},
-        {"id": "exited", "desiredStatus": "EXITED", "tags": [machine_tag("t:old", 10)], "uptimeSeconds": 9_999},
-        {"id": "owned-sdk", "desiredStatus": "PROVISIONING", "tags": [machine_tag("t:1", LIFETIME)],
-         "uptimeSeconds": 10},
-         {"id": "unowned-rest", "desiredStatus": "RUNNING", "tags": {"astrid": machine_tag("t:2", LIFETIME)},
-         "createdAt": "1970-01-01T01:22:55Z"},  # 25s before now
-         {"id": "overdue", "desiredStatus": "STARTING", "tags": [machine_tag("t:3", LIFETIME)],
-         "runtime": {"uptimeInSeconds": int(LIFETIME) + 90}},
-    ]
+def _lifecycle(monkeypatch, *, pods, on_terminate=None):
+    """Stand-ins for the two runpod-lifecycle modules the reaper calls, with their real signatures."""
+    from runpod_lifecycle import errors
+
     stopped = []
 
-    def terminate_pod(api_key, pod_id):
-        stopped.append((api_key, pod_id))
+    def terminate_pod(pod_id, api_key, *, verify_timeout_seconds=90.0, poll_interval_seconds=2.0):
+        stopped.append((pod_id, api_key))
+        if on_terminate is not None:
+            return on_terminate(pod_id)
         pods.remove(next(pod for pod in pods if pod["id"] == pod_id))
 
-    reaper = rp.RunPodReaper("key", list_pods=lambda api_key: list(pods), terminate_pod=terminate_pod,
-                             clock=lambda: now)
+    machine_tag = SimpleNamespace(list_tagged_pods=lambda api_key: [dict(pod) for pod in pods])
+    monkeypatch.setitem(sys.modules, "runpod_lifecycle.machine_tag", machine_tag)
+    monkeypatch.setattr(importlib.import_module("runpod_lifecycle.api"), "terminate_pod", terminate_pod)
+    return SimpleNamespace(errors=errors, stopped=stopped)
+
+
+def test_runpod_reaper_stops_tagged_pods_no_live_job_owns_or_past_their_lifetime(monkeypatch):
+    now = 5_000.0
+    # runpod_lifecycle reports only validly tagged pods; each carries its tag and its age.
+    pods = [
+        {"id": "exited", "desiredStatus": "EXITED", "machine_tag": {"job_id": "t:old", "max_lifetime_s": 10},
+         "age_seconds": 9_999.0},
+        {"id": "owned-sdk", "desiredStatus": "PROVISIONING", "machine_tag": {"job_id": "t:1", "max_lifetime_s": LIFETIME},
+         "age_seconds": 10.0},
+        {"id": "unowned-rest", "desiredStatus": "RUNNING", "machine_tag": {"job_id": "t:2", "max_lifetime_s": LIFETIME},
+         "age_seconds": 25.0},
+        {"id": "overdue", "desiredStatus": "STARTING", "machine_tag": {"job_id": "t:3", "max_lifetime_s": LIFETIME},
+         "age_seconds": float(LIFETIME) + 90},
+    ]
+    lifecycle = _lifecycle(monkeypatch, pods=pods)
+
+    reaper = rp.RunPodReaper("key", clock=lambda: now)
     assert sorted((m.id, m.job_id) for m in reaper.list_tagged()) == [
         ("overdue", "t:3"), ("owned-sdk", "t:1"), ("unowned-rest", "t:2")]
 
@@ -384,15 +409,71 @@ def test_runpod_reaper_stops_tagged_pods_no_live_job_owns_or_past_their_lifetime
     assert reap(reaper, live=["t:1", "t:2", "t:3"], now=now, grace_s=0) == []  # the rest are within their lifetime
     assert reap(reaper, live=["t:1", "t:3"], now=now, grace_s=60)[0].machine.id == "unowned-rest"
     assert reap(reaper, live=["t:1"], now=now, grace_s=60) == []  # still owned and within its lifetime
-    assert stopped == [("key", "overdue"), ("key", "unowned-rest")]
-    assert sorted(pod["id"] for pod in pods) == ["exited", "foreign", "other-astrid", "owned-sdk", "untagged"]
+    assert lifecycle.stopped == [("overdue", "key"), ("unowned-rest", "key")]
+    assert sorted(pod["id"] for pod in pods) == ["exited", "owned-sdk"]
 
 
-def test_runpod_reaper_refuses_a_tagged_pod_whose_age_is_unknown():
-    pods = [{"id": "no-age", "desiredStatus": "RUNNING", "tags": [machine_tag("t:1", 10)]}]
-    reaper = rp.RunPodReaper("key", list_pods=lambda api_key: list(pods), terminate_pod=lambda *_: None)
+def test_runpod_reaper_refuses_a_tagged_pod_whose_age_is_unknown(monkeypatch):
+    pods = [{"id": "no-age", "desiredStatus": "RUNNING",
+             "machine_tag": {"job_id": "t:1", "max_lifetime_s": 10}, "age_seconds": None}]
+    _lifecycle(monkeypatch, pods=pods)
+    reaper = rp.RunPodReaper("key")
     with pytest.raises(rp.RemotePlacementError, match="neither uptime nor creation time"):
         reaper.list_tagged()
+
+
+def test_runpod_reaper_reports_a_pod_that_remains_after_termination(monkeypatch):
+    """``terminate_pod`` returns only once the pod is verified absent; a pod still listed is not stopped."""
+    pods = [{"id": "lingering", "desiredStatus": "RUNNING",
+             "machine_tag": {"job_id": "t:1", "max_lifetime_s": 10}, "age_seconds": 5.0}]
+    from runpod_lifecycle.errors import CleanupPendingError
+
+    def still_listed(pod_id):  # the provider accepted the stop but still lists the pod
+        raise CleanupPendingError(pod_id, "pod still listed by the provider after terminate")
+
+    _lifecycle(monkeypatch, pods=pods, on_terminate=still_listed)
+    assert reap(rp.RunPodReaper("key", clock=lambda: 5_000.0), live=[], now=5_000.0) == [
+        ReapReceipt(TaggedMachine("lingering", "t:1", 10, 4_995.0), "unowned", False)]
+    assert [pod["id"] for pod in pods] == ["lingering"]  # still there, so not confirmed stopped
+
+
+def test_runpod_reaper_calls_the_pinned_lifecycle_with_its_real_signatures(monkeypatch):
+    # The pinned runpod-lifecycle (pyproject's git pin) is what this interpreter installs: load it
+    # by path under a private package name, so the reaper's own import resolves to the real modules.
+    source = Path(importlib.import_module("runpod_lifecycle").__file__).resolve().parent
+    package = importlib.machinery.ModuleSpec("_pinned_runpod_lifecycle", loader=None, is_package=True)
+    package.submodule_search_locations = [str(source)]
+    monkeypatch.setitem(sys.modules, package.name, importlib.util.module_from_spec(package))
+    real_tag = importlib.import_module(f"{package.name}.machine_tag")
+    real_api = importlib.import_module(f"{package.name}.api")
+    from runpod_lifecycle import api
+    assert [name for name in inspect.signature(real_tag.list_tagged_pods).parameters] == ["api_key"]
+    assert [name for name in inspect.signature(real_api.terminate_pod).parameters][:2] == ["pod_id", "api_key"]
+    assert "machine_tag" in inspect.signature(real_api.create_pod).parameters
+
+    # The real list_tagged_pods over a doubled listing: untagged and malformed pods are never reported.
+    account = [
+        {"id": "untagged", "desiredStatus": "RUNNING", "env": {"OTHER": "1"}},
+        {"id": "foreign", "desiredStatus": "RUNNING", "env": ["ASTRID_MACHINE_TAG=other-tool:job:10"]},
+        {"id": "malformed", "desiredStatus": "RUNNING", "env": ["ASTRID_MACHINE_TAG=v1:99999999:j"]},
+        {"id": "exited", "desiredStatus": "EXITED", "env": ["ASTRID_MACHINE_TAG=" + machine_tag("t:8", 30)]},
+        {"id": "tagged", "desiredStatus": "RUNNING", "env": ["ASTRID_MACHINE_TAG=" + machine_tag("t:9", 30)],
+         "runtime": {"uptimeInSeconds": 0}},
+    ]
+    monkeypatch.setattr(real_api, "list_pods", lambda api_key: [dict(pod) for pod in account] if api_key == "key" else [])
+    real_terminate = inspect.signature(real_api.terminate_pod)
+    calls = []
+
+    def terminate_pod(*args, **kwargs):  # accepts exactly what the real function accepts
+        calls.append(real_terminate.bind(*args, **kwargs).arguments)
+
+    monkeypatch.setitem(sys.modules, "runpod_lifecycle.machine_tag", real_tag)
+    monkeypatch.setattr(api, "terminate_pod", terminate_pod)
+    reaper = rp.RunPodReaper("key", clock=lambda: 5_000.0)
+    machines = reaper.list_tagged()
+    assert [(m.id, m.job_id, m.max_lifetime_s, m.started_at) for m in machines] == [("tagged", "t:9", 30, 5_000.0)]
+    assert reaper.stop(machines[0]) is True
+    assert calls == [{"pod_id": "tagged", "api_key": "key"}]
 
 
 def test_declared_lifetime_is_part_of_the_admitted_request(setup): # noqa: F811 - fixture imported above

@@ -35,6 +35,29 @@ def install_fix(project: Path) -> str:
             "then restart the Astrid Runtime")
 
 
+def composition_package_escape_problem(project: Path) -> str | None:
+    """The escape branch of :func:`composition_package_problem`, on its own.
+
+    Render admission calls this before enqueue so a package symlinked
+    outside the project refuses immediately.  A package that is merely
+    missing stays the renderer's later diagnosis, so it returns ``None``.
+    """
+
+    package = project / "node_modules" / "@banodoco" / "timeline-composition"
+    if not (package / "package.json").is_file():
+        return None
+    try:
+        package_root = package.resolve(strict=True)
+        project_root = project.resolve(strict=True)
+    except OSError:
+        return None
+    try:
+        package_root.relative_to(project_root)
+    except ValueError:
+        return f"installed Remotion package escapes the project: {package_root}"
+    return None
+
+
 def composition_package_problem(project: Path) -> str | None:
     """Validate the locked Composition package without importing JavaScript."""
 
@@ -47,10 +70,9 @@ def composition_package_problem(project: Path) -> str | None:
         project_root = project.resolve(strict=True)
     except OSError as exc:
         return f"installed Remotion package manifest is unreadable: {manifest_path} ({exc})"
-    try:
-        package_root.relative_to(project_root)
-    except ValueError:
-        return f"installed Remotion package escapes the project: {package_root}"
+    escape = composition_package_escape_problem(project)
+    if escape is not None:
+        return escape
     try:
         manifest_path.resolve(strict=True).relative_to(package_root)
     except (OSError, ValueError):

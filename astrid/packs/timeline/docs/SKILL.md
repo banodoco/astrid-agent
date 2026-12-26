@@ -56,9 +56,9 @@ from astrid.sdk.timeline.api import Timeline; tl = Timeline.open("<project>", "<
 clips = [("<clip-one>", 0), ("<clip-two>", 4)]; tl.commit(lambda t: [t.add(path, at=at, track="V1") for path, at in clips], label="Add clips", idempotency_key="opening-clips")'
 ```
 
-Add files in one commit so one undo removes them. `t.add(path)` imports or reuses media by digest; pre-importing is optional.
-Set the canvas at creation with `--canvas WxH` (default 1920x1080; vertical: `--canvas 1080x1920`); it cannot change after that yet.
-From a source checkout, run the CLI as a Python module instead of the launcher; see [running from source](https://github.com/banodoco/astrid-agent/blob/main/docs/setup/run-from-source.md).
+Add files in one commit so one undo removes them. `t.add(path, label="Opening")` imports or reuses media by digest and names the clip; pre-importing is optional.
+Set the canvas at creation with `--canvas WxH` (default 1920x1080; vertical: `--canvas 1080x1920`); it cannot change afterwards.
+From source, run CLI as a Python module instead of the launcher; see [running from source](https://github.com/banodoco/astrid-agent/blob/main/docs/setup/run-from-source.md).
 
 ## Look and report
 
