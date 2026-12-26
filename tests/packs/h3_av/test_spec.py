@@ -48,7 +48,7 @@ LEGACY_DIGESTS = {
 }
 SCHEMA_DIGESTS = {
     1: "bfe29da1691178d78d3c7b6664909fdc7fa707ab1db6acca7e946bd0620b053b",
-    2: "c97329520920eb0ea2bc2cb19c349b074efd92c06e8ebad531076453bd5d9f53",
+    2: "b0e47479e83abdf668a21129a75b940b608596f4f95bbab2d70666c926e057ff",
 }
 
 # Frozen pre-change identity evidence for the two non-extension cases. The
@@ -84,6 +84,12 @@ _FROZEN_V2_SCHEMA_OLD_IF = (
 )
 _FROZEN_V2_SCHEMA_DURATION_LINE = b'    "duration": {"type": ["number", "string"], "exclusiveMinimum": 0},\n'
 _FROZEN_V2_SCHEMA_CONTINUATION_LINE = b'    "continuation": {"type": "boolean"},\n'
+_FROZEN_V2_SCHEMA_MEDIA_LINE = b'    "media": {"type": "array", "items": {"$ref": "#/$defs/media"}}\n'
+_FROZEN_V2_SCHEMA_PASSES_LINE = b'    "passes": {"type": "array", "minItems": 1, "items": {"type": "object", "additionalProperties": false, "required": ["id"], "properties": {"id": {"type": "string", "minLength": 1}, "init": {"type": "object", "additionalProperties": false, "required": ["pass", "output"], "properties": {"pass": {"type": "string", "minLength": 1}, "output": {"enum": ["latent", "decoded"]}}}, "sampling": {"type": "object", "additionalProperties": false, "properties": {"seed": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}, "steps": {"type": "integer", "minimum": 1, "maximum": 200}, "sampler": {"type": "string", "minLength": 1}, "scheduler": {"type": "string", "minLength": 1}}}, "denoise": {}, "providers": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true}, "budget": {"type": "object", "additionalProperties": false, "required": ["max_frames", "max_model_calls"], "properties": {"max_frames": {"type": "integer", "minimum": 1}, "max_model_calls": {"type": "integer", "minimum": 1}}}, "actions": {"type": "array", "items": {"type": "object"}}, "repeat": {"type": "object", "additionalProperties": false, "required": ["count", "carry"], "properties": {"count": {"type": "integer", "minimum": 2, "maximum": 16}, "carry": {"type": "integer", "minimum": 0}}}}}}\n'
+_FROZEN_V2_SCHEMA_MEDIA_AND_PASSES = (
+    b'    "media": {"type": "array", "items": {"$ref": "#/$defs/media"}},\n'
+    + _FROZEN_V2_SCHEMA_PASSES_LINE
+)
 
 
 def _typed_case(name: str) -> H3Spec:
@@ -258,23 +264,31 @@ def test_unaffected_v1_and_extend_identities_are_preserved() -> None:
     assert normalize_request(copy.deepcopy(case["v2"])).digest == LEGACY_DIGESTS["source_backed_extend"][1]
 
 
-def test_v2_schema_change_is_exactly_two_separately_justified_hunks() -> None:
+def test_v2_schema_change_is_exactly_three_separately_justified_hunks() -> None:
     data = (PACK / "schemas/request.v2.json").read_bytes()
     new_digest = hashlib.sha256(data).hexdigest()
-    assert new_digest == SCHEMA_DIGESTS[2] == "c97329520920eb0ea2bc2cb19c349b074efd92c06e8ebad531076453bd5d9f53"
+    assert new_digest == SCHEMA_DIGESTS[2] == "b0e47479e83abdf668a21129a75b940b608596f4f95bbab2d70666c926e057ff"
     assert new_digest != _FROZEN_V2_SCHEMA_OLD_DIGEST
     assert data.count(_FROZEN_V2_SCHEMA_NEW_IF) == 1
     assert data.count(_FROZEN_V2_SCHEMA_DURATION_LINE) == 1
     assert data.count(_FROZEN_V2_SCHEMA_CONTINUATION_LINE) == 0
+    assert data.count(_FROZEN_V2_SCHEMA_PASSES_LINE) == 1
+    assert data.count(_FROZEN_V2_SCHEMA_MEDIA_AND_PASSES) == 1
 
-    restored_boolean_only = data.replace(
+    # The pre-pass bytes: reverse only the third (passes) hunk so the two
+    # earlier hunks can be re-derived byte for byte against the frozen digests.
+    before_passes = data.replace(
+        _FROZEN_V2_SCHEMA_MEDIA_AND_PASSES, _FROZEN_V2_SCHEMA_MEDIA_LINE
+    )
+    assert before_passes.count(_FROZEN_V2_SCHEMA_MEDIA_LINE) == 1
+    restored_boolean_only = before_passes.replace(
         _FROZEN_V2_SCHEMA_DURATION_LINE,
         _FROZEN_V2_SCHEMA_DURATION_LINE + _FROZEN_V2_SCHEMA_CONTINUATION_LINE,
     )
     assert hashlib.sha256(restored_boolean_only).hexdigest() == (
         "f6f37d3ddae67d6753b53cf4a0f9428e57a1548a5f4c650c669afb723f57388c"
     )
-    restored_conditional_only = data.replace(
+    restored_conditional_only = before_passes.replace(
         _FROZEN_V2_SCHEMA_NEW_IF, _FROZEN_V2_SCHEMA_OLD_IF
     )
     assert hashlib.sha256(restored_conditional_only).hexdigest() == (
@@ -290,6 +304,8 @@ def test_v2_schema_change_is_exactly_two_separately_justified_hunks() -> None:
     ).replace(
         _FROZEN_V2_SCHEMA_DURATION_LINE + _FROZEN_V2_SCHEMA_CONTINUATION_LINE,
         _FROZEN_V2_SCHEMA_DURATION_LINE,
+    ).replace(
+        _FROZEN_V2_SCHEMA_MEDIA_LINE, _FROZEN_V2_SCHEMA_MEDIA_AND_PASSES
     ) == data
 
     new_schema = json.loads(data)
@@ -332,6 +348,23 @@ def test_v2_schema_change_is_exactly_two_separately_justified_hunks() -> None:
     jsonschema.validate(prefix, new_schema)
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate(prefix, old_schema)
+
+
+def test_v2_schema_accepts_a_declared_passes_array_with_a_forward_init() -> None:
+    schema = json.loads((PACK / "schemas/request.v2.json").read_text())
+    request = {
+        "version": 2,
+        "prompt": "Two passes.",
+        "duration": 5,
+        "settings": {},
+        "media": [],
+        "passes": [
+            {"id": "first"},
+            {"id": "second", "init": {"pass": "first", "output": "latent"}},
+        ],
+    }
+    jsonschema.validate(request, schema)
+    assert schema["properties"]["passes"]["items"]["required"] == ["id"]
 
 
 def _matrix_media(shape: str) -> list[dict]:
