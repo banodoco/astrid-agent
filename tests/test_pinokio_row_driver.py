@@ -274,10 +274,13 @@ def test_uninstall_runs_the_installed_candidate_manifest_never_the_published_one
                      pinokio=tmp_path / "pinokio", agent=tmp_path / "agent", app_checkout=app,
                      candidate_sha="a" * 40)
     commands = []
-    monkeypatch.setattr(row, "command", lambda argv, **_kwargs: commands.append([str(part) for part in argv]) or "")
+    def fake_command(argv, **_kwargs):
+        commands.append([str(part) for part in argv])
+        return _launcher_update_receipt(version, row.standin) if str(argv[-1]).endswith("update.js") else ""
     version = tmp_path / "version"
     version.mkdir()
     monkeypatch.setattr(row, "record", lambda: (tmp_path / "data", version, {"identity": {"managed_by": "pinokio"}}))
+    monkeypatch.setattr(row, "command", fake_command)
 
     with pytest.raises(driver.RowError, match="installed candidate release"):
         row.uninstall()
@@ -297,10 +300,28 @@ def test_uninstall_runs_the_installed_candidate_manifest_never_the_published_one
     assert uninstall[uninstall.index("--manifest") + 1] == str(row.standin)
     assert uninstall[uninstall.index("--root") + 1] == str(row.root)
     # The fresh install has no terminal for setup consent, so it accepts the
-    # recommended choices; the update and uninstall ask nothing (main run 42420524996).
-    first_install, update = commands[0], commands[1]
-    assert first_install.count("--yes") == 1
-    assert "--yes" not in update and "--yes" not in uninstall
+    # recommended choices (main run 42420524996). The update is the launcher's
+    # own Update action, never a rerun of the installer: no driver-run command
+    # names the stand-in manifest.
+    first_install, update, uninstall = commands[0], commands[1], commands[-1]
+    assert first_install.count("--yes") == 1 and "--uninstall" not in first_install
+    assert update[1] == "-e" and update[-1].endswith("update.js")
+    assert "--yes" not in uninstall
+    standin_installs = [argv for argv in commands if str(row.standin) in argv and "--uninstall" not in argv]
+    assert standin_installs == []
+
+
+def _launcher_update_receipt(version, standin):
+    """What the launcher's own Update leaves behind: its installer step installs the stand-in.
+
+    It returns the three-step backend Update receipt the driver validates, so a
+    fake command stands in for the launcher's action rather than the installer.
+    """
+    (version / "manifest.json").write_bytes(Path(standin).read_bytes())
+    return json.dumps({"steps": [
+        {"kind": "custom", "name": "preflightStop"},
+        {"kind": "shell.run", "message": "git pull", "pinokio_environment": True},
+        {"kind": "shell.run", "message": "sh install", "pinokio_environment": False}]})
 
 
 def _release_row(tmp_path, monkeypatch, release):
@@ -327,6 +348,8 @@ def _release_row(tmp_path, monkeypatch, release):
     def fake_command(argv, **_kwargs):
         argv = [str(part) for part in argv]
         commands.append(argv)
+        if argv[-1].endswith("update.js"):
+            return _launcher_update_receipt(version, row.standin)
         if argv[0] == "node":
             return json.dumps({"HOME": str(row.home)})
         if argv[1].endswith("make_standin_release.py"):
@@ -356,9 +379,10 @@ def test_candidate_release_nine_installs_and_standin_is_release_ten(tmp_path, mo
     row.update_install()
     assert read_manifest_release(version) == 10
     assert json.loads(row.standin.read_text(encoding="utf-8"))["release"] == 10
+    # The first install names the candidate manifest; the update is the
+    # launcher's own Update action, so no driver-run command names the stand-in.
     installs = [argv[argv.index("--manifest") + 1] for argv in commands if "--manifest" in argv]
-    assert installs == [str(row.manifest), str(row.standin)]
-
+    assert installs == [str(row.manifest)]
 
 @pytest.mark.parametrize("bad", [0, "9", True, None])
 def test_candidate_release_must_be_an_integer_at_least_one(tmp_path, monkeypatch, bad):
@@ -370,4 +394,151 @@ def test_candidate_release_must_be_an_integer_at_least_one(tmp_path, monkeypatch
 
 def read_manifest_release(version):
     return json.loads((version / "manifest.json").read_text(encoding="utf-8"))["release"]
+
+
+REAL_UPDATE_JS = """'use strict';
+const app = require('./lib');
+module.exports = async () => {
+  // A pending transaction is recovered before launcher/editor inputs change.
+  // The installed CLI exits after recovery, so the user can retry Update.
+  if (app.hasPendingUpdate()) return { run: [app.customStep(app.recoverPendingUpdate)] };
+  const mode = app.readInstallMode();
+  if (!mode) throw new Error("Astrid isn't fully installed. Choose Reset, then install again.");
+  if (mode === 'local') {
+    if (!app.validateExistingEditorCheckout()) throw new Error("Astrid's editor files are missing. Choose Reset, then install again.");
+    return { run: [
+      app.customStep(app.updateLocal),
+      { method: 'script.start', params: { uri: 'start.js' } },
+    ] };
+  }
+  // Backend C2 stages its candidate before invoking the final C1 stop fence.
+  return { run: [app.customStep(app.preflightStop), app.gitShellStep(app.launcherPullMessage()),
+    app.shellStep(app.bootstrapScript('install', undefined, false, true))] };
+};
+"""
+
+
+def _launcher_update_row(tmp_path, monkeypatch, *, update_js=None):
+    """A real Row whose installation is already the stand-in release and whose launcher is fake.
+
+    The fake launcher is driven by real node: ``pinokio/lib.js`` journals what the
+    launcher's own Update action did, and ``pinokio/update.js`` is the pinned
+    launcher text unless a malformed action is supplied.
+    """
+    import os
+    import shutil
+
+    if shutil.which("node") is None:
+        pytest.skip("node is required to run the launcher's own update.js action")
+    app = tmp_path / "app"
+    (app / "public").mkdir(parents=True)
+    (app / "public" / "install").write_text("#!/bin/sh\n", encoding="utf-8")
+    (app / "public" / "install-manifest.json").write_text(
+        json.dumps({"release": 9, "pinokio": {"sha": "c" * 40}}), encoding="utf-8")
+    row = driver.Row(job_id="pinokio-linux", os_name="linux", run_root=tmp_path / "run",
+                     pinokio=tmp_path / "pinokio", agent=tmp_path / "agent", app_checkout=app,
+                     candidate_sha="a" * 40)
+    row.scratch.mkdir(parents=True)
+    row.home.mkdir(parents=True)
+    row.standin.parent.mkdir(parents=True, exist_ok=True)
+    row.standin.write_text(json.dumps({"release": 10, "pinokio": {"sha": "c" * 40}}), encoding="utf-8")
+    launcher = tmp_path / "launcher"
+    (launcher / "pinokio").mkdir(parents=True)
+    row.launcher = launcher
+    row.app_dir = launcher
+    # The installation the launcher's installer leaves behind: Release 10 is the
+    # current version, selected by a Pinokio-owned record under the isolated HOME.
+    data = row.home / ".local" / "share" / "astrid"
+    data.mkdir(parents=True)
+    row.root.mkdir(parents=True)
+    (row.root / "install.json").write_text(json.dumps(
+        {"owner": "haus.astrid.runtime", "managed_by": "pinokio", "data_root": str(data)}), encoding="utf-8")
+    (row.root / "current").write_text("release10\n", encoding="utf-8")
+    version = row.root / "versions" / "release10"
+    version.mkdir(parents=True)
+    (version / "version.json").write_text(json.dumps(
+        {"root": str(version), "identity": {"release": 10, "managed_by": "pinokio"}}), encoding="utf-8")
+    (version / "manifest.json").write_bytes(row.standin.read_bytes())
+    journal = tmp_path / "launcher-journal.jsonl"
+    journal.write_text("", encoding="utf-8")
+    (launcher / "pinokio" / "lib.js").write_text("""
+'use strict';
+const fs = require('node:fs');
+const append = (line) => fs.appendFileSync(process.env.UR18A_JOURNAL, JSON.stringify(line) + '\\n');
+const quoted = (text) => "'" + text.replace(/'/g, "'\\\\''") + "'";
+const echo = (line) => 'echo ' + quoted(JSON.stringify(line)) + ' >> "$UR18A_JOURNAL"';
+const STANDIN = %s;
+const INSTALL_ARGV = (yes) => ['sh', %s, '--root', %s, '--managed-by', 'pinokio',
+  ...(yes ? ['--yes'] : []), '--manifest', STANDIN];
+append({lib: 'loaded'});
+module.exports = {
+  hasPendingUpdate: () => false,
+  readInstallMode: () => 'backend',
+  customStep: (method) => ({method}),
+  preflightStop: async () => { append({step: 'preflight'}); return {safe: true}; },
+  launcherPullMessage: () => echo({step: 'pull'}),
+  gitShellStep: (message) => ({method: 'shell.run', params: {shell: 'bash', path: __dirname, message,
+    env: {ASTRID_PINOKIO_ENVIRONMENT: '1'}}}),
+  shellStep: (message) => ({method: 'shell.run', params: {shell: 'bash', path: __dirname, message}}),
+  bootstrapScript: (action, _manifest, _deleteData, yes) => echo({step: 'installer', action,
+    argv: INSTALL_ARGV(yes), yes: Boolean(yes), manifest: STANDIN}),
+  createApp: () => ({})
+};
+""" % (json.dumps(str(row.standin)), json.dumps(str(app / "public" / "install")), json.dumps(str(row.root))),
+        encoding="utf-8")
+    (launcher / "pinokio" / "update.js").write_text(
+        REAL_UPDATE_JS if update_js is None else "'use strict';\nconst app = require('./lib');\n" + update_js,
+        encoding="utf-8")
+    row.env.update(os.environ, UR18A_JOURNAL=str(journal))
+
+    def read_journal():
+        return [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    return row, journal, read_journal
+
+
+def test_update_runs_the_launcher_update_action_not_the_installer(tmp_path, monkeypatch):
+    row, journal, read_journal = _launcher_update_row(tmp_path, monkeypatch)
+    proof = row.update_install()
+    lines = read_journal()
+    assert lines[0] == {"lib": "loaded"}
+    assert [line["step"] for line in lines[1:]] == ["preflight", "pull", "installer"]
+    installer = lines[-1]
+    assert installer["yes"] is True and installer["manifest"] == str(row.standin)
+    assert "--yes" in installer["argv"] and installer["argv"][-2:] == ["--manifest", str(row.standin)]
+    # The proof names the launcher's installer step; it carries the launcher's
+    # own consent and the stand-in, not a driver-run installer argv.
+    assert proof["action"] == "pinokio/update.js"
+    assert proof["steps"] == ["custom", "shell.run", "shell.run"]
+    assert "--yes" in proof["installer_message"] and str(row.standin) in proof["installer_message"]
+    assert row.published == row.standin
+    assert row.data == row.record()[0]
+
+
+def test_update_fails_closed_if_the_driver_reruns_the_installer_directly(tmp_path, monkeypatch):
+    """UR-18a: the update is the launcher's own Update, never a rerun of the installer."""
+    row, _journal, read_journal = _launcher_update_row(tmp_path, monkeypatch)
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("the update reran the installer directly")
+
+    monkeypatch.setattr(driver.Row, "install", boom)
+    monkeypatch.setattr(driver.Row, "installer_argv", boom)
+    row.update_install()
+    assert [line["step"] for line in read_journal()[1:]] == ["preflight", "pull", "installer"]
+
+
+@pytest.mark.parametrize("update_js", [
+    "module.exports = async () => ({ run: [app.customStep(app.preflightStop)] });",
+    "module.exports = async () => ({ run: [app.customStep(app.preflightStop), "
+    "app.shellStep(app.bootstrapScript('install', undefined, false, true))] });",
+    "module.exports = async () => ({ run: [app.customStep(app.preflightStop), "
+    "app.gitShellStep(app.launcherPullMessage()), "
+    "{ method: 'script.start', params: { uri: 'start.js' } }] });",
+])
+def test_update_rejects_a_launcher_update_action_that_is_not_the_backend_update_composition(
+        tmp_path, monkeypatch, update_js):
+    row, _journal, _read_journal = _launcher_update_row(tmp_path, monkeypatch, update_js=update_js)
+    with pytest.raises(driver.RowError, match="unsupported Pinokio update action"):
+        row.update_install()
 
