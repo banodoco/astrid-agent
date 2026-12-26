@@ -33,7 +33,8 @@ from astrid.core.rendering.contracts import AudioOwnership, RenderRequest, SCHEM
 from astrid.core.rendering.registry import load_default_registries
 from astrid.core.rendering.service import RenderService
 from astrid.sdk.rendering import support
-from tests.helpers.remotion_runtime import configure_remotion_runtime, remotion_install_problems
+from tests.helpers.remotion_runtime import remotion_install_problems
+from tests.helpers.remotion_validation import issue_remotion_launch_validation
 from tests.packs.rendering._helpers import _execution_env, _source_video
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -496,7 +497,7 @@ def test_hyperframes_remotion_combined_render(tmp_path: Path, monkeypatch: pytes
     monkeypatch.setenv("ASTRID_PACKS_PATH", str(PACK_ROOT.resolve()))
     try:
         with _execution_env():
-            configure_remotion_runtime(monkeypatch)
+            issue_remotion_launch_validation(tmp_path, monkeypatch)
             published = RenderService(extra_pack_roots=(str(PACK_ROOT),)).render(
                 RenderRequest(
                     schema_version=SCHEMA_VERSION,
