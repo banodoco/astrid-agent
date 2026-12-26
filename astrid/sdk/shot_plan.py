@@ -14,6 +14,12 @@ Writes go through the ordinary timeline commit (``Timeline.commit``): one guarde
 of ``metadata.plan`` on the shot revision, so other metadata keys and the rest of the shot are
 untouched and the previous plan stays in the earlier revision. There is no other storage.
 
+Version 2 is opt-in via ``plan convert --input-ids``. Every input placement
+has its own stable ``input_id``, even if two rows refer to identical media.
+Existing IDs travel with rows when reordering. Provider bindings can only
+be authored through the reference edit path. Generic plan changes may
+preserve an existing binding without supplying a new one.
+
 Shape (``version`` 1; every other key optional; unknown keys are refused)::
 
     {
@@ -45,6 +51,7 @@ from typing import Any
 
 PLAN_KEY = "plan"
 PLAN_VERSION = 1
+IDENTIFIED_VERSION = 2
 METHOD_CODES = ("V", "LC", "LM", "R", "M", "E", "K")
 STATUSES = ("planned", "in_progress", "take_ready", "approved")
 FIELDS = ("version", "on_screen", "line", "intent", "method", "check", "inputs", "steps", "status", "takes")
@@ -59,7 +66,7 @@ SET_PATHS = {
 }
 
 __all__ = [
-    "FIELDS", "METHOD_CODES", "PLAN_KEY", "PLAN_VERSION", "STATUSES", "ShotPlanError",
+    "FIELDS", "METHOD_CODES", "PLAN_KEY", "PLAN_VERSION", "IDENTIFIED_VERSION", "STATUSES", "ShotPlanError",
     "apply_assignments", "convert_plan", "list_plans", "merge_plan", "plan_label", "plan_rows", "read_plan",
     "resolve_shot", "set_plan", "set_plans", "show_plan", "validate_plan",
 ]
@@ -156,9 +163,18 @@ def _has_old_inputs(plan: Any) -> bool:
     return isinstance(plan, Mapping) and isinstance(plan.get("inputs"), Mapping)
 
 
-def _validate_inputs(inputs: Any, steps: set[str]) -> None:
+def _validate_inputs(inputs: Any, steps: set[str], *, identified: bool) -> None:
+    fields = (*INPUT_FIELDS, "input_id") if identified else INPUT_FIELDS
+    seen: set[str] = set()
     for path, row in _rows(inputs, "plan.inputs"):
-        _unknown(row, INPUT_FIELDS, path)
+        _unknown(row, fields, path)
+        if identified:
+            input_id = _required_text(row, "input_id", path)
+            if any(char.isspace() for char in input_id) or not input_id.isprintable():
+                raise ShotPlanError(f"{path}.input_id must be printable and contain no whitespace")
+            if input_id in seen:
+                raise ShotPlanError(f"{path}.input_id duplicates placement {input_id!r}")
+            seen.add(input_id)
         kinds = [key for key in THING_FIELDS if key in row]
         if len(kinds) != 1:
             raise ShotPlanError(f"{path} needs exactly one of media, clip, from or make")
@@ -210,17 +226,54 @@ def _coverage_label(plan: Any, problem: str | None) -> str:
     return " · ".join(parts)
 
 
+def _validate_controls(plan: Mapping[str, Any]) -> None:
+    """Check stored structure only. A preview or submission must recheck the admitted provider."""
+    from astrid.core.pack.relationships import SHARED_CALLER_FIXTURE as operation
+
+    controls = plan["controls"]
+    if (plan["version"] != IDENTIFIED_VERSION or not isinstance(controls, list)
+            or len(controls) != 1 or not isinstance(controls[0], Mapping)):
+        raise ShotPlanError("plan.controls needs one bound operation on an identified plan")
+    control = controls[0]
+    _unknown(control, ("binding", "values"), "plan.controls[0]")
+    binding = control.get("binding")
+    if not isinstance(binding, Mapping):
+        raise ShotPlanError("plan.controls[0] needs a binding")
+    _unknown(binding, ("operation", "version", "provider", "digest"), "binding")
+    if (binding.get("operation") != operation.operation or type(binding.get("version")) is not int
+            or binding["version"] != operation.version):
+        raise ShotPlanError("unsupported operation or version in plan.controls")
+    for field in ("provider", "digest"):
+        _required_text(binding, field, "binding")
+    if not control.get("values"):
+        raise ShotPlanError("plan.controls needs active values")
+    references = {row["input_id"] for row in plan["inputs"] if "media" in row}
+    seen = set()
+    for path, row in _rows(control["values"], "plan.controls[0].values"):
+        _unknown(row, ("input_id", "component", "value"), path)
+        target = (_required_text(row, "input_id", path), _required_text(row, "component", path))
+        if target[0] not in references or target[1] not in ("image", "video", "audio", "soundtrack"):
+            raise ShotPlanError(f"{path} requires a resolved reference placement and component")
+        if target in seen:
+            raise ShotPlanError(f"{path} duplicates a reference component")
+        seen.add(target)
+        if not _finite_number(row.get("value")) or not 0 <= row["value"] < 1:
+            raise ShotPlanError(f"{path} needs a non-neutral strength between 0 and 1")
+
+
 def validate_plan(plan: Any, *, stored: bool = False) -> dict[str, Any]:
     """Return a checked copy of *plan* (``version`` filled in) or raise :class:`ShotPlanError`."""
     if not isinstance(plan, Mapping):
         raise ShotPlanError("plan must be a JSON object")
     if _has_old_inputs(plan):
         raise ShotPlanError(CONVERT_HINT)
-    _unknown(plan, FIELDS, "plan")
+    _unknown(plan, (*FIELDS, "controls") if stored else FIELDS, "plan")
     out = copy.deepcopy(dict(plan))
     version = out.setdefault("version", PLAN_VERSION)
-    if isinstance(version, bool) or version != PLAN_VERSION:
-        raise ShotPlanError(f"plan.version must be {PLAN_VERSION}")
+    if type(version) is not int or version not in (PLAN_VERSION, IDENTIFIED_VERSION):
+        raise ShotPlanError(f"plan.version must be {PLAN_VERSION} or {IDENTIFIED_VERSION}")
+    if version == IDENTIFIED_VERSION and "inputs" not in out:
+        raise ShotPlanError(f"plan.version must be {PLAN_VERSION} without an input list")
     for key in ("line", "intent", "check"):
         if key in out:
             _text(out[key], key)
@@ -242,7 +295,7 @@ def validate_plan(plan: Any, *, stored: bool = False) -> dict[str, Any]:
         raise ShotPlanError(f"plan.status must be one of {', '.join(STATUSES)}")
     steps = _step_names(out.get("steps", []))
     if "inputs" in out:
-        _validate_inputs(out["inputs"], steps)
+        _validate_inputs(out["inputs"], steps, identified=version == IDENTIFIED_VERSION)
         from astrid.core.timeline.use_vocabulary import check_input_use, load_use_vocabulary
         # The open x- namespace needs no declaration for admission. Project
         # and pack declarations add advisory asks in the checklist.
@@ -252,6 +305,8 @@ def validate_plan(plan: Any, *, stored: bool = False) -> dict[str, Any]:
                 check_input_use(entry, vocabulary, path=f"plan.inputs[{index}]")
             except ValueError as exc:
                 raise ShotPlanError(str(exc)) from exc
+    if "controls" in out:
+        _validate_controls(out)
     if "takes" in out:
         takes = out["takes"]
         if not isinstance(takes, list):
@@ -305,6 +360,17 @@ def merge_plan(current: Mapping[str, Any] | None, patch: Mapping[str, Any] | Non
         raise ShotPlanError("plan patch must be a JSON object")
     if patch:
         _unknown(patch, FIELDS, "plan")
+    previous = current if isinstance(current, Mapping) else {}
+    version = previous.get("version", PLAN_VERSION)
+    if type(version) is not int or version not in (PLAN_VERSION, IDENTIFIED_VERSION):
+        raise ShotPlanError("unsupported stored plan.version, refusing to overwrite the plan")
+    if version == IDENTIFIED_VERSION:
+        # A newer writer may already have stored fields this reader cannot preserve.
+        validate_plan(current, stored=True)
+        if replace and previous.get("controls"):
+            raise ShotPlanError("reset active reference controls before replacing the plan")
+        if (patch or {}).get("version", PLAN_VERSION if replace else version) != version:
+            raise ShotPlanError("cannot downgrade a plan with input IDs")
     stored_problem = None if replace else plan_problem(current)
     if stored_problem is not None and not isinstance(current, Mapping):
         raise ShotPlanError(f"the stored plan is invalid ({stored_problem}); write a whole plan with --replace")
@@ -321,7 +387,20 @@ def merge_plan(current: Mapping[str, Any] | None, patch: Mapping[str, Any] | Non
             raise ShotPlanError("plan.takes must be a list")
         plan["takes"] = existing + copy.deepcopy(list(add_takes))
     try:
-        return validate_plan(plan)
+        controls = plan.pop("controls", None)
+        checked = validate_plan(plan)
+        if controls:
+            # Keep stable placements across reorder. A new asset or deleted active
+            # row must not inherit the original source's provider and values.
+            before = {row["input_id"]: row for row in previous["inputs"]}
+            after = {row["input_id"]: row for row in checked["inputs"]}
+            for value in controls[0]["values"]:
+                key = value["input_id"]
+                if after.get(key) != before[key]:
+                    raise ShotPlanError(f"reset the active reference {key!r} before changing its source")
+            checked["controls"] = controls
+            _validate_controls(checked)
+        return checked
     except ShotPlanError as exc:
         if stored_problem is not None:
             raise ShotPlanError(f"{exc} (the stored plan was already invalid: {stored_problem}; "
@@ -599,10 +678,32 @@ def _converted_plan(current: Any) -> dict[str, Any]:
     return validate_plan({**current, "inputs": inputs}, stored=True)
 
 
-def convert_plan(client: Any, project: str, timeline: str, shot: str, *,
+def _with_input_ids(plan: dict[str, Any], *, seed: str) -> dict[str, Any]:
+    """Assign IDs once during migration. The same operation can be replayed after an unknown outcome."""
+    plan = validate_plan(plan, stored=True)
+    if plan["version"] == IDENTIFIED_VERSION:
+        return plan
+    inputs = plan.get("inputs", [])
+    # The ordinal distinguishes initially identical placements only at allocation.
+    # After migration the stored ID is authoritative through reorder and removal.
+    namespace = uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([seed, inputs], sort_keys=True))
+    identified = [{**entry, "input_id": "input-" + uuid.uuid5(namespace, str(i)).hex}
+                  for i, entry in enumerate(inputs)]
+    return validate_plan({**plan, "version": IDENTIFIED_VERSION, "inputs": identified}, stored=True)
+
+
+def convert_plan(client: Any, project: str, timeline: str, shot: str, *, input_ids: bool = False,
                  message: str | None = None, idempotency_key: str | None = None, outbox_path: Any = None):
-    """Rewrite one stored legacy plan at the guarded head. An already-current plan is a no-op."""
-    return _write_plan(client, project, timeline, shot, _converted_plan, "convert", message, idempotency_key, outbox_path)
+    """Convert legacy inputs and optionally assign stable placement IDs. Repeating is a no-op."""
+    key = idempotency_key or f"shot-plan-{uuid.uuid4().hex}"
+
+    def convert(current: Any) -> dict[str, Any]:
+        plan = _converted_plan(current)
+        if input_ids:
+            return _with_input_ids(plan, seed=json.dumps([project, timeline, shot, key]))
+        return plan
+
+    return _write_plan(client, project, timeline, shot, convert, "convert", message, key, outbox_path)
 
 
 def _write_plan(client: Any, project: str, timeline: str, shot: str, transform: Callable[[Any], dict[str, Any]], verb: str,
