@@ -291,7 +291,7 @@ from astrid.core.generation.vibecomfy_dependency import (
     dependency_pythonpath,
 )
 from astrid.core.rendering.assets import managed_asset_digest as managed_asset_digest
-from astrid.core.subprocess_env import build_child_subprocess_env
+from astrid.core.subprocess_env import build_child_subprocess_env, name_child_capture_area
 from astrid.core.util.secrets import load_local_api_key_with_source
 from astrid.sdk.execution_request import normalize_execution_request
 from astrid.sdk.workspace_client import WorkspaceClientError, validate_runtime_endpoint
@@ -10399,16 +10399,16 @@ class GenericPackHost(managed_step_support.ManagedStepSupport, MachineReapMixin,
                 raise HostError("captured external commands require the admitted Python interpreter")
             inherited_fds += (source_channel.fileno(),)
             if child_bridge is None:
-                argv = [sys.executable, "-m", "astrid.core.execution.generic_host_worker",
-                        "--pack-command", json.dumps(pack_command_control(record, pack_root, argv[1:]))]
+                argv = [sys.executable, "-m", "astrid.core.execution.generic_host_worker", "--pack-command",
+                        json.dumps(name_child_capture_area(env, pack_command_control(record, pack_root, argv[1:])))]
             worker_index = argv.index("astrid.core.execution.generic_host_worker") + 1
             argv[worker_index:worker_index] = ["--external-source-fd", str(source_channel.fileno())]
             # The descriptor proves Runtime selection/custody; execution reads raw source.
             if filesystem.environ.get('ASTRID_HOST_EXECUTION_PROFILE') != 'installed':
                 env["PYTHONPATH"] = filesystem.pathsep.join((*network_hook_roots, package_parent, *_dependency_pythonpath()))
         if selected_command:
-            control = pack_command_control(record, pack_root, selected_arguments,
-                                           selected_map=selected_map, relocations=selected_relocations)
+            control = name_child_capture_area(env, pack_command_control(record, pack_root, selected_arguments,
+                                           selected_map=selected_map, relocations=selected_relocations))
             # pack_command_args accepts a leading -u; only the interpreter can
             # apply it (the worker re-applies -B itself), so carry it over.
             leading = list(selected_arguments)
